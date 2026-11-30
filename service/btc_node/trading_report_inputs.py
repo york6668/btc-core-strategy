@@ -10,7 +10,7 @@ MODULE_SOURCES = {
     'market': ['public.conclusion', 'public.assessments', 'public.valuations'],
     'outlook': {'primary': 'public.primary', 'alternative': 'public.alternatives'},
     'opportunities': {'comparison': ['public.value', 'public.valuations', 'public.assessments']},
-    'allocation': ['allocation.members', 'allocation.cash_sources'],
+    'allocation': ['allocation.conclusion', 'allocation.members', 'allocation.cash_sources'],
     'crosschecks': {'evidence': ['public.assessments', 'public.evidence']},
     'risks': {'conditions': ['public.conditions', 'public.valid_until']},
 }
@@ -167,6 +167,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         return inputs
     plan = portfolio['payload']
     allocation['portfolio'] = binding(portfolio)
+    allocation['conclusion'] = plan.get('conclusion')
     allocation['scenarios'] = _fields(plan, ('primary', 'alternatives'))
     allocation['interactions'] = plan.get('interactions', [])
     allocation['compensation'] = plan.get('compensation', {})
@@ -180,7 +181,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         payload = record['payload']
         policy, choice = payload['policy'], payload['result']
         member = _fields(policy, ('kind', 'budget', 'currency'))
-        member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'risk', 'runner_up_amount',
+        member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'case_basis', 'risk', 'runner_up_amount',
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
         comparison = choice.get('comparison_at_price') or {}

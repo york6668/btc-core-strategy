@@ -258,6 +258,8 @@ def render(document):
             parts.append(_item_label(name, item) + lead['quote'])
     for name, (title, items) in SECTIONS.items():
         parts.append('## ' + title)
+        if name == 'allocation' and not document['limited'] and document.get('portfolio_conclusion'):
+            parts.append(document['portfolio_conclusion']['text'])
         order = document['member_order'] if name == 'allocation' else items
         for item in order:
             paragraph = _item_label(name, item) + sections[name][item]

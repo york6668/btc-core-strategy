@@ -144,6 +144,11 @@ MARKET_RESULT = {
                    'fed_funds?}. For a one-step path, fed_funds={contract_month,effective_on,known_at,price,effr_pct}; '
                    'later prices may corroborate the baseline separately. Include reference={source,quote}, '
                    'with the observed datum in both the frozen source and asset basis. '
+                   'Form holding_case {state,horizon,observation:{source,quote},transmission,countercase} in applicable valuations. '
+                   'The assessment is the conclusion weighing the competing explanations at the current price. '
+                   'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
+                   'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
+                   'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
                    'Use reference=null when a product comparison cannot be established. Spot decisions cite valuations covering their products. Propose substantive changes to named independent '
@@ -154,9 +159,11 @@ PERSONAL_RESULT = {
     'description': 'MONTHLY supplies planned_date from policies, decision, amount, reason, risk and opportunity_cost. '
                    'CONTINUE at the full policy budget is the standing contribution. A lower amount requires material_risk, '
                    'comparisons including zero and the baseline, runner_up_amount, price_basis and comparison_at_price '
-                   '{holding_period,ranking_basis:{source,quote},switch_when,horizon?,cases?}; give the reason in the winning comparison. '
+                   '{holding_period,ranking_basis:{source,quote},switch_when,horizon?,cases?}. For an exception cite an IMPAIRED holding_case '
+                   'via source=valuation/<name>, quote=its full assessment. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
-                   'UNRESOLVED records the material missing evidence in gap and has no amount. '
+                   'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
+                   'Opportunities and the protective short cite case_basis {source,quote} for the underlying. Its economic direction is distinct from the quote used for sizing. '
                    'Price the independent opportunity within its monthly allowance. For a protective contract evaluate '
                    'one unit at the current price. Supply unit_assessment {basis:{source,quote},protection,rebound,carry,reassess_when} and direction_comparison {REDUCE,KEEP,INCREASE}. All conditions must depend only on public economic observations.',
 }
@@ -208,7 +215,7 @@ TRADING_FIELDS = {
                       'mechanism': THESIS_TEST, 'timing': THESIS_TEST, 'lesson': TEXT, 'evidence': OBJECTS},
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
     'portfolio_decision': (
-        {'expected_version': VERSION, 'market': OBJECT, 'primary': TEXT, 'alternatives': STRINGS,
+        {'expected_version': VERSION, 'market': OBJECT, 'conclusion': TEXT, 'primary': TEXT, 'alternatives': STRINGS,
          'interactions': {'type': 'array', 'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
          'member_reviews': {'type': 'object', 'additionalProperties': obj({
@@ -219,7 +226,7 @@ TRADING_FIELDS = {
          'compensation': {'type': 'object', 'additionalProperties': obj({'primary': TEXT, 'alternatives': STRINGS},
                             ['primary', 'alternatives'])},
          'decisions': {'type': 'array', 'items': obj(*PERSONAL_DECISION_FIELDS)}, 'reuse': OBJECT},
-        ['expected_version', 'market', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse'],
+        ['expected_version', 'market', 'conclusion', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse'],
     ),
     'review': ({'target': OBJECT, 'condition_id': TEXT, 'outcome': TEXT, 'explanation': TEXT, 'evidence': OBJECTS,
                 'impact': TEXT, 'next_review_at': TIME, 'notification': OBJECT, 'benchmark_comparison': OBJECT},

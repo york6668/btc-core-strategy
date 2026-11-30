@@ -134,6 +134,8 @@ def public_context(db, run):
     targets = archive.pop('review_targets', [])
     if current:
         valuations = current['payload']['result'].get('valuations', {})
+        if valuations and not any(v.get('holding_case') for v in valuations.values()):
+            review['holding_cases_to_assess'] = list(valuations)
         nav_review = [name for name, value in valuations.items() if decisions.needs_nav_review(name, value)]
         missing = [name for name, value in valuations.items()
                    if 'reference' not in value or not value.get('price_implication') or name in nav_review]
@@ -218,6 +220,10 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         raise ValueError('hourly reviews must be keyed by their stable cycle subjects')
     if independent and result is None and original and not current['payload']['result'].get('scenario_sources'):
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
+    if independent and result is None and current:
+        valuations = current['payload']['result'].get('valuations', {})
+        if valuations and not any(v.get('holding_case') for v in valuations.values()):
+            raise Conflict('form the investment-horizon cases from observed economics before reusing this market')
     if independent and result is None and current and decisions.legacy_valuation_names(current):
         raise Conflict('compare the legacy spot valuations against observed economic inputs before freezing this new run; '
                        'use reference=null for a comparison that remains unestablished')
@@ -383,6 +389,17 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     missing = before.keys() - selected.keys()
     if missing:
         return {**state, 'status': 'NEEDS_REVIEW', 'missing_market_inputs': sorted(missing)}
+    if not frozen_display and market_inputs is not None:
+        if policy['kind'] == 'MONTHLY':
+            new_risks = decisions.monthly_holding_risks(market_inputs, policy).keys() - before.keys()
+            if new_risks:
+                return {**state, 'status': 'NEEDS_REVIEW', 'new_holding_risks': sorted(new_risks)}
+        anchor = result.get('case_basis')
+        if anchor:
+            valuation = market_inputs.get(anchor['source'], {})
+            if (valuation.get('assessment') != anchor['quote']
+                    or valuation.get('holding_case', {}).get('state') != anchor['state']):
+                return {**state, 'status': 'NEEDS_REVIEW', 'reassess_holding_case': anchor['source']}
     standing = policy['kind'] == 'MONTHLY' and choice == 'CONTINUE' and result.get('amount') == policy['budget']
     if spot and not standing and not frozen_display and not decisions.covers_spot_policy(subject, policy, selected, choice=choice):
         return {**state, 'status': 'NEEDS_REVIEW', 'missing_valuation_binding': True}
@@ -433,7 +450,7 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
     return record
 
 
-def portfolio_decision(db, run, release, *, expected_version, market, primary, alternatives, interactions,
+def portfolio_decision(db, run, release, *, expected_version, market, conclusion, primary, alternatives, interactions,
                        decisions, reuse, compensation, member_reviews=None):
     from . import trading_decisions
 
@@ -445,7 +462,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, primary, a
     previous = trading_portfolio.current(db)
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
-    assessed = trading_portfolio.assessment(frozen, scope, primary, alternatives, interactions, compensation)
+    assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
     submitted = {proposal['subject']: proposal for proposal in decisions}
     if (len(submitted) != len(decisions) or submitted.keys() & reuse.keys()
             or submitted.keys() | reuse.keys() != scope.keys()):
@@ -464,7 +481,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, primary, a
             raise Conflict('an empty portfolio needs a confirmed end to its previously adopted scope')
     records = {}
     reviews = {} if member_reviews is None else member_reviews
-    trading_decisions.require_economic_reason([primary, alternatives, interactions, compensation, reviews])
+    trading_decisions.require_economic_reason([conclusion, primary, alternatives, interactions, compensation, reviews])
     input_reviews = {}
     market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
     for subject, ref in reuse.items():
@@ -1118,6 +1135,9 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     document['public_market'] = base['public_market'] if support else public_copy['market']
     if explanation:
         document['position_explanation'] = explanation
+    if support is None and portfolio and portfolio['payload'].get('conclusion'):
+        document['portfolio_conclusion'] = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion']}
+        body = trading_report.render(document)
     trading_decisions.require_economic_reason(document['modules']['allocation'])
     document['allocation_terms'] = terms
     document['allocation_method'] = trading_decisions.ALLOCATION_METHOD

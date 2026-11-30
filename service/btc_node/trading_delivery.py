@@ -146,7 +146,9 @@ def allocation_updates(db, base, portfolio, market):
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
         established_date = 'planned_date' in result and 'planned_date' not in prior
         retired_premise = trading_decisions.account_premise(before)
-        if not (changed or established_date or retired_premise):
+        first_case = (member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and result.get('case_basis')
+                      and base.get('allocation_method') != trading_decisions.ALLOCATION_METHOD)
+        if not (changed or established_date or retired_premise or first_case):
             continue
         after = result['reason'].split('。', 1)[0].strip()
         if after in before:

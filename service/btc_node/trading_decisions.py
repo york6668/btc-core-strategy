@@ -23,7 +23,7 @@ REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'MONTHLY_POLICY_AND_COMPENSATION_V1'
+ALLOCATION_METHOD = 'MONTHLY_POLICY_AND_COMPENSATION_V2'
 SHORT_DIRECTIONS = ('REDUCE', 'KEEP', 'INCREASE')
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
@@ -200,7 +200,7 @@ def assessment_gap(payload):
     result = payload['result']
     if account_premise(result):
         return 'execution_premise_to_retire'
-    if payload.get('subject') == POSITION_SUBJECT and not result.get('unit_assessment'):
+    if payload.get('subject') == POSITION_SUBJECT and result['decision'] != 'UNRESOLVED' and not result.get('unit_assessment'):
         return 'unit_contract_assessment_required'
     return None
 
@@ -341,6 +341,9 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         condition_ids = {condition['id'] for condition in judgement['conditions']}
         judgement['valuations'] = {_text(name, 'valuation subject'): _valuation(database, name, terms, condition_ids, evidence)
                                    for name, terms in valuations.items()}
+        if not any(v.get('holding_case') for v in judgement['valuations'].values()):
+            raise ValueError('form the holding-period investment cases before using the asset valuations for policy; '
+                             'record UNESTABLISHED where the original evidence cannot distinguish the explanations')
     return _save(Entities(database), kind='DECISION', object_id=_object_id(MARKET_PREFIX, subject), scope='PUBLIC',
                  payload={'subject': subject, 'result': judgement}, evidence=_evidence(evidence), run=run,
                  expected_version=expected_version, reason=judgement['conclusion'])
@@ -446,17 +449,14 @@ def _ranking_basis(database, selected, anchor, at):
     return {'source': name, 'quote': quote}
 
 
-def _monthly_reason(policy, choice, supplied):
-    """Adopt the selected alternative's rationale with monetary terms from that same decision."""
-    winner = next(item['reason'] for item in choice['comparisons'] if item['amount'] == choice['amount'])
-    if supplied is not None and _text(supplied, 'selected contribution rationale') != winner:
-        raise ValueError('give the investor rationale once in the selected comparisons item, including the trade-off '
-                         'and reversal. Omit a second monthly reason or supply the same text')
+def _monthly_reason(policy, choice, rationale):
     group = '／'.join(policy['inputs']['weights'])
     action = {'DEFER': '月内暂缓', 'SKIP': '结束本月计划', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
     unit = policy['currency']
     return (f"{choice['planned_date']} {group} 组{action}。建议 {choice['amount']} {unit}，"
-            f"定投基准 {policy['budget']} {unit}，次选 {choice['runner_up_amount']} {unit}。{winner}")
+            f"定投基准 {policy['budget']} {unit}，次选 {choice['runner_up_amount']} {unit}。"
+            + ' '.join(dict.fromkeys((choice['case_basis']['quote'], rationale,
+                                      choice['comparison_at_price']['switch_when']))))
 
 
 def _return_percent(value):
@@ -572,6 +572,8 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         if result.get('amount') is not None:
             raise ValueError('an unresolved major risk has no selected contribution')
         risk = _text(result.get('material_risk'), 'which material risk could reverse the scheduled allocation')
+        judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
+                                                states={'IMPAIRED', 'OPEN_RISK'})
         reason = _text(result.get('reason'), 'why the outstanding risk could change the scheduled amount')
         judgement.update(amount=None, material_risk=risk, reason=f"{target} {group} 组基准 {budget} {unit}，本期金额待复评。"
                          + ' '.join(dict.fromkeys((risk, reason, judgement['gap'], judgement['opportunity_cost']))))
@@ -602,12 +604,13 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     if supporting:
         judgement['supporting_price_bases'] = supporting
     comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
-    comparison['ranking_basis'] = _ranking_basis(database, selected, result['comparison_at_price'].get('ranking_basis'), run['known_at'])
+    anchor = result['comparison_at_price'].get('ranking_basis')
+    judgement['case_basis'] = _decision_case(selected, anchor, policy, states={'IMPAIRED'})
+    comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
     judgement['comparison_at_price'] = comparison
-    judgement['reason'] = _monthly_reason(policy, judgement, result.get('reason'))
-    for detail in (risk, judgement['opportunity_cost'], comparison['switch_when'], judgement.get('month_close_reason')):
-        if detail and detail not in judgement['reason']:
-            judgement['reason'] += ' ' + detail
+    rationale = _text(result.get('reason'), 'why the evidenced impairment warrants this departure from the '
+                      'standing contribution despite the strongest case for investing; use scenarios to test the cost')
+    judgement['reason'] = _monthly_reason(policy, judgement, rationale)
 
 
 def _monthly_window(policy, judgement, run):
@@ -690,7 +693,7 @@ def _quoted_observation(database, source, quote, *, valuation=False):
 
 
 def _valuation(database, name, terms, condition_ids, evidence):
-    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison'}
+    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison', 'holding_case'}
     if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
         raise ValueError('identify the factual value comparison for this product, or explicitly record reference=null')
     basis = _text(terms.get('basis'), 'the independent value comparison that supports this price judgement')
@@ -721,6 +724,28 @@ def _valuation(database, name, terms, condition_ids, evidence):
     item = {'assessment': _text(terms.get('assessment'), 'price attractiveness over the investment horizon'),
             'basis': basis, 'reference': reference,
             'evidence': sources, 'assets': sorted(set(a.strip() for a in assets))}
+    if 'holding_case' in terms:
+        case = terms['holding_case']
+        if not isinstance(case, dict) or set(case) != {'state', 'horizon', 'observation', 'transmission', 'countercase'}:
+            raise ValueError('holding_case needs state,horizon,observation,transmission,countercase')
+        state = case['state']
+        if state not in ('INTACT', 'IMPAIRED', 'OPEN_RISK', 'UNESTABLISHED'):
+            raise ValueError('assess the uncompensated economic risk over the investment horizon')
+        observation = case['observation']
+        if observation is not None:
+            if (not isinstance(observation, dict) or set(observation) != {'source', 'quote'}
+                    or not isinstance(observation['source'], dict) or observation['source'] not in evidence
+                    or observation['source'].get('type') not in {'BLOB', 'OBSERVATION'}):
+                raise ValueError('bind the directly observed fact to its original frozen public source')
+            quote = _text(observation['quote'], 'original observed fact supporting the holding case')
+            _quoted_observation(database, observation['source'], quote)
+            if observation['source'] not in sources:
+                sources.append(observation['source'])
+        elif state != 'UNESTABLISHED':
+            raise ValueError('a conditional payout or unobserved scenario cannot establish a holding-period mechanism')
+        item['holding_case'] = {'state': state, 'observation': observation,
+                                **{k: _text(case[k], 'economic holding case ' + k)
+                                   for k in ('horizon', 'transmission', 'countercase')}}
     if 'price_implication' in terms:
         item['price_implication'] = _text(terms['price_implication'], 'what this price requires and what remains at risk')
     if 'nav_comparison' in terms:
@@ -742,6 +767,37 @@ def product_valuations(result):
     """Expose a single judgement per product, including historical split-format assessments."""
     return {name: terms if 'assessment' in terms else {**terms, 'assessment': result['assessments'][name]}
             for name, terms in result.get('valuations', {}).items()}
+
+
+def _decision_case(selected, anchor, policy, *, states=None, subject=None):
+    """Use the public economic conclusion for the affected asset, formed before allocation."""
+    if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'} or not isinstance(anchor['source'], str):
+        raise ValueError('cite case_basis {source:"valuation/<name>",quote:<its full assessment>}')
+    name = anchor['source']
+    valuation = selected.get(name, {}) if name.startswith('valuation/') else {}
+    case = valuation.get('holding_case')
+    if not case or anchor['quote'] != valuation['assessment']:
+        raise ValueError('cite the complete adopted holding-period assessment for the relevant product; '
+                         'a price observation, simulated outcome or excerpt cannot rank the choices')
+    fields = policy.get('inputs', {})
+    assets = set(fields.get('weights', {}))
+    if policy['kind'] == 'OPPORTUNITY' and fields.get('asset'):
+        assets = {fields['asset']}
+    elif subject in {POSITION_SUBJECT, 'independent-opportunity'}:
+        assets = {'BTC'}
+    if assets and assets.isdisjoint(valuation['assets']):
+        raise ValueError('the economic reason must cover an asset in this policy')
+    if states and case['state'] not in states:
+        raise ValueError('the public holding-period judgement does not support this exception; use the scheduled '
+                         'contribution for ordinary volatility, or reassess a concrete material impairment upstream')
+    return {**anchor, 'state': case['state']}
+
+
+def monthly_holding_risks(inputs, policy):
+    weights = policy['inputs']['weights']
+    return {key: value for key, value in inputs.items()
+            if key.startswith('valuation/') and not set(weights).isdisjoint(value['assets'])
+            and value.get('holding_case', {}).get('state') in {'IMPAIRED', 'OPEN_RISK'}}
 
 
 def legacy_valuation_names(record):
@@ -793,7 +849,7 @@ def market_inputs(database, record, *, at, state=None):
                 checks[condition['id']] = (check, condition.get('review_ref'))
     for name, terms in valuations.items():
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
-                                             'value_zone', 'price_implication', 'nav_comparison') if key in terms}
+                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids']}
@@ -812,7 +868,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     choice = judgement['decision']
     if choice == 'NO_POSITION' or result.get('conditional_actions') is not None:
         raise ValueError('assess the contract from its current price and policy purpose')
-    if subject == POSITION_SUBJECT:
+    if subject == POSITION_SUBJECT and choice != 'UNRESOLVED':
         if choice not in {*SHORT_DIRECTIONS, 'EXIT', 'UNRESOLVED'}:
             raise ValueError('choose the economic direction of protective exposure')
         comparison = result.get('direction_comparison')
@@ -829,7 +885,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         assessed['basis'] = _ranking_basis(database, market_inputs, unit['basis'], at)
         judgement['unit_assessment'] = assessed
         selection = comparison[choice] if choice in SHORT_DIRECTIONS else judgement['reason']
-        judgement['reason'] = ' '.join(dict.fromkeys((selection, *(assessed[k] for k in fields))))
+        judgement['reason'] = ' '.join(dict.fromkeys((selection, judgement['case_basis']['quote'], assessed['reassess_when'])))
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
     if entry:
@@ -861,6 +917,9 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     choice = result.get('decision')
     standing = (kind == 'MONTHLY' and choice == 'CONTINUE'
                 and _decimal(result.get('amount'), 'contribution') == Decimal(policy['budget']))
+    if kind == 'MONTHLY':
+        risks = monthly_holding_risks(inputs, policy)
+        selected.update(risks)
     if not standing and kind in {'MONTHLY', 'OPPORTUNITY'} and not covers_spot_policy(
             subject, policy, selected, choice=choice):
         raise ValueError('cover the products and cite a supported price comparison when ranking monthly capital or adding exposure')
@@ -888,6 +947,11 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         raise ValueError('the personal decision cannot outlive its frozen market judgement')
     if choice == 'UNRESOLVED':
         judgement['gap'] = _text(result.get('gap'), 'missing evidence that could change the choice')
+    if standing and (risks or result.get('case_basis')):
+        judgement['case_basis'] = _decision_case(risks or selected, result.get('case_basis'), policy)
+    if kind in ('OPPORTUNITY', 'POSITION') and (choice != 'UNRESOLVED' or result.get('case_basis')):
+        states = {'INTACT', 'IMPAIRED', 'OPEN_RISK'} if choice not in {'WAIT', 'UNRESOLVED'} else None
+        judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy, states=states, subject=subject)
     if kind == 'MONTHLY' or (kind == 'OPPORTUNITY' and 'budget' in policy):
         budget = _decimal(policy.get('budget'), 'applicable budget')
         if budget <= 0:
@@ -901,6 +965,8 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
             if 'calendar' in policy:
                 judgement['month'] = _monthly_window(policy, judgement, run)
             _opportunity(judgement, policy, result, budget)
+            if judgement.get('case_basis') and judgement['case_basis']['quote'] not in judgement['reason']:
+                judgement['reason'] += ' ' + judgement['case_basis']['quote']
     if kind == 'OPPORTUNITY' and 'limit' in policy.get('inputs', {}):
         applied_policy['limit'] = policy['inputs']['limit']
     if kind == 'POSITION':

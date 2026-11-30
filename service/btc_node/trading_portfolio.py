@@ -175,7 +175,10 @@ def followup_context(db, portfolio):
     return context
 
 
-def assessment(market, scopes, primary, alternatives, interactions, compensation):
+def assessment(market, scopes, conclusion, primary, alternatives, interactions, compensation):
+    conclusion = decisions._text(conclusion, 'joint allocation conclusion and the economic trade-off behind it')
+    if conclusion in [primary, *alternatives]:
+        raise ValueError('decide how to combine the monthly plan and the overlays across the competing paths')
     if not primary.strip() or len(alternatives) != len(market['payload']['result']['alternatives']):
         raise ValueError('assess the primary scenario and each frozen alternative')
     if any(not effect.strip() for effect in alternatives):
@@ -201,7 +204,8 @@ def assessment(market, scopes, primary, alternatives, interactions, compensation
             raise ValueError('link each overlay to the monthly group to which it adds exposure or protection')
         if subject in linked_sources(interactions, sources):
             raise ValueError('compensation dependencies must be acyclic')
-    return {'allocation_method': decisions.ALLOCATION_METHOD, 'primary': primary, 'alternatives': alternatives,
+    return {'allocation_method': decisions.ALLOCATION_METHOD, 'conclusion': conclusion,
+            'primary': primary, 'alternatives': alternatives,
             'interactions': interactions, 'compensation': compensation}
 
 
@@ -209,7 +213,8 @@ def _selection(record):
     if record is None:
         return None
     payload = record['payload']
-    return (payload['policy']['basis'], _choice(record), payload['result'].get('material_risk'))
+    return (payload['policy']['basis'], _choice(record), payload['result'].get('material_risk'),
+            payload['result'].get('case_basis'))
 
 
 def _links(interactions):
