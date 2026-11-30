@@ -143,8 +143,7 @@ def build(db, run, release, assessed_at, public_seed, previous):
     scope, portfolio, records, pending, missing, sources = _portfolio_inputs(db, run, release, assessed_at)
     known_kinds = {s: {'kind': scope[s]['kind']} for s in missing if s in scope}
     order, terms = report_allocation(records, {'unavailable': missing}, {'allocation_terms': known_kinds}, {})
-    confirmations = trading_portfolio.arrangement_confirmations(db, portfolio)
-    times = report_judgement_times(market, records, portfolio, confirmations)
+    times = report_judgement_times(market, records, portfolio)
     market_end = market['payload']['result']['valid_until']
     expiries = {name + '.' + item: market_end for name, (_, items) in trading_report.SECTIONS.items() for item in items}
     for subject, record in records.items():
@@ -157,20 +156,20 @@ def build(db, run, release, assessed_at, public_seed, previous):
     if sources['market_status'] != 'CURRENT':
         pending.update(name + '.' + item for name, (_, items) in trading_report.SECTIONS.items() for item in items)
     allocation = {}
-    line = None
+    line = explanation = None
     for subject, record in records.items():
         path = 'allocation.' + subject
         if subject == trading_policy.POSITION_SUBJECT:
             try:
-                line = trading_delivery.position_line(record)
+                from .trading_report_inputs import position_explanation
+                explanation = position_explanation(record, None)
+                line = trading_delivery.explained_position(record, explanation)
             except Conflict:
+                explanation = None
                 line = '原 BTCUSDT 保护性空单：上一版没有可沿用的方向。'
                 pending.add(path)
         else:
             allocation[subject] = _choice_text(subject, record, scope)
-            if confirmations.get(subject):
-                facts = ' '.join(event['fact_ref']['quote'] for event in confirmations[subject])
-                allocation[subject] += ' 用户确认记录如下。' + facts
     cash_gap = False
     for subject in missing:
         policy = scope.get(subject)
@@ -205,10 +204,12 @@ def build(db, run, release, assessed_at, public_seed, previous):
     # This is an adopted source edition. Only a native receipt advances the destination baseline.
     seed.update(report_id=(previous or {}).get('report_id'), reviewed_at=times['allocation.cash'],
                 pending_review={p: assessed_at for p in pending}, allocation_terms=terms, valid_until=expiries,
-                basis=report_basis(db, run, market, records, copy['sources'], confirmations,
+                basis=report_basis(db, run, market, records, copy['sources'],
                                    portfolio['payload'].get('member_reviews') if portfolio else None),
                 public_market=copy['market'], market_sources=copy['sources'],
                 seed_sources=sources)
+    if explanation:
+        seed['position_explanation'] = explanation
     if public_seed is None:
         seed['risk_public_copy'] = copy['copy_id']
     if previous:

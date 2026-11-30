@@ -20,6 +20,7 @@ PERSONAL_PREFIX = 'trading/personal/'
 REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
+CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
 SHORT_DIRECTIONS = ('REDUCE', 'KEEP', 'INCREASE')
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
@@ -635,6 +636,11 @@ def market_inputs(database, record, *, at, state=None):
     return inputs
 
 
+def position_choice(result):
+    """Direction and rationale for the contract under evaluation."""
+    return result.get('conditional_actions', {}).get('PRESENT', result)
+
+
 def _directional_entry(policy):
     if policy.get('position_status') == 'ABSENT':
         return None
@@ -644,28 +650,32 @@ def _directional_entry(policy):
 def _position(judgement, applied_policy, policy, result, *, subject):
     held = policy.get('position_status')
     choice = judgement['decision']
+    if held is not None:
+        applied_policy['position_status'] = held
+    actions = result.get('conditional_actions')
+    entry = _directional_entry(policy)
+    allowed = POSITION_ACTIONS | {'UNRESOLVED'}
+    if subject == POSITION_SUBJECT:
+        if choice not in allowed | {'INCREASE'} or actions is not None:
+            raise ValueError('assess the current protective contract over the active policy scope with one market direction')
+        comparison = result.get('direction_comparison')
+        if not isinstance(comparison, dict) or comparison.keys() != set(SHORT_DIRECTIONS):
+            raise ValueError('compare reducing, retaining and increasing the protective short at the current contract price')
+        judgement['direction_comparison'] = {
+            action: _text(comparison[action], 'basis for ' + action) for action in SHORT_DIRECTIONS}
+        if choice in SHORT_DIRECTIONS:
+            judgement['reason'] = judgement['direction_comparison'][choice]
+        if entry:
+            applied_policy.update(analysis_mode=PRICE_BASELINE_DIRECTIONAL, entry_reference=entry)
+        else:
+            applied_policy['analysis_mode'] = CONTRACT_DIRECTIONAL
+        return
+    if choice == 'INCREASE' or 'direction_comparison' in result:
+        raise ValueError('this comparison applies to the original protective short')
     if choice == 'NO_POSITION' and held != 'ABSENT':
         raise ValueError('absence of a position needs confirmed facts')
     if held == 'ABSENT' and choice != 'NO_POSITION':
         raise ValueError('an absent position cannot supply current holding or protection')
-    if held is not None:
-        applied_policy['position_status'] = held
-
-    allowed = POSITION_ACTIONS | {'UNRESOLVED'}
-    if subject == POSITION_SUBJECT and held != 'ABSENT':
-        allowed.add('INCREASE')
-        if choice not in allowed:
-            raise ValueError('choose how to adjust the original protective short')
-        comparison = result.get('direction_comparison')
-        if not isinstance(comparison, dict) or comparison.keys() != set(SHORT_DIRECTIONS):
-            raise ValueError('compare reducing, retaining and increasing the original protective short')
-        judgement['direction_comparison'] = {
-            action: _text(comparison[action], 'basis for ' + action) for action in SHORT_DIRECTIONS}
-    elif choice == 'INCREASE' or 'direction_comparison' in result:
-        raise ValueError('this comparison applies to the original protective short while it may still exist')
-
-    actions = result.get('conditional_actions')
-    entry = _directional_entry(policy)
     if entry is not None:
         if choice not in allowed or actions is not None:
             raise ValueError('an entry price basis needs one scoped directional decision')
@@ -727,7 +737,8 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                  'risk': _text(result.get('risk'), 'principal risk'),
                  'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
                  **_horizon(result, run)}
-    if not ranked_monthly:
+    ranked_short = kind == 'POSITION' and subject == POSITION_SUBJECT and choice in SHORT_DIRECTIONS
+    if not (ranked_monthly or ranked_short):
         judgement['reason'] = _text(result.get('reason'), 'decisive reason')
     steps = result.get('plan_steps', {})
     if not isinstance(steps, dict) or steps.keys() - {c['id'] for c in judgement['conditions']}:
@@ -1084,6 +1095,10 @@ def decision_state(database, record, *, at, policy=None):
     if policy is not None and policy.get('kind') == 'POSITION':
         entry = _directional_entry(policy)
         expected_mode = PRICE_BASELINE_DIRECTIONAL if entry is not None else None
+        # Earlier unpriced decisions are still readable under their original account branches.
+        if (entry is None and payload['subject'] == POSITION_SUBJECT
+                and applied_policy.get('analysis_mode') == CONTRACT_DIRECTIONAL):
+            expected_mode = CONTRACT_DIRECTIONAL
         policy_changed |= (applied_policy.get('entry_reference') != entry
                            or applied_policy.get('analysis_mode') != expected_mode)
         if payload['subject'] == POSITION_SUBJECT and policy.get('position_status') != 'ABSENT':

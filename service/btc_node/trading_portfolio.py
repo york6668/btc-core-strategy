@@ -292,11 +292,8 @@ def apply_followups(db, compared, reviews, records, previous, files, run):
             row['arrangement_feedback'] = current_followup['record']
             row['user_adoption'] = current_followup['adoption']
             row['actual_execution'] = current_followup['execution']
-        if same and row.get('actual_execution') == 'EXECUTED':
-            result = records[subject]['payload']['result']
-            active = result.get('conditional_actions', {}).get('PRESENT', result)['decision']
-            if active in ('REDUCE', 'INCREASE', 'EXIT', 'PARTICIPATE', 'CONTINUE'):
-                raise Conflict('a completed action cannot be issued again as a pending step of the same arrangement')
+        # Execution eligibility is checked when a plan step is triggered. The same
+        # economic recommendation can still be valid after any earlier fill.
 
         cited = review.get('prior_retrospective')
         if cited is not None:
@@ -316,18 +313,16 @@ def apply_followups(db, compared, reviews, records, previous, files, run):
                 cited['applicability'], 'why the prior experience applies or differs now')}
 
 
-def arrangement_confirmations(db, portfolio):
-    """User statements tied to the tranche currently described by each report item."""
-    result = {}
-    for subject, row in (portfolio or {}).get('payload', {}).get('member_reviews', {}).items():
-        ref = row.get('arrangement_feedback')
-        if ref:
-            review = Entities(db).get('REVIEW', ref['object_id'], version=ref['version'])
-            if not review or decisions.binding(review) != ref or review['payload']['target'] != row['arrangement']:
-                raise Conflict('the user confirmation belongs to a different arrangement')
-            if review['payload']['confirmations']:
-                result[subject] = review['payload']['confirmations']
-    return result
+def decision_context(portfolio):
+    """Project the economic comparison; execution records remain available in followup_context."""
+    if not portfolio:
+        return portfolio
+    plan = portfolio['payload']
+    fields = ('previous', 'previous_choice', 'current_choice', 'adoption', 'relation', 'reason',
+              'input_review', 'arrangement')
+    reviews = {subject: {k: row[k] for k in fields if k in row}
+               for subject, row in plan.get('member_reviews', {}).items()}
+    return {**portfolio, 'payload': {**plan, 'member_reviews': reviews}}
 
 
 def followup_context(db, portfolio):

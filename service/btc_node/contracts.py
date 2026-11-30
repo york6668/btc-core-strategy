@@ -156,7 +156,8 @@ MARKET_RESULT = {
 }
 PERSONAL_RESULT = {
     **DECISION_RESULT,
-    'description': DECISION_RESULT['description'] + ' Monthly baskets compare zero, the budget and feasible tranches. '
+    'description': DECISION_RESULT['description'] + ' Rank each choice from current market evidence and the investment purpose. '
+                   'Prior fills do not select the direction or contribution. Monthly baskets compare zero, the budget and feasible tranches. '
                    'Give runner_up_amount. In comparisons[{amount,reason}] the selected amount owns the investor rationale: '
                    'which public fact distinguishes the paths, why the chosen exposure fits the capital, what it forgoes and '
                    'what would reverse it. Include the next opportunity for DEFER or why forgo it for SKIP. '
@@ -171,8 +172,10 @@ PERSONAL_RESULT = {
                    'DEFER selects zero with a review later in the same month. SKIP closes the month and needs month_close_reason, '
                    'the reader-facing reason to forgo the remaining investable windows even after a possible improvement. '
                    'Only actionable contingencies have plan_steps[condition_id] '
-                   '{outcome: SUPPORTED or REFUTED, action}; other conditions are for reassessment. For an existing-position short that may still be open, '
-                   'compare the marginal downside protection, rebound cost and carry of REDUCE, KEEP and INCREASE in direction_comparison.',
+                   '{outcome: SUPPORTED or REFUTED, action}; other conditions are for reassessment. While the protective contract is in the analysis scope, '
+                   'evaluate the trend and current contract price against downside protection, rebound cost and carry for '
+                   'REDUCE, KEEP and INCREASE. The winning direction_comparison entry supplies the adopted reason. '
+                   'State the decisive market evidence and what would change the direction.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,
@@ -191,7 +194,8 @@ TRADING_FIELDS = {
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['key'])}, []),
     'personal_ready': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
-    'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT}, []),
+    'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
     'seed_policy': ({}, []),
     'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':VERSION,
                 'active':{'type':'boolean'}}, ['subject','kind','fields','refs','expected_version']),

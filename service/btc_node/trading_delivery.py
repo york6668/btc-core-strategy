@@ -202,51 +202,35 @@ def _message_text(value):
 
 
 def position_action(record):
-    result = record['payload']['result']
-    return result.get('conditional_actions', {}).get('PRESENT', result)['decision']
+    return trading_decisions.position_choice(record['payload']['result'])['decision']
 
 
 def position_transition(record, previous):
-    """Describe the disposition of the last displayed adjustment, using its own execution facts."""
     if not previous or previous.get('position_pending_review'):
         return None
-    before, after = previous.get('action'), position_action(record)
-    adjustments = {'REDUCE': '减持', 'INCREASE': '增持', 'EXIT': '平仓'}
-    if before == after or after not in (*adjustments, 'KEEP'):
+    before = previous.get('action')
+    if before == position_action(record):
         return None
-    if before == 'KEEP':
-        return '上轮安排为维持规模'
-    if before not in adjustments:
-        return None
-    prior = '上轮' + adjustments[before] + '建议'
-    execution = previous.get('execution')
-    if execution == 'EXECUTED':
-        return prior + '已执行'
-    if execution == 'PARTIALLY_EXECUTED':
-        return prior + '已部分执行，撤回其余未执行部分'
-    if execution == 'NOT_EXECUTED':
-        return prior + '已确认未执行，本轮撤回'
-    if previous.get('user_adoption') == 'DECLINED':
-        return prior + '已明确未采纳'
-    if before == 'REDUCE' and after == 'KEEP':
-        return '若已按上轮建议减持就保留余仓，尚未执行的减持安排撤回'
-    return '若上轮' + adjustments[before] + '尚未执行完，本轮撤回未执行部分'
+    labels = {'REDUCE': '减持', 'KEEP': '维持规模', 'INCREASE': '增持', 'EXIT': '平仓'}
+    return '上次建议' + labels[before] if before in labels else None
 
 
-def position_line(record, reason=None, *, transition=None):
+def position_line(record, reason=None, *, transition=None, legacy=False):
     payload = record['payload']
     choice = position_action(record)
-    labels = {'REDUCE': '建议减持空单', 'KEEP': '建议不变（维持现有空单规模）', 'INCREASE': '建议增持空单',
-              'EXIT': '建议平掉剩余空单', 'NO_POSITION': '原单已平', 'UNRESOLVED': '调整方向待定'}
+    labels = {'REDUCE': '建议减持空单', 'KEEP': '建议维持空头保护规模', 'INCREASE': '建议增持空单',
+              'EXIT': '建议平掉空单', 'NO_POSITION': '原单已平', 'UNRESOLVED': '调整方向待定'}
+    if legacy:
+        labels.update(KEEP='建议不变（维持现有空单规模）', EXIT='建议平掉剩余空单')
     if choice not in labels:
         raise Conflict('reassess the original short before displaying its direction')
     policy = payload.get('policy', {})
     conditional = ('PRESENT' in payload['result'].get('conditional_actions', {}) or
                    (policy.get('position_status') == 'UNKNOWN' and policy.get('entry_reference') is not None))
-    premise = '（若原单仍在）' if conditional else ''
+    premise = '（若原单仍在）' if legacy and conditional else ''
     label = labels[choice]
     if transition:
-        action = '维持现有空单规模' if choice == 'KEEP' else label
+        action = '维持现有空单规模' if legacy and choice == 'KEEP' else label
         label = action + '，' + transition
     line = '原 BTCUSDT 保护性空单' + premise + '：' + label + '。'
     return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()
@@ -257,7 +241,7 @@ def explained_position(record, explanation):
     if not explanation:
         return position_line(record)
     text = ' '.join(explanation[key] for key in ('reason', 'comparison') if key in explanation)
-    return position_line(record, text, transition=explanation.get('transition'))
+    return position_line(record, text, transition=explanation.get('transition'), legacy='market' not in explanation)
 
 
 def _request_body(body):
