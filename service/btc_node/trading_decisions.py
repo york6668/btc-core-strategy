@@ -507,7 +507,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         end = utc(_text(result.get('defer_until'), 'deadline of this scheduled risk exception'))
         local_end = end.astimezone(ZoneInfo(policy['calendar'])).date()
         prior = (previous or {}).get('payload', {}).get('result', {})
-        if (end <= utc(run['known_at']) or local_end.isoformat()[:7] != target[:7]
+        if (end <= utc(run['known_at']) or local_end.isoformat() < target or local_end.isoformat()[:7] != target[:7]
                 or not any(millis(run['known_at']) < millis(c['review_at']) <= millis(end) for c in judgement['conditions'])
                 or (prior.get('planned_date') == target and prior.get('defer_until')
                     and utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() > target

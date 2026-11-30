@@ -287,8 +287,8 @@ def _public_changes(db, records, at):
     for row in rows:
         item = grouped.setdefault(members[row['entity_key']], {'requirements': [], 'causes': {}})
         item['requirements'].append(row['requirement_key'])
-        item['causes'][row['object_id']] = {'object_id': row['object_id'], 'kind': row['kind'],
-                                           'version': row['cause_version'], 'digest': row['digest']}
+        item['causes'][(row['object_id'], row['cause_version'])] = {
+            'object_id': row['object_id'], 'kind': row['kind'], 'version': row['cause_version'], 'digest': row['digest']}
     return grouped
 
 

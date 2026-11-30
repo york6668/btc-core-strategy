@@ -359,7 +359,7 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         if ('conditional_actions' in result or result['decision'] == 'NO_POSITION'
                 or (winner is not None and winner != active['reason'])):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_current_price_direction': True}
-    if not frozen_display and result.get('material_risk'):
+    if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
         if not {'runner_up_amount', 'price_basis', 'comparison_at_price'} <= result.keys():
             return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
         if 'holding_period' not in (result['comparison_at_price'] or {}):
@@ -395,7 +395,7 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if (not frozen_display and policy['kind'] == 'MONTHLY' and rate and 'rate_expectation' not in before
             and set(policy.get('inputs', {}).get('weights', ())).intersection(rate['assets'])):
         return {**state, 'status': 'NEEDS_REVIEW', 'new_market_input': 'rate_expectation'}
-    if not frozen_display and result.get('material_risk'):
+    if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
         try:
             decisions.monthly_price_bases(selected, payload['result'])
         except ValueError as error:
