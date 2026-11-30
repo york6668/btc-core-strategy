@@ -122,6 +122,11 @@ def _check_report_base(db, destination, expected):
         raise Conflict('a different complete edition was displayed; rebase the changes before dispatch')
 
 
+def economic_edition(base):
+    return (base and base.get('seeded') and base.get('allocation_method') == trading_decisions.ALLOCATION_METHOD
+            and not trading_decisions.account_premise(trading_report.displayed_modules(base)['allocation']))
+
+
 def allocation_updates(db, base, portfolio, market):
     if (not base or not portfolio or portfolio['payload']['market'] != market
             or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
@@ -135,16 +140,19 @@ def allocation_updates(db, base, portfolio, market):
         if not prior or not before:
             continue
         member = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if trading_decisions.assessment_gap(member['payload']):
+            continue
         result = member['payload']['result']
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
         established_date = 'planned_date' in result and 'planned_date' not in prior
-        if not (changed or established_date):
+        retired_premise = trading_decisions.account_premise(before)
+        if not (changed or established_date or retired_premise):
             continue
         after = result['reason'].split('。', 1)[0].strip()
         if after in before:
             after = result['reason']
         if after and after not in before:
-            changes.append({'member': ref, 'change': {'impact': 'PLAN', 'base_report_id': base['report_id'],
+            changes.append({'member': ref, 'change': {'impact': 'RISK' if retired_premise else 'PLAN', 'base_report_id': base['report_id'],
                             'path': 'allocation.' + subject, 'before': before, 'after': after}})
     return changes
 

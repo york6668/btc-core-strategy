@@ -158,7 +158,7 @@ PERSONAL_RESULT = {
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'UNRESOLVED records the material missing evidence in gap and has no amount. '
                    'Price the independent opportunity within its monthly allowance. For a protective contract evaluate '
-                   'unit downside protection, rebound loss and funding at the current price; direction_comparison has REDUCE, KEEP, INCREASE.',
+                   'one unit at the current price. Supply unit_assessment {basis:{source,quote},protection,rebound,carry,reassess_when} and direction_comparison {REDUCE,KEEP,INCREASE}. All conditions must depend only on public economic observations.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,

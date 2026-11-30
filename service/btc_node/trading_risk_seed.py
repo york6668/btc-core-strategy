@@ -118,7 +118,7 @@ def _portfolio_inputs(db, run, release, assessed_at):
         member = objects.get(ref['kind'], ref['object_id'], version=ref['version'])
         if not member or trading_decisions.binding(member) != ref or member['known_ms'] > millis(assessed_at):
             raise SeedPending('PORTFOLIO_MEMBER_SOURCE_REQUIRED')
-        if member['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD:
+        if trading_decisions.assessment_gap(member['payload']):
             continue
         records[subject] = member
         current = objects.get(ref['kind'], ref['object_id'])

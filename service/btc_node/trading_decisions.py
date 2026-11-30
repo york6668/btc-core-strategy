@@ -5,6 +5,8 @@ the applicable policy and evidence. This module owns decision applicability.
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from calendar import monthrange
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -164,9 +166,48 @@ def _bound_record(objects, reference, *, current=False):
     return record
 
 
+# These refer to the investor's execution, as distinct from publicly observed order flow.
+_ACCOUNT_PREMISE = re.compile(
+    r'(?:原(?:有)?(?:空单|仓位|持仓|单)|该笔空单)(?:若|如|如果|是否|尚|仍|还)*(?:在仓|仍在|还在|持有|已平|存在)'
+    r'|(?:若|如|如果|假如|假设|倘若)[^，。；\n]{0,8}(?:原单|原空单|原仓|该笔仓位)(?:尚|仍|还|已|未|在)'
+    r'|(?:若|如|如果|是否|你|您|用户|首批|第一批|上批|上一笔|首笔|前一批|前次|上次建议)(?:你|您|已|未|尚未|已经|仍未|仅|部分|全部|完全|经|做了|曾|还没|尚无){1,5}'
+    r'(?:执行|采纳|操作|回补|成交|买入|卖出|下单|平仓|减仓|减持|加仓|做|买|卖)'
+    r'|(?:若|如果|假设|倘若|如)(?:你|您|用户|当前|目前|原本|仍然|仍|还|尚)*(?:有仓|无仓|空仓|持有该合约|持有原单)'
+    r'|是否(?:已经|已|部分|全部)?(?:执行|采纳|回补|买入|卖出|成交|平仓)|(?:已执行|未执行|部分执行)(?:者|的用户|的话|则|时)'
+    r'|(?:实际(?:在仓|仓位|持仓)|(?:确认|核实)(?:您的|你的|实际|当前)?(?:余仓|剩余仓位|剩余张数)|(?:您的|你的|用户的)(?:执行情况|成交情况))'
+    r"|\b(?:if|unless|assuming|whether)\s+(?:(?:you|the investor)\s+(?:have\s+|had\s+|already\s+|not\s+|partially\s+)*(?:bought|sold|filled|executed|covered|accepted|declined|still hold)"
+    r"|(?:the |your |original |first |prior |short |hedge |position |tranche |order |is |was |remains |has |been |not |already |partially |still )+(?:open|closed|held|filled|covered|executed))\b",
+    re.IGNORECASE)
+
+
+def account_premise(value):
+    if isinstance(value, str):
+        return bool(_ACCOUNT_PREMISE.search(unicodedata.normalize('NFKC', value)))
+    if isinstance(value, dict):
+        return any(account_premise(v) for k, v in value.items() if k not in {'source', 'target', 'quote', 'id'})
+    return isinstance(value, (list, tuple)) and any(account_premise(v) for v in value)
+
+
+def require_economic_reason(value):
+    if account_premise(value):
+        raise ValueError('base the recommendation and every review condition on policy and public market economics; '
+                         'remove premises about whether any investor held, accepted, filled or covered an order')
+
+
+def assessment_gap(payload):
+    if payload.get('allocation_method') != ALLOCATION_METHOD:
+        return 'new_policy_assessment'
+    result = payload['result']
+    if account_premise(result):
+        return 'execution_premise_to_retire'
+    if payload.get('subject') == POSITION_SUBJECT and not result.get('unit_assessment'):
+        return 'unit_contract_assessment_required'
+    return None
+
+
 def _plan_period(payload):
     result = payload['result']
-    return payload.get('allocation_method'), result.get('planned_date', result.get('month'))
+    return payload.get('allocation_method'), assessment_gap(payload), result.get('planned_date', result.get('month'))
 
 
 def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_version, reason):
@@ -174,6 +215,14 @@ def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_v
     version = previous['version'] if previous else 0
     if type(expected_version) is not int or expected_version != version:
         raise Conflict('the affected trading decision changed before submission')
+    if kind == 'PLAN':
+        for condition in payload['result']['conditions']:
+            predecessor = condition.get('predecessor')
+            if predecessor:
+                origin = _bound_record(objects, predecessor['target'])
+                if (origin['kind'] != kind or origin['object_id'] != object_id
+                        or _plan_period(origin['payload']) != _plan_period(payload)):
+                    raise Conflict('start a fresh market condition for this policy period; a retired decision cannot govern it')
     if kind != 'REVIEW' and (kind != 'PLAN' or not previous
                              or _plan_period(previous['payload']) == _plan_period(payload)):
         prior = previous['payload'] if previous else {}
@@ -466,13 +515,16 @@ def _next_month(day):
     return date(year, month, 1)
 
 
-def contribution_schedule(policy, at, previous=None):
+def contribution_schedule(policy, at, previous=None, *, run_ref=None):
     zone = ZoneInfo(policy['calendar'])
     today = utc(at).astimezone(zone).date()
     day = policy['day_of_month']
     anchor = today.replace(day=min(day, monthrange(today.year, today.month)[1]))
     payload = (previous or {}).get('payload', {})
     prior = payload.get('result', {})
+    if (run_ref is not None and previous and previous.get('source_ref') == run_ref
+            and prior.get('settled_deferral') and prior.get('planned_date') == anchor.isoformat()):
+        return {'planned_date': prior['planned_date']}
     until = None
     if prior.get('decision') == 'DEFER' and previous.get('known_ms', 0) <= millis(at):
         if prior.get('planned_date') == anchor.isoformat():
@@ -499,7 +551,7 @@ def planned_date(policy, at, previous=None):
 
 
 def scheduled_contribution(database, result, judgement, policy, selected, run, previous):
-    schedule = contribution_schedule(policy, run['known_at'], previous)
+    schedule = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])
     target = schedule['planned_date']
     if result.get('planned_date') != target:
         raise Conflict('assess the contribution for the policy date ' + target)
@@ -756,7 +808,7 @@ def position_choice(result):
     return result.get('conditional_actions', {}).get('PRESENT', result)
 
 
-def _position(judgement, applied_policy, policy, result, *, subject):
+def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at):
     choice = judgement['decision']
     if choice == 'NO_POSITION' or result.get('conditional_actions') is not None:
         raise ValueError('assess the contract from its current price and policy purpose')
@@ -768,8 +820,16 @@ def _position(judgement, applied_policy, policy, result, *, subject):
             raise ValueError('compare reducing, retaining and increasing protection at the current contract price')
         judgement['direction_comparison'] = {
             action: _text(comparison[action], 'basis for ' + action) for action in SHORT_DIRECTIONS}
-        if choice in SHORT_DIRECTIONS:
-            judgement['reason'] = judgement['direction_comparison'][choice]
+        unit = result.get('unit_assessment')
+        fields = ('protection', 'rebound', 'carry', 'reassess_when')
+        if not isinstance(unit, dict) or set(unit) != {'basis', *fields}:
+            raise ValueError('provide unit_assessment with a frozen market basis, unit protection, rebound loss, '
+                             'carry and an observable market reassessment condition')
+        assessed = {k: _text(unit[k], 'unit contract ' + k) for k in fields}
+        assessed['basis'] = _ranking_basis(database, market_inputs, unit['basis'], at)
+        judgement['unit_assessment'] = assessed
+        selection = comparison[choice] if choice in SHORT_DIRECTIONS else judgement['reason']
+        judgement['reason'] = ' '.join(dict.fromkeys((selection, *(assessed[k] for k in fields))))
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
     if entry:
@@ -778,6 +838,7 @@ def _position(judgement, applied_policy, policy, result, *, subject):
 
 def adopt_personal(database, *, subject, expected_version, market, policy, result, evidence, run,
                    market_refs=('conclusion',)):
+    require_economic_reason(result)
     objects = Entities(database)
     public = _bound_record(objects, market, current=True)
     if public['kind'] != 'DECISION' or public['scope'] != 'PUBLIC':
@@ -843,7 +904,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     if kind == 'OPPORTUNITY' and 'limit' in policy.get('inputs', {}):
         applied_policy['limit'] = policy['inputs']['limit']
     if kind == 'POSITION':
-        _position(judgement, applied_policy, policy, result, subject=subject)
+        _position(database, judgement, applied_policy, policy, result, subject=subject, market_inputs=selected, at=run['known_at'])
         if result.get('value_zone') is not None:
             held_action = judgement.get('conditional_actions', {}).get('PRESENT', judgement)
             if held_action['decision'] != 'REDUCE':

@@ -200,7 +200,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         if subject == POSITION_SUBJECT:
             member.update(direction=position_line, decision_paragraph=position_choice(choice)['reason'],
                           previous_display=_fields(previous_position or {}, ('report_id', 'decision', 'action', 'value_zone')))
-            member.update(_fields(choice, ('direction_comparison',)))
+            member.update(_fields(choice, ('direction_comparison', 'unit_assessment')))
         allocation['members'][subject] = member
         if policy['kind'] == 'MONTHLY':
             allocation['cash_sources'].append(subject)

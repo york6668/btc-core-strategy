@@ -313,7 +313,7 @@ def personal_context(db, run, release):
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     for subject, policy in scope.items():
         if policy['kind'] == 'MONTHLY':
-            schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject])
+            schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject], run_ref=run['ref'])
             policy.update(schedule)
             if schedule.get('deferred_until'):
                 policy['deferral_source'] = reference(records[subject])
@@ -330,7 +330,7 @@ def personal_context(db, run, release):
     pending = trading_portfolio.public_review_inputs(db, records, run['known_at'])
     for subject, changes in pending.items():
         review[subject]['public_changes'] = changes
-    visible = {s: (r if not r or r['payload'].get('allocation_method') == decisions.ALLOCATION_METHOD else reference(r))
+    visible = {s: (r if not r or not decisions.assessment_gap(r['payload']) else reference(r))
                for s, r in records.items()}
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
@@ -343,8 +343,9 @@ def personal_context(db, run, release):
 
 def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=None, frozen_display=False):
     from . import trading_decisions as decisions
-    if record and record['payload'].get('allocation_method') != decisions.ALLOCATION_METHOD:
-        return {'status': 'NEEDS_REVIEW', 'conditions': [], 'new_policy_assessment': True}
+    gap = decisions.assessment_gap(record['payload']) if record else None
+    if gap:
+        return {'status': 'NEEDS_REVIEW', 'conditions': [], gap: True}
     if record and policy['kind'] == 'MONTHLY' and not frozen_display:
         target = decisions.planned_date(policy, run['known_at'], record)
         result = record['payload']['result']
@@ -357,10 +358,7 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     payload = record['payload']
     result = payload['result']
     if not frozen_display and payload['subject'] == trading_policy.POSITION_SUBJECT:
-        active = decisions.position_choice(result)
-        winner = result.get('direction_comparison', {}).get(active['decision'])
-        if ('conditional_actions' in result or result['decision'] == 'NO_POSITION'
-                or (winner is not None and winner != active['reason'])):
+        if 'conditional_actions' in result or result['decision'] == 'NO_POSITION':
             return {**state, 'status': 'NEEDS_REVIEW', 'review_current_price_direction': True}
     if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
         if not {'runner_up_amount', 'price_basis', 'comparison_at_price'} <= result.keys():
@@ -466,6 +464,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, primary, a
             raise Conflict('an empty portfolio needs a confirmed end to its previously adopted scope')
     records = {}
     reviews = {} if member_reviews is None else member_reviews
+    trading_decisions.require_economic_reason([primary, alternatives, interactions, compensation, reviews])
     input_reviews = {}
     market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
     for subject, ref in reuse.items():
@@ -576,9 +575,11 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
     record = decisions._bound_record(Entities(db), target)
     if record['scope'] == 'PERSONAL':
         frozen_market(db, run)
+        if not decisions.assessment_gap(record['payload']):
+            decisions.require_economic_reason(explanation)
     if notification is not None:
         change = notification.get('change') if isinstance(notification, dict) else None
-        if (record['scope'] != 'PERSONAL' or record['payload'].get('allocation_method') != decisions.ALLOCATION_METHOD
+        if (record['scope'] != 'PERSONAL' or decisions.assessment_gap(record['payload'])
                 or outcome == 'UNKNOWN' or not isinstance(change, dict) or change.get('impact') not in {'PLAN', 'RISK', 'VALUE'}):
             raise ValueError('notify a verified economic change on a current policy recommendation')
     checked = decisions.record_review(db, target=target, condition_id=condition_id, outcome=outcome,
@@ -998,7 +999,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         if original_risk and (support['valid_until'] != original_risk['valid_until']
                               or changes['risks']['conditions'] != original_risk['text']):
             raise Conflict('recover the original unreported public risk with its wording and expiry')
-    if support and not (base and base.get('seeded') and base.get('allocation_method') == trading_decisions.ALLOCATION_METHOD):
+    if support and not delivery.economic_edition(base):
         base = trading_risk_seed.build(db, run, release, assessed_at, public_seed, base)
         seed_sources = base['seed_sources']
         risk_public_copy = base.get('risk_public_copy')
@@ -1117,6 +1118,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     document['public_market'] = base['public_market'] if support else public_copy['market']
     if explanation:
         document['position_explanation'] = explanation
+    trading_decisions.require_economic_reason(document['modules']['allocation'])
     document['allocation_terms'] = terms
     document['allocation_method'] = trading_decisions.ALLOCATION_METHOD
     if (base or {}).get('_excerpted_items'):
@@ -1178,7 +1180,6 @@ def feedback(db, run, release, action, params):
         if params.get('public_writing_inputs'):
             if set(params) != {'public_writing_inputs'}:
                 raise ValueError('request public author inputs separately')
-            from . import trading_decisions
             snapshot = material(db, run)
             market = trading_decisions.current_market(db, MARKET)
             base = delivery.report_base(db, target)
@@ -1189,8 +1190,7 @@ def feedback(db, run, release, action, params):
                 raise ValueError('request public risk seed inputs separately')
             material(db, run)
             base = delivery.report_base(db, target)
-            needed = not (base and base.get('seeded') and base.get('public_market')
-                          and base.get('allocation_method') == trading_decisions.ALLOCATION_METHOD)
+            needed = not (delivery.economic_edition(base) and base.get('public_market'))
             return {'base_report_id': base['report_id'] if base else None, 'needs_public_seed': bool(needed),
                     'public': trading_risk_seed.public_source(db, base) if needed else None,
                     'pending_public_risks': delivery.pending_public_risks(db, target),
@@ -1220,7 +1220,7 @@ def feedback(db, run, release, action, params):
                 objects = Entities(db)
                 for subject, ref in portfolio['payload']['decisions'].items():
                     record = objects.get(ref['kind'], ref['object_id'])
-                    if record and reference(record) == ref:
+                    if record and reference(record) == ref and not trading_decisions.assessment_gap(record['payload']):
                         records[subject] = record
             position = records.get(trading_policy.POSITION_SUBJECT)
             prior = direction = None
@@ -1477,7 +1477,9 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence):
         correction = delivery.missing_monthly_comparison(db, base, joint, snapshot['market_binding'])
         outcomes = delivery.allocation_updates(db, base, joint, snapshot['market_binding'])
         if outcomes:
-            reason = '本期正式配置相对上次实收的计划日期、金额或保护方向已经改变。'
+            reason = ('已按当前市场证据重新评价受影响的建议及其适用条件。'
+                      if any(item['change']['impact'] == 'RISK' for item in outcomes)
+                      else '本期正式配置相对上次实收的计划日期、金额或保护方向已经改变。')
             for item in outcomes:
                 ref = item['member']
                 member = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])

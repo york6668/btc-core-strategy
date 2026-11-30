@@ -60,6 +60,8 @@
 
    锁定两组建议后，按同一主情景与竞争情景比较原方案和加入补偿后的增量。额外 BTC 采用自然月内独立的一次机会额度，比较净折价、集中风险及等待成本；条件改变时重估同一机会。机会采用 PARTICIPATE 时提供 amount 和有依据的 value_zone，等待采用 WAIT、amount:0。保护合约用本轮同产品价格、趋势、每单位下行保护、反弹损失、基差与资金费收支比较 REDUCE、KEEP、INCREASE，在 direction_comparison 的胜出项写入现价结论与改判依据。完全退出可选 EXIT。已单独确认的开仓参考用顶层 entry_reference 绑定政策返回的 revision。选择减保护时说明现价值得减还是应等新条件，足以确定上下沿时才列 value_zone。
 
+   对保护合约按 1 BTC 名义分析。result.unit_assessment 的 basis {source,quote} 引用当前 market_refs 中的原始公开研判，protection 给下跌路径的剩余保护，rebound 给反弹损失，carry 给资金费与交易成本或其具体缺口，reassess_when 给能改变方向的市场观察。direction_comparison 分别裁决减持、维持与增持。成稿使用本轮胜出理由和这些单位经济量。新建议的条件只指向当期可观察的价格、需求或成本。review 标出 execution_premise_to_retire 或 unit_contract_assessment_required 时，丢弃对应旧理由及条件链，用本期市场证据重新定价；其它仍适用成员按原决定继续。需要追溯一个有效经济条件时，predecessor 引本期上次有效成员与该条件；重提成员时勿复制旧版条件已有的更早来源作为本次来源。
+
    一次提交 `trading.portfolio_decision {expected_version,market,primary,alternatives,interactions,compensation,decisions,reuse,member_reviews}`。版本取 personal.portfolio.version，初次为 0。每个新增成员给 subject、expected_version、policy_basis、market_refs、result、evidence；市场引用选实际依赖的冻结字段，result 提供 risk、opportunity_cost、valid_until 与可观察的 conditions。interactions 中用 {subject,depends_on,reason} 将每个补偿成员连到受影响的月度组。compensation 以补偿成员为键，给 {primary,alternatives} 说明在对应市场路径下相对仅用基准方案的得失，替代路径顺序与冻结市场一致。保留现金和共同风险各计一次。
 
    成员相同可用 reuse 引用已确认的版本。市场依据改变但建议仍成立，member_reviews[subject] 用 relation:CONTINUE、reason 和服务返回的 review_basis 说明原因。新建议用 NEW，改额或换向用 REVISE，仅适用价格改变用 REPRICE。有 review[subject].public_changes 时，阅读其中按公开来源归并的变化，把其 basis 作为 public_review_basis 放入同一成员复评，以 reason 说明哪些风险延续或为何已失效。首次切换的旧经济问题在这里重评，原有操作条件终止。
