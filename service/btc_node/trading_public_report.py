@@ -212,7 +212,7 @@ def context(db, target, market, base, *, run, snapshot):
     legacy = _legacy_review(db, target, base)
     previous = staged or legacy
     sections = previous['sections'] if previous else (_original_sections(base) if approved else None)
-    return {'market': public_inputs(market), 'thesis_sources': _thesis_sources(db, market),
+    return {'market': public_inputs(market), 'thesis_sources': trading_theses.field_sources(db, market, stamp()),
             'base_report_id': (base or {}).get('report_id'),
             'previous_public': sections, 'previous_copy_id': staged['copy_id'] if staged else None,
             **shared_sentence_context(sections),
@@ -225,15 +225,6 @@ def context(db, target, market, base, *, run, snapshot):
             'legacy_review_id': (legacy or {}).get('review_id'),
             'market_sources': staged['sources'] if staged else (base or {}).get('market_sources', {}),
             'copy_ready': bool(staged or (approved and base['public_market'] == trading_decisions.binding(market)))}
-
-
-def _thesis_sources(db, market):
-    sources = {}
-    for key, ref in trading_theses.bindings(market).items():
-        thesis = trading_theses.bound(db, ref, stamp())['payload']
-        sources.update({'thesis/' + key + '/' + field: thesis[field]
-                        for field in trading_theses.THESIS_FIELDS if thesis.get(field)})
-    return sources
 
 
 def forecast_sources(comparisons):
@@ -260,7 +251,7 @@ def _sources(db, market):
             sources['valuation/' + name + '/price_implication'] = terms['price_implication']
         sources.setdefault('assessment/' + name, terms['assessment'])
     sources.update({'condition/' + c['id']: c['criterion'] for c in result['conditions']})
-    sources.update(_thesis_sources(db, market))
+    sources.update(trading_theses.field_sources(db, market, stamp()))
     return sources
 
 

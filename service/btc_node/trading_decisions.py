@@ -224,12 +224,32 @@ def _rate_expectation(terms, evidence, at):
     return result
 
 
+def _scenario(database, value, theses, at, path, sources):
+    if isinstance(value, str):
+        return _text(value, 'economic market scenario')
+    if not isinstance(value, dict) or set(value) != {'source', 'quote', 'implication'}:
+        raise ValueError('give the economic scenario, or select a cycle thesis passage and its pricing implication')
+    from . import trading_theses
+    name = _text(value['source'], 'cycle thesis field')
+    key, _, field = name.removeprefix('thesis/').rpartition('/')
+    if not name.startswith('thesis/') or key not in theses or field not in ('claim', 'driver', 'alternative'):
+        raise ValueError('use a field of a cycle thesis bound to this public market')
+    thesis = trading_theses.bound(database, theses[key], at)['payload']
+    quote = _text(value['quote'], 'the causal premise in the bound claim, driver or alternative')
+    if quote not in (thesis.get(field) or ''):
+        raise ValueError('the economic premise must occur in its exact cycle thesis')
+    sources[path] = {'source': name, 'quote': quote}
+    return quote + ' ' + _text(value['implication'], 'what this path implies at the current price')
+
+
 def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None):
-    primary = _text(result.get('primary'), 'primary market scenario')
+    scenario_sources = {}
+    primary = _scenario(database, result.get('primary'), theses or {}, run['known_at'], 'primary', scenario_sources)
     alternatives = result.get('alternatives')
     if not isinstance(alternatives, list) or not alternatives:
         raise ValueError('a market judgement needs a competing scenario')
-    alternatives = [_text(value, 'competing market scenario') for value in alternatives]
+    alternatives = [_scenario(database, value, theses or {}, run['known_at'], f'alternative/{i}', scenario_sources)
+                    for i, value in enumerate(alternatives)]
     if primary in alternatives or len(set(alternatives)) != len(alternatives):
         raise ValueError('market scenarios must be distinct')
     assessments = result.get('assessments', {})
@@ -241,6 +261,8 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                  'primary': primary, 'alternatives': alternatives,
                  'value': _text(result.get('value'), 'risk and reward at current prices'),
                  'assessments': assessments, **_horizon(result, run)}
+    if scenario_sources:
+        judgement['scenario_sources'] = scenario_sources
     if event_comparisons:
         judgement['event_comparisons'] = event_comparisons
     if result.get('rate_expectation') is not None:
@@ -271,7 +293,7 @@ def _monthly(result, judgement, budget):
         amount = _decimal(candidate.get('amount'), 'alternative amount')
         if amount in alternatives or amount > budget:
             raise ValueError('basket alternatives must be unique and fit its own budget')
-        alternatives[amount] = _text(candidate.get('reason'), 'alternative risk and return basis')
+        alternatives[amount] = _text(candidate.get('reason'), 'why this contribution is preferable or inferior for this capital')
     if not {Decimal(0), budget} <= alternatives.keys():
         raise ValueError('a basket must compare its full contribution and skipping')
     judgement['comparisons'] = [{'amount': _amount_text(amount), 'reason': alternatives[amount]}
@@ -338,6 +360,39 @@ def monthly_price_bases(selected, choice):
             raise ValueError('price_basis must cite the current frozen price implication for ' + name)
         anchors[name] = anchor
     return list(anchors.values())
+
+
+def _ranking_basis(database, selected, anchor, at):
+    """Bind the reason for preferring an amount to a public input independent of the basket simulation."""
+    if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'}:
+        raise ValueError('in comparison_at_price.ranking_basis cite {source,quote} from a selected public market input')
+    name = _text(anchor['source'], 'bound market input used to rank the amounts')
+    quote = _text(anchor['quote'], 'decisive passage in the frozen market input')
+    value = selected.get(name)
+    if name.startswith('thesis/') and value:
+        from . import trading_theses
+        value = trading_theses.bound(database, value, at)['payload']
+    if isinstance(value, dict):
+        passages = [value.get(k) for k in ('assessment', 'basis', 'price_implication', 'driver', 'alternative',
+                                           'priced_in', 'claim', 'conclusion', 'reason', 'baseline')]
+    else:
+        passages = value if isinstance(value, list) else [value]
+    if not any(isinstance(p, str) and quote in p for p in passages):
+        raise ValueError('the ranking passage must occur in the cited frozen market input from market_refs')
+    return {'source': name, 'quote': quote}
+
+
+def _monthly_reason(policy, choice, supplied):
+    """Adopt the selected alternative's rationale with monetary terms from that same decision."""
+    winner = next(item['reason'] for item in choice['comparisons'] if item['amount'] == choice['amount'])
+    if supplied is not None and _text(supplied, 'selected contribution rationale') != winner:
+        raise ValueError('give the investor rationale once in the selected comparisons item, including the trade-off '
+                         'and reversal. Omit a second monthly reason or supply the same text')
+    group = '／'.join(policy['inputs']['weights'])
+    action = {'DEFER': '月内暂缓', 'SKIP': '结束本月计划', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
+    unit = policy['currency']
+    return (f"{choice['month']} {group} 组{action}。本轮 {choice['amount']} {unit}，"
+            f"预算 {policy['budget']} {unit}，次选 {choice['runner_up_amount']} {unit}。{winner}")
 
 
 def _return_percent(value):
@@ -667,10 +722,13 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     if kind not in CHOICES or choice not in CHOICES[kind]:
         raise ValueError('the choice must match its investment purpose')
     applied_policy = {'kind': kind, 'basis': _text(policy.get('basis'), 'applicable policy and facts')}
-    judgement = {'decision': choice, 'reason': _text(result.get('reason'), 'decisive reason'),
+    ranked_monthly = kind == 'MONTHLY' and choice != 'UNRESOLVED'
+    judgement = {'decision': choice,
                  'risk': _text(result.get('risk'), 'principal risk'),
                  'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
                  **_horizon(result, run)}
+    if not ranked_monthly:
+        judgement['reason'] = _text(result.get('reason'), 'decisive reason')
     steps = result.get('plan_steps', {})
     if not isinstance(steps, dict) or steps.keys() - {c['id'] for c in judgement['conditions']}:
         raise ValueError('a prearranged action must refer to a condition in this plan')
@@ -704,8 +762,9 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                 if supporting:
                     judgement['supporting_price_bases'] = supporting
                 judgement['comparison_at_price'] = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
-                from .trading_report import check_allocation_amounts
-                check_allocation_amounts(subject, monthly_decision_text(judgement), {**applied_policy, **judgement})
+                judgement['comparison_at_price']['ranking_basis'] = _ranking_basis(
+                    database, selected, result['comparison_at_price'].get('ranking_basis'), run['known_at'])
+                judgement['reason'] = _monthly_reason(policy, judgement, result.get('reason'))
         else:
             _opportunity(judgement, policy, result, budget)
     if kind == 'POSITION':

@@ -43,6 +43,15 @@ def bound(db, ref, at):
     return row
 
 
+def field_sources(db, market, at):
+    sources = {}
+    for key, ref in bindings(market).items():
+        thesis = bound(db, ref, at)['payload']
+        sources.update({'thesis/' + key + '/' + field: thesis[field]
+                        for field in THESIS_FIELDS if thesis.get(field)})
+    return sources
+
+
 def put(db, kind, object_id, payload, refs, reason, run, version):
     objects = Entities(db)
     spec = {'kind': kind, 'object_id': object_id, 'scope': 'PUBLIC', 'payload': payload,

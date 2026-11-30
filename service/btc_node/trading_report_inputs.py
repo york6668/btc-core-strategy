@@ -96,7 +96,7 @@ def public_inputs(market):
     if market['kind'] != 'DECISION' or market['scope'] != 'PUBLIC':
         raise Conflict('report writing needs the frozen public market judgement')
     result = market['payload']['result']
-    public = _fields(result, ('conclusion', 'primary', 'alternatives', 'value', 'assessments', 'valid_until'))
+    public = _fields(result, ('conclusion', 'primary', 'alternatives', 'value', 'assessments', 'valid_until', 'scenario_sources'))
     if result.get('rate_expectation'):
         public['rate_expectation'] = result['rate_expectation']
     if result.get('event_comparisons'):

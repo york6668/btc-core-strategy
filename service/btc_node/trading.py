@@ -319,8 +319,14 @@ def personal_context(db, run, release):
         if state['status'] in {'CURRENT', 'UNRESOLVED'}:
             state['status'] = 'NEEDS_REVIEW'
         state['changed_portfolio_inputs'] = changed
+    for subject, record in records.items():
+        if record and scope[subject]['kind'] == 'MONTHLY':
+            old = record['payload']['result']
+            selected = next((item for item in old.get('comparisons', ()) if item['amount'] == old.get('amount')), None)
+            if selected:
+                review[subject]['previous_selected_contribution'] = {**selected, 'source': reference(record)}
     return {'market': reference(market), 'facts': files,
-            'market_inputs': inputs,
+            'market_inputs': inputs, 'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
             'policy_status': status, 'policies': scope,
             'current': records, 'portfolio': portfolio,
             'arrangement_followups': trading_portfolio.followup_context(db, portfolio),
@@ -356,6 +362,8 @@ def personal_state(db, record, policy, files, run, *, market_inputs=None, portfo
             return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
         if 'holding_period' not in (result['comparison_at_price'] or {}):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_investment_holding_period': True}
+        if 'ranking_basis' not in result['comparison_at_price']:
+            return {**state, 'status': 'NEEDS_REVIEW', 'review_basis_for_selected_amount': True}
         if result['decision'] == 'SKIP' and not result.get('month_close_reason'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
     before = payload['market_inputs']
@@ -986,7 +994,7 @@ def report_basis(db, run, market, records, selected, confirmations=None, member_
                    if 'basis' in value})
     inputs.update({'valuation/' + name + '/price_implication': value['price_implication']
                    for name, value in trading_decisions.product_valuations(public).items() if value.get('price_implication')})
-    inputs.update(trading_public_report._thesis_sources(db, market))
+    inputs.update(trading_theses.field_sources(db, market, run['known_at']))
     for name, text in trading_public_report.forecast_sources(public.get('event_comparisons', {})).items():
         inputs.setdefault(name, text)
     inputs['evidence'] = market['dependencies']
