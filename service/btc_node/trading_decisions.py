@@ -352,10 +352,11 @@ def _return_percent(value):
 
 def _basket_comparison(raw, policy, judgement):
     if not isinstance(raw, dict):
-        raise ValueError('compare the two amounts through the same next opportunity in comparison_at_price: '
-                         'give horizon, switch_when and, where measurable, cases with assumption, returns_pct and cash_pct')
-    comparison = {'horizon': _text(raw.get('horizon'), 'common comparison horizon'),
-                  'switch_when': _text(raw.get('switch_when'), 'reader-facing condition under which the other amount wins')}
+        raise ValueError('supply the investment holding period, what would reverse the choice and any comparable cases')
+    holding = _text(raw.get('holding_period'), 'holding_period for the investment purpose (next review belongs in conditions)')
+    comparison = {'holding_period': holding,
+                  'horizon': _text(raw.get('horizon', holding), 'common time horizon of the scenario returns'),
+                  'switch_when': _text(raw.get('switch_when'), 'observable change that would reverse the choice')}
     cases = raw.get('cases', [])
     if not isinstance(cases, list):
         raise ValueError('cases must be a list of comparable scenarios')
@@ -378,6 +379,9 @@ def monthly_decision_text(choice):
     comparison = choice.get('comparison_at_price')
     if not comparison:
         return None
+    if 'holding_period' in comparison:
+        return choice['reason']
+    # Earlier decisions stored the adopted explanation in separate passages.
     parts = [choice['reason']]
     for sentence in (choice['opportunity_cost'], comparison['switch_when'], choice.get('month_close_reason')):
         if sentence and not any(sentence in part for part in parts):

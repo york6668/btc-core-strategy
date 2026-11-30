@@ -134,6 +134,10 @@ def prior_position(db, destination, position, at):
                 value_zone=trading_portfolio._choice(prior).get('value_zone'))
     if prior['digest'] == position['digest']:
         return view
+    if view['action'] != position_action(position):
+        followup = trading_portfolio._followup(objects, original, at)
+        view.update(execution=followup['execution'], user_adoption=followup['adoption'])
+        return view
     current_root = trading_portfolio._arrangement(objects, position, at)
     if binding(current_root) == previous_root:
         return view
@@ -150,7 +154,7 @@ def prior_position(db, destination, position, at):
 
 def position_explanation(record, previous, base, edit, member_review=None):
     """Keep current reasoning reusable. Relative wording belongs to this comparison only."""
-    from .trading_delivery import position_action
+    from .trading_delivery import position_action, position_transition
     ref = binding(record)
     stored = (base or {}).get('position_explanation') or {}
     previous_id = previous and previous['report_id']
@@ -217,6 +221,9 @@ def position_explanation(record, previous, base, edit, member_review=None):
         elif comparison is None and previous.get('action') in (None, action):
             raise Conflict('explain whether this adjustment continues, reprices or adds to the previously displayed plan')
     summary = {'decision': ref, 'reason': reason.strip()}
+    transition = position_transition(record, previous)
+    if transition:
+        summary.update(transition=transition, previous_report_id=previous_id)
     if comparison:
         summary['comparison'] = comparison.strip()
         if not same_decision:
@@ -246,10 +253,15 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         payload = record['payload']
         policy, choice = payload['policy'], payload['result']
         member = _fields(policy, ('kind', 'budget', 'currency'))
-        member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'risk', 'opportunity_cost',
-                                       'comparisons', 'runner_up_amount', 'price_basis', 'supporting_price_bases', 'comparison_at_price',
-                                       'amount_basis', 'month_close_reason', 'gap', 'value_zone', 'valid_until', 'plan_steps')))
+        member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'risk', 'runner_up_amount',
+                                       'gap', 'value_zone', 'valid_until', 'plan_steps')))
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
+        comparison = choice.get('comparison_at_price') or {}
+        if 'holding_period' in comparison:
+            member['holding_period'] = comparison['holding_period']
+        else:
+            member.update(_fields(choice, ('opportunity_cost', 'comparisons', 'price_basis', 'supporting_price_bases',
+                                           'comparison_at_price', 'amount_basis', 'month_close_reason')))
         paragraph = monthly_decision_text(choice)
         if paragraph is not None:
             member['decision_paragraph'] = paragraph

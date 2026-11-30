@@ -128,6 +128,7 @@ def missing_monthly_comparison(db, base, portfolio, market):
         return None
     objects = Entities(db)
     displayed = {r['object_id']: r for r in base.get('decisions', ())}
+    visible = trading_report.displayed_modules(base)['allocation']
     affected = []
     rate_update = False
     for subject, ref in portfolio['payload']['decisions'].items():
@@ -145,21 +146,33 @@ def missing_monthly_comparison(db, base, portfolio, market):
         prior = objects.get(before['kind'], before['object_id'], version=before['version'])
         if not prior or prior['digest'] != before['digest']:
             continue
-        if ('rate_expectation' in current['payload'].get('market_inputs', {})
+        rate = current['payload'].get('market_inputs', {}).get('rate_expectation')
+        prior_result = prior['payload']['result']
+        if prior_result['decision'] == 'UNRESOLVED' or 'allocation.' + subject in base.get('pending_review', {}):
+            continue
+        if (rate and millis(rate['as_of']) <= prior['known_ms']
                 and 'rate_expectation' not in prior['payload'].get('market_inputs', {})):
             affected.append(subject)
             rate_update = True
             continue
         leads = [lead['quote'] for lead in trading_report.lead_excerpts(base.get('presentation') or {})
                  if lead['path'] == 'allocation.' + subject]
-        shown = '\n'.join([*leads, base['modules']['allocation'].get(subject, '')])
-        for decision in (prior['payload']['result'], choice):
-            pivot = decision.get('comparison_at_price', {}).get('switch_when')
-            close = decision.get('month_close_reason') if decision['decision'] == 'SKIP' else None
-            if (pivot and pivot in shown and decision['opportunity_cost'] in shown
-                    and (decision['decision'] != 'SKIP' or (close and close in shown))):
-                break
-        else:
+        shown = '\n'.join([*leads, visible.get(subject, '')])
+        prior_policy = prior['payload']['policy']
+        adopted_terms = {key: prior_result.get(key) for key in ('decision', 'amount', 'runner_up_amount', 'month')}
+        adopted_terms.update(currency=prior_policy.get('currency'), budget=prior_policy.get('budget'))
+        if any(terms.get(key) != value for key, value in adopted_terms.items()):
+            affected.append(subject)
+            continue
+        try:
+            trading_report.check_allocation_amounts(subject, shown, terms)
+        except Conflict:
+            affected.append(subject)
+            continue
+        # Both structured formats display the original author's reason. The old
+        # format also appended working notes. Earlier free-form copy needs review
+        # by its author when the monetary terms alone cannot establish an omission.
+        if prior_result.get('comparison_at_price') and ' '.join(prior_result['reason'].split()) not in ' '.join(shown.split()):
             affected.append(subject)
     if affected:
         reason = ('上份实收缺少当时的政策定价对现买与留存排序的影响。' if rate_update else
@@ -193,7 +206,34 @@ def position_action(record):
     return result.get('conditional_actions', {}).get('PRESENT', result)['decision']
 
 
-def position_line(record, reason=None):
+def position_transition(record, previous):
+    """Describe the disposition of the last displayed adjustment, using its own execution facts."""
+    if not previous or previous.get('position_pending_review'):
+        return None
+    before, after = previous.get('action'), position_action(record)
+    adjustments = {'REDUCE': '减持', 'INCREASE': '增持', 'EXIT': '平仓'}
+    if before == after or after not in (*adjustments, 'KEEP'):
+        return None
+    if before == 'KEEP':
+        return '上轮安排为维持规模'
+    if before not in adjustments:
+        return None
+    prior = '上轮' + adjustments[before] + '建议'
+    execution = previous.get('execution')
+    if execution == 'EXECUTED':
+        return prior + '已执行'
+    if execution == 'PARTIALLY_EXECUTED':
+        return prior + '已部分执行，撤回其余未执行部分'
+    if execution == 'NOT_EXECUTED':
+        return prior + '已确认未执行，本轮撤回'
+    if previous.get('user_adoption') == 'DECLINED':
+        return prior + '已明确未采纳'
+    if before == 'REDUCE' and after == 'KEEP':
+        return '若已按上轮建议减持就保留余仓，尚未执行的减持安排撤回'
+    return '若上轮' + adjustments[before] + '尚未执行完，本轮撤回未执行部分'
+
+
+def position_line(record, reason=None, *, transition=None):
     payload = record['payload']
     choice = position_action(record)
     labels = {'REDUCE': '建议减持空单', 'KEEP': '建议不变（维持现有空单规模）', 'INCREASE': '建议增持空单',
@@ -204,7 +244,11 @@ def position_line(record, reason=None):
     conditional = ('PRESENT' in payload['result'].get('conditional_actions', {}) or
                    (policy.get('position_status') == 'UNKNOWN' and policy.get('entry_reference') is not None))
     premise = '（若原单仍在）' if conditional else ''
-    line = '原 BTCUSDT 保护性空单' + premise + '：' + labels[choice] + '。'
+    label = labels[choice]
+    if transition:
+        action = '维持现有空单规模' if choice == 'KEEP' else label
+        label = action + '，' + transition
+    line = '原 BTCUSDT 保护性空单' + premise + '：' + label + '。'
     return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()
 
 
@@ -213,7 +257,7 @@ def explained_position(record, explanation):
     if not explanation:
         return position_line(record)
     text = ' '.join(explanation[key] for key in ('reason', 'comparison') if key in explanation)
-    return position_line(record, text)
+    return position_line(record, text, transition=explanation.get('transition'))
 
 
 def _request_body(body):

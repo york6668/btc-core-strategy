@@ -134,7 +134,9 @@ DECISION_RESULT = {
 MARKET_RESULT = {
     **DECISION_RESULT,
     'description': DECISION_RESULT['description'] + ' Distinguish the event, its transmission and what the current '
-                   'asset price implies. Account for overlapping cash-flow or discount-rate effects once. '
+                   'asset price implies. Compare the primary path with its strongest economic alternative over the investment horizon. '
+                   'Identify a mechanism or valuation change before carrying an intraday observation into that horizon. '
+                   'Put observation times in conditions. Account for overlapping cash-flow or discount-rate effects once. '
                    'Write each product valuation once in valuations[name] with '
                    'assessment (current-price judgement), basis (independent value comparison and downside), '
                    'evidence (exact references from this market), optional assets (defaults to name), value_zone '
@@ -153,18 +155,21 @@ PERSONAL_RESULT = {
     **DECISION_RESULT,
     'description': DECISION_RESULT['description'] + ' Monthly baskets compare zero, the budget and feasible tranches. '
                    'Give runner_up_amount. Explain in reason why the weighted basket at this price beats that amount, '
-                   'what waiting costs and what would reverse the ranking. Supply comparison_at_price={horizon,switch_when,cases?}. '
+                   'what waiting costs and what would reverse the ranking. Supply comparison_at_price={holding_period,switch_when,horizon?,cases?}. '
+                   'Use the common holding period of this capital. A shorter horizon can qualify a timing sensitivity. '
+                   'Put the next executable opportunity in conditions. '
                    'For each measurable case give assumption, returns_pct for all confirmed constituents, and cash_pct over the same horizon. '
                    'The service computes the advantage of the larger amount from the actual weights. For a qualitative comparison '
-                   'explain the observable change that overcomes the weighted disadvantage. The monthly reader sees reason, '
-                   'opportunity_cost and switch_when directly: open with the group and chosen amount, include budget, runner-up and currency. '
+                   'explain what overcomes the weighted disadvantage. The reader receives reason as the adopted decision paragraph. '
+                   'State the group, chosen amount, budget, runner-up and currency. Include the decisive evidence, '
+                   'opportunity cost, reversal and, for SKIP, the reason to close the month. '
                    'For resolved monthly choices, price_basis '
                    'selects one or more bound valuation keys with price_implication. An explicit {valuation,quote} cites that exact judgement. '
                    'DEFER selects zero with a review later in the same month. SKIP closes the month and needs month_close_reason, '
                    'the reader-facing reason to forgo the remaining investable windows even after a possible improvement. '
                    'Only actionable contingencies have plan_steps[condition_id] '
                    '{outcome: SUPPORTED or REFUTED, action}; other conditions are for reassessment. For an existing-position short that may still be open, '
-                   'give the economic basis for REDUCE, KEEP and INCREASE in direction_comparison.',
+                   'compare the marginal downside protection, rebound cost and carry of REDUCE, KEEP and INCREASE in direction_comparison.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,

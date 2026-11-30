@@ -350,12 +350,14 @@ def personal_state(db, record, policy, files, run, *, market_inputs=None, portfo
                   if files.get(name, {}).get('digest') != digest)
     if absent:
         return {**state, 'status': 'NEEDS_REVIEW', 'changed_fact_sources': sorted(set(absent))}
-    if (not frozen_display and policy['kind'] == 'MONTHLY' and payload['result']['decision'] != 'UNRESOLVED'
-            and not {'runner_up_amount', 'price_basis', 'comparison_at_price'} <= payload['result'].keys()):
-        return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
-    if (not frozen_display and policy['kind'] == 'MONTHLY' and payload['result']['decision'] == 'SKIP'
-            and not payload['result'].get('month_close_reason')):
-        return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
+    result = payload['result']
+    if not frozen_display and policy['kind'] == 'MONTHLY' and result['decision'] != 'UNRESOLVED':
+        if not {'runner_up_amount', 'price_basis', 'comparison_at_price'} <= result.keys():
+            return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
+        if 'holding_period' not in (result['comparison_at_price'] or {}):
+            return {**state, 'status': 'NEEDS_REVIEW', 'review_investment_holding_period': True}
+        if result['decision'] == 'SKIP' and not result.get('month_close_reason'):
+            return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
     before = payload['market_inputs']
     live_conditions = any(key.startswith('valuation/') and value.get('conditions') for key, value in before.items())
     spot = policy['kind'] in {'MONTHLY', 'OPPORTUNITY'}
@@ -1284,9 +1286,12 @@ def feedback(db, run, release, action, params):
                     if record and reference(record) == ref:
                         records[subject] = record
             position = records.get(trading_policy.POSITION_SUBJECT)
+            prior = direction = None
+            if position:
+                prior = prior_position(db, target, position, run['known_at'])
+                direction = delivery.position_line(position, transition=delivery.position_transition(position, prior))
             return {**edition, 'previous_display': previous_display(base), 'writing_inputs': writing_inputs(
-                market, portfolio, records, delivery.position_line(position) if position else None,
-                prior_position(db, target, position, run['known_at']) if position else None,
+                market, portfolio, records, direction, prior,
                 confirmations=trading_portfolio.arrangement_confirmations(db, portfolio))}
         before = {**delivery.context(db, destination=target, at=run['known_at']), **edition}
         if not params:
