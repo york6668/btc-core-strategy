@@ -54,7 +54,7 @@
    沿用既有有效判断时传原 `market` 确切结果引用、`reason` 和 `evidence`，保留原判断的期限。在理由中承接仍可能改变判断的累计反证及本轮裁决，证据引用保留支持该推论的独立观察。已经消解的分歧说明原因后收起。周期或定价的含义已经改变时登记新判断。引用使用 `BLOB {type,digest}` 或 `OBSERVATION {type,product,series,item_key,observation_key}`，用到已完成研究时引用其确切公开实体。已有实收底稿时，旧观点、当前观点与对投资的影响确有实质差别，才提交 `notification:{kind,reason,due_at,change:{base_report_id,path,before,after,impact}}`。从同目的地实收的受影响子项摘录 `before`，从独立采纳的本轮论证摘录 `after`；`reason` 说明经济含义为什么值得用户现在知道。公开影响按 CYCLE、RISK、VALUE 选取。报价、数据补齐及补偿小幅变动若仍支持原选择，照常保存估值与复核。只有沿用或小幅重估时本轮不创建盘中通知。
 4. 公开结果冻结后读 `trading.personal`，取 `policies`、`current`、`review` 和 `portfolio`。按[交易决策主线](../skill/btc-core-strategy/references/decision-design.md)从当前政策、市场与产品用途形成结论。旧方法的记录只返回版本引用，首次按新方法重新研判各组及补偿，成员关系用 NEW。账户操作、用户采纳及上次实收稿均不进入研判。
 
-   月度组取 `policies[subject].planned_date` 作为本期标识写入 result。常态给 CONTINUE、政策足额 amount 和决定性 reason。日内下跌、报价陈旧或缺少完美入场点各自只影响其能证明的事实。休市使用最后可靠报价及其时点，在下一可比时段核价。政策日以后面向下一期，原先明确暂缓且仍在期限内的同一计划继续复评。
+   月度组取 `policies[subject].planned_date` 作为本期标识写入 result。常态给 CONTINUE、政策足额 amount 和决定性 reason。日内下跌、报价陈旧或缺少完美入场点各自只影响其能证明的事实。休市使用最后可靠报价及其时点，在下一可比时段核价。政策日以后面向下一期。若该组返回 deferred_until 和 deferral_source，则按返回的 planned_date 复评本期基准与现时重大风险，并在原截止前决定继续暂缓、恢复或结束。旧版同组已正式登记且未到期的月内暂缓也从这个入口承接。上海月初零时可作为上一期暂缓的排他上界，届时转向下一期。同一组合可以同时有两个不同月份的计划。
 
    重大风险足以改变跨月积累时，按同一投资期限比较基准、减额和零投入。在 result 填 material_risk、comparisons、runner_up_amount、price_basis、comparison_at_price。后者含 holding_period、ranking_basis {source,quote}、switch_when，可提供 horizon 和使用原权重的 cases。所选金额的比较说明为什么规避的风险值得放弃参与和等待的代价；部分投入写 amount_basis。暂缓用 DEFER、defer_until 及期限内的复评条件，跳过用 SKIP、month_close_reason。已观察到具体重大风险、但关键证据不足以确定金额，受影响组用 UNRESOLVED、amount:null、gap 和 reason。按各计划月份分别汇总留存。
 

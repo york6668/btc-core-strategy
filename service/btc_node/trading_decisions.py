@@ -10,7 +10,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .codec import Conflict, encode, identity, millis, utc
+from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .entities import Entities
 from .trading_policy import POSITION_SUBJECT
 
@@ -461,28 +461,59 @@ def monthly_decision_text(choice):
     return '\n\n'.join(parts)
 
 
-def planned_date(policy, at, previous=None):
-    today = utc(at).astimezone(ZoneInfo(policy['calendar'])).date()
+def _next_month(day):
+    year, month = (day.year + 1, 1) if day.month == 12 else (day.year, day.month + 1)
+    return date(year, month, 1)
+
+
+def contribution_schedule(policy, at, previous=None):
+    zone = ZoneInfo(policy['calendar'])
+    today = utc(at).astimezone(zone).date()
     day = policy['day_of_month']
     anchor = today.replace(day=min(day, monthrange(today.year, today.month)[1]))
-    if today <= anchor:
-        return anchor.isoformat()
-    prior = (previous or {}).get('payload', {}).get('result', {})
-    if (prior.get('planned_date') == anchor.isoformat() and prior['decision'] == 'DEFER'
-            and prior.get('defer_until') and millis(at) < millis(prior['defer_until'])):
-        return anchor.isoformat()
-    year, month = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
-    return date(year, month, min(day, monthrange(year, month)[1])).isoformat()
+    payload = (previous or {}).get('payload', {})
+    prior = payload.get('result', {})
+    until = None
+    if prior.get('decision') == 'DEFER' and previous.get('known_ms', 0) <= millis(at):
+        if prior.get('planned_date') == anchor.isoformat():
+            until = prior.get('defer_until')
+        elif (not payload.get('allocation_method') and prior.get('month') == anchor.strftime('%Y-%m')
+              and prior.get('valid_until') and prior.get('conditions')):
+            # The old monthly writer bounded DEFER by valid_until and an in-month
+            # review. Carry only that window for the identical investment mandate.
+            inputs = {k: v for k, v in policy['inputs'].items() if k != 'day_of_month'}
+            prior_basis = fingerprint(encode({'kind': 'MONTHLY', 'inputs': inputs}))
+            if payload.get('policy', {}).get('basis') == prior_basis:
+                until = prior['valid_until']
+    following = _next_month(anchor)
+    boundary = datetime(following.year, following.month, 1, tzinfo=zone)
+    if until and utc(at) < utc(until) <= boundary and utc(until).astimezone(zone).date() >= anchor:
+        return {'planned_date': anchor.isoformat(), 'deferred_until': until}
+    if today > anchor:
+        anchor = following.replace(day=min(day, monthrange(following.year, following.month)[1]))
+    return {'planned_date': anchor.isoformat()}
+
+
+def planned_date(policy, at, previous=None):
+    return contribution_schedule(policy, at, previous)['planned_date']
 
 
 def scheduled_contribution(database, result, judgement, policy, selected, run, previous):
-    target = planned_date(policy, run['known_at'], previous)
+    schedule = contribution_schedule(policy, run['known_at'], previous)
+    target = schedule['planned_date']
     if result.get('planned_date') != target:
         raise Conflict('assess the contribution for the policy date ' + target)
     choice = judgement['decision']
     group = '／'.join(policy['inputs']['weights'])
     budget, unit = policy['budget'], policy['currency']
     judgement.update(planned_date=target, month=target[:7])
+    previous_payload = (previous or {}).get('payload', {})
+    if schedule.get('deferred_until') and not previous_payload.get('allocation_method'):
+        judgement['deferred_from'] = {'decision': binding(previous), 'until': schedule['deferred_until']}
+    elif previous_payload.get('result', {}).get('planned_date') == target:
+        origin = previous_payload['result'].get('deferred_from')
+        if origin:
+            judgement['deferred_from'] = origin
     if target < utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() and choice != 'DEFER':
         judgement['settled_deferral'] = True
     if choice == 'UNRESOLVED':
@@ -505,13 +536,13 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         judgement['month_close_reason'] = _text(result.get('month_close_reason'), 'why skip the scheduled contribution')
     if choice == 'DEFER':
         end = utc(_text(result.get('defer_until'), 'deadline of this scheduled risk exception'))
-        local_end = end.astimezone(ZoneInfo(policy['calendar'])).date()
-        prior = (previous or {}).get('payload', {}).get('result', {})
-        if (end <= utc(run['known_at']) or local_end.isoformat() < target or local_end.isoformat()[:7] != target[:7]
+        zone = ZoneInfo(policy['calendar'])
+        following = _next_month(date.fromisoformat(target))
+        boundary = datetime(following.year, following.month, 1, tzinfo=zone)
+        if (end <= utc(run['known_at']) or end.astimezone(zone).date().isoformat() < target or end > boundary
                 or not any(millis(run['known_at']) < millis(c['review_at']) <= millis(end) for c in judgement['conditions'])
-                or (prior.get('planned_date') == target and prior.get('defer_until')
-                    and utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() > target
-                    and end > utc(prior['defer_until']))):
+                or (schedule.get('deferred_until') and utc(run['known_at']).astimezone(zone).date().isoformat() > target
+                    and end > utc(schedule['deferred_until']))):
             raise ValueError('use an outstanding review within the original in-month deferral window')
         judgement['defer_until'] = result['defer_until']
     primary, *supporting = monthly_price_bases(selected, result)

@@ -313,7 +313,10 @@ def personal_context(db, run, release):
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     for subject, policy in scope.items():
         if policy['kind'] == 'MONTHLY':
-            policy['planned_date'] = decisions.planned_date(policy, run['known_at'], records[subject])
+            schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject])
+            policy.update(schedule)
+            if schedule.get('deferred_until'):
+                policy['deferral_source'] = reference(records[subject])
     inputs = decisions.market_inputs(db, market, at=run['known_at'])
     portfolio = trading_portfolio.current(db)
     review = {subject: personal_state(db, record, scope[subject], run, market_inputs=inputs, portfolio=portfolio)
