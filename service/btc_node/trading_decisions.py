@@ -1177,8 +1177,36 @@ def _realized_comparison(record, observed, known):
             'basis': _text(observed.get('basis'), 'source and timing of the public total returns')}
 
 
+def _review_change(database, record, change, at):
+    """Resolve the economic claim that the new evidence would actually change."""
+    if not isinstance(change, dict) or set(change) != {'source', 'after'}:
+        raise ValueError('REVISE needs judgement_change {source,after} identifying the investment conclusion '
+                         'that changed. Record corroboration, new figures and open conditions with KEEP.')
+    result = record['payload']['result']
+    if record['kind'] == 'PLAN':
+        claims = {k: result[k] for k in ('reason', 'risk', 'opportunity_cost') if k in result}
+        require_economic_reason(change)
+    else:
+        claims = {k: result[k] for k in ('conclusion', 'primary', 'value')}
+        claims.update({'alternative/' + str(i): value for i, value in enumerate(result['alternatives'])})
+        for name, terms in product_valuations(result).items():
+            claims['valuation/' + name] = terms['assessment']
+            if terms.get('price_implication'):
+                claims['valuation/' + name + '/price_implication'] = terms['price_implication']
+        if isinstance(change.get('source'), str) and change['source'].startswith('thesis/'):
+            from . import trading_theses
+            claims.update(trading_theses.field_sources(database, record, at))
+    name = _text(change.get('source'), 'original economic claim')
+    after = _text(change.get('after'), 'changed investment implication of the observed fact')
+    before = claims.get(name)
+    if not before or before.strip() == after:
+        raise ValueError('identify a different economic judgement about price, the holding period or allocation '
+                         'from this target; record an unchanged judgement with KEEP')
+    return {'target': binding(record), 'source': name, 'before': before, 'after': after}
+
+
 def record_review(database, *, target, condition_id, outcome, explanation, evidence, run,
-                  impact='KEEP', next_review_at=None, benchmark_comparison=None):
+                  impact='KEEP', next_review_at=None, benchmark_comparison=None, judgement_change=None):
     objects = Entities(database)
     selected = _bound_record(objects, target)
     condition = next((item for item in selected['payload']['result']['conditions'] if item['id'] == condition_id), None)
@@ -1186,6 +1214,11 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
         raise ValueError('review must address an original condition and its effect')
     if outcome == 'UNKNOWN' and impact != 'KEEP':
         raise ValueError('missing evidence cannot revise the original judgement by itself')
+    if judgement_change is not None and impact != 'REVISE':
+        raise ValueError('record a change of economic judgement with REVISE')
+    change = None
+    if impact == 'REVISE' and 'original' not in selected['payload']:
+        change = _review_change(database, selected, judgement_change, run['known_at'])
     known = _time(run.get('known_at'), 'review knowledge cutoff')
     original, last = _condition_history(objects, selected, condition, at=run['known_at'], versions={})
     current = objects.get(selected['kind'], selected['object_id'], as_of=run['known_at'])
@@ -1224,6 +1257,8 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
         meaning['benchmark_comparison'] = _realized_comparison(selected, benchmark_comparison, known)
     if impact == 'REVISE':
         meaning['revision_review_version'] = (previous['version'] if previous else 0) + 1
+        if change:
+            meaning['judgement_change'] = change
     elif last and 'revision_review_version' in last['payload']:
         meaning['revision_review_version'] = last['payload']['revision_review_version']
     return _save(objects, kind='REVIEW', object_id=object_id, scope=original['scope'], payload=meaning,
@@ -1316,7 +1351,7 @@ def decision_state(database, record, *, at, policy=None):
         entry = policy.get('entry_reference')
         mode = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
         policy_changed |= applied_policy.get('entry_reference') != entry or applied_policy.get('analysis_mode') != mode
-        if payload['subject'] == POSITION_SUBJECT:
+        if payload['subject'] == POSITION_SUBJECT and result.get('decision') != 'UNRESOLVED':
             requires_revision |= 'direction_comparison' not in result
     if expired:
         status = 'EXPIRED'

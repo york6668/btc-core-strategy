@@ -70,7 +70,7 @@
 
    成员相同可用 reuse 引用已确认的版本。市场依据改变但建议仍成立，member_reviews[subject] 用 relation:CONTINUE、reason 和服务返回的 review_basis 说明原因。新建议用 NEW，改额或换向用 REVISE，仅适用价格改变用 REPRICE。有 review[subject].public_changes 时，阅读其中按公开来源归并的变化，把其 basis 作为 public_review_basis 放入同一成员复评，以 reason 说明哪些风险延续或为何已失效。首次切换的旧经济问题在这里重评，原有操作条件终止。
 
-   条件复核用 `trading.review` 对照原事前条件和后来可知的公开证据。对经济含义发生变化的部分，用 PLAN、RISK 或 VALUE 与同一目的地上次实际展示的条目比较。月度偏离达到可比较观察期时，可在原复评附 benchmark_comparison {start_at,end_at,returns_pct,cash_pct,basis}，引用之后的公开数据和各资产同期总回报，比较原建议相对定投基准的假设收益。金额相同但风险发生实质变化时同样反馈。操作记录只在用户明确查询具体历史事实时单独读取。
+   条件复核用 `trading.review` 对照原事前条件和后来可知的公开证据。outcome 记录条件实际走到哪一步。补到同一窗口的成交、未平仓量、修订数值，或进一步印证已采用的解释，用 impact:KEEP 登记结果与证据。原投资判断确有变化时，提交 impact:REVISE 和 judgement_change {source,after}。source 选原决定的 conclusion、primary、alternative/<编号>、value、valuation/<标的>、valuation/<标的>/price_implication 或 thesis/<键>/<字段>；个人决定可选 reason、risk、opportunity_cost。after 写出在相应期限上需要取代原判断的新结论，explanation 解释实际观察怎样导致这一变化。系统从确切决定取得原经济判断，并将改判交回原研判职责。对经济含义发生变化的部分，用 PLAN、RISK 或 VALUE 与同一目的地上次实际展示的条目比较。月度偏离达到可比较观察期时，可在原复评附 benchmark_comparison {start_at,end_at,returns_pct,cash_pct,basis}，引用之后的公开数据和各资产同期总回报，比较原建议相对定投基准的假设收益。金额相同但风险发生实质变化时同样反馈。操作记录只在用户明确查询具体历史事实时单独读取。
 
 ## 报告、投递和下一轮
 
