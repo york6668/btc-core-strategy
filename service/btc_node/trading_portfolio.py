@@ -43,7 +43,7 @@ def scenario_review(database, portfolio, market):
 def _choice(record):
     payload = record['payload']
     result = payload['result']
-    choice = {key: result[key] for key in ('decision', 'amount', 'month') if key in result}
+    choice = {key: result[key] for key in ('decision', 'amount', 'month', 'planned_date', 'defer_until') if key in result}
     if result.get('plan_steps'):
         choice['plan_steps'] = result['plan_steps']
     if 'amount' in choice and 'currency' in payload['policy']:
@@ -76,7 +76,7 @@ def compare_members(database, prior_refs, records, reuse, reviews):
         if subject in reviews:
             review = reviews[subject]
             if not isinstance(review, dict) or not {'relation', 'reason'} <= review.keys() <= {
-                    'relation', 'reason', 'review_basis', 'user_feedback', 'retrospective', 'prior_retrospective'}:
+                    'relation', 'reason', 'review_basis', 'public_review_basis'}:
                 raise ValueError('a member review needs its relation and decisive reason')
             if 'review_basis' in review and subject not in reuse:
                 raise ValueError('a fresh member already binds its current market inputs')
@@ -95,6 +95,10 @@ def compare_members(database, prior_refs, records, reuse, reviews):
                 raise ValueError('repricing the same arrangement must preserve its action and size')
             if relation == 'ADDITIONAL' and decisions.binding(current_record) == previous:
                 raise ValueError('an additional action must be a separately assessed choice')
+            if (relation == 'ADDITIONAL' and current_record['payload']['policy']['kind'] == 'OPPORTUNITY'
+                    and current_record['payload']['policy'].get('limit') == 1
+                    and prior_choice and prior_choice.get('month') == current_choice.get('month')):
+                raise ValueError('reprice the independent monthly opportunity within its existing allowance')
             row.update(relation=relation, reason=reason.strip())
         compared[subject] = row
     return compared
@@ -143,188 +147,6 @@ def _followup(objects, original, at):
             **(saved['payload'] if saved else {'confirmations': [], 'adoption': 'UNKNOWN', 'execution': 'UNKNOWN'})}
 
 
-_ADOPTION = {'ACCEPTED', 'DECLINED'}
-_EXECUTION = {'NOT_EXECUTED', 'PARTIALLY_EXECUTED', 'EXECUTED'}
-
-
-def _confirmation(item, files, original, run):
-    if not isinstance(item, dict) or set(item) != {'target', 'type', 'confirmed_at', 'fact_ref'}:
-        raise ValueError('confirmation needs the original decision, type, actual time and literal source')
-    status, source = item['type'], item['fact_ref']
-    if status not in _ADOPTION | _EXECUTION or not isinstance(source, dict) or set(source) != {'file', 'quote'}:
-        raise ValueError('invalid user confirmation or source')
-    when = decisions._time(item['confirmed_at'], 'actual user confirmation time')
-    if not max(original['known_ms'], original['recorded_ms']) <= when <= millis(run['known_at']):
-        raise ValueError('confirmation must be known after the recommendation and by this evaluation')
-    fact = files.get(source['file'])
-    if (not fact or not isinstance(source['quote'], str) or not source['quote'].strip()
-            or fact['text'].count(source['quote']) != 1):
-        raise Conflict('identify one user confirmation in its authoritative source, including enough context')
-    return {'target': item['target'], 'type': status, 'confirmed_at': stamp(item['confirmed_at']), 'fact_ref': source,
-            'source_digest': fact['digest']}
-
-
-def _save_followup(db, original, entries, recap, files, run):
-    from .trading import public_evidence
-    objects = Entities(db)
-    prior = _followup(objects, original, run['known_at'])
-    target = prior['target']
-    payload = {k: prior[k] for k in ('target', 'adoption', 'execution', 'retrospective') if k in prior}
-    confirmed = list(prior['confirmations'])
-    evidence = [{'type': 'BLOB', 'digest': target['digest'], 'relation': 'ORIGINAL_ARRANGEMENT'}]
-    if prior['record']:
-        evidence.append({'type': 'BLOB', 'digest': prior['record']['digest'], 'relation': 'PREVIOUS_REVIEW'})
-    for item in entries:
-        cited = decisions._bound_record(objects, item['target'])
-        event = _confirmation(item, files, cited, run)
-        axis = _ADOPTION if event['type'] in _ADOPTION else _EXECUTION
-        same_source = next((e for e in confirmed if e['type'] in axis and e['fact_ref'] == event['fact_ref']), None)
-        if same_source:
-            if (same_source['type'], same_source['confirmed_at']) != (event['type'], event['confirmed_at']):
-                raise Conflict('the same user confirmation cannot become a different event')
-            continue
-        same = [e for e in confirmed if e['type'] in axis and e['confirmed_at'] == event['confirmed_at']]
-        if same and any(e['type'] != event['type'] for e in same):
-            raise Conflict('conflicting confirmation for the same arrangement and time')
-        digest = db.put_blob(files[event['fact_ref']['file']]['text'].encode())
-        if digest != event['source_digest']:
-            raise Conflict('confirmed source version changed')
-        evidence.append({'type': 'BLOB', 'digest': digest, 'relation': 'CONFIRMED_LOCAL_FACT'})
-        if event['target'] != target:
-            evidence.append({'type': 'BLOB', 'digest': event['target']['digest'], 'relation': 'CONFIRMED_PLAN_TERMS'})
-        confirmed.append(event)
-    confirmed.sort(key=lambda e: millis(e['confirmed_at']))
-    for event in confirmed:
-        axis = 'adoption' if event['type'] in _ADOPTION else 'execution'
-        payload[axis] = event['type']
-    payload['confirmations'] = confirmed
-    if recap is not None:
-        if not isinstance(recap, dict) or set(recap) != {'target', 'scope', 'position_result', 'application', 'evidence'}:
-            raise ValueError('position review requires its original plan, outcome, next use and subsequent evidence')
-        scope = recap['scope']
-        if scope not in ('PLAN_ONLY', 'CONFIRMED_EXECUTION'):
-            raise ValueError('distinguish a plan outcome from an actual execution outcome')
-        if scope == 'CONFIRMED_EXECUTION' and payload['execution'] not in ('PARTIALLY_EXECUTED', 'EXECUTED'):
-            raise Conflict('actual execution outcomes require a confirmed operation for this arrangement')
-        reviewed = decisions._bound_record(objects, recap['target'])
-        if recap['target'] != target:
-            evidence.append({'type': 'BLOB', 'digest': reviewed['digest'], 'relation': 'REVIEWED_PLAN_TERMS'})
-            if scope == 'CONFIRMED_EXECUTION' and not any(
-                    e.get('target') == recap['target'] and e['type'] in ('PARTIALLY_EXECUTED', 'EXECUTED')
-                    for e in confirmed):
-                raise Conflict('reviewing execution at revised terms requires a confirmation of those terms')
-        refs = decisions._evidence(public_evidence(db, recap['evidence']))
-        if not decisions._later_evidence(db, objects, refs, original=max(reviewed['known_ms'], reviewed['recorded_ms']),
-                                         cutoff=millis(run['known_at'])):
-            raise ValueError('a position retrospective needs observations made after the original decision')
-        payload['retrospective'] = {'target': recap['target'], 'scope': scope, 'position_result': decisions._text(recap['position_result'], 'outcome versus original trade-off'),
-                                    'application': decisions._text(recap['application'], 'applicability in a future decision'),
-                                    'evidence': refs}
-        evidence.extend(refs)
-    if prior['record'] and all(prior.get(k) == v for k, v in payload.items()):
-        return prior['record']
-    objects.put({'kind': 'REVIEW', 'object_id': prior['object_id'], 'scope': 'PERSONAL', 'payload': payload,
-                 'known_at': run['known_at'], 'observed_at': run['known_at'], 'source_ref': run['ref'],
-                 'method_version': run['method_version'], 'dependencies': evidence,
-                 'change_reason': 'Review the original plan against confirmed user feedback or subsequent facts'},
-                expected_version=prior['record']['version'] if prior['record'] else 0)
-    return decisions.binding(objects.get('REVIEW', prior['object_id']))
-
-
-def apply_followups(db, compared, reviews, records, previous, files, run):
-    objects = Entities(db)
-    for subject, row in compared.items():
-        old = previous.get(subject, {})
-        current = decisions.binding(records[subject])
-        same = row['previous'] == current or row.get('relation') in ('CONTINUE', 'READY', 'REPRICE')
-        root = (old.get('arrangement') or row['previous']) if same else current
-        row['arrangement'] = root
-        for key in ('last_user_feedback', 'last_confirmation_at', 'last_retrospective', 'accepted_arrangement', 'last_adoption'):
-            if old.get(key):
-                row[key] = old[key]
-        review = reviews.get(subject, {})
-        updates = review.get('user_feedback', [])
-        if not isinstance(updates, list):
-            raise ValueError('user feedback must be a list of confirmations')
-        recap = review.get('retrospective')
-        groups = {}
-        for item in [*updates, *([recap] if recap is not None else [])]:
-            if not isinstance(item, dict) or not isinstance(item.get('target'), dict):
-                raise ValueError('each follow-up must refer to its exact original arrangement')
-            ref = item['target']
-            if ref.get('kind') != 'PLAN' or ref.get('object_id') != current['object_id']:
-                raise ValueError('the confirmed arrangement must belong to this portfolio member')
-            original = decisions._bound_record(objects, ref)
-            if decisions.binding(original) != ref:
-                raise ValueError('use the exact original arrangement reference')
-            original = _arrangement(objects, original, run['known_at'])
-            group = groups.setdefault(original['version'], {'plan': original, 'events': [], 'recap': None})
-            if item is recap:
-                group['recap'] = item
-            else:
-                group['events'].append(item)
-        for group in groups.values():
-            original, entries, match = group['plan'], group['events'], group['recap']
-            original_ref = decisions.binding(original)
-            saved = _save_followup(db, original, entries, match, files, run)
-            if entries:
-                when = max(millis(event['confirmed_at']) for event in entries)
-                if when >= row.get('last_confirmation_at', 0):
-                    row.update(last_user_feedback=saved, last_confirmation_at=when)
-            if any(entry['type'] in _ADOPTION for entry in entries):
-                verified = objects.get('REVIEW', saved['object_id'], version=saved['version'])['payload']
-                event = next(e for e in reversed(verified['confirmations']) if e['type'] in _ADOPTION)
-                when = millis(event['confirmed_at'])
-                latest = row.get('last_adoption') or {}
-                changes_baseline = event['type'] == 'ACCEPTED' or (row.get('accepted_arrangement') and latest.get('target') == original_ref)
-                if changes_baseline and when >= latest.get('confirmed_ms', 0):
-                    if latest.get('confirmed_ms') == when and latest.get('target') != original_ref:
-                        raise Conflict('order the user decisions before changing the accepted arrangement')
-                    row['last_adoption'] = {'confirmed_ms': when, 'target': original_ref, 'type': event['type']}
-                    if event['type'] == 'ACCEPTED':
-                        row['accepted_arrangement'] = event.get('target', original_ref)
-                    else:
-                        row.pop('accepted_arrangement', None)
-            if match:
-                row['last_retrospective'] = saved
-        current_followup = _followup(objects, decisions._bound_record(objects, root), run['known_at'])
-        if current_followup['record']:
-            row['arrangement_feedback'] = current_followup['record']
-            row['user_adoption'] = current_followup['adoption']
-            row['actual_execution'] = current_followup['execution']
-        # Execution eligibility is checked when a plan step is triggered. The same
-        # economic recommendation can still be valid after any earlier fill.
-
-        cited = review.get('prior_retrospective')
-        if cited is not None:
-            if not isinstance(cited, dict) or set(cited) != {'review', 'applicability'}:
-                raise ValueError('cite an exact prior position review and explain its applicability')
-            source = cited['review']
-            if (not isinstance(source, dict) or set(source) != {'kind', 'object_id', 'version', 'digest'}
-                    or source['kind'] != 'REVIEW' or not isinstance(source['object_id'], str)
-                    or not source['object_id'].startswith('trading/review/arrangement/')):
-                raise ValueError('an exact personal retrospective is required')
-            historical = objects.get('REVIEW', source.get('object_id'), version=source.get('version'))
-            if (not historical or decisions.binding(historical) != source or historical['scope'] != 'PERSONAL'
-                    or 'retrospective' not in historical['payload'] or historical['known_ms'] > millis(run['known_at'])
-                    or historical['source_ref'] == run['ref']):
-                raise Conflict('cite an existing personal position retrospective from an earlier evaluation')
-            row['prior_retrospective'] = {'review': source, 'applicability': decisions._text(
-                cited['applicability'], 'why the prior experience applies or differs now')}
-
-
-def decision_context(portfolio):
-    """Project the economic comparison; execution records remain available in followup_context."""
-    if not portfolio:
-        return portfolio
-    plan = portfolio['payload']
-    fields = ('previous', 'previous_choice', 'current_choice', 'adoption', 'relation', 'reason',
-              'input_review', 'arrangement')
-    reviews = {subject: {k: row[k] for k in fields if k in row}
-               for subject, row in plan.get('member_reviews', {}).items()}
-    return {**portfolio, 'payload': {**plan, 'member_reviews': reviews}}
-
-
 def followup_context(db, portfolio):
     objects = Entities(db)
     context = {}
@@ -353,34 +175,41 @@ def followup_context(db, portfolio):
     return context
 
 
-def assessment(market, scopes, primary, alternatives, interactions):
+def assessment(market, scopes, primary, alternatives, interactions, compensation):
     if not primary.strip() or len(alternatives) != len(market['payload']['result']['alternatives']):
         raise ValueError('assess the primary scenario and each frozen alternative')
     if any(not effect.strip() for effect in alternatives):
         raise ValueError('each frozen alternative needs its joint portfolio effect')
+    monthly = {s for s, policy in scopes.items() if policy['kind'] == 'MONTHLY'}
+    overlays = scopes.keys() - monthly
     links = set()
     for entry in interactions:
         subject, source = entry['subject'], entry['depends_on']
-        link = (subject, source)
-        if (subject not in scopes or source not in scopes or subject == source
-                or link in links or not entry['reason'].strip()):
-            raise ValueError('portfolio interactions need distinct applicable subjects and an actual dependency')
-        links.add(link)
-    return {'primary': primary, 'alternatives': alternatives, 'interactions': interactions}
+        if (subject not in overlays or source not in scopes or subject == source
+                or (subject, source) in links or not entry['reason'].strip()):
+            raise ValueError('assess compensation against its inputs after fixing the independent monthly contributions')
+        links.add((subject, source))
+    if not isinstance(compensation, dict) or compensation.keys() != overlays:
+        raise ValueError('compare the incremental value of each opportunity and protective contract')
+    for subject, change in compensation.items():
+        if (not isinstance(change, dict) or set(change) != {'primary', 'alternatives'}
+                or not isinstance(change['alternatives'], list) or len(change['alternatives']) != len(alternatives)
+                or not all(isinstance(p, str) and p.strip() for p in [change['primary'], *change['alternatives']])):
+            raise ValueError('compare the same baseline with and without the overlay in each frozen scenario')
+        sources = {source for member, source in links if member == subject}
+        if monthly and not sources.intersection(monthly):
+            raise ValueError('link each overlay to the monthly group to which it adds exposure or protection')
+        if subject in linked_sources(interactions, sources):
+            raise ValueError('compensation dependencies must be acyclic')
+    return {'allocation_method': decisions.ALLOCATION_METHOD, 'primary': primary, 'alternatives': alternatives,
+            'interactions': interactions, 'compensation': compensation}
 
 
 def _selection(record):
     if record is None:
         return None
     payload = record['payload']
-    policy = payload['policy']
-    result = payload['result']
-    actions = {state: branch['decision'] for state, branch in result.get('conditional_actions', {}).items()}
-    zone = result.get('value_zone', {})
-    entry = policy.get('entry_reference') if policy.get('position_status') == 'PRESENT' else None
-    return (policy['basis'], result['decision'], result.get('amount'), entry['price'] if entry else None,
-            actions, result.get('plan_steps', {}), tuple(zone.get(key) for key in ('lower', 'upper', 'quote_unit')),
-            {(ref['file'], ref['quote']) for ref in payload['fact_refs']})
+    return (payload['policy']['basis'], _choice(record), payload['result'].get('material_risk'))
 
 
 def _links(interactions):
@@ -432,14 +261,6 @@ def save(database, *, market, records, assessed, run, expected_version):
     evidence = [{'type': 'BLOB', 'digest': market_ref['digest'], 'relation': 'FROZEN_MARKET_BASIS'}]
     evidence += [{'type': 'BLOB', 'digest': refs[subject]['digest'], 'relation': 'PORTFOLIO_DECISION'}
                  for subject in sorted(refs)]
-    for row in assessed['member_reviews'].values():
-        related = [row[k] for k in ('arrangement_feedback', 'last_user_feedback', 'last_retrospective') if k in row]
-        if 'accepted_arrangement' in row:
-            evidence.append({'type': 'BLOB', 'digest': row['accepted_arrangement']['digest'], 'relation': 'USER_ACCEPTED_PLAN'})
-        if 'prior_retrospective' in row:
-            related.append(row['prior_retrospective']['review'])
-        for digest in dict.fromkeys(ref['digest'] for ref in related):
-            evidence.append({'type': 'BLOB', 'digest': digest, 'relation': 'ARRANGEMENT_REVIEW'})
     objects.put({
         'kind': 'PLAN', 'object_id': OBJECT_ID, 'scope': 'PERSONAL',
         'payload': payload, 'known_at': run['known_at'], 'observed_at': run['known_at'],
@@ -448,3 +269,57 @@ def save(database, *, market, records, assessed, run, expected_version):
         'dependencies': evidence,
     }, expected_version=expected_version)
     return current(database)
+
+
+def _public_changes(db, records, at):
+    """Group only the public causes actually awaiting review on these plan members."""
+    members = {key('PLAN', decisions.PERSONAL_PREFIX + s): s for s in records}
+    if not members:
+        return {}
+    slots = ','.join(['%s'] * len(members))
+    rows = db.rows('SELECT r.entity_key,r.requirement_key,r.cause_version,c.kind,c.object_id,v.digest '
+                   'FROM review_requirements r JOIN entities c ON c.entity_key=r.cause_key '
+                   'JOIN entity_versions v ON v.entity_key=c.entity_key AND v.version=r.cause_version '
+                   f"WHERE r.entity_key IN ({slots}) AND c.scope='PUBLIC' AND c.kind IN ('DECISION','REVIEW') "
+                   'AND r.resolved_ms IS NULL AND r.opened_ms<=%s AND v.known_ms<=%s '
+                   'ORDER BY r.entity_key,c.object_id,r.cause_version', (*members, millis(at), millis(at)))
+    grouped = {}
+    for row in rows:
+        item = grouped.setdefault(members[row['entity_key']], {'requirements': [], 'causes': {}})
+        item['requirements'].append(row['requirement_key'])
+        item['causes'][row['object_id']] = {'object_id': row['object_id'], 'kind': row['kind'],
+                                           'version': row['cause_version'], 'digest': row['digest']}
+    return grouped
+
+
+def public_review_inputs(db, records, at):
+    result = {}
+    for subject, group in _public_changes(db, records, at).items():
+        causes = []
+        for ref in group['causes'].values():
+            payload = db.value(ref['digest'])['payload']
+            causes.append({'source': ref, 'judgement': payload.get('explanation')
+                           or payload.get('result', {}).get('conclusion'), 'condition_id': payload.get('condition_id')})
+        result[subject] = {'basis': identity(group['requirements']), 'causes': causes}
+    return result
+
+
+def resolve_public_changes(db, portfolio, records, reviews, run):
+    objects = Entities(db)
+    for subject, group in _public_changes(db, records, run['known_at']).items():
+        basis = identity(group['requirements'])
+        review = reviews.get(subject, {})
+        if review.get('public_review_basis') != basis:
+            raise Conflict('read public_changes and explain which risk survives before adopting ' + subject)
+        review_id = decisions.REVIEW_PREFIX + 'portfolio/' + basis
+        record = records[subject]
+        objects.put({'kind': 'REVIEW', 'object_id': review_id, 'scope': 'PERSONAL', 'source_ref': run['ref'],
+                     'known_at': run['known_at'], 'observed_at': run['known_at'], 'method_version': run['method_version'],
+                     'change_reason': 'Assess the outstanding public changes against the scheduled portfolio',
+                     'payload': {'subject': decisions.binding(record), 'requirements': group['requirements'],
+                                 'outcome': 'REASSESSED', 'explanation': review['reason']},
+                     'dependencies': [{'type': 'BLOB', 'digest': portfolio['digest'], 'relation': 'PORTFOLIO_DECISION'},
+                                      *({'type': 'BLOB', 'digest': ref['digest'], 'relation': 'REVIEWED_PUBLIC_CHANGE'}
+                                        for ref in group['causes'].values())]}, expected_version=0)
+        for requirement in group['requirements']:
+            objects.resolve(requirement, review_id)

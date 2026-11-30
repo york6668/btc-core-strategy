@@ -122,6 +122,33 @@ def _check_report_base(db, destination, expected):
         raise Conflict('a different complete edition was displayed; rebase the changes before dispatch')
 
 
+def allocation_updates(db, base, portfolio, market):
+    if (not base or not portfolio or portfolio['payload']['market'] != market
+            or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
+        return []
+    displayed = trading_report.displayed_modules(base)['allocation']
+    objects = Entities(db)
+    changes = []
+    for subject, ref in portfolio['payload']['decisions'].items():
+        prior = base.get('allocation_terms', {}).get(subject)
+        before = displayed.get(subject)
+        if not prior or not before:
+            continue
+        member = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        result = member['payload']['result']
+        changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
+        established_date = 'planned_date' in result and 'planned_date' not in prior
+        if not (changed or established_date):
+            continue
+        after = result['reason'].split('。', 1)[0].strip()
+        if after in before:
+            after = result['reason']
+        if after and after not in before:
+            changes.append({'member': ref, 'change': {'impact': 'PLAN', 'base_report_id': base['report_id'],
+                            'path': 'allocation.' + subject, 'before': before, 'after': after}})
+    return changes
+
+
 def missing_monthly_comparison(db, base, portfolio, market):
     """Find a first substantive tranche comparison that never reached the last confirmed edition."""
     if not base or not portfolio or portfolio['payload']['market'] != market:
@@ -148,6 +175,8 @@ def missing_monthly_comparison(db, base, portfolio, market):
             continue
         rate = current['payload'].get('market_inputs', {}).get('rate_expectation')
         prior_result = prior['payload']['result']
+        if choice.get('planned_date') != prior_result.get('planned_date'):
+            continue
         if prior_result['decision'] == 'UNRESOLVED' or 'allocation.' + subject in base.get('pending_review', {}):
             continue
         if (rate and millis(rate['as_of']) <= prior['known_ms']

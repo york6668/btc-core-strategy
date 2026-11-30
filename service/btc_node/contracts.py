@@ -120,11 +120,6 @@ STRINGS = {'type': 'array', 'items': TEXT}
 CONDITION_LOOKUP = obj({'target': OBJECT, 'condition_id': TEXT}, ['target', 'condition_id'])
 THESIS_TEST = obj({'outcome': {'type': 'string', 'enum': ['SUPPORTED', 'REFUTED', 'UNRESOLVED']}, 'reason': TEXT},
                   ['outcome', 'reason'])
-USER_FEEDBACK = obj({
-    'target': OBJECT,
-    'type': {'type': 'string', 'enum': ['ACCEPTED', 'DECLINED', 'NOT_EXECUTED', 'PARTIALLY_EXECUTED', 'EXECUTED']},
-    'confirmed_at': TIME, 'fact_ref': obj({'file': TEXT, 'quote': TEXT}, ['file', 'quote']),
-}, ['target', 'type', 'confirmed_at', 'fact_ref'])
 DECISION_RESULT = {
     'type': 'object',
     'description': 'Decision with conditions [{id,criterion,review_at}]. For a bounded forecast supply '
@@ -138,7 +133,7 @@ MARKET_RESULT = {
                    'Identify a mechanism or valuation change before carrying an intraday observation into that horizon. '
                    'For an established cycle path supply primary or an alternative as {source,quote,implication}. '
                    'Use source=thesis/<key>/<field> for its economic premise. Explain what it means at this price. '
-                   'New independent paths can use prose. Put confirmation levels and observation times in conditions. '
+                   'With active cycle theses bind each path to its premise; without a thesis use economic prose. Put confirmation levels and observation times in conditions. '
                    'Count overlapping cash-flow or discount-rate effects once. '
                    'Write each product valuation once in valuations[name] with '
                    'assessment (current-price judgement), basis (independent value comparison and downside), '
@@ -156,34 +151,22 @@ MARKET_RESULT = {
 }
 PERSONAL_RESULT = {
     **DECISION_RESULT,
-    'description': DECISION_RESULT['description'] + ' Rank each choice from current market evidence and the investment purpose. '
-                   'Prior fills do not select the direction or contribution. Monthly baskets compare zero, the budget and feasible tranches. '
-                   'Give runner_up_amount. In comparisons[{amount,reason}] the selected amount owns the investor rationale: '
-                   'which public fact distinguishes the paths, why the chosen exposure fits the capital, what it forgoes and '
-                   'what would reverse it. Include the next opportunity for DEFER or why forgo it for SKIP. '
-                   'Omit a separate top-level reason on ranked monthly input. The service adopts the chosen rationale into '
-                   'result.reason with the actual group, amount, budget, runner-up and currency. '
-                   'Supply comparison_at_price={holding_period,ranking_basis:{source,quote},switch_when,horizon?,cases?}. '
-                   'Cite a passage from a frozen input selected in market_refs for the ranking, independently of case arithmetic. '
-                   'Use the common investment holding period. For each timing or investment case give assumption, all '
-                   'constituent returns_pct, and cash_pct for its horizon. The service computes the weighted advantage. '
-                   'For resolved monthly choices, price_basis '
-                   'selects one or more bound valuation keys with price_implication. An explicit {valuation,quote} cites that exact judgement. '
-                   'DEFER selects zero with a review later in the same month. SKIP closes the month and needs month_close_reason, '
-                   'the reader-facing reason to forgo the remaining investable windows even after a possible improvement. '
-                   'Only actionable contingencies have plan_steps[condition_id] '
-                   '{outcome: SUPPORTED or REFUTED, action}; other conditions are for reassessment. While the protective contract is in the analysis scope, '
-                   'evaluate the trend and current contract price against downside protection, rebound cost and carry for '
-                   'REDUCE, KEEP and INCREASE. The winning direction_comparison entry supplies the adopted reason. '
-                   'State the decisive market evidence and what would change the direction.',
+    'description': 'MONTHLY supplies planned_date from policies, decision, amount, reason, risk and opportunity_cost. '
+                   'CONTINUE at the full policy budget is the standing contribution. A lower amount requires material_risk, '
+                   'comparisons including zero and the baseline, runner_up_amount, price_basis and comparison_at_price '
+                   '{holding_period,ranking_basis:{source,quote},switch_when,horizon?,cases?}; give the reason in the winning comparison. '
+                   'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
+                   'UNRESOLVED records the material missing evidence in gap and has no amount. '
+                   'Price the independent opportunity within its monthly allowance. For a protective contract evaluate '
+                   'unit downside protection, rebound loss and funding at the current price; direction_comparison has REDUCE, KEEP, INCREASE.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,
-     'facts': OBJECT, 'fact_refs': OBJECTS, 'result': PERSONAL_RESULT, 'evidence': OBJECTS,
+     'result': PERSONAL_RESULT, 'evidence': OBJECTS,
      'market_refs': STRINGS, 'entry_reference': TEXT,
      'notification': {'type': 'object', 'description': 'Use scope=DIRECTION only for an ordinary update of the '
                       'original short direction. Ordinary original-short updates default to that projection.'}},
-    ['subject', 'expected_version', 'policy_basis', 'facts', 'fact_refs', 'market_refs', 'result', 'evidence'],
+    ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
 )
 TRADING_FIELDS = {
     'open': ({'market': OBJECT}, ['market']),
@@ -224,7 +207,6 @@ TRADING_FIELDS = {
     'thesis_recap': ({'target': OBJECT, 'expected_version': VERSION, 'direction': THESIS_TEST,
                       'mechanism': THESIS_TEST, 'timing': THESIS_TEST, 'lesson': TEXT, 'evidence': OBJECTS},
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
-    'personal_decision': PERSONAL_DECISION_FIELDS,
     'portfolio_decision': (
         {'expected_version': VERSION, 'market': OBJECT, 'primary': TEXT, 'alternatives': STRINGS,
          'interactions': {'type': 'array', 'items': obj(
@@ -232,17 +214,15 @@ TRADING_FIELDS = {
          'member_reviews': {'type': 'object', 'additionalProperties': obj({
              'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',
                                                     'READY', 'ADDITIONAL']},
-             'reason': TEXT, 'review_basis': TEXT, 'user_feedback': {'type': 'array', 'items': USER_FEEDBACK},
-             'prior_retrospective': obj({'review': OBJECT, 'applicability': TEXT}, ['review', 'applicability']),
-             'retrospective': obj({'target': OBJECT, 'scope': {'type': 'string', 'enum': ['PLAN_ONLY', 'CONFIRMED_EXECUTION']},
-                                   'position_result': TEXT, 'application': TEXT, 'evidence': OBJECTS},
-                                  ['target', 'scope', 'position_result', 'application', 'evidence'])},
+             'reason': TEXT, 'review_basis': TEXT, 'public_review_basis': TEXT},
              ['relation', 'reason'])},
+         'compensation': {'type': 'object', 'additionalProperties': obj({'primary': TEXT, 'alternatives': STRINGS},
+                            ['primary', 'alternatives'])},
          'decisions': {'type': 'array', 'items': obj(*PERSONAL_DECISION_FIELDS)}, 'reuse': OBJECT},
-        ['expected_version', 'market', 'primary', 'alternatives', 'interactions', 'decisions', 'reuse'],
+        ['expected_version', 'market', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse'],
     ),
     'review': ({'target': OBJECT, 'condition_id': TEXT, 'outcome': TEXT, 'explanation': TEXT, 'evidence': OBJECTS,
-                'impact': TEXT, 'next_review_at': TIME, 'notification': OBJECT, 'legacy_action': TEXT},
+                'impact': TEXT, 'next_review_at': TIME, 'notification': OBJECT, 'benchmark_comparison': OBJECT},
                ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
     'research': ({'scope': SCOPE, 'subject': TEXT, 'question': TEXT, 'evidence': OBJECTS,
                   'expected_version': VERSION, 'outcome': OBJECT},

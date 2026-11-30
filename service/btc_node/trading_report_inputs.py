@@ -23,7 +23,7 @@ def _cash_components(terms):
 
 def allocation_changes(base, edits, terms, basis, records, portfolio, *, correction, assessed_at):
     """Apply edits to confirmed allocation text only where its own sources or scope warrant them."""
-    from .trading_report import edit_item
+    from .trading_report import cash_summary, edit_item
     edits = dict(edits)
     output = {}
     prior_copy = (base or {}).get('modules', {}).get('allocation', {})
@@ -33,6 +33,9 @@ def allocation_changes(base, edits, terms, basis, records, portfolio, *, correct
             if subject in edits or prior_copy.get(subject) != paragraph:
                 output[subject] = paragraph
             edits.pop(subject, None)
+    if any(isinstance(v, dict) for v in terms['cash'].values()):
+        output['cash'] = cash_summary(terms['cash'])
+        edits.pop('cash', None)
     if not base or not base['seeded']:
         return {**edits, **output}
     old_terms = base.get('allocation_terms', {})
@@ -126,22 +129,7 @@ def prior_position(db, destination, position, at):
     view = _fields(shown, ('report_id', 'completed_at', 'decision', 'position_line', 'position_pending_review'))
     if not prior or binding(prior) != ref:
         return view
-    original = trading_portfolio._arrangement(objects, prior, at)
-    previous_root = binding(original)
-    view.update(action=position_action(prior), arrangement=previous_root,
-                value_zone=trading_portfolio._choice(prior).get('value_zone'))
-    if prior['digest'] == position['digest'] or view['action'] != position_action(position):
-        return view
-    current_root = trading_portfolio._arrangement(objects, position, at)
-    if binding(current_root) == previous_root:
-        return view
-    adoption = trading_portfolio.first_member_review(objects, current_root, at)
-    source = adoption.get('previous')
-    if adoption.get('relation') == 'ADDITIONAL' and source:
-        predecessor = objects.get(source['kind'], source['object_id'], version=source['version'])
-        if (predecessor and binding(predecessor) == source and
-                binding(trading_portfolio._arrangement(objects, predecessor, at)) == previous_root):
-            view['addition_to_displayed_arrangement'] = True
+    view.update(action=position_action(prior), value_zone=trading_portfolio._choice(prior).get('value_zone'))
     return view
 
 
@@ -162,13 +150,10 @@ def position_explanation(record, previous, edit=None):
     if change:
         summary.update(transition=change, previous_report_id=previous_id)
     elif previous and not previous.get('position_pending_review') and position_action(record) in ('REDUCE', 'INCREASE'):
-        if previous.get('addition_to_displayed_arrangement'):
-            summary.update(comparison='本轮的规模调整建议是在上次建议基础上的新增调整。', previous_report_id=previous_id)
-        else:
-            zone = payload['result'].get('value_zone')
-            current_zone = _fields(zone, ('lower', 'upper', 'quote_unit')) if zone else None
-            if previous.get('value_zone') != current_zone:
-                summary.update(comparison='本轮重估了这一方向的适用价位。', previous_report_id=previous_id)
+        zone = payload['result'].get('value_zone')
+        current_zone = _fields(zone, ('lower', 'upper', 'quote_unit')) if zone else None
+        if previous.get('value_zone') != current_zone:
+            summary.update(comparison='本轮重估了这一方向的适用价位。', previous_report_id=previous_id)
     return summary
 
 
@@ -184,6 +169,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
     allocation['portfolio'] = binding(portfolio)
     allocation['scenarios'] = _fields(plan, ('primary', 'alternatives'))
     allocation['interactions'] = plan.get('interactions', [])
+    allocation['compensation'] = plan.get('compensation', {})
     unavailable = set(plan.get('unavailable_members', {})) | (records.keys() - plan['decisions'].keys())
     for subject, ref in plan['decisions'].items():
         record = records.get(subject)
@@ -195,7 +181,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         policy, choice = payload['policy'], payload['result']
         member = _fields(policy, ('kind', 'budget', 'currency'))
         member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'risk', 'runner_up_amount',
-                                       'gap', 'value_zone', 'valid_until', 'plan_steps')))
+                                       'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
         comparison = choice.get('comparison_at_price') or {}
         if 'holding_period' in comparison:
@@ -214,8 +200,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         if subject == POSITION_SUBJECT:
             member.update(direction=position_line, decision_paragraph=position_choice(choice)['reason'],
                           previous_display=_fields(previous_position or {}, ('report_id', 'decision', 'action', 'value_zone')))
-            member.update(_fields(choice, ('direction_comparison', 'conditional_actions')))
-            member['fact_refs'] = payload.get('fact_refs', [])
+            member.update(_fields(choice, ('direction_comparison',)))
         allocation['members'][subject] = member
         if policy['kind'] == 'MONTHLY':
             allocation['cash_sources'].append(subject)

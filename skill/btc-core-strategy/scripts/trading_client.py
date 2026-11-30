@@ -207,14 +207,15 @@ def request(config, run_id, arguments, stdin):
         return call(method, params)
     public_risk = method == 'trading.report' and params.get('purpose') == 'RISK' and params.get('decisions') == []
     silent_review = method == 'trading.assess_feedback' and params.get('outcome') == 'SILENT'
-    if (silent_review or method in {'trading.personal', 'trading.personal_decision', 'trading.portfolio_decision',
+    if (silent_review or method in {'trading.personal', 'trading.portfolio_decision',
                                     'trading.policy', 'trading.seed_policy', 'trading.report',
                                     'trading.begin_delivery'}) and not public_risk:
         binding = call('trading.personal_ready', {})
         if not binding['ok'] and method != 'trading.begin_delivery':
             return binding
         if binding['ok']:
-            sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True)
+            sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
+                       policy_only=not (method == 'trading.personal' and params.get('operation_records')))
     if method == 'trading.personal':
         seeded = call('trading.seed_policy', {}, 'trading-policy:' + key)
         if not seeded['ok']:

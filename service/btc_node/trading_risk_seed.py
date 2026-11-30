@@ -45,7 +45,7 @@ def _public_copy(db, run, target, market, base, supplied):
     if supplied['market'] != trading_decisions.binding(market):
         raise SeedPending('PUBLIC_REPORT_SECTIONS_CHANGED')
     author_run = run
-    if base and base.get('seeded'):
+    if base and base.get('seeded') and base.get('public_market') == trading_decisions.binding(market):
         author_run = {**run, 'known_at': base.get('reviewed_at') or base['assessed_at']}
     return trading_public_report.prepare(db, author_run, target, market, base, {
         'base_report_id': (base or {}).get('report_id'), 'changes': supplied['sections'],
@@ -104,14 +104,13 @@ def _choice_text(subject, record, scope):
 
 
 def _portfolio_inputs(db, run, release, assessed_at):
-    from .trading import confirmed_files, personal_state, policies
+    from .trading import personal_state, policies
     portfolio = trading_portfolio.current(db)
     if not portfolio or portfolio['known_ms'] > millis(assessed_at):
         raise SeedPending('PORTFOLIO_ADOPTION_REQUIRED')
     scope, status = policies(db, release)
     plan = portfolio['payload']
     records, pending = {}, set()
-    files = confirmed_files(db)
     objects = Entities(db)
     for subject, ref in {**plan.get('unavailable_members', {}), **plan['decisions']}.items():
         if subject not in scope and subject not in status['unavailable']:
@@ -119,13 +118,15 @@ def _portfolio_inputs(db, run, release, assessed_at):
         member = objects.get(ref['kind'], ref['object_id'], version=ref['version'])
         if not member or trading_decisions.binding(member) != ref or member['known_ms'] > millis(assessed_at):
             raise SeedPending('PORTFOLIO_MEMBER_SOURCE_REQUIRED')
+        if member['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD:
+            continue
         records[subject] = member
         current = objects.get(ref['kind'], ref['object_id'])
         if (not current or trading_decisions.binding(current) != ref or subject not in scope
-                or personal_state(db, member, scope[subject], files, run)['status'] not in {'CURRENT', 'UNRESOLVED'}):
+                or personal_state(db, member, scope[subject], run)['status'] not in {'CURRENT', 'UNRESOLVED'}):
             pending.add('allocation.' + subject)
     missing = (scope.keys() | status['unavailable'].keys()) - records.keys()
-    if not records and (missing or status['state'] != 'CURRENT'):
+    if not records and not scope:
         raise SeedPending('PORTFOLIO_SCOPE_REASSESSMENT_REQUIRED')
     pending.update('allocation.' + s for s in missing)
     binding = {'portfolio': trading_decisions.binding(portfolio),
@@ -184,10 +185,9 @@ def build(db, run, release, assessed_at, public_seed, previous):
         cash_gap |= not policy or policy['kind'] == 'MONTHLY'
     if cash_gap or any('allocation.' + s in pending for s in monthly):
         pending.add('allocation.cash')
-    cash = [((amount + ' ' + unit) if amount is not None else unit + ' 金额待核定')
-            for unit, amount in terms['cash'].items()]
+    cash = trading_report.cash_summary(terms['cash'])
     if cash:
-        allocation['cash'] = '**月度规划留存。** ' + '、'.join(cash) + '。'
+        allocation['cash'] = '**月度规划留存。** ' + cash.rstrip('。') + '。'
     elif cash_gap:
         allocation['cash'] = '已采纳的月度决定尚不足以确定留存金额。'
     else:
@@ -198,14 +198,18 @@ def build(db, run, release, assessed_at, public_seed, previous):
         units = {scope[s]['currency'] for s in missing if s in scope and scope[s]['kind'] == 'MONTHLY'}
         if any(s not in scope for s in missing):
             units.update(terms['cash'])
-        terms['cash'].update({unit: None for unit in units})
+        if any(isinstance(v, dict) for v in terms['cash'].values()):
+            for balances in terms['cash'].values():
+                balances.update({u: None for u in balances if u in units})
+        else:
+            terms['cash'].update({unit: None for unit in units})
     _, seed = trading_report.compose(None, {**sections, 'allocation': allocation}, assessed_at, line,
                                      members=order, source_times=times)
     # This is an adopted source edition. Only a native receipt advances the destination baseline.
     seed.update(report_id=(previous or {}).get('report_id'), reviewed_at=times['allocation.cash'],
                 pending_review={p: assessed_at for p in pending}, allocation_terms=terms, valid_until=expiries,
                 basis=report_basis(db, run, market, records, copy['sources'],
-                                   portfolio['payload'].get('member_reviews') if portfolio else None),
+                                   portfolio['payload'] if portfolio else None),
                 public_market=copy['market'], market_sources=copy['sources'],
                 seed_sources=sources)
     if explanation:

@@ -126,11 +126,24 @@ def sentences(source):
     return [unit for unit in units if any(c.isalnum() for c in _REFERENCES.sub('', unit))]
 
 
+def cash_summary(balances):
+    def display(unit, amount):
+        return amount + ' ' + unit if amount is not None else unit + ' 待核定'
+    if any(isinstance(v, dict) for v in balances.values()):
+        return '。'.join(month + ' 规划留存 ' + '、'.join(display(u, n) for u, n in values.items())
+                        for month, values in balances.items()) + '。'
+    return '、'.join(display(unit, amount) for unit, amount in balances.items())
+
+
 def check_allocation_amounts(item, text, terms):
     """Check the actual final copy against the amounts known for this allocation."""
     if terms.get('unavailable') or item == POSITION_SUBJECT:
         return
     if item == 'cash':
+        if any(isinstance(v, dict) for v in terms.values()):
+            if cash_summary(terms) not in text:
+                raise Conflict('show the separate planning balances for the respective months')
+            return
         required = terms.items()
     else:
         keys = ('amount', 'budget', 'runner_up_amount') if terms.get('kind') == 'MONTHLY' else ('amount',)
