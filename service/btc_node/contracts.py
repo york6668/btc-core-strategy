@@ -157,15 +157,16 @@ MARKET_RESULT = {
 PERSONAL_RESULT = {
     **DECISION_RESULT,
     'description': 'MONTHLY supplies planned_date from policies, decision, amount, reason, risk and opportunity_cost. '
-                   'CONTINUE at the full policy budget is the standing contribution. A lower amount requires material_risk, '
+                   'Use conditions [{id,review_of,review_at,market_condition?}], omit criterion. For MONTHLY use [] or review_of=policy_date on its date or a frozen impaired/open valuation key. '
+                   'At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for the scheduled amount. A lower amount requires material_risk, '
                    'comparisons including zero and the baseline, runner_up_amount, price_basis and comparison_at_price '
                    '{holding_period,ranking_basis:{source,quote},switch_when,horizon?,cases?}. For an exception cite an IMPAIRED holding_case '
                    'via source=valuation/<name>, quote=its full assessment. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
-                   'Opportunities and the protective short cite case_basis {source,quote} for the underlying. Its economic direction is distinct from the quote used for sizing. '
+                   'Opportunities cite case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'Price the independent opportunity within its monthly allowance. For a protective contract evaluate '
-                   'one unit at the current price. Supply unit_assessment {basis:{source,quote},protection,rebound,carry,reassess_when} and direction_comparison {REDUCE,KEEP,INCREASE}. All conditions must depend only on public economic observations.',
+                   'one unit at the current contract price. Give the decisive trade-off in reason and supply unit_assessment {basis:{source,quote},protection,rebound,carry,reassess_when} and direction_comparison {REDUCE,KEEP,INCREASE}. All conditions must depend only on public economic observations.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,

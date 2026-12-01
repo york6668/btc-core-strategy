@@ -74,7 +74,7 @@ def _label(subject, policy, scoped):
 
 def _choice_text(subject, record, scope):
     policy, choice = record['payload']['policy'], record['payload']['result']
-    paragraph = trading_decisions.monthly_decision_text(choice)
+    paragraph = trading_decisions.allocation_decision_text(record['payload'])
     if paragraph is not None:
         return paragraph
     name = _label(subject, policy, scope.get(subject))
@@ -196,11 +196,10 @@ def build(db, run, release, assessed_at, public_seed, previous):
         allocation['cash'] += ' 该金额只涵盖已采纳的月度组，全部月度留存仍待核定。'
     if cash_gap:
         units = {scope[s]['currency'] for s in missing if s in scope and scope[s]['kind'] == 'MONTHLY'}
-        if any(s not in scope for s in missing):
-            units.update(terms['cash'])
+        unknown_scope = any(s not in scope for s in missing)
         if any(isinstance(v, dict) for v in terms['cash'].values()):
             for balances in terms['cash'].values():
-                balances.update({u: None for u in balances if u in units})
+                balances.update({u: None for u in balances if unknown_scope or u in units})
         else:
             terms['cash'].update({unit: None for unit in units})
     _, seed = trading_report.compose(None, {**sections, 'allocation': allocation}, assessed_at, line,

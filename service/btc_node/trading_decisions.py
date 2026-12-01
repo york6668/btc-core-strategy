@@ -23,7 +23,7 @@ REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'MONTHLY_POLICY_AND_COMPENSATION_V2'
+ALLOCATION_METHOD = 'MONTHLY_POLICY_AND_COMPENSATION_V3'
 SHORT_DIRECTIONS = ('REDUCE', 'KEEP', 'INCREASE')
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
@@ -101,8 +101,8 @@ def _condition_reference(value):
             'reason': _text(value['reason'], 'condition transition reason')}
 
 
-def _conditions(values, *, valid_until):
-    if not isinstance(values, list) or not values:
+def _conditions(values, *, valid_until, personal=False, allow_empty=False):
+    if not isinstance(values, list) or (not values and not allow_empty):
         raise ValueError('a decision needs a testable review condition')
     ids = set()
     conditions = []
@@ -116,6 +116,10 @@ def _conditions(values, *, valid_until):
         ids.add(condition_id)
         condition = {'id': condition_id, 'criterion': _text(value.get('criterion'), 'review criterion'),
                      'review_at': value['review_at']}
+        if personal:
+            condition['review_of'] = value['review_of']
+            if 'market_condition' in value:
+                condition['market_condition'] = value['market_condition']
         if value.get('observation_end') is not None:
             _time(value['observation_end'], 'original observation cutoff')
             condition['observation_end'] = value['observation_end']
@@ -125,13 +129,14 @@ def _conditions(values, *, valid_until):
     return conditions
 
 
-def _horizon(result, run):
+def _horizon(result, run, *, personal=False, allow_empty=False):
     cutoff = _time(run.get('known_at'), 'frozen knowledge cutoff')
     expiry = _time(result.get('valid_until'), 'decision expiry')
     if expiry <= cutoff or expiry <= millis():
         raise ValueError('a new decision must have a future expiry')
     horizon = {'valid_until': result['valid_until'],
-               'conditions': _conditions(result.get('conditions'), valid_until=expiry)}
+               'conditions': _conditions(result.get('conditions'), valid_until=expiry,
+                                         personal=personal, allow_empty=allow_empty)}
     if 'retired_conditions' in result:
         if not isinstance(result['retired_conditions'], list):
             raise ValueError('retired conditions must be a list of original conditions and reasons')
@@ -207,7 +212,8 @@ def assessment_gap(payload):
 
 def _plan_period(payload):
     result = payload['result']
-    return payload.get('allocation_method'), assessment_gap(payload), result.get('planned_date', result.get('month'))
+    return (payload.get('allocation_method'), assessment_gap(payload), result.get('planned_date', result.get('month')),
+            payload.get('policy', {}).get('basis') if payload.get('allocation_method') == ALLOCATION_METHOD else None)
 
 
 def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_version, reason):
@@ -223,8 +229,15 @@ def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_v
                 if (origin['kind'] != kind or origin['object_id'] != object_id
                         or _plan_period(origin['payload']) != _plan_period(payload)):
                     raise Conflict('start a fresh market condition for this policy period; a retired decision cannot govern it')
-    if kind != 'REVIEW' and (kind != 'PLAN' or not previous
-                             or _plan_period(previous['payload']) == _plan_period(payload)):
+                prior = next((c for c in origin['payload']['result']['conditions']
+                              if c['id'] == predecessor['condition_id']), None)
+                if not prior or prior.get('review_of') != condition.get('review_of'):
+                    raise Conflict('the previous condition must review the same economic decision')
+    if kind == 'PLAN' and previous and _plan_period(previous['payload']) != _plan_period(payload):
+        if payload['result'].get('retired_conditions'):
+            raise ValueError('retire conditions within their original mandate; the new mandate starts independently')
+        _condition_transitions(objects, None, payload['result'], {}, at=run['known_at'])
+    elif kind != 'REVIEW':
         prior = previous['payload'] if previous else {}
         prior_conditions = {c['id']: c for c in prior.get('result', {}).get('conditions', [])}
         # Provenance already established for the same test is part of its normal form.
@@ -237,7 +250,11 @@ def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_v
         if {key: value for key, value in prior.items() if key not in derived} == payload:
             if decision_state(objects.db, previous, at=run['known_at'])['status'] != 'NEEDS_REVIEW':
                 return previous
-        transitions = _condition_transitions(objects, previous, payload['result'], prior_conditions, at=run['known_at'])
+        monthly_risks = None
+        if kind == 'PLAN' and payload['policy']['kind'] == 'MONTHLY':
+            monthly_risks = monthly_holding_risks(payload['market_inputs'], {'inputs': payload['policy']})
+        transitions = _condition_transitions(objects, previous, payload['result'], prior_conditions,
+                                             at=run['known_at'], monthly_risks=monthly_risks)
         payload = {**payload, **transitions}
     # The business horizon belongs to the decision itself. Generic expiry
     # handling must not require closing an unrelated or unverified forecast.
@@ -455,7 +472,7 @@ def _monthly_reason(policy, choice, rationale):
     unit = policy['currency']
     return (f"{choice['planned_date']} {group} 组{action}。建议 {choice['amount']} {unit}，"
             f"定投基准 {policy['budget']} {unit}，次选 {choice['runner_up_amount']} {unit}。"
-            + ' '.join(dict.fromkeys((choice['case_basis']['quote'], rationale,
+            + ' '.join(dict.fromkeys((rationale, choice['opportunity_cost'],
                                       choice['comparison_at_price']['switch_when']))))
 
 
@@ -494,6 +511,19 @@ def _basket_comparison(raw, policy, judgement):
     return comparison
 
 
+def allocation_decision_text(payload):
+    choice = payload['result']
+    if payload['policy']['kind'] == 'OPPORTUNITY' and payload.get('allocation_method') == ALLOCATION_METHOD:
+        policy = payload['policy']
+        action = {'WAIT': '等待', 'PARTICIPATE': '参与', 'AVOID': '回避', 'UNRESOLVED': '待复评'}[choice['decision']]
+        asset = policy.get('asset', '')
+        amount = choice.get('amount')
+        size = ('，建议 ' + amount + ' ' + policy['currency']) if amount is not None else ''
+        name = f'独立 {asset} 现货机会' if asset else '独立现货机会'
+        return f"{choice.get('month', '')} {name}{action}{size}。".lstrip() + choice['reason']
+    return monthly_decision_text(choice)
+
+
 def monthly_decision_text(choice):
     if 'planned_date' in choice:
         return choice['reason']
@@ -528,14 +558,18 @@ def contribution_schedule(policy, at, previous=None, *, run_ref=None):
     until = None
     if prior.get('decision') == 'DEFER' and previous.get('known_ms', 0) <= millis(at):
         if prior.get('planned_date') == anchor.isoformat():
-            until = prior.get('defer_until')
+            mandate = payload.get('policy', {})
+            same_budget = all(mandate.get(k) == policy.get(k) for k in ('budget', 'currency', 'calendar', 'day_of_month'))
+            if same_budget and mandate.get('weights') == policy['inputs']['weights']:
+                until = prior.get('defer_until')
         elif (not payload.get('allocation_method') and prior.get('month') == anchor.strftime('%Y-%m')
               and prior.get('valid_until') and prior.get('conditions')):
             # The old monthly writer bounded DEFER by valid_until and an in-month
             # review. Carry only that window for the identical investment mandate.
             inputs = {k: v for k, v in policy['inputs'].items() if k != 'day_of_month'}
-            prior_basis = fingerprint(encode({'kind': 'MONTHLY', 'inputs': inputs}))
-            if payload.get('policy', {}).get('basis') == prior_basis:
+            historical = {k: v for k, v in inputs.items() if k not in ('purpose', 'constraints', 'effective_from')}
+            bases = {fingerprint(encode({'kind': 'MONTHLY', 'inputs': v})) for v in (inputs, historical)}
+            if payload.get('policy', {}).get('basis') in bases:
                 until = prior['valid_until']
     following = _next_month(anchor)
     boundary = datetime(following.year, following.month, 1, tzinfo=zone)
@@ -559,8 +593,10 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     group = '／'.join(policy['inputs']['weights'])
     budget, unit = policy['budget'], policy['currency']
     judgement.update(planned_date=target, month=target[:7])
+    if utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() == target:
+        judgement['assessed_on_policy_date'] = True
     previous_payload = (previous or {}).get('payload', {})
-    if schedule.get('deferred_until') and not previous_payload.get('allocation_method'):
+    if schedule.get('deferred_until') and previous_payload.get('allocation_method') != ALLOCATION_METHOD:
         judgement['deferred_from'] = {'decision': binding(previous), 'until': schedule['deferred_until']}
     elif previous_payload.get('result', {}).get('planned_date') == target:
         origin = previous_payload['result'].get('deferred_from')
@@ -580,8 +616,17 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         return
     amount = _decimal(result.get('amount'), 'recommended contribution')
     if choice == 'CONTINUE' and amount == Decimal(budget):
-        judgement.update(amount=budget, reason=f"{target} {group} 组按定投基准安排 {budget} {unit}。"
-                         + _text(result.get('reason'), 'why the scheduled contribution remains appropriate'))
+        if monthly_holding_risks(selected, policy):
+            acceptance = result.get('risk_acceptance')
+            if not isinstance(acceptance, dict):
+                raise ValueError('explain why the dated basket can bear its material holding risk and what would change its amount')
+            judgement['risk_acceptance'] = {k: _text(acceptance.get(k), label) for k, label in (
+                ('reason', 'why this exposure is tolerable at the scheduled date given its weight and holding period'),
+                ('switch_when', 'what observable change would alter the scheduled amount'))}
+            reason = ' '.join(dict.fromkeys(judgement['risk_acceptance'].values()))
+        else:
+            reason = _text(result.get('reason'), 'why the scheduled contribution remains appropriate')
+        judgement.update(amount=budget, reason=f"{target} {group} 组按定投基准安排 {budget} {unit}。" + reason)
         return
     risk = _text(result.get('material_risk'), 'identify the material risk left uncompensated at the current price')
     judgement['material_risk'] = risk
@@ -800,6 +845,98 @@ def monthly_holding_risks(inputs, policy):
             and value.get('holding_case', {}).get('state') in {'IMPAIRED', 'OPEN_RISK'}}
 
 
+def applies_to_monthly_risk(condition, risks):
+    if condition.get('review_of') == 'policy_date':
+        return True
+    valuation = risks.get(condition.get('review_of'))
+    return bool(valuation and ('market_condition' not in condition
+                               or condition['market_condition'] in valuation.get('conditions', {})))
+
+
+def monthly_review_conditions(result, policy, risks, target, at):
+    """A monthly review can reconsider only this dated contribution, from its date or its frozen holding risks."""
+    values = result.get('conditions')
+    if not isinstance(values, list):
+        raise ValueError('use an empty conditions list when only the standing schedule applies')
+    values = list(values)
+    if any(not isinstance(v, dict) or not isinstance(v.get('review_of'), str)
+           or ('market_condition' in v and not isinstance(v['market_condition'], str)) for v in values):
+        raise ValueError('a monthly condition must identify the policy date or an applicable frozen holding risk')
+    explicit = {(v['review_of'], v.get('market_condition')) for v in values}
+    for scope, risk in risks.items():
+        for cid, check in risk.get('conditions', {}).items():
+            due = check.get('next_review_at')
+            if ((scope, cid) in explicit or (scope, None) in explicit or not due or not check.get('pending')
+                    or check.get('observation_closed') or not millis(at) < millis(due) <= millis(result['valid_until'])):
+                continue
+            condition = {'id': scope + '/' + cid, 'review_of': scope, 'market_condition': cid, 'review_at': due}
+            if check.get('observation_end'):
+                condition['observation_end'] = check['observation_end']
+            values.append(condition)
+    conditions = []
+    for value in values:
+        scope = value.get('review_of')
+        market_id = value.get('market_condition')
+        if scope == 'policy_date':
+            day = utc(_text(value.get('review_at'), 'policy date review time')).astimezone(ZoneInfo(policy['calendar'])).date()
+            if day.isoformat() != target or market_id is not None:
+                raise ValueError('a policy_date review belongs on its scheduled local date')
+            criterion = f'在计划日 {target} 复核本组定投金额。'
+        elif isinstance(scope, str) and scope in risks:
+            public = risks[scope]
+            if market_id is None:
+                trigger = '复核' + '／'.join(public['assets']) + '的持有期判断是否改变。'
+            else:
+                observed = public.get('conditions', {}).get(market_id)
+                if not observed:
+                    raise ValueError('market_condition must belong to the selected public holding risk')
+                trigger = observed['criterion']
+            criterion = f'{trigger} 据此复核 {target} 本组定投金额。'
+        else:
+            raise ValueError('a monthly condition must review the policy date or an applicable frozen holding risk')
+        if value.get('criterion', criterion) != criterion:
+            raise ValueError('the service derives the monthly criterion from its dated policy and frozen market input')
+        conditions.append({**value, 'criterion': criterion})
+    return conditions
+
+
+def overlay_review_conditions(result, policy, selected, subject):
+    """Use a frozen economic observation to reopen the overlay's own choice."""
+    unit = result.get('unit_assessment') or {}
+    anchor = (unit.get('basis') or result.get('case_basis') or {}).get('source')
+    values = result.get('conditions')
+    if not isinstance(values, list):
+        raise ValueError('supply the economic review conditions for this investment purpose')
+    conditions = []
+    for value in values:
+        if not isinstance(value, dict):
+            raise ValueError('identify the frozen observation that reopens the overlay decision')
+        source = value.get('review_of', anchor)
+        if not isinstance(source, str) or source not in selected:
+            raise ValueError('bind the review to the overlay assessment or an underlying valuation from market_refs')
+        observed = selected[source]
+        asset = policy['inputs'].get('asset') or policy['inputs'].get('product')
+        if not asset and subject in (POSITION_SUBJECT, 'independent-opportunity'):
+            asset = 'BTC'
+        if (source != anchor and anchor is not None
+                and (not source.startswith('valuation/') or asset not in observed.get('assets', ()))):
+            raise ValueError('choose the source for this overlay or its underlying valuation')
+        cid = value.get('market_condition')
+        if cid is None:
+            trigger = '复核该现货估值的折价和需求是否改变。' if policy['kind'] == 'OPPORTUNITY' else '复核该合约的下行保护、反弹损失及持有成本。'
+        else:
+            check = observed.get('conditions', {}).get(cid) if isinstance(observed, dict) and isinstance(cid, str) else None
+            if not check:
+                raise ValueError('the named public condition must belong to the cited underlying valuation')
+            trigger = check['criterion']
+        target = '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向'
+        criterion = trigger + ' 据此重估' + target + '。'
+        if value.get('criterion', criterion) != criterion:
+            raise ValueError('the overlay review criterion is derived from its source and investment purpose')
+        conditions.append({**value, 'review_of': source, 'criterion': criterion})
+    return conditions
+
+
 def legacy_valuation_names(record):
     return [name for name, value in record['payload']['result'].get('valuations', {}).items() if 'reference' not in value]
 
@@ -842,7 +979,8 @@ def market_inputs(database, record, *, at, state=None):
             state = decision_state(database, record, at=at)
         for condition in state['conditions']:
             if not condition.get('from_prior_version'):
-                check = {key: condition[key] for key in ('criterion', 'observation_end') if key in condition}
+                check = {key: condition[key] for key in ('criterion', 'observation_end', 'pending', 'next_review_at')
+                         if key in condition}
                 if condition.get('observation_closed'):
                     check['observation_closed'] = True
                 check['outcome'] = (condition['review'] or {}).get('outcome')
@@ -883,9 +1021,16 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                              'carry and an observable market reassessment condition')
         assessed = {k: _text(unit[k], 'unit contract ' + k) for k in fields}
         assessed['basis'] = _ranking_basis(database, market_inputs, unit['basis'], at)
+        instrument = policy['inputs'].get('position', {}).get('instrument')
+        source, quote = assessed['basis']['source'], assessed['basis']['quote']
+        def identifies_contract(passage):
+            return ((not instrument or instrument.upper() in passage.upper())
+                    and re.search(r'永续|合约|期货|perp|futures?|swap|derivative', passage, re.IGNORECASE))
+        if source.startswith('valuation/') or not any(identifies_contract(p) for p in (source, quote)):
+            raise ValueError('bind unit protection to the frozen assessment of the current contract and its own price')
         judgement['unit_assessment'] = assessed
-        selection = comparison[choice] if choice in SHORT_DIRECTIONS else judgement['reason']
-        judgement['reason'] = ' '.join(dict.fromkeys((selection, judgement['case_basis']['quote'], assessed['reassess_when'])))
+        selection = _text(result.get('reason'), 'the decisive unit-contract trade-off at its current price')
+        judgement['reason'] = ' '.join(dict.fromkeys((selection, assessed['reassess_when'])))
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
     if entry:
@@ -910,6 +1055,11 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
             or any(field not in inputs for field in market_refs)):
         raise ValueError('select the exact parts of the market judgement this decision depends on')
     kind = policy.get('kind')
+    fields = policy['inputs']
+    if not all(fields.get(key) for key in ('purpose', 'constraints', 'effective_from')):
+        raise Conflict('capture this policy with its effective date, purpose and constraints before deciding this subject')
+    if fields['effective_from'] > utc(run['known_at']).astimezone(ZoneInfo(policy.get('calendar', 'UTC'))).date().isoformat():
+        raise Conflict('the mandate was not yet effective at this decision cutoff')
     selected = {field: inputs[field] for field in market_refs}
     rate = inputs.get('rate_expectation')
     if kind == 'MONTHLY' and rate and set(policy.get('inputs', {}).get('weights', ())).intersection(rate['assets']):
@@ -920,36 +1070,41 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     if kind == 'MONTHLY':
         risks = monthly_holding_risks(inputs, policy)
         selected.update(risks)
+        previous = current_decision(database, subject)
+        target = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])['planned_date']
+        result = {**result, 'conditions': monthly_review_conditions(result, policy, risks, target, run['known_at'])}
+    elif kind in ('OPPORTUNITY', 'POSITION'):
+        result = {**result, 'conditions': overlay_review_conditions(result, policy, selected, subject)}
     if not standing and kind in {'MONTHLY', 'OPPORTUNITY'} and not covers_spot_policy(
             subject, policy, selected, choice=choice):
         raise ValueError('cover the products and cite a supported price comparison when ranking monthly capital or adding exposure')
     if kind not in CHOICES or choice not in CHOICES[kind]:
         raise ValueError('the choice must match its investment purpose')
-    applied_policy = {'kind': kind, 'basis': _text(policy.get('basis'), 'applicable policy and facts')}
+    applied_policy = {'kind': kind, 'basis': _text(policy.get('basis'), 'applicable policy and facts'),
+                      **{key: fields[key] for key in ('purpose', 'constraints', 'effective_from')}}
+    if policy.get('source'):
+        applied_policy['source'] = policy['source']
     ranked_monthly = kind == 'MONTHLY' and choice != 'UNRESOLVED'
     judgement = {'decision': choice,
                  'risk': _text(result.get('risk'), 'principal risk'),
                  'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
-                 **_horizon(result, run)}
+                 **_horizon(result, run, personal=True, allow_empty=kind == 'MONTHLY' or choice == 'UNRESOLVED')}
     ranked_short = kind == 'POSITION' and subject == POSITION_SUBJECT and choice in SHORT_DIRECTIONS
-    if not (ranked_monthly or ranked_short):
+    ranked_extra = kind == 'OPPORTUNITY' and 'budget' in policy and choice != 'UNRESOLVED'
+    if not (ranked_monthly or ranked_short or ranked_extra):
         judgement['reason'] = _text(result.get('reason'), 'decisive reason')
     steps = result.get('plan_steps', {})
-    if not isinstance(steps, dict) or steps.keys() - {c['id'] for c in judgement['conditions']}:
-        raise ValueError('a prearranged action must refer to a condition in this plan')
+    if not isinstance(steps, dict) or steps:
+        raise ValueError('a condition reopens its economic decision; submit the new choice after reassessment')
     judgement['plan_steps'] = {}
-    for condition_id, step in steps.items():
-        if (not isinstance(step, dict) or set(step) != {'outcome', 'action'}
-                or step['outcome'] not in {'SUPPORTED', 'REFUTED'}):
-            raise ValueError('identify the factual outcome and the action already agreed in the plan')
-        judgement['plan_steps'][condition_id] = {'outcome': step['outcome'], 'action': _text(step['action'], 'planned action')}
     if millis(judgement['valid_until']) > millis(public['payload']['result']['valid_until']):
         raise ValueError('the personal decision cannot outlive its frozen market judgement')
     if choice == 'UNRESOLVED':
         judgement['gap'] = _text(result.get('gap'), 'missing evidence that could change the choice')
     if standing and (risks or result.get('case_basis')):
         judgement['case_basis'] = _decision_case(risks or selected, result.get('case_basis'), policy)
-    if kind in ('OPPORTUNITY', 'POSITION') and (choice != 'UNRESOLVED' or result.get('case_basis')):
+    if ((kind == 'OPPORTUNITY' and choice != 'UNRESOLVED')
+            or (kind in ('OPPORTUNITY', 'POSITION') and result.get('case_basis'))):
         states = {'INTACT', 'IMPAIRED', 'OPEN_RISK'} if choice not in {'WAIT', 'UNRESOLVED'} else None
         judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy, states=states, subject=subject)
     if kind == 'MONTHLY' or (kind == 'OPPORTUNITY' and 'budget' in policy):
@@ -959,14 +1114,24 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         applied_policy.update(budget=_amount_text(budget), currency=_text(policy.get('currency'), 'policy currency'))
         if kind == 'MONTHLY':
             applied_policy.update(calendar=policy['calendar'], day_of_month=policy['day_of_month'], weights=policy['inputs']['weights'])
-            previous = current_decision(database, subject)
             scheduled_contribution(database, result, judgement, policy, selected, run, previous)
         else:
             if 'calendar' in policy:
                 judgement['month'] = _monthly_window(policy, judgement, run)
             _opportunity(judgement, policy, result, budget)
-            if judgement.get('case_basis') and judgement['case_basis']['quote'] not in judgement['reason']:
-                judgement['reason'] += ' ' + judgement['case_basis']['quote']
+            if choice != 'UNRESOLVED':
+                extra = result.get('incremental_value')
+                if not isinstance(extra, dict):
+                    raise ValueError('assess the incremental spot purchase at its own price against the dated basket')
+                judgement['incremental_value'] = {k: _text(extra.get(k), label) for k, label in (
+                    ('at_price', 'the value of adding at the current spot price relative to waiting'),
+                    ('concentration', 'the additional concentration over the standing monthly allocation'),
+                    ('switch_when', 'the price or demand evidence that would change the incremental choice'))}
+                value = judgement['incremental_value']
+                judgement['reason'] = ' '.join(dict.fromkeys((value['at_price'], value['concentration'],
+                                                              judgement['opportunity_cost'], value['switch_when'])))
+            if fields.get('asset') or subject == 'independent-opportunity':
+                applied_policy['asset'] = fields.get('asset') or 'BTC'
     if kind == 'OPPORTUNITY' and 'limit' in policy.get('inputs', {}):
         applied_policy['limit'] = policy['inputs']['limit']
     if kind == 'POSITION':
@@ -1077,7 +1242,7 @@ def _linked_condition(objects, ref, *, owner, max_version):
     return record, condition
 
 
-def _condition_transitions(objects, previous, result, prior, *, at):
+def _condition_transitions(objects, previous, result, prior, *, at, monthly_risks=None):
     """Keep still-open, displaced tests visible at their original version and clock."""
     version = previous['version'] if previous else 0
     carried, versions, handled, retired = {}, {}, set(), set()
@@ -1125,6 +1290,8 @@ def _condition_transitions(objects, previous, result, prior, *, at):
         open_refs = []
         for check in decision_state(objects.db, previous, at=at)['conditions']:
             key = check['origin']['version'], check['id']
+            if monthly_risks is not None and not applies_to_monthly_risk(check, monthly_risks):
+                continue
             if check['pending'] and key not in handled and key not in retired:
                 open_refs.append({'target': check['target'], 'condition_id': check['id'],
                                   'review_version': (check['review_ref'] or {}).get('version', 0)})

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .codec import Conflict, millis
-from .trading_decisions import binding, monthly_decision_text, position_choice, product_valuations
+from .trading_decisions import allocation_decision_text, binding, position_choice, product_valuations
 from .trading_policy import POSITION_SUBJECT
 
 
@@ -28,13 +28,17 @@ def allocation_changes(base, edits, terms, basis, records, portfolio, *, correct
     output = {}
     prior_copy = (base or {}).get('modules', {}).get('allocation', {})
     for subject, record in records.items():
-        paragraph = monthly_decision_text(record['payload']['result'])
+        paragraph = allocation_decision_text(record['payload'])
         if paragraph is not None:
             if subject in edits or prior_copy.get(subject) != paragraph:
                 output[subject] = paragraph
             edits.pop(subject, None)
-    if any(isinstance(v, dict) for v in terms['cash'].values()):
-        output['cash'] = cash_summary(terms['cash'])
+    if portfolio is not None:
+        cash = cash_summary(terms['cash'])
+        partial = any(v.get('unavailable') and v.get('kind') in (None, 'MONTHLY') for k, v in terms.items() if k != 'cash')
+        if partial:
+            cash = cash + ' 上述金额仅涵盖已核月度组，全部预算余量待核。' if cash else '本期月度预算余量待核。'
+        output['cash'] = cash or '本期没有适用的月度预算。'
         edits.pop('cash', None)
     if not base or not base['seeded']:
         return {**edits, **output}
@@ -79,7 +83,8 @@ def _fields(source, names):
 
 
 def _conditions(result):
-    return [_fields(item, ('id', 'criterion', 'review_at', 'observation_end')) for item in result['conditions']]
+    return [_fields(item, ('id', 'review_of', 'market_condition', 'criterion', 'review_at', 'observation_end'))
+            for item in result['conditions']]
 
 
 def previous_display(base):
@@ -190,7 +195,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         else:
             member.update(_fields(choice, ('opportunity_cost', 'comparisons', 'price_basis', 'supporting_price_bases',
                                            'comparison_at_price', 'amount_basis', 'month_close_reason')))
-        paragraph = monthly_decision_text(choice)
+        paragraph = allocation_decision_text(payload)
         if paragraph is not None:
             member['decision_paragraph'] = paragraph
         previous = plan.get('member_reviews', {}).get(subject, {})

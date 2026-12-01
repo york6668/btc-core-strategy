@@ -132,6 +132,7 @@ def allocation_updates(db, base, portfolio, market):
             or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
         return []
     displayed = trading_report.displayed_modules(base)['allocation']
+    previously_shown = {r['object_id']: r for r in base.get('decisions', ())}
     objects = Entities(db)
     changes = []
     for subject, ref in portfolio['payload']['decisions'].items():
@@ -144,17 +145,25 @@ def allocation_updates(db, base, portfolio, market):
             continue
         result = member['payload']['result']
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
-        established_date = 'planned_date' in result and 'planned_date' not in prior
+        date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
         retired_premise = trading_decisions.account_premise(before)
-        first_case = (member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and result.get('case_basis')
-                      and base.get('allocation_method') != trading_decisions.ALLOCATION_METHOD)
-        if not (changed or established_date or retired_premise or first_case):
+        prior_ref = previously_shown.get(ref['object_id'])
+        risk_explained = False
+        assessed_risk = any(result.get(key) for key in ('risk_acceptance', 'case_basis', 'unit_assessment'))
+        if (prior_ref and assessed_risk and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'}
+                and not changed and not date_changed):
+            old = objects.get('PLAN', ref['object_id'], version=prior_ref['version'])
+            if old and trading_decisions.binding(old) == prior_ref:
+                previous = old['payload']['result']
+                risk_explained = any(result.get(key) and not previous.get(key)
+                                     for key in ('risk_acceptance', 'case_basis', 'unit_assessment'))
+        if not (changed or date_changed or retired_premise or risk_explained):
             continue
         after = result['reason'].split('。', 1)[0].strip()
         if after in before:
             after = result['reason']
         if after and after not in before:
-            changes.append({'member': ref, 'change': {'impact': 'RISK' if retired_premise else 'PLAN', 'base_report_id': base['report_id'],
+            changes.append({'member': ref, 'change': {'impact': 'RISK' if retired_premise or risk_explained else 'PLAN', 'base_report_id': base['report_id'],
                             'path': 'allocation.' + subject, 'before': before, 'after': after}})
     return changes
 

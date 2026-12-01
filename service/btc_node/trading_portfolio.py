@@ -213,8 +213,9 @@ def _selection(record):
     if record is None:
         return None
     payload = record['payload']
-    return (payload['policy']['basis'], _choice(record), payload['result'].get('material_risk'),
-            payload['result'].get('case_basis'))
+    result = payload['result']
+    return (payload['policy']['basis'], _choice(record), result.get('material_risk'), result.get('case_basis'),
+            result.get('risk_acceptance'), result.get('incremental_value'), result.get('unit_assessment'))
 
 
 def _links(interactions):

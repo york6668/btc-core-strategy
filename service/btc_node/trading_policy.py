@@ -5,6 +5,7 @@ execution. The existing short's opening-price reference is held by this projecti
 """
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
@@ -71,9 +72,14 @@ def _calendar(value):
 def _policy(kind, fields):
     if kind not in KINDS or not isinstance(fields, dict):
         raise ValueError('confirmed investment purpose and fields are required')
-    if not fields.keys() <= FIELDS[kind]:
+    if not fields.keys() <= FIELDS[kind] | {'effective_from'}:
         raise ValueError('policy fields must describe this investment subject')
     values = dict(fields)
+    if 'effective_from' in values:
+        start = date.fromisoformat(_text(values['effective_from'], 'effective policy date'))
+        values['effective_from'] = start.isoformat()
+        for key in ('purpose', 'constraints'):
+            values[key] = _text(values.get(key), 'the applicable confirmed ' + key)
     view = {'kind': kind}
     if kind == 'MONTHLY':
         weights = values.get('weights')
@@ -195,6 +201,11 @@ def _basket_in(quote, fields):
 
 def _verify_fields(policy, refs, *, verify_price=True):
     source = '\n'.join(ref['quote'] for ref in refs)
+    inputs = policy['inputs']
+    if 'effective_from' in inputs:
+        for key in ('purpose', 'constraints', 'effective_from'):
+            if not any(inputs[key] in ref['quote'] for ref in refs):
+                raise Conflict('cite the confirmed wording for policy ' + key)
     if policy['kind'] == 'MONTHLY' and not _basket_in(source, policy['inputs']):
         raise Conflict('basket budget and product weights need their actual confirmed wording')
     if policy.get('day_of_month') is not None:
@@ -210,6 +221,29 @@ def _verify_fields(policy, refs, *, verify_price=True):
         if entry is not None and (_number(entry.get('price'), 'opening price') not in _number_tokens(source)
                                   or not _has_unit(source, _text(entry.get('currency'), 'opening price currency'))):
             raise Conflict('opening price needs its own confirmed wording')
+
+
+def _verify_effective_section(terms, refs, files):
+    # Use the actual heading inside the cited span, including a multi-line citation.
+    dated_heading = False
+    for ref in refs:
+        if terms['effective_from'] not in ref['quote']:
+            continue
+        lines = files[ref['file']].decode().splitlines()
+        for index in range(ref['line_start'] - 1, ref['line_end']):
+            title = re.match(r'^(#{1,6})\s+', lines[index])
+            if not title or terms['effective_from'] not in lines[index]:
+                continue
+            dated_heading = True
+            boundary = next((i for i in range(index + 1, len(lines))
+                             if re.match(r'^#{1,' + str(len(title[1])) + r'}\s+', lines[i])), len(lines))
+            for clause in refs:
+                if clause['file'] == ref['file'] and terms['constraints'] in clause['quote']:
+                    span = lines[max(index, clause['line_start'] - 1):min(boundary, clause['line_end'])]
+                    if terms['constraints'] in '\n'.join(span):
+                        return
+    if dated_heading:
+        raise Conflict('cite the adjustment constraints in the effective policy section')
 
 
 def _local_source_ref(ref):
@@ -350,6 +384,13 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         if position or 'position' in fields:
             fields = {**fields, 'position': position}
     policy = _policy(kind, fields) if active else None
+    if active:
+        inputs = policy['inputs']
+        if 'effective_from' not in inputs:
+            raise ValueError('bind effective_from, purpose and constraints to the current confirmed clauses')
+        zone = ZoneInfo(inputs.get('calendar', 'UTC'))
+        if inputs['effective_from'] > utc(run['known_at']).astimezone(zone).date().isoformat():
+            raise ValueError('a future policy cannot replace the current mandate')
     if active and kind == 'MONTHLY' and 'day_of_month' not in policy:
         raise ValueError('include the confirmed day_of_month for this monthly policy')
     files = _files(db)
@@ -358,6 +399,7 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
     refs = _live_refs(refs, files)
     if policy:
         _verify_fields(policy, refs, verify_price=not existing_short)
+        _verify_effective_section(policy['inputs'], refs, files)
         position = fields.get('position') or {}
         local_entry = {} if existing_short else position.get('entry_reference') or {}
         for source in (position, local_entry, fields.get('baseline') or {}):
@@ -485,8 +527,11 @@ def _scope_refs(view, files):
     refs = _position_refs(view['refs']) if view['subject'] == POSITION_SUBJECT else view['refs']
     if view['kind'] == 'POSITION' and view['applicable']:
         # Holding confirmations can expire or move independently of a contract mandate.
+        terms = view['policy']['inputs']
+        confirmed = [terms[k] for k in ('purpose', 'constraints') if k in terms and 'effective_from' in terms]
         refs = [r for r in refs if r['file'] != NAMES[1] and
-                not re.search(r'实际仓位状态|若原单|首批已|首批未|已平仓|已开仓|实际持有|部分执行', r['quote'])]
+                (any(value in r['quote'] for value in confirmed)
+                 or not re.search(r'实际仓位状态|若原单|首批已|首批未|已平仓|已开仓|实际持有|部分执行', r['quote']))]
     if view['subject'] == POSITION_SUBJECT and view['applicable'] and not refs:
         for number, line in enumerate(files.get(NAMES[0], b'').decode().splitlines(), 1):
             if line.strip().startswith('- BTCUSDT 保护性空单用于保护月度现货积累'):
@@ -567,18 +612,25 @@ def inputs(db, release):
         current, gaps = {}, dict(marker['unavailable'])
     objects = Entities(db)
     ended = []
+    capture = {}
     views = _owners(db)
     for row in views:
-        view = objects.get('PROFILE', row['object_id'])['payload']
+        owner = objects.get('PROFILE', row['object_id'])
+        view = owner['payload']
         subject = view['subject']
         current.pop(subject, None)
         gaps.pop(subject, None)
         try:
             refs = _scope_refs(view, files)
             if view['applicable']:
-                current[subject], _ = _scheduled_policy(view, refs, files)
+                policy, refs = _scheduled_policy(view, refs, files)
+                if 'effective_from' not in policy['inputs']:
+                    capture[subject] = owner['version']
+                current[subject] = {**policy, 'source': {k: owner[k] for k in ('kind', 'object_id', 'version', 'digest')}}
         except ValueError:
             gaps[subject] = 'the confirmed wording of this scope needs review'
+            if view['applicable']:
+                capture[subject] = owner['version']
         else:
             if view['applicable']:
                 continue
@@ -589,4 +641,9 @@ def inputs(db, release):
     known_applicability = bool(current or (marker is not None and views and not gaps))
     status = 'PARTIAL' if current and gaps else 'CURRENT' if known_applicability else (
         'CONFIRMED_POLICY_REQUIRES_RECHECK' if gaps else 'NO_CONFIRMED_POLICY')
-    return current, {'state': status, 'unavailable': gaps, 'ended': ended}
+    capture.update({s: 0 for s, p in current.items()
+                    if s not in capture and 'effective_from' not in p['inputs']})
+    result = {'state': status, 'unavailable': gaps, 'ended': ended}
+    if capture:
+        result['capture_policy_terms'] = capture
+    return current, result

@@ -7,10 +7,11 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import ZoneInfo
 
 from . import deep_gate, fact_views, trading_archive, trading_decisions, trading_policy, trading_portfolio, trading_public_report, trading_report, trading_theses
 from . import trading_forecasts
-from .codec import Conflict, encode, fingerprint, identity, millis, stamp
+from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
 MARKET = 'allocation'
@@ -302,13 +303,22 @@ def policies(db, release):
         stored = policy['inputs']
         position = {k: v for k, v in (stored.get('position') or {}).items()
                     if k in ('instrument', 'product', 'direction', 'currency')}
-        inputs = {k: stored[k] for k in ('purpose', 'constraints') if k in stored}
+        inputs = {k: stored[k] for k in ('purpose', 'constraints', 'effective_from') if k in stored}
         inputs['position'] = position
         opening = trading_policy.entry_reference(db) if subject == trading_policy.POSITION_SUBJECT else None
         if opening and any(position.get(k) not in (None, opening[k]) for k in ('instrument', 'product')):
             opening = None
         scope[subject] = {'kind': 'POSITION', 'inputs': inputs, 'entry_reference': opening,
+                          **({'source': policy['source']} if 'source' in policy else {}),
                           'basis': fingerprint(encode({'kind': 'POSITION', 'inputs': inputs}))}
+    requests = status.get('capture_policy_terms', {})
+    for subject, version in list(requests.items()):
+        policy = scope.pop(subject, {})
+        requests[subject] = {'expected_version': version, **{k: policy[k] for k in ('kind', 'inputs') if k in policy}}
+        status['unavailable'][subject] = 'capture the currently effective purpose and constraints from the confirmed policy document'
+    if requests:
+        status['state'] = 'PARTIAL' if scope else 'CONFIRMED_POLICY_REQUIRES_RECHECK'
+        status['policy_document'] = trading_policy.NAMES[0]
     return scope, status
 
 
@@ -352,12 +362,19 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     gap = decisions.assessment_gap(record['payload']) if record else None
     if gap:
         return {'status': 'NEEDS_REVIEW', 'conditions': [], gap: True}
+    if record and not frozen_display and record['payload']['policy']['basis'] != policy['basis']:
+        return {'status': 'NEEDS_REVIEW', 'conditions': [], 'policy_changed': True}
     if record and policy['kind'] == 'MONTHLY' and not frozen_display:
         target = decisions.planned_date(policy, run['known_at'], record)
         result = record['payload']['result']
         just_settled = result.get('settled_deferral') and record['source_ref'] == run['ref']
         if result.get('planned_date') != target and not just_settled:
             return {'status': 'NEEDS_REVIEW', 'conditions': [], 'planned_date': target}
+        zone = ZoneInfo(policy['calendar'])
+        if (utc(run['known_at']).astimezone(zone).date().isoformat() == target
+                and datetime.fromtimestamp(record['known_ms'] / 1000, zone).date().isoformat() < target):
+            return {'status': 'NEEDS_REVIEW', 'conditions': decisions.decision_state(db, record, at=run['known_at'])['conditions'],
+                    'planned_date': target}
     state = decisions.decision_state(db, record, at=run['known_at'], policy=policy)
     if not record or state['status'] not in {'CURRENT', 'UNRESOLVED'}:
         return state
@@ -391,7 +408,11 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         return {**state, 'status': 'NEEDS_REVIEW', 'missing_market_inputs': sorted(missing)}
     if not frozen_display and market_inputs is not None:
         if policy['kind'] == 'MONTHLY':
-            new_risks = decisions.monthly_holding_risks(market_inputs, policy).keys() - before.keys()
+            risks = decisions.monthly_holding_risks(market_inputs, policy)
+            new_risks = risks.keys() - decisions.monthly_holding_risks(before, policy).keys()
+            eligible = [c for c in state['conditions'] if decisions.applies_to_monthly_risk(c, risks)]
+            if len(eligible) != len(state['conditions']):
+                return {**state, 'status': 'NEEDS_REVIEW', 'conditions': eligible, 'reassess_holding_conditions': True}
             if new_risks:
                 return {**state, 'status': 'NEEDS_REVIEW', 'new_holding_risks': sorted(new_risks)}
         anchor = result.get('case_basis')
@@ -516,7 +537,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         if (subject in reuse and compared[source].get('relation') in ('NEW', 'REVISE', 'REPRICE', 'ADDITIONAL')
                 and compared[subject].get('relation') not in ('CONTINUE', 'READY')):
             raise Conflict('explain the continued choice or reassess it after its linked arrangement changed: ' + subject)
-    unavailable = {subject: ref for subject, ref in prior_refs.items() if subject not in scope and subject not in ended}
+    last_plan = (previous or {}).get('payload', {})
+    last_known = {**last_plan.get('unavailable_members', {}), **last_plan.get('decisions', {})}
+    unavailable = {subject: ref for subject, ref in last_known.items() if subject not in scope and subject not in ended}
     previous_reviews = previous_payload.get('member_reviews', {})
     compared.update({subject: previous_reviews[subject] for subject in unavailable if subject in previous_reviews})
     assessed.update(member_reviews=compared, policy_status=policy_status, unavailable_members=unavailable)
@@ -922,7 +945,7 @@ def report_allocation(records, status, base, edits):
     members.sort(key=lambda s: 1 if s == 'cash' else ranks.get(terms[s]['kind'], 2))
     periods = {month: {unit: format(v, 'f') if v is not None else None for unit, v in balances.items()}
                for month, balances in sorted(cash.items())}
-    terms['cash'] = next(iter(periods.values())) if len(periods) == 1 else periods
+    terms['cash'] = periods
     return members, terms
 
 
@@ -1459,6 +1482,11 @@ def _require_current_feedback_review(db, run, release, market):
         raise Conflict('check the due market condition before choosing silence: ' + due)
     scope, scope_status = policies(db, release)
     portfolio = trading_portfolio.current(db)
+    saved = (portfolio or {}).get('payload', {})
+    capture = scope_status.get('capture_policy_terms', {})
+    if capture and (saved.get('allocation_method') != decisions.ALLOCATION_METHOD
+                    or capture.keys() - saved.get('policy_status', {}).get('unavailable', {}).keys()):
+        raise Conflict('review the changed policy scopes or record their evidence gap before concluding that no feedback is needed')
     adopted = portfolio['payload']['decisions'] if portfolio else {}
     prior = portfolio['payload'].get('unavailable_members', {}) if portfolio else {}
     ended = (adopted.keys() | prior.keys()) & set(scope_status['ended'])

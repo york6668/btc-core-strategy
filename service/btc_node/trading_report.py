@@ -126,11 +126,12 @@ def sentences(source):
     return [unit for unit in units if any(c.isalnum() for c in _REFERENCES.sub('', unit))]
 
 
-def cash_summary(balances):
+def cash_summary(balances, *, legacy=False):
     def display(unit, amount):
         return amount + ' ' + unit if amount is not None else unit + ' 待核定'
     if any(isinstance(v, dict) for v in balances.values()):
-        return '。'.join(month + ' 规划留存 ' + '、'.join(display(u, n) for u, n in values.items())
+        label = ' 规划留存 ' if legacy else ' 按计划投入后，月度预算预计留存 '
+        return '。'.join(month + label + '、'.join(display(u, n) for u, n in values.items())
                         for month, values in balances.items()) + '。'
     return '、'.join(display(unit, amount) for unit, amount in balances.items())
 
@@ -141,7 +142,7 @@ def check_allocation_amounts(item, text, terms):
         return
     if item == 'cash':
         if any(isinstance(v, dict) for v in terms.values()):
-            if cash_summary(terms) not in text:
+            if cash_summary(terms) not in text and cash_summary(terms, legacy=True) not in text:
                 raise Conflict('show the separate planning balances for the respective months')
             return
         required = terms.items()
