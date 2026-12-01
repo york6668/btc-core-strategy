@@ -640,8 +640,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         boundary = datetime(following.year, following.month, 1, tzinfo=zone)
         if (end <= utc(run['known_at']) or end.astimezone(zone).date().isoformat() < target or end > boundary
                 or not any(millis(run['known_at']) < millis(c['review_at']) <= millis(end) for c in judgement['conditions'])
-                or (schedule.get('deferred_until') and utc(run['known_at']).astimezone(zone).date().isoformat() > target
-                    and end > utc(schedule['deferred_until']))):
+                or (schedule.get('deferred_until') and end > utc(schedule['deferred_until']))):
             raise ValueError('use an outstanding review within the original in-month deferral window')
         judgement['defer_until'] = result['defer_until']
     primary, *supporting = monthly_price_bases(selected, result)
