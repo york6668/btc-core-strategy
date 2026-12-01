@@ -123,8 +123,65 @@ def _check_report_base(db, destination, expected):
 
 
 def economic_edition(base):
-    return (base and base.get('seeded') and base.get('allocation_method') == trading_decisions.ALLOCATION_METHOD
-            and not trading_decisions.account_premise(trading_report.displayed_modules(base)['allocation']))
+    if not base or not base.get('seeded') or base.get('allocation_method') != trading_decisions.ALLOCATION_METHOD:
+        return False
+    displayed = trading_report.displayed_modules(base)['allocation']
+    return not trading_decisions.account_premise(displayed) and not any(
+        trading_decisions.policy_reason_gap(terms.get('kind'), {**terms, 'reason': displayed.get(s, '')}, s)
+        for s, terms in base.get('allocation_terms', {}).items() if terms.get('kind') in ('MONTHLY', 'POSITION'))
+
+
+def allocation_correction(db, base, portfolio, market):
+    if not base or not portfolio or portfolio['payload']['market'] != market:
+        return None
+    visible = trading_report.displayed_modules(base)['allocation']
+    earlier = {r['object_id']: r for r in base.get('decisions', ())}
+    objects = Entities(db)
+    affected = []
+    for subject, ref in portfolio['payload']['decisions'].items():
+        terms = base.get('allocation_terms', {}).get(subject, {})
+        kind = terms.get('kind')
+        if not trading_decisions.policy_reason_gap(kind, {**terms, 'reason': visible.get(subject, '')}, subject):
+            continue
+        old_ref = earlier.get(ref['object_id'])
+        if not old_ref:
+            continue
+        prior = objects.get('PLAN', ref['object_id'], version=old_ref['version'])
+        current = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if not prior or trading_decisions.binding(prior) != old_ref or not current or trading_decisions.binding(current) != ref:
+            continue
+        old, now = prior['payload'], current['payload']
+        if trading_decisions.assessment_gap(now) or old['policy']['kind'] != kind:
+            continue
+        same_scope = (old['result'].get('planned_date') and old['result']['planned_date'] == now['result'].get('planned_date')
+                      if kind == 'MONTHLY' else old['result'].get('unit_assessment'))
+        if same_scope:
+            affected.append(subject)
+    conclusion = base.get('portfolio_conclusion') or {}
+    joint_ref = conclusion.get('source')
+    joint_error = False
+    if not affected and not base.get('limited') and joint_ref and joint_ref in base.get('decisions', ()):
+        # Judge a displayed joint claim against the members it cited, within the same scheduled period.
+        same_period = True
+        past = {}
+        for subject, ref in portfolio['payload']['decisions'].items():
+            origin = earlier.get(ref['object_id'])
+            record = objects.get('PLAN', ref['object_id'], version=origin['version']) if origin else None
+            if not record or trading_decisions.binding(record) != origin:
+                same_period = False
+                break
+            if record['payload']['policy']['kind'] == 'MONTHLY':
+                now = objects.get('PLAN', ref['object_id'], version=ref['version'])
+                if not now or record['payload']['result'].get('planned_date') != now['payload']['result'].get('planned_date'):
+                    same_period = False
+                    break
+            past[subject] = record
+        joint_error = bool(same_period and past and trading_decisions.joint_reason_gap(conclusion['text'], past))
+    if affected or joint_error:
+        return {'report_id': base['report_id'], 'subjects': affected, 'policy_scope': True,
+                'joint_conclusion': joint_error,
+                'reason': '上份实收的配置说明写入了该项政策和正式决定未采纳的安排。请按当前决定向原目的地更正。'}
+    return missing_monthly_comparison(db, base, portfolio, market)
 
 
 def allocation_updates(db, base, portfolio, market):

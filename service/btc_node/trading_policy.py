@@ -223,9 +223,8 @@ def _verify_fields(policy, refs, *, verify_price=True):
             raise Conflict('opening price needs its own confirmed wording')
 
 
-def _verify_effective_section(terms, refs, files):
+def _effective_sections(terms, refs, files):
     # Use the actual heading inside the cited span, including a multi-line citation.
-    dated_heading = False
     for ref in refs:
         if terms['effective_from'] not in ref['quote']:
             continue
@@ -234,16 +233,46 @@ def _verify_effective_section(terms, refs, files):
             title = re.match(r'^(#{1,6})\s+', lines[index])
             if not title or terms['effective_from'] not in lines[index]:
                 continue
-            dated_heading = True
             boundary = next((i for i in range(index + 1, len(lines))
                              if re.match(r'^#{1,' + str(len(title[1])) + r'}\s+', lines[i])), len(lines))
-            for clause in refs:
-                if clause['file'] == ref['file'] and terms['constraints'] in clause['quote']:
-                    span = lines[max(index, clause['line_start'] - 1):min(boundary, clause['line_end'])]
-                    if terms['constraints'] in '\n'.join(span):
-                        return
-    if dated_heading:
+            yield ref['file'], lines, index, boundary
+
+
+def _verify_effective_section(terms, refs, files):
+    sections = list(_effective_sections(terms, refs, files))
+    for name, lines, start, end in sections:
+        for clause in refs:
+            if clause['file'] == name and terms['constraints'] in clause['quote']:
+                span = lines[max(start, clause['line_start'] - 1):min(end, clause['line_end'])]
+                if terms['constraints'] in '\n'.join(span):
+                    return
+    if sections:
         raise Conflict('cite the adjustment constraints in the effective policy section')
+
+
+def _declared_basket_purpose(policy, refs, files):
+    """A use declared on the effective basket mandate also binds profiles captured before it was labelled."""
+    if policy['kind'] != 'MONTHLY' or 'effective_from' not in policy['inputs']:
+        return policy, refs
+    found = {}
+    for name, lines, start, end in _effective_sections(policy['inputs'], refs, files):
+        for index in range(start, end):
+            line = lines[index]
+            match = re.search(r'(?:^|[。；]\s*)(?:定投)?资金用途(?:为|[：:])\s*([^。；\n]+。?)', line)
+            if match and _basket_in(line, policy['inputs']):
+                found[match[1].strip()] = {'file': name, 'line_start': index + 1, 'line_end': index + 1,
+                                          'quote': match.group().lstrip('。； ').strip()}
+    if len(found) > 1:
+        raise Conflict('resolve the conflicting declared capital uses for this effective basket')
+    if not found:
+        return policy, refs
+    purpose, source = next(iter(found.items()))
+    if purpose != policy['inputs'].get('purpose'):
+        policy = _policy('MONTHLY', {**policy['inputs'], 'purpose': purpose})
+    if not any(r['file'] == source['file'] and r['line_start'] <= source['line_start'] <= r['line_end']
+               and source['quote'] in r['quote'] for r in refs):
+        refs = [*refs, source]
+    return policy, refs
 
 
 def _local_source_ref(ref):
@@ -398,6 +427,9 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         refs = _position_refs(refs)
     refs = _live_refs(refs, files)
     if policy:
+        declared, refs = _declared_basket_purpose(policy, refs, files)
+        if declared['inputs']['purpose'] != policy['inputs']['purpose']:
+            raise Conflict('use the declared capital purpose from the effective basket mandate: ' + declared['inputs']['purpose'])
         _verify_fields(policy, refs, verify_price=not existing_short)
         _verify_effective_section(policy['inputs'], refs, files)
         position = fields.get('position') or {}
@@ -544,7 +576,7 @@ def _scope_refs(view, files):
 def _scheduled_policy(view, refs, files):
     policy = view['policy']
     if policy['kind'] != 'MONTHLY' or 'day_of_month' in policy:
-        return policy, refs
+        return _declared_basket_purpose(policy, refs, files)
     # Earlier profiles store the budget and basket. Bind the date to the same
     # authoritative project document before projecting or persisting a new policy.
     name = NAMES[0]
@@ -557,21 +589,23 @@ def _scheduled_policy(view, refs, files):
     if len(matches) != 1:
         raise Conflict('capture the applicable monthly contribution day with its confirmed wording')
     day, source = matches[0]
-    return _policy('MONTHLY', {**policy['inputs'], 'day_of_month': day}), [*refs, source]
+    return _declared_basket_purpose(_policy('MONTHLY', {**policy['inputs'], 'day_of_month': day}), [*refs, source], files)
 
 
-def persist_schedules(db, run):
+def persist_monthly_terms(db, run):
     files = _files(db)
     objects = Entities(db)
     for row in _owners(db):
         owner = objects.get('PROFILE', row['object_id'])
         view = owner['payload']
-        if not (view['applicable'] and view['kind'] == 'MONTHLY' and 'day_of_month' not in view['policy']):
+        if not (view['applicable'] and view['kind'] == 'MONTHLY'):
             continue
         try:
             policy, refs = _scheduled_policy(view, _scope_refs(view, files), files)
         except ValueError:
             continue  # inputs() reports the gap for this group only.
+        if policy == view['policy'] and refs == view['refs']:
+            continue
         _store(db, subject=view['subject'], kind='MONTHLY', policy=policy, refs=refs, files=files,
                expected_version=owner['version'], run=run, active=True)
         _verify_unchanged(db, files, refs)
@@ -626,7 +660,11 @@ def inputs(db, release):
                 policy, refs = _scheduled_policy(view, refs, files)
                 if 'effective_from' not in policy['inputs']:
                     capture[subject] = owner['version']
-                current[subject] = {**policy, 'source': {k: owner[k] for k in ('kind', 'object_id', 'version', 'digest')}}
+                if policy == view['policy']:
+                    source = {'source': {k: owner[k] for k in ('kind', 'object_id', 'version', 'digest')}}
+                else:
+                    source = {'source_clauses': [r for r in refs if r not in view['refs']]}
+                current[subject] = {**policy, **source}
         except ValueError:
             gaps[subject] = 'the confirmed wording of this scope needs review'
             if view['applicable']:

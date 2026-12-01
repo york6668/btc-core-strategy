@@ -346,13 +346,18 @@ def personal_context(db, run, release):
     pending = trading_portfolio.public_review_inputs(db, records, run['known_at'])
     for subject, changes in pending.items():
         review[subject]['public_changes'] = changes
-    visible = {s: (r if not r or not decisions.assessment_gap(r['payload']) else reference(r))
+    visible = {s: (reference(r) if r and (decisions.assessment_gap(r['payload']) or
+                   r['payload']['policy']['basis'] != scope[s]['basis']) else r)
                for s, r in records.items()}
+    usable_plan = active
+    if (any(r and visible[s] != r for s, r in records.items()) or
+            active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r})):
+        usable_plan = None
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible,
-            'portfolio': active or (reference(portfolio) if portfolio else None),
-            'scenario_review': trading_portfolio.scenario_review(db, active, market),
+            'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
+            'scenario_review': trading_portfolio.scenario_review(db, usable_plan, market),
             'review': review, 'review_targets': [{'subject': s, **c} for s, state in review.items()
                                                  for c in state['conditions']]}
 
@@ -361,7 +366,12 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     from . import trading_decisions as decisions
     gap = decisions.assessment_gap(record['payload']) if record else None
     if gap:
-        return {'status': 'NEEDS_REVIEW', 'conditions': [], gap: True}
+        checks = []
+        if gap == 'reassess_policy_reason' and record['payload']['policy']['basis'] == policy['basis']:
+            checks = [{k: c[k] for k in ('id', 'criterion', 'review_of', 'market_condition', 'review_at', 'observation_end',
+                                          'target', 'origin', 'next_review_at', 'pending', 'due', 'review_ref') if k in c}
+                      for c in decisions.decision_state(db, record, at=run['known_at'])['conditions']]
+        return {'status': 'NEEDS_REVIEW', 'conditions': checks, gap: True}
     if record and not frozen_display and record['payload']['policy']['basis'] != policy['basis']:
         return {'status': 'NEEDS_REVIEW', 'conditions': [], 'policy_changed': True}
     if record and policy['kind'] == 'MONTHLY' and not frozen_display:
@@ -478,7 +488,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     frozen = frozen_market(db, run)
     if reference(frozen) != market:
         raise Conflict('the portfolio must use the exact frozen market that was assessed')
-    trading_policy.persist_schedules(db, run)
+    trading_policy.persist_monthly_terms(db, run)
     scope, policy_status = policies(db, release)
     previous = trading_portfolio.current(db)
     if expected_version != (previous['version'] if previous else 0):
@@ -524,6 +534,10 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         records[subject] = record
     for subject, proposal in submitted.items():
         records[subject] = adopt_personal(db, run, frozen, scope, **proposal)
+    scenario_effects = [primary, *alternatives, *(link['reason'] for link in interactions)]
+    for overlay in compensation.values():
+        scenario_effects.extend((overlay['primary'], *overlay['alternatives']))
+    trading_decisions.check_joint_reason(conclusion, records, scenarios=scenario_effects)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()
     if affected:
@@ -730,7 +744,7 @@ def invoke(db, method, params):
     if action == 'seed_policy':
         frozen_market(db, run)
         trading_policy.seed(db, release, run)
-        trading_policy.persist_schedules(db, run)
+        trading_policy.persist_monthly_terms(db, run)
         return {'seeded': True}
     if action == 'policy':
         frozen_market(db, run)
@@ -900,6 +914,8 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
     if portfolio is None:
         return market, records, status, None
     plan = portfolio['payload']
+    if not frozen_display:
+        trading_decisions.check_joint_reason(plan['conclusion'], records)
     if (not subjects and (plan['decisions'] or applicable)) or plan['market'] != reference(market) or any(
             plan['decisions'].get(subject) != ref for subject, ref in subjects.items()):
         raise Conflict('report choices must match their joint portfolio and frozen market')
@@ -1249,6 +1265,35 @@ def feedback(db, run, release, action, params):
                     'outstanding_feedback': len(before['obligations']),
                     'outstanding_attempts': len(before['reconcile'])}
         market = frozen_market(db, run)
+        if not params or params == {'writing_inputs': True} or 'decision_id' in params:
+            joint = trading_portfolio.current(db)
+            ready = bool(joint and joint['payload'].get('allocation_method') == trading_decisions.ALLOCATION_METHOD
+                         and joint['payload']['market'] == reference(market))
+            if ready:
+                refs = [reference(market), reference(joint), *joint['payload']['decisions'].values()]
+                try:
+                    validate_report_decisions(db, run, release, refs, whole_layout=True)
+                except ValueError:
+                    ready = False
+            if not ready:
+                # The prior destination copy is an editorial input after adoption. Recovery still addresses
+                # its exact report/attempt via the original endpoints. The public-only view remains available.
+                status = delivery.context(db, destination=target, at=run['known_at'])
+                base_id = delivery.report_base(db, target, identity_only=True) or {}
+                result = {'day': status['day'], 'daily_due': status['daily_due'], 'base_report_id': base_id.get('report_id'),
+                          'due_obligation_ids': status['due_obligation_ids'], 'outstanding_feedback': len(status['obligations']),
+                          'outstanding_attempts': len(status['reconcile']), 'previous_display': None,
+                          'pending_report_ids': [item['report_id'] for item in status.get('pending', ())],
+                          'reconcile_report_ids': [item['report_id'] for item in status['reconcile']],
+                          'writing_inputs': {'allocation': {'status': 'NEEDS_ADOPTION'}}}
+                if 'decision_id' in params:
+                    result['previous_display'] = delivery.previous_display(db, destination=target, at=run['known_at'], **params)
+                    if params['decision_id'].startswith(trading_decisions.PERSONAL_PREFIX):
+                        subject = params['decision_id'][len(trading_decisions.PERSONAL_PREFIX):]
+                        owner = trading_policy.confirmed_scope_end(db, subject)
+                        if owner:
+                            result['recorded_scope_end'] = {'policy': reference(owner), 'reason': owner['payload']['ended_reason']}
+                return result
         base = delivery.report_base(db, target)
         edition = {'base_report_id': base['report_id'] if base else None, 'report_base': base,
                    'feedback_assessment': material(db, run).get('feedback_assessment'),
@@ -1276,9 +1321,9 @@ def feedback(db, run, release, action, params):
         if not params:
             joint = trading_portfolio.current(db)
             before['allocation_updates'] = delivery.allocation_updates(db, base, joint, reference(market))
-            missing = delivery.missing_monthly_comparison(db, base, joint, reference(market))
+            missing = delivery.allocation_correction(db, base, joint, reference(market))
             if missing:
-                before['monthly_comparison_due'] = missing
+                before['allocation_correction_due' if missing.get('policy_scope') else 'monthly_comparison_due'] = missing
         if 'decision_id' in params:
             before['previous_display'] = delivery.previous_display(db, destination=target, at=run['known_at'], **params)
             from .trading_decisions import PERSONAL_PREFIX
@@ -1522,7 +1567,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence):
     if outcome != 'EVIDENCE_LIMITED' and snapshot.get('market_binding'):
         target = destination(db)
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
-        correction = delivery.missing_monthly_comparison(db, base, joint, snapshot['market_binding'])
+        correction = delivery.allocation_correction(db, base, joint, snapshot['market_binding'])
         outcomes = delivery.allocation_updates(db, base, joint, snapshot['market_binding'])
         if outcomes:
             reason = ('已按当前市场证据重新评价受影响的建议及其适用条件。'

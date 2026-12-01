@@ -199,12 +199,90 @@ def require_economic_reason(value):
                          'remove premises about whether any investor held, accepted, filled or covered an order')
 
 
+_ADVANCE_CONTRIBUTION = re.compile(
+    r'(?:提前|提早|预先)(?:小额|部分|一笔|动用月度预算)?(?:分批|入场|买入|加仓|投入|投资|参与|部署资金|加密组|定投)'
+    r'|(?:定投日|计划日|政策日)(?:之)?前[^，。；\n]{0,12}(?:先买|分批买|分批投|买入一部分|动用本期预算)'
+    r'|(?:现在|今天|现时|本日)(?:先)?(?:分批|买入首批|预支定投)|(?:预支|提前动用)(?:本期|月度|定投)预算'
+    r'|\b(?:early (?:tranche|contribution|entry)|(?:advance|front[- ]load) (?:the |this )?(?:scheduled |monthly )?(?:purchase|contribution)'
+    r'|(?:buy|invest|deploy)\b[^.;\n]{0,45}\b(?:ahead of|before) the (?:scheduled|policy) date)', re.I)
+_COVER_SEQUENCE = re.compile(
+    r'(?:首批|首次|第一批|首笔|第一笔|余仓|剩余仓位)(?:回补|先减|减仓|继续等|等|另核|另看|另评|复评|回补条件)'
+    r'|(?:回补|减仓|复评|提前复评)(?:的)?(?:首批|第一批|余仓)'
+    r'|\b(?:first (?:cover|buyback)|remaining (?:short|tranche) (?:after|once)|cover the first tranche)', re.I)
+
+
+def _proposes_advance(text):
+    for clause in re.split(r'[。；，\n]', text):
+        for match in _ADVANCE_CONTRIBUTION.finditer(clause):
+            before = clause[:match.start()]
+            if re.search(r'(不(?:再|会|应|宜|安排|建议|允许)?|无需|禁止|不考虑|do not |no )$', before, re.I):
+                continue
+            if re.search(r'(?:企业|公司|矿企|供应商|客户|项目方|发行人|市场参与者)(?:已|正|计划|可能|将)?$', before):
+                continue
+            return True
+    return False
+
+
+def policy_reason_gap(kind, result, subject):
+    """Check the author's own claims; public quotes and historical receipts retain their original wording."""
+    claims = [result.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'material_risk', 'amount_basis',
+                                          'month_close_reason', 'gap')]
+    acceptance = result.get('risk_acceptance')
+    if isinstance(acceptance, dict):
+        claims.extend(acceptance.values())
+    comparison = result.get('comparison_at_price')
+    if isinstance(comparison, dict):
+        claims.append(comparison.get('switch_when', ''))
+    alternatives = result.get('comparisons')
+    if isinstance(alternatives, list):
+        claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
+    if kind == 'MONTHLY' and any(_proposes_advance(c) for c in claims if isinstance(c, str)):
+        return 'assess the scheduled amount and its holding-period risk; an early purchase of the monthly budget is outside this policy'
+    if kind == 'POSITION' and subject == POSITION_SUBJECT and result.get('decision') != 'REDUCE':
+        unit = result.get('unit_assessment')
+        if isinstance(unit, dict):
+            claims.extend(unit.get(k, '') for k in ('protection', 'rebound', 'carry', 'reassess_when'))
+        if any(_COVER_SEQUENCE.search(c) for c in claims if isinstance(c, str)):
+            return 'explain the current unit hedge direction; a later market observation reopens that direction, not a first or remaining cover order'
+    return None
+
+
+def joint_reason_gap(conclusion, records, *, scenarios=()):
+    monthly = any(r['payload']['policy']['kind'] == 'MONTHLY' for r in records.values())
+    short = records.get(POSITION_SUBJECT)
+    for text in (conclusion, *scenarios):
+        clauses = re.split(r'[。；，\n]', text)
+        if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
+            return 'explain the joint risk effect of the adopted allocations without reopening the monthly timing decision'
+        if short and short['payload']['result']['decision'] != 'REDUCE' and _COVER_SEQUENCE.search(text):
+            return 'the joint assessment must preserve the adopted current hedge direction'
+    clauses = re.split(r'[。；，\n]', conclusion.replace(',', ''))
+    for record in records.values():
+        result, policy = record['payload']['result'], record['payload']['policy']
+        if result.get('amount') is None or not policy.get('currency'):
+            continue
+        money = r'(?<![\d.])' + re.escape(result['amount']) + r'\s*' + re.escape(policy['currency']) + r'(?![A-Za-z])'
+        for clause in clauses:
+            if re.search(r'(?:按(?:基准|计划)?|安排|额外(?:\s*BTC)?为?|追加|定投|建议|规划)'
+                         r'[\s\d.,、与和至／/最多下限上限各为投入]{0,22}' + money, clause, re.I):
+                return 'put individual recommended amounts in their own decisions; explain only the combined risk trade-off in the portfolio conclusion'
+    return None
+
+
+def check_joint_reason(conclusion, records, *, scenarios=()):
+    gap = joint_reason_gap(conclusion, records, scenarios=scenarios)
+    if gap:
+        raise ValueError(gap)
+
+
 def assessment_gap(payload):
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
     if account_premise(result):
         return 'execution_premise_to_retire'
+    if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject')):
+        return 'reassess_policy_reason'
     if payload.get('subject') == POSITION_SUBJECT and result['decision'] != 'UNRESOLVED' and not result.get('unit_assessment'):
         return 'unit_contract_assessment_required'
     return None
@@ -212,7 +290,11 @@ def assessment_gap(payload):
 
 def _plan_period(payload):
     result = payload['result']
-    return (payload.get('allocation_method'), assessment_gap(payload), result.get('planned_date', result.get('month')),
+    gap = assessment_gap(payload)
+    # A corrected explanation can keep an independently bound economic observation.
+    if gap == 'reassess_policy_reason':
+        gap = None
+    return (payload.get('allocation_method'), gap, result.get('planned_date', result.get('month')),
             payload.get('policy', {}).get('basis') if payload.get('allocation_method') == ALLOCATION_METHOD else None)
 
 
@@ -1054,6 +1136,9 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
             or any(field not in inputs for field in market_refs)):
         raise ValueError('select the exact parts of the market judgement this decision depends on')
     kind = policy.get('kind')
+    reason_gap = policy_reason_gap(kind, result, subject)
+    if reason_gap:
+        raise ValueError(reason_gap)
     fields = policy['inputs']
     if not all(fields.get(key) for key in ('purpose', 'constraints', 'effective_from')):
         raise Conflict('capture this policy with its effective date, purpose and constraints before deciding this subject')
