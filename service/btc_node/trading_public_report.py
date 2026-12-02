@@ -286,7 +286,6 @@ def judgement_basis(public, selected, sources):
     for name, product in (('BTC', 'BTC'), ('SPX', 'VOO'), ('NDX', 'QQQ')):
         values = {k: v['assessment'] for k, v in valuations.items() if {name, product}.intersection(v['assets'])}
         basis['market.' + name] = [public['assessments'][name], values]
-    basis['market.BTC'].append(public['conclusion'])
     for path, names in selected.items():
         if (path not in basis or not isinstance(names, list) or not names
                 or any(not isinstance(name, str) or name not in sources for name in names) or len(set(names)) != len(names)):
