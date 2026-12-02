@@ -205,6 +205,8 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'case_basis', 'risk', 'runner_up_amount',
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
+        if payload.get('account_basis'):
+            member['account_assessment'] = payload['account_basis']['assessment']
         comparison = choice.get('comparison_at_price') or {}
         if 'holding_period' in comparison:
             member['holding_period'] = comparison['holding_period']

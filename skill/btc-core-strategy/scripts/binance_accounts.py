@@ -1,0 +1,139 @@
+"""Read the project's installed Binance Account connector in a native tool context."""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+# Share the scope definitions and response decoding with the installed service.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'service'))
+from btc_node.trading_accounts import READS, read_scope
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+
+
+class NativeTools:
+    def __init__(self, binary, project):
+        self.project = str(project)
+        self.proc = subprocess.Popen([binary, 'app-server', '--listen', 'stdio://'], cwd=project,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     bufsize=0, start_new_session=True)
+        self.buffer = b''
+        self.sequence = 0
+
+    def send(self, message):
+        self.proc.stdin.write((json.dumps(message) + '\n').encode())
+        self.proc.stdin.flush()
+
+    def request(self, method, params):
+        self.sequence += 1
+        self.send({'id': self.sequence, 'method': method, 'params': params})
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            if b'\n' not in self.buffer:
+                ready, _, _ = select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))
+                if not ready:
+                    break
+                chunk = os.read(self.proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise EOFError('native connector context closed')
+                self.buffer += chunk
+                continue
+            line, self.buffer = self.buffer.split(b'\n', 1)
+            message = json.loads(line)
+            if 'method' in message and 'id' in message:
+                self.send({'id': message['id'], 'error': {'code': -32601, 'message': 'interactive method unavailable'}})
+            elif message.get('id') == self.sequence:
+                if 'error' in message:
+                    raise ValueError('native account connector call failed')
+                return message['result']
+        raise TimeoutError('native account read timed out')
+
+    def start(self):
+        self.request('initialize', {'clientInfo': {'name': 'trading_account_reader', 'version': '1'},
+                                    'capabilities': {'experimentalApi': True}})
+        self.send({'method': 'initialized', 'params': {}})
+        context = self.request('thread/start', {'cwd': self.project, 'ephemeral': True})['thread']
+        if context.get('path') is not None:
+            raise ValueError('account tool context is not ephemeral')
+        self.thread = context['id']
+
+    def read(self, tool, args):
+        return self.request('mcpServer/tool/call', {'threadId': self.thread, 'server': 'codex_apps',
+                            'tool': 'binance_account.' + tool, 'arguments': args})
+
+    def close(self):
+        self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait()
+
+
+READ_ERRORS = (OSError, EOFError, TimeoutError, ValueError, KeyError, TypeError)
+
+
+def collect(binary, project):
+    result = {}
+    with contextlib.ExitStack() as stack:
+        client = None
+        started = now()
+        try:
+            context = NativeTools(binary, project)
+            stack.callback(context.close)
+            context.start()
+            client = context
+        except READ_ERRORS as error:
+            failure = type(error).__name__
+        for scope, (tool, args) in READS.items():
+            item = {'tool': tool, 'arguments': args, 'requested_at': now() if client else started}
+            if client:
+                try:
+                    response = client.read(tool, args)
+                    item['receipt_digest'] = hashlib.sha256(json.dumps(response, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                    item.update(status='CURRENT', view=read_scope(scope, response))
+                except READ_ERRORS as error:
+                    item.update(status='UNAVAILABLE', error=type(error).__name__)
+            else:
+                item.update(status='UNAVAILABLE', error=failure)
+            result[scope] = {**item, 'as_of': now()}
+    return result
+
+
+def capture(config, run, bridge):
+    key = hashlib.sha256(run['run_id'].encode()).hexdigest()
+    directory = bridge / 'accounts'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / (key + '.json')
+    # Re-entry after a lost client response always imports the same receipt.
+    with (directory / '.capture.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists():
+            return
+        scopes = collect(config['binance_account']['codex_cli'], config['project_dir'])
+        with tempfile.NamedTemporaryFile(dir=directory, mode='w', delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump({'run': run['run_id'], 'release': run['commit'], 'scopes': scopes}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)

@@ -10,13 +10,13 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import deep_gate, fact_views, trading_archive, trading_decisions, trading_policy, trading_portfolio, trading_public_report, trading_report, trading_theses
-from . import trading_forecasts
+from . import trading_accounts, trading_forecasts
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
 MARKET = 'allocation'
 SET_ENTRY_REFERENCE = 'trading.set_entry_reference'
-SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_decisions.py',
+SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
@@ -26,7 +26,7 @@ WRITES = {'trading.open', 'trading.evidence', 'trading.market', 'trading.portfol
           'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle',
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
           'trading.record_delivery', 'trading.assess_feedback', 'trading.inherit_feedback',
-          'trading.policy', 'trading.seed_policy', SET_ENTRY_REFERENCE}
+          'trading.policy', 'trading.seed_policy', 'trading.import_accounts', SET_ENTRY_REFERENCE}
 
 
 def plain(value, field):
@@ -131,6 +131,10 @@ def public_context(db, run):
     review = decisions.decision_state(db, current, at=run['known_at']) if current else None
     if review and not current['payload']['result'].get('findings'):
         review['investment_findings_to_adopt'] = True
+    elif review and not binding:
+        affected = decisions.monitoring_details(current['payload']['result'])
+        if affected:
+            review['investment_findings_to_reassess'] = affected
     if review and trading_theses.bindings(current) and not current['payload']['result'].get('scenario_sources'):
         review['economic_scenarios_to_bind'] = True
     archive = trading_archive.context(db, scope='PUBLIC', at=run['known_at'])
@@ -224,6 +228,10 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent and result is None and original and not current['payload']['result'].get('scenario_sources'):
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
     if independent and result is None and current:
+        affected = decisions.monitoring_details(current['payload']['result'])
+        if affected:
+            raise Conflict('replace the internal price checks with their investment implications before reuse: '
+                           + ', '.join(affected))
         if 'findings' not in current['payload']['result']:
             raise Conflict('adopt structured market findings and their investment consequences before reusing this decision')
         valuations = current['payload']['result'].get('valuations', {})
@@ -299,7 +307,7 @@ def confirmed_files(db):
     return documents
 
 
-def policies(db, release):
+def policies(db, release, *, account_ref=None):
     scope, status = trading_policy.inputs(db, release)
     for subject, policy in scope.items():
         if policy['kind'] != 'POSITION':
@@ -323,13 +331,20 @@ def policies(db, release):
     if requests:
         status['state'] = 'PARTIAL' if scope else 'CONFIRMED_POLICY_REQUIRES_RECHECK'
         status['policy_document'] = trading_policy.NAMES[0]
+    if account_ref:
+        payload = trading_accounts.snapshot(db, account_ref)
+        for subject, policy in scope.items():
+            view = trading_accounts.member_view(payload, account_ref, subject, policy)
+            if view:
+                policy['account_view'] = view
     return scope, status
 
 
 def personal_context(db, run, release):
     from . import trading_decisions as decisions
     market = frozen_market(db, run)
-    scope, status = policies(db, release)
+    account_ref = trading_accounts.run_reference(db, run)
+    scope, status = policies(db, release, account_ref=account_ref)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     for subject, policy in scope.items():
         if policy['kind'] == 'MONTHLY':
@@ -360,6 +375,8 @@ def personal_context(db, run, release):
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible,
+            'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
+                                 if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
             'scenario_review': trading_portfolio.scenario_review(db, usable_plan, market),
             'review': review, 'review_targets': [{'subject': s, **c} for s, state in review.items()
@@ -378,6 +395,9 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         return {'status': 'NEEDS_REVIEW', 'conditions': checks, gap: True}
     if record and not frozen_display and record['payload']['policy']['basis'] != policy['basis']:
         return {'status': 'NEEDS_REVIEW', 'conditions': [], 'policy_changed': True}
+    view = policy.get('account_view')
+    if record and view and not frozen_display and record['payload'].get('account_basis', {}).get('basis') != view['basis']:
+        return {'status': 'NEEDS_REVIEW', 'conditions': [], 'account_scope_changed': True}
     if record and policy['kind'] == 'MONTHLY' and not frozen_display:
         target = decisions.planned_date(policy, run['known_at'], record)
         result = record['payload']['result']
@@ -395,7 +415,7 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     payload = record['payload']
     result = payload['result']
     if not frozen_display and payload['subject'] == trading_policy.POSITION_SUBJECT:
-        if 'conditional_actions' in result or result['decision'] == 'NO_POSITION':
+        if 'conditional_actions' in result or (result['decision'] == 'NO_POSITION' and (view or {}).get('status') != 'ABSENT'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_current_price_direction': True}
     if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
         if not {'runner_up_amount', 'price_basis', 'comparison_at_price'} <= result.keys():
@@ -493,7 +513,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if reference(frozen) != market:
         raise Conflict('the portfolio must use the exact frozen market that was assessed')
     trading_policy.persist_monthly_terms(db, run)
-    scope, policy_status = policies(db, release)
+    scope, policy_status = policies(db, release, account_ref=trading_accounts.run_reference(db, run))
     previous = trading_portfolio.current(db)
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
@@ -744,7 +764,10 @@ def invoke(db, method, params):
             return trading_portfolio.followup(db, params['followup'], as_of=run['known_at'])
         return personal_context(db, run, release)
     if action == 'personal_ready':
-        return {'market': reference(frozen_market(db, run))}
+        return {'market': reference(frozen_market(db, run)), 'account_snapshot': material(db, run).get('account_snapshot')}
+    if action == 'import_accounts':
+        frozen_market(db, run)
+        return trading_accounts.import_snapshot(db, run, material(db, run))
     if action == 'seed_policy':
         frozen_market(db, run)
         trading_policy.seed(db, release, run)
@@ -881,7 +904,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
 
 def validate_report_decisions(db, run, release, refs, *, complete=False, whole_layout=False, frozen_display=False):
     market = frozen_market(db, run)
-    applicable, status = policies(db, release)
+    applicable, status = policies(db, release, account_ref=trading_accounts.run_reference(db, run, require=not frozen_display))
     if complete and status['state'] != 'CURRENT':
         raise Conflict('recheck the confirmed policies before issuing a complete personal report')
     subjects = {}
@@ -1541,7 +1564,7 @@ def _require_current_feedback_review(db, run, release, market):
     due = _unchecked_due_condition(decisions.decision_state(db, market, at=run['known_at']))
     if due:
         raise Conflict('check the due market condition before choosing silence: ' + due)
-    scope, scope_status = policies(db, release)
+    scope, scope_status = policies(db, release, account_ref=trading_accounts.run_reference(db, run))
     portfolio = trading_portfolio.current(db)
     saved = (portfolio or {}).get('payload', {})
     capture = scope_status.get('capture_policy_terms', {})

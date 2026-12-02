@@ -170,6 +170,7 @@ PERSONAL_RESULT = {
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
+                   'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
                    'Price the independent opportunity within its monthly allowance. For a protective contract evaluate '
                    'one unit at the current contract price. Reassess its direction when public conditions change. Give the decisive trade-off in reason and supply unit_assessment {basis:{source,quote},protection,rebound,carry,reassess_when} and direction_comparison {REDUCE,KEEP,INCREASE}. All conditions must depend only on public economic observations.',
 }
@@ -189,6 +190,7 @@ TRADING_FIELDS = {
          'stream': {'type': 'string', 'enum': ['THESES', 'REVIEWS', 'RECAPS']},
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['key'])}, []),
     'personal_ready': ({}, []),
+    'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),

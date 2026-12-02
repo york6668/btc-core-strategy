@@ -325,6 +325,8 @@ def position_line(record, reason=None, *, transition=None, legacy=False):
     choice = position_action(record)
     labels = {'REDUCE': '建议减持空单', 'KEEP': '建议维持空头保护规模', 'INCREASE': '建议增持空单',
               'EXIT': '建议平掉空单', 'NO_POSITION': '原单已平', 'UNRESOLVED': '调整方向待定'}
+    if choice == 'NO_POSITION' and payload.get('account_basis'):
+        labels['NO_POSITION'] = '当前没有这笔保护'
     if legacy:
         labels.update(KEEP='建议不变（维持现有空单规模）', EXIT='建议平掉剩余空单')
     if choice not in labels:
@@ -338,6 +340,9 @@ def position_line(record, reason=None, *, transition=None, legacy=False):
         action = '维持现有空单规模' if legacy and choice == 'KEEP' else label
         label = action + '，' + transition
     line = '原 BTCUSDT 保护性空单' + premise + '：' + label + '。'
+    if payload.get('account_basis') and policy.get('position_status') == 'UNKNOWN':
+        account = {'MAIN': '主账户', 'AGENTIC': '子账户'}.get(policy.get('position_account'), '所属账户')
+        line += account + '合约的实际保护量待核，方向按每单位保护价值评估。'
     return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()
 
 

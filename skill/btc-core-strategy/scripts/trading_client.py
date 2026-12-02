@@ -171,8 +171,8 @@ def request(config, run_id, arguments, stdin):
     method = value['method']
     if not isinstance(method, str) or not method.startswith('trading.'):
         raise ValueError('the trading entry only accepts closed-loop operations')
-    if method == 'trading.set_entry_reference':
-        raise ValueError('confirmed opening-price updates use the explicit host data operation')
+    if method in {'trading.set_entry_reference', 'trading.import_accounts'}:
+        raise ValueError('this operation uses its dedicated host entry')
     params = value.get('params', {})
     if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:
         raise ValueError('supply only the method, its parameters and the stable write identity')
@@ -216,6 +216,14 @@ def request(config, run_id, arguments, stdin):
         if binding['ok']:
             sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
                        policy_only=not (method == 'trading.personal' and params.get('operation_records')))
+            ordinary_personal = method == 'trading.personal' and not params.get('operation_records')
+            if (config.get('binance_account') and not binding['result'].get('account_snapshot')
+                    and (ordinary_personal or method == 'trading.portfolio_decision' or silent_review)):
+                from binance_accounts import capture
+                capture(config, run, Path(config['docker_service']['fact_bridge_dir']))
+                imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
+                if not imported['ok']:
+                    return imported
     if method == 'trading.personal':
         seeded = call('trading.seed_policy', {}, 'trading-policy:' + key)
         if not seeded['ok']:

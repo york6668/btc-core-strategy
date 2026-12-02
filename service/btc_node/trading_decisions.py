@@ -290,7 +290,7 @@ def assessment_gap(payload):
         return 'execution_premise_to_retire'
     if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject')):
         return 'reassess_policy_reason'
-    if payload.get('subject') == POSITION_SUBJECT and result['decision'] != 'UNRESOLVED' and not result.get('unit_assessment'):
+    if payload.get('subject') == POSITION_SUBJECT and result['decision'] not in {'UNRESOLVED', 'NO_POSITION'} and not result.get('unit_assessment'):
         return 'unit_contract_assessment_required'
     return None
 
@@ -434,6 +434,107 @@ def market_assessments(result):
     return assessments
 
 
+_MARKET_NUMBER = re.compile(r'(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.])')
+_CLOCK = re.compile(r'(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?!\d)')
+_NEXT_CHECK = re.compile(r'(?:先|再|随后|依次|接着)(?:看|核(?:查|实|对)?|查|验证|观察)([^，。；;！？\n]*)')
+_CLOSE_PRINT = re.compile(r'(?:收盘(?:价)?(?:为|于)?|收于|收|回吐至|回落至)\s*([\d,.]+(?:\s*[／/]\s*[\d,.]+)*)')
+
+
+_PRICE_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+_PRICE_GROUP = re.compile(r'(?<![\d.:])(' + _PRICE_NUMBER + r'(?:\s*(?:[、／/–—~～]|至|到|和|与)\s*' + _PRICE_NUMBER
+                          + r')*)\s*(USDT|USDC|USD(?:/股)?|美元(?:/股)?|点)(?![a-zA-Z])', re.I)
+_PRODUCT = re.compile(r'BTCUSDT|BTC|比特币|BNB|XAUT|QQQ|VOO|SPX|NDX', re.I)
+
+
+def _product(text, default=None):
+    names = _PRODUCT.findall(text)
+    return {'BTCUSDT': 'BTC', '比特币': 'BTC'}.get(names[-1].upper(), names[-1].upper()) if names else default
+
+
+def _price_levels(text, product, *, registered=False):
+    levels = set()
+    units = set()
+    for match in _PRICE_GROUP.finditer(text):
+        unit = match[2].upper().replace('美元', 'USD')
+        instrument = _product(text[:match.start()].rsplit('。', 1)[-1], product)
+        if instrument:
+            levels.update((instrument, unit, Decimal(n.replace(',', ''))) for n in _MARKET_NUMBER.findall(match[1]))
+            units.add(unit)
+    # Research price ladders can share the instrument and quote unit over several clauses.
+    named = {_product(name) for name in _PRODUCT.findall(text)}
+    if registered and product and len(units) == 1 and not named - {product}:
+        unit = next(iter(units))
+        for n in re.findall(r'(?<![\d.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?)(?![\d.]|\s*(?:万|亿|份|股|枚|张|%|bp))', text, re.I):
+            levels.add((product, unit, Decimal(n.replace(',', ''))))
+    return levels
+
+
+def monitoring_details(result, scenarios=None):
+    """Identify internal watch levels and observed close sequences in the author's public findings."""
+    from .trading_report import sentences
+    findings = result.get('findings')
+    if not findings:
+        return []
+    def timed_closes(text, product):
+        observations = set()
+        venue_units = None
+        for sentence in sentences(text):
+            declared = re.search(r'首项为\s*(USDT|USDC|USD)[、，,]其余为\s*(USDT|USDC|USD)', sentence, re.I)
+            if declared:
+                venue_units = tuple(declared.groups())
+            times = _CLOCK.findall(sentence)
+            prices = []
+            for close in _CLOSE_PRINT.finditer(sentence):
+                quoted = _PRICE_GROUP.match(sentence, close.start(1))
+                if quoted:
+                    name = _product(sentence[:close.start()], product)
+                    prices.extend((name, quoted[2].upper(), Decimal(n.replace(',', '')))
+                                  for n in _MARKET_NUMBER.findall(quoted[1]))
+                elif venue_units and '三场' in sentence:
+                    printed = _MARKET_NUMBER.findall(close[1])
+                    if len(printed) == 3:
+                        prices.extend((product, venue_units[int(index > 0)], Decimal(n.replace(',', '')))
+                                      for index, n in enumerate(printed))
+            if len(times) == len(prices):
+                observations.update(zip(times, prices))
+            elif len(times) == 1:
+                observations.update((times[0], price) for price in prices)
+        return observations
+
+    levels = set()
+    for condition in result['conditions']:
+        levels.update(_price_levels(condition['criterion'], _product(condition['id']), registered=True))
+    passages = {'markets.' + name: finding_text(item) for name, item in findings['markets'].items()}
+    passages['opportunities'] = finding_text(findings['opportunities'])
+    passages['crosscheck'] = finding_text(findings['crosscheck'])
+    for index, risk in enumerate(findings['risks']):
+        passages[f'risks.{index}'] = risk['condition'] + ' ' + risk['consequence']
+    paths = ['primary', *('alternative/' + str(i) for i in range(len(result['alternatives'])))]
+    if scenarios is None:
+        sources = result.get('scenario_sources', {})
+        scenarios = [sources.get(path, {}).get('implication', raw)
+                     for path, raw in zip(paths, [result['primary'], *result['alternatives']])]
+    passages.update(zip(paths, scenarios))
+    sources = result.get('scenario_sources', {})
+    products = {path: _product(str(source.get('source', ''))) for path, source in sources.items()}
+    for index, risk in enumerate(findings['risks']):
+        source = risk.get('source', '')
+        products[f'risks.{index}'] = _product(source, products.get(source))
+    affected = set()
+    for path, text in passages.items():
+        product = products.get(path) or (_product(path) if path.startswith('markets.') else None)
+        for check in _NEXT_CHECK.finditer(text):
+            local = _product(text[:check.start()].rsplit('。', 1)[-1], product)
+            if _price_levels(check[1], local) & levels:
+                affected.add(path)
+    for name in findings['markets']:
+        path = 'markets.' + name
+        matches = timed_closes(passages[path], name) & timed_closes(result['assessments'].get(name, ''), name)
+        if len({clock for clock, _ in matches}) > 1 and len({price for _, price in matches}) > 1:
+            affected.add(path)
+    return sorted(affected)
+
+
 def public_findings(result, assessments, scenarios, conditions):
     """Adopt the author's investment arguments separately from the observations used to test them."""
     from .trading_report import MARKET_LABELS, sentences
@@ -475,7 +576,12 @@ def public_findings(result, assessments, scenarios, conditions):
         body = compact(text)
         if any(route in body for route in routes) or any(raw != body and raw in body for raw in observations):
             raise ValueError('summarize what changes the investment judgement; leave the copied monitoring sequence or observation block in the research inputs')
-    return {'markets': markets, 'opportunities': opportunity, 'crosscheck': crosscheck, 'risks': risks}
+    findings = {'markets': markets, 'opportunities': opportunity, 'crosscheck': crosscheck, 'risks': risks}
+    affected = monitoring_details({**result, 'findings': findings, 'assessments': assessments, 'conditions': conditions}, scenarios)
+    if affected:
+        raise ValueError('adopt what the observed move or decisive threshold changes in ' + ', '.join(affected)
+                         + '; keep individual timed closes and next-price checks in assessments and conditions')
+    return findings
 
 
 def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None):
@@ -1165,9 +1271,10 @@ def position_choice(result):
 
 def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at):
     choice = judgement['decision']
-    if choice == 'NO_POSITION' or result.get('conditional_actions') is not None:
+    view = policy.get('account_view', {})
+    if (choice == 'NO_POSITION') != (view.get('status') == 'ABSENT') or result.get('conditional_actions') is not None:
         raise ValueError('assess the contract from its current price and policy purpose')
-    if subject == POSITION_SUBJECT and choice != 'UNRESOLVED':
+    if subject == POSITION_SUBJECT and choice not in {'UNRESOLVED', 'NO_POSITION'}:
         if choice not in {*SHORT_DIRECTIONS, 'EXIT', 'UNRESOLVED'}:
             raise ValueError('choose the economic direction of protective exposure')
         comparison = result.get('direction_comparison')
@@ -1194,6 +1301,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         judgement['reason'] = ' '.join(dict.fromkeys((selection, assessed['reassess_when'])))
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
+    if view:
+        applied_policy.update(position_status=view['status'], position_account=view['account'])
     if entry:
         applied_policy['entry_reference'] = entry
 
@@ -1252,7 +1361,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     judgement = {'decision': choice,
                  'risk': _text(result.get('risk'), 'principal risk'),
                  'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
-                 **_horizon(result, run, personal=True, allow_empty=kind == 'MONTHLY' or choice == 'UNRESOLVED')}
+                 **_horizon(result, run, personal=True, allow_empty=kind == 'MONTHLY' or choice in {'UNRESOLVED', 'NO_POSITION'})}
     ranked_short = kind == 'POSITION' and subject == POSITION_SUBJECT and choice in SHORT_DIRECTIONS
     if not (ranked_monthly or ranked_short):
         judgement['reason'] = _text(result.get('reason'), 'decisive reason')
@@ -1301,11 +1410,19 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
             if held_action['decision'] != 'REDUCE':
                 raise ValueError('a short cover zone applies to a partial reduction of an existing position')
             judgement['value_zone'] = _value_zone(result['value_zone'])
+    account_view = policy.get('account_view')
+    account_basis = {}
+    if account_view:
+        effect = result.get('account_effect')
+        if not isinstance(effect, dict) or effect.get('basis') != account_view['basis']:
+            raise Conflict('assess this member against the current account_view and bind result.account_effect.basis')
+        account_basis = {'account_basis': {'basis': account_view['basis'], 'snapshot': account_view['snapshot'],
+                                           'assessment': _text(effect.get('assessment'), 'effect of account coverage on this choice')}}
     in_position = judgement.get('conditional_actions', {}).get('PRESENT')
     evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')
     return _save(objects, kind='PLAN', object_id=_object_id(PERSONAL_PREFIX, subject), scope='PERSONAL',
                  payload={'subject': subject, 'allocation_method': ALLOCATION_METHOD,
-                          'market': binding(public), 'policy': applied_policy,
+                          'market': binding(public), 'policy': applied_policy, **account_basis,
                           'market_inputs': selected,
                           'result': judgement},
                  evidence=[{'type': 'BLOB', 'digest': public['digest'], 'relation': 'FROZEN_MARKET_BASIS'},
@@ -1680,7 +1797,7 @@ def decision_state(database, record, *, at, policy=None):
         entry = policy.get('entry_reference')
         mode = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
         policy_changed |= applied_policy.get('entry_reference') != entry or applied_policy.get('analysis_mode') != mode
-        if payload['subject'] == POSITION_SUBJECT and result.get('decision') != 'UNRESOLVED':
+        if payload['subject'] == POSITION_SUBJECT and result.get('decision') not in {'UNRESOLVED', 'NO_POSITION'}:
             requires_revision |= 'direction_comparison' not in result
     if expired:
         status = 'EXPIRED'
