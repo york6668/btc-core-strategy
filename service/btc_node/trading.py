@@ -1259,6 +1259,8 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
                   'evidence': public_evidence(db, evidence), 'decided_at': run['known_at'], 'recorded_by': 'REPORT_FREEZE'}
     if event:
         chosen['event_ref'] = event
+        if purpose == 'CORRECTION' and event.startswith('trading/report/'):
+            chosen['correction_of'] = event
         digest = event.removeprefix('sha256:')
         if (db.metadata('trading.public.' + digest) and not any(
                 ref['type'] == 'BLOB' and ref['digest'].removeprefix('sha256:') == digest for ref in chosen['evidence'])):
@@ -1357,6 +1359,9 @@ def feedback(db, run, release, action, params):
                 raise ValueError('request the report writing inputs separately from prior decision displays')
             from .trading_report_inputs import previous_display, prior_position, writing_inputs
             portfolio = trading_portfolio.current(db)
+            due = delivery.allocation_correction(db, base, portfolio, reference(market))
+            if due:
+                edition['allocation_correction_due' if due.get('policy_scope') else 'monthly_comparison_due'] = due
             records = {}
             if portfolio and portfolio['payload']['market'] == reference(market):
                 objects = Entities(db)
@@ -1442,6 +1447,11 @@ def feedback(db, run, release, action, params):
                                 and expected_copy != document['public_copy_id']):
             raise Conflict('preview the current public copy, then submit its public_copy_id')
         document['purpose'] = purpose
+        if support is None and base and purpose != 'RISK':
+            due = delivery.allocation_correction(db, base, trading_portfolio.current(db), document['public_market'])
+            if due and (not displayed_correction or event != due['report_id']):
+                raise Conflict('the adopted allocation corrects a confirmed display; use purpose=CORRECTION and event_ref='
+                               + due['report_id'] + ' with the latest base_report_id, and explain the corrected fact')
         if displayed_correction:
             delivery.check_displayed_correction(db, target, params.get('supersedes'), event)
             document['corrects'] = event
