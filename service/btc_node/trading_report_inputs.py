@@ -9,10 +9,10 @@ from .trading_policy import POSITION_SUBJECT
 MODULE_SOURCES = {
     'market': ['public.conclusion', 'public.assessments', 'public.valuations'],
     'outlook': {'primary': 'public.primary', 'alternative': 'public.alternatives'},
-    'opportunities': {'comparison': ['public.value', 'public.valuations', 'public.assessments']},
+    'opportunities': {'comparison': ['public.value', 'public.valuations']},
     'allocation': ['allocation.conclusion', 'allocation.members', 'allocation.cash_sources'],
-    'crosschecks': {'evidence': ['public.assessments', 'public.evidence']},
-    'risks': {'conditions': ['public.conditions', 'public.valid_until']},
+    'crosschecks': {'evidence': 'public.crosscheck'},
+    'risks': {'conditions': 'public.invalidation'},
 }
 
 
@@ -104,15 +104,20 @@ def public_inputs(market):
     if market['kind'] != 'DECISION' or market['scope'] != 'PUBLIC':
         raise Conflict('report writing needs the frozen public market judgement')
     result = market['payload']['result']
-    public = _fields(result, ('conclusion', 'primary', 'alternatives', 'value', 'assessments', 'valid_until', 'scenario_sources'))
+    public = _fields(result, ('conclusion', 'primary', 'alternatives', 'value', 'crosscheck', 'invalidation', 'assessments', 'valid_until', 'scenario_sources'))
     if result.get('rate_expectation'):
         public['rate_expectation'] = result['rate_expectation']
     if result.get('event_comparisons'):
         public['event_comparisons'] = result['event_comparisons']
-    public.update(decision=binding(market), known_ms=market['known_ms'], valuations=product_valuations(result),
-                  theses=result.get('theses', {}),
-                  conditions=_conditions(result),
-                  evidence=evidence_refs(market['dependencies']))
+    valuations = product_valuations(result)
+    if 'invalidation' in result:
+        from .trading_report import MARKET_LABELS
+        public['assessments'] = _fields(result['assessments'], MARKET_LABELS)
+        valuations = {name: _fields(terms, ('assets', 'assessment', 'value_zone')) for name, terms in valuations.items()}
+    else:
+        public['conditions'] = _conditions(result)
+    public.update(decision=binding(market), known_ms=market['known_ms'], valuations=valuations,
+                  theses=result.get('theses', {}), evidence=evidence_refs(market['dependencies']))
     return public
 
 
@@ -166,7 +171,12 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
     """Project public analysis once and expose only choices adopted by the matching portfolio."""
     public = public_inputs(market)
     allocation = {'portfolio': None, 'members': {}, 'cash_sources': [], 'unavailable_members': []}
-    inputs = {'public': public, 'module_sources': MODULE_SOURCES, 'allocation': allocation}
+    sources = MODULE_SOURCES
+    if 'invalidation' not in public:
+        sources = {**sources, 'opportunities': {'comparison': ['public.value', 'public.valuations', 'public.assessments']},
+                   'crosschecks': {'evidence': ['public.assessments', 'public.evidence']},
+                   'risks': {'conditions': ['public.conditions', 'public.valid_until']}}
+    inputs = {'public': public, 'module_sources': sources, 'allocation': allocation}
     if portfolio is None or portfolio['payload']['market'] != public['decision']:
         allocation['status'] = 'NEEDS_ADOPTION'
         return inputs

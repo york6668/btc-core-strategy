@@ -134,6 +134,8 @@ MARKET_RESULT = {
                    'For an established cycle path supply primary or an alternative as {source,quote,implication}. '
                    'Use source=thesis/<key>/<field> for its economic premise. Explain what it means at this price. '
                    'With active cycle theses bind each path to its premise; without a thesis use economic prose. Put confirmation levels and observation times in conditions. '
+                   'Include crosscheck (how independent evidence affects the conclusion) and invalidation '
+                   '(the observable condition and its investment consequence). Keep collection clocks in conditions. '
                    'Count overlapping cash-flow or discount-rate effects once. '
                    'Write each product valuation once in valuations[name] with '
                    'assessment (current-price judgement), basis (independent value comparison and downside), '
@@ -164,7 +166,7 @@ PERSONAL_RESULT = {
                    'via source=valuation/<name>, quote=its full assessment. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
-                   'Opportunities cite case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
+                   'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'Price the independent opportunity within its monthly allowance. For a protective contract evaluate '
                    'one unit at the current contract price. Reassess its direction when public conditions change. Give the decisive trade-off in reason and supply unit_assessment {basis:{source,quote},protection,rebound,carry,reassess_when} and direction_comparison {REDUCE,KEEP,INCREASE}. All conditions must depend only on public economic observations.',
 }
@@ -256,7 +258,9 @@ TRADING_FIELDS = {
                 'complete': {'type': 'boolean', 'description': 'Delivery as a complete daily report. '
                              'Use false for an intraday update after daily feedback is confirmed. '
                              'Regular updates still include all six modules and applicable decisions.'},
-                'valid_until': TIME, 'decisions': OBJECTS, 'reason': TEXT, 'obligation_ids': STRINGS,
+                'valid_until': TIME, 'decisions': OBJECTS, 'reason': {'type': 'string', 'minLength': 1, 'description': 'For a correction of a delivered report, '
+                    'this reader-facing explanation appears first. Identify the former error and current arrangement.'},
+                'obligation_ids': STRINGS,
                 'supersedes': OBJECT, 'legacy_coverage': OBJECT, 'decision_coverage': OBJECT},
                ['purpose', 'base_report_id', 'assessed_at', 'changes', 'decisions', 'reason']),
     'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT},

@@ -236,6 +236,11 @@ def policy_reason_gap(kind, result, subject):
     alternatives = result.get('comparisons')
     if isinstance(alternatives, list):
         claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
+    if kind == 'OPPORTUNITY' and isinstance(result.get('incremental_value'), dict):
+        terms = result['incremental_value']
+        parts = (terms.get('at_price'), terms.get('concentration'), result.get('opportunity_cost'), terms.get('switch_when'))
+        if all(isinstance(part, str) and part for part in parts) and result.get('reason') == ' '.join(dict.fromkeys(parts)):
+            return 'adopt the decisive reason for this opportunity from the comparison of buying and waiting'
     if kind == 'MONTHLY' and any(_proposes_advance(c) for c in claims if isinstance(c, str)):
         return 'assess the scheduled amount and its holding-period risk; an early purchase of the monthly budget is outside this policy'
     if kind == 'POSITION' and subject == POSITION_SUBJECT and result.get('decision') != 'REDUCE':
@@ -418,11 +423,15 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     assessments = result.get('assessments', {})
     if not isinstance(assessments, dict):
         raise ValueError('scoped public assessments must use named investment questions')
+    if not {'BTC', 'SPX', 'NDX'} <= assessments.keys():
+        raise ValueError('adopt the pricing judgement or explain the evidence gap for each of BTC, SPX and NDX')
     assessments = {_text(key, 'actual market subject'): _text(value, 'scoped market assessment')
                    for key, value in assessments.items()}
     judgement = {'conclusion': _text(result.get('conclusion'), 'market conclusion'),
                  'primary': primary, 'alternatives': alternatives,
-                 'value': _text(result.get('value'), 'risk and reward at current prices'),
+                 'value': _text(result.get('value'), 'the judgement on participation versus waiting at current prices'),
+                 'crosscheck': _text(result.get('crosscheck'), 'which independent evidence supports or weakens the judgement and why'),
+                 'invalidation': _text(result.get('invalidation'), 'what would overturn the market judgement and with what consequence'),
                  'assessments': assessments, **_horizon(result, run)}
     if scenario_sources:
         judgement['scenario_sources'] = scenario_sources
@@ -1049,6 +1058,7 @@ def market_inputs(database, record, *, at, state=None):
     inputs = {**{key: result[key] for key in ('conclusion', 'primary', 'alternatives', 'value')},
               **{'assessment/' + key: val for key, val in result['assessments'].items()},
               **{'thesis/' + key: ref for key, ref in result.get('theses', {}).items()}}
+    inputs.update({k: result[k] for k in ('crosscheck', 'invalidation') if k in result})
     for name, comparison in result.get('event_comparisons', {}).items():
         inputs['forecast/' + name] = {key: comparison[key] for key in ('conclusion', 'reason', 'probability')}
     if result.get('rate_expectation'):
@@ -1174,8 +1184,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                  'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
                  **_horizon(result, run, personal=True, allow_empty=kind == 'MONTHLY' or choice == 'UNRESOLVED')}
     ranked_short = kind == 'POSITION' and subject == POSITION_SUBJECT and choice in SHORT_DIRECTIONS
-    ranked_extra = kind == 'OPPORTUNITY' and 'budget' in policy and choice != 'UNRESOLVED'
-    if not (ranked_monthly or ranked_short or ranked_extra):
+    if not (ranked_monthly or ranked_short):
         judgement['reason'] = _text(result.get('reason'), 'decisive reason')
     steps = result.get('plan_steps', {})
     if not isinstance(steps, dict) or steps:
@@ -1211,9 +1220,6 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                     ('at_price', 'the value of adding at the current spot price relative to waiting'),
                     ('concentration', 'the additional concentration over the standing monthly allocation'),
                     ('switch_when', 'the price or demand evidence that would change the incremental choice'))}
-                value = judgement['incremental_value']
-                judgement['reason'] = ' '.join(dict.fromkeys((value['at_price'], value['concentration'],
-                                                              judgement['opportunity_cost'], value['switch_when'])))
             if fields.get('asset') or subject == 'independent-opportunity':
                 applied_policy['asset'] = fields.get('asset') or 'BTC'
     if kind == 'OPPORTUNITY' and 'limit' in policy.get('inputs', {}):
@@ -1438,7 +1444,7 @@ def _review_change(database, record, change, at):
         claims = {k: result[k] for k in ('reason', 'risk', 'opportunity_cost') if k in result}
         require_economic_reason(change)
     else:
-        claims = {k: result[k] for k in ('conclusion', 'primary', 'value')}
+        claims = {k: result[k] for k in ('conclusion', 'primary', 'value', 'crosscheck', 'invalidation') if k in result}
         claims.update({'alternative/' + str(i): value for i, value in enumerate(result['alternatives'])})
         for name, terms in product_valuations(result).items():
             claims['valuation/' + name] = terms['assessment']

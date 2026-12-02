@@ -222,6 +222,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent and result is None and original and not current['payload']['result'].get('scenario_sources'):
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
     if independent and result is None and current:
+        if 'invalidation' not in current['payload']['result']:
+            raise Conflict('adopt crosscheck and invalidation conclusions from the independent market review before reuse')
         valuations = current['payload']['result'].get('valuations', {})
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             raise Conflict('form the investment-horizon cases from observed economics before reusing this market')
@@ -965,12 +967,10 @@ def report_allocation(records, status, base, edits):
     return members, terms
 
 
-def report_basis(db, run, market, records, selected, portfolio=None):
-    """Track adopted inputs with a direct counterpart in the displayed edition."""
+def legacy_public_basis(db, run, market, selected):
     public = market['payload']['result']
     basis = {'outlook.primary': public['primary'], 'outlook.alternative': public['alternatives'],
              'opportunities.comparison': public['value'], 'risks.conditions': public['conditions']}
-    from . import trading_decisions
     inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
     inputs.update({'valuation/' + name + '/basis': value for name, value in trading_decisions.product_valuations(public).items()
                    if 'basis' in value})
@@ -994,6 +994,18 @@ def report_basis(db, run, market, records, selected, portfolio=None):
                 raise ValueError('choose actual frozen market fields for ' + path)
             source = {name: inputs[name] for name in names}
         basis[path] = [basis.get(path), source]
+    return basis
+
+
+def report_basis(db, run, market, records, selected, portfolio=None, *, public_sources=None):
+    """Track adopted inputs with a direct counterpart in the displayed edition."""
+    public = market['payload']['result']
+    if 'invalidation' in public:
+        if public_sources is None:
+            public_sources = trading_public_report.public_sources(db, market)
+        basis = trading_public_report.judgement_basis(public, selected, public_sources)
+    else:
+        basis = legacy_public_basis(db, run, market, selected)
     for subject, record in records.items():
         if subject != trading_policy.POSITION_SUBJECT:
             result = record['payload']['result']
@@ -1388,12 +1400,14 @@ def feedback(db, run, release, action, params):
                                 and expected_copy != document['public_copy_id']):
             raise Conflict('preview the current public copy, then submit its public_copy_id')
         document['purpose'] = purpose
-        if presentation is not None:
-            document = trading_report.present(document, presentation)
-            body = trading_report.render(document)
         if displayed_correction:
             delivery.check_displayed_correction(db, target, params.get('supersedes'), event)
             document['corrects'] = event
+            document['correction_reason'] = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
+        if presentation is not None:
+            document = trading_report.present(document, presentation)
+        if presentation is not None or displayed_correction:
+            body = trading_report.render(document)
         obligations = set(params.pop('obligation_ids', []))
         daily_update = False
         direct_notice = None

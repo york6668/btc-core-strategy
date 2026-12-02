@@ -245,6 +245,8 @@ def render(document):
     else:
         heading = '评估时间 ' + moment
     parts = [heading]
+    if document.get('correction_reason'):
+        parts.append('**更正**　' + document['correction_reason'])
     featured_event = None
     for lead in lead_excerpts(document.get('presentation', {})):
         if document['limited']:

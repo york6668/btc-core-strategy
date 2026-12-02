@@ -164,8 +164,8 @@ def changed_judgement(db, destination, base, market, path, before, after):
             raise Conflict('the approved legacy passage must also have been displayed in the affected item')
     previous = base.get('public_market')
     prior = Entities(db).get(previous['kind'], previous['object_id'], version=previous['version']) if previous else None
-    former = _sources(db, prior) if prior and trading_decisions.binding(prior) == previous else {}
-    if any(after in source and after not in former.get(name, '') for name, source in _sources(db, market).items()):
+    former = public_sources(db, prior) if prior and trading_decisions.binding(prior) == previous else {}
+    if any(after in source and after not in former.get(name, '') for name, source in public_sources(db, market).items()):
         return
     raise Conflict('cite the revised judgement from the adopted public decision or its changed cycle thesis')
 
@@ -212,18 +212,24 @@ def context(db, target, market, base, *, run, snapshot):
     legacy = _legacy_review(db, target, base)
     previous = staged or legacy
     sections = previous['sections'] if previous else (_original_sections(base) if approved else None)
-    return {'market': public_inputs(market), 'thesis_sources': trading_theses.field_sources(db, market, stamp()),
+    findings = 'invalidation' in market['payload']['result']
+    thesis_sources = trading_theses.field_sources(db, market, run['known_at'])
+    inherited = staged['sources'] if staged else (base or {}).get('market_sources', {})
+    if findings:
+        available = {**judgement_sources(market['payload']['result']), **thesis_sources}
+        inherited = inherited_judgements(inherited, available)
+    return {'market': public_inputs(market), 'thesis_sources': thesis_sources,
             'base_report_id': (base or {}).get('report_id'),
             'previous_public': sections, 'previous_copy_id': staged['copy_id'] if staged else None,
             **shared_sentence_context(sections),
             'previous_display': _public_display(base, approved, legacy),
             'market_review': _market_review(snapshot, market, run['known_at']),
-            'condition_reviews': _public_reviews(db, run, snapshot),
+            'condition_reviews': [] if findings else _public_reviews(db, run, snapshot),
             'public_risk_updates': [{k: v for k, v in note.items() if approved or k != 'text'}
                                     for note in (base or {}).get('risk_updates', [])],
             'legacy_review_required': bool(base and base.get('seeded') and not approved and not legacy and not staged),
             'legacy_review_id': (legacy or {}).get('review_id'),
-            'market_sources': staged['sources'] if staged else (base or {}).get('market_sources', {}),
+            'market_sources': inherited,
             'copy_ready': bool(staged or (approved and base['public_market'] == trading_decisions.binding(market)))}
 
 
@@ -235,24 +241,58 @@ def forecast_sources(comparisons):
     return sources
 
 
-def _sources(db, market):
-    result = market['payload']['result']
-    sources = {k: result[k] for k in ('conclusion', 'primary', 'value')}
+def judgement_sources(result):
+    """Reader-facing findings adopted by the independent market author."""
+    sources = {k: result[k] for k in ('conclusion', 'primary', 'value', 'crosscheck', 'invalidation') if k in result}
+    sources.update({'alternative/' + str(i): text for i, text in enumerate(result['alternatives'])})
+    sources.update({'assessment/' + name: result['assessments'][name] for name in ITEMS['market']
+                    if name in result['assessments']})
+    sources.update({'valuation/' + name: terms['assessment']
+                    for name, terms in trading_decisions.product_valuations(result).items()})
     if result.get('rate_expectation'):
         sources['rate_expectation'] = result['rate_expectation']['baseline']
-    sources.update({'alternative/' + str(i): value for i, value in enumerate(result['alternatives'])})
-    sources.update({'assessment/' + name: value for name, value in result['assessments'].items()})
     sources.update(forecast_sources(result.get('event_comparisons', {})))
-    for name, terms in trading_decisions.product_valuations(result).items():
-        sources['valuation/' + name] = terms['assessment']
-        if 'basis' in terms:
-            sources['valuation/' + name + '/basis'] = terms['basis']
-        if terms.get('price_implication'):
-            sources['valuation/' + name + '/price_implication'] = terms['price_implication']
-        sources.setdefault('assessment/' + name, terms['assessment'])
-    sources.update({'condition/' + c['id']: c['criterion'] for c in result['conditions']})
+    return sources
+
+
+def public_sources(db, market):
+    result = market['payload']['result']
+    sources = judgement_sources(result)
+    if 'invalidation' not in result:
+        # Frozen editions authored before economic findings used these exact source names.
+        sources.update({'assessment/' + name: text for name, text in result['assessments'].items()})
+        for name, terms in trading_decisions.product_valuations(result).items():
+            for key in ('basis', 'price_implication'):
+                if terms.get(key):
+                    sources['valuation/' + name + '/' + key] = terms[key]
+            sources.setdefault('assessment/' + name, terms['assessment'])
+        sources.update({'condition/' + c['id']: c['criterion'] for c in result['conditions']})
     sources.update(trading_theses.field_sources(db, market, stamp()))
     return sources
+
+
+def inherited_judgements(selected, sources):
+    # Older editions could bind their wording to raw observations and review clocks.
+    kept = {path: [name for name in names if name in sources] for path, names in selected.items()}
+    return {path: names for path, names in kept.items() if names}
+
+
+def judgement_basis(public, selected, sources):
+    """Track changes to the actual economic claims, independently of evidence collection clocks."""
+    valuations = trading_decisions.product_valuations(public)
+    basis = {'outlook.primary': public['primary'], 'outlook.alternative': public['alternatives'],
+             'opportunities.comparison': [public['value'], {name: v['assessment'] for name, v in valuations.items()}],
+             'crosschecks.evidence': public['crosscheck'], 'risks.conditions': public['invalidation']}
+    for name, product in (('BTC', 'BTC'), ('SPX', 'VOO'), ('NDX', 'QQQ')):
+        values = {k: v['assessment'] for k, v in valuations.items() if {name, product}.intersection(v['assets'])}
+        basis['market.' + name] = [public['assessments'][name], values]
+    basis['market.BTC'].append(public['conclusion'])
+    for path, names in selected.items():
+        if (path not in basis or not isinstance(names, list) or not names
+                or any(not isinstance(name, str) or name not in sources for name in names) or len(set(names)) != len(names)):
+            raise ValueError('choose adopted public judgement sources for ' + str(path))
+        basis[path] = [basis[path], {name: sources[name] for name in names}]
+    return basis
 
 
 def _extract(sources, value, *, used=None):
@@ -290,7 +330,7 @@ def risk_text(db, run, target, support, value):
     if isinstance(value, str) and value.strip() and value in event_text:
         return value
     market = trading_decisions.current_market(db, MARKET)
-    sources = _sources(db, market) if market else {}
+    sources = public_sources(db, market) if market else {}
     text = _extract({**sources, 'event': event_text}, value)
     if not any(item['source'] == 'event' for item in value['extracts']):
         raise ValueError('the limited risk update must reference its verified public event')
@@ -359,20 +399,27 @@ def prepare(db, run, target, market, base, draft, *, independent, previous=None)
     if existing_edition and not base.get('public_market') and not (legacy or previous):
         raise LegacyReviewRequired('LEGACY_PUBLIC_BASELINE_REVIEW_REQUIRED')
     prior_sections = (previous or legacy or {}).get('sections') or (_original_sections(base) if existing_edition else {})
-    chosen = dict(previous['sources'] if previous else (base or {}).get('market_sources', {}))
-    chosen.update(draft.get('market_sources', {}))
-    basis = report_basis(db, run, market, {}, chosen)
+    inherited = previous['sources'] if previous else (base or {}).get('market_sources', {})
+    sources = public_sources(db, market)
+    findings = 'invalidation' in market['payload']['result']
+    chosen = inherited_judgements(inherited, sources) if findings else dict(inherited)
+    for path, names in draft.get('market_sources', {}).items():
+        if not findings or inherited.get(path) != names:
+            chosen[path] = names
+    basis = report_basis(db, run, market, {}, chosen, public_sources=sources)
     snapshot = material(db, run)
-    sources = _sources(db, market)
     review_sources = {}
     review = _market_review(snapshot, market, run['known_at'])
     if review and review['mode'] == 'REUSE':
-        sources['market_review'] = review['reason']
-        review_sources['market_review'] = {'run_ref': run['ref'], 'market_review': review}
+        binding = {'run_ref': run['ref'], 'market_review': review}
+        if not findings:
+            sources['market_review'] = review['reason']
+            review_sources['market_review'] = binding
         for name, text in forecast_sources(review.get('event_comparisons', {})).items():
             sources['market_review/' + name] = text
-            review_sources['market_review/' + name] = review_sources['market_review']
-    for check in _public_reviews(db, run, snapshot):
+            review_sources['market_review/' + name] = binding
+    condition_reviews = [] if findings else _public_reviews(db, run, snapshot)
+    for check in condition_reviews:
         key = 'review/' + check['review_ref']['digest']
         sources[key] = check['explanation']
         review_sources[key] = {'run_ref': run['ref'], 'review_ref': check['review_ref']}
