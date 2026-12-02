@@ -408,7 +408,7 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             return {'status': 'NEEDS_REVIEW', 'conditions': decisions.decision_state(db, record, at=run['known_at'])['conditions'],
                     'planned_date': target}
     state = decisions.decision_state(db, record, at=run['known_at'], policy=policy)
-    if record and view and not frozen_display and record['payload'].get('account_basis', {}).get('basis') != view['basis']:
+    if record and view and not frozen_display and not trading_accounts.same_member_facts(db, record['payload'], policy):
         return {**state, 'status': 'NEEDS_REVIEW', 'account_scope_changed': True}
     if not record or state['status'] not in {'CURRENT', 'UNRESOLVED'}:
         return state

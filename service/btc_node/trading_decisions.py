@@ -1419,7 +1419,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         effect = result.get('account_effect')
         if not isinstance(effect, dict) or effect.get('basis') != account_view['basis']:
             raise Conflict('assess this member against the current account_view and bind result.account_effect.basis')
-        account_basis = {'account_basis': {'basis': account_view['basis'], 'snapshot': account_view['snapshot'],
+        account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': 2, 'snapshot': account_view['snapshot'],
                                            'assessment': _text(effect.get('assessment'), 'effect of account coverage on this choice')}}
     in_position = judgement.get('conditional_actions', {}).get('PRESENT')
     evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')

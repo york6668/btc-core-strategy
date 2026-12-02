@@ -261,13 +261,13 @@ def member_view(payload, ref, subject, policy):
                 out.update(detail)
                 signature.update(basis)
             elif item['status'] == 'CURRENT':
-                all_rows = item['view']['balances']
-                shown = {a: v for a, v in all_rows.items() if a in assets | CASH or a.startswith('LD')}
+                # Other spot positions contribute to the account denominator even when the basket never buys them.
+                shown = item['view']['balances']
                 out.update(balances=shown, unit='NATIVE_ASSET')
                 if key == 'main_spot':
-                    priced = {a: b['valuation'] for a, b in all_rows.items() if b['valuation_status'] == 'PRICED'}
+                    priced = {a: b['valuation'] for a, b in shown.items() if b['valuation_status'] == 'PRICED'}
                     out.update(priced_spot_subtotal_usdt=number(sum(map(Decimal, priced.values()), Decimal(0))),
-                               unpriced_assets=sorted(set(all_rows) - priced.keys()))
+                               unpriced_assets=sorted(shown.keys() - priced.keys()))
                 signature['balances'] = {a: {k: v for k, v in b.items() if k not in ('valuation', 'available_valuation')}
                                          for a, b in shown.items()}
             else:
@@ -275,3 +275,15 @@ def member_view(payload, ref, subject, policy):
                 out['last_success_at'] = old['as_of'] if old else None
             view['accounts'][key], stable['accounts'][key] = out, signature
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
+
+def same_member_facts(db, payload, policy):
+    view, previous = policy['account_view'], payload.get('account_basis') or {}
+    if previous.get('basis') == view['basis']:
+        return True
+    if previous.get('basis_revision') is None and previous.get('snapshot'):
+        # The first receipt already contained every spot balance and the priced subtotal.
+        # Compare those original quantities under the expanded projection before requesting a new decision.
+        ref = previous['snapshot']
+        prior = member_view(snapshot(db, ref), ref, payload['subject'], policy)
+        return prior is not None and prior['basis'] == view['basis']
+    return False
