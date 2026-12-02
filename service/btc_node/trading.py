@@ -396,8 +396,6 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if record and not frozen_display and record['payload']['policy']['basis'] != policy['basis']:
         return {'status': 'NEEDS_REVIEW', 'conditions': [], 'policy_changed': True}
     view = policy.get('account_view')
-    if record and view and not frozen_display and record['payload'].get('account_basis', {}).get('basis') != view['basis']:
-        return {'status': 'NEEDS_REVIEW', 'conditions': [], 'account_scope_changed': True}
     if record and policy['kind'] == 'MONTHLY' and not frozen_display:
         target = decisions.planned_date(policy, run['known_at'], record)
         result = record['payload']['result']
@@ -410,6 +408,8 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             return {'status': 'NEEDS_REVIEW', 'conditions': decisions.decision_state(db, record, at=run['known_at'])['conditions'],
                     'planned_date': target}
     state = decisions.decision_state(db, record, at=run['known_at'], policy=policy)
+    if record and view and not frozen_display and record['payload'].get('account_basis', {}).get('basis') != view['basis']:
+        return {**state, 'status': 'NEEDS_REVIEW', 'account_scope_changed': True}
     if not record or state['status'] not in {'CURRENT', 'UNRESOLVED'}:
         return state
     payload = record['payload']
@@ -536,7 +536,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             raise Conflict('an empty portfolio needs a confirmed end to its previously adopted scope')
     records = {}
     reviews = {} if member_reviews is None else member_reviews
-    trading_decisions.require_economic_reason([conclusion, primary, alternatives, interactions, compensation, reviews])
+    trading_decisions.require_economic_reason([conclusion, primary, alternatives, interactions, compensation, reviews],
+                                              measured=any(p.get('account_view') for p in scope.values()))
     input_reviews = {}
     market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
     for subject, ref in reuse.items():
@@ -654,7 +655,7 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
     if record['scope'] == 'PERSONAL':
         frozen_market(db, run)
         if not decisions.assessment_gap(record['payload']):
-            decisions.require_economic_reason(explanation)
+            decisions.require_economic_reason(explanation, measured=bool(record['payload'].get('account_basis')))
     if notification is not None:
         change = notification.get('change') if isinstance(notification, dict) else None
         if (record['scope'] != 'PERSONAL' or decisions.assessment_gap(record['payload'])
@@ -1214,7 +1215,12 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     if support is None and portfolio and portfolio['payload'].get('conclusion'):
         document['portfolio_conclusion'] = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion']}
         body = trading_report.render(document)
-    trading_decisions.require_economic_reason(document['modules']['allocation'])
+    measured = (set(base.get('account_assessed_members', ())) if support else
+                {s for s, r in records.items() if r['payload'].get('account_basis')})
+    if measured:
+        document['account_assessed_members'] = sorted(measured)
+    for subject, text in document['modules']['allocation'].items():
+        trading_decisions.require_economic_reason(text, measured=subject in measured)
     document['allocation_terms'] = terms
     document['allocation_method'] = trading_decisions.ALLOCATION_METHOD
     if (base or {}).get('_excerpted_items'):

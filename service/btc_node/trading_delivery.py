@@ -126,7 +126,9 @@ def economic_edition(base):
     if not base or not base.get('seeded') or base.get('allocation_method') != trading_decisions.ALLOCATION_METHOD:
         return False
     displayed = trading_report.displayed_modules(base)['allocation']
-    return not trading_decisions.account_premise(displayed) and not any(
+    measured = base.get('account_assessed_members', ())
+    return not any(trading_decisions.account_premise(text, measured=subject in measured)
+                   for subject, text in displayed.items()) and not any(
         trading_decisions.policy_reason_gap(terms.get('kind'), {**terms, 'reason': displayed.get(s, '')}, s)
         for s, terms in base.get('allocation_terms', {}).items() if terms.get('kind') in ('MONTHLY', 'POSITION'))
 
@@ -203,7 +205,7 @@ def allocation_updates(db, base, portfolio, market):
         result = member['payload']['result']
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
         date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
-        retired_premise = trading_decisions.account_premise(before)
+        retired_premise = trading_decisions.account_premise(before, measured=subject in base.get('account_assessed_members', ()))
         prior_ref = previously_shown.get(ref['object_id'])
         risk_explained = False
         assessed_risk = any(result.get(key) for key in ('risk_acceptance', 'case_basis', 'unit_assessment'))

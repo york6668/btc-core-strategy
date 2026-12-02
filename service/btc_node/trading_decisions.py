@@ -185,16 +185,19 @@ _ACCOUNT_PREMISE = re.compile(
     re.IGNORECASE)
 
 
-def account_premise(value):
+def account_premise(value, *, measured=False):
     if isinstance(value, str):
-        return bool(_ACCOUNT_PREMISE.search(unicodedata.normalize('NFKC', value)))
+        text = unicodedata.normalize('NFKC', value)
+        if measured:
+            text = re.sub(r'实际(?=持仓|仓位)', '', text)
+        return bool(_ACCOUNT_PREMISE.search(text))
     if isinstance(value, dict):
-        return any(account_premise(v) for k, v in value.items() if k not in {'source', 'target', 'quote', 'id'})
-    return isinstance(value, (list, tuple)) and any(account_premise(v) for v in value)
+        return any(account_premise(v, measured=measured) for k, v in value.items() if k not in {'source', 'target', 'quote', 'id'})
+    return isinstance(value, (list, tuple)) and any(account_premise(v, measured=measured) for v in value)
 
 
-def require_economic_reason(value):
-    if account_premise(value):
+def require_economic_reason(value, *, measured=False):
+    if account_premise(value, measured=measured):
         raise ValueError('base the recommendation and every review condition on policy and public market economics; '
                          'remove premises about whether any investor held, accepted, filled or covered an order')
 
@@ -286,7 +289,7 @@ def assessment_gap(payload):
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
-    if account_premise(result):
+    if account_premise(result, measured=bool(payload.get('account_basis'))):
         return 'execution_premise_to_retire'
     if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject')):
         return 'reassess_policy_reason'
@@ -490,9 +493,9 @@ def monitoring_details(result, scenarios=None):
                     name = _product(sentence[:close.start()], product)
                     prices.extend((name, quoted[2].upper(), Decimal(n.replace(',', '')))
                                   for n in _MARKET_NUMBER.findall(quoted[1]))
-                elif venue_units and '三场' in sentence:
+                elif venue_units:
                     printed = _MARKET_NUMBER.findall(close[1])
-                    if len(printed) == 3:
+                    if len(printed) > 1:
                         prices.extend((product, venue_units[int(index > 0)], Decimal(n.replace(',', '')))
                                       for index, n in enumerate(printed))
             if len(times) == len(prices):
@@ -1309,7 +1312,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
 
 def adopt_personal(database, *, subject, expected_version, market, policy, result, evidence, run,
                    market_refs=('conclusion',)):
-    require_economic_reason(result)
+    require_economic_reason(result, measured=bool(policy.get('account_view')))
     objects = Entities(database)
     public = _bound_record(objects, market, current=True)
     if public['kind'] != 'DECISION' or public['scope'] != 'PUBLIC':
@@ -1426,6 +1429,8 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                           'market_inputs': selected,
                           'result': judgement},
                  evidence=[{'type': 'BLOB', 'digest': public['digest'], 'relation': 'FROZEN_MARKET_BASIS'},
+                           *([{'type': 'BLOB', 'digest': account_view['snapshot']['digest'], 'relation': 'ACCOUNT_SCOPE_AT_ADOPTION'}]
+                             if account_view else []),
                            *_evidence(evidence, required=evidence_required)], run=run,
                  expected_version=expected_version, reason=judgement['reason'])
 
@@ -1629,7 +1634,7 @@ def _review_change(database, record, change, at):
     result = record['payload']['result']
     if record['kind'] == 'PLAN':
         claims = {k: result[k] for k in ('reason', 'risk', 'opportunity_cost') if k in result}
-        require_economic_reason(change)
+        require_economic_reason(change, measured=bool(record['payload'].get('account_basis')))
     else:
         claims = {k: result[k] for k in ('conclusion', 'primary', 'value', 'crosscheck', 'invalidation') if k in result}
         if 'findings' in result:
