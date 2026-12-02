@@ -116,6 +116,12 @@ def public_inputs(market):
         valuations = {name: _fields(terms, ('assets', 'assessment', 'value_zone')) for name, terms in valuations.items()}
     else:
         public['conditions'] = _conditions(result)
+    if 'findings' in result:
+        from .trading_public_report import adopted_sections
+        sections = adopted_sections(result)
+        public.update(findings=result['findings'], assessments=sections['market'], primary=sections['outlook']['primary'])
+        public['alternatives'] = [result.get('scenario_sources', {}).get('alternative/' + str(i), {}).get('implication', text)
+                                  for i, text in enumerate(result['alternatives'])]
     public.update(decision=binding(market), known_ms=market['known_ms'], valuations=valuations,
                   theses=result.get('theses', {}), evidence=evidence_refs(market['dependencies']))
     return public

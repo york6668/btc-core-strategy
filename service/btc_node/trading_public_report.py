@@ -230,7 +230,8 @@ def context(db, target, market, base, *, run, snapshot):
             'legacy_review_required': bool(base and base.get('seeded') and not approved and not legacy and not staged),
             'legacy_review_id': (legacy or {}).get('review_id'),
             'market_sources': inherited,
-            'copy_ready': bool(staged or (approved and base['public_market'] == trading_decisions.binding(market)))}
+            'copy_ready': bool(staged or (approved and base['public_market'] == trading_decisions.binding(market))
+                               or ('findings' in market['payload']['result'] and (not base or approved or legacy)))}
 
 
 def forecast_sources(comparisons):
@@ -241,12 +242,31 @@ def forecast_sources(comparisons):
     return sources
 
 
+def adopted_sections(result):
+    findings = result['findings']
+    premises = result.get('scenario_sources', {})
+    alternatives = [premises.get('alternative/' + str(i), {}).get('implication', text)
+                    for i, text in enumerate(result['alternatives'])]
+    return {'market': {k: trading_decisions.finding_text(v) for k, v in findings['markets'].items()},
+            'outlook': {'primary': premises.get('primary', {}).get('implication', result['primary']),
+                        'alternative': '\n\n'.join(alternatives)},
+            'opportunities': {'comparison': result['value']}, 'crosschecks': {'evidence': result['crosscheck']},
+            'risks': {'conditions': result['invalidation']}}
+
+
 def judgement_sources(result):
     """Reader-facing findings adopted by the independent market author."""
     sources = {k: result[k] for k in ('conclusion', 'primary', 'value', 'crosscheck', 'invalidation') if k in result}
     sources.update({'alternative/' + str(i): text for i, text in enumerate(result['alternatives'])})
     sources.update({'assessment/' + name: result['assessments'][name] for name in ITEMS['market']
                     if name in result['assessments']})
+    if 'findings' in result:
+        sections = adopted_sections(result)
+        sources.update({'assessment/' + name: text for name, text in sections['market'].items()})
+        sources['primary'] = sections['outlook']['primary']
+        for i, original in enumerate(result['alternatives']):
+            sources['alternative/' + str(i)] = result.get('scenario_sources', {}).get(
+                'alternative/' + str(i), {}).get('implication', original)
     sources.update({'valuation/' + name: terms['assessment']
                     for name, terms in trading_decisions.product_valuations(result).items()})
     if result.get('rate_expectation'):
@@ -279,13 +299,16 @@ def inherited_judgements(selected, sources):
 
 def judgement_basis(public, selected, sources):
     """Track changes to the actual economic claims, independently of evidence collection clocks."""
-    valuations = trading_decisions.product_valuations(public)
-    basis = {'outlook.primary': public['primary'], 'outlook.alternative': public['alternatives'],
-             'opportunities.comparison': [public['value'], {name: v['assessment'] for name, v in valuations.items()}],
-             'crosschecks.evidence': public['crosscheck'], 'risks.conditions': public['invalidation']}
-    for name, product in (('BTC', 'BTC'), ('SPX', 'VOO'), ('NDX', 'QQQ')):
-        values = {k: v['assessment'] for k, v in valuations.items() if {name, product}.intersection(v['assets'])}
-        basis['market.' + name] = [public['assessments'][name], values]
+    if 'findings' in public:
+        basis = {name + '.' + key: text for name, items in adopted_sections(public).items() for key, text in items.items()}
+    else:
+        valuations = trading_decisions.product_valuations(public)
+        basis = {'outlook.primary': public['primary'], 'outlook.alternative': public['alternatives'],
+                 'opportunities.comparison': [public['value'], {name: v['assessment'] for name, v in valuations.items()}],
+                 'crosschecks.evidence': public['crosscheck'], 'risks.conditions': public['invalidation']}
+        for name, product in (('BTC', 'BTC'), ('SPX', 'VOO'), ('NDX', 'QQQ')):
+            values = {k: v['assessment'] for k, v in valuations.items() if {name, product}.intersection(v['assets'])}
+            basis['market.' + name] = [public['assessments'][name], values]
     for path, names in selected.items():
         if (path not in basis or not isinstance(names, list) or not names
                 or any(not isinstance(name, str) or name not in sources for name in names) or len(set(names)) != len(names)):
@@ -423,6 +446,7 @@ def prepare(db, run, target, market, base, draft, *, independent, previous=None)
         sources[key] = check['explanation']
         review_sources[key] = {'run_ref': run['ref'], 'review_ref': check['review_ref']}
     used = set()
+    adopted = adopted_sections(market['payload']['result']) if 'findings' in market['payload']['result'] else None
     previous_basis = (previous or base or {}).get('basis', {})
     affected = {p for p, digest in basis.items() if (previous or existing_edition) and previous_basis.get(p) != digest}
     pending = (base or {}).get('pending_review', {})
@@ -439,7 +463,14 @@ def prepare(db, run, target, market, base, draft, *, independent, previous=None)
             if key in items:
                 text = _update_item(sources, prior, items[key], independent=independent, changed=path in affected,
                                     review_sources=review_sources, used=used)
+                if adopted and text != adopted[name][key]:
+                    raise Conflict('this public item has different wording from its adopted investment finding: ' + path
+                                   + '; submit the finding at trading.market, or omit public_copy.changes to project it')
                 edited.add(path)
+            elif adopted:
+                text = adopted[name][key]
+                if text != prior or path in pending:
+                    edited.add(path)
             elif prior is None:
                 raise Conflict('provide the independently sourced public report item ' + path)
             else:
@@ -450,6 +481,8 @@ def prepare(db, run, target, market, base, draft, *, independent, previous=None)
                 originally.setdefault(path, fingerprint(prior.encode()) if prior else None)
             sections[name][key] = text
     reviewed = set(draft.get('reviewed_unchanged', []))
+    if adopted:
+        reviewed = (affected | pending.keys()) - edited
     if reviewed - ((affected | pending.keys()) - edited) or affected - edited - reviewed:
         raise Conflict('account for each changed public input with a public edit or reviewed_unchanged')
     edited.update(sanitized)
@@ -497,6 +530,8 @@ def for_report(db, run, target, market, base):
                 'basis': {p: v for p, v in base.get('basis', {}).items() if p in PATHS},
                 'sources': sources, 'edited': [], 'reviewed': [], 'original_items': {}}
         copy['copy_id'] = fingerprint(encode(copy))
+    if not copy and 'findings' in market['payload']['result']:
+        copy = prepare(db, run, target, market, base, {'base_report_id': (base or {}).get('report_id')}, independent=False)
     if not copy:
         raise Conflict('freeze the public report items for this market and destination baseline with trading.market')
     if copy['basis'] != report_basis(db, run, market, {}, copy['sources']):

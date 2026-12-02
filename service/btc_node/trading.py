@@ -129,6 +129,8 @@ def public_context(db, run):
     else:
         current = decisions.current_market(db, MARKET, as_of=as_of)
     review = decisions.decision_state(db, current, at=run['known_at']) if current else None
+    if review and not current['payload']['result'].get('findings'):
+        review['investment_findings_to_adopt'] = True
     if review and trading_theses.bindings(current) and not current['payload']['result'].get('scenario_sources'):
         review['economic_scenarios_to_bind'] = True
     archive = trading_archive.context(db, scope='PUBLIC', at=run['known_at'])
@@ -222,8 +224,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent and result is None and original and not current['payload']['result'].get('scenario_sources'):
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
     if independent and result is None and current:
-        if 'invalidation' not in current['payload']['result']:
-            raise Conflict('adopt crosscheck and invalidation conclusions from the independent market review before reuse')
+        if 'findings' not in current['payload']['result']:
+            raise Conflict('adopt structured market findings and their investment consequences before reusing this decision')
         valuations = current['payload']['result'].get('valuations', {})
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             raise Conflict('form the investment-horizon cases from observed economics before reusing this market')

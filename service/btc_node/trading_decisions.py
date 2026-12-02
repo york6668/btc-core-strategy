@@ -239,7 +239,9 @@ def policy_reason_gap(kind, result, subject):
     if kind == 'OPPORTUNITY' and isinstance(result.get('incremental_value'), dict):
         terms = result['incremental_value']
         parts = (terms.get('at_price'), terms.get('concentration'), result.get('opportunity_cost'), terms.get('switch_when'))
-        if all(isinstance(part, str) and part for part in parts) and result.get('reason') == ' '.join(dict.fromkeys(parts)):
+        reason = result.get('reason')
+        if (isinstance(reason, str) and all(isinstance(part, str) and part.strip() for part in parts)
+                and reason.strip() == ' '.join(dict.fromkeys(part.strip() for part in parts))):
             return 'adopt the decisive reason for this opportunity from the comparison of buying and waiting'
     if kind == 'MONTHLY' and any(_proposes_advance(c) for c in claims if isinstance(c, str)):
         return 'assess the scheduled amount and its holding-period risk; an early purchase of the monthly budget is outside this policy'
@@ -406,8 +408,74 @@ def _scenario(database, value, theses, evidence, at, path, sources):
         thesis = trading_theses.bound(database, theses[key], at)['payload']
         if quote not in (thesis.get(field) or ''):
             raise ValueError('the economic premise must occur in its exact cycle thesis')
-    sources[path] = {'source': source, 'quote': quote}
-    return quote + ' ' + _text(value['implication'], 'what this path implies at the current price')
+    implication = _text(value['implication'], 'what this path implies at the current price')
+    sources[path] = {'source': source, 'quote': quote, 'implication': implication}
+    return quote + ' ' + implication
+
+
+def _finding_parts(value, names, path):
+    if not isinstance(value, dict) or value.keys() != set(names):
+        raise ValueError(f'{path} requires {", ".join(names)} from the investment assessment')
+    parts = {key: _text(value[key], path + '.' + key) for key in names}
+    if parts[names[-2]] == parts[names[-1]]:
+        raise ValueError(path + ' must distinguish the conclusion from its basis or the trigger from its consequence')
+    return parts
+
+
+def finding_text(item):
+    supporting = 'tradeoff' if 'tradeoff' in item else 'reason'
+    return item['conclusion'] + ' ' + item[supporting]
+
+
+def market_assessments(result):
+    assessments = dict(result['assessments'])
+    if 'findings' in result:
+        assessments.update({name: finding_text(item) for name, item in result['findings']['markets'].items()})
+    return assessments
+
+
+def public_findings(result, assessments, scenarios, conditions):
+    """Adopt the author's investment arguments separately from the observations used to test them."""
+    from .trading_report import MARKET_LABELS, sentences
+    value = result.get('findings')
+    if not isinstance(value, dict) or value.keys() != {'markets', 'opportunities', 'crosscheck', 'risks'}:
+        raise ValueError('submit result.findings with markets {BTC,SPX,NDX} each {conclusion,reason}, opportunities '
+                         '{conclusion,tradeoff}, crosscheck {conclusion,reason} and risks [{source,condition,consequence}]; '
+                         'the report shows these adopted findings and scenario implications')
+    markets = value['markets']
+    if not isinstance(markets, dict) or markets.keys() != MARKET_LABELS.keys():
+        raise ValueError('give each of BTC, SPX and NDX its pricing conclusion and decisive reason')
+    markets = {name: _finding_parts(item, ('conclusion', 'reason'), 'markets.' + name) for name, item in markets.items()}
+    opportunity = _finding_parts(value['opportunities'], ('conclusion', 'tradeoff'), 'opportunities')
+    crosscheck = _finding_parts(value['crosscheck'], ('conclusion', 'reason'), 'crosscheck')
+    risks = value['risks']
+    if not isinstance(risks, list) or not risks:
+        raise ValueError('identify the observable invalidation and its consequence for the affected judgement')
+    risks = [_finding_parts(risk, ('source', 'condition', 'consequence'), 'risks') for risk in risks]
+    subjects = {'conclusion', 'primary', 'value', *('alternative/' + str(i) for i in range(len(result['alternatives']))),
+                *('assessment/' + name for name in markets), *('valuation/' + name for name in result.get('valuations', {}))}
+    if any(risk['source'] not in subjects for risk in risks):
+        raise ValueError('bind each invalidation to the actual scenario, market or valuation it would change')
+    # A decisive observation may be quoted. Successive instructions copied from an internal
+    # review route, or a whole observation paragraph embedded in other claims, remain research.
+    def compact(text):
+        return ''.join(text.split())
+
+    routes = set()
+    for condition in conditions:
+        lines = sentences(condition['criterion'])
+        routes.update(compact(a + b) for a, b in zip(lines, lines[1:]))
+    notes = list(assessments.values())
+    notes.extend(v['price_implication'] for v in result.get('valuations', {}).values()
+                 if isinstance(v, dict) and isinstance(v.get('price_implication'), str))
+    observations = {compact(text) for text in notes if len(sentences(text)) > 1}
+    passages = [finding_text(item) for item in (*markets.values(), opportunity, crosscheck)]
+    passages.extend(risk['condition'] + ' ' + risk['consequence'] for risk in risks)
+    for text in [*passages, *scenarios]:
+        body = compact(text)
+        if any(route in body for route in routes) or any(raw != body and raw in body for raw in observations):
+            raise ValueError('summarize what changes the investment judgement; leave the copied monitoring sequence or observation block in the research inputs')
+    return {'markets': markets, 'opportunities': opportunity, 'crosscheck': crosscheck, 'risks': risks}
 
 
 def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None):
@@ -423,16 +491,21 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     assessments = result.get('assessments', {})
     if not isinstance(assessments, dict):
         raise ValueError('scoped public assessments must use named investment questions')
-    if not {'BTC', 'SPX', 'NDX'} <= assessments.keys():
-        raise ValueError('adopt the pricing judgement or explain the evidence gap for each of BTC, SPX and NDX')
     assessments = {_text(key, 'actual market subject'): _text(value, 'scoped market assessment')
                    for key, value in assessments.items()}
+    horizon = _horizon(result, run)
+    valuations = result.get('valuations', {})
+    if not isinstance(valuations, dict) or valuations.keys() & assessments.keys():
+        raise ValueError('write each product valuation once, separately from other market assessments')
+    arguments = [scenario_sources.get('primary', {}).get('implication', primary)]
+    arguments.extend(scenario_sources.get('alternative/' + str(i), {}).get('implication', text)
+                     for i, text in enumerate(alternatives))
+    findings = public_findings(result, assessments, arguments, horizon['conditions'])
     judgement = {'conclusion': _text(result.get('conclusion'), 'market conclusion'),
-                 'primary': primary, 'alternatives': alternatives,
-                 'value': _text(result.get('value'), 'the judgement on participation versus waiting at current prices'),
-                 'crosscheck': _text(result.get('crosscheck'), 'which independent evidence supports or weakens the judgement and why'),
-                 'invalidation': _text(result.get('invalidation'), 'what would overturn the market judgement and with what consequence'),
-                 'assessments': assessments, **_horizon(result, run)}
+                 'primary': primary, 'alternatives': alternatives, 'findings': findings,
+                 'value': finding_text(findings['opportunities']), 'crosscheck': finding_text(findings['crosscheck']),
+                 'invalidation': '\n\n'.join(x['condition'] + ' ' + x['consequence'] for x in findings['risks']),
+                 'assessments': assessments, **horizon}
     if scenario_sources:
         judgement['scenario_sources'] = scenario_sources
     if event_comparisons:
@@ -442,9 +515,6 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     if theses:
         judgement['theses'] = theses
         evidence = [*evidence, *({'type': 'ENTITY', **ref} for ref in theses.values())]
-    valuations = result.get('valuations', {})
-    if not isinstance(valuations, dict) or valuations.keys() & assessments.keys():
-        raise ValueError('write each product valuation once, separately from other market assessments')
     if valuations:
         condition_ids = {condition['id'] for condition in judgement['conditions']}
         judgement['valuations'] = {_text(name, 'valuation subject'): _valuation(database, name, terms, condition_ids, evidence)
@@ -1056,7 +1126,7 @@ def covers_spot_policy(subject, policy, selected, *, choice):
 def market_inputs(database, record, *, at, state=None):
     result = record['payload']['result']
     inputs = {**{key: result[key] for key in ('conclusion', 'primary', 'alternatives', 'value')},
-              **{'assessment/' + key: val for key, val in result['assessments'].items()},
+              **{'assessment/' + key: val for key, val in market_assessments(result).items()},
               **{'thesis/' + key: ref for key, ref in result.get('theses', {}).items()}}
     inputs.update({k: result[k] for k in ('crosscheck', 'invalidation') if k in result})
     for name, comparison in result.get('event_comparisons', {}).items():
@@ -1445,6 +1515,8 @@ def _review_change(database, record, change, at):
         require_economic_reason(change)
     else:
         claims = {k: result[k] for k in ('conclusion', 'primary', 'value', 'crosscheck', 'invalidation') if k in result}
+        if 'findings' in result:
+            claims.update({'assessment/' + name: finding_text(item) for name, item in result['findings']['markets'].items()})
         claims.update({'alternative/' + str(i): value for i, value in enumerate(result['alternatives'])})
         for name, terms in product_valuations(result).items():
             claims['valuation/' + name] = terms['assessment']
