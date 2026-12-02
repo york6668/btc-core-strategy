@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities, key as entity_key
-from . import trading_decisions, trading_policy, trading_report
+from . import trading_accounts, trading_decisions, trading_policy, trading_report
 
 
 REPORT = 'trading/report/'
@@ -140,10 +140,14 @@ def allocation_correction(db, base, portfolio, market):
     earlier = {r['object_id']: r for r in base.get('decisions', ())}
     objects = Entities(db)
     affected = []
+    unconfirmed = set()
     for subject, ref in portfolio['payload']['decisions'].items():
         terms = base.get('allocation_terms', {}).get(subject, {})
         kind = terms.get('kind')
-        if not trading_decisions.policy_reason_gap(kind, {**terms, 'reason': visible.get(subject, '')}, subject):
+        passage = visible.get(subject, '')
+        policy_gap = trading_decisions.policy_reason_gap(kind, {**terms, 'reason': passage}, subject)
+        scoped_spot = subject in base.get('account_assessed_members', ()) and kind in {'MONTHLY', 'OPPORTUNITY'}
+        if not (policy_gap or scoped_spot):
             continue
         old_ref = earlier.get(ref['object_id'])
         if not old_ref:
@@ -154,6 +158,19 @@ def allocation_correction(db, base, portfolio, market):
             continue
         old, now = prior['payload'], current['payload']
         if trading_decisions.assessment_gap(now) or old['policy']['kind'] != kind:
+            continue
+        # Correct the original statement against the assets observable when the recipient first saw it.
+        if scoped_spot:
+            original = trading_accounts.adopted_spot_evidence(db, old)
+            asset = trading_accounts.unbacked_spot(original, [passage])
+            if asset:
+                present = trading_accounts.adopted_spot_evidence(db, now)
+                claims = trading_accounts.member_claims(now['result'], now.get('account_basis', {}).get('assessment'))
+                if trading_accounts.unbacked_spot(present, claims) is None:
+                    unconfirmed.add(asset)
+                    affected.append(subject)
+                continue
+        if not policy_gap:
             continue
         same_scope = (old['result'].get('planned_date') and old['result']['planned_date'] == now['result'].get('planned_date')
                       if kind == 'MONTHLY' else old['result'].get('unit_assessment'))
@@ -180,9 +197,11 @@ def allocation_correction(db, base, portfolio, market):
             past[subject] = record
         joint_error = bool(same_period and past and trading_decisions.joint_reason_gap(conclusion['text'], past))
     if affected or joint_error:
+        reason = ('上份实收把计划配置或产品单位写成已有的 ' + '、'.join(sorted(unconfirmed)) +
+                  ' 现货敞口。请按原账户快照区分原币余额、估值待核的产品和政策配重。' if unconfirmed else
+                  '上份实收的配置说明写入了该项政策和正式决定未采纳的安排。请按当前决定向原目的地更正。')
         return {'report_id': base['report_id'], 'subjects': affected, 'policy_scope': True,
-                'joint_conclusion': joint_error,
-                'reason': '上份实收的配置说明写入了该项政策和正式决定未采纳的安排。请按当前决定向原目的地更正。'}
+                'joint_conclusion': joint_error, 'reason': reason}
     return missing_monthly_comparison(db, base, portfolio, market)
 
 

@@ -408,8 +408,14 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             return {'status': 'NEEDS_REVIEW', 'conditions': decisions.decision_state(db, record, at=run['known_at'])['conditions'],
                     'planned_date': target}
     state = decisions.decision_state(db, record, at=run['known_at'], policy=policy)
-    if record and view and not frozen_display and not trading_accounts.same_member_facts(db, record['payload'], policy):
-        return {**state, 'status': 'NEEDS_REVIEW', 'account_scope_changed': True}
+    if record and view and not frozen_display:
+        payload = record['payload']
+        if not trading_accounts.same_member_facts(db, payload, policy):
+            return {**state, 'status': 'NEEDS_REVIEW', 'account_scope_changed': True}
+        claims = trading_accounts.member_claims(payload['result'], payload.get('account_basis', {}).get('assessment'))
+        asset = trading_accounts.unbacked_spot(view.get('native_spot', {}), claims)
+        if asset:
+            return {**state, 'status': 'NEEDS_REVIEW', 'correct_native_spot_premise': asset}
     if not record or state['status'] not in {'CURRENT', 'UNRESOLVED'}:
         return state
     payload = record['payload']
@@ -1221,6 +1227,11 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         document['account_assessed_members'] = sorted(measured)
     for subject, text in document['modules']['allocation'].items():
         trading_decisions.require_economic_reason(text, measured=subject in measured)
+        if support is None and subject in measured:
+            native = trading_accounts.adopted_spot_evidence(db, records[subject]['payload'])
+            asset = trading_accounts.unbacked_spot(native, [text])
+            if asset:
+                raise Conflict('attribute ' + asset + ' exposure in the allocation text to its verified spot balance or scheduled policy')
     document['allocation_terms'] = terms
     document['allocation_method'] = trading_decisions.ALLOCATION_METHOD
     if (base or {}).get('_excerpted_items'):

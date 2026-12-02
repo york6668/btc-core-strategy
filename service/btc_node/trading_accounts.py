@@ -237,6 +237,86 @@ def exposure(scope, current, assets):
     return {'balances': selected, 'positions': contracts, 'quantity_unit': current['quantity_unit']}, basis
 
 
+
+def spot_evidence(scopes, assets):
+    """An exact asset code and a confirmed wallet are necessary to establish native spot holdings."""
+    result = {}
+    for asset in sorted(assets):
+        wallets = {}
+        for name in ('main_spot', 'agent_spot'):
+            scope = scopes[name]
+            if scope['status'] != 'CURRENT':
+                wallets[name] = 'UNKNOWN'
+                continue
+            row = scope['view']['balances'].get(asset, {})
+            positive = any(Decimal(row.get(field, '0')) > 0 for field in (*SPOT, 'freeze', 'withdrawing', 'ipoable'))
+            wallets[name] = 'NONZERO' if positive else 'ZERO_IN_SCOPE'
+        result[asset] = wallets
+    return result
+
+
+def adopted_spot_evidence(db, payload):
+    account = payload.get('account_basis', {})
+    if 'native_spot' in account:
+        return account['native_spot']
+    ref, policy = account.get('snapshot'), payload.get('policy', {})
+    if not ref or policy.get('kind') not in {'MONTHLY', 'OPPORTUNITY'}:
+        return {}
+    assets = policy.get('weights', {}) if policy['kind'] == 'MONTHLY' else [policy.get('asset') or 'BTC']
+    return spot_evidence(snapshot(db, ref)['scopes'], assets)
+
+
+_POLICY_EXPOSURE = re.compile(r'计划|政策|基准|目标配重|目标配比|拟配置|预定投入|scheduled|policy|target weight|planned', re.I)
+_ACCOUNT_NAME = re.compile(r'主(?:账|帐)[户号]|子(?:账|帐)[户号]|(?:账|帐)户|钱包|main account|sub[ -]?account|account|wallet', re.I)
+_HOLDING = r'(?:已有|已经持有|现有|持有|持仓为|实持|确有|账户有|可确认的?|已确认的?|已核实的?|存在|\bholds?|\bowns?|\balready has)'
+_QUANTITY = r'(?:\s|(?:已|可)确认的?|(?:已|可)核实的?|可见的?|直接的?|正的?|非零的?|少量|约|合计|至少|[\d,.]|confirmed|positive|native|some|about)*'
+_HOLDING_NOUN = r'(?:原币|现货|spot)?\s*(?:余额|持仓|敞口|头寸|仓位|数量|balance|holdings?|exposure|position)'
+_UNCERTAIN = re.compile(r'未(?:见|有|能|确认|核实|取得)|无(?:法|从|据)|待(?:核|确认|折算)|不(?:能|足以|应|可|代表|等于|构成)|并非|尚难|是否|假设|假如|如(?:果|有)|若|\b(?:if|unless|cannot|does not|unconfirmed)\b', re.I)
+
+
+def unbacked_spot(evidence, passages):
+    """Find a positive holding assertion whose named account(s) did not establish that native asset."""
+    if not evidence:
+        return None
+    for passage in passages:
+        if not isinstance(passage, str):
+            continue
+        for clause in re.split(r'[。；;，！？\n]|(?<!\d),|,(?!\d)|但是|但', passage):
+            for asset, wallets in evidence.items():
+                token = r'(?<![A-Z0-9])' + re.escape(asset) + r'(?![A-Z0-9])'
+                forward = re.search(_HOLDING + _QUANTITY + token + r'\s*(?:的)?\s*(' + _HOLDING_NOUN + r')?', clause, re.I)
+                reverse = re.search(token + r'\s*(?:的)?\s*' + _HOLDING_NOUN
+                                    + r'\s*(?:已确认非零|为正|为非零|已存在|为\s*(\d+(?:\.\d+)?))', clause, re.I)
+                if reverse and reverse[1] is not None and not Decimal(reverse[1]):
+                    reverse = None
+                claim = forward or reverse
+                if not claim or _UNCERTAIN.search(clause[:claim.end()]) or re.match(r'\s*(?:待核|未知|未核|为\s*0(?:\D|$))', clause[claim.end():]):
+                    continue
+                prior = clause[:claim.end()]
+                owners = _ACCOUNT_NAME.findall(prior)
+                if not owners and _POLICY_EXPOSURE.search(clause):
+                    continue
+                if forward and not forward[1]:
+                    if not owners or not re.search(r'持有|实持|持仓为|确有|(?:已有|现有|账户有)\s*\d|\b(?:holds?|owns?)\b', forward[0], re.I):
+                        continue
+                    quantity = re.search(r'(\d+(?:\.\d+)?)\s*' + token, forward[0], re.I)
+                    if quantity and not Decimal(quantity[1]):
+                        continue
+                covered = tuple(wallets)
+                if owners and not re.search(r'主(?:账户)?[、和与及/]子|子(?:账户)?[、和与及/]主', prior):
+                    if owners[-1].lower().startswith(('主', 'main')):
+                        covered = ('main_spot',)
+                    elif owners[-1].lower().startswith(('子', 'sub')):
+                        covered = ('agent_spot',)
+                if not any(wallets[key] == 'NONZERO' for key in covered):
+                    return asset
+    return None
+
+
+def member_claims(result, assessment=None):
+    concentration = (result.get('incremental_value') or {}).get('concentration')
+    return (assessment, result.get('reason'), result.get('risk'), result.get('opportunity_cost'), concentration)
+
 def member_view(payload, ref, subject, policy):
     kind, fields, scopes = policy['kind'], policy['inputs'], payload['scopes']
     if kind == 'POSITION' and subject == 'existing-position':
@@ -250,7 +330,7 @@ def member_view(payload, ref, subject, policy):
         assets = set(fields.get('weights', {})) if kind == 'MONTHLY' else {fields.get('asset') or 'BTC'} if kind == 'OPPORTUNITY' else set()
         if not assets.intersection({'BTC', 'BNB', 'XAUT'}):
             return None
-        view = {'assets': sorted(assets), 'accounts': {}}
+        view = {'assets': sorted(assets), 'native_spot': spot_evidence(scopes, assets), 'accounts': {}}
         stable = {'assets': sorted(assets), 'accounts': {}}
         for key in (k for k in READS if k != 'agent_btcusdt'):
             item = scopes[key]

@@ -1419,8 +1419,16 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         effect = result.get('account_effect')
         if not isinstance(effect, dict) or effect.get('basis') != account_view['basis']:
             raise Conflict('assess this member against the current account_view and bind result.account_effect.basis')
-        account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': 2, 'snapshot': account_view['snapshot'],
-                                           'assessment': _text(effect.get('assessment'), 'effect of account coverage on this choice')}}
+        from . import trading_accounts
+        assessment = _text(effect.get('assessment'), 'effect of account coverage on this choice')
+        native = account_view.get('native_spot', {})
+        unsupported = trading_accounts.unbacked_spot(native, trading_accounts.member_claims(result, assessment))
+        if unsupported:
+            raise ValueError('the cited spot wallets do not establish a positive native ' + unsupported +
+                             ' holding; attribute planned exposure to policy weights and keep unpriced product units separate')
+        account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': 2,
+                                           'snapshot': account_view['snapshot'], 'assessment': assessment,
+                                           **({'native_spot': native} if native else {})}}
     in_position = judgement.get('conditional_actions', {}).get('PRESENT')
     evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')
     return _save(objects, kind='PLAN', object_id=_object_id(PERSONAL_PREFIX, subject), scope='PERSONAL',
