@@ -141,9 +141,12 @@ def _followup(objects, original, at):
     key = 'trading/review/arrangement/' + identity(exact['object_id'], exact['version'], exact['digest'])
     saved = objects.get('REVIEW', key, as_of=at)
     result = original['payload']['result']
+    fields = ('decision', 'reason', 'risk', 'opportunity_cost', 'comparisons', 'comparison_at_price',
+              'direction_comparison', 'conditional_actions')
+    if original['payload']['policy'].get('review_focus') == decisions.SHORT_REVIEW:
+        fields += ('unit_assessment', 'cover_timing', 'value_zone')
     return {'target': exact, 'object_id': key, 'record': decisions.binding(saved) if saved else None,
-            'expected': {k: result[k] for k in ('decision', 'reason', 'risk', 'opportunity_cost', 'comparisons', 'comparison_at_price',
-                                                'direction_comparison', 'conditional_actions') if k in result},
+            'expected': {k: result[k] for k in fields if k in result},
             **(saved['payload'] if saved else {'confirmations': [], 'adoption': 'UNKNOWN', 'execution': 'UNKNOWN'})}
 
 
@@ -188,6 +191,8 @@ def assessment(market, scopes, conclusion, primary, alternatives, interactions, 
     links = set()
     for entry in interactions:
         subject, source = entry['subject'], entry['depends_on']
+        if subject == decisions.POSITION_SUBJECT:
+            raise ValueError('assess the original short from the contract and cycle evidence; record its joint effect in compensation')
         if (subject not in overlays or source not in scopes or subject == source
                 or (subject, source) in links or not entry['reason'].strip()):
             raise ValueError('assess compensation against its inputs after fixing the independent monthly contributions')
@@ -200,7 +205,7 @@ def assessment(market, scopes, conclusion, primary, alternatives, interactions, 
                 or not all(isinstance(p, str) and p.strip() for p in [change['primary'], *change['alternatives']])):
             raise ValueError('compare the same baseline with and without the overlay in each frozen scenario')
         sources = {source for member, source in links if member == subject}
-        if monthly and not sources.intersection(monthly):
+        if subject != decisions.POSITION_SUBJECT and monthly and not sources.intersection(monthly):
             raise ValueError('link each overlay to the monthly group to which it adds exposure or protection')
         if subject in linked_sources(interactions, sources):
             raise ValueError('compensation dependencies must be acyclic')
@@ -241,7 +246,7 @@ def changed_inputs(database, previous, records, *, interactions=None):
     changes = {}
     changed_sources = {}
     for subject, source in sorted(old_links | new_links):
-        if subject not in records:
+        if subject not in records or subject == decisions.POSITION_SUBJECT:
             continue
         link = (subject, source)
         if link in old_links and link in new_links:

@@ -323,6 +323,8 @@ def policies(db, release, *, account_ref=None):
         scope[subject] = {'kind': 'POSITION', 'inputs': inputs, 'entry_reference': opening,
                           **({'source': policy['source']} if 'source' in policy else {}),
                           'basis': fingerprint(encode({'kind': 'POSITION', 'inputs': inputs}))}
+        if subject == trading_policy.POSITION_SUBJECT:
+            scope[subject]['review_focus'] = trading_decisions.SHORT_REVIEW
     requests = status.get('capture_policy_terms', {})
     for subject, version in list(requests.items()):
         policy = scope.pop(subject, {})
@@ -365,7 +367,8 @@ def personal_context(db, run, release):
     pending = trading_portfolio.public_review_inputs(db, records, run['known_at'])
     for subject, changes in pending.items():
         review[subject]['public_changes'] = changes
-    visible = {s: (reference(r) if r and (review[s].get('account_scope_changed') or decisions.assessment_gap(r['payload']) or
+    visible = {s: (reference(r) if r and (review[s].get('cycle_tail_reassessment_required') or
+                   review[s].get('account_scope_changed') or decisions.assessment_gap(r['payload']) or
                    r['payload']['policy']['basis'] != scope[s]['basis']) else r)
                for s, r in records.items()}
     usable_plan = active
@@ -385,6 +388,9 @@ def personal_context(db, run, release):
 
 def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=None, frozen_display=False):
     from . import trading_decisions as decisions
+    if (record and not frozen_display and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
+            and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW):
+        return {'status': 'NEEDS_REVIEW', 'cycle_tail_reassessment_required': True, 'conditions': []}
     gap = decisions.assessment_gap(record['payload']) if record else None
     if gap:
         checks = []
@@ -448,6 +454,11 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     missing = before.keys() - selected.keys()
     if missing:
         return {**state, 'status': 'NEEDS_REVIEW', 'missing_market_inputs': sorted(missing)}
+    if not frozen_display and subject == trading_policy.POSITION_SUBJECT and choice in decisions.SHORT_DIRECTIONS:
+        unit = result['unit_assessment']
+        anchors = {unit[field]['source'] for field in ('basis', 'cycle_basis')}
+        if any(selected[source] != before[source] for source in anchors):
+            return {**state, 'status': 'NEEDS_REVIEW', 'reprice_cycle_tail': True}
     if not frozen_display and market_inputs is not None:
         if policy['kind'] == 'MONTHLY':
             risks = decisions.monthly_holding_risks(market_inputs, policy)
@@ -570,6 +581,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     scenario_effects = [primary, *alternatives, *(link['reason'] for link in interactions)]
     for overlay in compensation.values():
         scenario_effects.extend((overlay['primary'], *overlay['alternatives']))
+    short_review = reviews.get(trading_policy.POSITION_SUBJECT, {})
+    if isinstance(short_review, dict) and isinstance(short_review.get('reason'), str):
+        scenario_effects.append(short_review['reason'])
     trading_decisions.check_joint_reason(conclusion, records, scenarios=scenario_effects)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()

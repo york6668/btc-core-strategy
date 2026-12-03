@@ -171,8 +171,11 @@ PERSONAL_RESULT = {
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
-                   'Price the independent opportunity within its monthly allowance. For a protective contract evaluate '
-                   'one unit at the current contract price. Reassess its direction when public conditions change. Give the decisive trade-off in reason and supply unit_assessment {basis:{source,quote},protection,rebound,carry,reassess_when} and direction_comparison {REDUCE,KEEP,INCREASE}. All conditions must depend only on public economic observations.',
+                   'Price the independent spot opportunity within its monthly allowance. For existing-position decide whether this cycle warrants trimming the original short. '
+                   'KEEP means wait. REDUCE requires cover_timing NOW, AT_ZONE (value_zone with both bounds in the same contract), or ON_SIGNAL (reassess on observation). '
+                   'Bind unit_assessment {basis:{source,quote},current_price,horizon,cycle_basis:{source,quote},reassess_when} to the frozen perpetual price and distinct evidence about the stated cycle. '
+                   'Explain in reason which matters more now: remaining downside or the risk of giving back gains on a rebound. If evidence is insufficient use UNRESOLVED with gap. '
+                   'NO_POSITION requires confirmed absence in the main contract wallet. Review only the trim decision on observable evidence.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,
@@ -224,7 +227,8 @@ TRADING_FIELDS = {
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
     'portfolio_decision': (
         {'expected_version': VERSION, 'market': OBJECT, 'conclusion': TEXT, 'primary': TEXT, 'alternatives': STRINGS,
-         'interactions': {'type': 'array', 'items': obj(
+         'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The trim decision for existing-position has no portfolio dependencies.',
+                          'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
          'member_reviews': {'type': 'object', 'additionalProperties': obj({
              'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',

@@ -24,7 +24,8 @@ HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
 ALLOCATION_METHOD = 'MONTHLY_POLICY_AND_COMPENSATION_V3'
-SHORT_DIRECTIONS = ('REDUCE', 'KEEP', 'INCREASE')
+SHORT_REVIEW = 'CYCLE_TAIL_REDUCTION'
+SHORT_DIRECTIONS = {'REDUCE', 'KEEP'}
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
     'MONTHLY': {'CONTINUE', 'DEFER', 'SKIP', 'UNRESOLVED'},
@@ -185,19 +186,33 @@ _ACCOUNT_PREMISE = re.compile(
     re.IGNORECASE)
 
 
-def account_premise(value, *, measured=False):
+_ORIGINAL_SHORT = r'(?:主账户的?)?原(?:有)?\s*(?:BTCUSDT\s*)?(?:保护性?)?(?:空单|空仓|仓位|仓|单)'
+_SHORT_SCOPE = re.compile(
+    r'(?:若|如果|如)' + _ORIGINAL_SHORT + r'(?:仍在|尚在|还在|仍存续)|'
+    + _ORIGINAL_SHORT + r'(?:若|如|如果)(?:仍在|尚在|还在|仍存续)|'
+    + r'以' + _ORIGINAL_SHORT + r'(?:仍在|尚在|还在|仍存续)为前提', re.I)
+
+
+def account_premise(value, *, measured=False, allow_position_scope=True):
     if isinstance(value, str):
         text = unicodedata.normalize('NFKC', value)
+        if _SHORT_SCOPE.search(text):
+            if not allow_position_scope:
+                return True
+            text = _SHORT_SCOPE.sub('', text)
         if measured:
             text = re.sub(r'实际(?=持仓|仓位)', '', text)
         return bool(_ACCOUNT_PREMISE.search(text))
     if isinstance(value, dict):
-        return any(account_premise(v, measured=measured) for k, v in value.items() if k not in {'source', 'target', 'quote', 'id'})
-    return isinstance(value, (list, tuple)) and any(account_premise(v, measured=measured) for v in value)
+        return any(account_premise(v, measured=measured, allow_position_scope=allow_position_scope and k not in
+                                   {'conditions', 'criterion', 'reassess_when', 'switch_when', 'plan_steps'})
+                   for k, v in value.items() if k not in {'source', 'target', 'quote', 'id'})
+    return isinstance(value, (list, tuple)) and any(
+        account_premise(v, measured=measured, allow_position_scope=allow_position_scope) for v in value)
 
 
-def require_economic_reason(value, *, measured=False):
-    if account_premise(value, measured=measured):
+def require_economic_reason(value, *, measured=False, allow_position_scope=True):
+    if account_premise(value, measured=measured, allow_position_scope=allow_position_scope):
         raise ValueError('base the recommendation and every review condition on policy and public market economics; '
                          'remove premises about whether any investor held, accepted, filled or covered an order')
 
@@ -253,13 +268,34 @@ def policy_reason_gap(kind, result, subject):
         if isinstance(unit, dict):
             claims.extend(unit.get(k, '') for k in ('protection', 'rebound', 'carry', 'reassess_when'))
         if any(_COVER_SEQUENCE.search(c) for c in claims if isinstance(c, str)):
-            return 'explain the current unit hedge direction; a later market observation reopens that direction, not a first or remaining cover order'
+            return 'explain why the existing short should currently be retained; a later observation reopens the decision to trim'
+    return None
+
+
+def short_scope_gap(*claims):
+    """Reject sizing or adding protection as a proposed decision, including a future review."""
+    outside = re.compile(
+        r'(?:重估|复核|复评|评估|判断|检验|检查|衡量)(?:是否需要|是否应|是否|要不要|需不需要|应否)?'
+        r'(?:加保护|增加保护|加空|加大对冲|上调对冲|追加空单|补足对冲)'
+        r'|(?:重估|复核|复评|评估|判断|检查|看)(?:下行风险(?:以及|和|及|、))?(?:当前|现有|原有|实际|原空单的|主账户的)?'
+        r'(?:保护量?|保护规模|对冲量?|对冲规模|对冲覆盖|覆盖率)(?:是否|够不够|够否|能否覆盖|充足性)'
+        r'|(?:建议|应当|需要|应考虑)(?:增加保护|加保护|加空|追加空单|补足对冲)'
+        r'|\b(?:reassess|assess|review|evaluate) (?:whether (?:to |the )?)?'
+        r'(?:add(?:ing)? (?:protection|to the short)|hedge (?:adequacy|sufficiency|is sufficient))\b', re.I)
+    for claim in claims:
+        if isinstance(claim, str) and any(not re.search(r'(?:不|无需|无法|不能|无从|不必|不再)(?:重新)?$', claim[:match.start()])
+                                          for match in outside.finditer(claim)):
+            return 'assess whether to trim the existing short in this cycle; keep coverage sizing and increasing the hedge outside this decision'
     return None
 
 
 def joint_reason_gap(conclusion, records, *, scenarios=()):
     monthly = any(r['payload']['policy']['kind'] == 'MONTHLY' for r in records.values())
     short = records.get(POSITION_SUBJECT)
+    if short and short['payload']['policy'].get('review_focus') == SHORT_REVIEW:
+        gap = short_scope_gap(conclusion, *scenarios)
+        if gap:
+            return gap
     for text in (conclusion, *scenarios):
         clauses = re.split(r'[。；，\n]', text)
         if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
@@ -289,7 +325,8 @@ def assessment_gap(payload):
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
-    if account_premise(result, measured=bool(payload.get('account_basis'))):
+    if account_premise(result, measured=bool(payload.get('account_basis')),
+                       allow_position_scope=payload.get('policy', {}).get('review_focus') == SHORT_REVIEW):
         return 'execution_premise_to_retire'
     if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject')):
         return 'reassess_policy_reason'
@@ -305,7 +342,8 @@ def _plan_period(payload):
     if gap == 'reassess_policy_reason':
         gap = None
     return (payload.get('allocation_method'), gap, result.get('planned_date', result.get('month')),
-            payload.get('policy', {}).get('basis') if payload.get('allocation_method') == ALLOCATION_METHOD else None)
+            payload.get('policy', {}).get('basis') if payload.get('allocation_method') == ALLOCATION_METHOD else None,
+            payload.get('policy', {}).get('review_focus'))
 
 
 def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_version, reason):
@@ -1172,7 +1210,11 @@ def monthly_review_conditions(result, policy, risks, target, at):
 def overlay_review_conditions(result, policy, selected, subject):
     """Use a frozen economic observation to reopen the overlay's own choice."""
     unit = result.get('unit_assessment') or {}
-    anchor = (unit.get('basis') or result.get('case_basis') or {}).get('source')
+    if not isinstance(unit, dict):
+        raise ValueError('unit_assessment must bind the adopted contract and cycle observations')
+    short = subject == POSITION_SUBJECT
+    anchors = [unit.get('cycle_basis'), unit.get('basis'), result.get('case_basis')]
+    sources = [anchor['source'] for anchor in anchors if isinstance(anchor, dict) and isinstance(anchor.get('source'), str)]
     values = result.get('conditions')
     if not isinstance(values, list):
         raise ValueError('supply the economic review conditions for this investment purpose')
@@ -1180,25 +1222,29 @@ def overlay_review_conditions(result, policy, selected, subject):
     for value in values:
         if not isinstance(value, dict):
             raise ValueError('identify the frozen observation that reopens the overlay decision')
-        source = value.get('review_of', anchor)
+        source = value.get('review_of', sources[0] if sources else None)
         if not isinstance(source, str) or source not in selected:
             raise ValueError('bind the review to the overlay assessment or an underlying valuation from market_refs')
         observed = selected[source]
         asset = policy['inputs'].get('asset') or policy['inputs'].get('product')
         if not asset and subject in (POSITION_SUBJECT, 'independent-opportunity'):
             asset = 'BTC'
-        if (source != anchor and anchor is not None
+        if (sources and source not in sources
                 and (not source.startswith('valuation/') or asset not in observed.get('assets', ()))):
             raise ValueError('choose the source for this overlay or its underlying valuation')
         cid = value.get('market_condition')
         if cid is None:
-            trigger = '复核该现货估值的折价和需求是否改变。' if policy['kind'] == 'OPPORTUNITY' else '复核该合约的下行保护、反弹损失及持有成本。'
+            if short:
+                trigger = unit.get('reassess_when') or result.get('gap') or '复核本周期的新市场证据。'
+            else:
+                trigger = '复核该现货估值的折价和需求是否改变。' if policy['kind'] == 'OPPORTUNITY' else '复核该合约的下行保护、反弹损失及持有成本。'
         else:
             check = observed.get('conditions', {}).get(cid) if isinstance(observed, dict) and isinstance(cid, str) else None
             if not check:
                 raise ValueError('the named public condition must belong to the cited underlying valuation')
             trigger = check['criterion']
-        target = '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向'
+        target = '本周期是否应减持原空单' if short else (
+            '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向')
         criterion = trigger + ' 据此重估' + target + '。'
         if value.get('criterion', criterion) != criterion:
             raise ValueError('the overlay review criterion is derived from its source and investment purpose')
@@ -1321,19 +1367,21 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         raise ValueError('assess the contract from its current price and policy purpose')
     if original and choice != 'REDUCE' and (result.get('value_zone') is not None or result.get('cover_timing') is not None):
         raise ValueError('first cover terms apply only to an adopted reduction')
-    if original and choice not in {'UNRESOLVED', 'NO_POSITION'}:
-        if choice not in {*SHORT_DIRECTIONS, 'EXIT', 'UNRESOLVED'}:
-            raise ValueError('choose the economic direction of protective exposure')
-        comparison = result.get('direction_comparison')
-        if not isinstance(comparison, dict) or comparison.keys() != set(SHORT_DIRECTIONS):
-            raise ValueError('compare reducing, retaining and increasing protection at the current contract price')
-        judgement['direction_comparison'] = {
-            action: _text(comparison[action], 'basis for ' + action) for action in SHORT_DIRECTIONS}
+    if original:
+        if choice not in SHORT_DIRECTIONS | {'UNRESOLVED', 'NO_POSITION'} or 'direction_comparison' in result:
+            raise ValueError('assess only whether to trim the existing main-account short in this cycle (REDUCE or KEEP)')
+        unit = result.get('unit_assessment') or {}
+        effect = result.get('account_effect') or {}
+        gap = short_scope_gap(*(result.get(key) for key in ('reason', 'risk', 'opportunity_cost', 'gap')),
+                              unit.get('reassess_when') if isinstance(unit, dict) else None,
+                              effect.get('assessment') if isinstance(effect, dict) else None,
+                              *(c.get('criterion') for c in judgement.get('conditions', [])))
+        if gap:
+            raise ValueError(gap)
+    if original and choice in SHORT_DIRECTIONS:
         unit = result.get('unit_assessment')
-        fields = ('protection', 'rebound', 'carry', 'reassess_when')
-        if not isinstance(unit, dict) or set(unit) != {'basis', 'current_price', *fields}:
-            raise ValueError('provide unit_assessment with basis, current_price, protection, rebound, carry and reassess_when')
-        assessed = {k: _text(unit[k], 'unit contract ' + k) for k in fields}
+        if not isinstance(unit, dict) or set(unit) != {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when'}:
+            raise ValueError('supply the perpetual quote, horizon and cycle evidence in unit_assessment with basis, current_price, horizon, cycle_basis and reassess_when')
         contract = policy['inputs']['position']
         instrument = contract.get('instrument') or 'BTCUSDT'
         basis = _contract_basis(database, market_inputs, unit['basis'], at, instrument)
@@ -1341,17 +1389,29 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         price = _decimal(unit['current_price'], 'current contract price')
         if price <= 0 or price not in _contract_prices(basis, currency, current=True):
             raise ValueError('bind current_price to the observed price in the frozen perpetual quote')
-        assessed.update(basis=basis, current_price=_amount_text(price))
-        judgement['unit_assessment'] = assessed
+        cycle = _ranking_basis(database, market_inputs, unit['cycle_basis'], at)
+        price_sentence = re.split(r'[。；;\n]', basis['quote'], maxsplit=1)[0]
+        if (cycle == basis or cycle['quote'] in price_sentence
+                or cycle['source'] == 'alternatives'
+                or re.fullmatch(r'[\d,.\s–—/-]+(?:USDT|USD)?', cycle['quote'], re.I)
+                or re.match(r'^(若|如果|假设|倘若|一旦|if\b|assuming\b)', cycle['quote'], re.I)):
+            raise ValueError('cite a distinct cycle observation beyond the contract quote; the two excerpts may share a source')
+        cycle_value = market_inputs[cycle['source']]
+        if cycle['source'].startswith('valuation/') and 'BTC' not in cycle_value.get('assets', ()):
+            raise ValueError('use a cycle observation applicable to BTC')
+        trigger = _text(unit['reassess_when'], 'observable change that reopens the trim decision')
+        judgement['unit_assessment'] = {'basis': basis, 'current_price': _amount_text(price),
+                                        'horizon': _text(unit['horizon'], 'market cycle and horizon of the trim decision'),
+                                        'cycle_basis': cycle, 'reassess_when': trigger}
         if choice == 'REDUCE':
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
-        selection = _text(result.get('reason'), 'the decisive unit-contract trade-off at its current price')
-        trigger = assessed['reassess_when']
+        selection = _text(result.get('reason'), 'why the remaining downside or the risk of giving back gains determines whether to trim this cycle')
         judgement['reason'] = selection if trigger in selection else selection + ' ' + trigger
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
     if original:
-        applied_policy.update(position_account='MAIN', position_status=view['status'] if main_contract else 'UNKNOWN')
+        applied_policy.update(position_account='MAIN', position_status=view['status'] if main_contract else 'UNKNOWN',
+                              review_focus=SHORT_REVIEW)
     elif view:
         applied_policy.update(position_status=view['status'], position_account=view['account'])
     if entry:
@@ -1360,7 +1420,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
 
 def adopt_personal(database, *, subject, expected_version, market, policy, result, evidence, run,
                    market_refs=('conclusion',)):
-    require_economic_reason(result, measured=bool(policy.get('account_view')))
+    require_economic_reason(result, measured=bool(policy.get('account_view')), allow_position_scope=subject == POSITION_SUBJECT)
     objects = Entities(database)
     public = _bound_record(objects, market, current=True)
     if public['kind'] != 'DECISION' or public['scope'] != 'PUBLIC':
@@ -1726,6 +1786,10 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
     change = None
     if impact == 'REVISE' and 'original' not in selected['payload']:
         change = _review_change(database, selected, judgement_change, run['known_at'])
+    if selected['payload'].get('policy', {}).get('review_focus') == SHORT_REVIEW:
+        gap = short_scope_gap(explanation, (change or {}).get('after'))
+        if gap:
+            raise ValueError(gap)
     known = _time(run.get('known_at'), 'review knowledge cutoff')
     original, last = _condition_history(objects, selected, condition, at=run['known_at'], versions={})
     current = objects.get(selected['kind'], selected['object_id'], as_of=run['known_at'])
@@ -1859,7 +1923,10 @@ def decision_state(database, record, *, at, policy=None):
         mode = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
         policy_changed |= applied_policy.get('entry_reference') != entry or applied_policy.get('analysis_mode') != mode
         if payload['subject'] == POSITION_SUBJECT and result.get('decision') not in {'UNRESOLVED', 'NO_POSITION'}:
-            requires_revision |= 'direction_comparison' not in result
+            if applied_policy.get('review_focus') == SHORT_REVIEW:
+                requires_revision |= not result.get('unit_assessment', {}).get('cycle_basis')
+            else:
+                requires_revision |= 'direction_comparison' not in result
     if expired:
         status = 'EXPIRED'
     elif policy_changed or requires_revision:
