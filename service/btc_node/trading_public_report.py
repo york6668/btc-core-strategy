@@ -449,7 +449,7 @@ def prepare(db, run, target, market, base, draft, *, independent, previous=None)
     adopted = adopted_sections(market['payload']['result']) if 'findings' in market['payload']['result'] else None
     previous_basis = (previous or base or {}).get('basis', {})
     affected = {p for p, digest in basis.items() if (previous or existing_edition) and previous_basis.get(p) != digest}
-    pending = (base or {}).get('pending_review', {})
+    pending_public = PATHS.intersection((base or {}).get('pending_review', {}))
     originally = dict((previous or {}).get('original_items', {}))
     sections, edited, sanitized = {}, set(), set()
     for name, keys in ITEMS.items():
@@ -469,7 +469,7 @@ def prepare(db, run, target, market, base, draft, *, independent, previous=None)
                 edited.add(path)
             elif adopted:
                 text = adopted[name][key]
-                if text != prior or path in pending:
+                if text != prior or path in pending_public:
                     edited.add(path)
             elif prior is None:
                 raise Conflict('provide the independently sourced public report item ' + path)
@@ -482,11 +482,11 @@ def prepare(db, run, target, market, base, draft, *, independent, previous=None)
             sections[name][key] = text
     reviewed = set(draft.get('reviewed_unchanged', []))
     if adopted:
-        reviewed = (affected | pending.keys()) - edited
-    if reviewed - ((affected | pending.keys()) - edited) or affected - edited - reviewed:
+        reviewed = (affected | pending_public) - edited
+    if reviewed - ((affected | pending_public) - edited) or affected - edited - reviewed:
         raise Conflict('account for each changed public input with a public edit or reviewed_unchanged')
     edited.update(sanitized)
-    for path in reviewed & pending.keys():
+    for path in reviewed & pending_public:
         name, key = path.split('.')
         edited.add(path)
         originally.setdefault(path, fingerprint(sections[name][key].encode()))
