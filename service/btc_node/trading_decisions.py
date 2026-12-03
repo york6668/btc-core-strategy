@@ -1272,12 +1272,56 @@ def position_choice(result):
     return result.get('conditional_actions', {}).get('PRESENT', result)
 
 
+def _contract_basis(database, selected, citation, at, instrument):
+    basis = _ranking_basis(database, selected, citation, at)
+    source, quote = basis['source'], basis['quote']
+    product = r'永续|合约|期货|perp|futures?|swap|derivative'
+    if (source.startswith('valuation/') or not any(instrument.upper() in passage.upper()
+            and re.search(product, passage, re.I) for passage in (source, quote))
+            or (re.search(r'现货|\bspot\b', quote, re.I) and not re.search(product, quote, re.I))):
+        raise ValueError('cite the frozen quote for the same perpetual contract')
+    return basis
+
+
+def _contract_prices(basis, currency, *, current=False):
+    quote = re.sub(r'(?<=\d)\s*-\s*(?=\d)', '–', basis['quote'])
+    # The cited excerpt starts at the relevant quote. A spot/index price or scenario later in it is a different basis.
+    other = r'现货|指数|資金費|资金费|\bspot\b|\bindex\b|\bfunding\b'
+    if current:
+        other += r'|若|假设|跌至|涨至|反弹至|回落至|回补区|情景|\bscenario\b|\btarget\b'
+    excerpt = re.split(other, quote, maxsplit=1, flags=re.I)[0]
+    return {n for product, unit, n in _price_levels(excerpt, 'BTC') if product == 'BTC' and unit == currency}
+
+
+def _cover_terms(database, result, selected, at, instrument, currency):
+    timing = result.get('cover_timing')
+    zone = result.get('value_zone')
+    if timing not in ('NOW', 'AT_ZONE', 'ON_SIGNAL') or (zone is not None) != (timing == 'AT_ZONE'):
+        raise ValueError('choose NOW, AT_ZONE with an evidenced first cover range, or ON_SIGNAL to wait for reassessment')
+    if zone is None:
+        return {'cover_timing': timing}
+    if not isinstance(zone, dict) or zone.get('quote_unit') != currency:
+        raise ValueError('price a first cover range in the currency of the protective contract')
+    basis = _contract_basis(database, selected, zone.get('basis'), at, instrument)
+    values = _value_zone({**zone, 'basis': basis['quote']})
+    bounds = {Decimal(values['lower']), Decimal(values['upper'])}
+    mentions_range = re.search(r'区间|价带|支撑区|承接区|回补区|range|band|zone', basis['quote'], re.I)
+    if not mentions_range or not bounds <= _contract_prices(basis, currency):
+        raise ValueError('cite the identified contract range and both endpoints for the first cover')
+    return {'cover_timing': timing, 'value_zone': {**values, 'basis': basis}}
+
+
 def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at):
     choice = judgement['decision']
     view = policy.get('account_view', {})
-    if (choice == 'NO_POSITION') != (view.get('status') == 'ABSENT') or result.get('conditional_actions') is not None:
+    original = subject == POSITION_SUBJECT
+    main_contract = (view.get('account'), view.get('wallet'), view.get('instrument')) == ('MAIN', 'USDⓈ-M', 'BTCUSDT')
+    absent = view.get('status') == 'ABSENT' and (not original or main_contract)
+    if (choice == 'NO_POSITION') != absent or result.get('conditional_actions') is not None:
         raise ValueError('assess the contract from its current price and policy purpose')
-    if subject == POSITION_SUBJECT and choice not in {'UNRESOLVED', 'NO_POSITION'}:
+    if original and choice != 'REDUCE' and (result.get('value_zone') is not None or result.get('cover_timing') is not None):
+        raise ValueError('first cover terms apply only to an adopted reduction')
+    if original and choice not in {'UNRESOLVED', 'NO_POSITION'}:
         if choice not in {*SHORT_DIRECTIONS, 'EXIT', 'UNRESOLVED'}:
             raise ValueError('choose the economic direction of protective exposure')
         comparison = result.get('direction_comparison')
@@ -1287,24 +1331,28 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             action: _text(comparison[action], 'basis for ' + action) for action in SHORT_DIRECTIONS}
         unit = result.get('unit_assessment')
         fields = ('protection', 'rebound', 'carry', 'reassess_when')
-        if not isinstance(unit, dict) or set(unit) != {'basis', *fields}:
-            raise ValueError('provide unit_assessment with a frozen market basis, unit protection, rebound loss, '
-                             'carry and an observable market reassessment condition')
+        if not isinstance(unit, dict) or set(unit) != {'basis', 'current_price', *fields}:
+            raise ValueError('provide unit_assessment with basis, current_price, protection, rebound, carry and reassess_when')
         assessed = {k: _text(unit[k], 'unit contract ' + k) for k in fields}
-        assessed['basis'] = _ranking_basis(database, market_inputs, unit['basis'], at)
-        instrument = policy['inputs'].get('position', {}).get('instrument')
-        source, quote = assessed['basis']['source'], assessed['basis']['quote']
-        def identifies_contract(passage):
-            return ((not instrument or instrument.upper() in passage.upper())
-                    and re.search(r'永续|合约|期货|perp|futures?|swap|derivative', passage, re.IGNORECASE))
-        if source.startswith('valuation/') or not any(identifies_contract(p) for p in (source, quote)):
-            raise ValueError('bind unit protection to the frozen assessment of the current contract and its own price')
+        contract = policy['inputs']['position']
+        instrument = contract.get('instrument') or 'BTCUSDT'
+        basis = _contract_basis(database, market_inputs, unit['basis'], at, instrument)
+        currency = contract.get('currency') or 'USDT'
+        price = _decimal(unit['current_price'], 'current contract price')
+        if price <= 0 or price not in _contract_prices(basis, currency, current=True):
+            raise ValueError('bind current_price to the observed price in the frozen perpetual quote')
+        assessed.update(basis=basis, current_price=_amount_text(price))
         judgement['unit_assessment'] = assessed
+        if choice == 'REDUCE':
+            judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         selection = _text(result.get('reason'), 'the decisive unit-contract trade-off at its current price')
-        judgement['reason'] = ' '.join(dict.fromkeys((selection, assessed['reassess_when'])))
+        trigger = assessed['reassess_when']
+        judgement['reason'] = selection if trigger in selection else selection + ' ' + trigger
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
-    if view:
+    if original:
+        applied_policy.update(position_account='MAIN', position_status=view['status'] if main_contract else 'UNKNOWN')
+    elif view:
         applied_policy.update(position_status=view['status'], position_account=view['account'])
     if entry:
         applied_policy['entry_reference'] = entry
@@ -1408,7 +1456,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         applied_policy['limit'] = policy['inputs']['limit']
     if kind == 'POSITION':
         _position(database, judgement, applied_policy, policy, result, subject=subject, market_inputs=selected, at=run['known_at'])
-        if result.get('value_zone') is not None:
+        if subject != POSITION_SUBJECT and result.get('value_zone') is not None:
             held_action = judgement.get('conditional_actions', {}).get('PRESENT', judgement)
             if held_action['decision'] != 'REDUCE':
                 raise ValueError('a short cover zone applies to a partial reduction of an existing position')
@@ -1422,11 +1470,11 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         from . import trading_accounts
         assessment = _text(effect.get('assessment'), 'effect of account coverage on this choice')
         native = account_view.get('native_spot', {})
-        unsupported = trading_accounts.unbacked_spot(native, trading_accounts.member_claims(result, assessment))
+        unsupported = trading_accounts.unbacked_spot(account_view, trading_accounts.member_claims(result, assessment))
         if unsupported:
             raise ValueError('the cited spot wallets do not establish a positive native ' + unsupported +
                              ' holding; attribute planned exposure to policy weights and keep unpriced product units separate')
-        account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': 2,
+        account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': trading_accounts.BASIS_REVISION,
                                            'snapshot': account_view['snapshot'], 'assessment': assessment,
                                            **({'native_spot': native} if native else {})}}
     in_position = judgement.get('conditional_actions', {}).get('PRESENT')

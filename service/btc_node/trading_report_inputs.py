@@ -95,6 +95,8 @@ def previous_display(base):
     display = {'modules': displayed_modules(base), 'lead': presentation.get('lead')}
     if presentation.get('additional_lead'):
         display['additional_lead'] = presentation['additional_lead']
+    if base.get('portfolio_conclusion', {}).get('placement') == 'lead':
+        display['portfolio_conclusion'] = base['portfolio_conclusion']['text']
     if base.get('execution_updates'):
         display['execution_updates'] = base['execution_updates']
     return display
@@ -145,7 +147,10 @@ def prior_position(db, destination, position, at):
     view = _fields(shown, ('report_id', 'completed_at', 'decision', 'position_line', 'position_pending_review'))
     if not prior or binding(prior) != ref:
         return view
-    view.update(action=position_action(prior), value_zone=trading_portfolio._choice(prior).get('value_zone'))
+    choice = trading_portfolio._choice(prior)
+    view.update(action=position_action(prior), value_zone=choice.get('value_zone'))
+    if 'cover_timing' in choice:
+        view['cover_timing'] = choice['cover_timing']
     return view
 
 
@@ -168,7 +173,11 @@ def position_explanation(record, previous, edit=None):
     elif previous and not previous.get('position_pending_review') and position_action(record) in ('REDUCE', 'INCREASE'):
         zone = payload['result'].get('value_zone')
         current_zone = _fields(zone, ('lower', 'upper', 'quote_unit')) if zone else None
-        if previous.get('value_zone') != current_zone:
+        timing = previous.get('cover_timing')
+        if timing and payload['result'].get('cover_timing') and timing != payload['result']['cover_timing']:
+            before = {'NOW': '现价先回补', 'AT_ZONE': '等首个回补价带', 'ON_SIGNAL': '等市场信号再复评'}[timing]
+            summary.update(comparison='上次建议' + before + '。', previous_report_id=previous_id)
+        elif previous.get('value_zone') != current_zone:
             summary.update(comparison='本轮重估了这一方向的适用价位。', previous_report_id=previous_id)
     return summary
 
@@ -202,6 +211,8 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         payload = record['payload']
         policy, choice = payload['policy'], payload['result']
         member = _fields(policy, ('kind', 'budget', 'currency'))
+        if policy.get('weights'):
+            member['planned_weights_pct'] = policy['weights']
         member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'case_basis', 'risk', 'runner_up_amount',
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
@@ -223,8 +234,9 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             member['previous_choice_review'] = _fields(previous, ('previous', 'relation', 'reason'))
         if subject == POSITION_SUBJECT:
             member.update(direction=position_line, decision_paragraph=position_choice(choice)['reason'],
-                          previous_display=_fields(previous_position or {}, ('report_id', 'decision', 'action', 'value_zone')))
-            member.update(_fields(choice, ('direction_comparison', 'unit_assessment')))
+                          previous_display=_fields(previous_position or {}, ('report_id', 'decision', 'action', 'value_zone', 'cover_timing')))
+            member.update(_fields(choice, ('direction_comparison', 'unit_assessment', 'cover_timing')))
+            member.update(_fields(policy, ('position_account', 'position_status', 'entry_reference')))
         allocation['members'][subject] = member
         if policy['kind'] == 'MONTHLY':
             allocation['cash_sources'].append(subject)

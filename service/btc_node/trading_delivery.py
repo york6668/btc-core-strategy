@@ -161,10 +161,10 @@ def _edition_correction(db, base, portfolio, market):
             continue
         # Correct the original statement against the assets observable when the recipient first saw it.
         if scoped_spot:
-            original = trading_accounts.adopted_spot_evidence(db, old)
+            original = trading_accounts.adopted_spot_view(db, old)
             asset = trading_accounts.unbacked_spot(original, [passage])
             if asset:
-                present = trading_accounts.adopted_spot_evidence(db, now)
+                present = trading_accounts.adopted_spot_view(db, now)
                 claims = trading_accounts.member_claims(now['result'], now.get('account_basis', {}).get('assessment'))
                 if trading_accounts.unbacked_spot(present, claims) is None:
                     unconfirmed.add(asset)
@@ -367,9 +367,48 @@ def position_transition(record, previous):
     return '上次建议' + labels[before] if before in labels else None
 
 
+def _main_hedge_line(payload, choice, transition):
+    status = payload['policy']['position_status']
+    subject = ('若主账户的原 BTCUSDT 保护空单仍在，' if status == 'UNKNOWN' else '主账户 BTCUSDT 保护空单，')
+    result = payload['result']
+    if choice == 'NO_POSITION':
+        return '主账户已确认没有这笔 BTCUSDT 保护空单。'
+    if choice == 'UNRESOLVED':
+        return subject + '调整方向待复评。'
+    if choice == 'REDUCE':
+        timing = result['cover_timing']
+        if timing == 'AT_ZONE':
+            zone = result['value_zone']
+            action = f"等永续合约进入 {zone['lower']}–{zone['upper']} {zone['quote_unit']} 后再考虑首次回补"
+        elif timing == 'ON_SIGNAL':
+            action = '先等待下述市场信号，再复评首次回补'
+        else:
+            action = '建议按当前合约价先回补一部分'
+    else:
+        action = {'KEEP': '建议保留现有保护，目前无需调整',
+                  'INCREASE': '建议增加保护', 'EXIT': '建议退出这笔保护'}[choice]
+    if status == 'UNKNOWN' and (choice in ('EXIT', 'INCREASE') or (choice == 'REDUCE' and result['cover_timing'] == 'NOW')):
+        action += '，操作前先核实主账户合约余仓'
+    line = subject + action + ('（' + transition + '）' if transition else '') + '。'
+    unit = result['unit_assessment']
+    price = unit['current_price']
+    entry = payload['policy'].get('entry_reference')
+    if entry:
+        return line + f"本轮永续参考 {price} USDT，原开仓参考 {entry['price']} {entry['currency']}。"
+    return line + f'本轮永续参考 {price} USDT。'
+
+
 def position_line(record, reason=None, *, transition=None, legacy=False):
     payload = record['payload']
     choice = position_action(record)
+    policy = payload.get('policy', {})
+    account = payload.get('account_basis')
+    standalone = account is None and (choice in ('UNRESOLVED', 'NO_POSITION')
+                                      or 'current_price' in (payload['result'].get('unit_assessment') or {}))
+    if policy.get('position_account') == 'MAIN' and (standalone or (account or {}).get('basis_revision', 0) >= 3):
+        line = _main_hedge_line(payload, choice, transition)
+        return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()
+    # Old frozen reports are compared with their original rendering on recovery.
     labels = {'REDUCE': '建议减持空单', 'KEEP': '建议维持空头保护规模', 'INCREASE': '建议增持空单',
               'EXIT': '建议平掉空单', 'NO_POSITION': '原单已平', 'UNRESOLVED': '调整方向待定'}
     if choice == 'NO_POSITION' and payload.get('account_basis'):
@@ -378,7 +417,6 @@ def position_line(record, reason=None, *, transition=None, legacy=False):
         labels.update(KEEP='建议不变（维持现有空单规模）', EXIT='建议平掉剩余空单')
     if choice not in labels:
         raise Conflict('reassess the original short before displaying its direction')
-    policy = payload.get('policy', {})
     conditional = ('PRESENT' in payload['result'].get('conditional_actions', {}) or
                    (policy.get('position_status') == 'UNKNOWN' and policy.get('entry_reference') is not None))
     premise = '（若原单仍在）' if legacy and conditional else ''

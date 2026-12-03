@@ -43,7 +43,7 @@ def scenario_review(database, portfolio, market):
 def _choice(record):
     payload = record['payload']
     result = payload['result']
-    choice = {key: result[key] for key in ('decision', 'amount', 'month', 'planned_date', 'defer_until') if key in result}
+    choice = {key: result[key] for key in ('decision', 'amount', 'month', 'planned_date', 'defer_until', 'cover_timing') if key in result}
     if result.get('plan_steps'):
         choice['plan_steps'] = result['plan_steps']
     if 'amount' in choice and 'currency' in payload['policy']:

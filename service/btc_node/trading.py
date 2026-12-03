@@ -365,7 +365,7 @@ def personal_context(db, run, release):
     pending = trading_portfolio.public_review_inputs(db, records, run['known_at'])
     for subject, changes in pending.items():
         review[subject]['public_changes'] = changes
-    visible = {s: (reference(r) if r and (decisions.assessment_gap(r['payload']) or
+    visible = {s: (reference(r) if r and (review[s].get('account_scope_changed') or decisions.assessment_gap(r['payload']) or
                    r['payload']['policy']['basis'] != scope[s]['basis']) else r)
                for s, r in records.items()}
     usable_plan = active
@@ -410,10 +410,10 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     state = decisions.decision_state(db, record, at=run['known_at'], policy=policy)
     if record and view and not frozen_display:
         payload = record['payload']
-        if not trading_accounts.same_member_facts(db, payload, policy):
+        if not trading_accounts.same_member_facts(payload, policy):
             return {**state, 'status': 'NEEDS_REVIEW', 'account_scope_changed': True}
         claims = trading_accounts.member_claims(payload['result'], payload.get('account_basis', {}).get('assessment'))
-        asset = trading_accounts.unbacked_spot(view.get('native_spot', {}), claims)
+        asset = trading_accounts.unbacked_spot(view, claims)
         if asset:
             return {**state, 'status': 'NEEDS_REVIEW', 'correct_native_spot_premise': asset}
     if not record or state['status'] not in {'CURRENT', 'UNRESOLVED'}:
@@ -423,6 +423,8 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if not frozen_display and payload['subject'] == trading_policy.POSITION_SUBJECT:
         if 'conditional_actions' in result or (result['decision'] == 'NO_POSITION' and (view or {}).get('status') != 'ABSENT'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_current_price_direction': True}
+        if result['decision'] not in {'NO_POSITION', 'UNRESOLVED'} and 'current_price' not in (result.get('unit_assessment') or {}):
+            return {**state, 'status': 'NEEDS_REVIEW', 'unit_contract_assessment_required': True}
     if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
         if not {'runner_up_amount', 'price_basis', 'comparison_at_price'} <= result.keys():
             return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
@@ -1219,7 +1221,8 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     if explanation:
         document['position_explanation'] = explanation
     if support is None and portfolio and portfolio['payload'].get('conclusion'):
-        document['portfolio_conclusion'] = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion']}
+        document['portfolio_conclusion'] = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion'],
+                                            'placement': 'lead'}
         body = trading_report.render(document)
     measured = (set(base.get('account_assessed_members', ())) if support else
                 {s for s, r in records.items() if r['payload'].get('account_basis')})
@@ -1228,8 +1231,8 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     for subject, text in document['modules']['allocation'].items():
         trading_decisions.require_economic_reason(text, measured=subject in measured)
         if support is None and subject in measured:
-            native = trading_accounts.adopted_spot_evidence(db, records[subject]['payload'])
-            asset = trading_accounts.unbacked_spot(native, [text])
+            spot = trading_accounts.adopted_spot_view(db, records[subject]['payload'])
+            asset = trading_accounts.unbacked_spot(spot, [text])
             if asset:
                 raise Conflict('attribute ' + asset + ' exposure in the allocation text to its verified spot balance or scheduled policy')
     document['allocation_terms'] = terms
