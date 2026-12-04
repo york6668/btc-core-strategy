@@ -13,8 +13,17 @@ def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
 
 
+def _public_findings(result):
+    findings = result.get('findings') or {}
+    arguments = {key: findings[key] for key in ('opportunities', 'crosscheck', 'risks') if key in findings}
+    arguments.update({'markets.' + name: finding for name, finding in findings.get('markets', {}).items()})
+    if result.get('conclusion'):
+        arguments['conclusion'] = result['conclusion']
+    return arguments
+
+
 def scenario_review(database, portfolio, market):
-    """Show the paths behind the adopted joint assessment when the public basis has moved."""
+    """Compare the frozen public cases and findings behind the joint allocation."""
     if not portfolio:
         return None
     previous = portfolio['payload']['market']
@@ -25,9 +34,14 @@ def scenario_review(database, portfolio, market):
     current_result = market['payload']['result']
     current_paths = {key: current_result[key] for key in ('primary', 'alternatives')}
     prior_paths = None
+    prior_result = {}
     if original and decisions.binding(original) == previous:
-        prior_paths = {key: original['payload']['result'][key] for key in current_paths}
-    if prior_paths == current_paths:
+        prior_result = original['payload']['result']
+        prior_paths = {key: prior_result[key] for key in current_paths}
+    old, new = _public_findings(prior_result), _public_findings(current_result)
+    changed = {key: {'previous': old.get(key), 'current': new.get(key)}
+               for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key)}
+    if prior_paths == current_paths and not changed:
         return None
     requires_adoption = (
         prior_paths is None
@@ -36,7 +50,7 @@ def scenario_review(database, portfolio, market):
         or prior_paths['primary'] in current_paths['alternatives']
     )
     return {'portfolio': decisions.binding(portfolio), 'market': market_ref, 'prior_market': previous,
-            'previous_paths': prior_paths, 'current_paths': current_paths,
+            'previous_paths': prior_paths, 'current_paths': current_paths, 'changed_findings': changed,
             'requires_adoption': requires_adoption}
 
 

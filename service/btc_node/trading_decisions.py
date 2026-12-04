@@ -1424,9 +1424,10 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         cycle_value = market_inputs[cycle['source']]
         if cycle['source'].startswith('valuation/') and 'BTC' not in cycle_value.get('assets', ()):
             raise ValueError('use a cycle observation applicable to BTC')
-        trigger = _text(unit['reassess_when'], 'observable change in the value of hedging the actual spot exposure')
+        horizon = _text(unit['horizon'], 'how long or under what market conditions the observed spot exposure needs protection')
+        trigger = _text(unit['reassess_when'], 'next observation that calls for reassessing protection')
         judgement['unit_assessment'] = {'basis': basis, 'current_price': _amount_text(price),
-                                        'horizon': _text(unit['horizon'], 'market cycle and horizon of the hedge'),
+                                        'horizon': horizon,
                                         'cycle_basis': cycle, 'reassess_when': trigger,
                                         'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
         if 'scenarios' in unit:
@@ -1434,7 +1435,10 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         if choice == 'REDUCE':
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         selection = _text(result.get('reason'), 'why this direction offers the best net protection for the observed spot exposure')
-        judgement['reason'] = selection if trigger in selection else selection + ' ' + trigger
+        for finding in (horizon, trigger):
+            if finding not in selection:
+                selection += ' ' + finding
+        judgement['reason'] = selection
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
     if original:
