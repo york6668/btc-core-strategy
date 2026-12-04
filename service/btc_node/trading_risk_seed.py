@@ -104,11 +104,12 @@ def _choice_text(subject, record, scope):
 
 
 def _portfolio_inputs(db, run, release, assessed_at):
-    from .trading import personal_state, policies
+    from .trading import allocation_scope, personal_state, policies
     portfolio = trading_portfolio.current(db)
     if not portfolio or portfolio['known_ms'] > millis(assessed_at):
         raise SeedPending('PORTFOLIO_ADOPTION_REQUIRED')
-    scope, status = policies(db, release)
+    all_scopes, all_status = policies(db, release, at=assessed_at)
+    scope, status = allocation_scope(all_scopes, all_status)
     plan = portfolio['payload']
     records, pending = {}, set()
     objects = Entities(db)
@@ -131,6 +132,23 @@ def _portfolio_inputs(db, run, release, assessed_at):
     pending.update('allocation.' + s for s in missing)
     binding = {'portfolio': trading_decisions.binding(portfolio),
                'scope': identity({s: v['basis'] for s, v in scope.items()}, status, sorted(pending))}
+    # A limited public risk can precede this run's private snapshot. Only cite a
+    # separately adopted advice as of the seed time, with its own original facts.
+    position = trading_policy.POSITION_SUBJECT
+    policy = all_scopes.get(position)
+    if policy:
+        scope = {**scope, position: policy}
+        ref = objects.get('PLAN', trading_decisions.PERSONAL_PREFIX + position, as_of=assessed_at)
+        if (ref and ref['payload']['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW
+                and ref['payload']['policy']['basis'] == policy['basis']):
+            records[position] = ref
+            binding['hedge_advice'] = trading_decisions.binding(ref)
+        else:
+            missing.add(position)
+        pending.add('allocation.' + position)
+    elif position in all_status['unavailable']:
+        missing.add(position)
+        pending.add('allocation.' + position)
     return scope, portfolio, records, pending, missing, binding
 
 
@@ -182,7 +200,7 @@ def build(db, run, release, assessed_at, public_seed, previous):
             allocation[subject] = '**' + name + '。** 当前配置已确认' + allowance + '，组合尚未采纳本期安排。'
         else:
             allocation[subject] = '**' + subject + '。** 配置依据待核，尚无可以引用的正式安排。'
-        cash_gap |= not policy or policy['kind'] == 'MONTHLY'
+        cash_gap |= subject != trading_policy.POSITION_SUBJECT and (not policy or policy['kind'] == 'MONTHLY')
     if cash_gap or any('allocation.' + s in pending for s in monthly):
         pending.add('allocation.cash')
     cash = trading_report.cash_summary(terms['cash'])

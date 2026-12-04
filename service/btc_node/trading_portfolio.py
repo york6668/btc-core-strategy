@@ -192,20 +192,20 @@ def assessment(market, scopes, conclusion, primary, alternatives, interactions, 
     for entry in interactions:
         subject, source = entry['subject'], entry['depends_on']
         if subject == decisions.POSITION_SUBJECT:
-            raise ValueError('assess the original short from the contract and cycle evidence; record its joint effect in compensation')
+            raise ValueError('submit the holdings-based hedge independently with trading.hedge_advice')
         if (subject not in overlays or source not in scopes or subject == source
                 or (subject, source) in links or not entry['reason'].strip()):
             raise ValueError('assess compensation against its inputs after fixing the independent monthly contributions')
         links.add((subject, source))
     if not isinstance(compensation, dict) or compensation.keys() != overlays:
-        raise ValueError('compare the incremental value of each opportunity and protective contract')
+        raise ValueError('compare the incremental value of each applicable portfolio overlay')
     for subject, change in compensation.items():
         if (not isinstance(change, dict) or set(change) != {'primary', 'alternatives'}
                 or not isinstance(change['alternatives'], list) or len(change['alternatives']) != len(alternatives)
                 or not all(isinstance(p, str) and p.strip() for p in [change['primary'], *change['alternatives']])):
             raise ValueError('compare the same baseline with and without the overlay in each frozen scenario')
         sources = {source for member, source in links if member == subject}
-        if subject != decisions.POSITION_SUBJECT and monthly and not sources.intersection(monthly):
+        if monthly and not sources.intersection(monthly):
             raise ValueError('link each overlay to the monthly group to which it adds exposure or protection')
         if subject in linked_sources(interactions, sources):
             raise ValueError('compensation dependencies must be acyclic')
@@ -276,7 +276,7 @@ def save(database, *, market, records, assessed, run, expected_version):
         'kind': 'PLAN', 'object_id': OBJECT_ID, 'scope': 'PERSONAL',
         'payload': payload, 'known_at': run['known_at'], 'observed_at': run['known_at'],
         'source_ref': run['ref'], 'method_version': run['method_version'],
-        'change_reason': 'Adopt the joint spot and position decisions',
+        'change_reason': 'Adopt the joint allocation decisions',
         'dependencies': evidence,
     }, expected_version=expected_version)
     return current(database)
@@ -322,14 +322,16 @@ def resolve_public_changes(db, portfolio, records, reviews, run):
         review = reviews.get(subject, {})
         if review.get('public_review_basis') != basis:
             raise Conflict('read public_changes and explain which risk survives before adopting ' + subject)
-        review_id = decisions.REVIEW_PREFIX + 'portfolio/' + basis
+        is_hedge = subject == decisions.POSITION_SUBJECT
+        review_id = decisions.REVIEW_PREFIX + ('hedge/' if is_hedge else 'portfolio/') + basis
         record = records[subject]
         objects.put({'kind': 'REVIEW', 'object_id': review_id, 'scope': 'PERSONAL', 'source_ref': run['ref'],
                      'known_at': run['known_at'], 'observed_at': run['known_at'], 'method_version': run['method_version'],
-                     'change_reason': 'Assess the outstanding public changes against the scheduled portfolio',
+                     'change_reason': 'Assess the public changes against the independent hedge' if is_hedge else
+                                      'Assess the outstanding public changes against the scheduled portfolio',
                      'payload': {'subject': decisions.binding(record), 'requirements': group['requirements'],
                                  'outcome': 'REASSESSED', 'explanation': review['reason']},
-                     'dependencies': [{'type': 'BLOB', 'digest': portfolio['digest'], 'relation': 'PORTFOLIO_DECISION'},
+                     'dependencies': [{'type': 'BLOB', 'digest': portfolio['digest'], 'relation': 'HEDGE_ADVICE' if is_hedge else 'PORTFOLIO_DECISION'},
                                       *({'type': 'BLOB', 'digest': ref['digest'], 'relation': 'REVIEWED_PUBLIC_CHANGE'}
                                         for ref in group['causes'].values())]}, expected_version=0)
         for requirement in group['requirements']:

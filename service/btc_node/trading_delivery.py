@@ -369,6 +369,28 @@ def position_transition(record, previous):
 
 def _main_hedge_line(payload, choice, transition):
     status = payload['policy']['position_status']
+    if payload['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW:
+        if choice == 'UNRESOLVED':
+            return 'BTC 对冲参考待核。' + payload['result'].get('gap', '')
+        if choice == 'NO_POSITION':
+            return '主账户已确认没有这笔 BTCUSDT 空单。'
+        action = {'INCREASE': '可加强保护', 'KEEP': '可维持保护', 'REDUCE': '可减弱保护'}[choice]
+        if choice == 'REDUCE':
+            result = payload['result']
+            timing = result.get('cover_timing')
+            if timing == 'NOW':
+                action += '，若原空单仍在，现价可先回补部分'
+            elif timing == 'AT_ZONE':
+                zone = result['value_zone']
+                action += f"，若原空单仍在，可在 {zone['lower']}–{zone['upper']} {zone['quote_unit']} 区间先回补"
+            else:
+                action += '，首次回补等待下述市场信号'
+        result = payload['result']
+        assets = '、'.join(result['hedged_assets']) or '无已确认的相关非零敞口'
+        price = result['unit_assessment']['current_price']
+        condition = '，若原空单仍在' if status == 'UNKNOWN' and choice == 'KEEP' else ''
+        return f'币安现货对冲（{assets}），BTCUSDT 永续参考 {price} USDT{condition}，' + action + (
+            '（' + transition + '）' if transition else '') + '。'
     subject = ('若主账户的原 BTCUSDT 保护空单仍在，' if status == 'UNKNOWN' else '主账户 BTCUSDT 保护空单，')
     result = payload['result']
     if choice == 'NO_POSITION':

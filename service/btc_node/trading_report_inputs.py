@@ -182,7 +182,7 @@ def position_explanation(record, previous, edit=None):
     return summary
 
 
-def writing_inputs(market, portfolio, records, position_line, previous_position=None):
+def writing_inputs(market, portfolio, records, position_line, previous_position=None, *, hedge=None):
     """Project public analysis once and expose only choices adopted by the matching portfolio."""
     public = public_inputs(market)
     allocation = {'portfolio': None, 'members': {}, 'cash_sources': [], 'unavailable_members': []}
@@ -191,7 +191,15 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         sources = {**sources, 'opportunities': {'comparison': ['public.value', 'public.valuations', 'public.assessments']},
                    'crosschecks': {'evidence': ['public.assessments', 'public.evidence']},
                    'risks': {'conditions': ['public.conditions', 'public.valid_until']}}
-    inputs = {'public': public, 'module_sources': sources, 'allocation': allocation}
+    inputs = {'public': public, 'module_sources': sources, 'allocation': allocation, 'hedge_advice': None}
+    if hedge:
+        payload = hedge['payload']
+        choice = payload['result']
+        inputs['hedge_advice'] = {
+            'source': binding(hedge), 'market': payload['market'], 'direction': position_line,
+            'account': payload.get('account_basis'), 'previous_display': previous_position,
+            **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison',
+                               'unit_assessment', 'cover_timing', 'value_zone', 'valid_until'))}
     if portfolio is None or portfolio['payload']['market'] != public['decision']:
         allocation['status'] = 'NEEDS_ADOPTION'
         return inputs

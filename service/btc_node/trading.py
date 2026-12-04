@@ -26,7 +26,7 @@ WRITES = {'trading.open', 'trading.evidence', 'trading.market', 'trading.portfol
           'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle',
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
           'trading.record_delivery', 'trading.assess_feedback', 'trading.inherit_feedback',
-          'trading.policy', 'trading.seed_policy', 'trading.import_accounts', SET_ENTRY_REFERENCE}
+          'trading.policy', 'trading.seed_policy', 'trading.import_accounts', 'trading.hedge_advice', SET_ENTRY_REFERENCE}
 
 
 def plain(value, field):
@@ -80,14 +80,14 @@ def reference(record):
     return {key: record[key] for key in ('kind', 'object_id', 'version', 'digest')}
 
 
-def open_run(db, run, release, *, market):
+def open_run(db, run, release, *, market, bstocks=None):
     identity_key = material_key(run['ref'])
     existing = db.metadata(identity_key)
     if existing:
         raise Conflict('use the public read operation to resume an already prepared run')
     from .execution import load_methods
     load_methods(release)
-    from market_observation import validate_evidence
+    from market_observation import bstock_url, validate_evidence
     validate_evidence(market)
     if millis(market['cutoff']) > millis(run['known_at']):
         raise ValueError('market cutoff is after the actual knowledge time')
@@ -113,6 +113,23 @@ def open_run(db, run, release, *, market):
         db.metadata('trading.public.' + auxiliary_digest, {'digest': auxiliary_digest, 'provider': 'AUXILIARY_READER',
                     'observed_at': None, 'known_at': run['known_at']}, write=True)
     db.metadata(identity_key, value, write=True)
+    if bstocks is not None:
+        underlyings = bstocks['underlyings']
+        if (not isinstance(underlyings, dict) or bstocks['quotes'].keys() - underlyings.keys()
+                or any(set(stock) != {'market', 'symbol'} or stock['market'] not in {'HK', 'US'}
+                       or not re.fullmatch(r'[A-Z0-9.]{1,12}', stock['symbol']) for stock in underlyings.values())):
+            raise ValueError('provide the public ticker and listing market for each bStock')
+        quotes = {}
+        for asset, row in bstocks['quotes'].items():
+            url = bstock_url(asset)
+            if row['url'] != url or millis(row['observed_at']) > millis(row['retrieved_at']):
+                continue
+            evidence = register_evidence(db, run, source='Binance spot ' + asset + '/USDT', url=url,
+                    observed_at=row['observed_at'], retrieved_at=row['retrieved_at'], content=encode(row).decode())
+            quotes[asset] = {**row, 'evidence': evidence}
+        value['bstocks'] = {'underlyings': underlyings, 'currency': 'USDT', 'quotes': quotes,
+                            'unavailable': sorted(underlyings.keys() - quotes.keys())}
+        db.metadata(identity_key, value, write=True)
     trading_archive.capture(db, release=release, as_of=run['known_at'])
     return {'prepared': True, **value}
 
@@ -146,6 +163,8 @@ def public_context(db, run):
         nav_review = [name for name, value in valuations.items() if decisions.needs_nav_review(name, value)]
         missing = [name for name, value in valuations.items()
                    if 'reference' not in value or not value.get('price_implication') or name in nav_review]
+        covered = {asset for name, value in valuations.items() for asset in value.get('assets', [name])}
+        missing.extend(sorted(set(snapshot.get('bstocks', {}).get('underlyings', ())) - covered))
         if missing:
             review['valuations_to_compare'] = missing
         if nav_review:
@@ -167,7 +186,7 @@ def public_context(db, run):
         targets.extend({'subject': current['payload']['subject'], **condition} for condition in review['conditions'])
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'],
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
-            'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
+            'bstocks': snapshot.get('bstocks'), 'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
             'limitations': market['limitations'], 'current_market': current,
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
             'review': review, 'review_targets': targets, 'theses': trading_theses.context(db, current, as_of), 'archive': archive,
@@ -307,8 +326,8 @@ def confirmed_files(db):
     return documents
 
 
-def policies(db, release, *, account_ref=None):
-    scope, status = trading_policy.inputs(db, release)
+def policies(db, release, *, account_ref=None, at=None):
+    scope, status = trading_policy.inputs(db, release, at=at)
     for subject, policy in scope.items():
         if policy['kind'] != 'POSITION':
             continue
@@ -328,7 +347,8 @@ def policies(db, release, *, account_ref=None):
     requests = status.get('capture_policy_terms', {})
     for subject, version in list(requests.items()):
         policy = scope.pop(subject, {})
-        requests[subject] = {'expected_version': version, **{k: policy[k] for k in ('kind', 'inputs') if k in policy}}
+        requests[subject] = {'expected_version': version, **{k: policy[k] for k in ('kind', 'inputs') if k in policy},
+                             **status.get('declarations', {}).get(subject, {})}
         status['unavailable'][subject] = 'capture the currently effective purpose and constraints from the confirmed policy document'
     if requests:
         status['state'] = 'PARTIAL' if scope else 'CONFIRMED_POLICY_REQUIRES_RECHECK'
@@ -342,11 +362,68 @@ def policies(db, release, *, account_ref=None):
     return scope, status
 
 
+def allocation_scope(scope, status):
+    """The trading portfolio owns capital allocations. Hedge advice has its own adoption."""
+    position = trading_policy.POSITION_SUBJECT
+    scope = {s: p for s, p in scope.items() if s != position}
+    status = {**status, 'unavailable': {s: gap for s, gap in status['unavailable'].items() if s != position},
+              'ended': [s for s in status['ended'] if s != position]}
+    if 'capture_policy_terms' in status:
+        status['capture_policy_terms'] = {s: p for s, p in status['capture_policy_terms'].items() if s != position}
+    if 'declarations' in status:
+        status['declarations'] = {s: d for s, d in status['declarations'].items() if s != position}
+    if scope:
+        status['state'] = 'PARTIAL' if status['unavailable'] else 'CURRENT'
+    return scope, status
+
+
+def hedge_context(db, run, scope, status, market, inputs=None):
+    subject = trading_policy.POSITION_SUBJECT
+    policy = scope.get(subject)
+    if not policy:
+        return {'policy': None, 'gap': status['unavailable'].get(subject),
+                'capture': status.get('capture_policy_terms', {}).get(subject)}
+    record = trading_decisions.current_decision(db, subject)
+    review = personal_state(db, record, policy, run, market_inputs=inputs)
+    pending = trading_portfolio.public_review_inputs(db, {subject: record} if record else {}, run['known_at'])
+    if subject in pending:
+        review = {**review, 'status': 'NEEDS_REVIEW', 'public_changes': pending[subject]}
+    return {'policy': policy, 'market': reference(market), 'review': review,
+            'current': reference(record) if record else None}
+
+
+def report_hedge(db, run, release, market):
+    scope, status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    context = hedge_context(db, run, scope, status, market)
+    if context.get('review', {}).get('status') not in {'CURRENT', 'UNRESOLVED'}:
+        return None
+    ref = context.get('current')
+    return Entities(db).get(ref['kind'], ref['object_id'], version=ref['version']) if ref else None
+
+
+def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal):
+    subject = trading_policy.POSITION_SUBJECT
+    if proposal['subject'] != subject:
+        raise ValueError('hedge advice addresses only the main-account BTCUSDT hedge')
+    market = frozen_market(db, run)
+    scope, _ = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    if subject not in scope:
+        raise Conflict('capture the confirmed hedge mandate before assessing it')
+    proposal.setdefault('notification', {'reason': '本轮实际币安现货所需的保护方向有更新。'})
+    advice = adopt_personal(db, run, market, {subject: scope[subject]}, **proposal)
+    reviews = {subject: {'public_review_basis': public_review_basis, 'reason': advice['payload']['result']['reason']}}
+    trading_portfolio.resolve_public_changes(db, advice, {subject: advice}, reviews, run)
+    return advice
+
+
 def personal_context(db, run, release):
     from . import trading_decisions as decisions
     market = frozen_market(db, run)
     account_ref = trading_accounts.run_reference(db, run)
-    scope, status = policies(db, release, account_ref=account_ref)
+    scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref)
+    inputs = decisions.market_inputs(db, market, at=run['known_at'])
+    hedge = hedge_context(db, run, scope, status, market, inputs)
+    scope, status = allocation_scope(scope, status)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     for subject, policy in scope.items():
         if policy['kind'] == 'MONTHLY':
@@ -354,7 +431,6 @@ def personal_context(db, run, release):
             policy.update(schedule)
             if schedule.get('deferred_until'):
                 policy['deferral_source'] = reference(records[subject])
-    inputs = decisions.market_inputs(db, market, at=run['known_at'])
     portfolio = trading_portfolio.current(db)
     review = {subject: personal_state(db, record, scope[subject], run, market_inputs=inputs, portfolio=portfolio)
               for subject, record in records.items()}
@@ -367,17 +443,17 @@ def personal_context(db, run, release):
     pending = trading_portfolio.public_review_inputs(db, records, run['known_at'])
     for subject, changes in pending.items():
         review[subject]['public_changes'] = changes
-    visible = {s: (reference(r) if r and (review[s].get('cycle_tail_reassessment_required') or
+    visible = {s: (reference(r) if r and (review[s].get('holdings_hedge_reassessment_required') or
                    review[s].get('account_scope_changed') or decisions.assessment_gap(r['payload']) or
                    r['payload']['policy']['basis'] != scope[s]['basis']) else r)
                for s, r in records.items()}
-    usable_plan = active
+    usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     if (any(r and visible[s] != r for s, r in records.items()) or
             active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r})):
         usable_plan = None
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
-            'policy_status': status, 'policies': scope, 'current': visible,
+            'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
                                  if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
@@ -390,8 +466,10 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     from . import trading_decisions as decisions
     if (record and not frozen_display and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
             and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW):
-        return {'status': 'NEEDS_REVIEW', 'cycle_tail_reassessment_required': True, 'conditions': []}
-    gap = decisions.assessment_gap(record['payload']) if record else None
+        return {'status': 'NEEDS_REVIEW', 'holdings_hedge_reassessment_required': True, 'conditions': []}
+    legacy_hedge = (frozen_display and record and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
+                    and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW)
+    gap = decisions.assessment_gap(record['payload']) if record and not legacy_hedge else None
     if gap:
         checks = []
         if gap == 'reassess_policy_reason' and record['payload']['policy']['basis'] == policy['basis']:
@@ -458,9 +536,12 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         unit = result['unit_assessment']
         anchors = {unit[field]['source'] for field in ('basis', 'cycle_basis')}
         if any(selected[source] != before[source] for source in anchors):
-            return {**state, 'status': 'NEEDS_REVIEW', 'reprice_cycle_tail': True}
+            return {**state, 'status': 'NEEDS_REVIEW', 'reprice_hedge': True}
     if not frozen_display and market_inputs is not None:
         if policy['kind'] == 'MONTHLY':
+            new_values = decisions.basket_valuations(market_inputs, policy).keys() - before.keys()
+            if new_values:
+                return {**state, 'status': 'NEEDS_REVIEW', 'new_product_valuations': sorted(new_values)}
             risks = decisions.monthly_holding_risks(market_inputs, policy)
             new_risks = risks.keys() - decisions.monthly_holding_risks(before, policy).keys()
             eligible = [c for c in state['conditions'] if decisions.applies_to_monthly_risk(c, risks)]
@@ -494,6 +575,8 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             return {**state, 'status': 'NEEDS_REVIEW', 'changed_price_basis': str(error)}
     if selected != before:
         basis = fingerprint(encode(selected))
+        if subject == trading_policy.POSITION_SUBJECT:
+            return {**state, 'status': 'NEEDS_REVIEW', 'reprice_hedge': True}
         if portfolio is None:
             portfolio = trading_portfolio.current(db)
         plan = (portfolio or {}).get('payload', {})
@@ -532,7 +615,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if reference(frozen) != market:
         raise Conflict('the portfolio must use the exact frozen market that was assessed')
     trading_policy.persist_monthly_terms(db, run)
-    scope, policy_status = policies(db, release, account_ref=trading_accounts.run_reference(db, run))
+    scope, policy_status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    scope, policy_status = allocation_scope(scope, policy_status)
     previous = trading_portfolio.current(db)
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
@@ -577,13 +661,12 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             input_reviews[subject] = state['input_review']
         records[subject] = record
     for subject, proposal in submitted.items():
+        if previous and subject not in prior_refs and scope[subject]['kind'] == 'MONTHLY':
+            proposal = {'notification': {'reason': '本期新增一组已确认的月度配置。'}, **proposal}
         records[subject] = adopt_personal(db, run, frozen, scope, **proposal)
     scenario_effects = [primary, *alternatives, *(link['reason'] for link in interactions)]
     for overlay in compensation.values():
         scenario_effects.extend((overlay['primary'], *overlay['alternatives']))
-    short_review = reviews.get(trading_policy.POSITION_SUBJECT, {})
-    if isinstance(short_review, dict) and isinstance(short_review.get('reason'), str):
-        scenario_effects.append(short_review['reason'])
     trading_decisions.check_joint_reason(conclusion, records, scenarios=scenario_effects)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()
@@ -600,7 +683,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             raise Conflict('explain the continued choice or reassess it after its linked arrangement changed: ' + subject)
     last_plan = (previous or {}).get('payload', {})
     last_known = {**last_plan.get('unavailable_members', {}), **last_plan.get('decisions', {})}
-    unavailable = {subject: ref for subject, ref in last_known.items() if subject not in scope and subject not in ended}
+    unavailable = {subject: ref for subject, ref in last_known.items() if subject not in scope and subject not in ended
+                   and subject != trading_policy.POSITION_SUBJECT}
     previous_reviews = previous_payload.get('member_reviews', {})
     compared.update({subject: previous_reviews[subject] for subject in unavailable if subject in previous_reviews})
     assessed.update(member_reviews=compared, policy_status=policy_status, unavailable_members=unavailable)
@@ -785,6 +869,11 @@ def invoke(db, method, params):
         if 'followup' in params:
             frozen_market(db, run)
             return trading_portfolio.followup(db, params['followup'], as_of=run['known_at'])
+        if params.get('hedge_only'):
+            market = frozen_market(db, run)
+            scope, status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+            inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
+            return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs}
         return personal_context(db, run, release)
     if action == 'personal_ready':
         return {'market': reference(frozen_market(db, run)), 'account_snapshot': material(db, run).get('account_snapshot')}
@@ -799,6 +888,8 @@ def invoke(db, method, params):
     if action == 'policy':
         frozen_market(db, run)
         return trading_policy.record(db, run=run, **params)
+    if action == 'hedge_advice':
+        return save_hedge_advice(db, run, release, **params)
     if action == 'portfolio_decision':
         return portfolio_decision(db, run, release, **params)
     if action == 'market':
@@ -927,8 +1018,9 @@ def register_notification(db, record, notification, *, condition_review=None, tr
 
 def validate_report_decisions(db, run, release, refs, *, complete=False, whole_layout=False, frozen_display=False):
     market = frozen_market(db, run)
-    applicable, status = policies(db, release, account_ref=trading_accounts.run_reference(db, run, require=not frozen_display))
-    if complete and status['state'] != 'CURRENT':
+    applicable, status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run, require=not frozen_display))
+    required, allocation_status = allocation_scope(applicable, status)
+    if complete and allocation_status['state'] != 'CURRENT':
         raise Conflict('recheck the confirmed policies before issuing a complete personal report')
     subjects = {}
     records = {}
@@ -951,13 +1043,18 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
                 or not ref['object_id'].startswith('trading/personal/')):
             raise ValueError('report references must address the active market or a distinct applicable personal decision')
         state = personal_state(db, record, policy, run, frozen_display=frozen_display)
+        if (not frozen_display and subject == trading_policy.POSITION_SUBJECT and
+                record['payload']['policy'].get('review_focus') != trading_decisions.SHORT_REVIEW):
+            raise Conflict('use the independent holdings-based hedge assessment')
         if state['status'] not in {'CURRENT', 'UNRESOLVED'}:
             raise Conflict('reassess this decision against its actual evidence before reporting it')
         subjects[subject] = ref
         records[subject] = record
     if reference(market) not in refs:
         raise ValueError('report needs the independent market judgement it presents')
-    if (complete or whole_layout) and applicable.keys() != subjects.keys():
+    position_key = trading_policy.POSITION_SUBJECT
+    allocation_subjects = {s: r for s, r in subjects.items() if s != position_key}
+    if (complete or whole_layout) and required.keys() != allocation_subjects.keys():
         raise Conflict('complete personal feedback needs each currently applicable decision')
     if whole_layout and portfolio is None and (subjects or trading_portfolio.current(db)):
         raise Conflict('personal feedback requires its adopted joint portfolio decision')
@@ -965,16 +1062,19 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
         return market, records, status, None
     plan = portfolio['payload']
     if not frozen_display:
-        trading_decisions.check_joint_reason(plan['conclusion'], records)
-    if (not subjects and (plan['decisions'] or applicable)) or plan['market'] != reference(market) or any(
-            plan['decisions'].get(subject) != ref for subject, ref in subjects.items()):
+        trading_decisions.check_joint_reason(plan['conclusion'], {s: records[s] for s in allocation_subjects})
+    if (not frozen_display and position_key in plan['decisions']
+            or (not allocation_subjects and required) or plan['market'] != reference(market) or any(
+                plan['decisions'].get(subject) != ref for subject, ref in allocation_subjects.items())):
         raise Conflict('report choices must match their joint portfolio and frozen market')
-    for source in trading_portfolio.linked_sources(plan['interactions'], subjects.keys()):
+    for source in trading_portfolio.linked_sources(plan['interactions'], allocation_subjects.keys()):
         ref = plan['decisions'][source]
         record = objects.get(ref['kind'], ref['object_id'])
         if (source not in applicable or not record or reference(record) != ref
                 or personal_state(db, record, applicable[source], run, frozen_display=frozen_display)['status'] not in {'CURRENT', 'UNRESOLVED'}):
             raise Conflict('reassess the linked portfolio input before reporting: ' + source)
+    if position_key in applicable and position_key not in records:
+        status = {**status, 'unavailable': {**status['unavailable'], position_key: 'current independent hedge advice unavailable'}}
     return market, records, status, portfolio
 
 
@@ -1187,7 +1287,9 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
             marked = (base or {}).get('pending_review', {}).get('allocation.' + trading_policy.POSITION_SUBJECT)
             position_reviewed = bool(marked and position['known_ms'] > millis(marked))
         elif trading_policy.POSITION_SUBJECT in status['unavailable']:
-            line = '原 BTCUSDT 保护性空单：方向待复评。'
+            source_times['allocation.' + position_key] = assessed_at
+            expiries['allocation.' + position_key] = market_end
+            line = 'BTC 对冲参考待核，当前缺少基于本轮实际持仓的有效建议。'
     elif base:
         expired = [path for path, end in expiries.items()
                    if millis(end) <= millis(assessed_at) and path not in base['pending_review']]
@@ -1386,13 +1488,13 @@ def feedback(db, run, release, action, params):
                     record = objects.get(ref['kind'], ref['object_id'])
                     if record and reference(record) == ref and not trading_decisions.assessment_gap(record['payload']):
                         records[subject] = record
-            position = records.get(trading_policy.POSITION_SUBJECT)
+            position = report_hedge(db, run, release, market)
             prior = direction = None
             if position:
                 prior = prior_position(db, target, position, run['known_at'])
                 direction = delivery.position_line(position, transition=delivery.position_transition(position, prior))
             return {**edition, 'previous_display': previous_display(base), 'writing_inputs': writing_inputs(
-                market, portfolio, records, direction, prior)}
+                market, portfolio, records, direction, prior, hedge=position)}
         before = {**delivery.context(db, destination=target, at=run['known_at']), **edition}
         if not params:
             joint = trading_portfolio.current(db)
@@ -1417,6 +1519,11 @@ def feedback(db, run, release, action, params):
         if purpose not in ('DAILY', 'UPDATE', 'RISK', 'CORRECTION'):
             raise ValueError('report purpose must describe the actual feedback responsibility')
         refs = params['decisions']
+        if refs:
+            advice = report_hedge(db, run, release, frozen_market(db, run))
+            if advice and reference(advice) not in refs:
+                refs = [*refs, reference(advice)]
+                params['decisions'] = refs
         complete = params.pop('complete', purpose == 'DAILY')
         validity = params.pop('valid_until', None)
         if purpose == 'DAILY' and not complete:
@@ -1608,9 +1715,17 @@ def _require_current_feedback_review(db, run, release, market):
     due = _unchecked_due_condition(decisions.decision_state(db, market, at=run['known_at']))
     if due:
         raise Conflict('check the due market condition before choosing silence: ' + due)
-    scope, scope_status = policies(db, release, account_ref=trading_accounts.run_reference(db, run))
+    scope, scope_status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    hedge = hedge_context(db, run, scope, scope_status, market)
+    if hedge.get('policy'):
+        reviewed = hedge['review']
+        if reviewed['status'] not in {'CURRENT', 'UNRESOLVED'} or _unchecked_due_condition(reviewed):
+            raise Conflict('review the independent holdings-based hedge before choosing silence')
     portfolio = trading_portfolio.current(db)
+    scope, scope_status = allocation_scope(scope, scope_status)
     saved = (portfolio or {}).get('payload', {})
+    if trading_policy.POSITION_SUBJECT in saved.get('decisions', {}):
+        raise Conflict('adopt the allocation portfolio independently of the hedge advisory')
     capture = scope_status.get('capture_policy_terms', {})
     if capture and (saved.get('allocation_method') != decisions.ALLOCATION_METHOD
                     or capture.keys() - saved.get('policy_status', {}).get('unavailable', {}).keys()):

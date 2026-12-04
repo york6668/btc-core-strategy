@@ -223,42 +223,44 @@ def member_claims(result, assessment=None):
 
 def member_view(payload, ref, subject, policy):
     kind, fields, scopes = policy['kind'], policy['inputs'], payload['scopes']
-    if kind == 'POSITION' and subject == 'existing-position':
-        # The main spot response has no evidence of main USDⓈ-M positions, even if it is empty.
-        view = {'account': 'MAIN', 'wallet': 'USDⓈ-M', 'instrument': 'BTCUSDT',
-                'status': 'UNKNOWN', 'coverage': 'MAIN_SPOT_ONLY'}
-        stable = view
+    hedge = kind == 'POSITION' and subject == 'existing-position'
+    item = scopes.get('main_spot', {})
+    if hedge:
+        assets = {'BTC'} | set((item.get('view') or {}).get('balances', {}))
+    elif kind == 'MONTHLY':
+        assets = set(fields.get('weights', {}))
+    elif kind == 'OPPORTUNITY':
+        assets = {fields.get('asset') or 'BTC'}
     else:
-        if kind == 'MONTHLY':
-            assets = set(fields.get('weights', {}))
-        elif kind == 'OPPORTUNITY':
-            assets = {fields.get('asset') or 'BTC'}
-        else:
-            return None
-        if not assets.intersection({'BTC', 'BNB', 'XAUT'}):
-            return None
-        item = scopes.get('main_spot', {})
-        status = item.get('status', 'UNAVAILABLE')
-        out = {'status': status, 'as_of': item.get('as_of')}
-        signature = {'status': status}
-        if status == 'CURRENT':
-            balances = item['view']['balances']
-            priced = {a: Decimal(b['valuation']) for a, b in balances.items() if b['valuation_status'] == 'PRICED'}
-            subtotal = sum(priced.values(), Decimal(0))
-            out.update(balances=balances, unit='NATIVE_ASSET', priced_spot_subtotal_usdt=number(subtotal),
-                       unpriced_assets=sorted(balances.keys() - priced.keys()),
-                       share_of_priced_spot_pct={a: number(priced[a] * 100 / subtotal)
-                                                 for a in sorted(assets & priced.keys())} if subtotal > 0 else {})
-            if subtotal > 0:
-                out['share_of_priced_spot_pct'].update({asset: '0' for asset in assets - balances.keys()})
-            # Mark-to-market fluctuations are assessed by the market phase. Account changes use native amounts.
-            signature['balances'] = {a: {k: v for k, v in b.items() if k not in ('valuation', 'available_valuation')}
-                                     for a, b in balances.items()}
-        else:
-            old = item.get('last_success')
-            out['last_success_at'] = old['as_of'] if old else None
-        view = {'assets': sorted(assets), 'native_spot': spot_evidence(scopes, assets), 'accounts': {'main_spot': out}}
-        stable = {'assets': sorted(assets), 'accounts': {'main_spot': signature}}
+        return None
+    if not hedge and not assets.intersection({'BTC', 'BNB', 'XAUT'}):
+        return None
+    status = item.get('status', 'UNAVAILABLE')
+    out = {'status': status, 'as_of': item.get('as_of')}
+    signature = {'status': status}
+    if status == 'CURRENT':
+        balances = item['view']['balances']
+        priced = {a: Decimal(b['valuation']) for a, b in balances.items() if b['valuation_status'] == 'PRICED'}
+        subtotal = sum(priced.values(), Decimal(0))
+        out.update(balances=balances, unit='NATIVE_ASSET', priced_spot_subtotal_usdt=number(subtotal),
+                   unpriced_assets=sorted(balances.keys() - priced.keys()),
+                   share_of_priced_spot_pct={a: number(priced[a] * 100 / subtotal)
+                                             for a in sorted(assets & priced.keys())} if subtotal > 0 else {})
+        if subtotal > 0:
+            out['share_of_priced_spot_pct'].update({asset: '0' for asset in assets - balances.keys()})
+        # Mark-to-market fluctuations are assessed by the market phase. Account changes use native amounts.
+        signature['balances'] = {a: {k: v for k, v in b.items() if k not in ('valuation', 'available_valuation')}
+                                 for a, b in balances.items()}
+    else:
+        old = item.get('last_success')
+        out['last_success_at'] = old['as_of'] if old else None
+    view = {'assets': sorted(assets), 'native_spot': spot_evidence(scopes, assets), 'accounts': {'main_spot': out}}
+    stable = {'assets': sorted(assets), 'accounts': {'main_spot': signature}}
+    if hedge:
+        # Separate the observed spot exposure from the unobserved futures position.
+        view.update(account='MAIN', wallet='USDⓈ-M', instrument='BTCUSDT',
+                    status='UNKNOWN', coverage='MAIN_SPOT_ONLY')
+        stable['position_status'] = view['status']
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
 
 

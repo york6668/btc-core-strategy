@@ -199,7 +199,10 @@ def request(config, run_id, arguments, stdin):
         require_admission(config)
         import market_observation
         market = market_observation.validate_evidence(market_observation.collect())
-        prepared = call(method, {'market': market}, 'trading-open:' + key)
+        evidence = {'market': market}
+        if config.get('public_bstocks'):
+            evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
+        prepared = call(method, evidence, 'trading-open:' + key)
         return call('trading.public', {}) if prepared['ok'] else prepared
 
     if method == 'trading.personal' and ('condition' in params or 'followup' in params):
@@ -207,7 +210,7 @@ def request(config, run_id, arguments, stdin):
         return call(method, params)
     public_risk = method == 'trading.report' and params.get('purpose') == 'RISK' and params.get('decisions') == []
     silent_review = method == 'trading.assess_feedback' and params.get('outcome') == 'SILENT'
-    if (silent_review or method in {'trading.personal', 'trading.portfolio_decision',
+    if (silent_review or method in {'trading.personal', 'trading.portfolio_decision', 'trading.hedge_advice',
                                     'trading.policy', 'trading.seed_policy', 'trading.report',
                                     'trading.begin_delivery'}) and not public_risk:
         binding = call('trading.personal_ready', {})
@@ -218,7 +221,7 @@ def request(config, run_id, arguments, stdin):
                        policy_only=not (method == 'trading.personal' and params.get('operation_records')))
             ordinary_personal = method == 'trading.personal' and not params.get('operation_records')
             if (config.get('binance_account') and not binding['result'].get('account_snapshot')
-                    and (ordinary_personal or method == 'trading.portfolio_decision' or silent_review)):
+                    and (ordinary_personal or method in {'trading.portfolio_decision', 'trading.hedge_advice'} or silent_review)):
                 from binance_accounts import capture
                 capture(config, run, Path(config['docker_service']['fact_bridge_dir']))
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)

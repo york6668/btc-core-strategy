@@ -430,7 +430,19 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         declared, refs = _declared_basket_purpose(policy, refs, files)
         if declared['inputs']['purpose'] != policy['inputs']['purpose']:
             raise Conflict('use the declared capital purpose from the effective basket mandate: ' + declared['inputs']['purpose'])
-        _verify_fields(policy, refs, verify_price=not existing_short)
+        declared_scope = declared_scopes(files, run['known_at']).get(subject)
+        if declared_scope:
+            start = declared_scope['line_start']
+            lines = files[declared_scope['file']].decode().splitlines()
+            end = next((n for n, line in enumerate(lines[start:], start) if re.match(r'^#{1,2} ', line)), len(lines))
+            scoped_refs = [r for r in refs if r['file'] == declared_scope['file'] and start <= r['line_start']
+                           and r['line_end'] <= end]
+            if (declared_scope['kind'] != kind or inputs['effective_from'] != declared_scope['effective_from']
+                    or not any(r['line_start'] == start for r in scoped_refs)):
+                raise Conflict('cite the effective subject declaration in its own policy section')
+            _verify_fields(policy, scoped_refs, verify_price=not existing_short)
+        else:
+            _verify_fields(policy, refs, verify_price=not existing_short)
         _verify_effective_section(policy['inputs'], refs, files)
         position = fields.get('position') or {}
         local_entry = {} if existing_short else position.get('entry_reference') or {}
@@ -627,7 +639,20 @@ def confirmed_scope_end(db, subject):
     return owner if refs else None
 
 
-def inputs(db, release):
+def declared_scopes(files, at):
+    """Explicit subject headings in the private policy extend or revise its active scope."""
+    result = {}
+    today = utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    for index, line in enumerate(files.get(NAMES[0], b'').decode().splitlines(), 1):
+        match = re.fullmatch(r'## (\d{4}-\d{2}-\d{2}) (MONTHLY|POSITION|OPPORTUNITY) ([a-z0-9][a-z0-9-]*)', line)
+        if match and match[1] <= today:
+            start, kind, subject = match.groups()
+            if start >= result.get(subject, {}).get('effective_from', ''):
+                result[subject] = {'kind': kind, 'effective_from': start, 'file': NAMES[0], 'line_start': index}
+    return result
+
+
+def inputs(db, release, *, at=None):
     """Applicable policies and source gaps, without requiring whole-file equality."""
     files = _files(db)
     marker = db.metadata(SEED)
@@ -676,6 +701,15 @@ def inputs(db, release):
                 ended.append(subject)
             else:
                 gaps[subject] = 'the original confirmed basis for ending this scope needs review'
+    declarations = declared_scopes(files, at)
+    for subject, clause in declarations.items():
+        policy = current.get(subject, {})
+        if subject in ended or (policy.get('kind') == clause['kind']
+                                and policy.get('inputs', {}).get('effective_from', '') >= clause['effective_from']):
+            continue
+        owner = objects.get('PROFILE', PREFIX + subject)
+        capture[subject] = owner['version'] if owner else 0
+        gaps[subject] = 'capture the effective declaration in the confirmed policy document'
     known_applicability = bool(current or (marker is not None and views and not gaps))
     status = 'PARTIAL' if current and gaps else 'CURRENT' if known_applicability else (
         'CONFIRMED_POLICY_REQUIRES_RECHECK' if gaps else 'NO_CONFIRMED_POLICY')
@@ -684,4 +718,5 @@ def inputs(db, release):
     result = {'state': status, 'unavailable': gaps, 'ended': ended}
     if capture:
         result['capture_policy_terms'] = capture
+        result['declarations'] = {s: declarations[s] for s in capture if s in declarations}
     return current, result

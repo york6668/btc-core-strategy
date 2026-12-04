@@ -24,8 +24,8 @@ HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
 ALLOCATION_METHOD = 'MONTHLY_POLICY_AND_COMPENSATION_V3'
-SHORT_REVIEW = 'CYCLE_TAIL_REDUCTION'
-SHORT_DIRECTIONS = {'REDUCE', 'KEEP'}
+SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
+SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
     'MONTHLY': {'CONTINUE', 'DEFER', 'SKIP', 'UNRESOLVED'},
@@ -54,15 +54,15 @@ def _time(value, label):
     return millis(value)
 
 
-def _decimal(value, label):
+def _decimal(value, label, *, signed=False):
     if type(value) not in {str, int, float}:
         raise ValueError(label + ' requires an amount')
     try:
         amount = Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError(label + ' requires an amount') from exc
-    if not amount.is_finite() or amount < 0:
-        raise ValueError(label + ' requires a finite nonnegative amount')
+    if not amount.is_finite() or (not signed and amount < 0):
+        raise ValueError(label + (' requires a finite amount' if signed else ' requires a finite nonnegative amount'))
     return amount
 
 
@@ -268,40 +268,16 @@ def policy_reason_gap(kind, result, subject):
         if isinstance(unit, dict):
             claims.extend(unit.get(k, '') for k in ('protection', 'rebound', 'carry', 'reassess_when'))
         if any(_COVER_SEQUENCE.search(c) for c in claims if isinstance(c, str)):
-            return 'explain why the existing short should currently be retained; a later observation reopens the decision to trim'
-    return None
-
-
-def short_scope_gap(*claims):
-    """Reject sizing or adding protection as a proposed decision, including a future review."""
-    outside = re.compile(
-        r'(?:重估|复核|复评|评估|判断|检验|检查|衡量)(?:是否需要|是否应|是否|要不要|需不需要|应否)?'
-        r'(?:加保护|增加保护|加空|加大对冲|上调对冲|追加空单|补足对冲)'
-        r'|(?:重估|复核|复评|评估|判断|检查|看)(?:下行风险(?:以及|和|及|、))?(?:当前|现有|原有|实际|原空单的|主账户的)?'
-        r'(?:保护量?|保护规模|对冲量?|对冲规模|对冲覆盖|覆盖率)(?:是否|够不够|够否|能否覆盖|充足性)'
-        r'|(?:建议|应当|需要|应考虑)(?:增加保护|加保护|加空|追加空单|补足对冲)'
-        r'|\b(?:reassess|assess|review|evaluate) (?:whether (?:to |the )?)?'
-        r'(?:add(?:ing)? (?:protection|to the short)|hedge (?:adequacy|sufficiency|is sufficient))\b', re.I)
-    for claim in claims:
-        if isinstance(claim, str) and any(not re.search(r'(?:不|无需|无法|不能|无从|不必|不再)(?:重新)?$', claim[:match.start()])
-                                          for match in outside.finditer(claim)):
-            return 'assess whether to trim the existing short in this cycle; keep coverage sizing and increasing the hedge outside this decision'
+            return 'give the selected hedge direction at the current price; only a reduction sets first cover terms'
     return None
 
 
 def joint_reason_gap(conclusion, records, *, scenarios=()):
     monthly = any(r['payload']['policy']['kind'] == 'MONTHLY' for r in records.values())
-    short = records.get(POSITION_SUBJECT)
-    if short and short['payload']['policy'].get('review_focus') == SHORT_REVIEW:
-        gap = short_scope_gap(conclusion, *scenarios)
-        if gap:
-            return gap
     for text in (conclusion, *scenarios):
         clauses = re.split(r'[。；，\n]', text)
         if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
             return 'explain the joint risk effect of the adopted allocations without reopening the monthly timing decision'
-        if short and short['payload']['result']['decision'] != 'REDUCE' and _COVER_SEQUENCE.search(text):
-            return 'the joint assessment must preserve the adopted current hedge direction'
     clauses = re.split(r'[。；，\n]', conclusion.replace(',', ''))
     for record in records.values():
         result, policy = record['payload']['result'], record['payload']['policy']
@@ -322,6 +298,8 @@ def check_joint_reason(conclusion, records, *, scenarios=()):
 
 
 def assessment_gap(payload):
+    if payload.get('subject') == POSITION_SUBJECT and payload['policy'].get('review_focus') != SHORT_REVIEW:
+        return 'holdings_hedge_reassessment_required'
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
@@ -1145,11 +1123,15 @@ def _decision_case(selected, anchor, policy, *, states=None, subject=None):
     return {**anchor, 'state': case['state']}
 
 
+def basket_valuations(market_inputs, policy):
+    assets = set(policy['inputs']['weights'])
+    return {source: value for source, value in market_inputs.items()
+            if source.startswith('valuation/') and not assets.isdisjoint(value.get('assets', ()))}
+
+
 def monthly_holding_risks(inputs, policy):
-    weights = policy['inputs']['weights']
-    return {key: value for key, value in inputs.items()
-            if key.startswith('valuation/') and not set(weights).isdisjoint(value['assets'])
-            and value.get('holding_case', {}).get('state') in {'IMPAIRED', 'OPEN_RISK'}}
+    return {key: value for key, value in basket_valuations(inputs, policy).items()
+            if value.get('holding_case', {}).get('state') in {'IMPAIRED', 'OPEN_RISK'}}
 
 
 def applies_to_monthly_risk(condition, risks):
@@ -1243,7 +1225,7 @@ def overlay_review_conditions(result, policy, selected, subject):
             if not check:
                 raise ValueError('the named public condition must belong to the cited underlying valuation')
             trigger = check['criterion']
-        target = '本周期是否应减持原空单' if short else (
+        target = '币安实际现货的净保护价值' if short else (
             '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向')
         criterion = trigger + ' 据此重估' + target + '。'
         if value.get('criterion', criterion) != criterion:
@@ -1357,6 +1339,28 @@ def _cover_terms(database, result, selected, at, instrument, currency):
     return {'cover_timing': timing, 'value_zone': {**values, 'basis': basis}}
 
 
+def hedge_scenarios(current_price, scenarios):
+    """Incremental P&L per BTC from now, in the quote currency of the linear short."""
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError('provide the priced scenarios or omit scenarios when no price is established')
+    result = []
+    for scenario in scenarios:
+        if not isinstance(scenario, dict) or set(scenario) != {'case', 'exit_price', 'funding', 'fees_slippage'}:
+            raise ValueError('identify the scenario, exit price, signed net funding and incremental costs per BTC')
+        exit_price = _decimal(scenario['exit_price'], 'scenario exit price')
+        funding = _decimal(scenario['funding'], 'signed funding', signed=True) if scenario['funding'] is not None else None
+        costs = _decimal(scenario['fees_slippage'], 'fees and slippage') if scenario['fees_slippage'] is not None else None
+        if exit_price <= 0 or costs is not None and costs < 0:
+            raise ValueError('scenario price must be positive and trading costs nonnegative')
+        gross = current_price - exit_price
+        net = gross + funding - costs if funding is not None and costs is not None else None
+        result.append({'case': _text(scenario['case'], 'scenario basis'), 'exit_price': _amount_text(exit_price),
+                       'funding': _amount_text(funding) if funding is not None else None,
+                       'fees_slippage': _amount_text(costs) if costs is not None else None,
+                       'gross_per_btc': _amount_text(gross), 'net_per_btc': _amount_text(net) if net is not None else None})
+    return result
+
+
 def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at):
     choice = judgement['decision']
     view = policy.get('account_view', {})
@@ -1368,20 +1372,41 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     if original and choice != 'REDUCE' and (result.get('value_zone') is not None or result.get('cover_timing') is not None):
         raise ValueError('first cover terms apply only to an adopted reduction')
     if original:
-        if choice not in SHORT_DIRECTIONS | {'UNRESOLVED', 'NO_POSITION'} or 'direction_comparison' in result:
-            raise ValueError('assess only whether to trim the existing main-account short in this cycle (REDUCE or KEEP)')
-        unit = result.get('unit_assessment') or {}
-        effect = result.get('account_effect') or {}
-        gap = short_scope_gap(*(result.get(key) for key in ('reason', 'risk', 'opportunity_cost', 'gap')),
-                              unit.get('reassess_when') if isinstance(unit, dict) else None,
-                              effect.get('assessment') if isinstance(effect, dict) else None,
-                              *(c.get('criterion') for c in judgement.get('conditions', [])))
-        if gap:
-            raise ValueError(gap)
+        if choice not in SHORT_DIRECTIONS | {'UNRESOLVED', 'NO_POSITION'}:
+            raise ValueError('assess increasing, keeping or reducing the spot hedge')
+        if choice in SHORT_DIRECTIONS:
+            spot = view.get('accounts', {}).get('main_spot', {})
+            if spot.get('status') != 'CURRENT':
+                raise ValueError('current main-account spot holdings are unavailable; record an unresolved hedge')
+            assets = result.get('hedged_assets')
+            if (not isinstance(assets, list) or not all(isinstance(a, str) for a in assets)
+                    or len(set(assets)) != len(assets) or choice in {'INCREASE', 'KEEP'} and not assets
+                    or any(view['native_spot'].get(a, {}).get('main_spot') != 'NONZERO' for a in assets)):
+                raise ValueError('identify the actually observed nonzero spot assets underlying this hedge')
+            comparison = result.get('direction_comparison')
+            if not isinstance(comparison, dict) or comparison.keys() != SHORT_DIRECTIONS:
+                raise ValueError('compare INCREASE, KEEP and REDUCE against the same observed holdings')
+            proxies = result.get('exposure_basis', {})
+            if not isinstance(proxies, dict) or proxies.keys() != set(assets) - {'BTC'}:
+                raise ValueError('cite the frozen exposure relationship for each non-BTC asset counted in the hedge')
+            if proxies:
+                verified = {}
+                for asset, anchor in proxies.items():
+                    citation = _ranking_basis(database, market_inputs, anchor, at)
+                    marked = market_inputs[citation['source']]
+                    if (asset not in citation['quote'].upper() and
+                            not (isinstance(marked, dict) and asset in marked.get('assets', ()))):
+                        raise ValueError('the hedge exposure citation must identify the observed asset ' + asset)
+                    verified[asset] = citation
+                judgement['exposure_basis'] = verified
+            judgement['hedged_assets'] = sorted(assets)
+            judgement['direction_comparison'] = {action: _text(reason, 'net hedge trade-off at this price')
+                                                for action, reason in comparison.items()}
     if original and choice in SHORT_DIRECTIONS:
         unit = result.get('unit_assessment')
-        if not isinstance(unit, dict) or set(unit) != {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when'}:
-            raise ValueError('supply the perpetual quote, horizon and cycle evidence in unit_assessment with basis, current_price, horizon, cycle_basis and reassess_when')
+        if (not isinstance(unit, dict) or not {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
+                or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs', 'scenarios'}):
+            raise ValueError('supply basis, current_price, horizon, cycle_basis, costs and reassess_when for the scoped hedge')
         contract = policy['inputs']['position']
         instrument = contract.get('instrument') or 'BTCUSDT'
         basis = _contract_basis(database, market_inputs, unit['basis'], at, instrument)
@@ -1399,13 +1424,16 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         cycle_value = market_inputs[cycle['source']]
         if cycle['source'].startswith('valuation/') and 'BTC' not in cycle_value.get('assets', ()):
             raise ValueError('use a cycle observation applicable to BTC')
-        trigger = _text(unit['reassess_when'], 'observable change that reopens the trim decision')
+        trigger = _text(unit['reassess_when'], 'observable change in the value of hedging the actual spot exposure')
         judgement['unit_assessment'] = {'basis': basis, 'current_price': _amount_text(price),
-                                        'horizon': _text(unit['horizon'], 'market cycle and horizon of the trim decision'),
-                                        'cycle_basis': cycle, 'reassess_when': trigger}
+                                        'horizon': _text(unit['horizon'], 'market cycle and horizon of the hedge'),
+                                        'cycle_basis': cycle, 'reassess_when': trigger,
+                                        'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
+        if 'scenarios' in unit:
+            judgement['unit_assessment']['scenarios'] = hedge_scenarios(price, unit['scenarios'])
         if choice == 'REDUCE':
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
-        selection = _text(result.get('reason'), 'why the remaining downside or the risk of giving back gains determines whether to trim this cycle')
+        selection = _text(result.get('reason'), 'why this direction offers the best net protection for the observed spot exposure')
         judgement['reason'] = selection if trigger in selection else selection + ' ' + trigger
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
@@ -1452,8 +1480,8 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     standing = (kind == 'MONTHLY' and choice == 'CONTINUE'
                 and _decimal(result.get('amount'), 'contribution') == Decimal(policy['budget']))
     if kind == 'MONTHLY':
+        selected.update(basket_valuations(inputs, policy))
         risks = monthly_holding_risks(inputs, policy)
-        selected.update(risks)
         previous = current_decision(database, subject)
         target = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])['planned_date']
         result = {**result, 'conditions': monthly_review_conditions(result, policy, risks, target, run['known_at'])}
@@ -1786,10 +1814,6 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
     change = None
     if impact == 'REVISE' and 'original' not in selected['payload']:
         change = _review_change(database, selected, judgement_change, run['known_at'])
-    if selected['payload'].get('policy', {}).get('review_focus') == SHORT_REVIEW:
-        gap = short_scope_gap(explanation, (change or {}).get('after'))
-        if gap:
-            raise ValueError(gap)
     known = _time(run.get('known_at'), 'review knowledge cutoff')
     original, last = _condition_history(objects, selected, condition, at=run['known_at'], versions={})
     current = objects.get(selected['kind'], selected['object_id'], as_of=run['known_at'])
@@ -1923,7 +1947,7 @@ def decision_state(database, record, *, at, policy=None):
         mode = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
         policy_changed |= applied_policy.get('entry_reference') != entry or applied_policy.get('analysis_mode') != mode
         if payload['subject'] == POSITION_SUBJECT and result.get('decision') not in {'UNRESOLVED', 'NO_POSITION'}:
-            if applied_policy.get('review_focus') == SHORT_REVIEW:
+            if applied_policy.get('review_focus') in {SHORT_REVIEW, 'CYCLE_TAIL_REDUCTION'}:
                 requires_revision |= not result.get('unit_assessment', {}).get('cycle_basis')
             else:
                 requires_revision |= 'direction_comparison' not in result

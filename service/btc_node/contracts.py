@@ -171,11 +171,10 @@ PERSONAL_RESULT = {
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
-                   'Price the independent spot opportunity within its monthly allowance. For existing-position decide whether this cycle warrants trimming the original short. '
-                   'KEEP means wait. REDUCE requires cover_timing NOW, AT_ZONE (value_zone with both bounds in the same contract), or ON_SIGNAL (reassess on observation). '
-                   'Bind unit_assessment {basis:{source,quote},current_price,horizon,cycle_basis:{source,quote},reassess_when} to the frozen perpetual price and distinct evidence about the stated cycle. '
-                   'Explain in reason which matters more now: remaining downside or the risk of giving back gains on a rebound. If evidence is insufficient use UNRESOLVED with gap. '
-                   'NO_POSITION requires confirmed absence in the main contract wallet. Review only the trim decision on observable evidence.',
+                   'For trading.hedge_advice cite only the current main_spot snapshot and frozen market. Supply hedged_assets, exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
+                   'direction_comparison {INCREASE,KEEP,REDUCE}, and unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when}. '
+                   'Optional unit_assessment.scenarios contain {case,exit_price,funding,fees_slippage} per BTC; unknown costs are null. '
+                   'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,
@@ -186,7 +185,7 @@ PERSONAL_DECISION_FIELDS = (
     ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
 )
 TRADING_FIELDS = {
-    'open': ({'market': OBJECT}, ['market']),
+    'open': ({'market': OBJECT, 'bstocks': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'thesis_history': obj(
         {'key': TEXT, 'version': VERSION, 'as_of': TIME, 'after': VERSION,
@@ -195,7 +194,7 @@ TRADING_FIELDS = {
     'personal_ready': ({}, []),
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
-    'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+    'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT, 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
     'seed_policy': ({}, []),
     'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':VERSION,
@@ -225,9 +224,10 @@ TRADING_FIELDS = {
     'thesis_recap': ({'target': OBJECT, 'expected_version': VERSION, 'direction': THESIS_TEST,
                       'mechanism': THESIS_TEST, 'timing': THESIS_TEST, 'lesson': TEXT, 'evidence': OBJECTS},
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
+    'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT}, PERSONAL_DECISION_FIELDS[1]),
     'portfolio_decision': (
         {'expected_version': VERSION, 'market': OBJECT, 'conclusion': TEXT, 'primary': TEXT, 'alternatives': STRINGS,
-         'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The trim decision for existing-position has no portfolio dependencies.',
+         'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
          'member_reviews': {'type': 'object', 'additionalProperties': obj({
