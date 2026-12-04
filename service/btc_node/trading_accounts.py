@@ -216,8 +216,8 @@ def adopted_spot_view(db, payload):
 _POLICY_EXPOSURE = re.compile(r'计划|政策|基准|目标配重|目标配比|拟配置|预定投入|scheduled|policy|target weight|planned', re.I)
 _ACCOUNT_NAME = re.compile(r'主(?:账|帐)[户号]|子(?:账|帐)[户号]|(?:账|帐)户|钱包|main account|sub[ -]?account|account|wallet', re.I)
 _HOLDING = r'(?:已有|已经持有|现有|持有|持仓为|实持|确有|账户有|可确认的?|已确认的?|已核实的?|存在|\bholds?|\bowns?|\balready has)'
-_QUANTITY = r'(?:\s|(?:已|可)确认的?|(?:已|可)核实的?|可见的?|直接的?|正的?|非零的?|少量|约|合计|至少|[\d,.]|confirmed|positive|native|some|about)*'
-_HOLDING_NOUN = r'(?:原币|现货|spot)?\s*(?:余额|持仓|敞口|头寸|仓位|数量|balance|holdings?|exposure|position)'
+_QUANTITY = r'(?:\s|(?:已|可)确认的?|(?:已|可)核实的?|可见的?|直接的?|原生|原币|正的?|非零的?|少量|约|合计|至少|[\d,.]|confirmed|positive|native|some|about)*'
+_HOLDING_NOUN = r'(?:原生|原币|现货|spot)?\s*(?:余额|持仓|敞口|头寸|仓位|数量|balance|holdings?|exposure|position)'
 _UNCERTAIN = re.compile(r'未(?:见|有|能|确认|核实|取得)|无(?:法|从|据)|待(?:核|确认|折算)|不(?:能|足以|应|可|代表|等于|构成)|并非|尚难|是否|假设|假如|如(?:果|有)|若|\b(?:if|unless|cannot|does not|unconfirmed)\b', re.I)
 
 
@@ -273,7 +273,8 @@ def unbacked_spot(view, passages):
                     if quantity and not Decimal(quantity[1]):
                         continue
                 with_agent = re.search(r'主(?:账户)?[、和与及/]子|子(?:账户)?[、和与及/]主', prior)
-                wallet_only = re.search(r'原生|原币|现货钱包|钱包(?:可用)?余额|\bnative\b|spot wallet', clause, re.I)
+                wallet_only = (re.search(r'原生|原币|\bnative\b', claim[0], re.I)
+                               or re.search(r'(?:现货钱包|spot wallet)(?:内|里|中|已|\s)*$', clause[:claim.start()], re.I))
                 positive = (wallets.get('main_spot') if wallet_only or not positions else
                             positions.get(asset, {}).get('status')) == 'NONZERO'
                 if with_agent or (owners and owners[-1].lower().startswith(('子', 'sub'))) or not positive:
