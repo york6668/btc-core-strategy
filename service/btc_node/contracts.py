@@ -137,7 +137,10 @@ MARKET_RESULT = {
                    'Submit findings={markets:{BTC,SPX,NDX},opportunities,crosscheck,risks}. Each market and crosscheck '
                    'is {conclusion,reason}, opportunities is {conclusion,tradeoff}, risks is a list of '
                    '{source,condition,consequence} identifying the frozen judgement that the event would change. '
-                   'These findings and scenario implications supply the public report wording; keep the original '
+                   'Give result.cross_market as [{markets:[...],primary,alternatives:[...],participation}]. Cover BTC, SPX, NDX once '
+                   'per assessment; group markets with the same driver and include other relevant valuation/<name> entries. '
+                   'For each group explain the pricing impact on the primary path and each alternative in order, and the cost '
+                   'of participating versus waiting. These effects are displayed with the corresponding finding. Keep the original '
                    'observations in assessments, valuations and conditions. The service derives value, crosscheck and invalidation. '
                    'Count overlapping cash-flow or discount-rate effects once. '
                    'Write each product valuation once in valuations[name] with '
@@ -171,9 +174,12 @@ PERSONAL_RESULT = {
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
-                   'For trading.hedge_advice cite only the current main_spot snapshot and frozen market. Supply hedged_assets, exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
+                   'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
+                   'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
+                   'For trading.hedge_advice cite only the current main_spot snapshot and frozen market. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
                    'direction_comparison {INCREASE,KEEP,REDUCE}, and unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when}. '
-                   'Optional unit_assessment.scenarios contain {case,exit_price,funding,fees_slippage} per BTC; unknown costs are null. '
+                   'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
+                   'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage} per BTC; unknown costs are null. '
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',
 }
 PERSONAL_DECISION_FIELDS = (
@@ -226,7 +232,10 @@ TRADING_FIELDS = {
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
     'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT}, PERSONAL_DECISION_FIELDS[1]),
     'portfolio_decision': (
-        {'expected_version': VERSION, 'market': OBJECT, 'conclusion': TEXT, 'primary': TEXT, 'alternatives': STRINGS,
+        {'expected_version': VERSION, 'market': OBJECT,
+         'conclusion': {**TEXT, 'description': 'Current joint choice, need for action and decisive change condition, shown first.'},
+         'primary': {**TEXT, 'description': 'Reader-facing rationale shown immediately after the choice: joint risk across confirmed holdings, scheduled contributions, extra opportunities and separate currency reserves, and why it is acceptable or must change.'},
+         'alternatives': STRINGS,
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},

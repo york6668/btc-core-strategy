@@ -234,6 +234,12 @@ def _item_label(name, item):
     return ''
 
 
+def portfolio_lead(joint):
+    text = joint['text']
+    reason = joint.get('reason')
+    return text + ' ' + reason if reason and reason not in text else text
+
+
 def render(document):
     sections = displayed_modules(document)
     moment = _display_time(document['assessed_at'])
@@ -250,7 +256,7 @@ def render(document):
     joint = document.get('portfolio_conclusion') or {}
     joint_leads = not document['limited'] and joint.get('placement') == 'lead'
     if joint_leads:
-        parts.append('**本轮安排**　' + joint['text'])
+        parts.append('**本轮安排**　' + portfolio_lead(joint))
     featured_event = None
     for lead in lead_excerpts(document.get('presentation', {})):
         if document['limited']:
@@ -262,12 +268,12 @@ def render(document):
         else:
             # A scenario or market-specific observation still needs its attribution above the modules.
             name, item = lead['path'].split('.', 1)
-            if not joint_leads or lead['quote'] not in joint['text']:
+            if not joint_leads or lead['quote'] not in portfolio_lead(joint):
                 parts.append(_item_label(name, item) + lead['quote'])
     for name, (title, items) in SECTIONS.items():
         parts.append('## ' + title)
         if name == 'allocation' and not document['limited'] and joint and not joint_leads:
-            parts.append(joint['text'])
+            parts.append(portfolio_lead(joint))
         order = document['member_order'] if name == 'allocation' else items
         for item in order:
             paragraph = _item_label(name, item) + sections[name][item]

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .codec import Conflict, millis
-from .trading_decisions import allocation_decision_text, binding, position_choice, product_valuations
+from .trading_decisions import allocation_decision_text, binding, investment_text, position_choice, product_valuations
 from .trading_policy import POSITION_SUBJECT
 
 
@@ -90,13 +90,13 @@ def _conditions(result):
 def previous_display(base):
     if not base:
         return None
-    from .trading_report import displayed_modules
+    from .trading_report import displayed_modules, portfolio_lead
     presentation = base.get('presentation', {})
     display = {'modules': displayed_modules(base), 'lead': presentation.get('lead')}
     if presentation.get('additional_lead'):
         display['additional_lead'] = presentation['additional_lead']
     if base.get('portfolio_conclusion', {}).get('placement') == 'lead':
-        display['portfolio_conclusion'] = base['portfolio_conclusion']['text']
+        display['portfolio_conclusion'] = portfolio_lead(base['portfolio_conclusion'])
     if base.get('execution_updates'):
         display['execution_updates'] = base['execution_updates']
     return display
@@ -122,8 +122,7 @@ def public_inputs(market):
         from .trading_public_report import adopted_sections
         sections = adopted_sections(result)
         public.update(findings=result['findings'], assessments=sections['market'], primary=sections['outlook']['primary'])
-        public['alternatives'] = [result.get('scenario_sources', {}).get('alternative/' + str(i), {}).get('implication', text)
-                                  for i, text in enumerate(result['alternatives'])]
+        public['alternatives'] = [investment_text(result, 'alternative/' + str(i)) for i in range(len(result['alternatives']))]
     public.update(decision=binding(market), known_ms=market['known_ms'], valuations=valuations,
                   theses=result.get('theses', {}), evidence=evidence_refs(market['dependencies']))
     return public

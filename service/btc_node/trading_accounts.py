@@ -14,8 +14,11 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 3
+BASIS_REVISION = 4
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
+# Savings book entries in the main spot ledger are denominated in the subscribed asset.
+# A similarly named instrument in a derivatives wallet has its own contract and rate.
+SPOT_EARN_ASSETS = {f'LD{asset}': asset for asset in ('BTC', 'ETH', 'BNB', 'TRX', 'USDC', 'USDT')}
 
 
 def number(raw):
@@ -57,19 +60,23 @@ def read_scope(scope, response):
         raw = json.loads(blocks[0]['text'])
     if scope != 'main_spot':
         raise ValueError('expected the main account spot scope')
-    result = {}
+    result, rates, seen = {}, {}, set()
     for row in rows(raw['assetInfoList']):
         name = label(row, 'asset')
-        if name in result:
+        if name in seen:
             raise ValueError('duplicate main spot asset')
+        seen.add(name)
         balance = amounts(row, SPOT_FIELDS)
         valuation = amounts(row, ('valuation', 'availableValuation', 'assetToQuoteAssetExchangeRate'))
         priced = Decimal(valuation['assetToQuoteAssetExchangeRate']) > 0
+        if priced and name in SPOT_EARN_ASSETS.values():
+            rates[name] = valuation['assetToQuoteAssetExchangeRate']
         if any(Decimal(x) for x in balance.values()) or Decimal(valuation['valuation']):
             result[name] = {**balance, 'quote': 'USDT', 'valuation_status': 'PRICED' if priced else 'UNPRICED',
                             'valuation': valuation['valuation'] if priced else None,
                             'available_valuation': valuation['availableValuation'] if priced else None}
-    return {'balances': result}
+    underlying = {SPOT_EARN_ASSETS[a] for a in result if a in SPOT_EARN_ASSETS}
+    return {'balances': result, 'underlying_rates_usdt': {a: rates[a] for a in sorted(underlying & rates.keys())}}
 
 
 def run_reference(db, run, *, require=True):
@@ -81,6 +88,16 @@ def run_reference(db, run, *, require=True):
     if config_path and json.loads(Path(config_path).read_bytes()).get('binance_account'):
         raise Conflict('read trading.personal through the native host to capture this run account scopes')
     return None
+
+
+def frozen_btc_mark(market, digest):
+    """Use the last completed Binance BTC/USDT spot bar of this frozen public input."""
+    dataset = market['datasets'].get('binance_spot_1h', {})
+    rows = dataset.get('rows', [])
+    if (dataset.get('market') == 'SPOT' and dataset.get('instrument') == 'BTCUSDT'
+            and dataset.get('quote_unit') == 'USDT' and rows and rows[-1]['end'] == dataset['requested_end']):
+        return {'price_usdt': number(rows[-1]['close']), 'as_of': rows[-1]['end'],
+                'source': 'binance_spot_1h', 'market_digest': digest}
 
 
 def import_snapshot(db, run, material):
@@ -111,6 +128,11 @@ def import_snapshot(db, run, material):
         else:
             raise ValueError('invalid scope receipt')
     payload = {'connector': 'Binance Account', 'position_owner': 'MAIN', 'scopes': scopes}
+    current = scopes['main_spot']
+    if current['status'] == 'CURRENT' and 'LDBTC' in current['view']['balances']:
+        mark = frozen_btc_mark(db.value(material['market']), material['market'])
+        if mark:
+            payload['underlying_marks'] = {'BTC': mark}
     objects.put({'kind': 'FACT_PROJECTION', 'object_id': OWNER, 'scope': 'PERSONAL',
                  'payload': payload, 'source_ref': run['ref'], 'method_version': run['method_version'],
                  'observed_at': max((s['as_of'] for s in scopes.values()), key=millis),
@@ -144,6 +166,45 @@ def spot_evidence(scopes, assets):
     return result
 
 
+def underlying_positions(source, marks=None):
+    """One economic holding per asset from one master-account receipt."""
+    rates = {'USDT': '1', **source.get('underlying_rates_usdt', {})}
+    grouped = {}
+    for symbol, row in source['balances'].items():
+        asset = SPOT_EARN_ASSETS.get(symbol, symbol)
+        amounts = grouped.setdefault(asset, {'quantity': Decimal(0), 'value': Decimal(0),
+                                              'quantity_complete': True, 'value_complete': True, 'restricted': {}})
+        quantity = Decimal(row['free']) + Decimal(row['locked'])
+        # free and locked are distinct. Additional restricted fields need a reconciled
+        # total before adding them: they can describe balances already represented.
+        complete = quantity > 0 and not any(Decimal(row.get(k, '0')) for k in ('freeze', 'withdrawing', 'ipoable'))
+        amounts['quantity'] += quantity
+        amounts['quantity_complete'] &= complete
+        for field in SPOT_FIELDS[1:]:
+            restricted = Decimal(row.get(field, '0'))
+            if restricted:
+                amounts['restricted'][field] = amounts['restricted'].get(field, Decimal(0)) + restricted
+        if row['valuation_status'] == 'PRICED':
+            amounts['value'] += Decimal(row['valuation'])
+        elif complete and asset in rates:
+            amounts['value'] += quantity * Decimal(rates[asset])
+        else:
+            amounts['value_complete'] = False
+    positions = {}
+    for asset, data in sorted(grouped.items()):
+        quantity = number(data['quantity']) if data['quantity_complete'] else None
+        value, complete = data['value'], data['value_complete']
+        mark = (marks or {}).get(asset)
+        basis = {}
+        if not complete and quantity is not None and mark:
+            value, complete = data['quantity'] * Decimal(mark['price_usdt']), True
+            basis['valuation_basis'] = mark
+        positions[asset] = {'status': 'NONZERO', 'known_quantity': number(data['quantity']), 'quantity': quantity,
+                            'priced_value_usdt': number(value), 'fully_valued': complete, **basis,
+                            'restricted': {k: number(v) for k, v in data['restricted'].items()}}
+    return positions
+
+
 def adopted_spot_view(db, payload):
     account = payload.get('account_basis') or {}
     ref, policy = account.get('snapshot'), payload['policy']
@@ -166,10 +227,10 @@ def unbacked_spot_share(clause, token, asset, account):
     if not match or _UNCERTAIN.search(clause[:match.end()]):
         return False
     wording = clause[:match.end()]
-    if _POLICY_EXPOSURE.search(match[0]) or not re.search(r'主(?:账|帐)[户号]|实际持仓|现货持仓|现货敞口|钱包', wording):
+    if _POLICY_EXPOSURE.search(match[0]) or not re.search(r'主(?:账|帐)[户号]|实际持仓|底层敞口|现货持仓|现货敞口|钱包', wording):
         return False
-    if (account.get('status') != 'CURRENT' or '现货' not in wording
-            or (account.get('unpriced_assets') and not re.search(r'已(?:估值|计价|定价)|可估值', wording))):
+    if (account.get('status') != 'CURRENT' or not re.search(r'现货|底层敞口|可见|可读|已估值', wording) or
+            (account.get('unpriced_assets') and not re.search(r'已(?:估值|计价|定价)|可估值', wording))):
         return True
     amounts = account['share_of_priced_spot_pct']
     if asset not in amounts:
@@ -179,8 +240,9 @@ def unbacked_spot_share(clause, token, asset, account):
 
 
 def unbacked_spot(view, passages):
-    """Check claims about native holdings and their explicitly stated main-spot denominator."""
+    """Check economic exposure or, when explicitly claimed, the actual wallet balance."""
     evidence = view.get('native_spot', {})
+    positions = view.get('holdings', {})
     account = view.get('accounts', {}).get('main_spot', {})
     if not evidence:
         return None
@@ -211,7 +273,10 @@ def unbacked_spot(view, passages):
                     if quantity and not Decimal(quantity[1]):
                         continue
                 with_agent = re.search(r'主(?:账户)?[、和与及/]子|子(?:账户)?[、和与及/]主', prior)
-                if with_agent or (owners and owners[-1].lower().startswith(('子', 'sub'))) or wallets.get('main_spot') != 'NONZERO':
+                wallet_only = re.search(r'原生|原币|现货钱包|钱包(?:可用)?余额|\bnative\b|spot wallet', clause, re.I)
+                positive = (wallets.get('main_spot') if wallet_only or not positions else
+                            positions.get(asset, {}).get('status')) == 'NONZERO'
+                if with_agent or (owners and owners[-1].lower().startswith(('子', 'sub'))) or not positive:
                     return asset
     return None
 
@@ -225,36 +290,37 @@ def member_view(payload, ref, subject, policy):
     kind, fields, scopes = policy['kind'], policy['inputs'], payload['scopes']
     hedge = kind == 'POSITION' and subject == 'existing-position'
     item = scopes.get('main_spot', {})
+    status = item.get('status', 'UNAVAILABLE')
+    observed = underlying_positions(item['view'], payload.get('underlying_marks')) if status == 'CURRENT' else {}
     if hedge:
-        assets = {'BTC'} | set((item.get('view') or {}).get('balances', {}))
+        assets = {'BTC'} | observed.keys()
     elif kind == 'MONTHLY':
         assets = set(fields.get('weights', {}))
     elif kind == 'OPPORTUNITY':
         assets = {fields.get('asset') or 'BTC'}
     else:
         return None
-    if not hedge and not assets.intersection({'BTC', 'BNB', 'XAUT'}):
+    if not hedge and not assets.intersection({'BTC', 'BNB', 'XAUT'} | observed.keys()):
         return None
-    status = item.get('status', 'UNAVAILABLE')
     out = {'status': status, 'as_of': item.get('as_of')}
     signature = {'status': status}
+    holdings = {a: observed.get(a, {'status': 'ZERO_IN_SCOPE' if status == 'CURRENT' else 'UNKNOWN'})
+                for a in sorted(assets | observed.keys())}
     if status == 'CURRENT':
-        balances = item['view']['balances']
-        priced = {a: Decimal(b['valuation']) for a, b in balances.items() if b['valuation_status'] == 'PRICED'}
+        priced = {a: Decimal(b['priced_value_usdt']) for a, b in observed.items()}
         subtotal = sum(priced.values(), Decimal(0))
-        out.update(balances=balances, unit='NATIVE_ASSET', priced_spot_subtotal_usdt=number(subtotal),
-                   unpriced_assets=sorted(balances.keys() - priced.keys()),
-                   share_of_priced_spot_pct={a: number(priced[a] * 100 / subtotal)
-                                             for a in sorted(assets & priced.keys())} if subtotal > 0 else {})
-        if subtotal > 0:
-            out['share_of_priced_spot_pct'].update({asset: '0' for asset in assets - balances.keys()})
-        # Mark-to-market fluctuations are assessed by the market phase. Account changes use native amounts.
-        signature['balances'] = {a: {k: v for k, v in b.items() if k not in ('valuation', 'available_valuation')}
-                                 for a, b in balances.items()}
+        incomplete = [a for a, b in observed.items() if not b['fully_valued']]
+        out.update(unit='UNDERLYING_ASSET', priced_spot_subtotal_usdt=number(subtotal), unpriced_assets=incomplete,
+                   share_of_priced_spot_pct={a: number(priced.get(a, 0) * 100 / subtotal)
+                                             for a in holdings if a not in incomplete} if subtotal > 0 else {})
+        # A transfer between equivalent forms and a price refresh do not change the holding.
+        signature['holdings'] = {a: {k: v for k, v in b.items() if k in ('known_quantity', 'quantity', 'restricted')}
+                                 for a, b in observed.items()}
     else:
         old = item.get('last_success')
         out['last_success_at'] = old['as_of'] if old else None
-    view = {'assets': sorted(assets), 'native_spot': spot_evidence(scopes, assets), 'accounts': {'main_spot': out}}
+    view = {'assets': sorted(assets), 'holdings': holdings, 'native_spot': spot_evidence(scopes, holdings),
+            'accounts': {'main_spot': out}}
     stable = {'assets': sorted(assets), 'accounts': {'main_spot': signature}}
     if hedge:
         # Separate the observed spot exposure from the unobserved futures position.

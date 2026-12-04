@@ -198,7 +198,7 @@ def _edition_correction(db, base, portfolio, market):
         joint_error = bool(same_period and past and trading_decisions.joint_reason_gap(conclusion['text'], past))
     if affected or joint_error:
         reason = ('上份实收把计划配置或产品单位写成已有的 ' + '、'.join(sorted(unconfirmed)) +
-                  ' 现货敞口。请按原账户快照区分原币余额、估值待核的产品和政策配重。' if unconfirmed else
+                  ' 持仓或占比。请按原快照核实同一底层资产的合计敞口、估值分母及计划新增。' if unconfirmed else
                   '上份实收的配置说明写入了该项政策和正式决定未采纳的安排。请按当前决定向原目的地更正。')
         return {'report_id': base['report_id'], 'subjects': affected, 'policy_scope': True,
                 'joint_conclusion': joint_error, 'reason': reason,
@@ -227,7 +227,7 @@ def allocation_correction(db, base, portfolio, market):
     missed = _edition_correction(db, previous, portfolio, market)
     if missed and missed.get('unconfirmed_spot'):
         return {**missed, 'reason': '此前实收将计划配置或产品单位表述为已有的 ' + '、'.join(missed['unconfirmed_spot']) +
-                ' 现货敞口。后续版本已改正文，仍须向原收件方说明所引快照只确认原币单位及计划配重。'}
+                ' 持仓或占比。请向原收件方说明所引快照支持的合计敞口、估值范围和该组计划新增。'}
     return None
 
 

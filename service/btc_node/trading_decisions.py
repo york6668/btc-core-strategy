@@ -406,6 +406,48 @@ def _rate_expectation(terms, evidence, at):
     return result
 
 
+def _cross_market(result, alternatives):
+    """Bind the joint pricing comparison to the markets and valuations in this public assessment."""
+    from .trading_report import MARKET_LABELS
+    cases = result.get('cross_market')
+    covered = set()
+    if not isinstance(cases, list) or not cases:
+        raise ValueError('supply result.cross_market as [{markets:[...],primary,alternatives:[...],participation}]; '
+                         'group BTC, SPX and NDX by economic exposure, with valuation/<name> for other relevant assets')
+    available = set(MARKET_LABELS) | {'valuation/' + name for name in result.get('valuations', {})}
+    for case in cases:
+        if not isinstance(case, dict) or case.keys() != {'markets', 'primary', 'alternatives', 'participation'}:
+            raise ValueError('give the affected markets, primary effect, one effect per alternative and participation versus waiting')
+        markets = case['markets']
+        if (not isinstance(markets, list) or not markets or not all(isinstance(m, str) and m in available for m in markets)
+                or len(set(markets)) != len(markets) or covered.intersection(markets)):
+            raise ValueError('bind distinct groups to the actual public market findings or product valuations in this decision')
+        covered.update(markets)
+        if not isinstance(case['alternatives'], list) or len(case['alternatives']) != alternatives:
+            raise ValueError('assess each group under every competing public scenario, in order')
+        for text in (case['primary'], *case['alternatives'], case['participation']):
+            _text(text, 'pricing effect or opportunity cost for ' + ', '.join(markets))
+    if not MARKET_LABELS.keys() <= covered:
+        raise ValueError('cover BTC, SPX and NDX; group shared drivers and explain independent pricing or bounded uncertainty')
+    return cases
+
+
+def investment_text(result, path, *, include_premise=False):
+    """Use the author's scenario or opportunity and the matching effects on the assessed assets."""
+    from .trading_report import MARKET_LABELS
+    case, _, index = path.partition('/')
+    if case == 'participation':
+        text = finding_text(result['findings']['opportunities'])
+    else:
+        original = result['alternatives'][int(index)] if index else result['primary']
+        text = original if include_premise else result.get('scenario_sources', {}).get(path, {}).get('implication', original)
+    for group in result.get('cross_market', []):
+        effect = group['alternatives'][int(index)] if index else group[case]
+        names = '、'.join(MARKET_LABELS.get(m, m.removeprefix('valuation/')) for m in group['markets'])
+        text += ' ' + names + '方面，' + effect.strip()
+    return text
+
+
 def _scenario(database, value, theses, evidence, at, path, sources):
     if isinstance(value, str) and not theses:
         return _text(value, 'economic market scenario')
@@ -524,15 +566,13 @@ def monitoring_details(result, scenarios=None):
     for condition in result['conditions']:
         levels.update(_price_levels(condition['criterion'], _product(condition['id']), registered=True))
     passages = {'markets.' + name: finding_text(item) for name, item in findings['markets'].items()}
-    passages['opportunities'] = finding_text(findings['opportunities'])
+    passages['opportunities'] = investment_text(result, 'participation')
     passages['crosscheck'] = finding_text(findings['crosscheck'])
     for index, risk in enumerate(findings['risks']):
         passages[f'risks.{index}'] = risk['condition'] + ' ' + risk['consequence']
     paths = ['primary', *('alternative/' + str(i) for i in range(len(result['alternatives'])))]
     if scenarios is None:
-        sources = result.get('scenario_sources', {})
-        scenarios = [sources.get(path, {}).get('implication', raw)
-                     for path, raw in zip(paths, [result['primary'], *result['alternatives']])]
+        scenarios = [investment_text(result, path) for path in paths]
     passages.update(zip(paths, scenarios))
     sources = result.get('scenario_sources', {})
     products = {path: _product(str(source.get('source', ''))) for path, source in sources.items()}
@@ -589,7 +629,8 @@ def public_findings(result, assessments, scenarios, conditions):
     notes.extend(v['price_implication'] for v in result.get('valuations', {}).values()
                  if isinstance(v, dict) and isinstance(v.get('price_implication'), str))
     observations = {compact(text) for text in notes if len(sentences(text)) > 1}
-    passages = [finding_text(item) for item in (*markets.values(), opportunity, crosscheck)]
+    passages = [finding_text(item) for item in (*markets.values(), crosscheck)]
+    passages.append(investment_text({**result, 'findings': {'opportunities': opportunity}}, 'participation'))
     passages.extend(risk['condition'] + ' ' + risk['consequence'] for risk in risks)
     for text in [*passages, *scenarios]:
         body = compact(text)
@@ -605,10 +646,10 @@ def public_findings(result, assessments, scenarios, conditions):
 
 def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None):
     scenario_sources = {}
-    primary = _scenario(database, result.get('primary'), theses or {}, evidence, run['known_at'], 'primary', scenario_sources)
     alternatives = result.get('alternatives')
     if not isinstance(alternatives, list) or not alternatives:
         raise ValueError('a market judgement needs a competing scenario')
+    primary = _scenario(database, result.get('primary'), theses or {}, evidence, run['known_at'], 'primary', scenario_sources)
     alternatives = [_scenario(database, value, theses or {}, evidence, run['known_at'], f'alternative/{i}', scenario_sources)
                     for i, value in enumerate(alternatives)]
     if primary in alternatives or len(set(alternatives)) != len(alternatives):
@@ -622,13 +663,14 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     valuations = result.get('valuations', {})
     if not isinstance(valuations, dict) or valuations.keys() & assessments.keys():
         raise ValueError('write each product valuation once, separately from other market assessments')
-    arguments = [scenario_sources.get('primary', {}).get('implication', primary)]
-    arguments.extend(scenario_sources.get('alternative/' + str(i), {}).get('implication', text)
-                     for i, text in enumerate(alternatives))
+    paths = {'primary': primary, 'alternatives': alternatives, 'scenario_sources': scenario_sources,
+             'cross_market': _cross_market(result, len(alternatives))}
+    arguments = [investment_text(paths, 'primary'), *(investment_text(paths, f'alternative/{i}') for i in range(len(alternatives)))]
     findings = public_findings(result, assessments, arguments, horizon['conditions'])
     judgement = {'conclusion': _text(result.get('conclusion'), 'market conclusion'),
-                 'primary': primary, 'alternatives': alternatives, 'findings': findings,
-                 'value': finding_text(findings['opportunities']), 'crosscheck': finding_text(findings['crosscheck']),
+                 'primary': primary, 'alternatives': alternatives, 'findings': findings, 'cross_market': paths['cross_market'],
+                 'value': investment_text({**paths, 'findings': findings}, 'participation'),
+                 'crosscheck': finding_text(findings['crosscheck']),
                  'invalidation': '\n\n'.join(x['condition'] + ' ' + x['consequence'] for x in findings['risks']),
                  'assessments': assessments, **horizon}
     if scenario_sources:
@@ -1265,6 +1307,10 @@ def market_inputs(database, record, *, at, state=None):
     inputs = {**{key: result[key] for key in ('conclusion', 'primary', 'alternatives', 'value')},
               **{'assessment/' + key: val for key, val in market_assessments(result).items()},
               **{'thesis/' + key: ref for key, ref in result.get('theses', {}).items()}}
+    if result.get('cross_market'):
+        inputs['primary'] = investment_text(result, 'primary', include_premise=True)
+        inputs['alternatives'] = [investment_text(result, f'alternative/{i}', include_premise=True)
+                                  for i in range(len(result['alternatives']))]
     inputs.update({k: result[k] for k in ('crosscheck', 'invalidation') if k in result})
     for name, comparison in result.get('event_comparisons', {}).items():
         inputs['forecast/' + name] = {key: comparison[key] for key in ('conclusion', 'reason', 'probability')}
@@ -1381,8 +1427,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             assets = result.get('hedged_assets')
             if (not isinstance(assets, list) or not all(isinstance(a, str) for a in assets)
                     or len(set(assets)) != len(assets) or choice in {'INCREASE', 'KEEP'} and not assets
-                    or any(view['native_spot'].get(a, {}).get('main_spot') != 'NONZERO' for a in assets)):
-                raise ValueError('identify the actually observed nonzero spot assets underlying this hedge')
+                    or any(view['holdings'].get(a, {}).get('status') != 'NONZERO' for a in assets)):
+                raise ValueError('identify observed nonzero underlying assets in account_view.holdings, once per asset')
             comparison = result.get('direction_comparison')
             if not isinstance(comparison, dict) or comparison.keys() != SHORT_DIRECTIONS:
                 raise ValueError('compare INCREASE, KEEP and REDUCE against the same observed holdings')
@@ -1561,14 +1607,12 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
             raise Conflict('assess this member against the current account_view and bind result.account_effect.basis')
         from . import trading_accounts
         assessment = _text(effect.get('assessment'), 'effect of account coverage on this choice')
-        native = account_view.get('native_spot', {})
         unsupported = trading_accounts.unbacked_spot(account_view, trading_accounts.member_claims(result, assessment))
         if unsupported:
-            raise ValueError('the cited spot wallets do not establish a positive native ' + unsupported +
-                             ' holding; attribute planned exposure to policy weights and keep unpriced product units separate')
+            raise ValueError('the current account snapshot does not support the stated holding or weight for ' + unsupported)
         account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': trading_accounts.BASIS_REVISION,
                                            'snapshot': account_view['snapshot'], 'assessment': assessment,
-                                           **({'native_spot': native} if native else {})}}
+                                           'holdings': {a: account_view['holdings'][a] for a in account_view['assets']}}}
     in_position = judgement.get('conditional_actions', {}).get('PRESENT')
     evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')
     return _save(objects, kind='PLAN', object_id=_object_id(PERSONAL_PREFIX, subject), scope='PERSONAL',
@@ -1788,6 +1832,9 @@ def _review_change(database, record, change, at):
         if 'findings' in result:
             claims.update({'assessment/' + name: finding_text(item) for name, item in result['findings']['markets'].items()})
         claims.update({'alternative/' + str(i): value for i, value in enumerate(result['alternatives'])})
+        if result.get('cross_market'):
+            for path in ('primary', *('alternative/' + str(i) for i in range(len(result['alternatives'])))):
+                claims[path] = investment_text(result, path, include_premise=True)
         for name, terms in product_valuations(result).items():
             claims['valuation/' + name] = terms['assessment']
             if terms.get('price_implication'):

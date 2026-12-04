@@ -158,6 +158,8 @@ def public_context(db, run):
     targets = archive.pop('review_targets', [])
     if current:
         valuations = current['payload']['result'].get('valuations', {})
+        if not current['payload']['result'].get('cross_market'):
+            review['cross_market_to_assess'] = True
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             review['holding_cases_to_assess'] = list(valuations)
         nav_review = [name for name, value in valuations.items() if decisions.needs_nav_review(name, value)]
@@ -253,6 +255,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                            + ', '.join(affected))
         if 'findings' not in current['payload']['result']:
             raise Conflict('adopt structured market findings and their investment consequences before reusing this decision')
+        if not current['payload']['result'].get('cross_market'):
+            raise Conflict('assess the public scenarios and opportunity costs across markets in result.cross_market before reuse')
         valuations = current['payload']['result'].get('valuations', {})
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             raise Conflict('form the investment-horizon cases from observed economics before reusing this market')
@@ -1338,7 +1342,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         document['position_explanation'] = explanation
     if support is None and portfolio and portfolio['payload'].get('conclusion'):
         document['portfolio_conclusion'] = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion'],
-                                            'placement': 'lead'}
+                                            'placement': 'lead', 'reason': portfolio['payload']['primary']}
         body = trading_report.render(document)
     measured = (set(base.get('account_assessed_members', ())) if support else
                 {s for s, r in records.items() if r['payload'].get('account_basis')})

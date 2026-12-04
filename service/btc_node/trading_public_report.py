@@ -244,12 +244,9 @@ def forecast_sources(comparisons):
 
 def adopted_sections(result):
     findings = result['findings']
-    premises = result.get('scenario_sources', {})
-    alternatives = [premises.get('alternative/' + str(i), {}).get('implication', text)
-                    for i, text in enumerate(result['alternatives'])]
+    alternatives = [trading_decisions.investment_text(result, 'alternative/' + str(i)) for i in range(len(result['alternatives']))]
     return {'market': {k: trading_decisions.finding_text(v) for k, v in findings['markets'].items()},
-            'outlook': {'primary': premises.get('primary', {}).get('implication', result['primary']),
-                        'alternative': '\n\n'.join(alternatives)},
+            'outlook': {'primary': trading_decisions.investment_text(result, 'primary'), 'alternative': '\n\n'.join(alternatives)},
             'opportunities': {'comparison': result['value']}, 'crosschecks': {'evidence': result['crosscheck']},
             'risks': {'conditions': result['invalidation']}}
 
@@ -264,9 +261,9 @@ def judgement_sources(result):
         sections = adopted_sections(result)
         sources.update({'assessment/' + name: text for name, text in sections['market'].items()})
         sources['primary'] = sections['outlook']['primary']
-        for i, original in enumerate(result['alternatives']):
-            sources['alternative/' + str(i)] = result.get('scenario_sources', {}).get(
-                'alternative/' + str(i), {}).get('implication', original)
+        for i in range(len(result['alternatives'])):
+            path = 'alternative/' + str(i)
+            sources[path] = trading_decisions.investment_text(result, path)
     sources.update({'valuation/' + name: terms['assessment']
                     for name, terms in trading_decisions.product_valuations(result).items()})
     if result.get('rate_expectation'):

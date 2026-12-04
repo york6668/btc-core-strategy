@@ -17,6 +17,8 @@ def _public_findings(result):
     findings = result.get('findings') or {}
     arguments = {key: findings[key] for key in ('opportunities', 'crosscheck', 'risks') if key in findings}
     arguments.update({'markets.' + name: finding for name, finding in findings.get('markets', {}).items()})
+    if result.get('cross_market'):
+        arguments['cross_market'] = result['cross_market']
     if result.get('conclusion'):
         arguments['conclusion'] = result['conclusion']
     return arguments
