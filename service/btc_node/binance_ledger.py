@@ -562,8 +562,13 @@ def import_receipt(db, digest):
     state = apply(prior['payload'] if prior else None, receipt)
     if prior is None or state != prior['payload']:
         now = stamp()
+        # This projection joins independent wallets and products. An older
+        # observation for another scope does not move the aggregate backwards.
+        observed = max(utc(v['as_of']) for v in receipt['scopes'].values())
+        if prior is not None:
+            observed = max(observed, datetime.fromtimestamp(prior['observed_ms'] / 1000, timezone.utc))
         objects.put({'kind': 'FACT_PROJECTION', 'scope': 'PERSONAL', 'object_id': OWNER, 'payload': state,
-                     'observed_at': max(moment(v['as_of']) for v in receipt['scopes'].values()), 'known_at': now,
+                     'observed_at': stamp(observed), 'known_at': now,
                      'method_version': 'binance-web-v1', 'source_ref': digest,
                      'change_reason': 'Reconcile Binance main account browser evidence'},
                     expected_version=prior['version'] if prior else 0, trusted_projection=True)
