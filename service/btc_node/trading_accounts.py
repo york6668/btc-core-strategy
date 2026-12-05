@@ -292,6 +292,43 @@ def member_claims(result, assessment=None):
     return (assessment, result.get('reason'), result.get('risk'), result.get('opportunity_cost'), concentration)
 
 
+def planning_funds(payload, baskets):
+    """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
+    latest = payload.get('web', {}).get('overview') or {}
+    overview = latest if latest.get('complete') else latest.get('last_complete_overview', {})
+    rows = overview.get('assets', {})
+    spot = payload.get('scopes', {}).get('main_spot', {})
+    if spot.get('status') != 'CURRENT':
+        spot = spot.get('last_success') or {}
+    scheduled = {}
+    for basket in baskets.values():
+        unit = basket['currency']
+        scheduled[unit] = scheduled.get(unit, Decimal(0)) + Decimal(basket['budget'])
+    balances, eligible, after, wallets = {}, {}, {}, {}
+    for unit, commitment in scheduled.items():
+        row = latest.get('assets', {}).get(unit, {})
+        holding = binance_ledger.portfolio_holding(unit, row, spot) if row else {}
+        balances[unit] = holding.get('quantity')
+        parts = holding.get('wallets', {})
+        wallets[unit] = parts
+        usable = None
+        if row.get('wallets_complete'):
+            # The asset total is authoritative. Wallet quantities are independent observations.
+            amount = sum((Decimal(part.get('available', part['quantity']) if name == '现货账户' else part['quantity'])
+                          for name, part in parts.items() if name in ('现货账户', '理财账户')), Decimal(0))
+            usable = min(amount, Decimal(balances[unit]))
+        eligible[unit] = number(usable) if usable is not None else None
+        after[unit] = number(max(Decimal(0), usable - commitment)) if usable is not None else None
+    total = overview.get('total_usd')
+    return {'ledger': payload.get('web_snapshot'), 'valuation_as_of': overview.get('as_of'),
+            'complete': total is not None, 'total_usd': total,
+            'balances': balances, 'wallets': wallets, 'eligible': eligible,
+            'monthly': {unit: number(amount) for unit, amount in scheduled.items()}, 'after_monthly': after,
+            'floating_pnl_usd': {a: row['floating_pnl_usd'] for a, row in rows.items() if 'floating_pnl_usd' in row},
+            'basket_values_usd': {s: number(sum((Decimal(rows[a]['value_usd']) for a in b['weights'] if a in rows),
+                                                Decimal(0))) for s, b in baskets.items()}}
+
+
 def member_view(payload, ref, subject, policy):
     kind, fields, scopes = policy['kind'], policy['inputs'], payload['scopes']
     hedge = kind == 'POSITION' and subject == 'existing-position'
@@ -302,6 +339,8 @@ def member_view(payload, ref, subject, policy):
         assets = {'BTC'} | observed.keys()
     elif kind == 'MONTHLY':
         assets = set(fields.get('weights', {}))
+    elif kind == 'TOPUP':
+        assets = {a for basket in policy.get('baskets', {}).values() for a in basket['weights']}
     elif kind == 'OPPORTUNITY':
         assets = {fields.get('asset') or 'BTC'}
     else:
@@ -363,6 +402,11 @@ def member_view(payload, ref, subject, policy):
             view.update(status=observation['status'], as_of=observation['as_of'],
                         position_observation=observation, coverage='MAIN_WEB_AS_OF')
         stable['position_observation'] = observation
+    funds = policy.get('planning_funds')
+    if funds is not None:
+        view['planning_funds'] = funds
+        stable['planning_funds'] = {k: funds[k] for k in
+                                    ('complete', 'total_usd', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd')}
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
 
 

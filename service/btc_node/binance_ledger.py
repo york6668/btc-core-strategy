@@ -102,12 +102,22 @@ def asset_view(item, previous):
         detail_complete = row.get('wallets_complete', bool(parts))
         if not detail_complete:
             parts = {**previous.get('assets', {}).get(key, {}).get('wallets', {}), **parts}
-        assets[key] = {'wallets_complete': detail_complete, 'name': row['name'], 'quantity': num(qty), 'value_usd': num(value),
+        pnl = ({'floating_pnl_usd': num(dec(row['floating_pnl_usd'], signed=True))}
+               if 'floating_pnl_usd' in row else {})
+        assets[key] = {**pnl, 'wallets_complete': detail_complete, 'name': row['name'], 'quantity': num(qty), 'value_usd': num(value),
                        'wallets': parts, 'as_of': row_at}
     if item['complete'] and len(seen) != item['row_count']:
         raise ValueError('asset overview page coverage mismatch')
-    return {'assets': assets, 'as_of': at, 'complete': item['complete'], 'threshold_pending': sorted(pending),
-            'last_complete_at': at if item['complete'] else previous.get('last_complete_at')}
+    totals = {'total_usd': num(sum(dec(row['value_usd']) for row in rows))} if item['complete'] else {}
+    latest = {'assets': assets, **totals, 'as_of': at, 'complete': item['complete'], 'threshold_pending': sorted(pending),
+              'last_complete_at': at if item['complete'] else previous.get('last_complete_at')}
+    if item['complete']:
+        latest['row_count'] = len(seen)
+    else:
+        last = previous if previous.get('complete') else previous.get('last_complete_overview')
+        if last:
+            latest['last_complete_overview'] = last
+    return latest
 
 
 def positions_view(item, previous):

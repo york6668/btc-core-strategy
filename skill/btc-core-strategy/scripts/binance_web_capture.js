@@ -58,6 +58,12 @@ async function binanceOverview(tab) {
       if (seen.has(symbol) || !/^\$[\d,.]+$/.test(value)) { result.complete=false; continue; }
       seen.add(symbol);
       const item = {symbol,name,quantity,value_usd:value.slice(1),wallets:[],wallets_complete:false};
+      for (const parts of cell.slice(2)) {
+        const label = parts.findIndex(text => /^(浮动盈亏|未实现盈亏|Floating P&L|Unrealized P&L)$/i.test(text.trim()));
+        if (label < 0) continue;
+        const usd = parts[label + 1]?.trim().match(/^([+−-]?)\$([\d,]+(?:\.\d+)?)$/);
+        if (usd) item.floating_pnl_usd = (usd[1] === '−' ? '-' : usd[1]) + usd[2].replace(/,/g, '');
+      }
       result.rows.push(item);
       if (Number(value.slice(1).replace(/,/g,'')) <= 10) continue;
       const row = rows.filter({has:page.getByText(symbol,{exact:true})});

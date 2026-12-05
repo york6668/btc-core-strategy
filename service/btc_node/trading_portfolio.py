@@ -60,6 +60,15 @@ def _choice(record):
     payload = record['payload']
     result = payload['result']
     choice = {key: result[key] for key in ('decision', 'amount', 'month', 'planned_date', 'defer_until', 'cover_timing') if key in result}
+    if 'topup' in result:
+        plan = result['topup']
+        watch = plan.get('watch') or {}
+        choice.update(reserves=plan['reserves'], remaining=plan['remaining'], basket=watch.get('basket'),
+                      tranche=watch.get('amount'), currency=plan.get('currency'))
+        discipline = result.get('spot_discipline', {})
+        choice.update(spot_action=discipline.get('decision'), reductions=discipline.get('reductions', {}))
+        if result['decision'] == 'BUY':
+            choice['tranche_id'] = watch['id']
     if result.get('plan_steps'):
         choice['plan_steps'] = result['plan_steps']
     if 'amount' in choice and 'currency' in payload['policy']:

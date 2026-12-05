@@ -67,6 +67,8 @@ def _label(subject, policy, scoped):
         weights = (scoped or {}).get('inputs', {}).get('weights', {})
         if weights and scoped['basis'] == policy['basis']:
             return '、'.join(weights) + ' 月度组'
+    if policy['kind'] == 'TOPUP':
+        return '整组低点补仓'
     if subject == 'independent-opportunity':
         return '独立机会'
     return subject

@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import json
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -20,11 +21,12 @@ PREFIX = 'trading/policy/'
 SEED = 'trading.policy.bootstrap'
 POSITION_SUBJECT = 'existing-position'
 POSITION_OWNER = PREFIX + POSITION_SUBJECT
-KINDS = {'MONTHLY', 'OPPORTUNITY', 'POSITION'}
+KINDS = {'MONTHLY', 'OPPORTUNITY', 'POSITION', 'TOPUP'}
 FIELDS = {
     'MONTHLY': {'weights', 'budget', 'currency', 'calendar', 'day_of_month', 'purpose', 'constraints'},
     'OPPORTUNITY': {'asset', 'product', 'budget', 'minimum', 'currency', 'calendar', 'limit', 'purpose', 'constraints'},
     'POSITION': {'position', 'baseline', 'purpose', 'constraints'},
+    'TOPUP': {'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
 }
 NUM = r'(?:[0-9]+(?:,[0-9]{3})*)(?:\.[0-9]+)?'
 OPENING_PRICE = re.compile(
@@ -109,6 +111,17 @@ def _policy(kind, fields):
         if values.get('calendar') is not None:
             view['calendar'] = _calendar(values['calendar'])
         values.update({k: v for k, v in view.items() if k != 'kind'})
+    elif kind == 'TOPUP':
+        reserves = values.get('reserves')
+        if not isinstance(reserves, dict) or not reserves:
+            raise ValueError('identify the initial reserve by settlement currency')
+        values['reserves'] = {_text(unit, 'settlement currency'): _normalized(_number(amount, 'reserve'))
+                              for unit, amount in reserves.items()}
+        unit = _text(values.get('first_currency'), 'first tranche currency')
+        amount = _number(values.get('first_amount'), 'first planned tranche')
+        if unit not in reserves or amount > Decimal(values['reserves'][unit]):
+            raise ValueError('the first tranche must fit its settlement reserve')
+        values.update(first_basket=_text(values.get('first_basket'), 'first scheduled basket'), first_amount=_normalized(amount))
     elif kind == 'POSITION':
         position = values.get('position') or {}
         if not isinstance(position, dict):
@@ -206,6 +219,11 @@ def _verify_fields(policy, refs):
         for key in ('purpose', 'constraints', 'effective_from'):
             if not any(inputs[key] in ref['quote'] for ref in refs):
                 raise Conflict('cite the confirmed wording for policy ' + key)
+    if policy['kind'] == 'TOPUP':
+        rows = [line for line in source.splitlines() if line.startswith('- 初始补仓参数 ')]
+        if len(rows) != 1 or json.loads(rows[0].removeprefix('- 初始补仓参数 ')) != {
+                k: inputs[k] for k in ('reserves', 'first_basket', 'first_amount', 'first_currency')}:
+            raise Conflict('bind the exact confirmed basket and currency reserves in the policy section')
     if policy['kind'] == 'MONTHLY' and not _basket_in(source, policy['inputs']):
         raise Conflict('basket budget and product weights need their actual confirmed wording')
     if policy.get('day_of_month') is not None:
@@ -339,6 +357,8 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
             raise Conflict('use the declared capital purpose from the effective basket mandate: ' + declared['inputs']['purpose'])
         declared_scope = declared_scopes(files, run['known_at']).get(subject)
         if declared_scope:
+            if declared_scope.get('ended'):
+                raise Conflict('this mandate ended in the effective policy')
             start = declared_scope['line_start']
             lines = files[declared_scope['file']].decode().splitlines()
             end = next((n for n, line in enumerate(lines[start:], start) if re.match(r'^#{1,2} ', line)), len(lines))
@@ -492,9 +512,53 @@ def _scheduled_policy(view, refs, files):
     return _declared_basket_purpose(_policy('MONTHLY', {**policy['inputs'], 'day_of_month': day}), [*refs, source], files)
 
 
+def explicit_mandates(files, at):
+    """Resolve typed reserve and retirement clauses from the node's own confirmed policy."""
+    lines = files.get(NAMES[0], b'').decode().splitlines()
+    for subject, decl in declared_scopes(files, at).items():
+        if not decl.get('ended') and decl['kind'] != 'TOPUP':
+            continue
+        start = decl['line_start']
+        refs = [{'file': NAMES[0], 'line_start': start, 'line_end': start, 'quote': lines[start-1]}]
+        terms = {}
+        for n, line in enumerate(lines[start:], start+1):
+            if line.startswith('## '):
+                break
+            prefix, _, content = line.partition(' ')
+            if prefix != '-' or not content:
+                continue
+            if decl.get('ended'):
+                terms['reason'] = content
+            else:
+                key, _, value = content.partition(' ')
+                if key == '初始补仓参数':
+                    terms.update(json.loads(value))
+                elif key in ('用途', '约束'):
+                    terms[{'用途': 'purpose', '约束': 'constraints'}[key]] = value
+                else:
+                    continue
+            refs.append({'file': NAMES[0], 'line_start': n, 'line_end': n, 'quote': line})
+            if decl.get('ended'):
+                break
+        if decl.get('ended'):
+            yield subject, decl['kind'], None, refs, _text(terms.get('reason'), 'confirmed retirement reason')
+        else:
+            policy = _policy('TOPUP', {**terms, 'effective_from': decl['effective_from']})
+            _verify_fields(policy, refs)
+            yield subject, 'TOPUP', policy, refs, None
+
+
 def persist_monthly_terms(db, run):
     files = _files(db)
     objects = Entities(db)
+    for subject, kind, policy, refs, reason in explicit_mandates(files, run['known_at']):
+        owner = objects.get('PROFILE', PREFIX + subject)
+        old = owner['payload'] if owner else {}
+        if old.get('refs') == refs and old.get('policy') == policy and old.get('ended_reason') == reason:
+            continue
+        _store(db, subject=subject, kind=kind, policy=policy, refs=refs, files=files,
+               expected_version=owner['version'] if owner else 0, run=run, active=policy is not None, ended_reason=reason)
+        _verify_unchanged(db, files, refs)
     for row in _owners(db):
         owner = objects.get('PROFILE', row['object_id'])
         view = owner['payload']
@@ -532,11 +596,11 @@ def declared_scopes(files, at):
     result = {}
     today = utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
     for index, line in enumerate(files.get(NAMES[0], b'').decode().splitlines(), 1):
-        match = re.fullmatch(r'## (\d{4}-\d{2}-\d{2}) (MONTHLY|POSITION|OPPORTUNITY) ([a-z0-9][a-z0-9-]*)', line)
+        match = re.fullmatch(r'## (\d{4}-\d{2}-\d{2}) (END )?(MONTHLY|POSITION|OPPORTUNITY|TOPUP) ([a-z0-9][a-z0-9-]*)', line)
         if match and match[1] <= today:
-            start, kind, subject = match.groups()
+            start, end, kind, subject = match.groups()
             if start >= result.get(subject, {}).get('effective_from', ''):
-                result[subject] = {'kind': kind, 'effective_from': start, 'file': NAMES[0], 'line_start': index}
+                result[subject] = {'kind': kind, 'effective_from': start, 'file': NAMES[0], 'line_start': index, **({'ended': True} if end else {})}
     return result
 
 
@@ -590,6 +654,15 @@ def inputs(db, release, *, at=None):
             else:
                 gaps[subject] = 'the original confirmed basis for ending this scope needs review'
     declarations = declared_scopes(files, at)
+    for subject, kind, policy, refs, reason in explicit_mandates(files, at):
+        capture.pop(subject, None)
+        gaps.pop(subject, None)
+        if reason:
+            current.pop(subject, None)
+            if subject not in ended:
+                ended.append(subject)
+        elif current.get(subject, {}).get('basis') != policy['basis']:
+            current[subject] = {**policy, 'source_clauses': refs}
     for subject, clause in declarations.items():
         policy = current.get(subject, {})
         if subject in ended or (policy.get('kind') == clause['kind']

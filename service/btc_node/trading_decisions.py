@@ -30,6 +30,7 @@ POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
     'MONTHLY': {'CONTINUE', 'DEFER', 'SKIP', 'UNRESOLVED'},
     'OPPORTUNITY': {'PARTICIPATE', 'WAIT', 'AVOID', 'UNRESOLVED'},
+    'TOPUP': {'WAIT', 'BUY', 'CANCEL', 'UNRESOLVED'},
     'POSITION': POSITION_ACTIONS | {'INCREASE', 'HEDGE', 'NO_POSITION', 'UNRESOLVED'},
 }
 OUTCOMES = {'SUPPORTED', 'PARTIAL', 'REFUTED', 'NOT_TRIGGERED', 'UNKNOWN'}
@@ -798,10 +799,8 @@ def _monthly_reason(policy, choice, rationale):
     group = '／'.join(policy['inputs']['weights'])
     action = {'DEFER': '月内暂缓', 'SKIP': '结束本月计划', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
     unit = policy['currency']
-    return (f"{choice['planned_date']} {group} 组{action}。建议 {choice['amount']} {unit}，"
-            f"定投基准 {policy['budget']} {unit}，次选 {choice['runner_up_amount']} {unit}。"
-            + ' '.join(dict.fromkeys((rationale, choice['opportunity_cost'],
-                                      choice['comparison_at_price']['switch_when']))))
+    deadline = '，复评期限 ' + choice['defer_until'] if choice.get('defer_until') else ''
+    return f"{choice['planned_date']} {group} 组{action}，建议 {choice['amount']} {unit}{deadline}。{rationale}"
 
 
 def _return_percent(value):
@@ -841,6 +840,9 @@ def _basket_comparison(raw, policy, judgement):
 
 def allocation_decision_text(payload):
     choice = payload['result']
+    if payload['policy']['kind'] == 'TOPUP':
+        from .trading_topup import summary
+        return summary(choice)
     if payload['policy']['kind'] == 'OPPORTUNITY' and payload.get('allocation_method') == ALLOCATION_METHOD:
         policy = payload['policy']
         action = {'WAIT': '等待', 'PARTICIPATE': '参与', 'AVOID': '回避', 'UNRESOLVED': '待复评'}[choice['decision']]
@@ -912,6 +914,34 @@ def planned_date(policy, at, previous=None):
     return contribution_schedule(policy, at, previous)['planned_date']
 
 
+def account_constraint(result, policy):
+    constraint = result.get('account_constraint')
+    if constraint is None:
+        return None
+    view = policy.get('account_view', {})
+    funds = view.get('planning_funds', {})
+    if (not isinstance(constraint, dict) or constraint.get('basis') != view.get('basis')
+            or not funds.get('complete')):
+        raise Conflict('bind the account exception to the reconciled whole-account snapshot')
+    kind = constraint.get('kind')
+    unit = policy['currency']
+    if kind == 'FUNDING':
+        eligible = funds['eligible'].get(unit)
+        if eligible is None or Decimal(eligible) >= Decimal(funds['monthly'][unit]):
+            raise ValueError('the reconciled wallets do not establish a shortfall for the scheduled currency')
+        facts = {'eligible': eligible, 'scheduled': funds['monthly'][unit], 'currency': unit}
+    elif kind == 'CONCENTRATION':
+        held = sum((Decimal(view['holdings'].get(a, {}).get('last_web_value_usd', '0'))
+                    for a in policy['inputs']['weights']), Decimal(0))
+        if held <= 0 or not funds.get('total_usd') or Decimal(funds['total_usd']) <= 0:
+            raise ValueError('a concentration exception requires measured holdings and total assets')
+        facts = {'basket_usd': _amount_text(held), 'total_usd': funds['total_usd']}
+    else:
+        raise ValueError('select the observed funding or concentration constraint')
+    return {'kind': kind, 'basis': view['basis'], **facts,
+            'reason': _text(constraint.get('reason'), 'how this exposure or cash constraint changes the contribution')}
+
+
 def scheduled_contribution(database, result, judgement, policy, selected, run, previous):
     schedule = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])
     target = schedule['planned_date']
@@ -932,12 +962,16 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
             judgement['deferred_from'] = origin
     if target < utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() and choice != 'DEFER':
         judgement['settled_deferral'] = True
+    constraint = account_constraint(result, policy)
+    if constraint:
+        judgement['account_constraint'] = constraint
     if choice == 'UNRESOLVED':
         if result.get('amount') is not None:
             raise ValueError('an unresolved major risk has no selected contribution')
         risk = _text(result.get('material_risk'), 'which material risk could reverse the scheduled allocation')
-        judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
-                                                states={'IMPAIRED', 'OPEN_RISK'})
+        if not constraint:
+            judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
+                                                    states={'IMPAIRED', 'OPEN_RISK'})
         reason = _text(result.get('reason'), 'why the outstanding risk could change the scheduled amount')
         judgement.update(amount=None, material_risk=risk, reason=f"{target} {group} 组基准 {budget} {unit}，本期金额待复评。"
                          + ' '.join(dict.fromkeys((risk, reason, judgement['gap'], judgement['opportunity_cost']))))
@@ -971,17 +1005,22 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
                 or (schedule.get('deferred_until') and end > utc(schedule['deferred_until']))):
             raise ValueError('use an outstanding review within the original in-month deferral window')
         judgement['defer_until'] = result['defer_until']
-    primary, *supporting = monthly_price_bases(selected, result)
-    judgement['price_basis'] = primary
-    if supporting:
-        judgement['supporting_price_bases'] = supporting
+    if not constraint or result.get('price_basis'):
+        primary, *supporting = monthly_price_bases(selected, result)
+        judgement['price_basis'] = primary
+        if supporting:
+            judgement['supporting_price_bases'] = supporting
     comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
     anchor = result['comparison_at_price'].get('ranking_basis')
-    judgement['case_basis'] = _decision_case(selected, anchor, policy, states={'IMPAIRED'})
-    comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
+    if constraint:
+        comparison['ranking_basis'] = {'source': 'account', 'quote': constraint['reason']}
+    else:
+        judgement['case_basis'] = _decision_case(selected, anchor, policy, states={'IMPAIRED'})
+        comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
     judgement['comparison_at_price'] = comparison
     rationale = _text(result.get('reason'), 'why the evidenced impairment warrants this departure from the '
                       'standing contribution despite the strongest case for investing; use scenarios to test the cost')
+    judgement['report_selected_amount'] = True
     judgement['reason'] = _monthly_reason(policy, judgement, rationale)
 
 
@@ -1177,7 +1216,7 @@ def monthly_holding_risks(inputs, policy):
 
 
 def applies_to_monthly_risk(condition, risks):
-    if condition.get('review_of') == 'policy_date':
+    if condition.get('review_of') in {'policy_date', 'account'}:
         return True
     valuation = risks.get(condition.get('review_of'))
     return bool(valuation and ('market_condition' not in condition
@@ -1213,6 +1252,8 @@ def monthly_review_conditions(result, policy, risks, target, at):
             if day.isoformat() != target or market_id is not None:
                 raise ValueError('a policy_date review belongs on its scheduled local date')
             criterion = f'在计划日 {target} 复核本组定投金额。'
+        elif scope == 'account' and result.get('account_constraint') and not market_id:
+            criterion = f'依据主账户的资金与已有敞口复核 {target} 本组定投金额。'
         elif isinstance(scope, str) and scope in risks:
             public = risks[scope]
             if market_id is None:
@@ -1543,9 +1584,14 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         previous = current_decision(database, subject)
         target = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])['planned_date']
         result = {**result, 'conditions': monthly_review_conditions(result, policy, risks, target, run['known_at'])}
+    elif kind == 'TOPUP':
+        for basket in policy['baskets'].values():
+            selected.update(basket_valuations(inputs, {'inputs': basket}))
+        if 'conditions' not in result:
+            result = {**result, 'conditions': []}
     elif kind in ('OPPORTUNITY', 'POSITION'):
         result = {**result, 'conditions': overlay_review_conditions(result, policy, selected, subject)}
-    if not standing and kind in {'MONTHLY', 'OPPORTUNITY'} and not covers_spot_policy(
+    if not standing and not (kind == 'MONTHLY' and result.get('account_constraint')) and kind in {'MONTHLY', 'OPPORTUNITY'} and not covers_spot_policy(
             subject, policy, selected, choice=choice):
         raise ValueError('cover the products and cite a supported price comparison when ranking monthly capital or adding exposure')
     if kind not in CHOICES or choice not in CHOICES[kind]:
@@ -1558,7 +1604,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     judgement = {'decision': choice,
                  'risk': _text(result.get('risk'), 'principal risk'),
                  'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
-                 **_horizon(result, run, personal=True, allow_empty=kind == 'MONTHLY' or choice in {'UNRESOLVED', 'NO_POSITION'})}
+                 **_horizon(result, run, personal=True, allow_empty=kind in {'MONTHLY', 'TOPUP'} or choice in {'UNRESOLVED', 'NO_POSITION'})}
     ranked_short = kind == 'POSITION' and subject == POSITION_SUBJECT and choice in SHORT_DIRECTIONS
     if not (ranked_monthly or ranked_short):
         judgement['reason'] = _text(result.get('reason'), 'decisive reason')
@@ -1600,6 +1646,10 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                 applied_policy['asset'] = fields.get('asset') or 'BTC'
     if kind == 'OPPORTUNITY' and 'limit' in policy.get('inputs', {}):
         applied_policy['limit'] = policy['inputs']['limit']
+    if kind == 'TOPUP':
+        from . import trading_topup
+        trading_topup.assess(database, policy, result, judgement, selected, binding(public),
+                             current_decision(database, subject), run['known_at'])
     if kind == 'POSITION':
         _position(database, judgement, applied_policy, policy, result, subject=subject, market_inputs=selected, at=run['known_at'])
         if subject != POSITION_SUBJECT and result.get('value_zone') is not None:
@@ -1620,6 +1670,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
             raise ValueError('the current account snapshot does not support the stated holding or weight for ' + unsupported)
         account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': trading_accounts.BASIS_REVISION,
                                            'snapshot': account_view['snapshot'], 'assessment': assessment,
+                                           **({'planning_funds': account_view['planning_funds']} if kind == 'TOPUP' else {}),
                                            'holdings': {a: account_view['holdings'][a] for a in account_view['assets']}}}
     in_position = judgement.get('conditional_actions', {}).get('PRESENT')
     evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')

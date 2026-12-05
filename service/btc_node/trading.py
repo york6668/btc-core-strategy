@@ -16,7 +16,7 @@ from .entities import Entities
 
 MARKET = 'allocation'
 SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'trading_decisions.py',
-                   'trading_delivery.py', 'trading_policy.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
+                   'trading_delivery.py', 'trading_policy.py', 'trading_topup.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
@@ -354,9 +354,17 @@ def policies(db, release, *, account_ref=None, at=None):
     if requests:
         status['state'] = 'PARTIAL' if scope else 'CONFIRMED_POLICY_REQUIRES_RECHECK'
         status['policy_document'] = trading_policy.NAMES[0]
+    baskets = {s: {k: p['inputs'][k] for k in ('weights', 'budget', 'currency')}
+               for s, p in scope.items() if p['kind'] == 'MONTHLY'}
+    for p in scope.values():
+        if p['kind'] == 'TOPUP':
+            p['baskets'] = baskets
     if account_ref:
         payload = trading_accounts.snapshot(db, account_ref)
+        funds = trading_accounts.planning_funds(payload, baskets)
         for subject, policy in scope.items():
+            if policy['kind'] in ('TOPUP', 'MONTHLY'):
+                policy['planning_funds'] = funds
             view = trading_accounts.member_view(payload, account_ref, subject, policy)
             if view:
                 policy['account_view'] = view
@@ -435,6 +443,8 @@ def personal_context(db, run, release):
     scope, status = allocation_scope(scope, status)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     for subject, policy in scope.items():
+        if policy['kind'] == 'TOPUP' and records[subject]:
+            policy['prior_topup'] = records[subject]['payload']['result'].get('topup')
         if policy['kind'] == 'MONTHLY':
             schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject], run_ref=run['ref'])
             policy.update(schedule)
@@ -519,7 +529,10 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         if result['decision'] not in {'NO_POSITION', 'UNRESOLVED'} and 'current_price' not in (result.get('unit_assessment') or {}):
             return {**state, 'status': 'NEEDS_REVIEW', 'unit_contract_assessment_required': True}
     if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
-        if not {'runner_up_amount', 'price_basis', 'comparison_at_price'} <= result.keys():
+        required = {'runner_up_amount', 'comparison_at_price'}
+        if not result.get('account_constraint'):
+            required.add('price_basis')
+        if not required <= result.keys():
             return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
         if 'holding_period' not in (result['comparison_at_price'] or {}):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_investment_holding_period': True}
@@ -527,6 +540,9 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             return {**state, 'status': 'NEEDS_REVIEW', 'review_basis_for_selected_amount': True}
         if result['decision'] == 'SKIP' and not result.get('month_close_reason'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
+    watch = (result.get('topup') or {}).get('watch')
+    if watch and not frozen_display and millis(watch['valid_through']) <= millis(run['known_at']):
+        return {**state, 'status': 'NEEDS_REVIEW', 'expired_basket_entry': True}
     before = payload['market_inputs']
     live_conditions = any(key.startswith('valuation/') and value.get('conditions') for key, value in before.items())
     spot = policy['kind'] in {'MONTHLY', 'OPPORTUNITY'}
@@ -565,7 +581,7 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
                     or valuation.get('holding_case', {}).get('state') != anchor['state']):
                 return {**state, 'status': 'NEEDS_REVIEW', 'reassess_holding_case': anchor['source']}
     standing = policy['kind'] == 'MONTHLY' and choice == 'CONTINUE' and result.get('amount') == policy['budget']
-    if spot and not standing and not frozen_display and not decisions.covers_spot_policy(subject, policy, selected, choice=choice):
+    if spot and not standing and not result.get('account_constraint') and not frozen_display and not decisions.covers_spot_policy(subject, policy, selected, choice=choice):
         return {**state, 'status': 'NEEDS_REVIEW', 'missing_valuation_binding': True}
     if not frozen_display and policy['kind'] == 'MONTHLY' and choice == 'UNRESOLVED' and state.get('market_changed'):
         weights = set(policy.get('inputs', {}).get('weights', {}))
@@ -577,12 +593,14 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if (not frozen_display and policy['kind'] == 'MONTHLY' and rate and 'rate_expectation' not in before
             and set(policy.get('inputs', {}).get('weights', ())).intersection(rate['assets'])):
         return {**state, 'status': 'NEEDS_REVIEW', 'new_market_input': 'rate_expectation'}
-    if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
+    if not frozen_display and result.get('material_risk') and not result.get('account_constraint') and result['decision'] != 'UNRESOLVED':
         try:
             decisions.monthly_price_bases(selected, payload['result'])
         except ValueError as error:
             return {**state, 'status': 'NEEDS_REVIEW', 'changed_price_basis': str(error)}
     if selected != before:
+        if policy['kind'] == 'TOPUP':
+            return {**state, 'status': 'NEEDS_REVIEW', 'review_basket_entry': True}
         basis = fingerprint(encode(selected))
         if subject == trading_policy.POSITION_SUBJECT:
             return {**state, 'status': 'NEEDS_REVIEW', 'reprice_hedge': True}
@@ -670,9 +688,17 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             input_reviews[subject] = state['input_review']
         records[subject] = record
     for subject, proposal in submitted.items():
+        if scope[subject]['kind'] == 'TOPUP':
+            proposal = {'notification': {'reason': '整组低点补仓安排已更新。'}, **proposal}
         if previous and subject not in prior_refs and scope[subject]['kind'] == 'MONTHLY':
             proposal = {'notification': {'reason': '本期新增一组已确认的月度配置。'}, **proposal}
         records[subject] = adopt_personal(db, run, frozen, scope, **proposal)
+    for subject, record in records.items():
+        if record['payload']['policy']['kind'] == 'TOPUP':
+            watch = record['payload']['result']['topup'].get('watch')
+            if watch and not any(edge['subject'] == subject and edge['depends_on'] == watch['basket']
+                                 for edge in interactions):
+                raise ValueError('link the whole-basket tranche to its selected scheduled basket')
     scenario_effects = [primary, *alternatives, *(link['reason'] for link in interactions)]
     for overlay in compensation.values():
         scenario_effects.extend((overlay['primary'], *overlay['alternatives']))
@@ -986,6 +1012,10 @@ def register_notification(db, record, notification, *, condition_review=None, tr
             if change is not None:
                 raise
         base = delivery.report_base(db, target) if target else None
+        if record['payload'].get('policy', {}).get('kind') == 'TOPUP' and change is None:
+            terms = trading_portfolio._choice(record)
+            trigger_ref = trigger_ref or identity((base or {}).get('report_id'), subject,
+                                                  {k: terms.get(k) for k in ('decision', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')})
         if change is not None:
             if condition_review is not None:
                 key = delivery._obligation_id({'subject': subject, 'kind': 'UPDATE', 'trigger_ref': trigger_ref,
@@ -1010,8 +1040,10 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                     position_changed = (subject == trading_policy.POSITION_SUBJECT and
                                         binance_ledger.position_effect(prior['payload']['policy']) !=
                                         binance_ledger.position_effect(record['payload']['policy']))
-                    if not position_changed and all(before.get(k) == after.get(k) for k in (
-                            'decision', 'amount', 'currency', 'conditional_actions')):
+                    compared = ('decision', 'amount', 'currency', 'conditional_actions')
+                    if record['payload']['policy']['kind'] == 'TOPUP':
+                        compared = ('decision', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
+                    if not position_changed and all(before.get(k) == after.get(k) for k in compared):
                         return 'ASSESSMENT_ONLY'
     elif change is not None:
         raise ValueError('a decision comparison is for an ordinary intraday update')
@@ -1102,6 +1134,14 @@ def report_allocation(records, status, base, edits):
         terms[subject] = {key: choice[key] for key in
                           ('decision', 'amount', 'month', 'planned_date', 'defer_until', 'runner_up_amount', 'price_basis', 'supporting_price_bases') if key in choice}
         terms[subject].update({key: policy[key] for key in ('kind', 'budget', 'currency') if key in policy})
+        if choice.get('report_selected_amount'):
+            terms[subject]['report_selected_amount'] = True
+        if policy['kind'] == 'TOPUP':
+            plan = choice['topup']
+            terms[subject].update(reserves=plan['reserves'], remaining=plan['remaining'])
+            if choice['decision'] == 'BUY':
+                terms[subject].update(currency=plan['currency'], basket=plan['watch']['basket'],
+                                      tranche_id=plan['watch']['id'], weights=plan['weights'])
         if policy['kind'] == 'MONTHLY':
             unit = policy['currency']
             period = cash.setdefault(choice['month'], {})
@@ -1183,6 +1223,8 @@ def report_basis(db, run, market, records, selected, portfolio=None, *, public_s
             review = (portfolio or {}).get('member_reviews', {}).get(subject, {}).get('input_review')
             if review:
                 basis['allocation.' + subject]['input_review'] = review
+        if record['payload']['policy']['kind'] == 'TOPUP':
+            basis['allocation.' + subject] = trading_portfolio._choice(record)
     for subject, comparison in (portfolio or {}).get('compensation', {}).items():
         path = 'allocation.' + subject
         basis[path] = [basis.get(path), comparison]

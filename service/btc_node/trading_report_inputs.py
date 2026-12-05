@@ -30,6 +30,12 @@ def allocation_changes(base, edits, terms, basis, records, portfolio, *, correct
     for subject, record in records.items():
         paragraph = allocation_decision_text(record['payload'])
         if paragraph is not None:
+            if record['payload']['policy']['kind'] == 'TOPUP':
+                from .trading_topup import reserve_text
+                plan = record['payload']['result']['topup']
+                if (base or {}).get('allocation_terms', {}).get(subject, {}).get('reserves') != plan['reserves']:
+                    funds = record['payload'].get('account_basis', {}).get('planning_funds')
+                    paragraph = reserve_text(plan, funds) + paragraph
             if subject in edits or prior_copy.get(subject) != paragraph:
                 output[subject] = paragraph
             edits.pop(subject, None)
@@ -209,6 +215,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
     allocation['scenarios'] = _fields(plan, ('primary', 'alternatives'))
     allocation['interactions'] = plan.get('interactions', [])
     allocation['compensation'] = plan.get('compensation', {})
+    allocation['ended_members'] = plan.get('policy_status', {}).get('ended', [])
     unavailable = set(plan.get('unavailable_members', {})) | (records.keys() - plan['decisions'].keys())
     for subject, ref in plan['decisions'].items():
         record = records.get(subject)
@@ -223,6 +230,8 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             member['planned_weights_pct'] = policy['weights']
         member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'case_basis', 'risk', 'runner_up_amount',
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
+        if policy['kind'] == 'TOPUP':
+            member.update(reserves=choice['topup']['reserves'], remaining=choice['topup']['remaining'])
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
         if payload.get('account_basis'):
             member['account_assessment'] = payload['account_basis']['assessment']
