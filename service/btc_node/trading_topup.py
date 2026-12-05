@@ -1,8 +1,10 @@
 """Carry the whole-basket reserve and its conditional recommendations across policy dates."""
+import re
 from decimal import Decimal
 
 from .codec import Conflict, millis
 from . import trading_decisions as decisions
+from .trading_report import sentences
 
 
 def amounts(values, units):
@@ -30,6 +32,71 @@ def holding_discipline(raw, view, selected):
             raise ValueError('support a reduction with an observed holding quantity and a frozen asset valuation')
         result['reductions'][asset] = decisions._amount_text(amount)
     return result
+
+
+def quotes_price(quote, price, currency=None):
+    number = r'(?<![\d.])(\d+(?:,\d{3})*(?:\.\d+)?)(?![\d.])'
+    if currency:
+        unit = {'USD': r'USD(?![A-Z])|美元|US\$', 'HKD': r'HKD(?![A-Z])|港元|港币|HK\$'}.get(currency, re.escape(currency) + '(?![A-Z])')
+        values = re.findall(number + r'\s*(?:' + unit + ')', quote, re.I)
+        values.extend(re.findall(r'(?:' + unit + r')\s*' + number, quote, re.I))
+    else:
+        values = re.findall(number, quote)
+    return any(Decimal(value.replace(',', '')) == price for value in values)
+
+
+def entry_terms(db, raw, valuations, basket, at):
+    if not isinstance(raw, dict) or raw.get('measure') not in ('PRODUCT_PRICE', 'ECONOMIC_VALUE'):
+        raise ValueError('define the basket entry using an actual product price or a test of its economic value')
+    is_price = raw['measure'] == 'PRODUCT_PRICE'
+    keys = {'measure', 'asset', 'source', 'quote', 'criterion'} | ({'currency', 'ceiling'} if is_price else set())
+    if set(raw) != keys:
+        raise ValueError('identify the decisive asset, frozen valuation and observable entry criterion')
+    anchor = decisions._ranking_basis(db, valuations, {k: raw[k] for k in ('source', 'quote')}, at)
+    valuation = valuations[anchor['source']]
+    asset = raw['asset']
+    if (asset not in basket['weights'] or asset not in valuation['assets'] or not valuation.get('reference')
+            or anchor['quote'] not in (valuation.get('assessment'), valuation.get('price_implication'))):
+        raise ValueError('ground the entry in the selected product and its full independent price or value assessment')
+    terms = {**anchor, 'asset': asset, 'measure': raw['measure'],
+             'criterion': decisions._text(raw['criterion'], 'what observable change makes buying preferable to waiting')}
+    case = valuation.get('holding_case') or {}
+    passages = [valuation.get('assessment'), valuation.get('price_implication'), case.get('transmission'), case.get('countercase'),
+                *(item.get('criterion') for item in valuation.get('conditions', {}).values())]
+    if not any(terms['criterion'] == p or terms['criterion'] in sentences(p) for p in passages if p):
+        raise ValueError('select the observable product criterion from its frozen assessment, price implication, holding case or condition')
+    if is_price:
+        unit = decisions._text(raw['currency'], 'price currency per unit of the named product')
+        ceiling = decisions._decimal(raw['ceiling'], 'maximum price per unit of the named product')
+        if not re.fullmatch('[A-Z][A-Z0-9]{1,9}', unit) or ceiling <= 0 or not quotes_price(anchor['quote'], ceiling, unit):
+            raise ValueError('support the per-product price ceiling with the frozen valuation, in its actual quote currency')
+        terms.update(currency=unit, ceiling=decisions._amount_text(ceiling))
+    return terms
+
+
+def entry_observation(db, observation, terms, entry, known_at, at):
+    if not isinstance(observation, dict):
+        raise ValueError('an actionable entry needs the original new observation for the planned product')
+    priced = entry['measure'] == 'PRODUCT_PRICE'
+    keys = {'source', 'quote', 'asset'} | ({'price', 'currency'} if priced else set())
+    if set(observation) != keys or observation['asset'] != entry['asset']:
+        raise ValueError('identify the actual observation for the previously selected asset')
+    source = observation['source']
+    if (not isinstance(source, dict) or source.get('type') not in ('BLOB', 'OBSERVATION')
+            or source not in terms['evidence']):
+        raise Conflict('use an original observation bound to the current product valuation')
+    quote = decisions._text(observation['quote'], 'original observed price or economic fact')
+    timing = decisions._quoted_observation(db, source, quote, with_time=True)
+    if not timing or not millis(known_at) < timing['observed_ms'] <= timing.get('known_ms', millis(at)) <= millis(at):
+        raise Conflict('use an actual dated product observation after this entry was established')
+    proof = {**observation, 'quote': quote, **timing}
+    if priced:
+        price = decisions._decimal(observation['price'], 'observed buy-side product price')
+        if (observation['currency'] != entry['currency'] or not 0 < price <= Decimal(entry['ceiling'])
+                or not quotes_price(quote, price)):
+            raise Conflict('use an observed executable price in the same product unit inside the registered entry')
+        proof['price'] = decisions._amount_text(price)
+    return proof
 
 
 def assess(db, policy, proposal, judgement, selected, market, previous, at):
@@ -61,21 +128,31 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
     remaining = {u: limits[u] - used[u] for u in limits}
     if not unverified and any(remaining[u] > Decimal(funds['after_monthly'][u]) for u in limits):
         raise Conflict('resize the unassigned reserve to fit the reconciled funds after the scheduled contributions')
-    watch = plan.get('watch', old_watch if choice != 'CANCEL' else None)
+    registered = bool(old_watch and isinstance(old_watch.get('entry'), dict))
+    watch = plan.get('watch', old_watch if registered and choice != 'CANCEL' else None)
+    state = plan.get('entry_state', None if registered or choice == 'BUY' else 'UNOBSERVED')
+    if state not in ('OPEN', 'UNOBSERVED', 'READY', 'INVALIDATED') or (state == 'READY') != (choice == 'BUY'):
+        raise ValueError('give the actual entry outcome; a ready and fundable basket calls for its adopted amount')
+    if state == 'INVALIDATED' and old_watch and watch == old_watch:
+        raise Conflict('withdraw or replace the invalidated entry')
     if choice == 'CANCEL' and watch is not None:
         raise ValueError('withdraw the superseded basket watch')
     basket = None
     if watch is not None:
         if not isinstance(watch, dict) or set(watch) != {'id', 'basket', 'amount', 'entry', 'cancel_when', 'valid_through'}:
             raise ValueError('watch needs id, basket, amount, entry, cancel_when and valid_through')
-        watch = {k: decisions._text(v, 'watch ' + k) for k, v in watch.items() if k != 'amount'} | {
-            'amount': decisions._amount_text(decisions._decimal(watch['amount'], 'planned tranche'))}
+        watch = {**watch, **{k: decisions._text(watch[k], 'watch ' + k) for k in ('id', 'basket', 'cancel_when', 'valid_through')},
+                 'amount': decisions._amount_text(decisions._decimal(watch['amount'], 'planned tranche'))}
         basket = policy['baskets'].get(watch['basket'])
         if not basket or basket['currency'] not in limits or Decimal(watch['amount']) <= 0:
             raise ValueError('select a confirmed whole basket and a positive tranche in its settlement currency')
         unit = basket['currency']
         terms = {k: v for k, v in selected.items() if k.startswith('valuation/')
                  and set(v.get('assets', ())).intersection(basket['weights'])}
+        if registered and watch == old_watch and (basket['weights'] != prior['weights'] or unit != prior['currency']):
+            raise Conflict('replace the prior watch after a change of constituents, weights or settlement currency')
+        if not registered or watch['entry'] != old_watch['entry'] or watch['basket'] != old_watch['basket']:
+            watch['entry'] = entry_terms(db, watch['entry'], terms, basket, at)
         covered = {a for v in terms.values() for a in v['assets']}
         if not set(basket['weights']) <= covered:
             raise ValueError('review all original-weight constituents of the selected basket')
@@ -92,12 +169,17 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
             if old_watch != watch or prior_result.get('decision') not in ('WAIT', 'BUY', 'UNRESOLVED'):
                 raise Conflict('buy only on the previously adopted basket entry and size')
             trigger = decisions._ranking_basis(db, terms, plan.get('trigger'), at)
+            if not registered or trigger['source'] != watch['entry']['source']:
+                raise Conflict('resolve the original product valuation and entry, including its holding thesis')
             price = terms[trigger['source']]
-            if (not price.get('reference') or trigger['quote'] not in price.get('price_implication', '')
+            observed = entry_observation(db, plan.get('observation'), price, watch['entry'], prior['entry_recorded_at'], at)
+            holding = price.get('holding_case') or {}
+            if (not price.get('reference') or trigger['quote'] != price.get('price_implication')
+                    or holding.get('state') not in ('INTACT', 'OPEN_RISK') or not holding.get('observation')
                     or not all(v.get('reference') for v in terms.values())
                     or (not repeated and previous['payload']['market'] == market)):
                 raise Conflict('recheck the current executable basket and bind the newly observed entry evidence')
-            judgement['trigger'] = {**trigger, 'assessment': decisions._text(
+            judgement['trigger'] = {**trigger, 'observation': observed, 'assessment': decisions._text(
                 plan.get('trigger_reason'), 'how the observed entry still applies now, with invalidation and funding rechecked')}
             if not repeated:
                 issued[watch['id']] = {**{k: watch[k] for k in ('basket', 'amount', 'entry', 'valid_through')},
@@ -105,7 +187,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
                 remaining[unit] -= Decimal(watch['amount'])
     elif choice == 'BUY':
         raise ValueError('an actionable top-up needs the prior watch')
-    if not prior and choice == 'WAIT' and (not watch or watch['basket'] != mandate['first_basket']
+    if not prior and choice == 'WAIT' and watch and (watch['basket'] != mandate['first_basket']
             or watch['amount'] != mandate['first_amount'] or basket['currency'] != mandate['first_currency']):
         raise Conflict('establish the confirmed first tranche before changing the initial plan')
     if old_watch and watch != old_watch:
@@ -113,7 +195,9 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
                                                        'why this watch was revised or withdrawn')
     result = {'reserves': {u: decisions._amount_text(v) for u, v in limits.items()},
               'issued': issued, 'remaining': {u: decisions._amount_text(v) for u, v in remaining.items()},
-              'watch': watch, 'funding_verified': not unverified}
+              'watch': watch, 'entry_state': state, 'funding_verified': not unverified}
+    if watch:
+        result['entry_recorded_at'] = prior['entry_recorded_at'] if registered and old_watch == watch else at
     if funds.get('complete'):
         result['balance_after_unassigned_reserve'] = {
             u: decisions._amount_text(Decimal(balance) - Decimal(funds['monthly'][u]) - remaining[u])
@@ -139,7 +223,8 @@ def topup_action(choice):
     if choice['decision'] == 'BUY':
         group = '／'.join(plan['weights'])
         unit = plan['currency']
-        return f"建议{group}组按原配比补 {choice['amount']} {unit}，该币种补仓额度剩余 {plan['remaining'][unit]} {unit}。"
+        available = '、'.join(f'{amount} {currency}' for currency, amount in plan['remaining'].items())
+        return f"建议{group}组按原配比补 {choice['amount']} {unit}，补仓额度剩余 {available}。"
     if choice['decision'] == 'CANCEL':
         return '撤销上次整组补仓计划。' + choice['reason']
     if choice['decision'] == 'UNRESOLVED':

@@ -150,8 +150,7 @@ def check_allocation_amounts(item, text, terms):
         keys = ('amount', 'budget', 'runner_up_amount') if terms.get('kind') == 'MONTHLY' and not terms.get('report_selected_amount') else ('amount',)
         required = [(terms.get('currency'), terms[key]) for key in keys if key in terms]
     if terms.get('kind') == 'TOPUP' and terms.get('decision') == 'BUY':
-        currency = terms['currency']
-        required.append((currency, terms['remaining'][currency]))
+        required.extend(terms['remaining'].items())
         if not all(re.search(r'(?<![A-Za-z0-9])' + re.escape(asset) + r'(?![A-Za-z0-9])', text, re.IGNORECASE)
                    for asset in terms['weights']):
             raise Conflict('show the adopted whole basket for the top-up')

@@ -304,6 +304,8 @@ def assessment_gap(payload):
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
+    if payload['policy']['kind'] == 'TOPUP' and 'entry_state' not in result.get('topup', {}):
+        return 'reassess_basket_entry_from_product_value'
     if account_premise(result, measured=bool(payload.get('account_basis')),
                        allow_position_scope=payload.get('policy', {}).get('review_focus') == SHORT_REVIEW):
         return 'execution_premise_to_retire'
@@ -1070,8 +1072,9 @@ def _value_zone(zone):
             'basis': _text(zone.get('basis'), 'value zone evidence basis')}
 
 
-def _quoted_observation(database, source, quote, *, valuation=False):
+def _quoted_observation(database, source, quote, *, valuation=False, with_time=False):
     """Bind the economic datum used by the author to the original frozen observation."""
+    timing = None
     if source['type'] == 'ENTITY':
         if valuation and source['object_id'].startswith('trading/forecast/'):
             raise ValueError('use the asset economic observation as the primary valuation reference')
@@ -1080,16 +1083,18 @@ def _quoted_observation(database, source, quote, *, valuation=False):
             raise ValueError('use the exact public research or observation for the valuation')
         value = record['payload']
     elif source['type'] == 'OBSERVATION':
-        row = database.one('SELECT digest FROM observations WHERE product=%s AND series=%s '
+        row = database.one('SELECT digest,observed_ms,known_ms FROM observations WHERE product=%s AND series=%s '
                            'AND item_key=%s AND observation_key=%s',
                            tuple(source[k] for k in ('product', 'series', 'item_key', 'observation_key')))
         if not row:
             raise ValueError('the cited valuation observation is unavailable')
         value = database.value(row['digest'])
+        if with_time:
+            timing = {k: row[k] for k in ('observed_ms', 'known_ms')}
     elif 'sample' in source:
         from .trading_theses import packet_observation
         meta = database.metadata('trading.public.' + source['digest'].removeprefix('sha256:'))
-        _, value, _ = packet_observation(database, source, meta)
+        _, value, timing = packet_observation(database, source, meta)
     else:
         value = database.value(source['digest'].removeprefix('sha256:'))
     if isinstance(value, dict) and 'content' in value:
@@ -1097,10 +1102,13 @@ def _quoted_observation(database, source, quote, *, valuation=False):
         host = urlsplit(value.get('url', '')).hostname or ''
         if valuation and (host == 'polymarket.com' or host.endswith('.polymarket.com')):
             raise ValueError('use the asset economic observation as the primary valuation reference')
+        if with_time and value.get('observed_at'):
+            timing = {'observed_ms': millis(value['observed_at'])}
         value = value['content']
     original = value if isinstance(value, str) else encode(value).decode('utf-8')
     if quote not in original:
         raise ValueError('the quoted observation must occur in its frozen original')
+    return timing if with_time else None
 
 
 def _valuation(database, name, terms, condition_ids, evidence):
