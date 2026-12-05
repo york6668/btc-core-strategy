@@ -239,8 +239,8 @@ TRADING_FIELDS = {
     'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT}, PERSONAL_DECISION_FIELDS[1]),
     'portfolio_decision': (
         {'expected_version': VERSION, 'market': OBJECT,
-         'conclusion': {**TEXT, 'description': 'Current joint choice, need for action and decisive change condition, shown first.'},
-         'primary': {**TEXT, 'description': 'Reader-facing rationale shown immediately after the choice: joint risk across confirmed holdings, scheduled contributions, extra opportunities and separate currency reserves, and why it is acceptable or must change.'},
+         'conclusion': {**TEXT, 'description': 'Reader-facing joint choice and decisive economic rationale. With a basket reserve this paragraph is the complete headline. Keep its entry levels and review schedule in the internal watch.'},
+         'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, contributions and currency reserves. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
          'alternatives': STRINGS,
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(

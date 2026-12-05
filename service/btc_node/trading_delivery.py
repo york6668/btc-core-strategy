@@ -203,6 +203,16 @@ def _edition_correction(db, base, portfolio, market):
         return {'report_id': base['report_id'], 'subjects': affected, 'policy_scope': True,
                 'joint_conclusion': joint_error, 'reason': reason,
                 **({'unconfirmed_spot': sorted(unconfirmed)} if unconfirmed else {})}
+    # An earlier edition appended the full internal scenario to the reader's adopted conclusion.
+    # Check the actual delivered source and its recorded presentation before requesting a correction.
+    topups = [s for s, term in base.get('allocation_terms', {}).items() if term.get('kind') == 'TOPUP' and s in visible]
+    if topups and joint_ref and joint_ref in base.get('decisions', ()) and conclusion.get('reason'):
+        original = objects.get('PLAN', joint_ref['object_id'], version=joint_ref['version'])
+        if (original and trading_decisions.binding(original) == joint_ref
+                and original['payload']['primary'] == conclusion['reason']
+                and conclusion['reason'] not in conclusion['text']):
+            return {'report_id': base['report_id'], 'subjects': topups, 'policy_scope': True, 'joint_conclusion': True,
+                    'reason': '上份实收将用于复评整组补仓的内部情景附在了首屏。请按正式组合结论交付当前安排。'}
     return missing_monthly_comparison(db, base, portfolio, market)
 
 

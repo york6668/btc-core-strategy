@@ -1394,8 +1394,10 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     if explanation:
         document['position_explanation'] = explanation
     if support is None and portfolio and portfolio['payload'].get('conclusion'):
-        document['portfolio_conclusion'] = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion'],
-                                            'placement': 'lead', 'reason': portfolio['payload']['primary']}
+        headline = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion'], 'placement': 'lead'}
+        if not any(item.get('kind') == 'TOPUP' for item in terms.values()):
+            headline['reason'] = portfolio['payload']['primary']
+        document['portfolio_conclusion'] = headline
         body = trading_report.render(document)
     measured = (set(base.get('account_assessed_members', ())) if support else
                 {s for s, r in records.items() if r['payload'].get('account_basis')})

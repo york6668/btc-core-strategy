@@ -80,7 +80,7 @@
 
    一次提交 `trading.portfolio_decision {expected_version,market,conclusion,primary,alternatives,interactions,compensation,decisions,reuse,member_reviews}`。版本取 personal.portfolio.version，初次为 0。每个新增成员给 subject、expected_version、policy_basis、market_refs、result、evidence；市场引用选实际依赖的冻结字段，result 提供 risk、opportunity_cost、valid_until 与可观察的 conditions。interactions 中用 {subject,depends_on,reason} 将独立现货机会连到确实影响其取舍的月度组。组合只提交月度组与独立现货机会。compensation 对每项独立现货机会给 {primary,alternatives}，说明追加与等待的组合影响。替代路径顺序与冻结市场一致。保留现金和共同风险各计一次。
 
-   组合作者先区分本轮已核存量、各组政策日新增、额外机会和按币种留存。用 primary 和 alternatives 比较这些选择叠加后的净影响：哪里重复承担同一驱动，哪些成分有独立依据，按本组用途保留资金会放弃什么。按各自币种和月份核算，缺账户或估值覆盖时明确结论适用的资金与敞口。正式首屏先展示 conclusion 里的当前选择、相对上次实收的变化及改判条件，紧接着展示同一组合 primary 中选择这一方案的经济理由。把确立的共同风险、独立补偿、敞口覆盖和愿意承受的代价写在 primary，按对当前安排的影响取舍。金额、计划日和留存归各组及现金段。独立对冲作者决定现有仓位的保护方向。
+   组合作者先区分本轮已核存量、各组政策日新增、额外机会和按币种留存。用 primary 和 alternatives 比较这些选择叠加后的净影响：哪里重复承担同一驱动，哪些成分有独立依据，按本组用途保留资金会放弃什么。按各自币种和月份核算，缺账户或估值覆盖时明确结论适用的资金与敞口。组合含整组补仓时，conclusion 独立承担整段首屏，写当前动作和决定性组合理由。首次启用或预算调整可交代额度，日常等待只写继续等待，到位写组别、金额和剩余额度。系统跟踪的入场价、篮子折算、复核时刻及撤销细则留在 watch 与内部情景。把确立的共同风险、独立补偿、敞口覆盖和愿意承受的代价写在 primary，按对当前安排的影响取舍。金额、计划日和留存归各组及现金段。独立对冲作者决定现有仓位的保护方向。
 
    成员相同可用 reuse 引用已确认的版本。市场依据改变但建议仍成立，member_reviews[subject] 用 relation:CONTINUE、reason 和服务返回的 review_basis 说明原因。新建议用 NEW，改额或换向用 REVISE，仅适用价格改变用 REPRICE。有 review[subject].public_changes 时，阅读其中按公开来源归并的变化，把其 basis 作为 public_review_basis 放入同一成员复评，以 reason 说明哪些风险延续或为何已失效。首次切换的旧经济问题在这里重评，原有操作条件终止。
 
@@ -129,7 +129,7 @@
 
 公开成稿从 public_writing_inputs.market 读取本轮各项投资结论，结合 market_review 核对沿用范围。研究端在 trading.public 续查原条件与后置证据。其 `previous_public` 是可继续编辑的完整底稿，`previous_display` 是上次在这个目的地实际展示的内容。组合成稿对照 writing_inputs 内 allocation 的 scenarios 和 interactions，说明影响本次取舍的联合效果。各成员的方向和金额引用正式决定。逐组给出本月投入、留存和金额取舍，整组补仓直接给出当前结论，现货与保护仓各按用途决策。对照实收稿写明新的证据如何改变原判断，或为何仍支持当前选择。
 
-常规稿由服务在评估时点后展示已采纳的组合 conclusion 和 primary，随后才是市场分段。两句各有用途，已包含的理由只展示一次。默认省略 presentation。若本次已核关键变化尚需独立原句才能读懂，可用 presentation.lead 的 {path,quote} 选该项最短且自足的一段；原空单的摘句须保留实际适用前提。初次、每日及盘中都从同一目的地最近实收的可见原句更新六个模块，只改受影响的判断。预览时从首屏回查正式组合为何接受这项整体风险，再从对冲段回查独立采纳的剩余保护、适用期限和复评依据。若整体理由在上游缺失，回原作者按当期证据重评后再成稿。受限公开风险和实收更正各自沿用原入口。
+常规稿首屏取正式组合 conclusion。含整组补仓的组合把决定性经济理由直接写入 conclusion，primary 中用于跟踪入场的内部情景只供复评。其他组合继续在首屏接原采纳理由。默认省略 presentation。若本次已核关键变化尚需独立原句才能读懂，可用 presentation.lead 的 {path,quote} 选该项最短且自足的一段；原空单的摘句须保留实际适用前提。初次、每日及盘中都从同一目的地最近实收的可见原句更新六个模块，只改受影响的判断。预览时从首屏回查正式组合为何接受这项整体风险，再从对冲段回查独立采纳的剩余保护、适用期限和复评依据。若整体理由在上游缺失，回原作者按当期证据重评后再成稿。受限公开风险和实收更正各自沿用原入口。
 
 常规空单栏写明已采纳的方向、决定性理由和影响本轮行动的条件。采用独立对冲建议已裁决的敞口、单位合约得失及改判条件。需要追溯某轮理由或执行安排时，从 trading.feedback 的 previous_display.decision 取得当次展示确切成员，沿 object.get 的个人历史读取接口传该版本及冻结市场绑定，读取内部比较、参考价和条件；追问某份公开风险稿中沿用的方向时，从该次确认报告的 `document.base_report_id` 找到作出判断的当期底稿。首次风险稿从 `document.seed_sources.portfolio` 回查精确的组合和成员版本。询问现在如何处理时，按当前适用证据复评。
 
