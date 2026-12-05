@@ -114,7 +114,7 @@ def _policy(kind, fields):
         if not isinstance(position, dict):
             raise ValueError('identify the contract under assessment')
         values.pop('baseline', None)
-        values['position'] = {k: position[k] for k in ('instrument', 'product', 'direction', 'currency', 'entry_reference')
+        values['position'] = {k: position[k] for k in ('instrument', 'product', 'direction', 'currency')
                               if k in position and position[k] is not None}
     view['basis'] = fingerprint(encode({'kind': kind, 'inputs': values}))
     return {**view, 'inputs': values}
@@ -199,7 +199,7 @@ def _basket_in(quote, fields):
     return True
 
 
-def _verify_fields(policy, refs, *, verify_price=True):
+def _verify_fields(policy, refs):
     source = '\n'.join(ref['quote'] for ref in refs)
     inputs = policy['inputs']
     if 'effective_from' in inputs:
@@ -215,12 +215,6 @@ def _verify_fields(policy, refs, *, verify_price=True):
         amounts = {Decimal(policy[key]) for key in ('budget', 'minimum') if key in policy}
         if not amounts <= _number_tokens(source) or not _has_unit(source, policy['currency']):
             raise Conflict('independent contribution range needs its actual confirmed wording')
-    if verify_price and policy['kind'] == 'POSITION':
-        position = policy['inputs'].get('position') or {}
-        entry = position.get('entry_reference')
-        if entry is not None and (_number(entry.get('price'), 'opening price') not in _number_tokens(source)
-                                  or not _has_unit(source, _text(entry.get('currency'), 'opening price currency'))):
-            raise Conflict('opening price needs its own confirmed wording')
 
 
 def _effective_sections(terms, refs, files):
@@ -313,13 +307,13 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         raise ValueError('invalid policy subject, purpose or scope status')
     ended_reason = _text(fields.get('reason'), 'why the confirmed scope ended') if not active else None
     existing_short = subject == POSITION_SUBJECT and kind == 'POSITION'
-    owner = Entities(db).get('PROFILE', POSITION_OWNER) if existing_short else None
-    if existing_short and active:
+    if kind == 'POSITION' and active:
         supplied = fields.get('position') or {}
         if not isinstance(supplied, dict):
             raise ValueError('invalid confirmed position state')
         if supplied.keys() - {'instrument', 'product', 'direction', 'currency'}:
             raise ValueError('register contract identity and purpose separately from a trade confirmation')
+        owner = Entities(db).get('PROFILE', POSITION_OWNER) if existing_short else None
         previous = ((owner or {}).get('payload', {}).get('policy') or {}).get('inputs', {}).get('position', {})
         position = {k: previous[k] for k in ('instrument', 'product', 'direction', 'currency') if k in previous}
         position.update(supplied)
@@ -353,15 +347,10 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
             if (declared_scope['kind'] != kind or inputs['effective_from'] != declared_scope['effective_from']
                     or not any(r['line_start'] == start for r in scoped_refs)):
                 raise Conflict('cite the effective subject declaration in its own policy section')
-            _verify_fields(policy, scoped_refs, verify_price=not existing_short)
+            _verify_fields(policy, scoped_refs)
         else:
-            _verify_fields(policy, refs, verify_price=not existing_short)
+            _verify_fields(policy, refs)
         _verify_effective_section(policy['inputs'], refs, files)
-        position = fields.get('position') or {}
-        local_entry = {} if existing_short else position.get('entry_reference') or {}
-        for source in (position, local_entry, fields.get('baseline') or {}):
-            if source.get('observed_at') and millis(source['observed_at']) > millis(run['known_at']):
-                raise ValueError('confirmed fact observation cannot postdate the source view')
     result = _store(db, subject=subject, kind=kind, policy=policy, refs=refs, files=files,
                     expected_version=expected_version, run=run, active=active, ended_reason=ended_reason)
     _verify_unchanged(db, files, refs)
