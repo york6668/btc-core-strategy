@@ -113,8 +113,8 @@ def _policy(kind, fields):
         values.update({k: v for k, v in view.items() if k != 'kind'})
     elif kind == 'TOPUP':
         reserves = values.get('reserves')
-        if not isinstance(reserves, dict) or not reserves:
-            raise ValueError('identify the initial reserve by settlement currency')
+        if not isinstance(reserves, dict) or not reserves or set(reserves) - {'USDT', 'USDC'}:
+            raise ValueError('fund the whole-basket reserve only from the confirmed USDC and USDT currencies')
         values['reserves'] = {_text(unit, 'settlement currency'): _normalized(_number(amount, 'reserve'))
                               for unit, amount in reserves.items()}
         unit = _text(values.get('first_currency'), 'first tranche currency')

@@ -212,6 +212,8 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
     plan = portfolio['payload']
     allocation['portfolio'] = binding(portfolio)
     allocation['conclusion'] = plan.get('conclusion')
+    if 'spot_discipline' in plan:
+        allocation['spot_discipline'] = plan['spot_discipline']
     allocation['scenarios'] = _fields(plan, ('primary', 'alternatives'))
     allocation['interactions'] = plan.get('interactions', [])
     allocation['compensation'] = plan.get('compensation', {})

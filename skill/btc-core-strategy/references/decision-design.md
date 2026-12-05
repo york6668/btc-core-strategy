@@ -74,7 +74,7 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 
 现行 `trading.personal` 返回已采纳的组合及其成员，`trading.report` 引用确切市场、组合和所用成员版本。旧版 `decision_results`、`priorities` 和 `allocation_choice.exposure_decisions` 用于原结果查证。正文先交付独立市场判断，再表达组合选择、适用条件和改判依据。事实变化先重评依赖它的个人决定。
 
-月度方案适用时，正文直接交付各组本轮投入、暂缓或本月跳过，写清计划日与基准金额；发生偏离时说明所选金额为何值得、等待代价及改判条件。保留原预算。完整月度方案说明留存，再接现行整组低点补仓与存量纪律。补仓按主账户总资产和分币种实际资金规模评估，给出一个动作和必要金额。原保护性空单的常规正文采用独立对冲建议的本轮动作、决定性取舍和有据的改判条件。各组分别说明其动作在各条路径的影响，实际仓位按可确认的范围表述。若理由来自本轮匹配的个人适用性复核，引用该复核的确切结果。审阅以实际正文和对应的上游选择为准。
+月度方案适用时，正文直接交付各组本轮投入、暂缓或本月跳过，写清计划日与基准金额；发生偏离时说明所选金额为何值得、等待代价及改判条件。保留原预算。完整月度方案说明留存，再接现行整组低点补仓与存量纪律。补仓按各结算币的可调配资金与定投日期定额，全账户持仓衡量风险，给出一个动作和必要金额。原保护性空单的常规正文采用独立对冲建议的本轮动作、决定性取舍和有据的改判条件。各组分别说明其动作在各条路径的影响，实际仓位按可确认的范围表述。若理由来自本轮匹配的个人适用性复核，引用该复核的确切结果。审阅以实际正文和对应的上游选择为准。
 
 报告以本轮真实评估时间起首，用简短加粗的完整结论领起自然段。每份都保留完整模块及其阅读顺序，依次覆盖核心结论与定价、未来 1–3 个月前瞻、机会与风险收益、配置持仓纪律、交叉验证与分歧、风险与失效应对。只替换本轮实质变更的内容，依据、期限及分歧须说明对相应判断的影响。模块内的段数按内容需要决定。
 
@@ -103,3 +103,10 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 Oakmark 先估持有价值，把研究充分、报价尚欠吸引力的标的留在观察名单，折价出现时直接行动。其国际及国际小盘基金 2019 年新建仓的标的，过去五年平均已有四次管理层会面研究记录。AQR 先判断相对价格和基本面各自的变化。2019 年，在价值股相对价格走弱且基本面并未相应变差后，AQR 才支持适度增加价值倾斜。[Oakmark 的研究与建仓](https://oakmark.com/news-insights/process-checklists-and-bargain-hunting/) · [AQR 对价值配置的实际修订](https://www.aqr.com/Insights/Perspectives/Its-Time-for-a-Venial-Value-Timing-Sin)
 
 先比较各组和继续持有现金在同一持有期下的增量回报、已有敞口和反证。宽基或成长看盈利与估值，股息看现金流，黄金看持有成本与分散作用，加密和股票代币按各自实际产品估值。新增资金可优先改善已核实的配置偏离，只有明确的全账户目标才量化低配。以候选组中决定排序的真实产品价格或经济条件登记入场依据，金额决定可投入多少。预算和固定份额压力损益用于比较情景。暂时得不到可信买入条件就持有现金。条件兑现、原经济判断和执行条件都成立时建议该组的预定金额。价值受损则撤销或重估。系统承担核验，面向用户交付一个当前动作。
+
+以同币种的用款日期衡量可调配资金。报价和持有价值可以用产品自己的报价币种，每笔建议和余款用拟投入的 USDC 或 USDT。在组合中穿透同一指数的持仓，订单保留政策原配比。摩根资管按支出时间和资金用途划分现金。2020 年挪威本土政府养老基金增持股票后，反弹也改变了需要买入的量。[摩根资管现金分层](https://am.jpmorgan.com/us/en/asset-management/liq/insights/liquidity-insights/leveraging-the-power-of-cash-segmentation/) · [挪威财政部的再平衡记录](https://www.regjeringen.no/en/documents/meld.-st.-32-20192020/id2741487/?ch=5) · [Invesco 对两种 Nasdaq-100 ETF 的说明](https://www.invesco.com/us/en/solutions/innovation-suite.html)
+
+- 候选 entry 包含 measure、asset、source（valuation/<产品>）、quote（冻结 assessment 或 price_implication 全文）、criterion（该估值或条件的一句可核原文）。PRODUCT_PRICE 另给 ceiling 与每单位产品的 currency。ECONOMIC_VALUE 的连续季度条件另给 test={metric,unit,direction:RISING 或 FALLING,quarters}。单期指标条件可用 direction=AT_LEAST 或 AT_MOST 及 threshold，原文注明方向、单位、阈值。以税后、现金流或业务指标预先定义比较，原条件需要新定义时保留旧历史并重新登记。
+- topup.entry_state 选 UNOBSERVED、OPEN、INVALIDATED 或 READY。BUY 对应 READY 并承接原 watch，给 trigger={source,quote:本轮 price_implication}、trigger_reason 和 observation。产品报价给 {asset,currency,price,source,quote}。引文取该产品实际可买卖盘的一条原始记录，包含产品、币种和 ask/卖一，使用含原行情时间的完整 JSON 或卖盘原文，只有明确的实时盘才可采用采集时点。经济条件给 {asset,periods:[{period:"YYYY-Qn",value,source,quote},…]}，含基期、相邻各季及最后新发布的观测，每句注明所属产品、期间、指标原值与单位。最后一条网页观测用 published_at 对应原文披露时点。所有来源绑定到当轮对应产品。
+- BUY 的 basket_comparison 包含 horizon、horizon_days、cash_return_pct、cash_basis、cost_pct、cost_basis、common_risk 和 legs。现金收益用账户 cash_yield 或同币适用档的 cash_reference={valuation,source,quote} 原始 APR 换到同期限。页面“最高”仅供保守上界比较，已核真实适用档可直接引用。成本含交易、划转赎回及必要换汇。legs[原成分]={valuation,offer,holding_value,value_basis}。offer 用上述实盘报价字段；holding_value 用同报价币种、同持有期的估值或保守区间端点，value_basis 引冻结估值中明确含该价值的全文。也可用公开估值的结构化 holding_estimate={asset,currency,horizon,base,adverse,premise}，据原始事实估计同期限含分配的单位持有价值，个人比较引用其假设原文和估计值。涉及 OPEN_RISK／IMPAIRED 再给 risk_case={evidence:holding_case.observation,countercase:holding_case.countercase,value,value_basis,reason}，按风险后的价值核算整组。报价触及条件后，按原权重扣除现金回报和成本比较，四个产品可涨跌各异。
+- topup.amount 可在已登记上限内直接缩小，并给 amount_reason。对照 cash_forecast 的已知原币补给和各期定投日期，保护最近确定的定投。后一期缺口是无补给情景，通常据此缩小或等待。若有依据承担这部分远期不确定性，liquidity_tradeoff 给 date、currency、gap、waiting_basis={source,quote:assessment}、delay_cost_pct、delay_cost_basis 和 reason；同期限等待成本须有冻结估值文字和数字支持。成交通知和扣款由账户流水另核，issued 占用仅登记一次。

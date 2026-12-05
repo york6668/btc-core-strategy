@@ -1,7 +1,10 @@
 """The joint decision and the specific exposures its choices depend on."""
 from __future__ import annotations
 
-from . import trading_decisions as decisions
+from decimal import Decimal
+import re
+
+from . import trading_accounts, trading_decisions as decisions
 from .codec import Conflict, identity, millis, stamp
 from .entities import Entities, key
 
@@ -11,6 +14,50 @@ OBJECT_ID = 'trading/portfolio/allocation'
 
 def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
+
+
+def holding_discipline(raw, view, selected, scope=None):
+    if not isinstance(raw, dict) or raw.get('decision') not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
+        raise ValueError('assess the existing spot holdings separately using spot_discipline.decision and reason')
+    decision = raw['decision']
+    result = {'decision': decision, 'reason': decisions._text(raw.get('reason'), 'holding thesis and measured exposure')}
+    cuts = raw.get('reductions', {})
+    if not isinstance(cuts, dict) or (decision == 'REDUCE') != bool(cuts):
+        raise ValueError('give original-asset quantities only for a spot reduction')
+    if decision != 'UNRESOLVED' and not (view.get('accounts', {}).get('web_overview') or
+                                         view.get('accounts', {}).get('main_spot', {}).get('status') == 'CURRENT'):
+        raise Conflict('bind a spot decision to an observed main-account holding scope')
+    if cuts:
+        result.update(reductions={}, effects={})
+    for asset, quantity in cuts.items():
+        holding = view.get('holdings', {}).get(asset, {})
+        amount = decisions._decimal(quantity, 'spot amount to reduce')
+        if asset not in view.get('assets', ()) or not holding.get('quantity') or not 0 < amount <= Decimal(holding['quantity']):
+            raise ValueError('reduce only a positive quantity actually held in this instrument')
+        basis = (raw.get('cases') or {}).get(asset, {})
+        valuation = selected.get(basis.get('source'), {})
+        state = valuation.get('holding_case') or {}
+        peer_assets = next((m for m in trading_accounts.COMMON_EXPOSURES.values() if asset in m), (asset,))
+        if (set(peer_assets).isdisjoint(valuation.get('assets', ())) or not valuation.get('reference') or
+                basis.get('quote') != valuation.get('assessment') or not state.get('observation')):
+            raise Conflict('tie the reduction to the holding value and the actual shared risk of this asset')
+        if state.get('state') not in ('OPEN_RISK', 'IMPAIRED'):
+            risk = view.get('risk_account', {})
+            group = basis.get('exposure')
+            exposure = risk.get('exposures', {}).get(group, {})
+            cap = decisions._decimal(basis.get('policy_limit_pct'), 'confirmed concentration limit')
+            if not group or asset not in exposure.get('assets', ()) or not risk.get('total_usd'):
+                raise Conflict('use a measured holding exposure and its confirmed concentration limit')
+            rule = re.escape(group) + r'\s*(?:风险上限|敞口上限|exposure limit)\s*' + re.escape(decisions._amount_text(cap)) + r'\s*[%％]'
+            excess = Decimal(exposure['value_usd']) - Decimal(risk['total_usd']) * cap / 100
+            value = Decimal(holding.get('last_web_value_usd', '0')) * amount / Decimal(holding['quantity'])
+            if not any(re.search(rule, p['inputs'].get('constraints', ''), re.I) for p in (scope or {}).values()) or not 0 < value <= excess:
+                raise Conflict('reduce only the measured excess against the confirmed account limit')
+        effect = decisions._text(basis.get('tradeoff'), 'risk relieved versus upside forfeited on the quantity reduced')
+        result['effects'][asset] = {'before': holding['quantity'], 'after': decisions._amount_text(Decimal(holding['quantity']) - amount),
+                                    'source': basis['source'], 'quote': basis['quote'], 'tradeoff': effect}
+        result['reductions'][asset] = decisions._amount_text(amount)
+    return result
 
 
 def _public_findings(result):
@@ -65,8 +112,9 @@ def _choice(record):
         watch = plan.get('watch') or {}
         choice.update(reserves=plan['reserves'], remaining=plan['remaining'], basket=watch.get('basket'),
                       tranche=watch.get('amount'), currency=plan.get('currency'))
-        discipline = result.get('spot_discipline', {})
-        choice.update(spot_action=discipline.get('decision'), reductions=discipline.get('reductions', {}))
+        if 'spot_discipline' in result:  # Historical member-owned decisions retain their original comparison.
+            discipline = result['spot_discipline']
+            choice.update(spot_action=discipline['decision'], reductions=discipline.get('reductions', {}))
         if result['decision'] == 'BUY':
             choice['tranche_id'] = watch['id']
     if result.get('plan_steps'):

@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from calendar import monthrange
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -16,7 +17,7 @@ from .entities import Entities
 
 MARKET = 'allocation'
 SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'trading_decisions.py',
-                   'trading_delivery.py', 'trading_policy.py', 'trading_topup.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
+                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
@@ -361,7 +362,19 @@ def policies(db, release, *, account_ref=None, at=None):
             p['baskets'] = baskets
     if account_ref:
         payload = trading_accounts.snapshot(db, account_ref)
-        funds = trading_accounts.planning_funds(payload, baskets)
+        schedule = {}
+        if at:
+            for subject, basket in baskets.items():
+                policy = scope[subject]
+                if not policy.get('day_of_month'):
+                    continue
+                target = trading_decisions.planned_date(policy, at, trading_decisions.current_decision(db, subject))
+                following = trading_decisions._next_month(date.fromisoformat(target))
+                next_date = following.replace(day=min(policy['day_of_month'], monthrange(following.year, following.month)[1]))
+                for day in (target, next_date.isoformat()):
+                    by_day = schedule.setdefault(basket['currency'], {})
+                    by_day[day] = trading_accounts.number(Decimal(by_day.get(day, '0')) + Decimal(basket['budget']))
+        funds = trading_accounts.planning_funds(payload, baskets, schedule)
         for subject, policy in scope.items():
             if policy['kind'] in ('TOPUP', 'MONTHLY'):
                 policy['planning_funds'] = funds
@@ -433,6 +446,26 @@ def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal)
     return advice
 
 
+def portfolio_holdings(db, account_ref):
+    if not account_ref:
+        return {}
+    account = trading_accounts.snapshot(db, account_ref)
+    view = trading_accounts.member_view(account, account_ref, 'portfolio', {'kind': 'PORTFOLIO', 'inputs': {}})
+    risk = trading_accounts.planning_funds(account, {})
+    view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'exposures')}
+    return view
+
+
+def holding_risk_basis(view, inputs):
+    held = {a for a,h in view.get('holdings', {}).items() if h.get('status') == 'NONZERO'}
+    for members in trading_accounts.COMMON_EXPOSURES.values():
+        if held.intersection(members):
+            held.update(members)
+    risks = {name: {k: (v.get('holding_case') or {}).get(k) for k in ('state', 'transmission', 'countercase')}
+             for name,v in inputs.items() if name.startswith('valuation/') and held.intersection(v.get('assets', ()))}
+    return fingerprint(encode(risks))
+
+
 def personal_context(db, run, release):
     from . import trading_decisions as decisions
     market = frozen_market(db, run)
@@ -467,12 +500,16 @@ def personal_context(db, run, release):
                    r['payload']['policy']['basis'] != scope[s]['basis']) else r)
                for s, r in records.items()}
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
-    if (any(r and visible[s] != r for s, r in records.items()) or
+    holding_view = portfolio_holdings(db, account_ref)
+    discipline = active['payload'].get('spot_discipline', {}) if active else {}
+    if (active and (discipline.get('basis') != holding_view.get('basis') or
+                    discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs)) or
+            any(r and visible[s] != r for s, r in records.items()) or
             active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r})):
         usable_plan = None
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
-            'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge,
+            'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
                                  if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
@@ -489,6 +526,8 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     legacy_hedge = (frozen_display and record and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
                     and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW)
     gap = decisions.assessment_gap(record['payload']) if record and not legacy_hedge else None
+    if frozen_display and gap in ('reassess_basket_entry_from_product_value', 'reassess_concentration_and_cost_of_waiting'):
+        gap = None
     if gap:
         checks = []
         if gap == 'reassess_policy_reason' and record['payload']['policy']['basis'] == policy['basis']:
@@ -635,14 +674,15 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
 
 
 def portfolio_decision(db, run, release, *, expected_version, market, conclusion, primary, alternatives, interactions,
-                       decisions, reuse, compensation, member_reviews=None):
+                       decisions, reuse, compensation, member_reviews=None, spot_discipline=None):
     from . import trading_decisions
 
     frozen = frozen_market(db, run)
     if reference(frozen) != market:
         raise Conflict('the portfolio must use the exact frozen market that was assessed')
     trading_policy.persist_monthly_terms(db, run)
-    scope, policy_status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    account_ref = trading_accounts.run_reference(db, run)
+    scope, policy_status = policies(db, release, at=run['known_at'], account_ref=account_ref)
     scope, policy_status = allocation_scope(scope, policy_status)
     previous = trading_portfolio.current(db)
     if expected_version != (previous['version'] if previous else 0):
@@ -670,6 +710,14 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                                               measured=any(p.get('account_view') for p in scope.values()))
     input_reviews = {}
     market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
+    holdings = portfolio_holdings(db, account_ref)
+    discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope)
+    assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
+                                  'risk_basis': holding_risk_basis(holdings, market_inputs)}
+    if discipline['decision'] == 'REDUCE':
+        quantities = '、'.join(f'{q} {a}' for a, q in discipline['reductions'].items())
+        if not all(f'{q} {a}' in conclusion for a,q in discipline['reductions'].items()):
+            assessed['conclusion'] += ' 已有现货建议减持 ' + quantities + '。' + discipline['reason']
     for subject, ref in reuse.items():
         record = trading_decisions.current_decision(db, subject)
         if not record or reference(record) != ref or former.get(subject) != ref:
@@ -699,6 +747,23 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             if watch and not any(edge['subject'] == subject and edge['depends_on'] == watch['basket']
                                  for edge in interactions):
                 raise ValueError('link the whole-basket tranche to its selected scheduled basket')
+    # A small currency shortage does not justify skipping every basket that draws on it.
+    totals = {}
+    for subject, record in records.items():
+        if scope[subject]['kind'] != 'MONTHLY':
+            continue
+        policy, choice = scope[subject], record['payload']['result']
+        key = (policy['currency'], choice.get('planned_date', choice.get('month')))
+        totals.setdefault(key, []).append((policy, choice))
+    for (unit, _), group in totals.items():
+        if any(c.get('amount') is None for _, c in group):
+            continue
+        funding = [p for p,c in group if (c.get('account_constraint') or {}).get('kind') == 'FUNDING']
+        if funding:
+            eligible = Decimal(funding[0]['account_view']['planning_funds']['eligible'][unit])
+            recommended = sum(Decimal(c['amount']) for _,c in group)
+            if recommended > eligible or eligible - recommended >= Decimal('0.01'):
+                raise Conflict('allocate the actual currency shortfall across the scheduled baskets')
     scenario_effects = [primary, *alternatives, *(link['reason'] for link in interactions)]
     for overlay in compensation.values():
         scenario_effects.extend((overlay['primary'], *overlay['alternatives']))
@@ -1783,6 +1848,12 @@ def _require_current_feedback_review(db, run, release, market):
     portfolio = trading_portfolio.current(db)
     scope, scope_status = allocation_scope(scope, scope_status)
     saved = (portfolio or {}).get('payload', {})
+    if portfolio:
+        holdings = portfolio_holdings(db, trading_accounts.run_reference(db, run))
+        discipline = saved.get('spot_discipline', {})
+        inputs = decisions.market_inputs(db, market, at=run['known_at'])
+        if discipline.get('basis') != holdings.get('basis') or discipline.get('risk_basis') != holding_risk_basis(holdings, inputs):
+            raise Conflict('review the actual holdings and their current holding risk before choosing silence')
     if trading_policy.POSITION_SUBJECT in saved.get('decisions', {}):
         raise Conflict('adopt the allocation portfolio independently of the hedge advisory')
     capture = scope_status.get('capture_policy_terms', {})

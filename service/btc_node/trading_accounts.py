@@ -133,6 +133,15 @@ def import_snapshot(db, run, material):
     if web:
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
+        for key, event in payload['web'].get('cash_events', {}).items():
+            if event['kind'] != 'SPEND' or event.get('recommendation'):
+                continue
+            fact = objects.get('FACT_PROJECTION', 'confirmed:OPERATIONS:topup/' + key, as_of=run['known_at'])
+            data = (fact or {}).get('payload', {})
+            tranche = data.get('fields', {}).get('recommendation')
+            if isinstance(tranche, str) and tranche and any(ref.get('file') == '操作记录.md' and
+                    key in ref.get('quote', '') and tranche in ref['quote'] for ref in data.get('source_refs', ())):
+                event['recommendation'] = tranche
     current = scopes['main_spot']
     if current['status'] == 'CURRENT' and 'LDBTC' in current['view']['balances']:
         mark = frozen_btc_mark(db.value(material['market']), material['market'])
@@ -292,11 +301,15 @@ def member_claims(result, assessment=None):
     return (assessment, result.get('reason'), result.get('risk'), result.get('opportunity_cost'), concentration)
 
 
-def planning_funds(payload, baskets):
+# Both share classes track the Nasdaq-100. Membership affects exposure, never the order basket.
+COMMON_EXPOSURES = {'NASDAQ_100': ('QQQ', 'QQQM')}
+
+
+def planning_funds(payload, baskets, schedule=None):
     """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
     latest = payload.get('web', {}).get('overview') or {}
     overview = latest if latest.get('complete') else latest.get('last_complete_overview', {})
-    rows = overview.get('assets', {})
+    rows = latest.get('assets', {})
     spot = payload.get('scopes', {}).get('main_spot', {})
     if spot.get('status') != 'CURRENT':
         spot = spot.get('last_success') or {}
@@ -304,25 +317,57 @@ def planning_funds(payload, baskets):
     for basket in baskets.values():
         unit = basket['currency']
         scheduled[unit] = scheduled.get(unit, Decimal(0)) + Decimal(basket['budget'])
-    balances, eligible, after, wallets = {}, {}, {}, {}
+    balances, eligible, after, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}, {}
+    spot_rows = spot.get('view', {}).get('balances', {})
+    web = payload.get('web', {})
     for unit, commitment in scheduled.items():
-        row = latest.get('assets', {}).get(unit, {})
+        row = rows.get(unit, {})
         holding = binance_ledger.portfolio_holding(unit, row, spot) if row else {}
-        balances[unit] = holding.get('quantity')
         parts = holding.get('wallets', {})
         wallets[unit] = parts
+        balances[unit] = holding.get('quantity')
+        if row and Decimal(row['quantity']) > 0:
+            unit_usd[unit] = number(Decimal(row['value_usd']) / Decimal(row['quantity']))
+        native = parts.get('现货账户', {})
+        known_spot = native.get('available')
+        if spot.get('view') and (not native or millis(spot['as_of']) >= millis(native['as_of'])):
+            known_spot = spot_rows.get(unit, {}).get('free', '0')
+            spot_at = spot['as_of']
+        else:
+            spot_at = native.get('as_of', row.get('as_of'))
+        earned = web.get('flexible', {}).get(unit)
+        ld = spot_rows.get('LD' + unit)
+        full_flexible = bool(earned)
+        if ld and not earned:
+            earned = {'quantity': ld['free'], 'as_of': spot['as_of']}
+        earn_wallet = parts.get('理财账户', {})
+        earn = Decimal(earned['quantity']) if earned else Decimal(0)
+        if earn_wallet:
+            earn = min(earn, Decimal(earn_wallet['quantity']))
+        zero_spot = row.get('wallets_complete') and Decimal(native.get('quantity', '0')) == 0
+        zero_earn = row.get('wallets_complete') and Decimal(earn_wallet.get('quantity', '0')) == 0
         usable = None
-        if row.get('wallets_complete'):
-            # The asset total is authoritative. Wallet quantities are independent observations.
-            amount = sum((Decimal(part.get('available', part['quantity']) if name == '现货账户' else part['quantity'])
-                          for name, part in parts.items() if name in ('现货账户', '理财账户')), Decimal(0))
-            usable = min(amount, Decimal(balances[unit]))
+        if known_spot is not None or earned or (zero_spot and zero_earn):
+            usable = Decimal(known_spot or '0') + earn
+            if holding:
+                usable = min(usable, Decimal(holding['quantity']))
+        times = [t for t in (spot_at, (earned or {}).get('as_of'), row.get('as_of')) if t]
+        observed_at[unit] = min(times, key=millis) if times else None
+        coverage[unit] = bool((known_spot is not None or zero_spot) and (full_flexible or zero_earn))
         eligible[unit] = number(usable) if usable is not None else None
         after[unit] = number(max(Decimal(0), usable - commitment)) if usable is not None else None
-    total = overview.get('total_usd')
+    groups = {a: (a,) for a in rows}
+    groups.update(COMMON_EXPOSURES)
+    exposures = {key: {'assets': list(assets), 'value_usd': number(sum(
+        (Decimal(rows[a]['value_usd']) for a in assets if a in rows), Decimal(0)))}
+                 for key, assets in groups.items() if any(a in rows for a in assets)}
     return {'ledger': payload.get('web_snapshot'), 'valuation_as_of': overview.get('as_of'),
-            'complete': total is not None, 'total_usd': total,
-            'balances': balances, 'wallets': wallets, 'eligible': eligible,
+            'complete': overview.get('total_usd') is not None, 'total_usd': overview.get('total_usd'),
+            'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
+            'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
+            'scheduled_dates': schedule or {}, 'cash_events': web.get('cash_events', {}),
+            'cash_yield': {u: {k: row[k] for k in ('apr_pct', 'rate_type', 'as_of')}
+                           for u,row in web.get('flexible', {}).items() if 'apr_pct' in row},
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()}, 'after_monthly': after,
             'floating_pnl_usd': {a: row['floating_pnl_usd'] for a, row in rows.items() if 'floating_pnl_usd' in row},
             'basket_values_usd': {s: number(sum((Decimal(rows[a]['value_usd']) for a in b['weights'] if a in rows),
@@ -339,12 +384,14 @@ def member_view(payload, ref, subject, policy):
         assets = {'BTC'} | observed.keys()
     elif kind == 'MONTHLY':
         assets = set(fields.get('weights', {}))
-    elif kind == 'TOPUP':
+    elif kind in ('TOPUP', 'PORTFOLIO'):
         assets = {a for basket in policy.get('baskets', {}).values() for a in basket['weights']}
     elif kind == 'OPPORTUNITY':
         assets = {fields.get('asset') or 'BTC'}
     else:
         return None
+    if kind in ('TOPUP', 'MONTHLY', 'PORTFOLIO'):
+        assets.update(payload.get('web', {}).get('overview', {}).get('assets', {}))
     out = {'status': status, 'as_of': item.get('as_of')}
     signature = {'status': status}
     holdings = {a: observed.get(a, {'status': 'ZERO_IN_SCOPE' if status == 'CURRENT' else 'UNKNOWN'})
@@ -391,6 +438,9 @@ def member_view(payload, ref, subject, policy):
                 'wallets': {k: {field: v[field] for field in ('quantity', 'available') if field in v}
                             for k,v in holdings[a]['wallets'].items()}}
             for a in assets if a in cached.get('assets', {})}
+        if kind == 'PORTFOLIO':
+            stable['holding_values'] = {a: {k: row[k] for k in ('value_usd', 'cost_price_usd', 'floating_pnl_usd') if k in row}
+                                        for a, row in cached.get('assets', {}).items()}
         view['holdings'] = holdings
         view['native_spot'] = spot_evidence(scopes, holdings)
     if hedge:
@@ -406,7 +456,8 @@ def member_view(payload, ref, subject, policy):
     if funds is not None:
         view['planning_funds'] = funds
         stable['planning_funds'] = {k: funds[k] for k in
-                                    ('complete', 'total_usd', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd')}
+                                    ('complete', 'total_usd', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
+                                     'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events')}
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
 
 

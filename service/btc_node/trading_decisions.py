@@ -304,8 +304,11 @@ def assessment_gap(payload):
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
-    if payload['policy']['kind'] == 'TOPUP' and 'entry_state' not in result.get('topup', {}):
+    if payload['policy']['kind'] == 'TOPUP' and 'outstanding' not in result.get('topup', {}):
         return 'reassess_basket_entry_from_product_value'
+    constraint = result.get('account_constraint') or {}
+    if constraint.get('kind') == 'CONCENTRATION' and 'alternatives' not in constraint:
+        return 'reassess_concentration_and_cost_of_waiting'
     if account_premise(result, measured=bool(payload.get('account_basis')),
                        allow_position_scope=payload.get('policy', {}).get('review_focus') == SHORT_REVIEW):
         return 'execution_premise_to_retire'
@@ -916,28 +919,72 @@ def planned_date(policy, at, previous=None):
     return contribution_schedule(policy, at, previous)['planned_date']
 
 
-def account_constraint(result, policy):
+def account_constraint(result, policy, selected=None):
     constraint = result.get('account_constraint')
     if constraint is None:
         return None
     view = policy.get('account_view', {})
     funds = view.get('planning_funds', {})
-    if (not isinstance(constraint, dict) or constraint.get('basis') != view.get('basis')
-            or not funds.get('complete')):
+    if not isinstance(constraint, dict) or not view.get('basis') or constraint.get('basis') != view['basis']:
         raise Conflict('bind the account exception to the reconciled whole-account snapshot')
     kind = constraint.get('kind')
     unit = policy['currency']
     if kind == 'FUNDING':
         eligible = funds['eligible'].get(unit)
-        if eligible is None or Decimal(eligible) >= Decimal(funds['monthly'][unit]):
+        if not funds.get('funding_coverage', {}).get(unit) or eligible is None or Decimal(eligible) >= Decimal(funds['monthly'][unit]):
             raise ValueError('the reconciled wallets do not establish a shortfall for the scheduled currency')
         facts = {'eligible': eligible, 'scheduled': funds['monthly'][unit], 'currency': unit}
     elif kind == 'CONCENTRATION':
-        held = sum((Decimal(view['holdings'].get(a, {}).get('last_web_value_usd', '0'))
-                    for a in policy['inputs']['weights']), Decimal(0))
-        if held <= 0 or not funds.get('total_usd') or Decimal(funds['total_usd']) <= 0:
-            raise ValueError('a concentration exception requires measured holdings and total assets')
-        facts = {'basket_usd': _amount_text(held), 'total_usd': funds['total_usd']}
+        group = constraint.get('exposure')
+        from .trading_accounts import COMMON_EXPOSURES
+        group = next((name for name, members in COMMON_EXPOSURES.items() if group in members), group)
+        exposure = funds.get('exposures', {}).get(group)
+        rate, total = funds.get('usd_per_unit', {}).get(unit), funds.get('total_usd')
+        if not exposure or not rate or not total or Decimal(total) <= 0:
+            raise Conflict('identify the measured risk group, whole-account value and settlement-currency valuation')
+        weights = policy['inputs']['weights']
+        fraction = sum((Decimal(str(weights.get(a, 0))) for a in exposure['assets']), Decimal(0)) / 100
+        amounts = {_decimal(c.get('amount'), 'compared contribution') for c in result.get('comparisons', ())}
+        budget = Decimal(policy['budget'])
+        if (fraction <= 0 or not {Decimal(0), budget} <= amounts or not any(0 < a < budget for a in amounts)
+                or any(a > budget for a in amounts)):
+            raise ValueError('compare full, reduced and zero contributions for the affected risk exposure')
+        held = Decimal(exposure['value_usd'])
+        paths = {_amount_text(a): {'value_usd': _amount_text(held + a * Decimal(rate) * fraction),
+                                   'account_pct': _amount_text((held + a * Decimal(rate) * fraction) * 100 / Decimal(total))}
+                 for a in sorted(amounts)}
+        facts = {'exposure': group, 'assets': exposure['assets'], 'current_usd': exposure['value_usd'],
+                 'total_usd': total, 'alternatives': paths}
+        limit = constraint.get('policy_limit_pct')
+        if limit is not None:
+            cap = _decimal(limit, 'confirmed exposure capacity in percent')
+            if not 0 < cap <= 100 or not re.search(re.escape(group) + r'\s*(?:风险上限|敞口上限|exposure limit)\s*'
+                    + re.escape(_amount_text(cap)) + r'\s*[%％]', str(policy['inputs'].get('constraints', '')), re.I):
+                raise Conflict('use the actual group limit in the confirmed mandate')
+            if Decimal(paths[_amount_text(budget)]['account_pct']) <= cap:
+                raise Conflict('full investment is already inside this risk capacity')
+            feasible = [a for a in amounts if Decimal(paths[_amount_text(a)]['account_pct']) <= cap]
+            if result.get('amount') is not None and _decimal(result['amount'], 'selected amount') != max(feasible, default=Decimal(0)):
+                raise Conflict('select the largest compared contribution consistent with the stated capacity')
+            facts['policy_limit_pct'] = _amount_text(cap)
+        else:
+            basis = _decision_case(selected or {}, constraint.get('risk_basis'), policy, states={'IMPAIRED', 'OPEN_RISK'})
+            if set(exposure['assets']).isdisjoint((selected or {})[basis['source']]['assets']):
+                raise Conflict('the cited risk must affect this actual correlated holding')
+            scenarios = (result.get('comparison_at_price') or {}).get('cases', [])
+            if len(scenarios) < 2:
+                raise ValueError('compare the loss avoided and the upside foregone across the adverse and recovery cases')
+            gaps = []
+            for case in scenarios:
+                rates = case.get('returns_pct', {})
+                if rates.keys() != weights.keys():
+                    raise ValueError('use the same original basket for each concentration outcome')
+                gaps.append(sum(Decimal(str(w)) * _return_percent(rates[a]) / 100 for a,w in weights.items())
+                            - _return_percent(case.get('cash_pct')))
+            if min(gaps) >= 0 or max(gaps) <= 0:
+                raise ValueError('show both the material risk of adding and the opportunity cost of waiting')
+            facts.update(risk_basis=basis, risk_tradeoff=_text(constraint.get('risk_tradeoff'),
+                         'why the selected exposure is tolerable and the extra concentration outweighs the cost of waiting'))
     else:
         raise ValueError('select the observed funding or concentration constraint')
     return {'kind': kind, 'basis': view['basis'], **facts,
@@ -964,7 +1011,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
             judgement['deferred_from'] = origin
     if target < utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() and choice != 'DEFER':
         judgement['settled_deferral'] = True
-    constraint = account_constraint(result, policy)
+    constraint = account_constraint(result, policy, selected)
     if constraint:
         judgement['account_constraint'] = constraint
     if choice == 'UNRESOLVED':
@@ -1112,7 +1159,7 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
 
 
 def _valuation(database, name, terms, condition_ids, evidence):
-    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison', 'holding_case'}
+    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate'}
     if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
         raise ValueError('identify the factual value comparison for this product, or explicitly record reference=null')
     basis = _text(terms.get('basis'), 'the independent value comparison that supports this price judgement')
@@ -1165,6 +1212,19 @@ def _valuation(database, name, terms, condition_ids, evidence):
         item['holding_case'] = {'state': state, 'observation': observation,
                                 **{k: _text(case[k], 'economic holding case ' + k)
                                    for k in ('horizon', 'transmission', 'countercase')}}
+    if 'holding_estimate' in terms:
+        estimate = terms['holding_estimate']
+        if (not isinstance(estimate, dict) or not isinstance(estimate.get('currency'), str)
+                or not re.fullmatch('[A-Z][A-Z0-9]{1,9}', estimate['currency'])
+                or estimate.get('asset') not in item['assets'] or not (item.get('holding_case') or {}).get('observation')):
+            raise ValueError('bind the projected holding value to the actual public product, unit and economic evidence')
+        base = _decimal(estimate.get('base'), 'central per-unit holding value including distributions')
+        adverse = _decimal(estimate.get('adverse'), 'adverse per-unit holding value')
+        if adverse > base:
+            raise ValueError('order the adverse and central holding values')
+        item['holding_estimate'] = {'asset': estimate['asset'], 'currency': estimate['currency'], 'base': _amount_text(base),
+                                    'adverse': _amount_text(adverse), 'horizon': _text(estimate.get('horizon'), 'estimate horizon'),
+                                    'premise': _text(estimate.get('premise'), 'observed drivers and valuation assumptions')}
     if 'price_implication' in terms:
         item['price_implication'] = _text(terms['price_implication'], 'what this price requires and what remains at risk')
     if 'nav_comparison' in terms:
@@ -1380,7 +1440,7 @@ def market_inputs(database, record, *, at, state=None):
                 checks[condition['id']] = (check, condition.get('review_ref'))
     for name, terms in valuations.items():
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
-                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case') if key in terms}
+                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids']}

@@ -45,6 +45,14 @@ async function binanceOverview(tab) {
         break;
       }
     }
+    const headers = await page.locator('#asset-table-list-asset').evaluate(e =>
+      [...e.parentElement.children].map(c => ({id:c.id, label:c.innerText.trim()})));
+    const priceCol = headers.findIndex(h => h.id === 'asset-table-list-close' && /成本价|Cost Price/i.test(h.label));
+    const pnlCol = headers.findIndex(h => h.id === 'asset-table-list-floatingPnl' && /浮动盈亏|未实现盈亏|Unrealized|Floating/i.test(h.label));
+    const usdValue = value => {
+      const m = value?.trim().replace(/−/g, '-').match(/^([+-]?)\$([+-]?)([\d,]+(?:\.\d+)?)$/);
+      return m && !(m[1] && m[2]) ? (m[1] || m[2]) + m[3].replace(/,/g, '') : null;
+    };
     const cells = await rows.evaluateAll(es => es.map(e => [...e.children].map(c => c.innerText.split('\n'))));
     const seen = new Set();
     const result = {url, as_of:new Date().toISOString(), currency:'USD', complete:cells.length > 0 && reachedEnd,
@@ -58,11 +66,10 @@ async function binanceOverview(tab) {
       if (seen.has(symbol) || !/^\$[\d,.]+$/.test(value)) { result.complete=false; continue; }
       seen.add(symbol);
       const item = {symbol,name,quantity,value_usd:value.slice(1),wallets:[],wallets_complete:false};
-      for (const parts of cell.slice(2)) {
-        const label = parts.findIndex(text => /^(浮动盈亏|未实现盈亏|Floating P&L|Unrealized P&L)$/i.test(text.trim()));
-        if (label < 0) continue;
-        const usd = parts[label + 1]?.trim().match(/^([+−-]?)\$([\d,]+(?:\.\d+)?)$/);
-        if (usd) item.floating_pnl_usd = (usd[1] === '−' ? '-' : usd[1]) + usd[2].replace(/,/g, '');
+      const metrics = {price_usd: usdValue(cell[priceCol]?.[0]), cost_price_usd: usdValue(cell[priceCol]?.[1]),
+        floating_pnl_usd: usdValue(cell[pnlCol]?.[0])};
+      for (const [key, amount] of Object.entries(metrics)) {
+        if (amount !== null) Object.assign(item, {[key]:amount, metrics_currency:'USD', metrics_as_of:result.as_of});
       }
       result.rows.push(item);
       if (Number(value.slice(1).replace(/,/g,'')) <= 10) continue;
@@ -91,6 +98,41 @@ async function binanceOverview(tab) {
       await page.getByText(restore,{exact:true}).click();
     }
   }
+}
+
+async function binanceFlexible(tab) {
+  const url = await tab.url(), page = tab.playwright;
+  if (url !== 'https://www.binance.com/zh-CN/my/wallet/account/earn' ||
+      !(await page.domSnapshot()).includes('tab "活期" [selected]')) throw Error('需要已登录的理财活期页');
+  const table = page.getByRole('table').filter({has:page.getByRole('columnheader',{name:'总金额',exact:true})});
+  const header = await table.getByRole('columnheader').allTextContents({timeoutMs:3000});
+  const coin = header.indexOf('币种'), amount = header.indexOf('总金额'), rate = header.indexOf('年利率');
+  if (coin < 0 || amount < 0) throw Error('缺少活期产品的币种或总金额表头');
+  const rows = [];
+  for (const tr of await table.getByRole('row').all()) {
+    const cells = tr.getByRole('cell');
+    if (!await cells.count()) continue;
+    const symbol = (await cells.nth(coin).innerText({timeoutMs:3000})).trim();
+    if (!['USDC','USDT'].includes(symbol)) continue;
+    const value = (await cells.nth(amount).innerText({timeoutMs:3000})).split('\n')[0].trim().split(/\s+/);
+    const redeem = tr.getByRole('button',{name:'赎回',exact:true});
+    if (value.length === 2 && value[1] === symbol && /^[\d,.]+$/.test(value[0]) &&
+        await redeem.count() === 1 && await redeem.isEnabled()) {
+      const apr = rate < 0 ? '' : (await cells.nth(rate).innerText({timeoutMs:3000})).trim();
+      rows.push({symbol,quantity:value[0],product:'FLEXIBLE',apr_text:apr});
+    }
+  }
+  if (!rows.length) throw Error('缺少可核的活期稳定币行');
+  return {url,as_of:new Date().toISOString(),rows};
+}
+
+// Use a specific transaction detail on the authenticated page, with its displayed cash leg and full reference.
+async function binanceCashDetail(tab, detail, fields) {
+  const url = await tab.url();
+  if (new URL(url).origin !== 'https://www.binance.com' || await detail.count() !== 1 || !await detail.isVisible())
+    throw Error('需要币安已展示的单笔资金明细');
+  const original = await detail.innerText({timeoutMs:3000});
+  return {url, as_of:new Date().toISOString(), rows:[{...fields,original}]};
 }
 
 async function binancePositions(tab) {

@@ -157,6 +157,7 @@ MARKET_RESULT = {
                    'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
                    'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
+                   'Where useful, freeze a holding_estimate {asset,currency,horizon,base,adverse,premise} in the public valuation, with estimated per-unit total values over the stated horizon and actual observed holding evidence. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
                    'Use reference=null when a product comparison cannot be established. Spot decisions cite valuations covering their products. Propose substantive changes to named independent '
@@ -173,15 +174,9 @@ PERSONAL_RESULT = {
                    'to account_view when the reconciled funding or exposure independently changes the contribution. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
-                   'TOPUP assesses existing spot separately in result.spot_discipline={decision:HOLD/REDUCE/UNRESOLVED,reason,reductions?}, '
-                   'with reductions keyed by asset in original units. TOPUP gives WAIT/BUY/CANCEL/UNRESOLVED. '
-                   'A watch entry binds {measure,asset,source,quote,criterion} to a public product valuation. PRODUCT_PRICE adds a per-unit '
-                   'ceiling and currency. ECONOMIC_VALUE uses a holding-value test. Use entry_state OPEN/UNOBSERVED/READY/INVALIDATED. '
-                   'READY requires BUY on the original entry with trigger, trigger_reason and observation {asset,source,quote,price?,currency?} '
-                   'from a subsequent product observation. Keep the original reserve until explicitly resized. '
-                   'watch={id,basket,amount,entry,cancel_when,valid_through}; use the policy first tranche to open a WAIT. '
-                   'For BUY cite {source,quote} from a fresh basket valuation in trigger. Settlement, weights, recommendation usage '
-                   'and remaining funds come from the adopted basket and its prior plan. '
+                   'TOPUP uses prior_topup, confirmed stablecoin cash flows, and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
+                   'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '
+                   'BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
                    'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
@@ -249,6 +244,7 @@ TRADING_FIELDS = {
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
+         'spot_discipline': {**OBJECT, 'description': 'Independent existing spot decision {decision:HOLD/REDUCE/UNRESOLVED,reason,reductions?,cases?}. For each cut bind cases[asset]={source,quote,tradeoff} to a frozen holding risk and the actual reduced exposure.'},
          'member_reviews': {'type': 'object', 'additionalProperties': obj({
              'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',
                                                     'READY', 'ADDITIONAL']},
@@ -257,7 +253,7 @@ TRADING_FIELDS = {
          'compensation': {'type': 'object', 'additionalProperties': obj({'primary': TEXT, 'alternatives': STRINGS},
                             ['primary', 'alternatives'])},
          'decisions': {'type': 'array', 'items': obj(*PERSONAL_DECISION_FIELDS)}, 'reuse': OBJECT},
-        ['expected_version', 'market', 'conclusion', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse'],
+        ['expected_version', 'market', 'conclusion', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse', 'spot_discipline'],
     ),
     'review': ({'target': OBJECT, 'condition_id': TEXT, 'outcome': TEXT, 'explanation': TEXT, 'evidence': OBJECTS,
                 'impact': {'type': 'string', 'enum': ['KEEP', 'REVISE'],

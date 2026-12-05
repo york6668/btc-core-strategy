@@ -15,7 +15,7 @@ from .codec import Conflict, fingerprint, millis, stamp, utc
 from .entities import Entities
 
 OWNER = 'trading/accounts/binance/web'
-ROUTES = {'overview': '/zh-CN/my/wallet/account/overview',
+ROUTES = {'flexible': '/zh-CN/my/wallet/account/earn', 'overview': '/zh-CN/my/wallet/account/overview',
           'history': '/zh-CN/my/orders/futures/positionhistory',
           'download': '/zh-CN/my/download-center'}
 SYMBOL = re.compile(r'[A-Za-z0-9_.\-]{1,48}')
@@ -66,6 +66,41 @@ def export_window(item):
     return stamp(start), stamp(min(end, requested)), zone
 
 
+def cash_event(row, at, path):
+    # Only a stablecoin transaction detail can supply either cash leg. A USD securities trade is insufficient.
+    currency, asset, kind = row['currency'], symbol(row['asset']), row['kind']
+    reference, original = row['reference'], row['original']
+    amount = dec(row['quantity'])
+    if (not re.fullmatch(r'[A-Za-z0-9_-]{6,100}', reference) or reference not in original
+            or currency not in ('USDC', 'USDT') or amount <= 0
+            or not re.search(r'(?<![A-Z0-9])' + re.escape(asset) + r'(?![A-Z0-9])', original)):
+        raise ValueError('keep the full transaction identity, product and original stablecoin amount')
+    direction = {'SPEND': r'卖出|扣款|支出|Spent|Sold', 'MATURITY': r'到期到账|预计到账|赎回到账|Redemption amount'}.get(kind)
+    matches = re.findall('(?:' + direction + r')[\s:：]*[-−]?([\d,.]+)\s*' + currency + r'(?![A-Z])', original, re.I) if direction else []
+    if not any(dec(q) == amount for q in matches):
+        raise ValueError('the original transaction must identify this exact stablecoin cash leg')
+    due = stamp(row['settles_at'])
+    timestamp = row['time_text']
+    offset = row.get('display_offset', '')
+    if offset and (not re.fullmatch(r'[+-]\d\d:\d\d', offset) or ('UTC' + offset) not in original):
+        raise ValueError('bind the displayed transaction timezone')
+    if not timestamp.strip() or timestamp not in original or stamp(timestamp + offset) != due:
+        raise ValueError('bind settlement to the original timestamp with its displayed time zone')
+    if kind == 'SPEND':
+        if path.endswith('/earn') or utc(due) > utc(at) or not re.search(r'已完成|成功|Completed|Success', original, re.I):
+            raise ValueError('a budget debit needs a completed cash transaction')
+    elif kind != 'MATURITY' or not path.endswith('/earn') or asset != currency or not re.search(
+            r'已预约赎回|已确认赎回|赎回中|Redeeming|Redemption confirmed|已撤销|已取消|Canceled|Cancelled', original, re.I):
+        raise ValueError('count only a confirmed same-currency payment from outside the available balance')
+    tag = row.get('recommendation')
+    if tag is not None and (not isinstance(tag, str) or
+            not re.search(r'(?:Client order ID|客户订单号|客户自定义订单号)\s*[:：]?\s*' + re.escape(tag) + r'(?![\w-])', original, re.I)):
+        raise ValueError('only an original client reference can tie a transaction directly to a recommendation')
+    return reference, {'kind': kind, 'currency': currency, 'asset': asset, 'quantity': num(amount),
+                       **({'recommendation': tag} if tag else {}), 'active': not bool(re.search(r'已撤销|已取消|Canceled|Cancelled', original, re.I)),
+                       'settles_at': due, 'as_of': at, 'source_path': path, 'original': original}
+
+
 def asset_view(item, previous):
     rows = item['rows']
     if item.get('currency') != 'USD' or type(item['complete']) is not bool or not isinstance(rows, list):
@@ -102,9 +137,14 @@ def asset_view(item, previous):
         detail_complete = row.get('wallets_complete', bool(parts))
         if not detail_complete:
             parts = {**previous.get('assets', {}).get(key, {}).get('wallets', {}), **parts}
-        pnl = ({'floating_pnl_usd': num(dec(row['floating_pnl_usd'], signed=True))}
-               if 'floating_pnl_usd' in row else {})
-        assets[key] = {**pnl, 'wallets_complete': detail_complete, 'name': row['name'], 'quantity': num(qty), 'value_usd': num(value),
+        metrics = {field: num(dec(row[field], signed=field == 'floating_pnl_usd'))
+                   for field in ('price_usd', 'cost_price_usd', 'floating_pnl_usd') if field in row}
+        if metrics:
+            metric_at = moment(row.get('metrics_as_of', row_at))
+            if row.get('metrics_currency', item['currency']) != 'USD' or utc(metric_at) > utc(at):
+                raise ValueError('asset cost, price and floating P&L must match the displayed unit and observation time')
+            metrics.update(metrics_currency='USD', metrics_as_of=metric_at)
+        assets[key] = {**metrics, 'wallets_complete': detail_complete, 'name': row['name'], 'quantity': num(qty), 'value_usd': num(value),
                        'wallets': parts, 'as_of': row_at}
     if item['complete'] and len(seen) != item['row_count']:
         raise ValueError('asset overview page coverage mismatch')
@@ -480,7 +520,7 @@ def apply(previous, receipt):
     changed = defaultdict(set)
     for name, item in receipt['scopes'].items():
         product = item.get('product', 'USD-M')
-        if product not in ('USD-M', 'COIN-M') or (name == 'overview' and product != 'USD-M'):
+        if product not in ('USD-M', 'COIN-M') or (name in ('overview', 'flexible', 'cash_activity') and product != 'USD-M'):
             raise ValueError('unknown Binance product scope')
         ledger = state if product == 'USD-M' else state.setdefault('coin_futures', {'product': product})
         changed[product].add(name)
@@ -489,6 +529,9 @@ def apply(previous, receipt):
             pattern = (r'/zh-CN/futures/[A-Za-z0-9_]+(?:USDT|USDC)(?:_\d+)?' if product == 'USD-M' else
                        r'/zh-CN/delivery/[A-Za-z0-9]+USD(?:_(?:PERP(?:ETUAL)?|(?:NEXT_)?QUARTER|\d+))?')
             path = re.fullmatch(pattern, url.path, re.IGNORECASE)
+        elif name == 'cash_activity':
+            path = url.path in ('/zh-CN/my/wallet/history/overview', '/zh-CN/my/orders/convert/history',
+                                '/zh-CN/my/orders/exchange/tradehistory', '/zh-CN/my/wallet/account/earn')
         else:
             path = url.path == ROUTES.get(name)
         if url.scheme != 'https' or url.netloc != 'www.binance.com' or not path:
@@ -496,6 +539,27 @@ def apply(previous, receipt):
         at = moment(item['as_of'])
         if name == 'overview':
             ledger[name] = asset_view(item, ledger.get(name, {}))
+        elif name == 'cash_activity':
+            events = state.setdefault('cash_events', {})
+            for row in item['rows']:
+                key, event = cash_event(row, at, url.path)
+                old = events.get(key)
+                if old and any(old[k] != event[k] for k in ('currency', 'quantity', 'asset', 'settles_at', 'kind')):
+                    raise Conflict('conflicting Binance cash event for the same transaction')
+                if not old or utc(at) >= utc(old['as_of']):
+                    events[key] = event
+        elif name == 'flexible':
+            amounts = state.setdefault('flexible', {})
+            seen = set()
+            for row in item['rows']:
+                unit = row['symbol']
+                if unit not in ('USDC', 'USDT') or unit in seen or row['product'] != 'FLEXIBLE':
+                    raise ValueError('expected each observed redeemable stablecoin once')
+                seen.add(unit)
+                if unit not in amounts or utc(amounts[unit]['as_of']) <= utc(at):
+                    apr = re.fullmatch(r'(最高\s*)?(\d+(?:\.\d+)?)\s*%', row.get('apr_text', '').strip())
+                    rate = {'apr_pct': num(dec(apr[2])), 'rate_type': 'UPPER_BOUND' if apr[1] else 'DISPLAYED'} if apr else {}
+                    amounts[unit] = {'quantity': num(dec(row['quantity'])), 'as_of': at, **rate}
         elif name == 'positions':
             sample = positions_view(item, {})
             if sample['complete']:
@@ -609,7 +673,9 @@ def personal_view(ledger):
             observation = {'status': 'PRESENT' if book else 'ABSENT', 'as_of': after['as_of'],
                            'source': 'BINANCE_WEB', **(book or {'quantity': '0'})}
     view = {'overview': ledger.get('overview', {}), 'positions': positions, 'short': observation,
-            'trade_windows': ledger.get('windows', [])}
+            'trade_windows': ledger.get('windows', []), 'flexible': ledger.get('flexible', {}),
+            'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
+                            for k, event in ledger.get('cash_events', {}).items()}}
     if 'coin_futures' in ledger:
         coin = ledger['coin_futures']
         view['coin_futures'] = {'positions': coin.get('positions', {}), 'trade_windows': coin.get('windows', [])}
@@ -643,7 +709,8 @@ def portfolio_holding(asset, row, spot):
             changed = latest != old
     # LD tokens are one component of Earn. The overview's Earn wallet may also
     # contain other products; its entire balance keeps its own observation time.
-    return {'status': 'NONZERO' if quantity > 0 else 'ZERO_IN_SCOPE', 'quantity': num(quantity),
+    metrics = {k: row[k] for k in ('price_usd', 'cost_price_usd', 'floating_pnl_usd', 'metrics_as_of', 'metrics_currency') if k in row}
+    return {**metrics, 'status': 'NONZERO' if quantity > 0 else 'ZERO_IN_SCOPE', 'quantity': num(quantity),
             'wallets': wallets, 'as_of': row['as_of'], 'source': 'BINANCE_ACCOUNT_AND_WEB',
             'quantity_basis': 'UPDATED_SPOT_COMPONENT' if reconciled and changed else 'WEB_AGGREGATE',
             'wallets_reconciled_at_web_capture': reconciled, 'web_quantity': row['quantity'],

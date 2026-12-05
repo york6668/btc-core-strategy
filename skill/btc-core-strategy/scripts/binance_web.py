@@ -114,7 +114,7 @@ def stage(directory, observation, trade_file, position_file=None, order_file=Non
     uid = account_id(observation.pop('uid'))
     if uid != account_id(observation.pop('uid_after')):
         raise ValueError('the browser account changed during capture')
-    allowed = {'overview', 'positions', 'history', 'download'}
+    allowed = {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download'}
     if not observation or set(observation) - allowed:
         raise ValueError('expected a Binance browser observation')
     if trade_file or position_file or order_file:
@@ -220,7 +220,7 @@ def receive(config, command, *, trade_file=None, position_file=None, order_file=
                 data = parse_qs(self.rfile.read(size).decode(), strict_parsing=True)
                 capture = json.loads(data['observation'][0])
                 identity = {k: capture.pop(k) for k in ('identity_url', 'uid', 'uid_after')}
-                if not capture or set(capture) - {'overview', 'positions', 'history', 'download'}:
+                if not capture or set(capture) - {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download'}:
                     raise ValueError('missing Binance browser scopes')
                 result['scopes'] = {}
                 for name, scope in capture.items():

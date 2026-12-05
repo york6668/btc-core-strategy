@@ -12,3 +12,7 @@
 U 本位线性合约的闭合周期使用币安原始成交 ID、汇总平仓量、平均平仓价和结算盈亏对账。混合多空时只有唯一且经逐笔盈亏复算的结果进入该周期。其余成交保留原件和未归属状态。网页显示盈亏和导出的结算盈亏按各自字段保存。[币安持仓历史](https://www.binance.com/en/support/faq/detail/7a2887232b144523b3ba9bde5f8c641d) [币安 U 本位盈亏计算](https://www.binance.com/en-IN/support/faq/detail/360036498511)
 
 币本位仓位数量以张计，盈亏按对应保证金币种记录。非空币本位导出用币安公开合约规格中的合约面值核算，缺少规格时保留真实成交和待核范围。币安导出明确写明没有符合条件的数据时，按已登录主账户、文件名称中的生成时间和所选产品登记该窗口零笔成交。当前仓位另从该产品仓位页核对。[币安合约盈亏口径](https://www.binance.com/en-ZA/support/faq/detail/3a55a23768cb416fb404f06ffedde4b2)
+
+钱包总览按资产表头对应列读取资产价格、成本价和浮动盈亏，保留显示货币和时点。登录的理财账户选中“活期”后用 binanceFlexible(tab) 读取有赎回入口的 USDC、USDT 本金。在同一主账户身份下用 binanceSave 提交 {overview,flexible}，分别回读入库结果。
+
+已有补仓建议需要对账时，读取实际原币扣款或原币理财确认到账日期的币安单笔资金明细。用 binanceCashDetail(tab,detail,fields) 读取可见的原始详情，按 cash_activity 一起导入。fields 为 reference（完整交易号）、kind（SPEND 或 MATURITY）、currency、quantity、asset、settles_at、time_text，页面另列时区时给 display_offset。客户自定义单号可用 recommendation。其他交易号的用途只有在操作记录明确列出该号和建议 ID 时才能由现有 facts.project 的 OPERATIONS 对象 topup/<交易号> 关联。股票美元成交额与稳定币实际扣款各按其凭据入库。未取得扣款与用途关联时保留原占用。定期资金须有本息之外可确认的同币本金、到账日和已确认赎回状态，撤销时同步同一笔原记录。
