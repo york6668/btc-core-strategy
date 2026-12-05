@@ -171,7 +171,7 @@ def request(config, run_id, arguments, stdin):
     method = value['method']
     if not isinstance(method, str) or not method.startswith('trading.'):
         raise ValueError('the trading entry only accepts closed-loop operations')
-    if method in {'trading.set_entry_reference', 'trading.import_accounts'}:
+    if method in {'trading.import_web_accounts', 'trading.import_accounts'}:
         raise ValueError('this operation uses its dedicated host entry')
     params = value.get('params', {})
     if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:

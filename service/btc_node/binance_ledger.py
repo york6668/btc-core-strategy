@@ -1,0 +1,655 @@
+"""Main-account observations from the Binance website, independent of strategy runs."""
+from __future__ import annotations
+
+import copy
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .codec import Conflict, fingerprint, millis, stamp, utc
+from .entities import Entities
+
+OWNER = 'trading/accounts/binance/web'
+ROUTES = {'overview': '/zh-CN/my/wallet/account/overview',
+          'history': '/zh-CN/my/orders/futures/positionhistory',
+          'download': '/zh-CN/my/download-center'}
+SYMBOL = re.compile(r'[A-Za-z0-9_.\-]{1,48}')
+VALUE = re.compile(r'[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?')
+
+
+def dec(value, *, signed=False):
+    raw = str(value).strip()
+    if not VALUE.fullmatch(raw):
+        raise ValueError('invalid displayed Binance quantity')
+    n = Decimal(raw.replace(',', ''))
+    if not signed and n < 0:
+        raise ValueError('negative Binance quantity')
+    return n
+
+
+def num(n):
+    text = format(n, 'f')
+    return (text.rstrip('0').rstrip('.') if '.' in text else text) if n else '0'
+
+
+def symbol(value):
+    if not isinstance(value, str) or not SYMBOL.fullmatch(value):
+        raise ValueError('invalid Binance instrument')
+    return value
+
+
+def moment(value):
+    if not isinstance(value, str) or utc(value) > utc():
+        raise ValueError('invalid Binance observation time')
+    return stamp(value)
+
+
+def export_window(item):
+    # Use the selected export timezone, including on machines in a different timezone.
+    period = re.fullmatch(r'(\d{4}-\d\d-\d\d) - (\d{4}-\d\d-\d\d) \(UTC([+-]\d{1,2})(?::(\d\d))?\)', item['period'])
+    if not period:
+        raise ValueError('unrecognized export time range')
+    hour = int(period[3])
+    minutes = (abs(hour) * 60 + int(period[4] or 0)) * (-1 if period[3][0] == '-' else 1)
+    zone = timezone(timedelta(minutes=minutes))
+    start = datetime.fromisoformat(period[1]).replace(tzinfo=zone)
+    end = datetime.fromisoformat(period[2]).replace(tzinfo=zone) + timedelta(days=1)
+    requested = datetime.strptime(item['requested'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=zone)
+    if start >= end or requested < start or requested > utc():
+        raise ValueError('invalid export coverage')
+    # The open second at request time will be re-read on the next export.
+    return stamp(start), stamp(min(end, requested)), zone
+
+
+def asset_view(item, previous):
+    rows = item['rows']
+    if item.get('currency') != 'USD' or type(item['complete']) is not bool or not isinstance(rows, list):
+        raise ValueError('expected a USD asset overview')
+    at = moment(item['as_of'])
+    if previous and millis(at) < millis(previous['as_of']):
+        return previous
+    assets = {} if item['complete'] else dict(previous.get('assets', {}))
+    seen, pending = set(), set()
+    for row in rows:
+        key = symbol(row['symbol'])
+        if key in seen:
+            raise ValueError('repeated asset overview row')
+        seen.add(key)
+        value = dec(row['value_usd'])
+        if value <= 10:
+            if value == 10 and row.get('display_rounded', True):
+                pending.add(key)
+            if not item['complete'] and key in previous.get('assets', {}):
+                assets[key] = previous['assets'][key]
+            continue
+        qty = dec(row['quantity'])
+        row_at = moment(row.get('as_of', at))
+        if utc(row_at) > utc(at):
+            raise ValueError('wallet observation is later than its overview')
+        parts = {}
+        for part in row['wallets']:
+            name = part['wallet']
+            if not isinstance(name, str) or not name.strip() or name in parts:
+                raise ValueError('missing or duplicate wallet name')
+            parts[name] = {'quantity': num(dec(part['quantity'])), 'as_of': row_at}
+            if 'available' in part:
+                parts[name]['available'] = num(dec(part['available']))
+        detail_complete = row.get('wallets_complete', bool(parts))
+        if not detail_complete:
+            parts = {**previous.get('assets', {}).get(key, {}).get('wallets', {}), **parts}
+        assets[key] = {'wallets_complete': detail_complete, 'name': row['name'], 'quantity': num(qty), 'value_usd': num(value),
+                       'wallets': parts, 'as_of': row_at}
+    if item['complete'] and len(seen) != item['row_count']:
+        raise ValueError('asset overview page coverage mismatch')
+    return {'assets': assets, 'as_of': at, 'complete': item['complete'], 'threshold_pending': sorted(pending),
+            'last_complete_at': at if item['complete'] else previous.get('last_complete_at')}
+
+
+def positions_view(item, previous):
+    at = moment(item['as_of'])
+    if previous and millis(at) < millis(previous['as_of']):
+        return previous
+    complete = item['complete'] is True and item['all_symbols'] is True
+    rows = item['rows']
+    if complete and len(rows) != item['count']:
+        raise ValueError('the positions tab count differs from the number of rows')
+    result = {} if complete else dict(previous.get('rows', {}))
+    seen = set()
+    for row in rows:
+        instrument, leg = symbol(row['symbol']), row['leg']
+        if leg not in ('LONG', 'SHORT'):
+            raise ValueError('missing direction in Binance position')
+        key = instrument + ':' + leg
+        if key in seen:
+            raise ValueError('duplicate current contract position')
+        seen.add(key)
+        quantity = dec(row['quantity'])
+        entry = dec(row['entry_price'])
+        if not quantity or not entry:
+            raise ValueError('expected a nonzero position row')
+        result[instrument + ':' + leg] = {'symbol': instrument, 'leg': leg, 'quantity': num(quantity),
+                                          'entry_price': num(entry), 'as_of': at}
+    return {'rows': result, 'as_of': at, 'complete': complete,
+            'last_complete_at': at if complete else previous.get('last_complete_at')}
+
+
+def fill_record(row):
+    instrument = symbol(row['symbol'])
+    if row['side'] not in ('BUY', 'SELL') or not str(row['trade_id']).isdigit() or not str(row['order_id']).isdigit():
+        raise ValueError('invalid Binance fill identity')
+    price, quantity = dec(row['price']), dec(row['quantity'])
+    if not price or not quantity:
+        raise ValueError('a fill needs an executed quantity and price')
+    fee = re.fullmatch(r'([+-]?[\d.,]+)\s*([A-Za-z][A-Za-z0-9]*)', row['fee'])
+    if not fee:
+        raise ValueError('trade fee requires its original currency')
+    out = {'symbol': instrument, 'side': row['side'], 'time': moment(row['time']),
+           'trade_id': str(row['trade_id']), 'order_id': str(row['order_id']), 'quantity': num(quantity),
+           'price': num(price), 'realized': num(dec(row['realized'], signed=True)),
+           'fee': num(dec(fee[1], signed=True)), 'fee_asset': fee[2]}
+    if 'leg' in row:
+        if row['leg'] not in ('SHORT', 'LONG', 'BOTH'):
+            raise ValueError('unknown position side')
+        out['leg'] = row['leg']
+    return out
+
+
+def merge_windows(windows, start, end):
+    result = []
+    for a, b in sorted([*windows, [start, end]], key=lambda w: utc(w[0])):
+        if result and utc(a) <= utc(result[-1][1]):
+            result[-1][1] = max(b, result[-1][1], key=utc)
+        else:
+            result.append([a, b])
+    return result
+
+
+def cycle_summary(row):
+    leg = row['leg']
+    if leg not in ('SHORT', 'LONG'):
+        raise ValueError('unknown historical position direction')
+    opened, closed = moment(row['opened_at']), moment(row['closed_at'])
+    if utc(closed) < utc(opened):
+        raise ValueError('invalid closed cycle dates')
+    return {'symbol': symbol(row['symbol']), 'leg': leg, 'opened_at': opened, 'closed_at': closed,
+            'entry_price': num(dec(row['entry_price'])), 'exit_price': num(dec(row['exit_price'])),
+            'closed_quantity': num(dec(row['closed_quantity'])), 'realized': num(dec(row['realized'], signed=True))}
+
+
+def walk_fills(fills, leg):
+    position, basis, realized, events = Decimal(0), Decimal(0), Decimal(0), []
+    for f in sorted(fills, key=lambda r: (utc(r['time']), int(r['trade_id']))):
+        q, p = Decimal(f['quantity']), Decimal(f['price'])
+        grows = (f['side'] == 'SELL') == (leg == 'SHORT')
+        if grows:
+            action = 'ADD' if position else 'OPEN'
+            basis = (basis * position + p * q) / (position + q)
+            position += q
+        else:
+            if q > position:
+                return None
+            position -= q
+            action = 'REDUCE' if position else 'CLOSE'
+        realized += Decimal(f['realized'])
+        events.append({'trade_id': f['trade_id'], 'action': action, 'remaining': num(position),
+                       'entry_price': num(basis) if position else None, 'realized': num(realized)})
+    return events
+
+
+def unique_executions(rows, quantity, notional, tolerance, *, realized=None, pnl_tolerance=Decimal(0)):
+    """Match an exchange settlement only if exactly one set of original trade IDs fits.
+
+    Search the smaller included/excluded quantity in two bounded halves. On an ambiguous or expensive window the fills remain unattributed.
+    """
+    if not rows:
+        return [] if quantity == 0 and abs(notional) <= tolerance else None
+    ordered = sorted(rows, key=lambda f: Decimal(f['quantity']), reverse=True)
+    total = sum((Decimal(f['quantity']) for f in ordered), Decimal(0))
+    if quantity > total:
+        return None
+    omit = total - quantity < quantity
+    if omit:
+        quantity = total - quantity
+        notional = sum((Decimal(f['quantity'])*Decimal(f['price']) for f in ordered), Decimal(0)) - notional
+        if realized is not None:
+            realized = sum((Decimal(f['realized']) for f in ordered), Decimal(0)) - realized
+    if quantity == 0:
+        if abs(notional) <= tolerance and (realized is None or abs(realized) <= pnl_tolerance):
+            return ordered if omit else []
+        return None
+    candidates = [(i, Decimal(f['quantity']), Decimal(f['quantity'])*Decimal(f['price']), Decimal(f['realized']))
+                  for i, f in enumerate(ordered) if Decimal(f['quantity']) <= quantity]
+
+    def subsets(half):
+        terms = [(Decimal(0), Decimal(0), Decimal(0), 0)]
+        for i, q, value, pnl in half:
+            terms.extend([(n+q, v+value, realized_sum+pnl, mask | (1 << i)) for n, v, realized_sum, mask in terms
+                          if n+q <= quantity])
+            if len(terms) > 200000:
+                return None
+        return terms
+
+    left, right = subsets(candidates[::2]), subsets(candidates[1::2])
+    if left is None or right is None:
+        return None
+    bins = defaultdict(list)
+    for q, value, pnl, mask in right:
+        bins[q].append((value, pnl, mask))
+    for group in bins.values():
+        group.sort()
+    found = None
+    for q, value, pnl, mask in left:
+        group = bins.get(quantity-q, [])
+        lo = bisect_left(group, (notional-value-tolerance,))
+        hi = bisect_right(group, (notional-value+tolerance, Decimal('Infinity')))
+        for _, other_pnl, other_mask in group[lo:hi]:
+            if realized is not None and abs(pnl+other_pnl-realized) > pnl_tolerance:
+                continue
+            if found is not None:
+                return None
+            found = mask | other_mask
+    if found is not None:
+        return [f for i, f in enumerate(ordered) if bool(found & (1 << i)) != omit]
+    return None
+
+
+def settlement_price(price, face):
+    # For inverse contracts this transformation is its own inverse; PnL is
+    # quantity times the difference of settlement prices in the margin asset.
+    return -face / price if face else price
+
+
+def settled_events(cycle, matches, face=None):
+    closed = Decimal(cycle['closed_quantity'])
+    short = cycle['leg'] == 'SHORT'
+    if face:
+        matches = [{**f, 'price': num(settlement_price(Decimal(f['price']), face))} for f in matches]
+    increases = [f for f in matches if (f['side'] == 'SELL') == short and not Decimal(f['realized'])]
+    decreases = [f for f in matches if (f['side'] == 'BUY') == short]
+    avg = Decimal(cycle['exit_price'])
+    quote = settlement_price(avg, face) * closed
+    settlement = Decimal(cycle['realized'])
+    half_tick = Decimal(cycle['exit_quantum']) / 2
+    if avg <= half_tick:
+        return None
+    tol = abs(settlement_price(avg, face) - settlement_price(avg - half_tick, face)) * closed
+    pnl_tol = Decimal(cycle['pnl_quantum']) / 2
+    actual_closes = unique_executions(decreases, closed, quote, tol, realized=settlement, pnl_tolerance=pnl_tol)
+    if actual_closes is None:
+        return None
+    quote = sum((Decimal(f['price'])*Decimal(f['quantity']) for f in actual_closes), Decimal(0))
+    cost = quote + settlement if short else quote - settlement
+    # The exchange rounds each fill's realized PnL in the settlement currency.
+    cost_tol = pnl_tol + Decimal('0.00000001') * len(actual_closes)
+    actual_opens = unique_executions(increases, closed, cost, cost_tol)
+    if actual_opens is None:
+        return None
+    selected = sorted(actual_opens + actual_closes, key=lambda f: (f['time'], int(f['trade_id'])))
+    events = walk_fills(selected, cycle['leg'])
+    if (not events or selected[0]['time'] != cycle['opened_at'] or selected[-1]['time'] != cycle['closed_at']
+            or any(e['action'] == 'CLOSE' for e in events[:-1]) or events[-1]['action'] != 'CLOSE'):
+        return None
+    previous_entry = None
+    for event, fill in zip(events, selected):
+        if event['action'] in ('REDUCE', 'CLOSE'):
+            expected = (previous_entry - Decimal(fill['price'])) * Decimal(fill['quantity']) * (1 if short else -1)
+            if abs(expected - Decimal(fill['realized'])) > Decimal('0.00000001'):
+                return None
+        previous_entry = Decimal(event['entry_price']) if event['entry_price'] else None
+        if previous_entry and face:
+            event['entry_price'] = num(settlement_price(previous_entry, face))
+    return events
+
+
+def reconcile_cycles(ledger):
+    by_symbol = {}
+    for fill in ledger.get('fills', {}).values():
+        by_symbol.setdefault(fill['symbol'], []).append(fill)
+    history = ledger.get('history', {})
+    for c in history.values():
+        c.pop('events', None)
+        covered = any(a <= c['opened_at'] and b > c['closed_at'] for a, b in ledger.get('windows', []))
+        if not covered:
+            c['reconciliation'] = 'INCOMPLETE_TRADE_WINDOW'
+            continue
+        matches = [f for f in by_symbol.get(c['symbol'], []) if c['opened_at'] <= f['time'] <= c['closed_at']
+                   and f.get('leg') in (None, 'BOTH', c['leg'])]
+        face = (ledger.get('contract_specs', {}).get(c['symbol']) or {}).get('face')
+        if ledger.get('product') == 'COIN-M' and not face:
+            c['reconciliation'] = 'MISSING_CONTRACT_SPECIFICATION'
+            continue
+        if c.get('source') == 'BINANCE_POSITION_EXPORT':
+            events = settled_events(c, matches, Decimal(face) if face else None)
+        elif face:
+            # A web card can aggregate fees and funding. Wait for the original
+            # position export before assigning inverse-contract executions.
+            events = None
+        else:
+            events = walk_fills(matches, c['leg'])
+            closed = sum((Decimal(f['quantity']) for f in matches if
+                          (f['side'] == 'BUY') == (c['leg'] == 'SHORT')), Decimal(0))
+            if (not events or events[-1]['action'] != 'CLOSE' or any(e['action'] == 'CLOSE' for e in events[:-1])
+                    or closed != Decimal(c['closed_quantity']) or any(f.get('leg') != c['leg'] for f in matches)):
+                events = None
+        c['reconciliation'] = 'MATCHED' if events else 'UNRESOLVED_ATTRIBUTION'
+        if events:
+            c['events'] = events
+    # An execution cannot be owned by two settled position histories.
+    owners = {}
+    for key, cycle in history.items():
+        for event in cycle.get('events', []):
+            owners.setdefault((cycle['symbol'], event['trade_id']), set()).add(key)
+    for keys in owners.values():
+        if len(keys) > 1:
+            for key in keys:
+                history[key].pop('events', None)
+                history[key]['reconciliation'] = 'UNRESOLVED_ATTRIBUTION'
+
+
+def store_cycle(history, row, source, at):
+    c = cycle_summary(row)
+    key = '/'.join(c[k] for k in ('symbol', 'leg', 'opened_at', 'closed_at'))
+    old = history.get(key, {})
+    samples = dict(old.get('source_values', {}))
+    if source not in samples or millis(at) >= millis(samples[source]['as_of']):
+        samples[source] = {**c, 'as_of': at,
+                           'exit_quantum': str(Decimal(1).scaleb(dec(row['exit_price']).as_tuple().exponent)),
+                           'pnl_quantum': str(Decimal(1).scaleb(dec(row['realized'], signed=True).as_tuple().exponent))}
+    # Settlement PnL and the website's displayed realized PnL have distinct bases.
+    primary = 'BINANCE_POSITION_EXPORT' if 'BINANCE_POSITION_EXPORT' in samples else source
+    history[key] = {**samples[primary], 'source': primary, 'source_values': samples}
+
+
+def since_snapshot(ledger):
+    """Replay later fills only from a verified all-symbol baseline inside a covered interval."""
+    windows = ledger.get('windows', [])
+    anchors = sorted(ledger.get('position_anchors', {}).values(), key=lambda a: utc(a['as_of']))
+    timeline, pending, latest = {}, {}, {}
+    progress, previous_end = {}, None
+    fills = sorted(ledger.get('fills', {}).values(), key=lambda f: (f['time'], int(f['trade_id'])))
+    for i, snapshot in enumerate(anchors):
+        at = snapshot['as_of']
+        end = next((b for a,b in windows if utc(a) <= utc(at) < utc(b)), None)
+        if not end:
+            continue
+        until = min(end, anchors[i+1]['as_of'], key=utc) if i+1 < len(anchors) else end
+        books = {k: (Decimal(v['quantity']), Decimal(v['entry_price'])) for k,v in snapshot['rows'].items()}
+        episodes = {}
+        for key, (quantity, entry) in books.items():
+            prior = progress.get(key)
+            rounding = Decimal(1).scaleb(entry.as_tuple().exponent) / 2
+            if (previous_end == at and prior and prior['quantity'] == quantity
+                    and abs(prior['entry'] - entry) <= rounding):
+                episodes[key] = prior['episode'].copy()
+            else:
+                episodes[key] = {'cycle': key + '/anchor/' + at, 'complete': False, 'pnl': Decimal(0)}
+        unresolved = set()
+        for f in fills:
+            if not utc(at) < utc(f['time']) < utc(until):
+                continue
+            sym = f['symbol']
+            if sym in unresolved:
+                continue
+            size = (ledger.get('contract_specs', {}).get(sym) or {}).get('face')
+            face = Decimal(size) if size else None
+            if ledger.get('product') == 'COIN-M' and not face:
+                unresolved.add(sym)
+                pending[sym] = f['time']
+                continue
+            qty, price, pnl = Decimal(f['quantity']), Decimal(f['price']), Decimal(f['realized'])
+            growing, closing = ('LONG', 'SHORT') if f['side'] == 'BUY' else ('SHORT', 'LONG')
+            close_key = sym + ':' + closing
+            open_qty, entry = books.get(close_key, (Decimal(0), Decimal(0)))
+            reducible = min(qty, open_qty)
+            earned = ((settlement_price(entry, face)-settlement_price(price, face)) * reducible
+                      * (1 if closing == 'SHORT' else -1)) if reducible else Decimal(0)
+            could_close = bool(reducible and abs(earned-pnl) <= Decimal('0.00000001'))
+            leg = f.get('leg')
+            if leg == growing and not pnl:
+                reduce = Decimal(0)
+            elif leg == closing and could_close and qty <= open_qty:
+                reduce = qty
+            elif leg == 'BOTH' and (could_close or not open_qty and not pnl):
+                reduce = reducible
+            elif not leg and (could_close != (pnl == 0)):
+                reduce = reducible if could_close else Decimal(0)
+            else:
+                unresolved.add(sym)
+                pending[sym] = f['time']
+                continue
+            changes = []
+            if reduce:
+                left = open_qty - reduce
+                books[close_key] = left, entry if left else Decimal(0)
+                episode = episodes[close_key]
+                episode['pnl'] += pnl
+                changes.append({'leg': closing, 'action': 'REDUCE' if left else 'CLOSE', 'quantity': num(reduce),
+                                'remaining': num(left), 'entry_price': num(entry) if left else None, 'realized': num(pnl),
+                                'cycle': episode['cycle'], 'cycle_realized': num(episode['pnl']) if episode['complete'] else None,
+                                'observed_realized': num(episode['pnl'])})
+                if not left:
+                    del episodes[close_key]
+            if qty > reduce:
+                key = sym + ':' + growing
+                prior, base = books.get(key, (Decimal(0), Decimal(0)))
+                add = qty-reduce
+                left = prior+add
+                cost = prior * settlement_price(base, face) if prior else Decimal(0)
+                average = settlement_price((cost + add * settlement_price(price, face)) / left, face)
+                books[key] = left, average
+                if not prior:
+                    episodes[key] = {'cycle': key + '/trade/' + f['trade_id'], 'complete': True, 'pnl': Decimal(0)}
+                episode = episodes[key]
+                changes.append({'leg': growing, 'action': 'ADD' if prior else 'OPEN', 'quantity': num(add),
+                                'remaining': num(left),'entry_price': num(average),'realized': '0',
+                                'cycle': episode['cycle'], 'cycle_realized': num(episode['pnl']) if episode['complete'] else None,
+                                'observed_realized': num(episode['pnl'])})
+            timeline[sym+'/'+f['trade_id']] = {'time': f['time'], 'changes': changes}
+        progress = {k: {'quantity': q, 'entry': v, 'episode': episodes[k]} for k,(q,v) in books.items()
+                    if q and k.split(':')[0] not in unresolved}
+        previous_end = until
+        if i+1 == len(anchors):
+            latest = {'as_of': until, 'from': at, 'unresolved': sorted(unresolved),
+                      'rows': {k: {'quantity': num(v['quantity']), 'entry_price': num(v['entry']),
+                                   'cycle': v['episode']['cycle'], 'observed_realized': num(v['episode']['pnl']),
+                                   'cycle_realized': num(v['episode']['pnl']) if v['episode']['complete'] else None}
+                               for k,v in progress.items()}}
+    return {'events': timeline, 'pending': pending, 'latest': latest}
+
+
+def apply(previous, receipt):
+    account = receipt['account']
+    if not re.fullmatch(r'[0-9a-f]{64}', account) or previous and previous['account'] != account:
+        raise Conflict('the Binance main account identity does not match')
+    state = copy.deepcopy(previous or {'account': account})
+    changed = defaultdict(set)
+    for name, item in receipt['scopes'].items():
+        product = item.get('product', 'USD-M')
+        if product not in ('USD-M', 'COIN-M') or (name == 'overview' and product != 'USD-M'):
+            raise ValueError('unknown Binance product scope')
+        ledger = state if product == 'USD-M' else state.setdefault('coin_futures', {'product': product})
+        changed[product].add(name)
+        url = urlsplit(item['url'])
+        if name == 'positions':
+            pattern = (r'/zh-CN/futures/[A-Za-z0-9_]+(?:USDT|USDC)(?:_\d+)?' if product == 'USD-M' else
+                       r'/zh-CN/delivery/[A-Za-z0-9]+USD(?:_(?:PERP(?:ETUAL)?|(?:NEXT_)?QUARTER|\d+))?')
+            path = re.fullmatch(pattern, url.path, re.IGNORECASE)
+        else:
+            path = url.path == ROUTES.get(name)
+        if url.scheme != 'https' or url.netloc != 'www.binance.com' or not path:
+            raise ValueError('unexpected Binance account page')
+        at = moment(item['as_of'])
+        if name == 'overview':
+            ledger[name] = asset_view(item, ledger.get(name, {}))
+        elif name == 'positions':
+            sample = positions_view(item, {})
+            if sample['complete']:
+                anchors = ledger.setdefault('position_anchors', {})
+                if sample['as_of'] in anchors and anchors[sample['as_of']] != sample:
+                    raise Conflict('different positions at the same observation time')
+                anchors[sample['as_of']] = sample
+            ledger[name] = positions_view(item, ledger.get(name, {}))
+        elif name == 'history':
+            history = ledger.setdefault('history', {})
+            for row in item['rows']:
+                store_cycle(history, row, 'BINANCE_WEB_POSITION_HISTORY', at)
+        elif name == 'download':
+            start, end, _ = export_window(item)
+            if not re.fullmatch(r'[0-9a-f]{64}', item['file_digest']):
+                raise ValueError('expected the original Binance futures trade file')
+            spec = item.get('contract_specification')
+            if spec and product == 'COIN-M':
+                if spec['url'] != 'https://dapi.binance.com/dapi/v1/exchangeInfo':
+                    raise ValueError('unknown inverse contract specification')
+                for instrument, terms in spec['symbols'].items():
+                    face = dec(terms['contractSize'])
+                    if not face:
+                        raise ValueError('missing inverse contract face value')
+                    specifications = ledger.setdefault('contract_specs', {})
+                    record = {'face': num(face), 'currency': symbol(terms['marginAsset'])}
+                    if instrument in specifications and any(specifications[instrument][k] != v for k,v in record.items()):
+                        raise Conflict('inverse contract specification changed; retain original settlement terms')
+                    specifications.setdefault(symbol(instrument), {**record, 'as_of': moment(spec['as_of']), 'url': spec['url']})
+            for row in item.get('cycles', []):
+                store_cycle(ledger.setdefault('history', {}), row, 'BINANCE_POSITION_EXPORT', at)
+            orders = {(o['symbol'], str(o['order_id'])): o for o in item.get('orders', [])}
+            fills = ledger.setdefault('fills', {})
+            for row in item['fills']:
+                fill = fill_record(row)
+                inverse = bool(re.fullmatch(r'[A-Z0-9]+USD_(?:PERP|\d+)', fill['symbol']))
+                if inverse != (product == 'COIN-M'):
+                    raise ValueError('the trade file does not belong to the selected contract product')
+                order = orders.get((fill['symbol'], fill['order_id']))
+                if order and order['side'] != fill['side']:
+                    raise Conflict('order and fill disagree about the trade side')
+                if order and order.get('leg') in ('LONG', 'SHORT', 'BOTH'):
+                    fill['leg'] = order['leg']
+                if utc(fill['time']) < utc(start) or utc(fill['time']) > utc(end) + timedelta(seconds=1):
+                    raise ValueError('fill outside its export period')
+                key = fill['symbol'] + '/' + fill['trade_id']
+                prior = fills.get(key, {})
+                if any(prior[k] != fill[k] for k in prior.keys() & fill.keys()):
+                    raise Conflict('different execution for the same Binance fill')
+                fills[key] = {**prior, **fill}
+            ledger['windows'] = merge_windows(ledger.get('windows', []), start, end)
+            ledger['last_trade_sync'] = max(at, ledger.get('last_trade_sync', at), key=utc)
+        else:
+            raise ValueError('unknown web observation')
+    for product, scopes in changed.items():
+        ledger = state if product == 'USD-M' else state['coin_futures']
+        if scopes & {'history', 'download'}:
+            reconcile_cycles(ledger)
+        if scopes & {'positions', 'download'}:
+            ledger['subsequent_fills'] = since_snapshot(ledger)
+    return state
+
+
+def import_receipt(db, digest):
+    if not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('expected a local web receipt digest')
+    path = Path(db.settings.get('native_facts_dir', '/run/btc/facts')) / 'binance-web' / (digest + '.json')
+    data = path.read_bytes()
+    if fingerprint(data) != digest:
+        raise Conflict('Binance browser receipt changed')
+    receipt = json.loads(data)
+    objects = Entities(db)
+    prior = objects.get('FACT_PROJECTION', OWNER)
+    state = apply(prior['payload'] if prior else None, receipt)
+    if prior is None or state != prior['payload']:
+        now = stamp()
+        objects.put({'kind': 'FACT_PROJECTION', 'scope': 'PERSONAL', 'object_id': OWNER, 'payload': state,
+                     'observed_at': max(moment(v['as_of']) for v in receipt['scopes'].values()), 'known_at': now,
+                     'method_version': 'binance-web-v1', 'source_ref': digest,
+                     'change_reason': 'Reconcile Binance main account browser evidence'},
+                    expected_version=prior['version'] if prior else 0, trusted_projection=True)
+    record = objects.get('FACT_PROJECTION', OWNER)
+    return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
+            'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),
+            'windows': state.get('windows', [])}
+
+
+def personal_view(ledger):
+    """Keep trade history private and out of routine prompts. Pin the source version separately."""
+    positions = ledger.get('positions', {})
+    short = positions.get('rows', {}).get('BTCUSDT:SHORT')
+    if short:
+        observation = {'status': 'PRESENT', 'quantity': short['quantity'], 'entry_price': short['entry_price'],
+                       'as_of': short['as_of'], 'source': 'BINANCE_WEB'}
+    elif positions.get('last_complete_at'):
+        observation = {'status': 'ABSENT', 'quantity': '0', 'as_of': positions['last_complete_at'], 'source': 'BINANCE_WEB'}
+    else:
+        observation = None
+    after = ledger.get('subsequent_fills', {}).get('latest', {})
+    if after and (not observation or utc(after['as_of']) > utc(observation['as_of'])):
+        if 'BTCUSDT' in after['unresolved']:
+            observation = {'status': 'UNKNOWN', 'as_of': after['as_of'], 'source': 'BINANCE_WEB',
+                           'last_verified': observation}
+        else:
+            book = after['rows'].get('BTCUSDT:SHORT')
+            observation = {'status': 'PRESENT' if book else 'ABSENT', 'as_of': after['as_of'],
+                           'source': 'BINANCE_WEB', **(book or {'quantity': '0'})}
+    view = {'overview': ledger.get('overview', {}), 'positions': positions, 'short': observation,
+            'trade_windows': ledger.get('windows', [])}
+    if 'coin_futures' in ledger:
+        coin = ledger['coin_futures']
+        view['coin_futures'] = {'positions': coin.get('positions', {}), 'trade_windows': coin.get('windows', [])}
+    return view
+
+
+def position_effect(policy):
+    value = policy.get('position_confirmation') or {}
+    return policy.get('position_status'), value.get('quantity'), value.get('entry_price'), value.get('source')
+
+
+def portfolio_holding(asset, row, spot):
+    # The overview is one total; current connector balances replace matching wallet slices.
+    # Never add a reported aggregate to its own constituents.
+    wallets = copy.deepcopy(row['wallets'])
+    original_total = dec(row['quantity'])
+    quantity = original_total
+    subtotal = sum((dec(part['quantity']) for part in wallets.values()), Decimal(0))
+    reconciled = bool(wallets and row.get('wallets_complete') and subtotal == original_total)
+    changed = False
+    if spot.get('view') and millis(spot['as_of']) > millis(row['as_of']):
+        current = spot['view']['balances'].get(asset)
+        if (current or '现货账户' in wallets) and not any(
+                dec((current or {}).get(k, '0')) for k in ('freeze', 'withdrawing', 'ipoable')):
+            balance = current or {'free': '0', 'locked': '0'}
+            latest = dec(balance['free']) + dec(balance['locked'])
+            old = dec(wallets.get('现货账户', {}).get('quantity', '0'))
+            if reconciled:
+                quantity += latest - old
+            wallets['现货账户'] = {'quantity': num(latest), 'available': balance['free'], 'as_of': spot['as_of']}
+            changed = latest != old
+    # LD tokens are one component of Earn. The overview's Earn wallet may also
+    # contain other products; its entire balance keeps its own observation time.
+    return {'status': 'NONZERO' if quantity > 0 else 'ZERO_IN_SCOPE', 'quantity': num(quantity),
+            'wallets': wallets, 'as_of': row['as_of'], 'source': 'BINANCE_ACCOUNT_AND_WEB',
+            'quantity_basis': 'UPDATED_SPOT_COMPONENT' if reconciled and changed else 'WEB_AGGREGATE',
+            'wallets_reconciled_at_web_capture': reconciled, 'web_quantity': row['quantity'],
+            'valuation_as_of': row['as_of'], 'last_web_value_usd': row['value_usd'], 'mixed_times': len(
+                {v['as_of'] for v in wallets.values()} | {row['as_of']}) > 1, 'quantity_changed_since_valuation': changed}
+
+
+def futures_status(state):
+    windows = state.get('windows', [])
+    return {'positions_as_of': state.get('positions', {}).get('last_complete_at'), 'windows': windows,
+            'gaps': [[a[1], b[0]] for a, b in zip(windows, windows[1:])],
+            'resume_from': windows[0][1] if windows else None,
+            'fills': len(state.get('fills', {})),
+            'matched_cycles': sum(c.get('reconciliation') == 'MATCHED' for c in state.get('history', {}).values())}
+
+
+def sync_status(db):
+    record = Entities(db).get('FACT_PROJECTION', OWNER)
+    if not record:
+        return {'version': None, 'windows': []}
+    state = record['payload']
+    result = futures_status(state)
+    return {**result, 'version': record['version'], 'assets_as_of': state.get('overview', {}).get('as_of'),
+            'products': {'USD-M': result, 'COIN-M': futures_status(state.get('coin_futures', {}))}}

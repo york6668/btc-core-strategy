@@ -10,23 +10,23 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import deep_gate, fact_views, trading_archive, trading_decisions, trading_policy, trading_portfolio, trading_public_report, trading_report, trading_theses
-from . import trading_accounts, trading_forecasts
+from . import binance_ledger, trading_accounts, trading_forecasts
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
 MARKET = 'allocation'
-SET_ENTRY_REFERENCE = 'trading.set_entry_reference'
-SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'trading_decisions.py',
+SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
-READS = {'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
+READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_archive', 'trading.research_result', 'trading.preview_report'}
 WRITES = {'trading.open', 'trading.evidence', 'trading.market', 'trading.portfolio_decision',
           'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle',
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
           'trading.record_delivery', 'trading.assess_feedback', 'trading.inherit_feedback',
-          'trading.policy', 'trading.seed_policy', 'trading.import_accounts', 'trading.hedge_advice', SET_ENTRY_REFERENCE}
+          'trading.policy', 'trading.seed_policy', 'trading.import_accounts', 'trading.hedge_advice',
+          'trading.import_web_accounts'}
 
 
 def plain(value, field):
@@ -340,10 +340,7 @@ def policies(db, release, *, account_ref=None, at=None):
                     if k in ('instrument', 'product', 'direction', 'currency')}
         inputs = {k: stored[k] for k in ('purpose', 'constraints', 'effective_from') if k in stored}
         inputs['position'] = position
-        opening = trading_policy.entry_reference(db) if subject == trading_policy.POSITION_SUBJECT else None
-        if opening and any(position.get(k) not in (None, opening[k]) for k in ('instrument', 'product')):
-            opening = None
-        scope[subject] = {'kind': 'POSITION', 'inputs': inputs, 'entry_reference': opening,
+        scope[subject] = {'kind': 'POSITION', 'inputs': inputs, 'entry_reference': None,
                           **({'source': policy['source']} if 'source' in policy else {}),
                           'basis': fingerprint(encode({'kind': 'POSITION', 'inputs': inputs}))}
         if subject == trading_policy.POSITION_SUBJECT:
@@ -363,6 +360,14 @@ def policies(db, release, *, account_ref=None, at=None):
             view = trading_accounts.member_view(payload, account_ref, subject, policy)
             if view:
                 policy['account_view'] = view
+                observation = view.get('position_observation')
+                if observation:
+                    policy['position_confirmation'] = observation
+                    if observation.get('entry_price'):
+                        entry = {'instrument': 'BTCUSDT', 'product': policy['inputs']['position'].get('product'),
+                                 'direction': 'SHORT', 'currency': 'USDT', 'price': observation['entry_price'],
+                                 'observed_at': observation['as_of'], 'source_ref': 'BINANCE_WEB_POSITION'}
+                        policy['entry_reference'] = {**entry, 'revision': fingerprint(encode(entry))}
     return scope, status
 
 
@@ -797,8 +802,10 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
 
 def invoke(db, method, params):
     params = dict(params)
-    if method == SET_ENTRY_REFERENCE:
-        return trading_policy.set_entry_reference(db, **params)
+    if method == 'trading.web_sync_status':
+        return binance_ledger.sync_status(db)
+    if method == 'trading.import_web_accounts':
+        return binance_ledger.import_receipt(db, params['receipt'])
     run, release = run_record(db, params.pop('run_ref'))
     action = method.removeprefix('trading.')
     if action == 'open':
@@ -1000,7 +1007,11 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                 prior = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
                 if prior and reference(prior) == ref:
                     before, after = trading_portfolio._choice(prior), trading_portfolio._choice(record)
-                    if all(before.get(k) == after.get(k) for k in ('decision', 'amount', 'currency', 'conditional_actions')):
+                    position_changed = (subject == trading_policy.POSITION_SUBJECT and
+                                        binance_ledger.position_effect(prior['payload']['policy']) !=
+                                        binance_ledger.position_effect(record['payload']['policy']))
+                    if not position_changed and all(before.get(k) == after.get(k) for k in (
+                            'decision', 'amount', 'currency', 'conditional_actions')):
                         return 'ASSESSMENT_ONLY'
     elif change is not None:
         raise ValueError('a decision comparison is for an ordinary intraday update')

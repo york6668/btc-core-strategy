@@ -464,12 +464,29 @@ def main():
     sub.add_parser('status')
     sub.add_parser('data', help='Read one service JSON request from stdin')
     sub.add_parser('mcp', help='Project data tools over stdio')
+    web = sub.add_parser('web-sync', help='Capture a signed-in Binance browser observation on this node')
+    web.add_argument('--trades', type=Path, help='original futures trade CSV or ZIP from the same browser account')
+    web.add_argument('--positions', type=Path, help='matching Binance position history export')
+    web.add_argument('--orders', type=Path, help='matching Binance order history export')
+    web.add_argument('--status', action='store_true', help='inspect the last completed web coverage')
+    web.add_argument('--resume', help='retry a previously captured receipt digest')
     p = sub.add_parser('trading', help='Run one closed-loop operation from an entered native run')
     p.add_argument('--run-id', required=True)
     args = parser.parse_args(); config = node(args.node_config)
     if args.command in {'data', 'mcp'}:
         data_service(config, args.command)
         return
+    if args.command == 'web-sync':
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
+        from binance_web import receive
+        if args.status:
+            response = subprocess.run(data_arguments(config, 'data'), input=b'{"method":"trading.web_sync_status","params":{}}', capture_output=True)
+            print(response.stdout.decode().strip())
+            return response.returncode
+        result = receive(config, data_arguments(config, 'data'), trade_file=args.trades, position_file=args.positions,
+                         order_file=args.orders, resume=args.resume)
+        print(json.dumps(result, ensure_ascii=False))
+        return 1 if 'error' in result else 0
     if args.command == 'trading':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
         result = trading_request(config, args.run_id)

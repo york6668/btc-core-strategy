@@ -6,6 +6,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from . import binance_ledger
 from .codec import Conflict, encode, fingerprint, millis
 from .entities import Entities
 
@@ -14,7 +15,7 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 4
+BASIS_REVISION = 5
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
 # Savings book entries in the main spot ledger are denominated in the subscribed asset.
 # A similarly named instrument in a derivatives wallet has its own contract and rate.
@@ -128,6 +129,10 @@ def import_snapshot(db, run, material):
         else:
             raise ValueError('invalid scope receipt')
     payload = {'connector': 'Binance Account', 'position_owner': 'MAIN', 'scopes': scopes}
+    web = objects.get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
+    if web:
+        payload['web_snapshot'] = reference(web)
+        payload['web'] = binance_ledger.personal_view(web['payload'])
     current = scopes['main_spot']
     if current['status'] == 'CURRENT' and 'LDBTC' in current['view']['balances']:
         mark = frozen_btc_mark(db.value(material['market']), material['market'])
@@ -301,8 +306,6 @@ def member_view(payload, ref, subject, policy):
         assets = {fields.get('asset') or 'BTC'}
     else:
         return None
-    if not hedge and not assets.intersection({'BTC', 'BNB', 'XAUT'} | observed.keys()):
-        return None
     out = {'status': status, 'as_of': item.get('as_of')}
     signature = {'status': status}
     holdings = {a: observed.get(a, {'status': 'ZERO_IN_SCOPE' if status == 'CURRENT' else 'UNKNOWN'})
@@ -323,11 +326,43 @@ def member_view(payload, ref, subject, policy):
     view = {'assets': sorted(assets), 'holdings': holdings, 'native_spot': spot_evidence(scopes, holdings),
             'accounts': {'main_spot': out}}
     stable = {'assets': sorted(assets), 'accounts': {'main_spot': signature}}
+    last = item if status == 'CURRENT' else (item.get('last_success') or {})
+    if last.get('view'):
+        out['funding_available'] = {asset: row['free'] for asset, row in last['view']['balances'].items()
+                                    if asset not in SPOT_EARN_ASSETS}
+        out['funding_as_of'] = last['as_of']
+        stable['available'] = {a: out['funding_available'].get(a) for a in assets}
+    web = payload.get('web', {})
+    if not hedge:
+        if not observed and last.get('view'):
+            for asset, old in underlying_positions(last['view']).items():
+                holdings[asset] = {**old, 'as_of': last['as_of'], 'source': 'LAST_MAIN_SPOT'}
+        cached = web.get('overview', {})
+        for asset in assets:
+            row = cached.get('assets', {}).get(asset)
+            if row:
+                holdings[asset] = binance_ledger.portfolio_holding(asset, row, last)
+        if cached:
+            view['accounts']['web_overview'] = {
+                'as_of': cached['as_of'], 'last_complete_at': cached['last_complete_at'],
+                'holdings': {a: cached['assets'][a] for a in assets if a in cached['assets']},
+                'threshold_pending': sorted(assets.intersection(cached.get('threshold_pending', [])))}
+        stable['web_holdings'] = {
+            a: {'quantity': holdings[a]['quantity'], 'basis': holdings[a]['quantity_basis'],
+                'wallets': {k: {field: v[field] for field in ('quantity', 'available') if field in v}
+                            for k,v in holdings[a]['wallets'].items()}}
+            for a in assets if a in cached.get('assets', {})}
+        view['holdings'] = holdings
+        view['native_spot'] = spot_evidence(scopes, holdings)
     if hedge:
         # Separate the observed spot exposure from the unobserved futures position.
         view.update(account='MAIN', wallet='USDⓈ-M', instrument='BTCUSDT',
                     status='UNKNOWN', coverage='MAIN_SPOT_ONLY')
-        stable['position_status'] = view['status']
+        observation = web.get('short')
+        if observation:
+            view.update(status=observation['status'], as_of=observation['as_of'],
+                        position_observation=observation, coverage='MAIN_WEB_AS_OF')
+        stable['position_observation'] = observation
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
 
 

@@ -197,6 +197,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         inputs['hedge_advice'] = {
             'source': binding(hedge), 'market': payload['market'], 'direction': position_line,
             'account': payload.get('account_basis'), 'previous_display': previous_position,
+            **_fields(payload['policy'], ('position_status', 'position_confirmation', 'entry_reference')),
             **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison',
                                'unit_assessment', 'cover_timing', 'value_zone', 'valid_until'))}
     if portfolio is None or portfolio['payload']['market'] != public['decision']:
@@ -243,7 +244,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             member.update(direction=position_line, decision_paragraph=position_choice(choice)['reason'],
                           previous_display=_fields(previous_position or {}, ('report_id', 'decision', 'action', 'value_zone', 'cover_timing')))
             member.update(_fields(choice, ('direction_comparison', 'unit_assessment', 'cover_timing')))
-            member.update(_fields(policy, ('position_account', 'position_status', 'entry_reference')))
+            member.update(_fields(policy, ('position_account', 'position_status', 'entry_reference', 'position_confirmation')))
         allocation['members'][subject] = member
         if policy['kind'] == 'MONTHLY':
             allocation['cash_sources'].append(subject)

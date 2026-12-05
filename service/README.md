@@ -4,7 +4,7 @@
 
 现有节点由宿主受控入口提交 `trading.*` 请求。市场判断、组合及成员决定、原条件复核和发件箱由同一 MySQL 写入端登记。个人阶段的 `trading.personal` 给出政策日、预算、市场依据和待复评的公开变化。`trading.portfolio_decision` 在一次事务内保存全部有效月度组、独立现货机会及其依赖，留存按月份和币种分别汇总。`trading.personal {"hedge_only":true}` 返回子账户凭据读取的币安主账户现货与冻结市场；`trading.hedge_advice` 独立保存加强、维持或减弱保护的建议。各入口结清自己已评估的公开变化。常态按计划足额建议，偏离时登记重大风险、等待代价与恢复条件。交易事实可按原身份单独查询。新个人报告引用相应的组合决定；已登记投递沿原件和原身份恢复。公共查询可从既有 MCP 使用，个人资料、状态写入和原生投递经宿主准入后的正常任务入口。
 
-原任务收到用户直接确认的 BTCUSDT 空单开单价时，使用节点状态入口的同一宿主可执行路径运行 `btc-core data`，发送 `trading.set_entry_reference`。参数为 `price`（USDT 十进制）、`confirmed_at`（真实确认时间）和 `confirmation_ref`（确切确认来源），最外层 `operation_id` 对应这次确认。专用操作在现有 Docker writer 事务中更新 `existing-position.entry_reference`，并回读该次保存结果。重复请求沿用原回执。常规决策从 `trading.personal` 读取当前基准，用其版本提交方向判断。只有明确的新确认更新该价格。 [任务入口](../tasks/hourly.md#用户明确更新开单价)
+资金配置采用主账户网页和既有子账户只读查询。宿主的 `btc-core web-sync` 将同一登录会话的网页观察与币安原始导出写至本机事实桥，Docker writer 按回执摘要单次导入。定时个人阶段绑定可用的网页版本。网页离线继续读取最近成功记录。聊天和历史报告只用于提示核对。 [登录窗口对账](../skill/btc-core-strategy/references/binance-web.md)
 
 正式切换前运行与候选源码一致的 core 服务。原有文件式记录仅通过其只读来源承接。后续节中关于旧 CLI、目录投影和节点备用调度的入口用于已部署的旧运行及其证据复核。
 

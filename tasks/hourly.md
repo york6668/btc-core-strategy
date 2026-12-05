@@ -2,15 +2,9 @@
 
 按当前项目、真实触发身份及原节点执行[交易系统闭环](../skill/btc-core-strategy/references/closed-loop.md)。从节点的 `btc-core status` 取得现行入口。市场研判用本次真实触发身份调用 `btc-core enter --run-id <本轮身份>`，使用回执中的物理发布目录、节点配置、解释器和 Skill。已结束的同一触发返回原结果。在途运行接续原输入。实际准入拒绝按原作用范围处理。
 
-## 用户明确更新开单价
+## 账户事实与周期性网页回补
 
-本轮原生任务直接收到用户更新原 BTCUSDT 空单开单价的明确指令时，使用本节点运行 `btc-core status` 的同一宿主可执行路径，以 `data` 子命令从标准输入提交请求。`price` 取用户确认的 USDT 十进制价格，`confirmed_at` 取真实确认事件的时间，`confirmation_ref` 取原生 `userMessage` 标识或确切确认来源引用，必要时用原生 `read_thread` 核对事件。`operation_id` 固定为同一确认事件的写入身份。只以本轮直接收到的明确用户指令为更新依据。定时触发照常读取当前价。
-
-```json
-{"method":"trading.set_entry_reference","params":{"price":"<确认的 USDT 价格>","confirmed_at":"<确认事件的 ISO 8601 时间>","confirmation_ref":"<真实确认来源>"},"operation_id":"<这次确认的稳定标识>"}
-```
-
-该操作独立于行情冻结及研判运行身份。纯改价请求以该次保存并回读的结果作为反馈。同一确认重试沿用原回执，后续研判读取当时的最新值。仓位事实由独立确认更新。
+常规任务只刷新子账户可查的主账户范围，沿本轮绑定的 Docker 账户快照使用其余持仓。仅当用户周期性登录且有可用网页执行机会，或主动提出对账时，按[主账户网页回补](../skill/btc-core-strategy/references/binance-web.md)独立更新缓存。网页失效按上次核实的时点继续配置和报告。实际仓位、价格、成交和资金来自账户原件；聊天和操作记录只作核对线索。
 
 ## 使用统一入口
 
@@ -62,7 +56,7 @@
    沿用既有有效判断时传原 `market` 确切结果引用、`reason` 和 `evidence`，保留原判断的期限。在理由中承接仍可能改变判断的累计反证及本轮裁决，证据引用保留支持该推论的独立观察。已经消解的分歧说明原因后收起。周期或定价的含义已经改变时登记新判断。引用使用 `BLOB {type,digest}` 或 `OBSERVATION {type,product,series,item_key,observation_key}`，用到已完成研究时引用其确切公开实体。已有实收底稿时，旧观点、当前观点与对投资的影响确有实质差别，才提交 `notification:{kind,reason,due_at,change:{base_report_id,path,before,after,impact}}`。从同目的地实收的受影响子项摘录 `before`，从独立采纳的本轮论证摘录 `after`；`reason` 说明经济含义为什么值得用户现在知道。公开影响按 CYCLE、RISK、VALUE 选取。报价、数据补齐及补偿小幅变动若仍支持原选择，照常保存估值与复核。只有沿用或小幅重估时本轮不创建盘中通知。
 4. 公开结果冻结后读 `trading.personal`，取 `policies`、`current`、`review` 和 `portfolio`。按[交易决策主线](../skill/btc-core-strategy/references/decision-design.md)从当前政策、市场与产品用途形成结论。旧方法的记录只返回版本引用，首次按新方法重新研判各组及补偿，成员关系用 NEW。配置作者在采纳前结合冻结的公开判断、政策、对应账户事实及仍适用的正式决定与复评，独立形成结论。运行记忆用于定位原件，最近实收配置段在组合采纳后用于逐句核对。账户操作、用户采纳及上次实收稿均不进入研判。
 
-   个人入口在公开判断冻结后通过子账户凭据读取主账户。本轮 account_snapshot.scopes.main_spot 给出主账户现货的 status、as_of 和 view，失败项仅有 last_success 的历史时点。个人决定以 policies[subject].account_view.holdings 的底层资产合计为准。主账户 USDⓈ-M 持仓尚无可读取证，原保护合约按可能仍在作条件分析。提交有 account_view 的成员时，在 result.account_effect 填 {basis,assessment}，basis 取本成员原值，assessment 说明可确认的资金、敞口或未知范围怎样影响取舍。account_scope_changed 的成员用当前主账户依据重新采纳。
+   个人入口在公开判断冻结后通过子账户凭据读取主账户。本轮 account_snapshot.scopes.main_spot 给出主账户现货的 status、as_of 和 view，失败项仅有 last_success 的历史时点。个人决定以 policies[subject].account_view.holdings 的底层资产合计为准。使用 account_snapshot.web 和成员 account_view 的独立时点，资金账户、理财和机器人按其钱包归属使用。BTC 空单以 position_observation 为据。上次核实空仓时用 KEEP 或 INCREASE 比较继续空仓与重新建立保护。已核实持仓时比较 INCREASE、KEEP、REDUCE、EXIT。仓位未知只作条件判断。报告使用同一版事实。提交有 account_view 的成员时，在 result.account_effect 填 {basis,assessment}，basis 取本成员原值，assessment 说明可确认的资金、敞口或未知范围怎样影响取舍。account_scope_changed 的成员用当前主账户依据重新采纳。
 
    同一底层资产只作一项投资判断。以 BTC 计量的普通理财和原生 BTC 共同构成 BTC 敞口；币安主账户现货账本的 LDBTC 是 BTC 理财记账，按面额合入。产品回执与余额回执如覆盖同一笔只计一次。有独立换算率的产品按其实际换算率归入底层。holdings 的 NONZERO 表示底层敞口已确认，ZERO_IN_SCOPE 限于本次可读范围，UNKNOWN 表示本次读取不足。各定投组各按自己的计划日、预算、组内目标权重及本期建议金额表述。计划留存按月份、币种列示。额外现货建议单独评估新增风险。提到实际占比时写明估值时点和分母；accounts.main_spot.share_of_priced_spot_pct 按底层汇总本次可估值的主账户资产。报价缺失时仍使用已知底层数量；需要估值时注明同轮同币种现货价及来源。实际赎回限制、到期或占用影响出资时交代可动用金额。真实集中度无法计算时直接说明本计划会增加多少新增敞口。correct_native_spot_premise 或实收更正沿原流程处理。
 
@@ -76,11 +70,11 @@
 
    锁定月度各组建议后，按同一主情景与竞争情景比较原方案和加入补偿后的增量。额外 BTC 采用自然月内独立的一次机会额度，比较净折价、集中风险及等待成本；条件改变时重估同一机会。用 incremental_value {at_price,concentration,switch_when} 分别说明相对于同一基准的净折价、新增集中敞口的影响、什么公开变化会改判，opportunity_cost 写等待或参与放弃什么。在本次机会的 result.reason 综合说明胜出选择在已定组合上的增量价值、主要代价和改判依据；四项分析继续用于核算和复评。机会采用 PARTICIPATE 时提供 amount 和有依据的 value_zone，等待采用 WAIT、amount:0。用 result.case_basis {source,quote} 引用该标的冻结估值的 assessment 全文；conditions 的 review_of 可引用该估值，达到 market_condition 后重新判断现价追加是否划算。
 
-   对冲作者独立读取 `trading.personal {"hedge_only":true}`。policy.account_view 只含本轮子账户凭据读到的币安主账户现货。以 holdings 的同一底层资产合计和冻结行情判断保护价值。原生 BTC 与 BTC 理财合并后直接衡量，按 BTC 只列一次。产品行缺报价时仍评估每 BTC 的保护；其他底层资产使用同轮相关性或下跌敏感度证据。月度计划、预算、拟买金额和独立追加不进入对冲输入。主账户合约数量未知时按每 BTC 给条件方向。
+   对冲作者独立读取 `trading.personal {"hedge_only":true}`。policy.account_view.holdings 提供子账户可读的币安主账户现货，position_observation 提供另一来源的合约仓位和核对时间。以 holdings 的同一底层资产合计和冻结行情判断保护价值。原生 BTC 与 BTC 理财合并后直接衡量，按 BTC 只列一次。产品行缺报价时仍评估每 BTC 的保护；其他底层资产使用同轮相关性或下跌敏感度证据。月度计划、预算、拟买金额和独立追加不进入对冲输入。主账户合约数量未知时按每 BTC 给条件方向。policy.position_confirmation 绑定币安合约的上次核对结果，报告写明该时点。已确认全平时，保护价值仍按现货和行情评估，原单的回补字段省略。
 
-   通过 `trading.hedge_advice` 独立采纳，传 subject、expected_version、policy_basis、entry_reference（已确认价格的 revision）、market_refs、result、evidence。有待复核公开变化时附 public_review_basis。result.account_effect 给 {basis,assessment}，按实际非零底层资产列 hedged_assets。每个计入的非 BTC 资产用 exposure_basis[资产]={source,quote} 摘取本轮所引公开依据，说明与 BTC 下行风险的关系。非 BTC 底层与对冲合约的风险关系未核实时，说明适用范围。用 direction_comparison 的 INCREASE、KEEP、REDUCE 各项比较同一敞口下加强、保留和减弱保护的边际得失。现货无法读取时填 UNRESOLVED、gap 和下次可核条件。unit_assessment 填 basis、current_price、horizon、cycle_basis、costs、reassess_when。basis、cycle_basis 分别绑定冻结合约现价与独立周期观察，均列进 market_refs。horizon 用可直接交付的完整句说明从现价起，哪项尚未释放的风险使实际现货仍需保护、保护判断适用到哪种变化或期限。reassess_when 另写下次用什么独立观察重新定价，定时核查写在 review_at。只有日内依据时限定结论范围，并点明判断更远风险仍缺的证据。costs 说明可核的资金费、手续费、滑点及缺项；可测算的 scenarios 各填 {case,exit_price,funding,fees_slippage}，费用以 USDT/BTC 表示，资金费按空单收正付负，未知填 null。现价出发比较进一步下跌的保护与反弹回吐，价格仍在下跌时也须判断是否现价先减。卖压延续并且实际敞口仍需要保护时也可维持或加强。result.reason 从这一合约现价写出继续保护的边际收益、回吐与可核成本怎样决定方向。单位测算注明情景及口径；小时高低点用于检验短线敏感性，剩余风险大小按周期证据裁决。conditions 用 {id,review_at,review_of,market_condition?}。
+   通过 `trading.hedge_advice` 独立采纳，传 subject、expected_version、policy_basis、entry_reference（已确认价格的 revision）、market_refs、result、evidence。有待复核公开变化时附 public_review_basis。result.account_effect 给 {basis,assessment}，按实际非零底层资产列 hedged_assets。每个计入的非 BTC 资产用 exposure_basis[资产]={source,quote} 摘取本轮所引公开依据，说明与 BTC 下行风险的关系。非 BTC 底层与对冲合约的风险关系未核实时，说明适用范围。direction_comparison 按实仓状态给出可行动作。空仓比较 KEEP（继续空仓）和 INCREASE（重新建立保护），持仓比较 INCREASE、KEEP、REDUCE、EXIT，未知时比较 INCREASE、KEEP、REDUCE 的条件性方向。现货无法读取时填 UNRESOLVED、gap 和下次可核条件。unit_assessment 填 basis、current_price、horizon、cycle_basis、costs、reassess_when。basis、cycle_basis 分别绑定冻结合约现价与独立周期观察，均列进 market_refs。horizon 用可直接交付的完整句说明从现价起，哪项尚未释放的风险使实际现货仍需保护、保护判断适用到哪种变化或期限。reassess_when 另写下次用什么独立观察重新定价，定时核查写在 review_at。只有日内依据时限定结论范围，并点明判断更远风险仍缺的证据。costs 说明可核的资金费、手续费、滑点及缺项；可测算的 scenarios 各填 {case,exit_price,funding,fees_slippage}，费用以 USDT/BTC 表示，资金费按空单收正付负，未知填 null。现价出发比较进一步下跌的保护与反弹回吐，价格仍在下跌时也须判断是否现价先减。卖压延续并且实际敞口仍需要保护时也可维持或加强。result.reason 从这一合约现价写出继续保护的边际收益、回吐与可核成本怎样决定方向。单位测算注明情景及口径；小时高低点用于检验短线敏感性，剩余风险大小按周期证据裁决。conditions 用 {id,review_at,review_of,market_condition?}。
 
-   减持时另填 result.cover_timing。NOW 表示现价先减；AT_ZONE 表示等有依据的首次回补区间，value_zone 给 lower、upper、quote_unit 和 basis {source,quote}，从已冻结的本合约判断摘取支持上下沿的价带原句；ON_SIGNAL 表示当前只给观察参考，在 reassess_when 写清应等的观察。现货失效位可以触发重评。review 标出 holdings_hedge_reassessment_required、execution_premise_to_retire 或 unit_contract_assessment_required 时，丢弃对应旧理由及条件链，用本期市场证据重新定价；其它仍适用成员按原决定继续。reprice_hedge 表示所引报价或周期依据已变，按新原件重新采用判断，动作可以相同。需要追溯一个有效经济条件时，predecessor 引本期上次有效成员与该条件；重提成员时勿复制旧版条件已有的更早来源作为本次来源。
+   原空单可能仍在且评估方向为减弱保护时，另填 result.cover_timing。NOW 表示现价先减；AT_ZONE 表示等有依据的首次回补区间，value_zone 给 lower、upper、quote_unit 和 basis {source,quote}，从已冻结的本合约判断摘取支持上下沿的价带原句；ON_SIGNAL 表示当前只给观察参考，在 reassess_when 写清应等的观察。现货失效位可以触发重评。review 标出 holdings_hedge_reassessment_required、execution_premise_to_retire 或 unit_contract_assessment_required 时，丢弃对应旧理由及条件链，用本期市场证据重新定价；其它仍适用成员按原决定继续。reprice_hedge 表示所引报价或周期依据已变，按新原件重新采用判断，动作可以相同。需要追溯一个有效经济条件时，predecessor 引本期上次有效成员与该条件；重提成员时勿复制旧版条件已有的更早来源作为本次来源。
 
    一次提交 `trading.portfolio_decision {expected_version,market,conclusion,primary,alternatives,interactions,compensation,decisions,reuse,member_reviews}`。版本取 personal.portfolio.version，初次为 0。每个新增成员给 subject、expected_version、policy_basis、market_refs、result、evidence；市场引用选实际依赖的冻结字段，result 提供 risk、opportunity_cost、valid_until 与可观察的 conditions。interactions 中用 {subject,depends_on,reason} 将独立现货机会连到确实影响其取舍的月度组。组合只提交月度组与独立现货机会。compensation 对每项独立现货机会给 {primary,alternatives}，说明追加与等待的组合影响。替代路径顺序与冻结市场一致。保留现金和共同风险各计一次。
 

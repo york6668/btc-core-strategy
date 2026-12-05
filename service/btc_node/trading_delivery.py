@@ -370,26 +370,38 @@ def position_transition(record, previous):
 def _main_hedge_line(payload, choice, transition):
     status = payload['policy']['position_status']
     if payload['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW:
+        confirmation = payload['policy'].get('position_confirmation') or {}
+        closed = confirmation.get('status') == 'ABSENT'
+        web = confirmation.get('source') == 'BINANCE_WEB'
+        prefix = '原 BTCUSDT 空单已全部平仓（用户确认）。' if closed else ''
+        if web:
+            when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
+            position = ('空仓' if closed else '空单余量 ' + confirmation['quantity'] + ' BTC'
+                        if status == 'PRESENT' else '仓位待核')
+            prefix = f'币安主账户上次核对（{when}）为{position}。'
+            if closed and choice in {'KEEP', 'NO_POSITION', 'INCREASE'}:
+                action = '评估重新建立 BTC 保护。' if choice == 'INCREASE' else '维持零保护，暂不开新仓。'
+                return prefix + action
         if choice == 'UNRESOLVED':
-            return 'BTC 对冲参考待核。' + payload['result'].get('gap', '')
+            return prefix + 'BTC 对冲参考待核。' + payload['result'].get('gap', '')
         if choice == 'NO_POSITION':
-            return '主账户已确认没有这笔 BTCUSDT 空单。'
-        action = {'INCREASE': '可加强保护', 'KEEP': '可维持保护', 'REDUCE': '可减弱保护'}[choice]
-        if choice == 'REDUCE':
+            return prefix or '主账户已确认没有这笔 BTCUSDT 空单。'
+        action = {'INCREASE': '可加强保护', 'KEEP': '可维持保护', 'REDUCE': '可减弱保护', 'EXIT': '建议退出剩余保护'}[choice]
+        if choice == 'REDUCE' and not closed:
             result = payload['result']
             timing = result.get('cover_timing')
             if timing == 'NOW':
-                action += '，若原空单仍在，现价可先回补部分'
+                action += '，现价可先回补部分' if web else '，若原空单仍在，现价可先回补部分'
             elif timing == 'AT_ZONE':
                 zone = result['value_zone']
-                action += f"，若原空单仍在，可在 {zone['lower']}–{zone['upper']} {zone['quote_unit']} 区间先回补"
+                action += ('，可在 ' if web else '，若原空单仍在，可在 ') + f"{zone['lower']}–{zone['upper']} {zone['quote_unit']} 区间先回补"
             else:
                 action += '，首次回补等待下述市场信号'
         result = payload['result']
         assets = '、'.join(result['hedged_assets']) or '无已确认的相关非零敞口'
         price = result['unit_assessment']['current_price']
         condition = '，若原空单仍在' if status == 'UNKNOWN' and choice == 'KEEP' else ''
-        return f'币安现货对冲（{assets}），BTCUSDT 永续参考 {price} USDT{condition}，' + action + (
+        return prefix + f'币安现货对冲（{assets}），BTCUSDT 永续参考 {price} USDT{condition}，' + action + (
             '（' + transition + '）' if transition else '') + '。'
     subject = ('若主账户的原 BTCUSDT 保护空单仍在，' if status == 'UNKNOWN' else '主账户 BTCUSDT 保护空单，')
     result = payload['result']

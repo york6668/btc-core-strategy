@@ -288,10 +288,8 @@ TRADING_FIELDS = {
 TRADING_FIELDS['preview_report'] = TRADING_FIELDS['report']
 PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_ref', *required])
                    for action, (fields, required) in TRADING_FIELDS.items()})
-PARAMETERS['trading.set_entry_reference'] = obj(
-    {'price': TEXT, 'confirmed_at': TIME, 'confirmation_ref': TEXT},
-    ['price', 'confirmed_at', 'confirmation_ref'],
-)
+PARAMETERS['trading.web_sync_status'] = obj({}, [])
+PARAMETERS['trading.import_web_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 
 
 def validate_object_read(method, params):

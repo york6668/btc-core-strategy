@@ -1411,27 +1411,33 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     choice = judgement['decision']
     view = policy.get('account_view', {})
     original = subject == POSITION_SUBJECT
+    confirmation = policy.get('position_confirmation') if original else None
+    confirmed_closed = confirmation is not None and confirmation['status'] == 'ABSENT'
+    can_cover = choice == 'REDUCE' and not confirmed_closed
     main_contract = (view.get('account'), view.get('wallet'), view.get('instrument')) == ('MAIN', 'USDⓈ-M', 'BTCUSDT')
     absent = view.get('status') == 'ABSENT' and (not original or main_contract)
-    if (choice == 'NO_POSITION') != absent or result.get('conditional_actions') is not None:
+    observed = bool(confirmation and confirmation.get('source') == 'BINANCE_WEB' and view.get('status') in ('PRESENT', 'ABSENT'))
+    feasible = ({'KEEP', 'INCREASE'} if absent else SHORT_DIRECTIONS | {'EXIT'}) if observed else SHORT_DIRECTIONS
+    if ((choice == 'NO_POSITION' and not absent) or (absent and not observed and choice != 'NO_POSITION')
+            or result.get('conditional_actions') is not None):
         raise ValueError('assess the contract from its current price and policy purpose')
-    if original and choice != 'REDUCE' and (result.get('value_zone') is not None or result.get('cover_timing') is not None):
-        raise ValueError('first cover terms apply only to an adopted reduction')
+    if original and not can_cover and (result.get('value_zone') is not None or result.get('cover_timing') is not None):
+        raise ValueError('first cover terms require an adopted reduction and a short that may still be open')
     if original:
-        if choice not in SHORT_DIRECTIONS | {'UNRESOLVED', 'NO_POSITION'}:
+        if choice not in feasible | {'UNRESOLVED', 'NO_POSITION'}:
             raise ValueError('assess increasing, keeping or reducing the spot hedge')
-        if choice in SHORT_DIRECTIONS:
+        if choice in feasible:
             spot = view.get('accounts', {}).get('main_spot', {})
             if spot.get('status') != 'CURRENT':
                 raise ValueError('current main-account spot holdings are unavailable; record an unresolved hedge')
             assets = result.get('hedged_assets')
             if (not isinstance(assets, list) or not all(isinstance(a, str) for a in assets)
-                    or len(set(assets)) != len(assets) or choice in {'INCREASE', 'KEEP'} and not assets
+                    or len(set(assets)) != len(assets) or (choice == 'INCREASE' or choice == 'KEEP' and not absent) and not assets
                     or any(view['holdings'].get(a, {}).get('status') != 'NONZERO' for a in assets)):
                 raise ValueError('identify observed nonzero underlying assets in account_view.holdings, once per asset')
             comparison = result.get('direction_comparison')
-            if not isinstance(comparison, dict) or comparison.keys() != SHORT_DIRECTIONS:
-                raise ValueError('compare INCREASE, KEEP and REDUCE against the same observed holdings')
+            if not isinstance(comparison, dict) or comparison.keys() != feasible:
+                raise ValueError('compare feasible hedge actions for this position: ' + ', '.join(sorted(feasible)))
             proxies = result.get('exposure_basis', {})
             if not isinstance(proxies, dict) or proxies.keys() != set(assets) - {'BTC'}:
                 raise ValueError('cite the frozen exposure relationship for each non-BTC asset counted in the hedge')
@@ -1448,7 +1454,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             judgement['hedged_assets'] = sorted(assets)
             judgement['direction_comparison'] = {action: _text(reason, 'net hedge trade-off at this price')
                                                 for action, reason in comparison.items()}
-    if original and choice in SHORT_DIRECTIONS:
+    if original and choice in feasible:
         unit = result.get('unit_assessment')
         if (not isinstance(unit, dict) or not {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
                 or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs', 'scenarios'}):
@@ -1478,7 +1484,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                                         'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
         if 'scenarios' in unit:
             judgement['unit_assessment']['scenarios'] = hedge_scenarios(price, unit['scenarios'])
-        if choice == 'REDUCE':
+        if can_cover:
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         selection = _text(result.get('reason'), 'why this direction offers the best net protection for the observed spot exposure')
         for finding in (horizon, trigger):
@@ -1490,6 +1496,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     if original:
         applied_policy.update(position_account='MAIN', position_status=view['status'] if main_contract else 'UNKNOWN',
                               review_focus=SHORT_REVIEW)
+        if confirmation:
+            applied_policy.update(position_confirmation=confirmation, position_status=confirmation['status'])
     elif view:
         applied_policy.update(position_status=view['status'], position_account=view['account'])
     if entry:
@@ -1997,6 +2005,7 @@ def decision_state(database, record, *, at, policy=None):
         entry = policy.get('entry_reference')
         mode = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
         policy_changed |= applied_policy.get('entry_reference') != entry or applied_policy.get('analysis_mode') != mode
+        policy_changed |= applied_policy.get('position_confirmation') != policy.get('position_confirmation')
         if payload['subject'] == POSITION_SUBJECT and result.get('decision') not in {'UNRESOLVED', 'NO_POSITION'}:
             if applied_policy.get('review_focus') in {SHORT_REVIEW, 'CYCLE_TAIL_REDUCTION'}:
                 requires_revision |= not result.get('unit_assessment', {}).get('cycle_basis')

@@ -275,90 +275,6 @@ def _declared_basket_purpose(policy, refs, files):
     return policy, refs
 
 
-def _local_source_ref(ref):
-    suffix = str(ref['line_start'])
-    if ref['line_end'] != ref['line_start']:
-        suffix += '-' + str(ref['line_end'])
-    return ref['file'] + '#L' + suffix
-
-
-def _price_fields(owner):
-    payload = owner['payload']
-    policy = payload.get('policy') or {}
-    position = policy.get('inputs', {}).get('position') or {}
-    entry = position.get('entry_reference')
-    if entry is None:
-        return None
-    price = _number(entry.get('price'), 'opening price')
-    source_ref = entry.get('source_ref')
-    if source_ref is None:
-        quotes = {_local_source_ref(ref) for ref in _clauses(payload['refs'])
-                  if OPENING_PRICE.fullmatch(_plain(ref['quote'])) and price in _number_tokens(ref['quote'])}
-        source_ref = next(iter(quotes)) if len(quotes) == 1 else owner['source_ref']
-    return {'price': _normalized(price), 'currency': _text(entry.get('currency'), 'opening price currency'),
-            'observed_at': stamp(_text(entry.get('observed_at'), 'opening price confirmation time')),
-            'source_ref': _text(source_ref, 'opening price confirmation source'),
-            'instrument': _text(entry.get('instrument', position.get('instrument')), 'opening price instrument'),
-            'product': entry.get('product', position.get('product'))}
-
-
-def _price_projection(fields):
-    basis = {**fields, 'direction': 'SHORT'}
-    return {**basis, 'revision': fingerprint(encode(basis))}
-
-
-def entry_reference(db):
-    """Read the confirmed opening price independently of its legacy files."""
-    owner = Entities(db).get('PROFILE', POSITION_OWNER)
-    entry = _price_fields(owner) if owner else None
-    return _price_projection(entry) if entry is not None else None
-
-
-def set_entry_reference(db, *, price, confirmed_at, confirmation_ref):
-    """Replace only the opening-price condition in the caller's writer transaction."""
-    price = _normalized(_number(price, 'opening price'))
-    confirmed = utc(_text(confirmed_at, 'opening price confirmation time'))
-    source = _text(confirmation_ref, 'opening price confirmation source')
-    now = utc()
-    if confirmed > now:
-        raise ValueError('opening price confirmation cannot be in the future')
-    objects = Entities(db)
-    owner = objects.get('PROFILE', POSITION_OWNER)
-    if not owner or owner['payload']['kind'] != 'POSITION' or not owner['payload'].get('policy'):
-        raise Conflict('the existing short policy needs to be established before entering its opening price')
-    previous = _price_fields(owner)
-    if previous:
-        observed = utc(previous['observed_at'])
-        if previous['source_ref'] == source:
-            if previous['price'] == price and observed == confirmed:
-                return _price_projection(previous)
-            raise Conflict('the opening price confirmation source was already used with other details')
-        if confirmed <= observed:
-            raise Conflict('the opening price confirmation must be newer than the stored confirmation')
-
-    payload = owner['payload']
-    policy = payload['policy']
-    inputs = policy['inputs']
-    position = inputs.get('position') or {}
-    scope = previous if previous is not None else position
-    entry = {'price': price, 'currency': _text(scope.get('currency', 'USDT'), 'opening price currency'),
-             'observed_at': stamp(confirmed),
-             'source_ref': source, 'instrument': _text(scope.get('instrument'), 'opening price instrument'),
-             'product': scope.get('product')}
-    updated_inputs = {**inputs, 'position': {**position, 'entry_reference': entry}}
-    updated = {**policy, 'inputs': updated_inputs,
-               'basis': fingerprint(encode({'kind': policy['kind'], 'inputs': updated_inputs}))}
-    objects.put({'kind': 'PROFILE', 'object_id': POSITION_OWNER, 'scope': owner['scope'],
-                 'product': owner['product'], 'active': owner['active'], 'review_at': owner['review_at'],
-                 'valid_until': owner['valid_until'], 'dependencies': owner['dependencies'],
-                 'payload': {**payload, 'policy': updated},
-                 'change_reason': 'record the user-confirmed opening price for the existing short',
-                 'source_ref': source, 'method_version': db.settings.get('release_id', 'confirmed-entry-reference'),
-                 'observed_at': now, 'known_at': now},
-                expected_version=owner['version'], trusted_projection=True)
-    return entry_reference(db)
-
-
 def _store(db, *, subject, kind, policy, refs, files, expected_version, run, active, ended_reason=None):
     objects = Entities(db)
     object_id = PREFIX + subject
@@ -398,18 +314,15 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
     ended_reason = _text(fields.get('reason'), 'why the confirmed scope ended') if not active else None
     existing_short = subject == POSITION_SUBJECT and kind == 'POSITION'
     owner = Entities(db).get('PROFILE', POSITION_OWNER) if existing_short else None
-    saved_entry = _price_fields(owner) if owner else None
     if existing_short and active:
         supplied = fields.get('position') or {}
         if not isinstance(supplied, dict):
             raise ValueError('invalid confirmed position state')
-        if supplied.keys() - {'instrument', 'product', 'direction', 'currency', 'entry_reference'}:
+        if supplied.keys() - {'instrument', 'product', 'direction', 'currency'}:
             raise ValueError('register contract identity and purpose separately from a trade confirmation')
         previous = ((owner or {}).get('payload', {}).get('policy') or {}).get('inputs', {}).get('position', {})
         position = {k: previous[k] for k in ('instrument', 'product', 'direction', 'currency') if k in previous}
-        position.update({key: value for key, value in supplied.items() if key != 'entry_reference'})
-        if saved_entry is not None:
-            position['entry_reference'] = saved_entry
+        position.update(supplied)
         if position or 'position' in fields:
             fields = {**fields, 'position': position}
     policy = _policy(kind, fields) if active else None
@@ -449,10 +362,6 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         for source in (position, local_entry, fields.get('baseline') or {}):
             if source.get('observed_at') and millis(source['observed_at']) > millis(run['known_at']):
                 raise ValueError('confirmed fact observation cannot postdate the source view')
-    elif saved_entry is not None:
-        previous = owner['payload']['policy']
-        position = previous['inputs']['position']
-        policy = _policy(kind, {**previous['inputs'], 'position': {**position, 'entry_reference': saved_entry}})
     result = _store(db, subject=subject, kind=kind, policy=policy, refs=refs, files=files,
                     expected_version=expected_version, run=run, active=active, ended_reason=ended_reason)
     _verify_unchanged(db, files, refs)
@@ -481,7 +390,7 @@ def _position_refs(refs):
     return result
 
 
-def _legacy_views(db, release, files, *, seed_entry=False):
+def _legacy_views(db, release, files):
     from .execution import load_methods
     load_methods(release)
     from v4.position_analysis import analysis_refs, economic_projection, latest, validate_spec
@@ -534,17 +443,7 @@ def _legacy_views(db, release, files, *, seed_entry=False):
         source = raw['short_position']
         refs = [*source['source_refs'], *[ref for ref in clauses if '空单' in ref['quote']
                                          and any(term in ref['quote'] for term in ('补偿', '动态条件'))]]
-        entry = source.get('entry_reference')
-        if entry is not None and seed_entry:
-            try:
-                price_refs = _live_refs([entry['source_ref']], files)
-            except ValueError:
-                short['entry_reference'] = None
-            else:
-                short['entry_reference']['source_ref'] = _local_source_ref(price_refs[0])
-                refs = [*refs, *price_refs]
-        else:
-            short['entry_reference'] = None
+        short.pop('entry_reference', None)
         verify(POSITION_SUBJECT, 'POSITION', {'position': short, 'purpose': plan['short_objective']}, refs)
     return scopes, gaps
 
@@ -555,7 +454,7 @@ def seed(db, release, run):
         return
     files = _files(db)
     try:
-        scopes, gaps = _legacy_views(db, release, files, seed_entry=True)
+        scopes, gaps = _legacy_views(db, release, files)
     except (ValueError, OSError):
         scopes, gaps = {}, {'existing-policy': 'the previous confirmed policy requires source review'}
     objects = Entities(db)
