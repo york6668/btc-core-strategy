@@ -102,7 +102,8 @@ async function binanceOverview(tab) {
 
 async function binanceFlexible(tab) {
   const url = await tab.url(), page = tab.playwright;
-  if (url !== 'https://www.binance.com/zh-CN/my/wallet/account/earn' ||
+  if (!['https://www.binance.com/zh-CN/my/wallet/account/earn',
+        'https://www.binance.com/zh-CN/my/wallet/account/earn/simple-earn/flexible'].includes(url) ||
       !(await page.domSnapshot()).includes('tab "活期" [selected]')) throw Error('需要已登录的理财活期页');
   const table = page.getByRole('table').filter({has:page.getByRole('columnheader',{name:'总金额',exact:true})});
   const header = await table.getByRole('columnheader').allTextContents({timeoutMs:3000});

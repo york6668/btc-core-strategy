@@ -529,6 +529,8 @@ def apply(previous, receipt):
             pattern = (r'/zh-CN/futures/[A-Za-z0-9_]+(?:USDT|USDC)(?:_\d+)?' if product == 'USD-M' else
                        r'/zh-CN/delivery/[A-Za-z0-9]+USD(?:_(?:PERP(?:ETUAL)?|(?:NEXT_)?QUARTER|\d+))?')
             path = re.fullmatch(pattern, url.path, re.IGNORECASE)
+        elif name == 'flexible':
+            path = url.path in (ROUTES['flexible'], ROUTES['flexible'] + '/simple-earn/flexible')
         elif name == 'cash_activity':
             path = url.path in ('/zh-CN/my/wallet/history/overview', '/zh-CN/my/orders/convert/history',
                                 '/zh-CN/my/orders/exchange/tradehistory', '/zh-CN/my/wallet/account/earn')
