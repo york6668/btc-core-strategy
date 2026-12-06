@@ -133,6 +133,25 @@ def economic_edition(base):
         for s, terms in base.get('allocation_terms', {}).items() if terms.get('kind') in ('MONTHLY', 'POSITION'))
 
 
+def recovered_account_quotes(db, old, now):
+    before = old.get('account_basis') or {}
+    prior = (before.get('planning_funds', {}).get('cost_account') or {}).get('positions', {})
+    current = (now.get('account_basis', {}).get('planning_funds', {}).get('cost_account') or {}).get('positions', {})
+    if not before.get('snapshot') or not (old['result'].get('size_review') or {}):
+        return {}
+    added = [a for a, r in prior.items() if r.get('priced_cost_quantity') not in (None, '0')
+             and r.get('known_unrealized_usd') is None and current.get(a, {}).get('known_unrealized_usd') is not None]
+    if not added:
+        return {}
+    marks = trading_accounts.snapshot(db, before['snapshot']).get('valuation_marks', {})
+    recovered = {}
+    for asset in added:
+        currency = (marks.get(asset) or {}).get('currency')
+        if currency and currency != 'USD' and currency not in marks:
+            recovered.setdefault(currency + '/USD', []).append(asset)
+    return recovered
+
+
 def _edition_correction(db, base, portfolio, market):
     if not base or not portfolio or portfolio['payload']['market'] != market:
         return None
@@ -167,6 +186,11 @@ def _edition_correction(db, base, portfolio, market):
                     and review.get('account_known_unrealized_usd') is not None):
                 return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
                         'reason': '上份实收补仓决定使用了资产页显示的盈亏。本次已按实际成交、费用和可核实的存量成本重新评估金额。'}
+            recovered = recovered_account_quotes(db, old, now)
+            if recovered:
+                details = '，'.join(pair + ' 涉及的' + '、'.join(sorted(assets)) for pair, assets in sorted(recovered.items()))
+                return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
+                        'reason': '上份实收的已核浮盈亏缺少美元折算。本次补齐 ' + details + ' 持仓估值，并重新比较了补仓金额。'}
         # Correct the original statement against the assets observable when the recipient first saw it.
         if scoped_spot:
             original = trading_accounts.adopted_spot_view(db, old)

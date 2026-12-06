@@ -699,6 +699,12 @@ def account(ledger, marks, connector=None, spot=None):
                 entry['known_unrealized_usd'] = num(diff)
                 unrealized += diff
                 priced_any = True
+        elif book and Decimal(book['priced_cost_quantity']):
+            quote = marks.get(a)
+            if quote:
+                entry.update(native_price=quote['price'], native_price_currency=quote['currency'],
+                             native_mark_as_of=quote['as_of'])
+            entry['missing_valuation_pair'] = (quote['currency'] if quote else a) + '/USD'
         result[a] = entry
     full = bool(
         overview.get('unfiltered')

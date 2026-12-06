@@ -482,7 +482,7 @@ def member_view(payload, ref, subject, policy):
             cost=funds['cost_account']
             stable['planning_funds']['cost_account']={
                 'status':cost['status'],'positions':{a:{k:p[k] for k in ('quantity','known_quantity','unknown_quantity',
-                    'gap','priced_cost_quantity','open_cost','open_cost_usd','known_unrealized_usd') if k in p}
+                    'gap','priced_cost_quantity','open_cost','open_cost_usd','known_unrealized_usd','missing_valuation_pair') if k in p}
                     for a,p in cost['positions'].items()}}
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
 

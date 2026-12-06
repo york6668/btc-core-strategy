@@ -135,6 +135,11 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
         if members.intersection(peers):
             members.update(peers)
     group = {asset: positions.get(asset, {}) for asset in sorted(members)}
+    unvalued = {}
+    for asset, position in positions.items():
+        pair = position.get('missing_valuation_pair')
+        if pair:
+            unvalued.setdefault(pair, []).append(asset)
     pnls = [Decimal(item['known_unrealized_usd']) for item in group.values() if 'known_unrealized_usd' in item]
     unknown = [asset for asset, item in group.items() if item.get('quantity') is None or item.get('gap') or
                (Decimal(item['quantity']) and (item.get('known_unrealized_usd') is None or
@@ -198,7 +203,7 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
             'after_contributions': cash_forecast(funds, currency, outstanding, amount, at)})
     return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
             'group_known_unrealized_usd': decisions._amount_text(sum(pnls)) if pnls else None,
-            'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'marks_as_of': times,
+            'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'missing_account_marks': unvalued, 'marks_as_of': times,
             'common_horizon': next(iter(horizons)) if comparable else None, 'horizon_days': days,
             'cash_return_pct': str(cash_return) if cash_return is not None else None,
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis'),
@@ -408,6 +413,8 @@ def summary(choice):
             diff=Decimal(pnl)
             scope='全账户' if review['account_status']=='COMPLETE' else '已核成本且有报价的持仓'
             line+=f" {scope}当前净浮{'亏' if diff<0 else '盈'} {abs(diff):,.2f} 美元。"
+        for pair, assets in (review.get('missing_account_marks') or {}).items():
+            line += ' 缺少 ' + pair + ' 行情，' + '、'.join(assets) + ' 的已核持仓尚待计入。'
         group = review.get('group_known_unrealized_usd')
         if group is not None:
             delta = Decimal(group)

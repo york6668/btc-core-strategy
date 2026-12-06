@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import tempfile
@@ -18,7 +19,17 @@ def utc(value=None):
     if value is None:
         return datetime.now(timezone.utc)
     if isinstance(value, str):
-        value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        timestamp = value.replace('Z', '+00:00')
+        try:
+            value = datetime.fromisoformat(timestamp)
+        except ValueError:
+            # Python 3.9 on the capture host accepts only three or six
+            # fractional digits. Venues also publish RFC 3339 nanoseconds.
+            normalized = re.sub(r'(?<=:\d{2})\.(\d+)(?=[+-]\d{2}:\d{2}$)',
+                                lambda m: '.' + m[1][:6].ljust(6, '0'), timestamp)
+            if normalized == timestamp:
+                raise
+            value = datetime.fromisoformat(normalized)
     if value.tzinfo is None:
         raise ValueError('time must include a timezone')
     return value.astimezone(timezone.utc)
