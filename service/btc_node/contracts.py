@@ -140,7 +140,7 @@ MARKET_RESULT = {
                    'Give result.cross_market as [{markets:[...],primary,alternatives:[...],participation}]. Cover BTC, SPX, NDX once '
                    'per assessment; group markets with the same driver and include other relevant valuation/<name> entries. '
                    'For each group explain the pricing impact on the primary path and each alternative in order, and the cost '
-                   'of participating versus waiting. These effects are displayed with the corresponding finding. Keep the original '
+                   'of participating versus waiting. Use their joint impact in the author’s scenario implications and participation decision. Keep individual group effects and the original '
                    'observations in assessments, valuations and conditions. The service derives value, crosscheck and invalidation. '
                    'Count overlapping cash-flow or discount-rate effects once. '
                    'Write each product valuation once in valuations[name] with '
@@ -176,7 +176,7 @@ PERSONAL_RESULT = {
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
                    'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '
-                   'For a watch provide topup.size_review={reason,loss_effect,reconsider_when,reduced_amount?,horizon?,horizon_days?,cost_pct?,cost_basis?}. Use loss_effect to say how the verified loss changes size, or why cash, value or entry terms bind first. Compare waiting, reduced and registered size with the bound cost_account, next contributions and the same-horizon cash alternative. For one common frozen investment period, omit the personal horizon label in size_review and basket_comparison. Use the frozen calendar days, or supply horizon_days when an older public valuation only names the period. BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
+                   'Before choosing, read trading.personal {topup_comparison:{cost_pct,cost_basis,reduced_amount?,basket_comparison?,comparison_amount?}}. For a watch submit topup.size_review {reason,reconsider_when,cash_order,decisive_factor?,reduced_amount?,horizon?,horizon_days?,cost_pct?,cost_basis?,loss_effect?}. Set decisive_factor to NET_RETURN, FUNDING, EXPOSURE, ENTRY or EVIDENCE for the chosen amount. Give the decisive reason only. A confirmed positive entry can be deferred for a fundable smaller size only with risk_tradeoff {source,quote,reason} weighing the frozen holding countercase at that size. Compare waiting, reduced and registered size with the bound cost_account, next contributions and the same-horizon cash alternative. For one common frozen investment period, omit the personal horizon label in size_review and basket_comparison. Use the frozen calendar days, or supply horizon_days when an older public valuation only names the period. BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
                    'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
@@ -206,7 +206,10 @@ TRADING_FIELDS = {
     'personal_ready': ({}, []),
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
-    'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT, 'hedge_only': {'type': 'boolean'},
+    'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'topup_comparison': obj({'basket': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
+                                           'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
+                                           'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
     'seed_policy': ({}, []),
     'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':VERSION,

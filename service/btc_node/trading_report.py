@@ -334,10 +334,13 @@ def present(document, presentation):
 def displayed_modules(document):
     """Text actually shown under each item, independent of the full decision copy and the lead."""
     shorten = document.get('presentation', {}).get('shorten', {})
-    if not shorten:
-        return document['modules']
-    return {name: {item: '\n\n'.join(shorten[name + '.' + item]) if name + '.' + item in shorten else text
-                   for item, text in entries.items()} for name, entries in document['modules'].items()}
+    sections = document['modules']
+    if shorten:
+        sections = {name: {item: '\n\n'.join(shorten[name + '.' + item]) if name + '.' + item in shorten else text
+                           for item, text in entries.items()} for name, entries in sections.items()}
+    if document.get('omit_budget_balance') and 'allocation.cash' not in document['pending_review']:
+        sections = {**sections, 'allocation': {**sections['allocation'], 'cash': ''}}
+    return sections
 
 
 def _item_label(name, item):
@@ -352,6 +355,32 @@ def portfolio_lead(joint):
     text = joint['text']
     reason = joint.get('reason')
     return text + ' ' + reason if reason and reason not in text else text
+
+
+def intraday_leads(document, notices):
+    """Move the verified change from its adopted item to the first screen of an intraday edition."""
+    sections = displayed_modules(document)
+    leads = []
+    for notice in notices:
+        change = notice['change']
+        if change['impact'] == 'PLAN_READY':
+            continue
+        path = change['path']
+        section, item = path.split('.', 1)
+        source = sections[section].get(item, '')
+        excerpt = change['after']
+        start = source.find(excerpt)
+        if start < 0 or path in document['pending_review']:
+            continue
+        spans = [(a, b) for a, b in _sentence_spans(source) if a < start + len(excerpt) and b > start]
+        if not spans:
+            continue
+        left = 0 if item == POSITION_SUBJECT else spans[0][0]
+        lead = next((item for item in lead_excerpts(document.get('presentation', {}))
+                     if item['path'] == path and excerpt in item['quote']), {'path': path, 'quote': source[left:spans[-1][1]]})
+        if lead not in leads:
+            leads.append(lead)
+    return leads
 
 
 def render(document):
@@ -369,8 +398,18 @@ def render(document):
         parts.append('**更正**　' + document['correction_reason'])
     joint = document.get('portfolio_conclusion') or {}
     joint_leads = not document['limited'] and joint.get('placement') == 'lead'
+    changes = document.get('change_leads', [])
+    featured = {}
+    for change in changes:
+        name, item = change['path'].split('.', 1)
+        parts.append('**本轮变化**　' + (_item_label(name, item) if name == 'market' else '') + change['quote'])
+        featured.setdefault(change['path'], []).append(change['quote'])
     if joint_leads:
         parts.append('**本轮安排**　' + portfolio_lead(joint))
+    arrangement = document.get('arrangement_lead')
+    if arrangement:
+        parts.append('**本轮安排**　' + arrangement['quote'] + (' ' + arrangement['schedule'] if arrangement.get('schedule') else ''))
+        featured.setdefault(arrangement['path'], []).append(arrangement['quote'])
     featured_event = None
     for lead in lead_excerpts(document.get('presentation', {})):
         if document['limited']:
@@ -382,16 +421,26 @@ def render(document):
         else:
             # A scenario or market-specific observation still needs its attribution above the modules.
             name, item = lead['path'].split('.', 1)
+            if any(lead['quote'] in quote for quote in featured.get(lead['path'], [])):
+                continue
             if not joint_leads or lead['quote'] not in portfolio_lead(joint):
                 parts.append(_item_label(name, item) + lead['quote'])
+            if document.get('decision_display'):
+                featured.setdefault(lead['path'], []).append(lead['quote'])
     for name, (title, items) in SECTIONS.items():
         parts.append('## ' + title)
-        if name == 'allocation' and not document['limited'] and joint and not joint_leads:
+        if name == 'allocation' and not document['limited'] and joint and joint.get('placement', 'allocation') == 'allocation':
             parts.append(portfolio_lead(joint))
         order = document['member_order'] if name == 'allocation' else items
         for item in order:
-            paragraph = _item_label(name, item) + sections[name][item]
-            marked = document['pending_review'].get(name + '.' + item)
+            path = name + '.' + item
+            passage = sections[name][item]
+            for quote in featured.get(path, ()):
+                passage = passage.replace(quote, '', 1).strip()
+            marked = document['pending_review'].get(path)
+            if not passage and not marked:
+                continue
+            paragraph = _item_label(name, item) + passage
             if marked:
                 if 'judgement_times' in document:
                     source_at = document['judgement_times'].get(name + '.' + item)

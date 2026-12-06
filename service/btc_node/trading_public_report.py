@@ -247,7 +247,7 @@ def adopted_sections(result):
     alternatives = [trading_decisions.investment_text(result, 'alternative/' + str(i)) for i in range(len(result['alternatives']))]
     return {'market': {k: trading_decisions.finding_text(v) for k, v in findings['markets'].items()},
             'outlook': {'primary': trading_decisions.investment_text(result, 'primary'), 'alternative': '\n\n'.join(alternatives)},
-            'opportunities': {'comparison': result['value']}, 'crosschecks': {'evidence': result['crosscheck']},
+            'opportunities': {'comparison': trading_decisions.investment_text(result, 'participation')}, 'crosschecks': {'evidence': result['crosscheck']},
             'risks': {'conditions': result['invalidation']}}
 
 
@@ -261,6 +261,7 @@ def judgement_sources(result):
         sections = adopted_sections(result)
         sources.update({'assessment/' + name: text for name, text in sections['market'].items()})
         sources['primary'] = sections['outlook']['primary']
+        sources['value'] = sections['opportunities']['comparison']
         for i in range(len(result['alternatives'])):
             path = 'alternative/' + str(i)
             sources[path] = trading_decisions.investment_text(result, path)
@@ -520,7 +521,8 @@ def freeze(db, run, target, market, draft, *, independent):
 def for_report(db, run, target, market, base):
     from .trading import report_basis
     copy = read(db, target, market, base)
-    if not copy and base and base.get('public_market') == trading_decisions.binding(market):
+    if (not copy and base and base.get('public_market') == trading_decisions.binding(market)
+            and not (PATHS.intersection(base.get('_excerpted_items', ())) and market['payload']['result'].get('findings'))):
         sources = base.get('market_sources', {})
         copy = {'market': base['public_market'], 'base_report_id': base['report_id'],
                 'sections': {name: base['modules'][name] for name in ITEMS},
@@ -532,5 +534,10 @@ def for_report(db, run, target, market, base):
     if not copy:
         raise Conflict('freeze the public report items for this market and destination baseline with trading.market')
     if copy['basis'] != report_basis(db, run, market, {}, copy['sources']):
+        result = market['payload']['result']
+        if result.get('findings') and result.get('cross_market') and copy['sections'] != adopted_sections(result):
+            # A previous edition expanded the saved group analysis into each public paragraph.
+            # Reproject the same author's frozen findings against this edition's actual receipt.
+            return prepare(db, run, target, market, base, {'base_report_id': (base or {}).get('report_id')}, independent=False)
         raise Conflict('the public report inputs changed; review and freeze the public wording again')
     return copy

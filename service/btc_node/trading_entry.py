@@ -162,12 +162,13 @@ def economic_test(raw, criterion):
     return {'metric': metric, 'unit': unit, 'direction': direction, 'quarters': periods}
 
 
-def economics(db, raw, valuation, entry, at, after):
+def economics(db, raw, valuation, entry, at, after, *, require_met=True):
     test = economic_test(entry.get('test'), entry['criterion'])
     rows = raw.get('periods') if isinstance(raw, dict) else None
     if not isinstance(raw, dict) or raw.get('asset') != entry['asset'] or not isinstance(rows, list) or len(rows) != test.get('quarters', 0) + 1:
         raise Conflict('show a baseline and the complete registered sequence of economic periods')
     previous_period = previous_value = None
+    meets_entry = True
     accepted = []
     for item in rows:
         proof = observed(db, item, valuation, at, 0)
@@ -189,10 +190,12 @@ def economics(db, raw, valuation, entry, at, after):
             raise Conflict('the cited period does not establish the actual registered economic metric')
         if ('threshold' in test and (value < Decimal(test['threshold']) if test['direction'] == 'AT_LEAST'
                                       else value > Decimal(test['threshold']))):
-            raise Conflict('the economic observation is outside the registered metric threshold')
-        if previous_period is not None and (index != previous_period + 1 or
-              (value <= previous_value if test['direction'] == 'RISING' else value >= previous_value)):
-            raise Conflict('the consecutive observations do not satisfy the registered direction')
+            meets_entry = False
+        if previous_period is not None:
+            if index != previous_period + 1:
+                raise Conflict('supply consecutive economic periods for the registered direction')
+            if value <= previous_value if test['direction'] == 'RISING' else value >= previous_value:
+                meets_entry = False
         accepted.append({**proof, 'period': item['period'], 'value': dec._amount_text(value)})
         previous_period, previous_value = index, value
     last = accepted[-1]
@@ -203,7 +206,10 @@ def economics(db, raw, valuation, entry, at, after):
         last['published_at'] = published
     if (millis(last['published_at']) if last.get('published_at') else last['observed_ms']) <= after:
         raise Conflict('the last reported observation predates the registered economic entry')
-    return {'asset': entry['asset'], 'test': test, 'periods': accepted}
+    if require_met and not meets_entry:
+        raise Conflict('the economic observations do not satisfy the registered threshold or direction')
+    result = {'asset': entry['asset'], 'test': test, 'periods': accepted}
+    return result if require_met else {**result, 'entry_met': meets_entry}
 
 
 def value_supported(passage, amount, unit):
@@ -240,7 +246,7 @@ def cash_holding_period(estimates, assumptions):
     return frozen, days
 
 
-def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None):
+def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None, require_positive=True):
     legs = raw.get('legs') if isinstance(raw, dict) else None
     if not isinstance(legs, dict) or legs.keys() != weights.keys():
         raise ValueError('compare every original-weight constituent with cash over the same holding period')
@@ -329,6 +335,6 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         gross += Decimal(str(weight)) * (fair / Decimal(offer['price']) - 1)
         result['legs'][asset] = item
     advantage = gross - cash - costs
-    if advantage <= 0:
+    if require_positive and advantage <= 0:
         raise Conflict('the original-weight investment offers no positive advantage over holding the settlement currency')
     return {**result, 'net_advantage_pct': dec._amount_text(advantage)}

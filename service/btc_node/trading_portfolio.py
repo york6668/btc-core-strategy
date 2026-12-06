@@ -103,6 +103,14 @@ def scenario_review(database, portfolio, market):
             'requires_adoption': requires_adoption}
 
 
+def spot_action(discipline):
+    action = discipline['decision']
+    if action == 'REDUCE':
+        quantities = '、'.join(f'{qty} {asset}' for asset, qty in discipline['reductions'].items())
+        return '已有现货减持 ' + quantities + '。'
+    return '已有现货继续持有。' if action == 'HOLD' else '已有现货的持有或减持安排待核。'
+
+
 def _choice(record):
     payload = record['payload']
     result = payload['result']

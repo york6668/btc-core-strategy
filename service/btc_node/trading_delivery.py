@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities, key as entity_key
-from . import trading_accounts, trading_decisions, trading_policy, trading_report
+from . import trading_accounts, trading_decisions, trading_policy, trading_portfolio, trading_report
 from .binance_costs import REALTIME_REWARD
 
 
@@ -165,10 +165,10 @@ def corrected_cash_shortfall(db, old, now):
     after = shortfalls(current)
     cleared = any(q < 0 <= after[key] for key, q in shortfalls(prior).items() if key in after)
     pool = current.get('cash_pool')
-    if pool and pool['eligible'] is not None and not prior.get('cash_pool'):
+    if cleared and pool and pool['eligible'] is not None and not prior.get('cash_pool'):
         line = (f"前次资金测算只采用了 {unit} 余额。本次把可调配的 USDC 和 USDT 按 1:1 合计，"
                 f"已核可调配资金为 {Decimal(pool['eligible']):,.2f}。")
-        return line + ('前次据此预计的定投资金缺口应撤回。' if cleared else '')
+        return line + '前次据此预计的定投资金缺口应撤回。'
     if not cleared:
         return None
     basis = old.get('account_basis') or {}
@@ -227,7 +227,7 @@ def _edition_correction(db, base, portfolio, market):
             reward = new_cost.get('booked_cash_results', {}).get(REALTIME_REWARD) or {}
             old_rwusd = old_cost.get('booked_cash_results', {}).get('RWUSD - Distribution') or {}
             new_rwusd = new_cost.get('booked_cash_results', {}).get('RWUSD - Distribution') or {}
-            if (old_rwusd.get('unpriced') and new_rwusd.get('original') == old_rwusd.get('original')
+            if ('已核利息、分红' in visible.get('cash', '') and old_rwusd.get('unpriced') and new_rwusd.get('original') == old_rwusd.get('original')
                     and new_rwusd.get('unpriced') == 0):
                 corrections.append('上份实收的收益净额未含可折算的 RWUSD 派息。本次按当时每份可赎 1 USDC '
                                    '及同期美元汇率补计。')
@@ -235,20 +235,30 @@ def _edition_correction(db, base, portfolio, market):
                     and utc(reward['first_at']) <= utc(old_cost['as_of'])
                     and REALTIME_REWARD not in old_cost.get('booked_cash_results', {})):
                 corrections.append('上份实收的收益合计遗漏了直接累积在活期持仓里的实时收益。本次按逐日原件补计，并与发至现货的阶梯奖励核重。')
-            if recovered:
+            if recovered and ('浮盈亏' in visible.get('cash', '') or '净浮' in passage):
                 details = '，'.join(pair + ' 涉及的' + '、'.join(sorted(assets)) for pair, assets in sorted(recovered.items()))
                 corrections.append('上份实收的已核浮盈亏缺少美元折算。本次补齐 ' + details + ' 持仓估值，并重新比较了补仓金额。')
             cash_change = corrected_cash_shortfall(db, old, now)
-            if cash_change:
+            shown_funding = passage + visible.get('cash', '') + (base.get('portfolio_conclusion') or {}).get('text', '')
+            if cash_change and re.search(r'缺口|不足|不够|短缺', shown_funding):
                 corrections.append(cash_change)
             old_size = old['result'].get('size_review') or {}
-            if (old_size.get('common_horizon') and old_size.get('horizon_days') and not old_size.get('valuation_gaps')
+            if old_size.get('scenarios'):
+                from .trading_topup import check_cash_claim
+                try:
+                    check_cash_claim(passage, old_size)
+                    headline = base.get('portfolio_conclusion') or {}
+                    if headline.get('placement') != 'members':
+                        check_cash_claim(headline.get('text'), old_size, joint=True)
+                except Conflict:
+                    corrections.append('上份实收对整组补仓相对持币的回报方向表述有误。请按原轮同期限净差额说明正确的排序及本轮安排。')
+            if ('需对齐' in passage and old_size.get('common_horizon') and old_size.get('horizon_days') and not old_size.get('valuation_gaps')
                     and old_size.get('cash_rate_type') == 'MARGINAL' and old_size.get('cost_pct') is not None
                     and old_size.get('cash_comparison_gap') and not review.get('cash_comparison_gap')
                     and any(s.get('advantage_vs_cash') is not None and Decimal(s['amount']) > 0
                             for s in review.get('scenarios', ()))):
                 corrections.append('上份实收的方案比较漏列了缩额和原额相对持币的金额差。本轮把现金与整组估值绑定到同一个冻结持有期，列出各档净差额。')
-            if (old_size.get('cash_rate_type') == 'UPPER_BOUND' and old_size.get('cash_return_pct') is not None
+            if (re.search('年利率|年化|持币收益|活期收益', passage) and old_size.get('cash_rate_type') == 'UPPER_BOUND' and old_size.get('cash_return_pct') is not None
                     and 'cash_return_upper_pct' in review):
                 corrections.append('上份实收把活期展示的最高年利率用于整笔补仓金额。该数只表示上限，本次按可赎本金所在档位重新比较持币收益。'
                                    if review.get('cash_rate_type') == 'MARGINAL' else
@@ -364,6 +374,12 @@ def allocation_updates(db, base, portfolio, market):
     previously_shown = {r['object_id']: r for r in base.get('decisions', ())}
     objects = Entities(db)
     changes = []
+    spot = portfolio['payload'].get('spot_discipline')
+    prior_spot = base.get('allocation_terms', {}).get('spot', {})
+    if spot and prior_spot and displayed.get('spot') and any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions')):
+        changes.append({'member': trading_decisions.binding(portfolio),
+                        'change': {'impact': 'PLAN', 'base_report_id': base['report_id'], 'path': 'allocation.spot',
+                                   'before': displayed['spot'], 'after': trading_portfolio.spot_action(spot)}})
     for subject, ref in portfolio['payload']['decisions'].items():
         prior = base.get('allocation_terms', {}).get(subject)
         before = displayed.get(subject)
@@ -386,13 +402,25 @@ def allocation_updates(db, base, portfolio, market):
                 previous = old['payload']['result']
                 risk_explained = any(result.get(key) and not previous.get(key)
                                      for key in ('risk_acceptance', 'case_basis', 'unit_assessment'))
-        if not (changed or date_changed or retired_premise or risk_explained):
+        value_changed = False
+        if prior_ref and prior_ref != ref and result.get('size_review'):
+            from .trading_topup import cash_order, funding_paths
+            old = objects.get('PLAN', ref['object_id'], version=prior_ref['version'])
+            prior_size = (old or {}).get('payload', {}).get('result', {}).get('size_review')
+            if prior_size and trading_decisions.binding(old) == prior_ref:
+                current_size = result['size_review']
+                value_changed = list(cash_order(prior_size['scenarios']).values()) != list(cash_order(current_size['scenarios']).values())
+                risk_explained = (funding_paths(prior_size) != funding_paths(current_size)
+                                  or bool(prior_size.get('risk_tradeoff')) != bool(current_size.get('risk_tradeoff')))
+        if not (changed or date_changed or retired_premise or risk_explained or value_changed):
             continue
-        after = result['reason'].split('。', 1)[0].strip()
-        if after in before:
-            after = result['reason']
-        if after and after not in before:
-            changes.append({'member': ref, 'change': {'impact': 'RISK' if retired_premise or risk_explained else 'PLAN', 'base_report_id': base['report_id'],
+        reader = trading_decisions.allocation_decision_text(member['payload']) or result['reason']
+        after = next((s for s in trading_report.sentences(reader) if s not in before), None)
+        if not after and (value_changed or (risk_explained and result.get('size_review'))):
+            raise Conflict('revise the basket sizing reason to explain the changed return or funding risk even when the amount stays the same')
+        if after:
+            impact = 'PLAN' if changed or date_changed else 'VALUE' if value_changed else 'RISK'
+            changes.append({'member': ref, 'change': {'impact': impact, 'base_report_id': base['report_id'],
                             'path': 'allocation.' + subject, 'before': before, 'after': after}})
     return changes
 
@@ -449,7 +477,8 @@ def missing_monthly_comparison(db, base, portfolio, market):
         # Both structured formats display the original author's reason. The old
         # format also appended working notes. Earlier free-form copy needs review
         # by its author when the monetary terms alone cannot establish an omission.
-        if prior_result.get('comparison_at_price') and ' '.join(prior_result['reason'].split()) not in ' '.join(shown.split()):
+        if (not base.get('decision_display') and prior_result.get('comparison_at_price')
+                and ' '.join(prior_result['reason'].split()) not in ' '.join(shown.split())):
             affected.append(subject)
     if affected:
         reason = ('上份实收缺少当时的政策定价对现买与留存排序的影响。' if rate_update else

@@ -610,7 +610,8 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     legacy_hedge = (frozen_display and record and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
                     and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW)
     gap = decisions.assessment_gap(record['payload']) if record and not legacy_hedge else None
-    if frozen_display and gap in ('reassess_basket_entry_from_product_value', 'reassess_concentration_and_cost_of_waiting'):
+    if frozen_display and gap in ('reassess_basket_entry_from_product_value', 'reassess_concentration_and_cost_of_waiting',
+                                  'reassess_comparison_with_cash'):
         gap = None
     if gap:
         checks = []
@@ -800,10 +801,6 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope)
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
                                   'risk_basis': holding_risk_basis(holdings, market_inputs)}
-    if discipline['decision'] == 'REDUCE':
-        quantities = '、'.join(f'{q} {a}' for a, q in discipline['reductions'].items())
-        if not all(f'{q} {a}' in conclusion for a,q in discipline['reductions'].items()):
-            assessed['conclusion'] += ' 已有现货建议减持 ' + quantities + '。' + discipline['reason']
     for subject, ref in reuse.items():
         record = trading_decisions.current_decision(db, subject)
         if not record or reference(record) != ref or former.get(subject) != ref:
@@ -883,6 +880,11 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             if recommended > eligible or eligible - recommended >= Decimal('0.01'):
                 raise Conflict('allocate the actual currency shortfall across the scheduled baskets')
     trading_decisions.check_joint_reason(conclusion, records, scenarios=trading_portfolio.scenario_effects(assessed))
+    for record in records.values():
+        sizing = record['payload']['result'].get('size_review')
+        if sizing:
+            from .trading_topup import check_cash_claim
+            check_cash_claim(conclusion, sizing, joint=True)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()
     if affected:
@@ -1105,6 +1107,19 @@ def invoke(db, method, params):
             raise ValueError('the independent research has no confirmed result yet')
         return {**outcome, 'body': db.blobs.get(outcome['artifact_digest']).decode()}
     if action == 'personal':
+        if 'topup_comparison' in params:
+            if len(params) != 1:
+                raise ValueError('request the basket comparison on its own')
+            from . import trading_topup
+            market = frozen_market(db, run)
+            scope, _ = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+            subject = 'basket-topup'
+            if subject not in scope:
+                raise Conflict('the whole-basket policy must be active for a size comparison')
+            return trading_topup.comparison_view(
+                db, scope[subject], trading_decisions.market_inputs(db, market, at=run['known_at']),
+                reference(market), trading_decisions.current_decision(db, subject), run['known_at'],
+                params['topup_comparison'], run_ref=run['ref'])
         if params.get('operation_records'):
             if 'followup' in params:
                 raise ValueError('read the operation records or one specific arrangement')
@@ -1165,6 +1180,12 @@ def checked_change(db, target, base, record, change, condition_review=None):
         if change['impact'] not in {'CYCLE', 'RISK', 'VALUE'}:
             raise ValueError('identify a material change in cycle, investment risk or participation value')
         trading_public_report.changed_judgement(db, target, base, record, path, before, after)
+    elif record['object_id'] == trading_portfolio.OBJECT_ID:
+        spot = record['payload'].get('spot_discipline')
+        shown = trading_report.displayed_modules(base)['allocation'].get('spot', '')
+        if (path != 'allocation.spot' or change['impact'] not in {'PLAN', 'RISK'} or not spot or
+                before not in shown or after in shown or after not in (trading_portfolio.spot_action(spot) + ' ' + spot['reason'])):
+            raise Conflict('compare the adopted spot action or risk with its actual previous display')
     else:
         subject = record['payload']['subject']
         if path != 'allocation.' + subject or change['impact'] not in {'PLAN', 'RISK', 'VALUE'}:
@@ -1199,6 +1220,8 @@ def checked_change(db, target, base, record, change, condition_review=None):
         active = result.get('conditional_actions', {}).get('PRESENT', result)
         sources = [active.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'amount_basis')]
         sources.extend(result.get('direction_comparison', {}).values())
+        if result.get('size_review'):
+            sources.append(trading_decisions.allocation_decision_text(record['payload']))
         if continuation:
             sources = [continuation]
         if condition_review is not None:
@@ -1214,7 +1237,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
             or set(notification) - {'reason', 'kind', 'due_at', 'scope', 'change'}):
         raise ValueError('provide the actual reason for a material feedback obligation')
     notification = dict(notification)
-    subject = record['payload']['subject']
+    subject = 'spot' if record['object_id'] == trading_portfolio.OBJECT_ID else record['payload']['subject']
     change = notification.pop('change', None)
     target = None
     if notification.get('kind', 'UPDATE') == 'UPDATE':
@@ -1227,7 +1250,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
         if record['payload'].get('policy', {}).get('kind') == 'TOPUP' and change is None:
             terms = trading_portfolio._choice(record)
             trigger_ref = trigger_ref or identity((base or {}).get('report_id'), subject,
-                                                  {k: terms.get(k) for k in ('decision', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')})
+                                                  {k: terms.get(k) for k in ('decision', 'basket', 'amount', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')})
         if change is not None:
             if condition_review is not None:
                 key = delivery._obligation_id({'subject': subject, 'kind': 'UPDATE', 'trigger_ref': trigger_ref,
@@ -1254,7 +1277,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                                         binance_ledger.position_effect(record['payload']['policy']))
                     compared = ('decision', 'amount', 'currency', 'conditional_actions')
                     if record['payload']['policy']['kind'] == 'TOPUP':
-                        compared = ('decision', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
+                        compared = ('decision', 'basket', 'amount', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
                     if not position_changed and all(before.get(k) == after.get(k) for k in compared):
                         return 'ASSESSMENT_ONLY'
     elif change is not None:
@@ -1439,6 +1462,9 @@ def report_basis(db, run, market, records, selected, portfolio=None, *, public_s
                 basis['allocation.' + subject]['input_review'] = review
         if record['payload']['policy']['kind'] == 'TOPUP':
             basis['allocation.' + subject] = trading_portfolio._choice(record)
+    if (portfolio or {}).get('spot_discipline'):
+        discipline = portfolio['spot_discipline']
+        basis['allocation.spot'] = {k: discipline.get(k) for k in ('decision', 'reductions', 'reason')}
     for subject, comparison in (portfolio or {}).get('compensation', {}).items():
         path = 'allocation.' + subject
         basis[path] = [basis.get(path), comparison]
@@ -1539,6 +1565,13 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         from .trading_report_inputs import allocation_changes
         changes['allocation'] = allocation_changes(base, allocation_edits, terms, basis, records, portfolio,
                                                   correction=purpose == 'CORRECTION', assessed_at=assessed_at)
+        spot = (portfolio or {}).get('payload', {}).get('spot_discipline')
+        if spot:
+            members.insert(members.index(position_key) if position_key in members else len(members), 'spot')
+            terms['spot'] = {k: spot[k] for k in ('decision', 'reductions') if k in spot}
+            terms['spot']['kind'] = 'SPOT'
+            changes['allocation']['spot'] = trading_portfolio.spot_action(spot) + ' ' + spot['reason']
+            source_times['allocation.spot'] = source_times['allocation.cash']
         reviewed.difference_update('allocation.' + subject for subject, record in records.items()
                                    if subject in changes['allocation'] and record['payload']['result'].get('comparison_at_price'))
         market_end = market['payload']['result']['valid_until']
@@ -1549,6 +1582,8 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         budgets = [expiries['allocation.' + subject] for subject, record in records.items()
                    if record['payload']['policy']['kind'] == 'MONTHLY']
         expiries['allocation.cash'] = min(budgets, key=millis, default=market_end)
+        if spot:
+            expiries['allocation.spot'] = market_end
         if position:
             if position_edit is not None or delivery.position_action(position) != 'NO_POSITION':
                 from .trading_report_inputs import position_explanation, prior_position
@@ -1607,10 +1642,17 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     document['public_market'] = base['public_market'] if support else public_copy['market']
     if explanation:
         document['position_explanation'] = explanation
+    if support is None:
+        document['decision_display'] = True
+        # A fully allocated monthly budget is not the available account cash.
+        document['omit_budget_balance'] = bool(terms['cash'] and
+            all(isinstance(row, dict) and row and all(v is not None and Decimal(v) == 0 for v in row.values())
+                for row in terms['cash'].values()) and not any(t.get('unavailable') for t in terms.values()))
+    elif base and base.get('decision_display'):
+        document['decision_display'] = True
+        document['omit_budget_balance'] = base.get('omit_budget_balance', False)
     if support is None and portfolio and portfolio['payload'].get('conclusion'):
         headline = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion'], 'placement': 'lead'}
-        if not any(item.get('kind') == 'TOPUP' for item in terms.values()):
-            headline['reason'] = portfolio['payload']['primary']
         document['portfolio_conclusion'] = headline
         body = trading_report.render(document)
     measured = (set(base.get('account_assessed_members', ())) if support else
@@ -1855,7 +1897,7 @@ def feedback(db, run, release, action, params):
             document['correction_reason'] = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
         if presentation is not None:
             document = trading_report.present(document, presentation)
-        if presentation is not None or displayed_correction:
+        if presentation is not None or displayed_correction or document.get('decision_display'):
             body = trading_report.render(document)
         obligations = set(params.pop('obligation_ids', []))
         daily_update = False
@@ -1872,22 +1914,27 @@ def feedback(db, run, release, action, params):
                 obligations.update(key for key, item in open_notices.items() if event and event == item['trigger_ref'])
             if change is not None and not obligations:
                 source = next((ref for ref in refs if ref['digest'] == event and
-                               ref['object_id'] != trading_portfolio.OBJECT_ID), None)
+                               (ref['object_id'] != trading_portfolio.OBJECT_ID or change.get('path') == 'allocation.spot')), None)
                 if source is None:
                     raise ValueError('bind the intraday change to its adopted market or member decision')
                 record = Entities(db).get(source['kind'], source['object_id'], version=source['version'])
                 change = checked_change(db, target, base, record, change)
-                direct_notice = {'decision': source, 'subject': record['payload']['subject'],
-                                 'trigger_ref': event, 'change': change}
-                if record['payload']['subject'] == trading_policy.POSITION_SUBJECT:
+                subject = 'spot' if record['object_id'] == trading_portfolio.OBJECT_ID else record['payload']['subject']
+                direct_notice = {'decision': source, 'subject': subject, 'trigger_ref': event, 'change': change}
+                if subject == trading_policy.POSITION_SUBJECT:
                     direct_notice['scope'] = 'DIRECTION'
             if not obligations and direct_notice is None and not daily_update:
                 raise Conflict('no material feedback is due; an ordinary update needs the changed judgement '
                                'or the original verified plan execution obligation')
-            changed_notices = [open_notices[key] for key in obligations if open_notices[key].get('change')]
+            changed_notices = [open_notices[key] for key in sorted(obligations) if open_notices[key].get('change')]
             if direct_notice:
                 notice_id = delivery._obligation_id({**direct_notice, 'kind': purpose, 'destination': target})
                 changed_notices.append({**direct_notice, 'obligation_id': notice_id})
+            if base and not daily_update and changed_notices:
+                from .trading_report_inputs import intraday_presentation
+                other_subjects = {open_notices[k]['subject'] for k in obligations if k in open_notices and not open_notices[k].get('change')}
+                intraday_presentation(document, base, changed_notices, frozen_market(db, run), other_subjects)
+                body = trading_report.render(document)
             for notice in changed_notices:
                 if notice['change']['impact'] == 'PLAN_READY':
                     continue
@@ -2047,9 +2094,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence):
         correction = delivery.allocation_correction(db, base, joint, snapshot['market_binding'])
         outcomes = delivery.allocation_updates(db, base, joint, snapshot['market_binding'])
         if outcomes:
-            reason = ('已按当前市场证据重新评价受影响的建议及其适用条件。'
-                      if any(item['change']['impact'] == 'RISK' for item in outcomes)
-                      else '本期正式配置相对上次实收的计划日期、金额或保护方向已经改变。')
+            if outcome != 'REPORT_REQUIRED':
+                reason = ' '.join(dict.fromkeys(item['change']['after'] for item in outcomes))
             for item in outcomes:
                 ref = item['member']
                 member = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])

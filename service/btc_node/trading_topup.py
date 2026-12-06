@@ -58,14 +58,17 @@ def entry_terms(db, raw, valuations, basket, at):
     return terms
 
 
-def entry_observation(db, observation, terms, entry, known_at, at, *, execution_basis=None):
+def entry_observation(db, observation, terms, entry, known_at, at, *, execution_basis=None, require_met=True):
     after = millis(known_at)
     if entry['measure'] == 'ECONOMIC_VALUE':
-        return trading_entry.economics(db, observation, terms, entry, at, after)
+        return trading_entry.economics(db, observation, terms, entry, at, after, require_met=require_met)
     proof = trading_entry.ask(db, observation, terms, entry['asset'], at, after, execution_basis=execution_basis)
-    if proof['currency'] != entry['currency'] or Decimal(proof['price']) > Decimal(entry['ceiling']):
+    if proof['currency'] != entry['currency']:
+        raise Conflict('the offer must use the registered entry currency')
+    meets_entry = Decimal(proof['price']) <= Decimal(entry['ceiling'])
+    if require_met and not meets_entry:
         raise Conflict('the actual executable offer is outside this product entry')
-    return proof
+    return proof if require_met else {**proof, 'entry_met': meets_entry}
 
 
 def settlement_refs(funds, issued, prior, additions=None):
@@ -178,15 +181,12 @@ def held_group_downside(group, estimates, horizon, fx):
     return (total if valued or not gaps else None), gaps, proxies
 
 
-def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen, comparison=None, settled=Decimal(0)):
+def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *, comparison=None,
+                  quote_amount=None, settled=Decimal(0)):
     from .trading_accounts import COMMON_EXPOSURES, marginal_cash_yield
-    if not isinstance(authored, dict):
-        raise ValueError('give topup.size_review with the decisive account fact and reconsider_when')
-    reason = decisions._text(authored.get('reason'), 'how the covered loss, marginal risk and retained cash affect this amount')
-    reconsider = decisions._text(authored.get('reconsider_when'), 'which observable change would change this amount')
     full = Decimal(tranche)
-    reduced = decisions._decimal(authored.get('reduced_amount', str(chosen if 0 < chosen < full else full / 2)), 'smaller tranche')
-    if not 0 < reduced < full or (0 < chosen < full and reduced != chosen):
+    reduced = decisions._decimal(assumptions.get('reduced_amount', str(full / 2)), 'smaller tranche')
+    if not 0 < reduced < full:
         raise ValueError('compare the actual reduced size with waiting and the registered tranche')
     account = funds['cost_account']
     positions = account['positions']
@@ -202,20 +202,12 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
             unvalued.setdefault(pair, []).append(asset)
     pnls = [Decimal(item['known_unrealized_usd']) for item in group.values() if 'known_unrealized_usd' in item]
     group_pnl = sum(pnls) if pnls else None
-    account_pnl = account.get('known_unrealized_usd')
-    loss_effect = authored.get('loss_effect')
-    if loss_effect is not None:
-        loss_effect = decisions._text(loss_effect, 'effect of measured losses on the selected amount')
-    elif any(x is not None and Decimal(x) < 0 for x in (account_pnl, group_pnl)):
-        if not re.search(r'浮亏|亏损|账面亏|未实现损失|unrealized loss|unrealised loss', reason, re.I):
-            raise ValueError('topup.size_review.loss_effect: explain how the observed loss affected size, or why another fact determined it')
-        loss_effect = reason
     unknown = [asset for asset, item in group.items() if item.get('quantity') is None or item.get('gap') or
                (Decimal(item['quantity']) and (item.get('known_unrealized_usd') is None or
                 Decimal(item.get('priced_cost_quantity', '0')) < Decimal(item['quantity'])))]
     currency = basket['currency']
     settlement = (funds.get('valuation_fx', {}).get(currency) or {}).get('price_usd')
-    assumptions = comparison or authored
+    assumptions = comparison or assumptions
     days = assumptions.get('horizon_days')
     cost = assumptions.get('cost_pct')
     if cost is not None:
@@ -269,7 +261,7 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
         cash_return = None
         if yield_basis and type(days) is int and days > 0:
             cash_return = Decimal(yield_basis['annual_pct']) * days / 365
-        if comparison and amount == chosen and comparison.get('cash_reference'):
+        if comparison and amount == quote_amount and comparison.get('cash_reference'):
             yield_basis = {'rate_type': comparison.get('cash_rate_type', 'DATED_REFERENCE'),
                            'reference': comparison['cash_reference']}
             cash_return = Decimal(comparison['cash_return_pct'])
@@ -280,7 +272,10 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
         stress = None if not comparable or not settlement else additional * adverse * Decimal(settlement)
         additional_loss = Decimal(0) if not additional else stress
         combined = existing_downside + additional_loss if existing_downside is not None and additional_loss is not None else None
+        eligible = funds['pool']['eligible']
+        available_now = Decimal(eligible) - outstanding - additional if eligible is not None else None
         scenarios.append({
+            'available_after_purchase': decisions._amount_text(available_now) if available_now is not None else None,
             'amount': decisions._amount_text(amount), 'added_exposure': added,
             'known_group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None else None,
             'group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None and not held_gaps else None,
@@ -293,7 +288,9 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
     full_case = scenarios[-1]
     return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
             'group_known_unrealized_usd': decisions._amount_text(group_pnl) if group_pnl is not None else None,
-            'loss_effect': loss_effect, 'existing_group_stress_gaps': held_gaps, 'index_stress_proxies': proxies,
+            'net_basket_return_pct': decisions._amount_text(net_before_cash * 100) if net_before_cash is not None else None,
+            'price_basis': 'OFFER' if comparison else 'MARK',
+            'existing_group_stress_gaps': held_gaps, 'index_stress_proxies': proxies,
             'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'missing_account_marks': unvalued, 'marks_as_of': times,
             'common_horizon': horizon, 'horizon_days': days,
             'cash_return_pct': full_case['cash_return_pct'], 'cash_return_upper_pct': full_case['cash_return_upper_pct'],
@@ -301,9 +298,147 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
             'cash_comparison_gap': None if full_case['advantage_vs_cash'] is not None else
                 '已知理财年利率上限，实际资金档位待核' if full_case['cash_return_upper_pct'] is not None else
                 '需对齐各成分持有价值、持币收益与费用的同一期限',
-            'currency': currency, 'cash_pool': funds['pool'], 'selected_amount':decisions._amount_text(chosen), 'scenarios': scenarios,
+            'currency': currency, 'cash_pool': funds['pool'], 'scenarios': scenarios,
             'cash_rate_type': (full_case['cash_yield_basis'] or {}).get('rate_type'),
-            'reason': reason, 'reconsider_when': reconsider}
+            'cash_order': cash_order(scenarios)}
+
+
+def cash_order(scenarios):
+    order = {}
+    for row in scenarios:
+        if Decimal(row['amount']) <= 0:
+            continue
+        exact = row.get('advantage_vs_cash')
+        floor = row.get('advantage_floor_vs_cash')
+        if exact is not None:
+            difference = Decimal(exact)
+            rank = 'AHEAD' if difference > 0 else 'BEHIND' if difference < 0 else 'EVEN'
+        else:
+            rank = 'AHEAD' if floor is not None and Decimal(floor) > 0 else 'UNKNOWN'
+        order[row['amount']] = rank
+    return order
+
+
+def funding_paths(review):
+    """Identify a current shortfall and the contribution dates each size would leave underfunded."""
+    paths = []
+    for row in review['scenarios']:
+        dates = row.get('after_contributions')
+        shortfalls = [d['date'] for d in dates if Decimal(d['balance']) < 0] if dates else None
+        now = row.get('available_after_purchase')
+        if shortfalls is not None and now is not None and Decimal(now) < 0:
+            shortfalls.insert(0, 'NOW')
+        paths.append(shortfalls)
+    return paths
+
+
+def check_cash_claim(text, review, *, joint=False):
+    """Check explicit comparisons with cash, including an author submitting the opposite sign in prose."""
+    order = review.get('cash_order') or cash_order(review['scenarios'])
+    whole_basket = False
+    for clause in re.split(r'[。；;！!？?\n]', text or ''):
+        if joint:
+            if re.search(r'整组|补仓|补\s*\d', clause):
+                whole_basket = True
+            elif re.search(r'定投|保护仓|合约|加密组|现货持仓', clause):
+                whole_basket = False
+            if not whole_basket:
+                continue
+        if re.search(r'(?:若|如果|一旦|除非|直到|只有|待到|when |if ).*?(?:高于|低于|超过|转正|为正|为负|优于|劣于)'
+                     r'|(?:转正|转负|高于|低于)[^。；]{0,65}(?:时|才|之后|以后)[，,再才]', clause, re.I):
+            continue
+        cash = r'(?:同期)?(?:留存|持币|持现|活期|现金|持有稳定币|holding cash|cash)'
+        claim = re.search(r'(高于|优于|超过|胜过|低于|劣于|不及|低过|outperforms?\s+|underperforms?\s+)' + cash, clause, re.I)
+        relative = re.search(r'(?:相[对较]|相比|比)\s*' + cash + r'[^，。；]{0,24}?(?:为|仍|净收益)?(正|负|多|少|更高|更低)', clause)
+        net = re.search(r'(?:相对|相较|与)' + cash + r'[^，。；]{0,12}?(?:净补偿|净优势|净差额|净收益)[^，。；]{0,5}?(正|负)', clause)
+        advantage = re.search(r'(?:相对(?:现金|持币|留存)的?)?净(?:补偿|优势|差额)(?:均|分别|仍|都|皆|为|是|已|呈|实现)*([正负])', clause)
+        comparison = claim or relative or net or advantage
+        if not comparison:
+            continue
+        sign = comparison[1].strip().lower()
+        stated = 'AHEAD' if sign in ('高于', '优于', '超过', '胜过', '正', '多', '更高', 'outperform', 'outperforms') else 'BEHIND'
+        amounts = [amount for amount in order if re.search(r'(?<![\d.])' + re.escape(amount) + r'(?![\d.])', clause)]
+        ranks = {order[a] for a in amounts} if amounts else set(order.values())
+        if ranks and ((len(ranks) == 1 and ranks.isdisjoint({stated, 'UNKNOWN'})) or
+                      (re.search('均|两档都|各档都|both', clause, re.I) and ranks - {stated, 'UNKNOWN'})):
+            raise Conflict('the stated return versus cash contradicts the calculated amount comparison')
+
+
+def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen, comparison=None, settled=Decimal(0),
+                *, quote_amount=None):
+    if not isinstance(authored, dict):
+        raise ValueError('provide the decisive sizing reason and observable reconsider_when')
+    assumptions = dict(authored)
+    if 0 < chosen < Decimal(tranche):
+        assumptions.setdefault('reduced_amount', str(chosen))
+        if Decimal(str(assumptions['reduced_amount'])) != chosen:
+            raise ValueError('compare the selected reduced amount')
+    result = compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, comparison=comparison,
+                           quote_amount=quote_amount if quote_amount is not None else chosen, settled=settled)
+    if 'cash_order' in authored and authored['cash_order'] != result['cash_order']:
+        raise Conflict('refresh the size comparison: the submitted order versus cash disagrees with the bound inputs')
+    factor = authored.get('decisive_factor')
+    if factor is not None and factor not in ('NET_RETURN', 'FUNDING', 'EXPOSURE', 'ENTRY', 'EVIDENCE'):
+        raise ValueError('identify what determines this amount: NET_RETURN, FUNDING, EXPOSURE, ENTRY or EVIDENCE')
+    if factor == 'FUNDING' and all(path == [] for path in funding_paths(result)):
+        raise Conflict('the dated contributions remain funded at all three sizes')
+    if factor == 'NET_RETURN' and set(result['cash_order'].values()) == {'UNKNOWN'}:
+        raise Conflict('the bound inputs do not establish the relative net return')
+    if factor:
+        result['decisive_factor'] = factor
+    reason = decisions._text(authored.get('reason'), 'which economic fact determines the amount')
+    reconsider = decisions._text(authored.get('reconsider_when'), 'what observable change would change the amount')
+    loss = authored.get('loss_effect')
+    if loss is not None:
+        loss = decisions._text(loss, 'effect of measured losses on the selected amount')
+    for claim in (reason, loss):
+        check_cash_claim(claim, result)
+    return {**result, 'reason': reason, 'loss_effect': loss, 'reconsider_when': reconsider,
+            'selected_amount': decisions._amount_text(chosen)}
+
+
+def basket_valuations(selected, basket):
+    from .trading_accounts import COMMON_EXPOSURES
+    assets = set(basket['weights'])
+    for peers in COMMON_EXPOSURES.values():
+        if assets.intersection(peers):
+            assets.update(peers)
+    return {k: v for k, v in sorted(selected.items()) if k.startswith('valuation/') and assets.intersection(v.get('assets', ()))}
+
+
+def comparison_view(db, policy, selected, market, previous, at, request, *, run_ref):
+    """Read the three alternatives from the same frozen market, watch and account used at adoption."""
+    prior = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
+    watch = prior.get('watch') or {}
+    group = request.get('basket', watch.get('basket') or policy['inputs']['first_basket'])
+    basket = policy['baskets'].get(group)
+    if not basket:
+        raise ValueError('compare an applicable whole basket')
+    tranche = request.get('amount', watch.get('amount') or policy['inputs']['first_amount'])
+    funds = (policy.get('account_view') or {}).get('planning_funds', {})
+    if not funds.get('cost_account'):
+        raise Conflict('the bound account has no cost and funding assessment')
+    issued = prior.get('issued', {})
+    assignments = settlement_refs(funds, issued, prior.get('settlements', {}), request.get('settlements'))
+    reserve = reserve_total(prior.get('reserves', policy['inputs']['reserves']))
+    cash = reserve_balances(funds, reserve, issued, assignments)
+    earlier = {k: v for k, v in issued.items() if k != watch.get('id') or watch.get('basket') != group}
+    others = reserve_balances(funds, reserve, earlier, {k: v for k, v in assignments.items() if k in earlier})
+    refs = request.get('market_refs')
+    if refs is not None:
+        if not isinstance(refs, list) or not refs or any(k not in selected for k in refs):
+            raise ValueError('use the frozen market inputs selected for this whole basket')
+        selected = {k: selected[k] for k in refs}
+    valuations = basket_valuations(selected, basket)
+    comparison = None
+    quote_amount = decisions._decimal(request.get('comparison_amount', tranche), 'amount covered by the basket offers')
+    if request.get('basket_comparison') is not None:
+        comparison = trading_entry.basket_value(
+            db, request['basket_comparison'], basket['weights'], selected, at, millis(prior['entry_recorded_at']) if watch else 0,
+            {}, funds, basket['currency'], quote_amount, execution_basis={'market': market, 'run': run_ref}, require_positive=False)
+    result = compare_sizes(funds, basket, tranche, valuations, others['outstanding'] + Decimal(funds['pool'].get('monthly_pending', '0')),
+                           at, request, comparison=comparison, quote_amount=quote_amount, settled=cash['settled'] - others['settled'])
+    return {'market': market, 'account_basis': policy['account_view']['basis'], 'basket': group, **result}
 
 
 def assess(db, policy, proposal, judgement, selected, market, previous, at, *, run_ref=None):
@@ -350,13 +485,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
         if not basket or basket['currency'] not in STABLECOINS or Decimal(watch['amount']) <= 0:
             raise ValueError('select a confirmed whole basket and a positive tranche in its settlement currency')
         unit = basket['currency']
-        from .trading_accounts import COMMON_EXPOSURES
-        risk_assets = set(basket['weights'])
-        for peers in COMMON_EXPOSURES.values():
-            if risk_assets.intersection(peers):
-                risk_assets.update(peers)
-        terms = {k: v for k, v in selected.items() if k.startswith('valuation/')
-                 and risk_assets.intersection(v.get('assets', ()))}
+        terms = basket_valuations(selected, basket)
         if registered and watch == old_watch and (basket['weights'] != prior['weights'] or unit != prior['currency']):
             raise Conflict('replace the prior watch after a change of constituents, weights or settlement currency')
         if not registered or watch['entry'] != old_watch['entry'] or watch['basket'] != old_watch['basket']:
@@ -417,33 +546,51 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
                 cash = reserve_balances(funds, limit, issued, assignments)
     elif choice == 'BUY':
         raise ValueError('an actionable top-up needs the prior watch')
-    review=None
+    comparison = judgement.get('basket_comparison')
+    quote_amount = actual
+    observed_entry = False
+    if choice == 'WAIT' and registered and watch == old_watch and plan.get('basket_comparison'):
+        quote_amount = decisions._decimal(plan.get('comparison_amount', watch['amount']), 'amount covered by the basket offers')
+        if not 0 < quote_amount <= Decimal(watch['amount']):
+            raise ValueError('compare an available size of the registered tranche')
+        observed = {}
+        entry = watch['entry']
+        observation = plan.get('observation')
+        if not observation and entry['measure'] == 'PRODUCT_PRICE':
+            observation = (plan['basket_comparison'].get('legs', {}).get(entry['asset']) or {}).get('offer')
+        if observation:
+            observed = entry_observation(db, observation, terms[entry['source']], entry,
+                                         prior['entry_recorded_at'], at, execution_basis=execution_basis, require_met=False)
+            observed_entry = observed.pop('entry_met')
+        comparison = trading_entry.basket_value(
+            db, plan['basket_comparison'], basket['weights'], terms, at, millis(prior['entry_recorded_at']),
+            observed, funds, unit, quote_amount, execution_basis=execution_basis, require_positive=False)
+        judgement['basket_comparison'] = comparison
+    review = None
     if basket and watch and funds.get('cost_account'):
         earlier = {key: item for key, item in issued.items() if key != watch['id']}
         earlier_paid = {key: refs for key, refs in assignments.items() if key in earlier}
         others = reserve_balances(funds, limit, earlier, earlier_paid)
         review = size_review(funds, basket, watch['amount'], terms, others['outstanding'] + Decimal(funds['pool'].get('monthly_pending','0')), at,
-                             plan.get('size_review'), actual or Decimal(0), judgement.get('basket_comparison'),
-                             settled=cash['settled'] - others['settled'])
+                             plan.get('size_review'), actual or Decimal(0), comparison,
+                             settled=cash['settled'] - others['settled'], quote_amount=quote_amount)
+        check_cash_claim(judgement['reason'], review)
+        if 'cash_order' not in plan['size_review']:
+            raise ValueError('read trading.personal topup_comparison before selecting the size and return its cash_order in topup.size_review')
         if choice == 'UNRESOLVED':
             review['selected_amount'] = None
         judgement['size_review'] = review
-    if (choice == 'WAIT' and registered and watch == old_watch and plan.get('observation') and
-            plan.get('basket_comparison') and cash['outside'] is not None and cash['outside'] >= 0):
-        source = terms.get(watch['entry']['source'], {})
-        try:
-            observed = entry_observation(db, plan['observation'], source, watch['entry'], prior['entry_recorded_at'], at, execution_basis=execution_basis)
-            trading_entry.basket_value(db, plan['basket_comparison'], basket['weights'], terms, at,
-                                       millis(prior['entry_recorded_at']), observed, funds, unit, Decimal(watch['amount']), execution_basis=execution_basis)
-        except (ValueError, Conflict):
-            pass
-        else:
-            projection = cash_forecast(funds, cash['outstanding'], Decimal(watch['amount']), at)
-            risk_relevant = review and (review['group_cost_gaps'] or review['valuation_gaps'] or
-                            any(r['adverse_change_usd'] is not None and Decimal(r['adverse_change_usd'])<0
-                                for r in review['scenarios']))
-            if not risk_relevant and projection and all(Decimal(p['balance']) >= 0 for p in projection):
-                raise Conflict('adopt the fundable positive basket now on the confirmed entry')
+    if observed_entry and review:
+        actionable = [row for row, shortfalls in zip(review['scenarios'], funding_paths(review))
+                      if 0 < Decimal(row['amount']) <= min(quote_amount, cash['remaining'])
+                      and review['cash_order'][row['amount']] == 'AHEAD' and shortfalls == []]
+        if actionable:
+            risk = plan['size_review'].get('risk_tradeoff') or {}
+            valuation = terms.get(risk.get('source'), {})
+            counter = (valuation.get('holding_case') or {}).get('countercase')
+            if not counter or risk.get('quote') != counter:
+                raise Conflict('the confirmed entry has a fundable positive size; adopt it or weigh its actual frozen countercase even at the smaller size')
+            review['risk_tradeoff'] = {**risk, 'reason': decisions._text(risk.get('reason'), 'why the measured risk outweighs even the fundable smaller allocation')}
     if not prior and choice == 'WAIT' and watch and (watch['basket'] != mandate['first_basket']
             or watch['amount'] != mandate['first_amount'] or basket['currency'] != mandate['first_currency']):
         raise Conflict('establish the confirmed first tranche before changing the initial plan')
@@ -469,56 +616,33 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
 
 def summary(choice):
     line = topup_action(choice)
-    review=choice.get('size_review')
-    if review:
-        if choice['decision'] == 'WAIT':
-            line = f"整组补仓继续等待，本次补仓 0 {review['currency']}。"
-        pool = review.get('cash_pool')
-        if pool and pool['eligible'] is not None:
-            line += f" USDC 与 USDT 合计已核可调配 {Decimal(pool['eligible']):,.2f}。"
-            scenarios = review['scenarios']
-            if all(s.get('after_contributions') for s in scenarios):
-                day = scenarios[0]['after_contributions'][-1]['date']
-                paths = '、'.join(f"补 {s['amount']} 余 {Decimal(s['after_contributions'][-1]['balance']):,.2f}" for s in scenarios)
-                line += f" 留出截至 {day} 的定投后，{paths}。"
-            full = scenarios[-1]
-            source = full.get('cash_yield_basis') or {}
-            if source.get('rate_type') == 'MARGINAL' and full.get('cash_return_pct') is not None:
-                source_text = '、'.join(f"{qty} {unit}" for unit, qty in source['legs'].items())
-                line += (f" 以保留 {source_text} 测算，适用年利率 {Decimal(source['annual_pct']):.2f}%，"
-                         f"若该档利率延续 {review['horizon_days']} 天，预计收益 {Decimal(full['cash_return_pct']):.2f}%。")
-            elif full.get('cash_return_upper_pct') is not None:
-                line += (f" 当前凭据只核到理财展示上限，按该上限持续 {review['horizon_days']} 天测算，"
-                         f"持币收益最多 {Decimal(full['cash_return_upper_pct']):.2f}%，实际资金档位待核。")
-        pnl=review['account_known_unrealized_usd']
-        if pnl is None:
-            line+=' 账户持仓成本或估值仍待对平。'
-        else:
-            diff=Decimal(pnl)
-            scope='全账户' if review['account_status']=='COMPLETE' else '已核成本且有报价的持仓'
-            line+=f" {scope}当前净浮{'亏' if diff<0 else '盈'} {abs(diff):,.2f} 美元。"
-        for pair, assets in (review.get('missing_account_marks') or {}).items():
-            line += ' 缺少 ' + pair + ' 行情，' + '、'.join(assets) + ' 的已核持仓尚待计入。'
-        group = review.get('group_known_unrealized_usd')
-        if group is not None:
-            delta = Decimal(group)
-            line += f" 本组及重叠敞口的已核持仓净浮{'亏' if delta < 0 else '盈'} {abs(delta):,.2f} 美元。"
-        impact = review.get('loss_effect')
-        if impact and impact != review['reason']:
-            line += ' ' + impact
-        line += ' ' + review['reason']
-        gaps = {}
-        for asset, reason in (review.get('valuation_gaps') or {}).items():
-            if reason not in line:
-                gaps.setdefault(reason, []).append(asset)
-        for reason, assets in gaps.items():
-            line += ' ' + '、'.join(assets) + '仍需核实' + '（' + reason.rstrip('。') + '）' + '。'
-        line += ' ' + review['reconsider_when']
-    spot = choice.get('spot_discipline', {})
-    if spot.get('decision') == 'REDUCE':
-        reductions = '、'.join(f'{qty} {asset}' for asset, qty in spot['reductions'].items())
-        line += ' 已有现货建议减持 ' + reductions + '。' + spot['reason']
-    return line
+    review = choice.get('size_review')
+    if not review:
+        return line
+    if choice['decision'] == 'WAIT':
+        group = '／'.join(choice['topup'].get('weights', {}))
+        line = f"{group} 整组本轮补 0 {review['currency']}。"
+    scenarios = review['scenarios']
+    full = scenarios[-1]
+    net = review.get('net_basket_return_pct')
+    cash = full.get('cash_return_pct')
+    # Older assessments stored the signed dollar difference rather than the net percentage.
+    if net is None and 'net_basket_return_pct' not in review and cash is not None and full.get('advantage_vs_cash') is not None:
+        net = Decimal(cash) + 100 * Decimal(full['advantage_vs_cash']) / Decimal(full['amount'])
+    funded = all(path == [] for path in funding_paths(review))
+    ranks = review.get('cash_order') or cash_order(scenarios)
+    factor = review.get('decisive_factor')
+    return_decides = factor == 'NET_RETURN' if factor else bool(re.search(r'(?:比|相对|同期|与).{0,12}(?:持币|留存|活期)', review['reason']))
+    if (choice['decision'] == 'WAIT' and return_decides and funded and net is not None and cash is not None
+            and set(ranks.values()) == {'BEHIND'} and not review.get('risk_tradeoff')):
+        offers = choice.get('basket_comparison') or {}
+        price = '整组卖一' if offers else '最近收盘或标时估值'
+        scenario = '计入已识别风险的情景' if any(leg.get('risk_case') for leg in offers.get('legs', {}).values()) else '基础情景'
+        line += (f"按{price}，{review['horizon_days']} 天{scenario}扣费后回报约 {Decimal(net):.2f}%，"
+                 f"若当前活期档位延续，同期持币约 {Decimal(cash):.2f}%。")
+    elif choice['decision'] != 'UNRESOLVED':
+        line += ' ' + (review.get('risk_tradeoff') or {}).get('reason', review['reason'])
+    return line + ' ' + review['reconsider_when']
 
 
 def topup_action(choice):

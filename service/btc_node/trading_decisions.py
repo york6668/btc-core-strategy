@@ -323,16 +323,14 @@ def joint_reason_gap(conclusion, records, *, scenarios=()):
         clauses = re.split(r'[。；，\n]', text)
         if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
             return 'explain the joint risk effect of the adopted allocations without reopening the monthly timing decision'
-    clauses = re.split(r'[。；，\n]', conclusion.replace(',', ''))
-    for record in records.values():
-        result, policy = record['payload']['result'], record['payload']['policy']
-        if result.get('amount') is None or not policy.get('currency'):
-            continue
-        money = r'(?<![\d.])' + re.escape(result['amount']) + r'\s*' + re.escape(policy['currency']) + r'(?![A-Za-z])'
-        for clause in clauses:
-            if re.search(r'(?:按(?:基准|计划)?|安排|额外(?:\s*BTC)?为?|追加|定投|建议|规划)'
-                         r'[\s\d.,、与和至／/最多下限上限各为投入]{0,22}' + money, clause, re.I):
-                return 'put individual recommended amounts in their own decisions; explain only the combined risk trade-off in the portfolio conclusion'
+    topups = [r['payload']['result'] for r in records.values() if r['payload']['policy']['kind'] == 'TOPUP']
+    if len(topups) == 1:
+        choice = topups[0]
+        for match in re.finditer(r'(?:本轮|本次|这次)(?:建议)?(?:整组)?补(?:仓)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(USDC|USDT)(?![A-Za-z])', conclusion, re.I):
+            unit = choice.get('topup', {}).get('currency')
+            if (choice.get('amount') is None or Decimal(match[1].replace(',', '')) != Decimal(choice['amount'])
+                    or unit and unit != match[2].upper()):
+                return 'state the amount and currency selected by the adopted whole-basket decision'
     return None
 
 
@@ -350,6 +348,14 @@ def assessment_gap(payload):
     result = payload['result']
     if payload['policy']['kind'] == 'TOPUP' and 'outstanding' not in result.get('topup', {}):
         return 'reassess_basket_entry_from_product_value'
+    sizing = result.get('size_review')
+    if sizing:
+        from .trading_topup import check_cash_claim
+        try:
+            for text in (result['reason'], sizing.get('reason'), sizing.get('loss_effect')):
+                check_cash_claim(text, sizing)
+        except Conflict:
+            return 'reassess_comparison_with_cash'
     constraint = result.get('account_constraint') or {}
     if constraint.get('kind') == 'CONCENTRATION' and 'alternatives' not in constraint:
         return 'reassess_concentration_and_cost_of_waiting'
@@ -484,7 +490,7 @@ def _cross_market(result, alternatives):
 
 
 def investment_text(result, path, *, include_premise=False):
-    """Use the author's scenario or opportunity and the matching effects on the assessed assets."""
+    """Use the author's synthesis for readers and retain every group effect for portfolio research."""
     from .trading_report import MARKET_LABELS
     case, _, index = path.partition('/')
     if case == 'participation':
@@ -492,6 +498,8 @@ def investment_text(result, path, *, include_premise=False):
     else:
         original = result['alternatives'][int(index)] if index else result['primary']
         text = original if include_premise else result.get('scenario_sources', {}).get(path, {}).get('implication', original)
+    if not include_premise:
+        return text
     for group in result.get('cross_market', []):
         effect = group['alternatives'][int(index)] if index else group[case]
         names = '、'.join(MARKET_LABELS.get(m, m.removeprefix('valuation/')) for m in group['markets'])
@@ -850,6 +858,12 @@ def _monthly_reason(policy, choice, rationale):
     action = {'DEFER': '月内暂缓', 'SKIP': '结束本月计划', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
     unit = policy['currency']
     deadline = '，复评期限 ' + choice['defer_until'] if choice.get('defer_until') else ''
+    constraint = choice.get('account_constraint')
+    if constraint and Decimal(choice['amount']) < Decimal(policy['budget']):
+        difference = _amount_text(Decimal(policy['budget']) - Decimal(choice['amount']))
+        cause = '本期可用资金不足' if constraint['kind'] == 'FUNDING' else constraint['exposure'] + ' 的敞口限制了新增投入'
+        return (f"{choice['planned_date']} {group} 组{action}，{cause}，由 {policy['budget']} {unit} "
+                f"调至 {choice['amount']} {unit}，减少 {difference} {unit}{deadline}。{rationale}")
     return f"{choice['planned_date']} {group} 组{action}，建议 {choice['amount']} {unit}{deadline}。{rationale}"
 
 
@@ -1484,6 +1498,7 @@ def market_inputs(database, record, *, at, state=None):
               **{'assessment/' + key: val for key, val in market_assessments(result).items()},
               **{'thesis/' + key: ref for key, ref in result.get('theses', {}).items()}}
     if result.get('cross_market'):
+        inputs['value'] = investment_text(result, 'participation', include_premise=True)
         inputs['primary'] = investment_text(result, 'primary', include_premise=True)
         inputs['alternatives'] = [investment_text(result, f'alternative/{i}', include_premise=True)
                                   for i in range(len(result['alternatives']))]
@@ -1665,11 +1680,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             judgement['unit_assessment']['scenarios'] = hedge_scenarios(price, unit['scenarios'])
         if can_cover:
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
-        selection = _text(result.get('reason'), 'why this direction offers the best net protection for the observed spot exposure')
-        for finding in (horizon, trigger):
-            if finding not in selection:
-                selection += ' ' + finding
-        judgement['reason'] = selection
+        judgement['reason'] = _text(result.get('reason'), 'why this hedge direction fits now and what would change it')
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
     if original:
