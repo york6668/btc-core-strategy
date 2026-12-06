@@ -81,7 +81,7 @@ def reference(record):
     return {key: record[key] for key in ('kind', 'object_id', 'version', 'digest')}
 
 
-def open_run(db, run, release, *, market, bstocks=None):
+def open_run(db, run, release, *, market, bstocks=None, fund_histories=None):
     identity_key = material_key(run['ref'])
     existing = db.metadata(identity_key)
     if existing:
@@ -114,6 +114,23 @@ def open_run(db, run, release, *, market, bstocks=None):
         db.metadata('trading.public.' + auxiliary_digest, {'digest': auxiliary_digest, 'provider': 'AUXILIARY_READER',
                     'observed_at': None, 'known_at': run['known_at']}, write=True)
     db.metadata(identity_key, value, write=True)
+    if fund_histories is not None:
+        from . import binance_prices
+        funds = {}
+        for symbol in binance_prices.PUBLIC_FUNDS:
+            receipt = fund_histories.get(symbol)
+            if not receipt:
+                continue
+            try:
+                facts = binance_prices.fund_observations(symbol, receipt, market['cutoff'])
+            except binance_prices.ERRORS:
+                continue
+            source = register_evidence(db, run, source=symbol + ' market history and distributions',
+                    url=binance_prices.fund_url(symbol), observed_at=receipt['retrieved_at'],
+                    retrieved_at=receipt['retrieved_at'], content=receipt['content'])
+            funds[symbol] = {**facts, 'source': source}
+        value['fund_histories'] = funds
+        db.metadata(identity_key, value, write=True)
     if bstocks is not None:
         underlyings = bstocks['underlyings']
         if (not isinstance(underlyings, dict) or bstocks['quotes'].keys() - underlyings.keys()
@@ -192,7 +209,8 @@ def public_context(db, run):
         targets.extend({'subject': current['payload']['subject'], **condition} for condition in review['conditions'])
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'],
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
-            'bstocks': snapshot.get('bstocks'), 'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
+            'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
+            'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
             'limitations': market['limitations'], 'current_market': current,
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
             'review': review, 'review_targets': targets, 'theses': trading_theses.context(db, current, as_of), 'archive': archive,
@@ -382,6 +400,20 @@ def policies(db, release, *, account_ref=None, at=None):
                     by_day = schedule.setdefault(basket['currency'], {})
                     by_day[day] = trading_accounts.number(Decimal(by_day.get(day, '0')) + Decimal(basket['budget']))
         funds = trading_accounts.planning_funds(payload, baskets, schedule)
+        # All monthly plans see the same unsettled capital as the top-up review.
+        pending = Decimal(0)
+        for subject, policy in scope.items():
+            if policy['kind'] != 'TOPUP':
+                continue
+            from . import trading_topup
+            previous = trading_decisions.current_decision(db, subject)
+            carried = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
+            if carried.get('issued'):
+                issued = carried['issued']
+                refs = trading_topup.settlement_refs(funds, issued, carried.get('settlements', {}))
+                cash = trading_topup.reserve_balances(funds, trading_topup.reserve_total(carried['reserves']), issued, refs)
+                pending += cash['outstanding']
+        funds['pool']['outstanding'] = trading_accounts.number(pending)
         for subject, policy in scope.items():
             if policy['kind'] in ('TOPUP', 'MONTHLY'):
                 policy['planning_funds'] = funds
@@ -459,7 +491,7 @@ def portfolio_holdings(db, account_ref):
     account = trading_accounts.snapshot(db, account_ref)
     view = trading_accounts.member_view(account, account_ref, 'portfolio', {'kind': 'PORTFOLIO', 'inputs': {}})
     risk = trading_accounts.planning_funds(account, {})
-    view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'exposures')}
+    view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'exposures', 'cost_account')}
     return view
 
 
@@ -718,6 +750,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     input_reviews = {}
     market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
     holdings = portfolio_holdings(db, account_ref)
+    if holdings.get('risk_account'):
+        assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope)
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
                                   'risk_basis': holding_risk_basis(holdings, market_inputs)}
@@ -754,15 +788,42 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             if watch and not any(edge['subject'] == subject and edge['depends_on'] == watch['basket']
                                  for edge in interactions):
                 raise ValueError('link the whole-basket tranche to its selected scheduled basket')
-    # A small currency shortage does not justify skipping every basket that draws on it.
+    # All stablecoin baskets draw on the same dated cash; settlement labels stay on the orders.
     totals = {}
+    stable_funds = None
+    outstanding = Decimal(0)
     for subject, record in records.items():
+        if scope[subject]['kind'] == 'TOPUP':
+            plan = record['payload']['result']['topup']
+            outstanding += sum(Decimal(v) for v in plan['outstanding'].values())
         if scope[subject]['kind'] != 'MONTHLY':
             continue
         policy, choice = scope[subject], record['payload']['result']
-        key = (policy['currency'], choice.get('planned_date', choice.get('month')))
+        unit = policy['currency']
+        if unit in trading_accounts.STABLECOINS:
+            unit = trading_accounts.STABLE_POOL
+            stable_funds = (policy.get('account_view') or {}).get('planning_funds')
+        key = (choice.get('planned_date', choice.get('month')), unit)
         totals.setdefault(key, []).append((policy, choice))
-    for (unit, _), group in totals.items():
+    timeline = {}
+    if stable_funds:
+        from .trading_topup import cash_forecast
+        timeline = {v['date']: v for v in cash_forecast(stable_funds, outstanding, Decimal(0), run['known_at']) or ()}
+        assessed['cash_pool'] = {**stable_funds['pool'], 'outstanding': trading_accounts.number(outstanding),
+                                 'snapshot': account_ref, 'ledger': stable_funds.get('ledger'),
+                                 'sources': stable_funds['cash_sources']}
+    saved = Decimal(0)
+    for (day, unit), group in sorted(totals.items()):
+        if unit == trading_accounts.STABLE_POOL:
+            row = timeline.get(day)
+            selected = [(p, c) for p, c in group if c.get('amount') is not None]
+            recommended = sum(Decimal(c['amount']) for _, c in selected)
+            if row:
+                capacity = max(Decimal(0), Decimal(row['contribution']) + Decimal(row['balance']) + saved)
+                if recommended > capacity:
+                    raise Conflict('the combined scheduled amounts exceed the observed shared cash at ' + day)
+                saved += sum(Decimal(p['budget']) - Decimal(c['amount']) for p, c in selected)
+            continue
         if any(c.get('amount') is None for _, c in group):
             continue
         funding = [p for p,c in group if (c.get('account_constraint') or {}).get('kind') == 'FUNDING']
@@ -1230,7 +1291,7 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
 
 
 def report_allocation(records, status, base, edits):
-    """Describe the individual choices and the cash they leave in each planning currency."""
+    """Describe each choice and the combined stablecoin budget retained per month."""
     terms, cash = {}, {}
     for subject, record in records.items():
         payload = record['payload']
@@ -1248,6 +1309,8 @@ def report_allocation(records, status, base, edits):
                                       tranche_id=plan['watch']['id'], weights=plan['weights'])
         if policy['kind'] == 'MONTHLY':
             unit = policy['currency']
+            if unit in trading_accounts.STABLECOINS:
+                unit = trading_accounts.STABLE_POOL
             period = cash.setdefault(choice['month'], {})
             balance = period.get(unit, Decimal(0))
             amount = choice['amount']

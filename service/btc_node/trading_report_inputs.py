@@ -10,7 +10,8 @@ MODULE_SOURCES = {
     'market': ['public.conclusion', 'public.assessments', 'public.valuations'],
     'outlook': {'primary': 'public.primary', 'alternative': 'public.alternatives'},
     'opportunities': {'comparison': ['public.value', 'public.valuations']},
-    'allocation': ['allocation.conclusion', 'allocation.members', 'allocation.cash_sources'],
+    'allocation': ['allocation.conclusion', 'allocation.members', 'allocation.cash_sources',
+                   'allocation.cash_pool', 'allocation.account_statement'],
     'crosschecks': {'evidence': 'public.crosscheck'},
     'risks': {'conditions': 'public.invalidation'},
 }
@@ -23,7 +24,7 @@ def _cash_components(terms):
 
 def allocation_changes(base, edits, terms, basis, records, portfolio, *, correction, assessed_at):
     """Apply edits to confirmed allocation text only where its own sources or scope warrant them."""
-    from .trading_report import cash_summary, edit_item
+    from .trading_report import account_statement_text, cash_summary, edit_item
     edits = dict(edits)
     output = {}
     prior_copy = (base or {}).get('modules', {}).get('allocation', {})
@@ -44,7 +45,9 @@ def allocation_changes(base, edits, terms, basis, records, portfolio, *, correct
         partial = any(v.get('unavailable') and v.get('kind') in (None, 'MONTHLY') for k, v in terms.items() if k != 'cash')
         if partial:
             cash = cash + ' 上述金额仅涵盖已核月度组，全部预算余量待核。' if cash else '本期月度预算余量待核。'
-        output['cash'] = cash or '本期没有适用的月度预算。'
+        plan = portfolio['payload']
+        statement = account_statement_text(plan.get('account_statement'), plan.get('cash_pool'))
+        output['cash'] = '\n'.join(filter(None, (cash or '本期没有适用的月度预算。', statement)))
         edits.pop('cash', None)
     if not base or not base['seeded']:
         return {**edits, **output}
@@ -212,6 +215,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
     plan = portfolio['payload']
     allocation['portfolio'] = binding(portfolio)
     allocation['conclusion'] = plan.get('conclusion')
+    allocation.update(_fields(plan, ('cash_pool', 'account_statement')))
     if 'spot_discipline' in plan:
         allocation['spot_discipline'] = plan['spot_discipline']
     allocation['scenarios'] = _fields(plan, ('primary', 'alternatives'))

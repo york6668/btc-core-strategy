@@ -162,7 +162,13 @@ def corrected_cash_shortfall(db, old, now):
         return {(s['amount'], f['date']): Decimal(f['balance']) for s in review.get('scenarios', ())
                 for f in s.get('after_contributions') or []}
     after = shortfalls(current)
-    if not any(q < 0 <= after[key] for key, q in shortfalls(prior).items() if key in after):
+    cleared = any(q < 0 <= after[key] for key, q in shortfalls(prior).items() if key in after)
+    pool = current.get('cash_pool')
+    if pool and pool['eligible'] is not None and not prior.get('cash_pool'):
+        line = (f"前次资金测算只采用了 {unit} 余额。本次把可调配的 USDC 和 USDT 按 1:1 合计，"
+                f"已核可调配资金为 {Decimal(pool['eligible']):,.2f}。")
+        return line + ('前次据此预计的定投资金缺口应撤回。' if cleared else '')
+    if not cleared:
         return None
     basis = old.get('account_basis') or {}
     funds = basis.get('planning_funds', {})
@@ -175,7 +181,7 @@ def corrected_cash_shortfall(db, old, now):
             or not funds.get('eligible_as_of', {}).get(unit)
             or millis(spot['as_of']) <= millis(funds['eligible_as_of'][unit])):
         return None
-    return '前次测出的定投资金缺口沿用了较早的活期余额。当时已确认的可赎回份额已超过该数，本次已按更新后的同币现金重算。'
+    return '前次测出的定投资金缺口沿用了较早的活期余额。当时已确认的可赎回份额已超过该数，本次已按更新后的可调配资金重算。'
 
 
 def _edition_correction(db, base, portfolio, market):

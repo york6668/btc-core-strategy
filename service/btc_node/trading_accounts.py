@@ -15,7 +15,9 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 6
+BASIS_REVISION = 7
+STABLECOINS = ('USDC', 'USDT')
+STABLE_POOL = 'USDC+USDT'
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
 # Savings book entries in the main spot ledger are denominated in the subscribed asset.
 # A similarly named instrument in a derivatives wallet has its own contract and rate.
@@ -316,6 +318,19 @@ def member_claims(result, assessment=None):
 COMMON_EXPOSURES = {'NASDAQ_100': ('QQQ', 'QQQM')}
 
 
+def account_statement(cost):
+    """Carry the priced and unpriced holdings from the bound ledger into the formal report."""
+    fields = ('quantity', 'quantity_as_of', 'last_verified_quantity', 'known_quantity', 'unknown_quantity',
+              'priced_cost_quantity', 'open_cost_usd', 'price_usd', 'mark_as_of', 'known_unrealized_usd',
+              'missing_valuation_pair', 'gap')
+    holdings = {a: {k: row[k] for k in fields if k in row}
+                for a, row in cost.get('positions', {}).items()
+                if row.get('quantity') is None or Decimal(row['quantity']) != 0}
+    return {**{k: cost[k] for k in ('as_of', 'status', 'known_unrealized_usd', 'account_unrealized_usd',
+                                    'known_realized_usd', 'fees', 'booked_cash_results', 'derivatives') if k in cost},
+            'holdings': holdings}
+
+
 def planning_funds(payload, baskets, schedule=None):
     """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
     latest = payload.get('web', {}).get('overview') or {}
@@ -328,16 +343,17 @@ def planning_funds(payload, baskets, schedule=None):
     for basket in baskets.values():
         unit = basket['currency']
         scheduled[unit] = scheduled.get(unit, Decimal(0)) + Decimal(basket['budget'])
-    balances, eligible, after, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}, {}
+    balances, eligible, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}
     spot_rows = spot.get('view', {}).get('balances', {})
     cash_sources = {}
     web = payload.get('web', {})
-    for unit, commitment in scheduled.items():
+    for unit in dict.fromkeys((*STABLECOINS, *scheduled)):
         row = rows.get(unit, {})
         holding = binance_ledger.portfolio_holding(unit, row, spot) if row else {}
         parts = holding.get('wallets', {})
         wallets[unit] = parts
-        balances[unit] = holding.get('quantity')
+        absent = not row and latest.get('complete') and latest.get('unfiltered')
+        balances[unit] = holding.get('quantity', '0' if absent else None)
         if row and Decimal(row['quantity']) > 0:
             unit_usd[unit] = number(Decimal(row['value_usd']) / Decimal(row['quantity']))
         native = parts.get('现货账户', {})
@@ -362,13 +378,20 @@ def planning_funds(payload, baskets, schedule=None):
             if Decimal(earn_wallet['quantity']) < earn:
                 full_flexible = False
             earn = min(earn, Decimal(earn_wallet['quantity']))
-        zero_spot = row.get('wallets_complete') and Decimal(native.get('quantity', '0')) == 0
-        zero_earn = row.get('wallets_complete') and Decimal(earn_wallet.get('quantity', '0')) == 0
+        zero_spot = absent or row.get('wallets_complete') and Decimal(native.get('quantity', '0')) == 0
+        zero_earn = absent or row.get('wallets_complete') and Decimal(earn_wallet.get('quantity', '0')) == 0
+        other = {k: v for k, v in parts.items() if k not in ('现货账户', '理财账户') and Decimal(v['quantity'])}
+        transferable = {}
+        for wallet, part in other.items():
+            value = part.get('transferable', part.get('available') if wallet == '资金账户' else None)
+            if value is not None:
+                transferable[wallet] = {'amount': value, 'as_of': part['as_of']}
+        extra = sum((Decimal(v['amount']) for v in transferable.values()), Decimal(0))
         usable = None
-        times = [t for t in (spot_at, (earned or {}).get('as_of')) if t]
-        if known_spot is not None or earned or (zero_spot and zero_earn):
+        times = [t for t in (spot_at, (earned or {}).get('as_of'), *(v['as_of'] for v in transferable.values())) if t]
+        if known_spot is not None or earned or transferable or (zero_spot and zero_earn):
             spot_free = Decimal(known_spot or '0')
-            usable = spot_free + earn
+            usable = spot_free + earn + extra
             if holding and usable > Decimal(holding['quantity']):
                 # The earlier aggregate can prevent double-counting a transfer.
                 # A later directly redeemable balance in one wallet is itself a floor.
@@ -382,15 +405,36 @@ def planning_funds(payload, baskets, schedule=None):
                     times.append(row['as_of'])
                     usable = cap
                     full_flexible = False
-        cash_sources[unit] = {'spot_free': known_spot, 'spot_as_of': spot_at,
+        cash_sources[unit] = {'spot_free': known_spot, 'spot_as_of': spot_at, 'transferable_wallets': transferable,
+                              'included': number(usable) if usable is not None else None,
                               'redeemable': number(earn) if earned else None, 'earn_as_of': (earned or {}).get('as_of'),
                               'earn_source': 'FULL_PRODUCT' if full_flexible else 'OBSERVED_COMPONENT' if earned else None}
         if not times and row.get('as_of'):
             times.append(row['as_of'])
         observed_at[unit] = min(times, key=millis) if times else None
-        coverage[unit] = bool((known_spot is not None or zero_spot) and (full_flexible or (zero_earn and not earn)))
+        coverage[unit] = bool((row.get('wallets_complete') or absent) and other.keys() <= transferable.keys()
+                              and (known_spot is not None or zero_spot) and (full_flexible or (zero_earn and not earn)))
         eligible[unit] = number(usable) if usable is not None else None
-        after[unit] = number(max(Decimal(0), usable - commitment)) if usable is not None else None
+    dates = {}
+    for unit in STABLECOINS:
+        for day, amount in (schedule or {}).get(unit, {}).items():
+            dates[day] = dates.get(day, Decimal(0)) + Decimal(amount)
+    known = [Decimal(eligible[u]) for u in STABLECOINS if eligible[u] is not None]
+    rates = [{'currency': u, **{k: v[k] for k in ('apr_pct', 'as_of', 'rate_type') if k in v}}
+             for u, v in web.get('flexible', {}).items() if u in STABLECOINS and v.get('apr_pct') is not None and Decimal(v['quantity']) > 0]
+    total_rows = overview.get('assets', {})
+    has_total = overview.get('unfiltered') or all(u in total_rows for u in STABLECOINS)
+    pool = {
+        'currency': STABLE_POOL,
+        'balance': number(sum(Decimal(total_rows.get(u, {}).get('quantity', '0')) for u in STABLECOINS)) if has_total else None,
+        'balance_as_of': overview.get('as_of'),
+        'eligible': number(sum(known)) if known else None,
+        'complete': all(coverage[u] for u in STABLECOINS),
+        'monthly': number(sum(scheduled.get(u, Decimal(0)) for u in STABLECOINS)),
+        'scheduled_dates': {day: number(amount) for day, amount in sorted(dates.items())},
+        'outstanding': '0',
+        'cash_alternative': max(rates, key=lambda v: Decimal(v['apr_pct']), default=None),
+    }
     groups = {a: (a,) for a in rows}
     groups.update(COMMON_EXPOSURES)
     exposures = {key: {'assets': list(assets), 'value_usd': number(sum(
@@ -404,12 +448,12 @@ def planning_funds(payload, baskets, schedule=None):
     return {'ledger': payload.get('web_snapshot'), 'cost_account':cost,'valuation_fx':fx, 'valuation_as_of': overview.get('as_of'),
             'complete': overview.get('total_usd') is not None, 'total_usd': overview.get('total_usd'),
             'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
-            'cash_sources': cash_sources,
+            'cash_sources': cash_sources, 'pool': pool,
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': web.get('cash_events', {}),
             'cash_yield': {u: {k: row[k] for k in ('apr_pct', 'rate_type', 'as_of')}
                            for u,row in web.get('flexible', {}).items() if 'apr_pct' in row},
-            'monthly': {unit: number(amount) for unit, amount in scheduled.items()}, 'after_monthly': after,
+            'monthly': {unit: number(amount) for unit, amount in scheduled.items()},
             'floating_pnl_usd': {a: row['known_unrealized_usd'] for a,row in cost['positions'].items() if 'known_unrealized_usd' in row},
             'basket_values_usd': {s: number(sum((Decimal(rows[a]['value_usd']) for a in b['weights'] if a in rows),
                                                 Decimal(0))) for s, b in baskets.items()}}
@@ -431,7 +475,7 @@ def member_view(payload, ref, subject, policy):
         assets = {fields.get('asset') or 'BTC'}
     else:
         return None
-    if kind in ('TOPUP', 'MONTHLY', 'PORTFOLIO'):
+    if hedge or kind in ('TOPUP', 'MONTHLY', 'PORTFOLIO'):
         assets.update(payload.get('web', {}).get('overview', {}).get('assets', {}))
     out = {'status': status, 'as_of': item.get('as_of')}
     signature = {'status': status}
@@ -460,7 +504,7 @@ def member_view(payload, ref, subject, policy):
         out['funding_as_of'] = last['as_of']
         stable['available'] = {a: out['funding_available'].get(a) for a in assets}
     web = payload.get('web', {})
-    if not hedge:
+    if web.get('overview') or not hedge:
         if not observed and last.get('view'):
             for asset, old in underlying_positions(last['view']).items():
                 holdings[asset] = {**old, 'as_of': last['as_of'], 'source': 'LAST_MAIN_SPOT'}
@@ -501,7 +545,7 @@ def member_view(payload, ref, subject, policy):
     if funds is not None:
         view['planning_funds'] = funds
         stable['planning_funds'] = {k: funds[k] for k in
-                                    ('complete', 'total_usd', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
+                                    ('complete', 'total_usd', 'pool', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
                                      'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events','cost_account') if k in funds}
         if funds.get('cost_account'):
             cost=funds['cost_account']

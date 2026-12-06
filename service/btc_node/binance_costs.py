@@ -539,14 +539,16 @@ def derivative_value(ledger, marks):
             mark = marks.get(name)
             if not mark or not p.get('entry_price') or not p.get('quantity'):
                 complete = False
-                rows[key] = {'gap': 'MISSING_ENTRY_OR_CONTRACT_MARK'}
+                rows[key] = {'quantity': p.get('quantity'), 'entry_price': p.get('entry_price'),
+                             'gap': 'MISSING_ENTRY_OR_CONTRACT_MARK'}
                 continue
             now, entry, qty = map(Decimal, (mark['price'], p['entry_price'], p['quantity']))
             if scope == 'COIN-M':
                 spec = data.get('contract_specs', {}).get(name)
                 if not spec or not entry or not now:
                     complete = False
-                    rows[key] = {'gap': 'MISSING_CONTRACT_SPECIFICATION'}
+                    rows[key] = {'quantity': p['quantity'], 'entry_price': p['entry_price'], 'price': mark['price'],
+                                 'mark_as_of': mark['as_of'], 'gap': 'MISSING_CONTRACT_SPECIFICATION'}
                     continue
                 pnl = sign * qty * Decimal(spec['face']) * (1 / entry - 1 / now)
                 unit = spec['currency']
@@ -555,6 +557,7 @@ def derivative_value(ledger, marks):
                 unit = mark['currency']
             fx = dollar_mark(unit, marks)
             rows[key] = {
+                'quantity': p['quantity'],
                 'pnl': num(pnl),
                 'currency': unit,
                 'entry_price': p['entry_price'],
@@ -600,6 +603,36 @@ def account_income(ledger, end):
                        'known_usd': num(v['known_usd']), 'unpriced': v['unpriced']}
                 for name, v in bucket.items()}
     return amounts(totals), amounts(contract)
+
+
+def trading_fees(ledger, end, contract):
+    """Disclose recorded charges separately; inventory and derivatives already include them."""
+    native = defaultdict(Decimal)
+    usd = ZERO
+    missing = 0
+    for scope in ('spot_trades', 'bot_trades', 'stock_orders'):
+        for fill in ledger.get('finance', {}).get(scope, {}).get('records', {}).values():
+            if utc(fill['time']) > utc(end):
+                continue
+            if fill['fee'] is None:
+                missing += 1
+                continue
+            amount = Decimal(fill['fee'])
+            if amount:
+                unit = fill['fee_asset']
+                native[unit] += amount
+                terms = ({fill['unit']: amount * Decimal(fill['price'])}
+                         if unit == fill['asset'] else {unit: amount})
+                value = value_in_usd(terms, fill['time'], ledger.get('acquisition_fx', {}))
+                if value is None:
+                    missing += 1
+                else:
+                    usd += value
+    futures = contract.get('Fee', {})
+    for unit, amount in futures.get('original', {}).items():
+        native[unit] -= Decimal(amount)
+    return {'original': {u: num(q) for u, q in native.items()}, 'known_usd': num(usd - Decimal(futures.get('known_usd', '0'))),
+            'unpriced_or_missing': missing + futures.get('unpriced', 0)}
 
 
 def account(ledger, marks, connector=None, spot=None):
@@ -737,6 +770,8 @@ def account(ledger, marks, connector=None, spot=None):
     realized_total = realized + contract_net + Decimal(rebates.get('known_usd', '0'))
     return {
         'method': 'MOVING_WEIGHTED_AVERAGE',
+        'as_of': overview.get('as_of'),
+        'fees': trading_fees(ledger, overview['as_of'], contract) if overview.get('as_of') and finance else None,
         'derivatives': derivatives,
         'booked_cash_results': income,
         'status': 'COMPLETE' if full else 'PARTIAL' if priced_any else 'UNKNOWN',

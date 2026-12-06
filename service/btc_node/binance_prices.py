@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import os
@@ -14,12 +14,74 @@ import tempfile
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 from .codec import utc, stamp
 
 SPOT = 'https://api.binance.com/api/v3/'
 COINBASE = 'https://api.exchange.coinbase.com/products/USDT-USD/'
 ERRORS = (ValueError, KeyError, TypeError, IndexError, ArithmeticError, OSError, URLError)
+
+# Public research universe, independent of account holdings.
+PUBLIC_FUNDS = ('VOO', 'QQQ', 'GLD', 'SCHD', 'QQQM')
+
+
+def fund_url(symbol):
+    return 'https://query1.finance.yahoo.com/v8/finance/chart/' + symbol + '?range=2y&interval=1d&events=div%2Csplits'
+
+
+def fund_histories():
+    def read(symbol):
+        try:
+            raw, receipt = get(fund_url(symbol))
+            return symbol, {'content': raw, 'retrieved_at': receipt['received_at']}
+        except ERRORS:
+            return symbol, None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return {s: result for s, result in pool.map(read, PUBLIC_FUNDS) if result is not None}
+
+
+def fund_observations(symbol, receipt, cutoff):
+    """Observed per-share distributions and completed, non-overlapping 90-day returns."""
+    row = json.loads(receipt['content'])['chart']['result'][0]
+    meta = row['meta']
+    if meta['symbol'] != symbol or meta['currency'] != 'USD' or meta['instrumentType'] != 'ETF':
+        raise ValueError('the fund history must identify the actual USD ETF')
+    zone = ZoneInfo(meta['exchangeTimezoneName'])
+    end = min(utc(cutoff), utc(receipt['retrieved_at']))
+    day = end.astimezone(zone).date()
+    session = meta.get('currentTradingPeriod', {}).get('regular', {})
+    close = datetime.fromtimestamp(session['end'], zone) if session.get('end') else None
+    prices = []
+    for ts, adjusted, price in zip(row['timestamp'], row['indicators']['adjclose'][0]['adjclose'], row['indicators']['quote'][0]['close']):
+        date = datetime.fromtimestamp(ts, zone).date()
+        if date > day or date == day and not (close and close.date() == day and close <= end):
+            continue
+        if adjusted and price and adjusted > 0 and price > 0:
+            prices.append((date, adjusted, price))
+    if not prices:
+        raise ValueError('no completed fund close at this cutoff')
+    latest = prices[-1]
+    periods = []
+    j = len(prices) - 1
+    while j > 0:
+        target = prices[j][0] - timedelta(days=90)
+        i = j - 1
+        while i >= 0 and prices[i][0] > target:
+            i -= 1
+        if i < 0:
+            break
+        if (target - prices[i][0]).days <= 7:
+            periods.append({'from': str(prices[i][0]), 'to': str(prices[j][0]),
+                            'total_return_pct': round(100 * (prices[j][1] / prices[i][1] - 1), 4)})
+        j = i
+    dividends = []
+    for event in row.get('events', {}).get('dividends', {}).values():
+        ex = datetime.fromtimestamp(event['date'], zone).date()
+        if latest[0] - timedelta(days=366) <= ex <= latest[0]:
+            dividends.append({'ex_date': str(ex), 'amount_usd_per_share': event['amount']})
+    return {'last_session': str(latest[0]), 'close_usd': latest[2], 'periods': periods,
+            'distributions': sorted(dividends, key=lambda v: v['ex_date'])}
 
 
 def get(url):

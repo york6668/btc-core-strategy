@@ -224,21 +224,23 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
     days = raw.get('horizon_days')
     if type(days) is not int or days <= 0:
         raise ValueError('use the same investment period in days to evaluate retaining the settlement currency')
-    rate = (funds.get('cash_yield', {}).get(currency) or {}).get('apr_pct')
+    from .trading_accounts import STABLECOINS
+    alternative = (funds.get('pool') or {}).get('cash_alternative') or {}
+    rate = alternative.get('apr_pct')
     cash_reference = raw.get('cash_reference')
     if cash_reference is not None:
         subject = valuations.get(cash_reference.get('valuation'), {})
         proof = observed(db, cash_reference, subject, at, 0)
         quote = proof['quote']
         m = re.search(r'(?:APR|年利率)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%', quote, re.I)
-        if not term(quote, currency) or not m:
-            raise Conflict('the original cash alternative must identify the settlement currency and its applicable annual rate')
+        if not any(term(quote, u) for u in STABLECOINS) or not m:
+            raise Conflict('identify the stablecoin cash alternative and its applicable annual rate')
         rate = m[1]
     if rate is None or cash + Decimal('0.005') < Decimal(rate) * days / 365:
         raise Conflict('support the common-horizon cash return with the account rate or the applicable dated tier')
     costs = number(raw.get('cost_pct'), 'combined trading, FX and funding costs in percent')
     result = {'horizon': horizon, 'horizon_days': days, 'cash_annual_rate_pct': rate, 'cash_reference': cash_reference, 'cash_return_pct': dec._amount_text(cash), 'cost_pct': dec._amount_text(costs),
-              'cash_basis': dec._text(raw.get('cash_basis'), 'same-currency retained cash return and assumptions'),
+              'cash_basis': dec._text(raw.get('cash_basis'), 'retained shared-cash return and assumptions'),
               'cost_basis': dec._text(raw.get('cost_basis'), 'fees, spread and conversion assumptions'),
               'common_risk': dec._text(raw.get('common_risk'), 'common risk remaining across the original holdings'), 'legs': {}}
     gross = Decimal(0)
@@ -254,7 +256,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
                 raise Conflict('bind the current exchange session, including its actual closing time')
             if 'quantity' not in offer or (offer['currency'] == 'USD' and not offer.get('session_verified')):
                 raise Conflict('verify offered quantity for every original-weight leg')
-            if offer['currency']==currency:
+            if offer['currency']==currency or offer['currency'] in STABLECOINS and currency in STABLECOINS:
                 unit_rate=Decimal(1)
             elif offer['currency']=='USD' and funds.get('valuation_fx',{}).get(currency):
                 unit_rate=Decimal(funds['valuation_fx'][currency]['price_usd'])

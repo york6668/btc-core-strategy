@@ -174,7 +174,7 @@ PERSONAL_RESULT = {
                    'to account_view when the reconciled funding or exposure independently changes the contribution. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
-                   'TOPUP uses prior_topup, confirmed stablecoin cash flows, and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
+                   'TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
                    'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '
                    'For a watch provide topup.size_review={reason,loss_effect,reconsider_when,reduced_amount?,horizon?,horizon_days?,cost_pct?,cost_basis?}. Use loss_effect to say how the verified loss changes size, or why cash, value or entry terms bind first. Compare waiting, reduced and registered size with the bound cost_account, next contributions and the same-horizon cash alternative. BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
@@ -240,7 +240,7 @@ TRADING_FIELDS = {
     'portfolio_decision': (
         {'expected_version': VERSION, 'market': OBJECT,
          'conclusion': {**TEXT, 'description': 'Reader-facing joint choice and decisive economic rationale. With a basket reserve this paragraph is the complete headline. Keep its entry levels and review schedule in the internal watch.'},
-         'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, contributions and currency reserves. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
+         'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, all contributions and the shared stablecoin reserve. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
          'alternatives': STRINGS,
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(

@@ -136,6 +136,84 @@ def cash_summary(balances, *, legacy=False):
     return '、'.join(display(unit, amount) for unit, amount in balances.items())
 
 
+def account_statement_text(statement, pool):
+    def money(value):
+        if value is None:
+            return '待核'
+        n = Decimal(value)
+        if 0 < abs(n) < Decimal('.01'):
+            return '−<0.01' if n < 0 else '<0.01'
+        return f'{n:,.2f}'
+
+    def when(value):
+        return utc(value).astimezone(TOKYO).strftime('%m-%d %H:%M') if value else '时点待核'
+
+    def quantity(value):
+        if value is None:
+            return '待核'
+        n = Decimal(value)
+        if n and abs(n) < Decimal('0.0000000001'):
+            return format(n, '.3g')
+        return format(n, '.10f').rstrip('0').rstrip('.') or '0'
+
+    lines = []
+    if pool:
+        lines.append(f"USDC＋USDT 按 1:1 合计，账户余额 {money(pool['balance'])}（{when(pool.get('balance_as_of'))}），已核可调配 {money(pool['eligible'])}，"
+                     f"已建议待扣 {money(pool['outstanding'])}。")
+        for unit, source in pool.get('sources', {}).items():
+            if source.get('included') is not None:
+                lines.append(f"{unit} 计入 {money(source['included'])}，现货核对 {when(source.get('spot_as_of'))}，"
+                             f"理财核对 {when(source.get('earn_as_of'))}。")
+    if not statement:
+        return ' '.join(lines)
+    items = statement['holdings']
+    covered = sum(v.get('known_unrealized_usd') is not None for v in items.values())
+    scope = '全账户持仓' if statement.get('status') == 'COMPLETE' else f'已核成本及报价部分（{covered}/{len(items)} 项有可计入份额）'
+    lines.append(f"{scope}浮盈亏 {money(statement.get('known_unrealized_usd'))} 美元，已核已实现净损益 "
+                 f"{money(statement.get('known_realized_usd'))} 美元。")
+    fees = statement.get('fees')
+    if fees:
+        detail = '，另有费用待核' if fees['unpriced_or_missing'] else ''
+        lines.append(f"已计入成本或结算的手续费 {money(fees['known_usd'])} 美元{detail}。")
+    booked = statement.get('booked_cash_results', {})
+    income = [row for name, row in booked.items() if name not in
+              ('Realized Profit and Loss', 'Fee', 'Funding Fee', 'Insurance Fund Refund', 'Strategy Trading Fee Rebate')]
+    if income:
+        lines.append(f"已核利息、分红及其他收益净额 {money(sum(Decimal(r['known_usd']) for r in income))} 美元。")
+    if items:
+        lines.append('持仓明细（金额为美元，时间为日本时间）。')
+    for asset, row in sorted(items.items()):
+        qty = row.get('quantity')
+        known = row.get('priced_cost_quantity')
+        price = row.get('price_usd')
+        value = Decimal(qty) * Decimal(price) if qty is not None and price is not None else None
+        cost = row.get('open_cost_usd') if known is not None and Decimal(known) > 0 else None
+        line = (f"{asset} 数量 {quantity(qty)}（{when(row.get('quantity_as_of'))}），已核成本 {money(cost)}，"
+                f"估值 {money(value)}（{when(row.get('mark_as_of'))}），已核浮盈亏 {money(row.get('known_unrealized_usd'))}")
+        if qty is None:
+            if row.get('last_verified_quantity') is not None:
+                line += '，上次核实数量 ' + quantity(row['last_verified_quantity'])
+            line += '，余额待对账'
+        else:
+            if known is not None and Decimal(known) < Decimal(qty):
+                line += '，已折算成本的数量 ' + quantity(known)
+            if row.get('unknown_quantity') is not None and Decimal(row['unknown_quantity']) > 0:
+                line += '，原始成本待追溯 ' + quantity(row['unknown_quantity'])
+            if known is not None and Decimal(known) < Decimal(row.get('known_quantity') or '0'):
+                line += '，部分原币成本待折价'
+        if row.get('missing_valuation_pair'):
+            line += '，缺 ' + row['missing_valuation_pair'] + ' 报价'
+        lines.append(line + '。')
+    derivatives = statement.get('derivatives', {})
+    for symbol, position in derivatives.get('positions', {}).items():
+        lines.append(f"{symbol} 合约数量 {quantity(position.get('quantity'))}，开仓价 {position.get('entry_price') or '待核'}，"
+                     f"标记价 {position.get('price') or '待核'}（{when(position.get('mark_as_of'))}），"
+                     f"浮盈亏 {money(position.get('pnl_usd'))} 美元。")
+    if derivatives and not derivatives['complete']:
+        lines.append('合约持仓或其估值仍有缺项。')
+    return '\n'.join(lines)
+
+
 def check_allocation_amounts(item, text, terms):
     """Check the actual final copy against the amounts known for this allocation."""
     if terms.get('unavailable') or item == POSITION_SUBJECT:

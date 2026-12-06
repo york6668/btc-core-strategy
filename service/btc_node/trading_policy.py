@@ -113,14 +113,15 @@ def _policy(kind, fields):
         values.update({k: v for k, v in view.items() if k != 'kind'})
     elif kind == 'TOPUP':
         reserves = values.get('reserves')
-        if not isinstance(reserves, dict) or not reserves or set(reserves) - {'USDT', 'USDC'}:
+        from .trading_accounts import STABLECOINS, STABLE_POOL
+        if not isinstance(reserves, dict) or not reserves or not (reserves.keys() <= set(STABLECOINS) or reserves.keys() == {STABLE_POOL}):
             raise ValueError('fund the whole-basket reserve only from the confirmed USDC and USDT currencies')
         values['reserves'] = {_text(unit, 'settlement currency'): _normalized(_number(amount, 'reserve'))
                               for unit, amount in reserves.items()}
         unit = _text(values.get('first_currency'), 'first tranche currency')
         amount = _number(values.get('first_amount'), 'first planned tranche')
-        if unit not in reserves or amount > Decimal(values['reserves'][unit]):
-            raise ValueError('the first tranche must fit its settlement reserve')
+        if unit not in STABLECOINS or amount > sum(Decimal(v) for v in values['reserves'].values()):
+            raise ValueError('the first tranche must fit the shared reserve')
         values.update(first_basket=_text(values.get('first_basket'), 'first scheduled basket'), first_amount=_normalized(amount))
     elif kind == 'POSITION':
         position = values.get('position') or {}

@@ -919,7 +919,7 @@ def planned_date(policy, at, previous=None):
     return contribution_schedule(policy, at, previous)['planned_date']
 
 
-def account_constraint(result, policy, selected=None):
+def account_constraint(result, policy, selected=None, *, at=None):
     constraint = result.get('account_constraint')
     if constraint is None:
         return None
@@ -930,10 +930,21 @@ def account_constraint(result, policy, selected=None):
     kind = constraint.get('kind')
     unit = policy['currency']
     if kind == 'FUNDING':
-        eligible = funds['eligible'].get(unit)
-        if not funds.get('funding_coverage', {}).get(unit) or eligible is None or Decimal(eligible) >= Decimal(funds['monthly'][unit]):
-            raise ValueError('the reconciled wallets do not establish a shortfall for the scheduled currency')
-        facts = {'eligible': eligible, 'scheduled': funds['monthly'][unit], 'currency': unit}
+        from .trading_accounts import STABLECOINS
+        if unit in STABLECOINS:
+            from .trading_topup import cash_forecast
+            pool = funds['pool']
+            forecast = cash_forecast(funds, Decimal(pool['outstanding']), Decimal(0), at)
+            row = next((v for v in forecast or () if v['date'] == result.get('planned_date')), None)
+            if not row or not pool['complete'] or Decimal(row['balance']) >= 0:
+                raise ValueError('the reconciled shared cash does not establish a dated contribution shortfall')
+            capacity = max(Decimal(0), Decimal(row['balance']) + Decimal(row['contribution']))
+            facts = {'eligible': _amount_text(capacity), 'scheduled': row['contribution'], 'currency': pool['currency']}
+        else:
+            eligible = funds['eligible'].get(unit)
+            if not funds.get('funding_coverage', {}).get(unit) or eligible is None or Decimal(eligible) >= Decimal(funds['monthly'][unit]):
+                raise ValueError('the reconciled wallets do not establish a shortfall for the scheduled currency')
+            facts = {'eligible': eligible, 'scheduled': funds['monthly'][unit], 'currency': unit}
     elif kind == 'CONCENTRATION':
         group = constraint.get('exposure')
         from .trading_accounts import COMMON_EXPOSURES
@@ -1011,7 +1022,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
             judgement['deferred_from'] = origin
     if target < utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() and choice != 'DEFER':
         judgement['settled_deferral'] = True
-    constraint = account_constraint(result, policy, selected)
+    constraint = account_constraint(result, policy, selected, at=run['known_at'])
     if constraint:
         judgement['account_constraint'] = constraint
     if choice == 'UNRESOLVED':
@@ -1542,14 +1553,17 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         if choice not in feasible | {'UNRESOLVED', 'NO_POSITION'}:
             raise ValueError('assess increasing, keeping or reducing the spot hedge')
         if choice in feasible:
-            spot = view.get('accounts', {}).get('main_spot', {})
-            if spot.get('status') != 'CURRENT':
-                raise ValueError('current main-account spot holdings are unavailable; record an unresolved hedge')
             assets = result.get('hedged_assets')
             if (not isinstance(assets, list) or not all(isinstance(a, str) for a in assets)
                     or len(set(assets)) != len(assets) or (choice == 'INCREASE' or choice == 'KEEP' and not absent) and not assets
                     or any(view['holdings'].get(a, {}).get('status') != 'NONZERO' for a in assets)):
                 raise ValueError('identify observed nonzero underlying assets in account_view.holdings, once per asset')
+            accounts = view.get('accounts', {})
+            overview = accounts.get('web_overview', {})
+            if accounts.get('main_spot', {}).get('status') != 'CURRENT' and not (
+                    overview.get('last_complete_at') and overview['last_complete_at'] == overview.get('as_of')
+                    and set(assets) <= overview.get('holdings', {}).keys()):
+                raise ValueError('identify a dated complete main-account overview or current spot holdings for the hedge')
             comparison = result.get('direction_comparison')
             if not isinstance(comparison, dict) or comparison.keys() != feasible:
                 raise ValueError('compare feasible hedge actions for this position: ' + ', '.join(sorted(feasible)))

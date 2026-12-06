@@ -126,8 +126,12 @@ def asset_view(item, previous):
             if not isinstance(name, str) or not name.strip() or name in parts:
                 raise ValueError('missing or duplicate wallet name')
             parts[name] = {'quantity': num(dec(part['quantity'])), 'as_of': row_at}
-            if 'available' in part:
-                parts[name]['available'] = num(dec(part['available']))
+            for field in ('available', 'transferable'):
+                if field in part:
+                    amount = dec(part[field])
+                    if amount > dec(part['quantity']):
+                        raise ValueError('wallet availability exceeds its reported quantity')
+                    parts[name][field] = num(amount)
         detail_complete = row.get('wallets_complete', bool(parts))
         if not detail_complete:
             parts = {**previous.get('assets', {}).get(key, {}).get('wallets', {}), **parts}

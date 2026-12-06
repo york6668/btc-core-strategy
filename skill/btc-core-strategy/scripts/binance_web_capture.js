@@ -80,15 +80,25 @@ async function binanceOverview(tab) {
       const parts = () => row.evaluate(e => {
         const sibling=e.nextElementSibling;
         if (!sibling || sibling.classList.contains('group') || sibling.getBoundingClientRect().height < 1) return [];
-        return [...(sibling.firstElementChild?.children || [])].map(el => el.innerText.split('\n').slice(0,2));
+        return [...(sibling.firstElementChild?.children || [])].map(el => el.innerText.split('\n'));
       });
       let detail=await parts();
       if (!detail.length) { await row.click(); detail=await parts(); }
-      if (!detail.length || detail.some(a=>a.length!==2 || !/^[\d,.]+$/.test(a[1]))) {result.complete=false;continue;}
+      if (!detail.length || detail.some(a=>a.length<2 || !/^[\d,.]+$/.test(a[1]))) {result.complete=false;continue;}
       const total=await row.evaluate(e=>e.children[1].innerText.split('\n'));
       if(!/^[\d,.]+$/.test(total[0]) || !/^\$[\d,.]+$/.test(total[1])) {result.complete=false;continue;}
       item.quantity=total[0]; item.value_usd=total[1].slice(1); item.as_of=new Date().toISOString();
-      item.wallets=detail.map(([wallet,quantity])=>({wallet,quantity}));
+      item.wallets=detail.map(([wallet,quantity,...fields])=>{
+        const part={wallet,quantity};
+        const nativeAmount = '([\\d,.]+)(?:\\s+' + item.symbol.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + ')?$';
+        const labels = {transferable:'可划转(?:余额|金额)?|可转出(?:余额|金额)?|Transferable(?: balance)?',
+                        available:'可用(?:余额|金额)|Available balance'};
+        for (const [key,label] of Object.entries(labels)) {
+          const value = fields.join(' ').trim().match(new RegExp('(?:^|\\s)(?:'+label+')\\s*[:：]?\\s*'+nativeAmount,'i'));
+          if (value) part[key]=value[1];
+        }
+        return part;
+      });
       item.wallets_complete=true;
     }
     if (await rows.count()!==cells.length) result.complete=false;
