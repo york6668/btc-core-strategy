@@ -118,6 +118,94 @@ def cash_forecast(funds, unit, outstanding, amount, at):
     return rows
 
 
+def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen, comparison=None):
+    from .trading_accounts import COMMON_EXPOSURES
+    if not isinstance(authored, dict):
+        raise ValueError('give topup.size_review with the decisive account fact and reconsider_when')
+    reason = decisions._text(authored.get('reason'), 'how the covered loss, marginal risk and retained cash affect this amount')
+    reconsider = decisions._text(authored.get('reconsider_when'), 'which observable change would change this amount')
+    full = Decimal(tranche)
+    reduced = decisions._decimal(authored.get('reduced_amount', str(chosen if 0 < chosen < full else full / 2)), 'smaller tranche')
+    if not 0 < reduced < full or (0 < chosen < full and reduced != chosen):
+        raise ValueError('compare the actual reduced size with waiting and the registered tranche')
+    account = funds['cost_account']
+    positions = account['positions']
+    members = set(basket['weights'])
+    for peers in COMMON_EXPOSURES.values():
+        if members.intersection(peers):
+            members.update(peers)
+    group = {asset: positions.get(asset, {}) for asset in sorted(members)}
+    pnls = [Decimal(item['known_unrealized_usd']) for item in group.values() if 'known_unrealized_usd' in item]
+    unknown = [asset for asset, item in group.items() if item.get('quantity') is None or item.get('gap') or
+               (Decimal(item['quantity']) and (item.get('known_unrealized_usd') is None or
+                Decimal(item.get('priced_cost_quantity', '0')) < Decimal(item['quantity'])))]
+    currency = basket['currency']
+    settlement = (funds.get('valuation_fx', {}).get(currency) or {}).get('price_usd')
+    assumptions = comparison or authored
+    days = assumptions.get('horizon_days')
+    rate = (funds.get('cash_yield', {}).get(currency) or {}).get('apr_pct')
+    cost = assumptions.get('cost_pct')
+    cash_return = None
+    if comparison:
+        cash_return = Decimal(comparison['cash_return_pct'])
+    elif rate is not None and type(days) is int and days > 0:
+        cash_return = Decimal(rate) * days / 365
+    if cost is not None:
+        cost = decisions._decimal(cost, 'combined trading, conversion and funding costs')
+        decisions._text(assumptions.get('cost_basis'), 'source of the estimated transaction costs')
+    base = adverse = Decimal(0)
+    gaps = {}
+    horizons = set()
+    times = {}
+    for asset, weight in basket['weights'].items():
+        value = next((v for v in terms.values() if (v.get('holding_estimate') or {}).get('asset') == asset),
+                     next((v for v in terms.values() if asset in v.get('assets', ())), {}))
+        estimate = value.get('holding_estimate') or {}
+        position = positions.get(asset, {})
+        leg = (comparison or {}).get('legs', {}).get(asset, {})
+        if estimate.get('asset') != asset:
+            gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'
+            continue
+        unit = estimate['currency']
+        fx = '1' if unit == 'USD' else (funds.get('valuation_fx', {}).get(unit) or {}).get('price_usd')
+        if leg and leg['offer']['currency'] == unit:
+            entry = Decimal(leg['offer']['price'])
+            times[asset] = leg['offer']['observed_ms']
+        elif position.get('price_usd') and fx:
+            entry = Decimal(position['price_usd']) / Decimal(fx)
+            times[asset] = position['mark_as_of']
+        else:
+            gaps[asset] = '缺少可对齐币种的标时估值或卖一'
+            continue
+        horizons.add(estimate['horizon'])
+        share = Decimal(str(weight)) / 100
+        base += share * (Decimal(estimate['base']) / entry - 1)
+        adverse += share * (Decimal(estimate['adverse']) / entry - 1)
+    comparable = not gaps and len(horizons) == 1
+    advantage = None
+    if comparison:
+        advantage = Decimal(comparison['net_advantage_pct']) / 100
+    elif comparable and cash_return is not None and cost is not None and assumptions.get('horizon') in horizons:
+        advantage = base - (cash_return + cost) / 100
+    scenarios = []
+    for amount in (Decimal(0), reduced, full):
+        added = {a: decisions._amount_text(amount * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
+        stress = None if not comparable or not settlement else amount * adverse * Decimal(settlement)
+        scenarios.append({
+            'amount': decisions._amount_text(amount), 'added_exposure': added,
+            'adverse_change_usd': '0' if not amount else None if stress is None else decisions._amount_text(stress),
+            'advantage_vs_cash': '0' if not amount else None if advantage is None else decisions._amount_text(amount * advantage),
+            'after_contributions': cash_forecast(funds, currency, outstanding, amount, at)})
+    return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
+            'group_known_unrealized_usd': decisions._amount_text(sum(pnls)) if pnls else None,
+            'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'marks_as_of': times,
+            'common_horizon': next(iter(horizons)) if comparable else None, 'horizon_days': days,
+            'cash_return_pct': str(cash_return) if cash_return is not None else None,
+            'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis'),
+            'cash_comparison_gap': None if advantage is not None else '需对齐各成分持有价值、持币收益与费用的同一期限',
+            'currency': currency, 'scenarios': scenarios, 'reason': reason, 'reconsider_when': reconsider}
+
+
 def assess(db, policy, proposal, judgement, selected, market, previous, at):
     mandate = policy['inputs']
     prior_result = (previous or {}).get('payload', {}).get('result', {})
@@ -223,7 +311,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
                 if any(item.get('signal') == signal for item in issued.values()):
                     raise Conflict('this original opportunity has already been allocated')
                 judgement['basket_comparison'] = trading_entry.basket_value(
-                    db, plan.get('basket_comparison'), basket['weights'], terms, at, millis(prior['entry_recorded_at']), observed, funds, unit)
+                    db, plan.get('basket_comparison'), basket['weights'], terms, at, millis(prior['entry_recorded_at']), observed, funds, unit, actual)
                 future_gap = max((-Decimal(row['balance']) for row in forecast[1:]), default=Decimal(0))
                 if future_gap > 0:
                     # A later projected contribution is a scenario. Weigh the incremental shortfall, not a perpetual cash floor.
@@ -254,18 +342,29 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
                 cash = reserve_balances(funds, limits, issued, assignments)
     elif choice == 'BUY':
         raise ValueError('an actionable top-up needs the prior watch')
+    review=None
+    if basket and watch and funds.get('cost_account'):
+        earlier = {key: item for key, item in issued.items() if key != watch['id']}
+        earlier_paid = {key: refs for key, refs in assignments.items() if key in earlier}
+        other_outstanding = reserve_balances(funds, limits, earlier, earlier_paid)[unit]['outstanding']
+        review = size_review(funds, basket, watch['amount'], terms, other_outstanding, at,
+                             plan.get('size_review'), actual or Decimal(0), judgement.get('basket_comparison'))
+        judgement['size_review']=review
     if (choice == 'WAIT' and registered and watch == old_watch and plan.get('observation') and
             plan.get('basket_comparison') and cash[unit]['outside'] is not None and cash[unit]['outside'] >= 0):
         source = terms.get(watch['entry']['source'], {})
         try:
             observed = entry_observation(db, plan['observation'], source, watch['entry'], prior['entry_recorded_at'], at)
             trading_entry.basket_value(db, plan['basket_comparison'], basket['weights'], terms, at,
-                                       millis(prior['entry_recorded_at']), observed, funds, unit)
+                                       millis(prior['entry_recorded_at']), observed, funds, unit, Decimal(watch['amount']))
         except (ValueError, Conflict):
             pass
         else:
             projection = cash_forecast(funds, unit, cash[unit]['outstanding'], Decimal(watch['amount']), at)
-            if projection and all(Decimal(p['balance']) >= 0 for p in projection):
+            risk_relevant = review and (review['group_cost_gaps'] or review['valuation_gaps'] or
+                            any(r['adverse_change_usd'] is not None and Decimal(r['adverse_change_usd'])<0
+                                for r in review['scenarios']))
+            if not risk_relevant and projection and all(Decimal(p['balance']) >= 0 for p in projection):
                 raise Conflict('adopt the fundable positive basket now on the confirmed entry')
     if not prior and choice == 'WAIT' and watch and (watch['basket'] != mandate['first_basket']
             or watch['amount'] != mandate['first_amount'] or basket['currency'] != mandate['first_currency']):
@@ -293,6 +392,20 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
 
 def summary(choice):
     line = topup_action(choice)
+    review=choice.get('size_review')
+    if review:
+        pnl=review['account_known_unrealized_usd']
+        if pnl is None:
+            line+=' 账户持仓成本或估值仍待对平。'
+        else:
+            diff=Decimal(pnl)
+            scope='全账户' if review['account_status']=='COMPLETE' else '已核成本且有报价的持仓'
+            line+=f" {scope}当前净浮{'亏' if diff<0 else '盈'} {abs(diff):,.2f} 美元。"
+        group = review.get('group_known_unrealized_usd')
+        if group is not None:
+            delta = Decimal(group)
+            line += f" 本组及重叠敞口的已核持仓净浮{'亏' if delta < 0 else '盈'} {abs(delta):,.2f} 美元。"
+        line += ' ' + review['reason'] + ' ' + review['reconsider_when']
     spot = choice.get('spot_discipline', {})
     if spot.get('decision') == 'REDUCE':
         reductions = '、'.join(f'{qty} {asset}' for asset, qty in spot['reductions'].items())

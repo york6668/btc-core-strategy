@@ -468,6 +468,8 @@ def main():
     web.add_argument('--trades', type=Path, help='original futures trade CSV or ZIP from the same browser account')
     web.add_argument('--positions', type=Path, help='matching Binance position history export')
     web.add_argument('--orders', type=Path, help='matching Binance order history export')
+    for option in ('spot-trades', 'bot-trades', 'account-activity'):
+        web.add_argument('--' + option, type=Path, help='matching original main-account Binance CSV or ZIP')
     web.add_argument('--status', action='store_true', help='inspect the last completed web coverage')
     web.add_argument('--resume', help='retry a previously captured receipt digest')
     p = sub.add_parser('trading', help='Run one closed-loop operation from an entered native run')
@@ -478,13 +480,15 @@ def main():
         return
     if args.command == 'web-sync':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
-        from binance_web import receive
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))
+        from binance_web import receive, FINANCE_FILES
         if args.status:
             response = subprocess.run(data_arguments(config, 'data'), input=b'{"method":"trading.web_sync_status","params":{}}', capture_output=True)
             print(response.stdout.decode().strip())
             return response.returncode
         result = receive(config, data_arguments(config, 'data'), trade_file=args.trades, position_file=args.positions,
-                         order_file=args.orders, resume=args.resume)
+                         order_file=args.orders, resume=args.resume,
+                         finance_files={name:getattr(args, name) for name in FINANCE_FILES})
         print(json.dumps(result, ensure_ascii=False))
         return 1 if 'error' in result else 0
     if args.command == 'trading':

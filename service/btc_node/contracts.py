@@ -157,7 +157,7 @@ MARKET_RESULT = {
                    'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
                    'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
-                   'Where useful, freeze a holding_estimate {asset,currency,horizon,base,adverse,premise} in the public valuation, with estimated per-unit total values over the stated horizon and actual observed holding evidence. '
+                   'For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,base,adverse,premise} in the public valuation, with estimated per-unit total values over the stated horizon and actual observed holding evidence. If no defensible estimate exists give holding_value_gap with the missing economic input. Use trading.book_quote before freezing fresh native offers. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
                    'Use reference=null when a product comparison cannot be established. Spot decisions cite valuations covering their products. Propose substantive changes to named independent '
@@ -176,7 +176,7 @@ PERSONAL_RESULT = {
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'TOPUP uses prior_topup, confirmed stablecoin cash flows, and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
                    'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '
-                   'BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
+                   'For a watch provide topup.size_review={reason,reconsider_when,reduced_amount?,horizon?,horizon_days?,cost_pct?,cost_basis?}. Compare waiting, reduced and registered size with the bound cost_account, next contributions and the same-horizon cash alternative. BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
                    'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
@@ -196,6 +196,7 @@ PERSONAL_DECISION_FIELDS = (
     ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
 )
 TRADING_FIELDS = {
+    'book_quote': ({'symbol': TEXT, 'currency': {'type':'string','enum':['USD']}}, ['symbol']),
     'open': ({'market': OBJECT, 'bstocks': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'thesis_history': obj(

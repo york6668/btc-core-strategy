@@ -1,5 +1,7 @@
 """Resolve a registered observation and compare the marginal original-weight basket to cash."""
-from datetime import date
+from datetime import date, datetime, timezone, time
+from zoneinfo import ZoneInfo
+from urllib.parse import parse_qs, urlsplit
 import json
 import re
 from decimal import Decimal
@@ -41,7 +43,36 @@ def ask(db, raw, valuation, asset, at, after):
         record = json.loads(quote)
     except ValueError:
         record = None
-    if isinstance(record, dict):
+    venue = {}
+    if proof['source']['type']=='BLOB' and not proof['source'].get('sample'):
+        native = db.value(proof['source']['digest'].removeprefix('sha256:'))
+        venue = native if isinstance(native,dict) else {}
+    endpoint = urlsplit(venue.get('url',''))
+    native_feed = endpoint.hostname == 'nbstream.binance.com' and endpoint.path.startswith('/equity/')
+    documented_feed = (endpoint.hostname == 'developers.binance.com' and endpoint.path.endswith('/ws-streams/market-streams')
+                       and 'wss://nbstream.binance.com/equity/stream?streams=' in venue.get('source', '')
+                       and asset + '@quote' in venue.get('source', ''))
+    if isinstance(record, dict) and (native_feed or documented_feed):
+        frame = record.get('data',record)
+        if (not isinstance(frame,dict) or frame.get('e')!='quote' or frame.get('s')!=asset or currency!='USD'
+                or record.get('stream',asset+'@quote')!=asset+'@quote' or frame.get('src') not in ('BBO','NBBO')
+                or type(frame.get('T'))!=int or type(frame.get('E'))!=int or frame['T']>frame['E']
+                or frame['E']>millis(at) or frame.get('ap') is None or number(frame['ap'],'native ask')!=price
+                or number(frame.get('as'),'native ask size')<=0):
+            raise Conflict('use the native equity BBO, its shares and original source quote time')
+        offer_at = datetime.fromtimestamp(frame['T']/1000,timezone.utc).astimezone(ZoneInfo('America/New_York'))
+        assess_at = utc(at).astimezone(offer_at.tzinfo)
+        if (offer_at.date()!=assess_at.date() or assess_at.weekday()>=5 or
+                not time(9,30)<=offer_at.time()<time(16) or not time(9,30)<=assess_at.time()<time(16)):
+            raise Conflict('use a fresh native equity quote from the current regular session')
+        meta=db.metadata('trading.public.'+proof['source']['digest'].removeprefix('sha256:')) or {}
+        session=(meta.get('direct_book_receipt') or {}).get('regular_session') or {}
+        receipt = meta.get('direct_book_receipt') or {}
+        verified = bool(session and receipt.get('transport') == 'wss' and receipt.get('url') == venue.get('url')
+                        and endpoint.path == '/equity/stream' and parse_qs(endpoint.query).get('streams') == [asset + '@quote']
+                        and millis(session['open']) <= frame['T'] <= millis(at) < millis(session['close']))
+        proof.update(observed_ms=frame['T'],quantity=dec._amount_text(number(frame['as'],'ask shares')),session_verified=verified)
+    elif isinstance(record, dict):
         pair = record.get('symbol', record.get('asset'))
         unit = record.get('currency', record.get('quoteAsset'))
         pair_matches = pair == asset and unit == currency or pair == asset + currency and unit in (None, currency)
@@ -54,8 +85,19 @@ def ask(db, raw, valuation, asset, at, after):
         event_time = record.get('quoteTime', record.get('observed_at'))
         if event_time:
             proof['observed_ms'] = event_time if type(event_time) is int else millis(event_time)
-        elif proof['source']['type'] == 'BLOB' and record.get('marketState') != 'LIVE':
-            raise Conflict('bind the venue quote time or the explicitly live order-book observation')
+        elif proof['source']['type'] == 'BLOB' and (endpoint.hostname == 'api.binance.com' or record.get('marketState') != 'LIVE'):
+            meta = db.metadata('trading.public.' + proof['source']['digest'].removeprefix('sha256:')) or {}
+            receipt = meta.get('direct_book_receipt') or {}
+            if (endpoint.hostname!='api.binance.com' or endpoint.path!='/api/v3/ticker/bookTicker'
+                    or parse_qs(endpoint.query).get('symbol')!=[asset+currency] or receipt.get('url')!=venue.get('url')
+                    or receipt.get('received_at')!=venue.get('known_at') or not receipt.get('requested_at')
+                    or not 0<=millis(receipt['received_at'])-millis(receipt['requested_at'])<=60_000):
+                raise Conflict('bind the venue quote time or a direct live order-book request receipt')
+            proof['observed_ms']=millis(receipt['requested_at'])
+        if record.get('askQty') is not None:
+            size=number(record['askQty'],'native ask size')
+            if size<=0: raise Conflict('the original ask has no executable size')
+            proof['quantity']=dec._amount_text(size)
     else:
         # Use one quoted market line. A bid, model price or another side in a different clause cannot supply the ask.
         n = r'([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)'
@@ -169,7 +211,7 @@ def value_supported(passage, amount, unit):
     return False
 
 
-def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency):
+def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None):
     legs = raw.get('legs') if isinstance(raw, dict) else None
     if not isinstance(legs, dict) or legs.keys() != weights.keys():
         raise ValueError('compare every original-weight constituent with cash over the same holding period')
@@ -203,6 +245,19 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         if asset not in value.get('assets', ()) or not value.get('reference') or not case.get('observation'):
             raise Conflict('each investment leg requires its corresponding frozen holding assessment')
         offer = ask(db, leg.get('offer'), value, asset, at, after)
+        if amount is not None:
+            if offer.get('session_verified') is False:
+                raise Conflict('bind the current exchange session, including its actual closing time')
+            if 'quantity' not in offer or (offer['currency'] == 'USD' and not offer.get('session_verified')):
+                raise Conflict('verify offered quantity for every original-weight leg')
+            if offer['currency']==currency:
+                unit_rate=Decimal(1)
+            elif offer['currency']=='USD' and funds.get('valuation_fx',{}).get(currency):
+                unit_rate=Decimal(funds['valuation_fx'][currency]['price_usd'])
+            else:
+                raise Conflict('bind the settlement conversion before sizing this order leg')
+            if Decimal(offer['quantity'])*Decimal(offer['price']) < amount*Decimal(str(weight))/100*unit_rate:
+                raise Conflict('the native offer is too small for this tranche at the original weights')
         if asset == trigger.get('asset') and 'price' in trigger and offer != trigger:
             raise Conflict('use the same executable entry quote for the trigger and its basket leg')
         fair = number(leg.get('holding_value'), 'horizon value per unit in the offer currency')

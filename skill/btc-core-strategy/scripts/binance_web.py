@@ -108,15 +108,64 @@ def order_rows(stream, account):
                'leg': row.get('持仓方向') or row.get('Position Side')}
 
 
-def stage(directory, observation, trade_file, position_file=None, order_file=None):
+# These exports omit the UID on some products. Bind the original filename,
+# type, request minute and window to the row in the authenticated download centre.
+FINANCE_FILES = {
+    'spot_trades': ('现货 - 交易历史', ('现货交易历史', 'SpotTradeHistory')),
+    'bot_trades': ('交易机器人 - 交易历史', ('交易机器人交易历史', 'TradingBotsTradeHistory')),
+    'account_activity': ('资金流水', ('交易流水', '资金流水', 'TransactionHistory', 'CapitalFlow')),
+}
+BROWSER_SCOPES = {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download',
+                  'stock_orders', *FINANCE_FILES}
+
+
+def finance_file(path, scope, meta, owner):
+    from btc_node.binance_ledger import export_window
+    expected, prefixes = FINANCE_FILES[scope]
+    start, end, zone = export_window(meta)
+    requested = datetime.strptime(meta['requested'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=zone)
+    minute = requested.astimezone(timezone.utc).strftime('%Y%m%d%H%M')
+    if (meta['url'] != 'https://www.binance.com/zh-CN/my/download-center' or meta['kind'] != expected
+            or minute not in path.name or not any(p.casefold() in path.name.replace(' ', '').casefold() for p in prefixes)):
+        raise ValueError('select the matching original file from the authenticated download row')
+    uid_names = ('用户ID', '用户 ID', 'User_ID', 'User ID', 'UID')
+    columns = {'时间', '账户', '操作', '币种', '变更'} if scope == 'account_activity' else {
+        '时间', '交易对', '方向', '价格', '已执行', '金额', '手续费'}
+    def read(stream):
+        reader = csv.DictReader(io.TextIOWrapper(stream, encoding='utf-8-sig', newline=''))
+        names = set(reader.fieldnames or ())
+        if not columns <= names or (scope == 'account_activity' and not names.intersection(uid_names)):
+            raise ValueError('unrecognized main-account financial history columns')
+        for row in reader:
+            if no_data(row):
+                continue
+            uid = next((row[k] for k in uid_names if row.get(k)), None)
+            if scope == 'account_activity' and uid is None or uid is not None and account_id(uid) != owner:
+                raise ValueError('select the verified main account in this financial export')
+            yield {k: v for k, v in row.items() if k is not None and k not in uid_names}
+    rows = export_rows(path, read)
+    with path.open('rb') as original:
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: original.read(1024 * 1024), b''):
+            hasher.update(chunk)
+        digest = hasher.hexdigest()
+    return {**meta, 'start': start, 'end': end, 'rows': rows, 'file_digest': digest}
+
+
+def stage(directory, observation, trade_file, position_file=None, order_file=None, finance_files=None):
     if observation.pop('identity_url', '') != 'https://www.binance.com/zh-CN/my/dashboard':
         raise ValueError('read the main account identity from the Binance dashboard')
     uid = account_id(observation.pop('uid'))
     if uid != account_id(observation.pop('uid_after')):
         raise ValueError('the browser account changed during capture')
-    allowed = {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download'}
+    allowed = BROWSER_SCOPES
     if not observation or set(observation) - allowed:
         raise ValueError('expected a Binance browser observation')
+    for scope in observation.keys() & FINANCE_FILES.keys():
+        path = (finance_files or {}).get(scope)
+        if not path:
+            raise ValueError('provide the native file for ' + scope)
+        observation[scope] = finance_file(path, scope, observation[scope], uid)
     if trade_file or position_file or order_file:
         download = observation['download']
         from btc_node.binance_ledger import export_window
@@ -174,9 +223,38 @@ def stage(directory, observation, trade_file, position_file=None, order_file=Non
     return key
 
 
+def price_receipt(directory, key):
+    from btc_node import binance_costs, binance_prices
+    path = directory / (key + '.json')
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != key:
+        raise ValueError('the original browser receipt changed')
+    body = json.loads(raw)
+    for name, item in body['scopes'].items():
+        if name not in binance_costs.SCOPES:
+            continue
+        finance = {}
+        binance_costs.ingest(finance, name, item)
+        moves, _ = binance_costs.movements(finance['finance'])
+        rates = binance_prices.history(binance_prices.price_requests(moves), directory / 'valuation-fx')
+        if rates:
+            item['acquisition_fx'] = rates
+    if not any('acquisition_fx' in item for item in body['scopes'].values()):
+        return key
+    body['original_receipt'] = body.get('original_receipt',key)
+    encoded = json.dumps(body, ensure_ascii=False, sort_keys=True,separators=(',',':')).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    with tempfile.NamedTemporaryFile(dir=directory,delete=False) as f:
+        f.write(encoded)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name,directory/(digest+'.json'))
+    return digest
+
+
 def commit(command, key):
     query = {'method': 'trading.import_web_accounts', 'params': {'receipt': key},
-             'operation_id': 'binance-web:' + key}
+             'operation_id': 'binance-web-cost-v2:' + key}
     reply = subprocess.run(command, input=json.dumps(query).encode(), capture_output=True)
     result = json.loads(reply.stdout)
     if not result.get('ok'):
@@ -184,10 +262,12 @@ def commit(command, key):
     return result['result']
 
 
-def receive(config, command, *, trade_file=None, position_file=None, order_file=None, resume=None):
-    if resume:
-        return commit(command, resume)
+def receive(config, command, *, trade_file=None, position_file=None, order_file=None, resume=None, finance_files=None):
     directory = Path(config['docker_service']['fact_bridge_dir']) / 'binance-web'
+    if resume:
+        if len(resume)!=64 or any(c not in '0123456789abcdef' for c in resume):
+            raise ValueError('expected a native receipt digest')
+        return commit(command, price_receipt(directory,resume))
     route = '/' + secrets.token_urlsafe(24)
     result = {}
     class Receiver(BaseHTTPRequestHandler):
@@ -220,7 +300,7 @@ def receive(config, command, *, trade_file=None, position_file=None, order_file=
                 data = parse_qs(self.rfile.read(size).decode(), strict_parsing=True)
                 capture = json.loads(data['observation'][0])
                 identity = {k: capture.pop(k) for k in ('identity_url', 'uid', 'uid_after')}
-                if not capture or set(capture) - {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download'}:
+                if not capture or set(capture) - BROWSER_SCOPES:
                     raise ValueError('missing Binance browser scopes')
                 result['scopes'] = {}
                 for name, scope in capture.items():
@@ -228,9 +308,9 @@ def receive(config, command, *, trade_file=None, position_file=None, order_file=
                     result['scopes'][name] = saved
                     try:
                         files = (trade_file, position_file, order_file) if name == 'download' else (None, None, None)
-                        key = stage(directory, {**identity, name: scope}, *files)
+                        key = stage(directory, {**identity, name: scope}, *files, finance_files=finance_files)
                         saved['receipt'] = key
-                        saved.update(commit(command, key))
+                        saved.update(commit(command, price_receipt(directory,key)))
                     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
                         saved['error'] = str(error)
                         result['error'] = 'some browser scopes require resumption'

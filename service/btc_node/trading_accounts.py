@@ -15,7 +15,7 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 5
+BASIS_REVISION = 6
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
 # Savings book entries in the main spot ledger are denominated in the subscribed asset.
 # A similarly named instrument in a derivatives wallet has its own contract and rate.
@@ -133,6 +133,15 @@ def import_snapshot(db, run, material):
     if web:
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
+        from . import binance_costs
+        marks = receipt.get('valuation_marks', {})
+        if any(millis(r['as_of']) > millis(run['known_at']) or
+               millis(r.get('received_at',r['as_of'])) > millis(run['known_at']) for r in marks.values()):
+            raise Conflict('account valuation was not known by this snapshot')
+        native = scopes['main_spot'].get('view')
+        payload['cost_account'] = binance_costs.account(web['payload'], marks, underlying_positions(native) if native else {},
+                                                         scopes['main_spot'] if native else None)
+        payload['valuation_marks'] = marks
         for key, event in payload['web'].get('cash_events', {}).items():
             if event['kind'] != 'SPEND' or event.get('recommendation'):
                 continue
@@ -163,7 +172,9 @@ def snapshot(db, ref):
         if not record or record['digest'] != ref['digest']:
             raise Conflict('the run account snapshot changed')
         original = record['payload']
-        return {**original, 'position_owner': 'MAIN',
+        web = original.get('web', {})
+        return {**original, 'web':{**web,'overview':binance_ledger.decision_overview(web.get('overview',{}))},
+                'position_owner': 'MAIN',
                 'scopes': {k: v for k, v in original['scopes'].items() if k in READS}}
 
 
@@ -361,7 +372,12 @@ def planning_funds(payload, baskets, schedule=None):
     exposures = {key: {'assets': list(assets), 'value_usd': number(sum(
         (Decimal(rows[a]['value_usd']) for a in assets if a in rows), Decimal(0)))}
                  for key, assets in groups.items() if any(a in rows for a in assets)}
-    return {'ledger': payload.get('web_snapshot'), 'valuation_as_of': overview.get('as_of'),
+    cost = payload.get('cost_account') or {'method':'MOVING_WEIGHTED_AVERAGE','status':'UNKNOWN','positions':{},
+                                             'known_unrealized_usd':None,'account_unrealized_usd':None}
+    from .binance_costs import dollar_mark
+    marks=payload.get('valuation_marks',{})
+    fx={unit:{'price_usd':number(mark[0]),'as_of':mark[1]} for unit in scheduled if (mark:=dollar_mark(unit,marks))}
+    return {'ledger': payload.get('web_snapshot'), 'cost_account':cost,'valuation_fx':fx, 'valuation_as_of': overview.get('as_of'),
             'complete': overview.get('total_usd') is not None, 'total_usd': overview.get('total_usd'),
             'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
@@ -369,7 +385,7 @@ def planning_funds(payload, baskets, schedule=None):
             'cash_yield': {u: {k: row[k] for k in ('apr_pct', 'rate_type', 'as_of')}
                            for u,row in web.get('flexible', {}).items() if 'apr_pct' in row},
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()}, 'after_monthly': after,
-            'floating_pnl_usd': {a: row['floating_pnl_usd'] for a, row in rows.items() if 'floating_pnl_usd' in row},
+            'floating_pnl_usd': {a: row['known_unrealized_usd'] for a,row in cost['positions'].items() if 'known_unrealized_usd' in row},
             'basket_values_usd': {s: number(sum((Decimal(rows[a]['value_usd']) for a in b['weights'] if a in rows),
                                                 Decimal(0))) for s, b in baskets.items()}}
 
@@ -439,8 +455,12 @@ def member_view(payload, ref, subject, policy):
                             for k,v in holdings[a]['wallets'].items()}}
             for a in assets if a in cached.get('assets', {})}
         if kind == 'PORTFOLIO':
-            stable['holding_values'] = {a: {k: row[k] for k in ('value_usd', 'cost_price_usd', 'floating_pnl_usd') if k in row}
+            stable['holding_values'] = {a: {k: row[k] for k in ('value_usd',) if k in row}
                                         for a, row in cached.get('assets', {}).items()}
+        for a,row in holdings.items():
+            cost = payload.get('cost_account',{}).get('positions',{}).get(a)
+            if cost:
+                row['acquisition_cost'] = cost
         view['holdings'] = holdings
         view['native_spot'] = spot_evidence(scopes, holdings)
     if hedge:
@@ -457,7 +477,13 @@ def member_view(payload, ref, subject, policy):
         view['planning_funds'] = funds
         stable['planning_funds'] = {k: funds[k] for k in
                                     ('complete', 'total_usd', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
-                                     'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events')}
+                                     'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events','cost_account') if k in funds}
+        if funds.get('cost_account'):
+            cost=funds['cost_account']
+            stable['planning_funds']['cost_account']={
+                'status':cost['status'],'positions':{a:{k:p[k] for k in ('quantity','known_quantity','unknown_quantity',
+                    'gap','priced_cost_quantity','open_cost','open_cost_usd','known_unrealized_usd') if k in p}
+                    for a,p in cost['positions'].items()}}
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
 
 

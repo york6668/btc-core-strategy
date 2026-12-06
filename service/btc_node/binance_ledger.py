@@ -116,12 +116,6 @@ def asset_view(item, previous):
             raise ValueError('repeated asset overview row')
         seen.add(key)
         value = dec(row['value_usd'])
-        if value <= 10:
-            if value == 10 and row.get('display_rounded', True):
-                pending.add(key)
-            if not item['complete'] and key in previous.get('assets', {}):
-                assets[key] = previous['assets'][key]
-            continue
         qty = dec(row['quantity'])
         row_at = moment(row.get('as_of', at))
         if utc(row_at) > utc(at):
@@ -149,7 +143,7 @@ def asset_view(item, previous):
     if item['complete'] and len(seen) != item['row_count']:
         raise ValueError('asset overview page coverage mismatch')
     totals = {'total_usd': num(sum(dec(row['value_usd']) for row in rows))} if item['complete'] else {}
-    latest = {'assets': assets, **totals, 'as_of': at, 'complete': item['complete'], 'threshold_pending': sorted(pending),
+    latest = {'assets': assets, **totals, 'as_of': at, 'complete': item['complete'], 'unfiltered': item.get('unfiltered') is True, 'threshold_pending': sorted(pending),
               'last_complete_at': at if item['complete'] else previous.get('last_complete_at')}
     if item['complete']:
         latest['row_count'] = len(seen)
@@ -518,7 +512,18 @@ def apply(previous, receipt):
         raise Conflict('the Binance main account identity does not match')
     state = copy.deepcopy(previous or {'account': account})
     changed = defaultdict(set)
+    from . import binance_costs
     for name, item in receipt['scopes'].items():
+        if name in binance_costs.SCOPES:
+            moment(item['as_of'])
+            binance_costs.ingest(state, name, item)
+            for key, rate in item.get('acquisition_fx', {}).items():
+                old = state.setdefault('acquisition_fx', {}).get(key)
+                if old and old['usd'] != rate['usd']:
+                    raise Conflict('changed historical FX for the same completed hour')
+                if not old:
+                    state['acquisition_fx'][key] = rate
+            continue
         product = item.get('product', 'USD-M')
         if product not in ('USD-M', 'COIN-M') or (name in ('overview', 'flexible', 'cash_activity') and product != 'USD-M'):
             raise ValueError('unknown Binance product scope')
@@ -651,7 +656,23 @@ def import_receipt(db, digest):
     record = objects.get('FACT_PROJECTION', OWNER)
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),
-            'windows': state.get('windows', [])}
+            'windows': state.get('windows', []), 'finance': finance_status(state)}
+
+
+def finance_status(state):
+    from .binance_costs import finance_status as status
+    return status(state)
+
+
+def decision_overview(original):
+    # Displayed cost and P&L are preserved in the reconciliation ledger only.
+    overview = {**original}
+    if 'assets' in overview:
+        overview['assets'] = {a:{k:v for k,v in row.items() if k not in ('cost_price_usd','floating_pnl_usd')}
+                              for a,row in overview['assets'].items()}
+    if overview.get('last_complete_overview'):
+        overview['last_complete_overview'] = decision_overview(overview['last_complete_overview'])
+    return overview
 
 
 def personal_view(ledger):
@@ -674,7 +695,7 @@ def personal_view(ledger):
             book = after['rows'].get('BTCUSDT:SHORT')
             observation = {'status': 'PRESENT' if book else 'ABSENT', 'as_of': after['as_of'],
                            'source': 'BINANCE_WEB', **(book or {'quantity': '0'})}
-    view = {'overview': ledger.get('overview', {}), 'positions': positions, 'short': observation,
+    view = {'overview': decision_overview(ledger.get('overview', {})), 'positions': positions, 'short': observation,
             'trade_windows': ledger.get('windows', []), 'flexible': ledger.get('flexible', {}),
             'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
                             for k, event in ledger.get('cash_events', {}).items()}}
@@ -711,7 +732,7 @@ def portfolio_holding(asset, row, spot):
             changed = latest != old
     # LD tokens are one component of Earn. The overview's Earn wallet may also
     # contain other products; its entire balance keeps its own observation time.
-    metrics = {k: row[k] for k in ('price_usd', 'cost_price_usd', 'floating_pnl_usd', 'metrics_as_of', 'metrics_currency') if k in row}
+    metrics = {k: row[k] for k in ('price_usd', 'metrics_as_of', 'metrics_currency') if k in row}
     return {**metrics, 'status': 'NONZERO' if quantity > 0 else 'ZERO_IN_SCOPE', 'quantity': num(quantity),
             'wallets': wallets, 'as_of': row['as_of'], 'source': 'BINANCE_ACCOUNT_AND_WEB',
             'quantity_basis': 'UPDATED_SPOT_COMPONENT' if reconciled and changed else 'WEB_AGGREGATE',
@@ -736,4 +757,4 @@ def sync_status(db):
     state = record['payload']
     result = futures_status(state)
     return {**result, 'version': record['version'], 'assets_as_of': state.get('overview', {}).get('as_of'),
-            'products': {'USD-M': result, 'COIN-M': futures_status(state.get('coin_futures', {}))}}
+            'finance': finance_status(state), 'products': {'USD-M': result, 'COIN-M': futures_status(state.get('coin_futures', {}))}}

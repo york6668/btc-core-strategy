@@ -17,7 +17,10 @@ async function binanceOverview(tab) {
   const rows = page.locator('.pc-coin-view div.group.cursor-pointer.flex-wrap');
   const menu = page.locator('header svg.language-icon');
   let restore;
+  const small=page.getByRole('checkbox',{name:/隐藏资产|Hide.*assets/i});
+  const filtered=await small.count()===1 && await small.getAttribute('aria-checked')==='true';
   try {
+    if(filtered) await small.click();
     await menu.click();
     const usd = page.getByText('USD-$', {exact:true});
     const old = await usd.evaluate(e => [...e.parentElement.parentElement.querySelectorAll('.footer-select-options.active')]
@@ -56,7 +59,7 @@ async function binanceOverview(tab) {
     const cells = await rows.evaluateAll(es => es.map(e => [...e.children].map(c => c.innerText.split('\n'))));
     const seen = new Set();
     const result = {url, as_of:new Date().toISOString(), currency:'USD', complete:cells.length > 0 && reachedEnd,
-      row_count:cells.length, rows:[]};
+      unfiltered:await small.count()===1 && await small.getAttribute('aria-checked')==='false', row_count:cells.length, rows:[]};
     const listing = await page.domSnapshot();
     if (!cells.length && /暂无资产|暂无数据|没有资产/.test(await page.locator('.pc-coin-view').innerText({timeoutMs:3000}))) result.complete=true;
     if (await page.getByRole('textbox',{name:'搜索'}).first().evaluate(e=>e.value) ||
@@ -72,7 +75,6 @@ async function binanceOverview(tab) {
         if (amount !== null) Object.assign(item, {[key]:amount, metrics_currency:'USD', metrics_as_of:result.as_of});
       }
       result.rows.push(item);
-      if (Number(value.slice(1).replace(/,/g,'')) <= 10) continue;
       const row = rows.filter({has:page.getByText(symbol,{exact:true})});
       if (await row.count() !== 1) { result.complete=false; continue; }
       const parts = () => row.evaluate(e => {
@@ -93,6 +95,7 @@ async function binanceOverview(tab) {
     result.as_of=new Date().toISOString();
     return result;
   } finally {
+    if(filtered && await small.getAttribute('aria-checked')==='false') await small.click();
     if (restore && restore!=='USD-$') {
       await menu.click();
       await page.getByText(restore,{exact:true}).click();
@@ -193,6 +196,20 @@ async function binanceExport(tab, kind, period, requested, product) {
   throw Error('这个日期区间的原始导出尚未完成');
 }
 
+async function binanceFinanceExport(tab, scope, period, requested) {
+  const kinds = {spot_trades: '现货 - 交易历史', bot_trades: '交易机器人 - 交易历史', account_activity: '资金流水'};
+  const url = await tab.url();
+  if (url !== 'https://www.binance.com/zh-CN/my/download-center' || !kinds[scope])
+    throw Error('请核对主账户下载中心和导出类型');
+  const rows = await tab.playwright.getByRole('row').all();
+  for (const row of rows) {
+    const cells = await row.getByRole('cell').allTextContents({timeoutMs:3000});
+    if (cells[0] === requested && cells[1] === kinds[scope] && cells[2] === period && cells[3] === '已生成')
+      return {url, kind: cells[1], requested: cells[0], period: cells[2], as_of: new Date().toISOString()};
+  }
+  throw Error('未找到该时间和产品的已生成原件');
+}
+
 async function binanceSave(receiver, dashboard, identity, scopes) {
   const destination=new URL(await receiver.url());
   if(destination.protocol!=='http:'||destination.hostname!=='127.0.0.1')throw Error('只允许本机接收页');
@@ -204,4 +221,52 @@ async function binanceSave(receiver, dashboard, identity, scopes) {
   await receiver.playwright.getByRole('textbox',{name:'网页读取结果'}).fill(JSON.stringify(view));
   await receiver.playwright.getByRole('button',{name:'保存至本机 Docker'}).click();
   return receiver.playwright.domSnapshot();
+}
+
+// Read the filled constituents of each native stock order. The venue exposes its full
+// order number and order-level fee in this view, including for fractional executions.
+async function binanceStockOrders(tab) {
+  const page=tab.playwright, url=new URL(await tab.url());
+  if(url.origin!=='https://www.binance.com'||url.pathname!=='/zh-CN/my/orders/stocks/orderhistory')
+    throw Error('请在已登录的股票委托记录查询区间内读取');
+  const dates=await page.getByRole('textbox').evaluateAll(es=>es.map(e=>e.value).filter(v=>/^\d{4}-\d\d-\d\d$/.test(v)));
+  const start=Number(url.searchParams.get('startTime'));
+  if(dates.length!==2||!dates.every(d=>/^\d{4}-\d\d-\d\d$/.test(d))||!start) throw Error('需要网页已采用的日期区间');
+  const pages=page.locator('a.bn-pagination-item').filter({visible:true});
+  if(await pages.count()) await pages.and(page.getByText('1',{exact:true})).click();
+  const rows=[],seen=new Set();
+  let current=1;
+  for(;;){
+    const list=page.locator('tr.bn-web-table-row-level-0');
+    const count=await list.count();
+    if(!count && !/暂无(?:数据|记录)|没有(?:数据|记录)/.test(await page.domSnapshot())) throw Error('委托记录尚未加载');
+    for(let j=0;j<count;j++){
+      const row=list.nth(j);
+      const cells=await row.evaluate(e=>Array.from(e.children,n=>n.innerText));
+      if(cells.length!==12) throw Error('股票委托字段变化');
+      if(!Number(cells[9].replace(/[^0-9.]/g,''))&&!cells[11].includes('成交')) continue;
+      if(!await row.evaluate(e=>!!e.nextElementSibling?.querySelector('table')))
+        await row.getByRole('cell').first().locator('svg').click();
+      const detail=await row.evaluate(e=>{
+        const child=e.nextElementSibling;
+        return {id:child?.innerText.match(/订单号\s*([\w-]+)/)?.[1],
+          columns:Array.from(child?.querySelectorAll('th')||[],x=>x.innerText),
+          fills:Array.from(child?.querySelectorAll('tr')||[],tr=>Array.from(tr.children,c=>c.innerText))
+            .filter(r=>/^\d{4}-/.test(r[0]))};
+      });
+      if(!detail.id||seen.has(detail.id)||!detail.fills.length||!detail.columns.includes('股数')||!detail.columns.includes('价格'))
+        throw Error('缺少独立成交记录或换页尚未完成');
+      seen.add(detail.id);
+      rows.push({order_id:detail.id,asset:cells[2].split('\n')[0],side:cells[4].split('\n')[0],
+        fee:cells[8],total:cells[9],status:cells[11],fills:detail.fills});
+    }
+    const next=pages.and(page.getByText(String(current+1),{exact:true}));
+    if(!await next.count()) break;
+    const first=await list.first().innerText({timeoutMs:3000});
+    await next.click();
+    await list.first().filter({hasText:first}).waitFor({state:'hidden',timeoutMs:5000});
+    current++;
+  }
+  return {url:url.href,as_of:new Date().toISOString(),all_pages:true,first_date:dates[0],last_date:dates[1],
+    display_offset_minutes:(Date.parse(dates[0]+'T00:00:00Z')-start)/60000,rows};
 }

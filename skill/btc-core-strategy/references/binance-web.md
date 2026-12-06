@@ -16,3 +16,10 @@ U 本位线性合约的闭合周期使用币安原始成交 ID、汇总平仓量
 钱包总览按资产表头对应列读取资产价格、成本价和浮动盈亏，保留显示货币和时点。登录的理财账户选中“活期”后用 binanceFlexible(tab) 读取有赎回入口的 USDC、USDT 本金。在同一主账户身份下用 binanceSave 提交 {overview,flexible}，分别回读入库结果。
 
 已有补仓建议需要对账时，读取实际原币扣款或原币理财确认到账日期的币安单笔资金明细。用 binanceCashDetail(tab,detail,fields) 读取可见的原始详情，按 cash_activity 一起导入。fields 为 reference（完整交易号）、kind（SPEND 或 MATURITY）、currency、quantity、asset、settles_at、time_text，页面另列时区时给 display_offset。客户自定义单号可用 recommendation。其他交易号的用途只有在操作记录明确列出该号和建议 ID 时才能由现有 facts.project 的 OPERATIONS 对象 topup/<交易号> 关联。股票美元成交额与稳定币实际扣款各按其凭据入库。未取得扣款与用途关联时保留原占用。定期资金须有本息之外可确认的同币本金、到账日和已确认赎回状态，撤销时同步同一笔原记录。
+
+
+## 主账户成交与资金历史
+
+在下载中心按原页面可查询的时间范围导出 CSV 或其原始 ZIP。分别选择主账户全部币种的资金流水、现货交易历史、交易机器人中的现货机器人交易历史。包括已清仓产品。先保留产品选择与申请时间，下载完成后用 `binanceFinanceExport(tab,scope,period,requested)` 逐行绑定原件。scope 分别为 account_activity、spot_trades、bot_trades。用 `btc-core web-sync --account-activity <原件> --spot-trades <原件> --bot-trades <原件>` 启动本机接收页，按实际取得的类别提交。证券从股票历史委托选择完整区间，用 `binanceStockOrders(tab)` 展开成交明细并翻页，随 stock_orders 同步。在资产总览读取含小额资产的数量与各钱包时点。按各自覆盖窗向前补录、向后重叠更新。web-sync --status 给出已存各类流水笔数与区间，服务异常可用同一原始回执 --resume。对连续空窗也须使用原产品的原始导出。
+
+持仓成本从净成交份额、原币实付、手续费和取得时汇率重算，部分卖出按当时移动均价结转。内部划转和同币理财申赎承接原成本。外部转入或期初缺少原始成交资料的数量单列；在混合持仓部分卖出时按已知和待追溯份额的比例结转。按原币保留成本和结算结果，美元换算用成交前已经结束的最近一小时收盘汇率。未取得换算汇率时保留原币金额及缺口。资金流水中的现货扣款、收入、申赎、合约已实现及资金费各自对账。只有全部持仓、成本、估值及合约仓位均能覆盖时才列全账户浮动盈亏。

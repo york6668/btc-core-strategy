@@ -1150,7 +1150,7 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
         if valuation and (host == 'polymarket.com' or host.endswith('.polymarket.com')):
             raise ValueError('use the asset economic observation as the primary valuation reference')
         if with_time and value.get('observed_at'):
-            timing = {'observed_ms': millis(value['observed_at'])}
+            timing = {'observed_ms': millis(value['observed_at']), **({'known_ms':millis(value['known_at'])} if value.get('known_at') else {})}
         value = value['content']
     original = value if isinstance(value, str) else encode(value).decode('utf-8')
     if quote not in original:
@@ -1159,7 +1159,7 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
 
 
 def _valuation(database, name, terms, condition_ids, evidence):
-    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate'}
+    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap'}
     if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
         raise ValueError('identify the factual value comparison for this product, or explicitly record reference=null')
     basis = _text(terms.get('basis'), 'the independent value comparison that supports this price judgement')
@@ -1212,7 +1212,7 @@ def _valuation(database, name, terms, condition_ids, evidence):
         item['holding_case'] = {'state': state, 'observation': observation,
                                 **{k: _text(case[k], 'economic holding case ' + k)
                                    for k in ('horizon', 'transmission', 'countercase')}}
-    if 'holding_estimate' in terms:
+    if terms.get('holding_estimate') is not None:
         estimate = terms['holding_estimate']
         if (not isinstance(estimate, dict) or not isinstance(estimate.get('currency'), str)
                 or not re.fullmatch('[A-Z][A-Z0-9]{1,9}', estimate['currency'])
@@ -1225,6 +1225,12 @@ def _valuation(database, name, terms, condition_ids, evidence):
         item['holding_estimate'] = {'asset': estimate['asset'], 'currency': estimate['currency'], 'base': _amount_text(base),
                                     'adverse': _amount_text(adverse), 'horizon': _text(estimate.get('horizon'), 'estimate horizon'),
                                     'premise': _text(estimate.get('premise'), 'observed drivers and valuation assumptions')}
+    if ('holding_case' in item and not item.get('holding_estimate') and not terms.get('holding_value_gap')):
+        raise ValueError('provide the common-horizon unit valuation or state the actual missing economic input for '+name)
+    if terms.get('holding_value_gap'):
+        if item.get('holding_estimate'):
+            raise ValueError('use the supported estimate or identify the missing economic input')
+        item['holding_value_gap']=_text(terms['holding_value_gap'],'which original economic evidence is missing for the horizon value')
     if 'price_implication' in terms:
         item['price_implication'] = _text(terms['price_implication'], 'what this price requires and what remains at risk')
     if 'nav_comparison' in terms:
@@ -1440,7 +1446,7 @@ def market_inputs(database, record, *, at, state=None):
                 checks[condition['id']] = (check, condition.get('review_ref'))
     for name, terms in valuations.items():
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
-                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate') if key in terms}
+                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids']}

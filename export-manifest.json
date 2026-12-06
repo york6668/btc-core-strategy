@@ -49,6 +49,8 @@
     "service/btc_node/trading.py",
     "service/btc_node/trading_accounts.py",
     "service/btc_node/binance_ledger.py",
+    "service/btc_node/binance_costs.py",
+    "service/btc_node/binance_prices.py",
     "service/btc_node/trading_theses.py",
     "service/btc_node/trading_archive.py",
     "service/btc_node/trading_decisions.py",

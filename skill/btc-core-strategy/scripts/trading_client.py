@@ -223,7 +223,7 @@ def request(config, run_id, arguments, stdin):
             if (config.get('binance_account') and not binding['result'].get('account_snapshot')
                     and (ordinary_personal or method in {'trading.portfolio_decision', 'trading.hedge_advice'} or silent_review)):
                 from binance_accounts import capture
-                capture(config, run, Path(config['docker_service']['fact_bridge_dir']))
+                capture(config, run, Path(config['docker_service']['fact_bridge_dir']), binding['result'].get('valuation_products', {}))
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
                 if not imported['ok']:
                     return imported

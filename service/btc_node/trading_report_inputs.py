@@ -234,6 +234,8 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         if policy['kind'] == 'TOPUP':
             member.update(reserves=choice['topup']['reserves'], remaining=choice['topup']['remaining'])
+            if choice.get('size_review'):
+                member['size_review']=choice['size_review']
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
         if payload.get('account_basis'):
             member['account_assessment'] = payload['account_basis']['assessment']

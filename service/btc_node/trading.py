@@ -16,13 +16,13 @@ from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
 MARKET = 'allocation'
-SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'trading_decisions.py',
+SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_archive', 'trading.research_result', 'trading.preview_report'}
-WRITES = {'trading.open', 'trading.evidence', 'trading.market', 'trading.portfolio_decision',
+WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.market', 'trading.portfolio_decision',
           'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle',
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
           'trading.record_delivery', 'trading.assess_feedback', 'trading.inherit_feedback',
@@ -170,6 +170,9 @@ def public_context(db, run):
         missing.extend(sorted(set(snapshot.get('bstocks', {}).get('underlyings', ())) - covered))
         if missing:
             review['valuations_to_compare'] = missing
+        missing_value = [name for name,v in valuations.items() if v.get('holding_case') and not v.get('holding_estimate')]
+        if missing_value:
+            review['holding_values_to_assess'] = {name:valuations[name].get('holding_value_gap') for name in missing_value}
         if nav_review:
             review['fund_price_review'] = {
                 'valuations': nav_review, 'reason': 'Check the fund NAV fixing against the market quote. Different times '
@@ -939,6 +942,18 @@ def invoke(db, method, params):
         result = trading_theses.recap(db, run, **params)
         db.metadata(material_key(run['ref']), {**snapshot, 'thesis_recap_at': run['known_at']}, write=True)
         return result
+    if action == 'book_quote':
+        from .binance_prices import ticker, equity_book
+        if material(db,run).get('market_binding'):
+            raise Conflict('collect the public offer before market freeze')
+        pair = params['symbol']
+        content, receipt = equity_book(pair) if params.get('currency')=='USD' else ticker(pair)
+        end = receipt['received_at']
+        evidence = register_evidence(db,{**run,'known_at':end},source='Binance native order book',url=receipt['url'],
+                                     observed_at=end,retrieved_at=end,content=content)
+        key = 'trading.public.' + evidence['digest']
+        db.metadata(key,{**db.metadata(key),'direct_book_receipt':receipt},write=True)
+        return {'source':evidence,'quote':content,'receipt':receipt}
     if action == 'source':
         material(db, run)
         digest = params['digest'].removeprefix('sha256:')
@@ -978,7 +993,11 @@ def invoke(db, method, params):
             return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs}
         return personal_context(db, run, release)
     if action == 'personal_ready':
-        return {'market': reference(frozen_market(db, run)), 'account_snapshot': material(db, run).get('account_snapshot')}
+        binding = reference(frozen_market(db, run))
+        from .binance_costs import products
+        web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
+        return {'market':binding,'account_snapshot':material(db, run).get('account_snapshot'),
+                'valuation_products':products(web['payload']) if web else {}}
     if action == 'import_accounts':
         frozen_market(db, run)
         return trading_accounts.import_snapshot(db, run, material(db, run))

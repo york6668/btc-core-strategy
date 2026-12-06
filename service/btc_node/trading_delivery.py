@@ -147,7 +147,8 @@ def _edition_correction(db, base, portfolio, market):
         passage = visible.get(subject, '')
         policy_gap = trading_decisions.policy_reason_gap(kind, {**terms, 'reason': passage}, subject)
         scoped_spot = subject in base.get('account_assessed_members', ()) and kind in {'MONTHLY', 'OPPORTUNITY'}
-        if not (policy_gap or scoped_spot):
+        check_cost = bool(kind == 'TOPUP' and passage)
+        if not (policy_gap or scoped_spot or check_cost):
             continue
         old_ref = earlier.get(ref['object_id'])
         if not old_ref:
@@ -159,6 +160,13 @@ def _edition_correction(db, base, portfolio, market):
         old, now = prior['payload'], current['payload']
         if trading_decisions.assessment_gap(now) or old['policy']['kind'] != kind:
             continue
+        if check_cost:
+            old_funds = old.get('account_basis', {}).get('planning_funds', {})
+            review = now['result'].get('size_review') or {}
+            if (old_funds.get('floating_pnl_usd') and 'cost_account' not in old_funds
+                    and review.get('account_known_unrealized_usd') is not None):
+                return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
+                        'reason': '上份实收补仓决定使用了资产页显示的盈亏。本次已按实际成交、费用和可核实的存量成本重新评估金额。'}
         # Correct the original statement against the assets observable when the recipient first saw it.
         if scoped_spot:
             original = trading_accounts.adopted_spot_view(db, old)

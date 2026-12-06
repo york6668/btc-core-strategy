@@ -117,7 +117,7 @@ def collect(binary, project):
     return result
 
 
-def capture(config, run, bridge):
+def capture(config, run, bridge, products=None):
     key = hashlib.sha256(run['run_id'].encode()).hexdigest()
     directory = bridge / 'accounts'
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -128,10 +128,16 @@ def capture(config, run, bridge):
         if path.exists():
             return
         scopes = collect(config['binance_account']['codex_cli'], config['project_dir'])
+        from btc_node import binance_prices
+        from btc_node.trading_accounts import SPOT_EARN_ASSETS
+        symbols = dict(products or {})
+        for name in scopes['main_spot'].get('view', {}).get('balances', {}):
+            symbols.setdefault(SPOT_EARN_ASSETS.get(name,name),'SPOT')
+        prices = binance_prices.marks(symbols)
         with tempfile.NamedTemporaryFile(dir=directory, mode='w', delete=False) as stream:
             temporary = Path(stream.name)
             try:
-                json.dump({'run': run['run_id'], 'release': run['commit'], 'scopes': scopes}, stream)
+                json.dump({'run': run['run_id'], 'release': run['commit'], 'scopes': scopes, 'valuation_marks': prices}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
                 os.replace(temporary, path)

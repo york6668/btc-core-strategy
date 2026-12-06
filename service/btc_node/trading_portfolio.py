@@ -112,6 +112,9 @@ def _choice(record):
         watch = plan.get('watch') or {}
         choice.update(reserves=plan['reserves'], remaining=plan['remaining'], basket=watch.get('basket'),
                       tranche=watch.get('amount'), currency=plan.get('currency'))
+        review = result.get('size_review') or {}
+        if review:
+            choice['cost_coverage'] = review['account_status']
         if 'spot_discipline' in result:  # Historical member-owned decisions retain their original comparison.
             discipline = result['spot_discipline']
             choice.update(spot_action=discipline['decision'], reductions=discipline.get('reductions', {}))
