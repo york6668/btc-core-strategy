@@ -290,6 +290,14 @@ def assessment(market, scopes, conclusion, primary, alternatives, interactions, 
             'interactions': interactions, 'compensation': compensation}
 
 
+def scenario_effects(plan):
+    effects = [plan.get('primary', ''), *plan.get('alternatives', ())]
+    effects.extend(link['reason'] for link in plan.get('interactions', ()))
+    for overlay in plan.get('compensation', {}).values():
+        effects.extend((overlay['primary'], *overlay['alternatives']))
+    return effects
+
+
 def _selection(record):
     if record is None:
         return None

@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .entities import Entities
+from .trading_accounts import STABLECOINS
 from .trading_policy import POSITION_SUBJECT
 
 
@@ -242,7 +243,34 @@ def _proposes_advance(text):
     return False
 
 
-def policy_reason_gap(kind, result, subject):
+_SINGLE_CURRENCY_FUNDING = re.compile(
+    r'(?:同币(?:种)?|单(?:一)?币(?:种)?|同一币种)(?:的|已核|可用|可调配)*'
+    r'(?:资金|余额|预算|预留)[^,;。!?\n]{0,16}(?:覆盖|判断|是否足够|不足|充足|可行|留足|才(?:能|可))'
+    r'|按(?:结算币种|币种|单币)分别(?:判断|预留|核减|核算)(?:资金|预算|余额|定投)'
+    r'|(?:定投|补仓|预算|可调配资金|资金可行性)(?:的?资金)?(?:只能(?:用|使用)|仅(?:按|计算)|只(?:按|计入))\s*(?:USDC|USDT)'
+    r'(?!\s*(?:结算|交收|计价|报价))', re.I)
+SHARED_FUNDING_REASON = '资金可行性须用 USDC 和 USDT 按 1:1 合计的已核可调配金额及同一份日期预留。原币可说明订单结算或费用。'
+
+
+def single_currency_funding(text):
+    if not isinstance(text, str):
+        return False
+    for clause in re.split(r'[,;。!?\n]', unicodedata.normalize('NFKC', text)):
+        for match in _SINGLE_CURRENCY_FUNDING.finditer(clause):
+            before = clause[:match.start()]
+            if (not re.search(r'此前|上份|上次|旧稿|原报告|曾按|误用|误把|不再|不能|不必|不应|无需|不按', before)
+                    and not re.search(r'误判|错误|已撤回|应撤回', clause[match.start():])):
+                return True
+    return False
+
+
+def shared_funding(policy, account):
+    funds = (account or {}).get('planning_funds') or policy.get('planning_funds') or {}
+    return (policy.get('kind') == 'MONTHLY' and policy.get('currency') in STABLECOINS
+            or bool(funds.get('pool')))
+
+
+def policy_reason_gap(kind, result, subject, *, shared_funds=False):
     """Check the author's own claims; public quotes and historical receipts retain their original wording."""
     claims = [result.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'material_risk', 'amount_basis',
                                           'month_close_reason', 'gap')]
@@ -255,6 +283,19 @@ def policy_reason_gap(kind, result, subject):
     alternatives = result.get('comparisons')
     if isinstance(alternatives, list):
         claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
+    if shared_funds and kind in ('MONTHLY', 'TOPUP'):
+        sizing = result.get('size_review')
+        if sizing is None and isinstance(result.get('topup'), dict):
+            sizing = result['topup'].get('size_review')
+        if isinstance(sizing, dict):
+            claims.extend(sizing.get(k) for k in ('reason', 'loss_effect', 'reconsider_when'))
+        constraint = result.get('account_constraint')
+        if isinstance(constraint, dict):
+            claims.append(constraint.get('reason'))
+        claims.extend(condition.get('market_condition') for condition in (result.get('conditions') or ())
+                      if isinstance(condition, dict))
+        if any(single_currency_funding(text) for text in claims):
+            return SHARED_FUNDING_REASON
     if kind == 'OPPORTUNITY' and isinstance(result.get('incremental_value'), dict):
         terms = result['incremental_value']
         parts = (terms.get('at_price'), terms.get('concentration'), result.get('opportunity_cost'), terms.get('switch_when'))
@@ -275,7 +316,10 @@ def policy_reason_gap(kind, result, subject):
 
 def joint_reason_gap(conclusion, records, *, scenarios=()):
     monthly = any(r['payload']['policy']['kind'] == 'MONTHLY' for r in records.values())
+    pooled = any(shared_funding(r['payload']['policy'], r['payload'].get('account_basis')) for r in records.values())
     for text in (conclusion, *scenarios):
+        if pooled and single_currency_funding(text):
+            return SHARED_FUNDING_REASON
         clauses = re.split(r'[。；，\n]', text)
         if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
             return 'explain the joint risk effect of the adopted allocations without reopening the monthly timing decision'
@@ -312,7 +356,8 @@ def assessment_gap(payload):
     if account_premise(result, measured=bool(payload.get('account_basis')),
                        allow_position_scope=payload.get('policy', {}).get('review_focus') == SHORT_REVIEW):
         return 'execution_premise_to_retire'
-    if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject')):
+    if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject'),
+                         shared_funds=shared_funding(payload['policy'], payload.get('account_basis'))):
         return 'reassess_policy_reason'
     if payload.get('subject') == POSITION_SUBJECT and result['decision'] not in {'UNRESOLVED', 'NO_POSITION'} and not result.get('unit_assessment'):
         return 'unit_contract_assessment_required'
@@ -1651,7 +1696,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
             or any(field not in inputs for field in market_refs)):
         raise ValueError('select the exact parts of the market judgement this decision depends on')
     kind = policy.get('kind')
-    reason_gap = policy_reason_gap(kind, result, subject)
+    reason_gap = policy_reason_gap(kind, result, subject, shared_funds=shared_funding(policy, policy.get('account_view')))
     if reason_gap:
         raise ValueError(reason_gap)
     fields = policy['inputs']

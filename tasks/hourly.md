@@ -94,6 +94,8 @@
 
 账户已收收益从该版历史流水汇总。活期实时收益按 UTC 日累积在理财持仓，阶梯奖励发到现货。引用合计时写清已核区间及缺少折价的原币。原实收漏计已存在的实时收益时随正式更正说明补入的范围。
 
+组合首屏、各组行动理由、交叉影响和改判条件提到资金覆盖时，引用当轮 USDC 与 USDT 按 1:1 合计的可调配金额和按日预留。回读底稿时一并修正把资金覆盖归因于单一结算币的旧句。产品使用的订单币种、该币实际手续费和各产品持币收益仍可按原币交代。
+
 读 `trading.feedback` 获取应反馈事项、在途尝试及同一目的地最后实际确认的结构化底稿身份 `base_report_id`。冻结市场且组合建议已采纳并适用后，再取 `report_base` 的模块、评估时点及待复评范围。没有可用底稿时，`base_report_id` 为 null。用 `trading.feedback {decision_id}` 查同一正式对象的 `previous_display`，按其正文、确切决定和本次组合的 `member_reviews` 核对上次判断及安排。需要查更早展示时传前次结果的 `report_id` 作为 `before_report_id`。
 
 在正式组合已经能解释分批和留存、最近实收还没交代这项比较时，trading.feedback 会给 monthly_comparison_due 并指出原报告。按原事件发 CORRECTION，向原目的地交付该组定额、决定性理由和换位条件。trading.assess_feedback 返回 REPORT_REQUIRED 后完成原报告职责；已实收过等义判断且行动安排相同时，按新变化决定是否需要再送。

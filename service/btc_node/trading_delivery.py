@@ -263,6 +263,17 @@ def _edition_correction(db, base, portfolio, market):
     conclusion = base.get('portfolio_conclusion') or {}
     joint_ref = conclusion.get('source')
     joint_error = False
+    if (not base.get('limited') and portfolio['payload'].get('cash_pool') and joint_ref
+            and joint_ref in base.get('decisions', ()) and trading_decisions.binding(portfolio) != joint_ref
+            and not trading_decisions.single_currency_funding(portfolio['payload']['conclusion'])):
+        original = objects.get('PLAN', joint_ref['object_id'], version=joint_ref['version'])
+        if original and trading_decisions.binding(original) == joint_ref and original['payload'].get('cash_pool'):
+            wrong_lead = trading_decisions.single_currency_funding(trading_report.portfolio_lead(conclusion))
+            wrong_members = [s for s, v in base.get('allocation_terms', {}).items() if v.get('kind') in ('MONTHLY','TOPUP')
+                             and trading_decisions.single_currency_funding(visible.get(s))]
+            if wrong_lead or wrong_members:
+                return {'report_id': base['report_id'], 'subjects': wrong_members, 'joint_conclusion': wrong_lead,
+                        'policy_scope': True, 'reason': '上份实收把资金覆盖写成了同币要求。定投和补仓共用可调配的 USDC 与 USDT，按面额 1:1 合计后统一预留。'}
     if not affected and not base.get('limited') and joint_ref and joint_ref in base.get('decisions', ()):
         # Judge a displayed joint claim against the members it cited, within the same scheduled period.
         same_period = True
@@ -279,7 +290,9 @@ def _edition_correction(db, base, portfolio, market):
                     same_period = False
                     break
             past[subject] = record
-        joint_error = bool(same_period and past and trading_decisions.joint_reason_gap(conclusion['text'], past))
+        if same_period and past:
+            gap = trading_decisions.joint_reason_gap(conclusion['text'], past)
+            joint_error = bool(gap and gap != trading_decisions.SHARED_FUNDING_REASON)
     if affected or joint_error:
         reason = ('上份实收把计划配置或产品单位写成已有的 ' + '、'.join(sorted(unconfirmed)) +
                   ' 持仓或占比。请按原快照核实同一底层资产的合计敞口、估值分母及计划新增。' if unconfirmed else

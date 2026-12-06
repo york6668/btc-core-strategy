@@ -588,7 +588,8 @@ def personal_context(db, run, release):
     if (active and (discipline.get('basis') != holding_view.get('basis') or
                     discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs)) or
             any(r and visible[s] != r for s, r in records.items()) or
-            active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r})):
+            active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r},
+                                                 scenarios=trading_portfolio.scenario_effects(active['payload']))):
         usable_plan = None
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
@@ -881,10 +882,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             recommended = sum(Decimal(c['amount']) for _,_,c in group)
             if recommended > eligible or eligible - recommended >= Decimal('0.01'):
                 raise Conflict('allocate the actual currency shortfall across the scheduled baskets')
-    scenario_effects = [primary, *alternatives, *(link['reason'] for link in interactions)]
-    for overlay in compensation.values():
-        scenario_effects.extend((overlay['primary'], *overlay['alternatives']))
-    trading_decisions.check_joint_reason(conclusion, records, scenarios=scenario_effects)
+    trading_decisions.check_joint_reason(conclusion, records, scenarios=trading_portfolio.scenario_effects(assessed))
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()
     if affected:
