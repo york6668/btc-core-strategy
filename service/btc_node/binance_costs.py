@@ -19,6 +19,7 @@ EXPORTS = {
     'account_activity': '资金流水',
     'convert_orders': '闪兑 - 订单历史',
     'recurring_orders': '闪兑 - 定投历史',
+    'earn_reward_export': '理财 - 赚币',
 }
 SCOPES = {'stock_orders', 'recurring_history', 'earn_rewards', *EXPORTS}
 ZERO = Decimal(0)
@@ -152,6 +153,15 @@ def flexible_reward(row, zone):
             'wallet': wallet, 'original_date': date if kind == '实时年利率' else stamp(when)}
 
 
+def exported_reward(row, zone):
+    if row['类型'] == 'Real-time APR Rewards':
+        day = datetime.strptime(row['时间'], '%Y-%m-%d').strftime('%Y/%m/%d')
+        return flexible_reward([day + ' (UTC 0)', row['币种'], row['金额'], '实时年利率'], zone)
+    if row['类型'] == 'Bonus Tiered APR Rewards':
+        return flexible_reward([row['时间'].replace('-', '/'), row['币种'], row['金额'], '阶梯年利率'], zone)
+    raise ValueError('unknown reward type in original flexible export')
+
+
 def stock_window(item):
     query = parse_qs(urlsplit(item['url']).query)
     start = datetime.fromtimestamp(int(query['startTime'][0]) / 1000, timezone.utc)
@@ -204,6 +214,7 @@ def stock_fills(row, zone):
 
 def ingest(state, scope, item):
     path = urlsplit(item['url'])
+    exported = scope in EXPORTS
     stock = scope == 'stock_orders'
     recurring_page = scope == 'recurring_history'
     reward_page = scope == 'earn_rewards'
@@ -226,7 +237,12 @@ def ingest(state, scope, item):
         start, end, zone = export_window(item)
         if item['kind'] != EXPORTS[scope] or not re.fullmatch('[0-9a-f]{64}', item['file_digest']):
             raise ValueError('bind the authenticated download row and its original archive')
-        parse = conversion if scope in CONVERSIONS else statement if scope == 'account_activity' else execution
+        if scope == 'earn_reward_export':
+            if item.get('subtype') != '活期 - 奖励' or not item.get('all_assets'):
+                raise ValueError('bind the original flexible rewards selection for all assets')
+            scope, parse = 'earn_rewards', exported_reward
+        else:
+            parse = conversion if scope in CONVERSIONS else statement if scope == 'account_activity' else execution
         rows = (parse(row, zone) for row in item['rows'])
     history = state.setdefault('finance', {}).setdefault(scope, {'records': {}, 'windows': []})
     records = history['records']
@@ -257,7 +273,7 @@ def ingest(state, scope, item):
         records[key] = row
     history['windows'] = merge_windows(history['windows'], start, end)
     history['as_of'] = max(item['as_of'], history.get('as_of', item['as_of']), key=utc)
-    if scope in EXPORTS and not recurring_page:
+    if exported:
         archives = history.setdefault('archives', {})
         windows = archives.get(item['file_digest'], [])
         if windows and isinstance(windows[0], str):
@@ -647,7 +663,9 @@ def account_income(ledger, end):
         if name in CONTRACT_RESULTS and r['wallet'] in ('USD-M Futures', 'COIN-M Futures'):
             buckets.append(contract)
         for bucket in buckets:
-            item = bucket.setdefault(name, {'original': defaultdict(Decimal), 'known_usd': ZERO, 'unpriced': 0})
+            item = bucket.setdefault(name, {'original': defaultdict(Decimal), 'known_usd': ZERO, 'unpriced': 0,
+                                            'first_at': r['time']})
+            item['first_at'] = min(item['first_at'], r['time'])
             item['original'][unit] += d
             if value is None:
                 item['unpriced'] += 1
@@ -656,7 +674,7 @@ def account_income(ledger, end):
 
     def amounts(bucket):
         return {name: {'original': {a: num(n) for a, n in v['original'].items()},
-                       'known_usd': num(v['known_usd']), 'unpriced': v['unpriced']}
+                       'known_usd': num(v['known_usd']), 'unpriced': v['unpriced'], 'first_at': v['first_at']}
                 for name, v in bucket.items()}
     return amounts(totals), amounts(contract)
 

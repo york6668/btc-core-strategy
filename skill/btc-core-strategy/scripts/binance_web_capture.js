@@ -311,15 +311,22 @@ async function binanceEarnRewards(tab) {
 
 async function binanceFinanceExport(tab, scope, period, requested) {
   const kinds = {spot_trades: '现货 - 交易历史', bot_trades: '交易机器人 - 交易历史', account_activity: '资金流水',
-                 convert_orders: '闪兑 - 订单历史', recurring_orders: '闪兑 - 定投历史'};
+                 convert_orders: '闪兑 - 订单历史', recurring_orders: '闪兑 - 定投历史', earn_reward_export: '理财 - 赚币'};
   const url = await tab.url();
   if (url !== 'https://www.binance.com/zh-CN/my/download-center' || !kinds[scope])
     throw Error('请核对主账户下载中心和导出类型');
+  let detail={};
+  if (scope==='earn_reward_export') {
+    const screen=await tab.playwright.domSnapshot();
+    if (!screen.includes('generic: 活期 - 奖励') || !/generic: 信息显示\s+[-] generic: 全部/.test(screen))
+      throw Error('需核对原下载中心的活期奖励与全部信息选择');
+    detail={subtype:'活期 - 奖励',all_assets:true};
+  }
   const rows = await tab.playwright.getByRole('row').all();
   for (const row of rows) {
     const cells = await row.getByRole('cell').allTextContents({timeoutMs:3000});
     if (cells[0] === requested && cells[1] === kinds[scope] && cells[2] === period && cells[3] === '已生成')
-      return {url, kind: cells[1], requested: cells[0], period: cells[2], as_of: new Date().toISOString()};
+      return {url, kind: cells[1], requested: cells[0], period: cells[2], as_of: new Date().toISOString(), ...detail};
   }
   throw Error('未找到该时间和产品的已生成原件');
 }

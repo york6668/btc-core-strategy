@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities, key as entity_key
 from . import trading_accounts, trading_decisions, trading_policy, trading_report
+from .binance_costs import REALTIME_REWARD
 
 
 REPORT = 'trading/report/'
@@ -220,6 +221,13 @@ def _edition_correction(db, base, portfolio, market):
                         'reason': '上份实收补仓决定使用了资产页显示的盈亏。本次已按实际成交、费用和可核实的存量成本重新评估金额。'}
             recovered = recovered_account_quotes(db, old, now)
             corrections = []
+            old_cost = old_funds.get('cost_account') or {}
+            new_cost = (now.get('account_basis') or {}).get('planning_funds', {}).get('cost_account') or {}
+            reward = new_cost.get('booked_cash_results', {}).get(REALTIME_REWARD) or {}
+            if ('已核利息、分红' in visible.get('cash', '') and old_cost.get('as_of') and reward.get('first_at')
+                    and utc(reward['first_at']) <= utc(old_cost['as_of'])
+                    and REALTIME_REWARD not in old_cost.get('booked_cash_results', {})):
+                corrections.append('上份实收的收益合计遗漏了直接累积在活期持仓里的实时收益。本次按逐日原件补计，并与发至现货的阶梯奖励核重。')
             if recovered:
                 details = '，'.join(pair + ' 涉及的' + '、'.join(sorted(assets)) for pair, assets in sorted(recovered.items()))
                 corrections.append('上份实收的已核浮盈亏缺少美元折算。本次补齐 ' + details + ' 持仓估值，并重新比较了补仓金额。')
