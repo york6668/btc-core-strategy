@@ -356,6 +356,46 @@ def confirmed_files(db):
     return documents
 
 
+def monthly_commitments(carried, records):
+    commitments = dict(carried)
+    for subject, record in records.items():
+        if not record:
+            continue
+        policy, choice = record['payload']['policy'], record['payload']['result']
+        day, amount = choice.get('planned_date'), choice.get('amount')
+        if policy['kind'] != 'MONTHLY' or policy.get('currency') not in trading_accounts.STABLECOINS or not day:
+            continue
+        key = subject + '-' + day
+        old = commitments.get(key, {})
+        if not amount or Decimal(amount) <= 0:
+            if old and choice['decision'] in {'SKIP', 'DEFER'}:
+                commitments[key] = {**old, 'current_amount': '0', 'due_advice': False}
+            continue
+        adopted = datetime.fromtimestamp(record['known_ms']/1000, timezone.utc).isoformat()
+        commitments[key] = {'subject': subject, 'date': day, 'current_amount': amount,
+                            'amount': trading_accounts.number(max(Decimal(amount), Decimal(old.get('amount', '0')))), 'currency': policy['currency'],
+                            'weights': policy['weights'], 'issued_at': old.get('issued_at', adopted),
+                            'due_advice': bool(old.get('due_advice') or choice.get('assessed_on_policy_date') or choice.get('settled_deferral'))}
+    return commitments
+
+
+def reconcile_monthly_cash(funds, commitments):
+    from .trading_topup import settlement_refs, settled_amounts
+    paid = settled_amounts(funds, commitments, settlement_refs(funds, commitments, {}), cap_at_advice=True)
+    pool = funds['pool']
+    dates = pool['scheduled_dates']
+    pending = Decimal(0)
+    for key, entry in commitments.items():
+        day = entry['date']
+        if day in dates:
+            dates[day] = trading_accounts.number(max(Decimal(0), Decimal(dates[day]) - paid[key]))
+        elif entry['due_advice']:
+            pending += max(Decimal(0), Decimal(entry.get('current_amount',entry['amount'])) - paid[key])
+    pool['monthly_pending'] = trading_accounts.number(pending)
+    pool['monthly_paid'] = {key: trading_accounts.number(amount) for key, amount in paid.items() if amount}
+    return pending
+
+
 def policies(db, release, *, account_ref=None, at=None):
     scope, status = trading_policy.inputs(db, release, at=at)
     for subject, policy in scope.items():
@@ -388,12 +428,14 @@ def policies(db, release, *, account_ref=None, at=None):
     if account_ref:
         payload = trading_accounts.snapshot(db, account_ref)
         schedule = {}
+        last_monthly = {}
         if at:
             for subject, basket in baskets.items():
                 policy = scope[subject]
                 if not policy.get('day_of_month'):
                     continue
-                target = trading_decisions.planned_date(policy, at, trading_decisions.current_decision(db, subject))
+                last_monthly[subject] = trading_decisions.current_decision(db, subject)
+                target = trading_decisions.planned_date(policy, at, last_monthly[subject])
                 following = trading_decisions._next_month(date.fromisoformat(target))
                 next_date = following.replace(day=min(policy['day_of_month'], monthrange(following.year, following.month)[1]))
                 for day in (target, next_date.isoformat()):
@@ -401,7 +443,9 @@ def policies(db, release, *, account_ref=None, at=None):
                     by_day[day] = trading_accounts.number(Decimal(by_day.get(day, '0')) + Decimal(basket['budget']))
         funds = trading_accounts.planning_funds(payload, baskets, schedule)
         # All monthly plans see the same unsettled capital as the top-up review.
-        pending = Decimal(0)
+        portfolio = trading_portfolio.current(db)
+        carried = (portfolio or {}).get('payload', {}).get('monthly_commitments', {})
+        pending = reconcile_monthly_cash(funds, monthly_commitments(carried, last_monthly))
         for subject, policy in scope.items():
             if policy['kind'] != 'TOPUP':
                 continue
@@ -792,6 +836,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     totals = {}
     stable_funds = None
     outstanding = Decimal(0)
+    assessed['monthly_commitments'] = monthly_commitments(previous_payload.get('monthly_commitments', {}), records)
     for subject, record in records.items():
         if scope[subject]['kind'] == 'TOPUP':
             plan = record['payload']['result']['topup']
@@ -804,10 +849,11 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             unit = trading_accounts.STABLE_POOL
             stable_funds = (policy.get('account_view') or {}).get('planning_funds')
         key = (choice.get('planned_date', choice.get('month')), unit)
-        totals.setdefault(key, []).append((policy, choice))
+        totals.setdefault(key, []).append((subject, policy, choice))
     timeline = {}
     if stable_funds:
         from .trading_topup import cash_forecast
+        outstanding += Decimal(stable_funds['pool'].get('monthly_pending','0'))
         timeline = {v['date']: v for v in cash_forecast(stable_funds, outstanding, Decimal(0), run['known_at']) or ()}
         assessed['cash_pool'] = {**stable_funds['pool'], 'outstanding': trading_accounts.number(outstanding),
                                  'snapshot': account_ref, 'ledger': stable_funds.get('ledger'),
@@ -816,20 +862,23 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     for (day, unit), group in sorted(totals.items()):
         if unit == trading_accounts.STABLE_POOL:
             row = timeline.get(day)
-            selected = [(p, c) for p, c in group if c.get('amount') is not None]
-            recommended = sum(Decimal(c['amount']) for _, c in selected)
+            selected = [(s, p, c) for s, p, c in group if c.get('amount') is not None]
+            paid = stable_funds['pool'].get('monthly_paid', {})
+            recommended = sum(max(Decimal(0), Decimal(c['amount']) - Decimal(paid.get(s + '-' + day, '0')))
+                              for s, _, c in selected)
             if row:
                 capacity = max(Decimal(0), Decimal(row['contribution']) + Decimal(row['balance']) + saved)
                 if recommended > capacity:
                     raise Conflict('the combined scheduled amounts exceed the observed shared cash at ' + day)
-                saved += sum(Decimal(p['budget']) - Decimal(c['amount']) for p, c in selected)
+                saved += sum(max(Decimal(0), Decimal(p['budget']) - max(Decimal(c['amount']), Decimal(paid.get(s + '-' + day, '0'))))
+                             for s, p, c in selected)
             continue
-        if any(c.get('amount') is None for _, c in group):
+        if any(c.get('amount') is None for _, _, c in group):
             continue
-        funding = [p for p,c in group if (c.get('account_constraint') or {}).get('kind') == 'FUNDING']
+        funding = [p for _,p,c in group if (c.get('account_constraint') or {}).get('kind') == 'FUNDING']
         if funding:
             eligible = Decimal(funding[0]['account_view']['planning_funds']['eligible'][unit])
-            recommended = sum(Decimal(c['amount']) for _,c in group)
+            recommended = sum(Decimal(c['amount']) for _,_,c in group)
             if recommended > eligible or eligible - recommended >= Decimal('0.01'):
                 raise Conflict('allocate the actual currency shortfall across the scheduled baskets')
     scenario_effects = [primary, *alternatives, *(link['reason'] for link in interactions)]

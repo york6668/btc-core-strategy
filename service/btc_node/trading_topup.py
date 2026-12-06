@@ -83,14 +83,13 @@ def settlement_refs(funds, issued, prior, additions=None):
     return assignments
 
 
-def reserve_balances(funds, limit, issued, assignments):
-    used = paid = Decimal(0)
+def settled_amounts(funds, issued, assignments, *, cap_at_advice=False):
+    paid = {}
     matched = set()
     for key, item in issued.items():
         unit, amount = item['currency'], Decimal(item['amount'])
         if unit not in STABLECOINS:
             raise Conflict('issued basket must settle in the shared stablecoins')
-        used += amount
         settled = Decimal(0)
         for reference in assignments.get(key, ()):
             event = funds.get('cash_events', {}).get(reference)
@@ -103,14 +102,23 @@ def reserve_balances(funds, limit, issued, assignments):
             as_of = funds.get('eligible_as_of', {}).get(event['currency'])
             if as_of and millis(as_of) >= millis(event['settles_at']):
                 settled += Decimal(event['quantity'])
-        if settled > amount:
+        if settled > amount and not cap_at_advice:
             raise Conflict('the attributed debits exceed this recommendation')
-        paid += settled
-    if set(assignments) - issued.keys() or limit < used:
+        paid[key] = min(amount, settled)
+    if set(assignments) - issued.keys():
+        raise Conflict('retain the issued recommendation for each attributed cash receipt')
+    return paid
+
+
+def reserve_balances(funds, limit, issued, assignments):
+    paid = sum(settled_amounts(funds, issued, assignments).values(), Decimal(0))
+    used = sum((Decimal(item['amount']) for item in issued.values()), Decimal(0))
+    if limit < used:
         raise Conflict('preserve the shared capital already assigned to issued tranches')
     remaining, outstanding = limit - used, used - paid
     pool = funds['pool']
-    free = None if pool['eligible'] is None else Decimal(pool['eligible']) - Decimal(pool['monthly']) - remaining - outstanding
+    free = (None if pool['eligible'] is None else Decimal(pool['eligible']) - Decimal(pool['monthly'])
+            - remaining - outstanding - Decimal(pool.get('monthly_pending', '0')))
     return {'remaining': remaining, 'outstanding': outstanding, 'settled': paid, 'outside': free}
 
 
@@ -364,9 +372,10 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
                 if actual != Decimal(watch['amount']):
                     judgement['amount_reason'] = decisions._text(plan.get('amount_reason'), 'why this tranche size now fits')
                 eligible = funds['pool']['eligible']
-                if eligible is None or Decimal(eligible) < cash['outstanding'] + actual:
+                monthly_pending = Decimal(funds['pool'].get('monthly_pending','0'))
+                if eligible is None or Decimal(eligible) < cash['outstanding'] + monthly_pending + actual:
                     raise Conflict('the tranche and pending debits must fit currently available shared cash')
-                forecast = cash_forecast(funds, cash['outstanding'], actual, at)
+                forecast = cash_forecast(funds, cash['outstanding'] + monthly_pending, actual, at)
                 if not forecast or any(Decimal(row['balance']) < 0 for row in forecast):
                     raise Conflict('keep the pooled contributions funded on each registered date')
                 trigger = decisions._ranking_basis(db, terms, plan.get('trigger'), at)
@@ -399,7 +408,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
         earlier = {key: item for key, item in issued.items() if key != watch['id']}
         earlier_paid = {key: refs for key, refs in assignments.items() if key in earlier}
         others = reserve_balances(funds, limit, earlier, earlier_paid)
-        review = size_review(funds, basket, watch['amount'], terms, others['outstanding'], at,
+        review = size_review(funds, basket, watch['amount'], terms, others['outstanding'] + Decimal(funds['pool'].get('monthly_pending','0')), at,
                              plan.get('size_review'), actual or Decimal(0), judgement.get('basket_comparison'),
                              settled=cash['settled'] - others['settled'])
         if choice == 'UNRESOLVED':
@@ -435,7 +444,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
               'funding_by_currency': {STABLE_POOL: cash['outside'] is not None and cash['outside'] >= 0}}
     if watch:
         result['entry_recorded_at'] = prior['entry_recorded_at'] if registered and old_watch == watch else at
-        result['cash_forecast'] = cash_forecast(funds, cash['outstanding'],
+        result['cash_forecast'] = cash_forecast(funds, cash['outstanding'] + Decimal(funds['pool'].get('monthly_pending','0')),
                                                  Decimal(0) if watch['id'] in issued else Decimal(watch['amount']), at)
     if changed:
         result['resize_reason'] = resize

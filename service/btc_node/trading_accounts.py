@@ -15,7 +15,7 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 8
+BASIS_REVISION = 9
 STABLECOINS = ('USDC', 'USDT')
 STABLE_POOL = 'USDC+USDT'
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
@@ -148,12 +148,16 @@ def import_snapshot(db, run, material):
         for key, event in payload['web'].get('cash_events', {}).items():
             if event['kind'] != 'SPEND' or event.get('recommendation'):
                 continue
-            fact = objects.get('FACT_PROJECTION', 'confirmed:OPERATIONS:topup/' + key, as_of=run['known_at'])
-            data = (fact or {}).get('payload', {})
-            tranche = data.get('fields', {}).get('recommendation')
-            if isinstance(tranche, str) and tranche and any(ref.get('file') == '操作记录.md' and
-                    key in ref.get('quote', '') and tranche in ref['quote'] for ref in data.get('source_refs', ())):
-                event['recommendation'] = tranche
+            uses = set()
+            for purpose in ('topup', 'monthly'):
+                fact = objects.get('FACT_PROJECTION', 'confirmed:OPERATIONS:' + purpose + '/' + key, as_of=run['known_at'])
+                data = (fact or {}).get('payload', {})
+                use = data.get('fields', {}).get('recommendation')
+                if isinstance(use, str) and use and any(ref.get('file') == '操作记录.md' and
+                        key in ref.get('quote', '') and use in ref['quote'] for ref in data.get('source_refs', ())):
+                    uses.add(use)
+            if len(uses) == 1:
+                event['recommendation'] = uses.pop()
     current = scopes['main_spot']
     if current['status'] == 'CURRENT' and 'LDBTC' in current['view']['balances']:
         mark = frozen_btc_mark(db.value(material['market']), material['market'])
