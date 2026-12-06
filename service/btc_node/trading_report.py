@@ -184,6 +184,15 @@ def account_statement_text(statement, pool):
               ('Realized Profit and Loss', 'Fee', 'Funding Fee', 'Insurance Fund Refund', 'Strategy Trading Fee Rebate')]
     if income:
         lines.append(f"已核利息、分红及其他收益净额 {money(sum(Decimal(r['known_usd']) for r in income))} 美元。")
+        if any(r['unpriced'] for r in income):
+            lines.append('部分原币收益缺少当期美元报价，已核净额只含可折算的流水。')
+    if 'flexible_reward_windows' in statement:
+        windows = statement['flexible_reward_windows']
+        if not windows:
+            lines.append('活期理财另有直接累积在持仓内的实时收益，逐日原件待同步。')
+        else:
+            spans = '、'.join(when(start) + ' 至 ' + when(end) for start, end in windows)
+            lines.append(f'活期奖励已核区间为 {spans}。实时收益按原币逐日计量，按当日收盘折价，阶梯奖励与现货到账逐笔对账。')
     if items:
         lines.append('持仓明细（金额为美元，时间为日本时间）。')
     for asset, row in sorted(items.items()):

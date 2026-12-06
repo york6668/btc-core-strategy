@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
+from itertools import chain
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,13 +20,15 @@ EXPORTS = {
     'convert_orders': '闪兑 - 订单历史',
     'recurring_orders': '闪兑 - 定投历史',
 }
-SCOPES = {'stock_orders', 'recurring_history', *EXPORTS}
+SCOPES = {'stock_orders', 'recurring_history', 'earn_rewards', *EXPORTS}
 ZERO = Decimal(0)
+REALTIME_REWARD = 'Simple Earn Real-Time APR'
+TIER_REWARD = 'Simple Earn Flexible Interest'
 CONTRACT_RESULTS = {'Realized Profit and Loss', 'Fee', 'Funding Fee', 'Insurance Fund Refund'}
 CASH_RESULTS = {
     *CONTRACT_RESULTS,
     'Cash Dividends',
-    'Simple Earn Flexible Interest',
+    REALTIME_REWARD, TIER_REWARD,
     'Simple Earn Locked Rewards',
     'BFUSD Daily Reward',
     'RWUSD - Distribution',
@@ -118,6 +121,37 @@ def recurring_window(item):
     return stamp(midnight - timedelta(days=days - 1)), stamp(end), zone
 
 
+def reward_window(item):
+    if not (item.get('all_pages') and item.get('all_assets') and item.get('type') == '奖励'):
+        raise ValueError('read all assets and pages of flexible rewards for the selected dates')
+    zone = timezone(timedelta(minutes=int(item['display_offset_minutes'])))
+    start, last = (datetime.strptime(item[k], '%Y-%m-%d').replace(tzinfo=zone) for k in ('first_date','last_date'))
+    end = min(last + timedelta(days=1), utc(item['as_of']))
+    if start >= end or (last - start).days not in range(180):
+        raise ValueError('invalid flexible rewards observation dates')
+    return stamp(start), stamp(end), zone
+
+
+def flexible_reward(row, zone):
+    date, asset, amount, kind = row
+    if kind == '实时年利率':
+        # The exchange publishes one total for the preceding UTC day. Value
+        # that quantity at its closing mark, retaining the original precision.
+        day = datetime.strptime(date, '%Y/%m/%d (UTC 0)').replace(tzinfo=timezone.utc)
+        when = day + timedelta(days=1)
+        operation, wallet = REALTIME_REWARD, 'Earn'
+    elif kind == '阶梯年利率':
+        when = datetime.strptime(date, '%Y/%m/%d %H:%M:%S').replace(tzinfo=zone)
+        operation, wallet = TIER_REWARD, 'Spot'
+    else:
+        raise ValueError('unknown flexible rewards type')
+    quantity = dec(amount)
+    if not quantity:
+        raise ValueError('expected positive original crypto reward')
+    return {'time': stamp(when), 'operation': operation, 'asset': symbol(asset), 'delta': num(quantity),
+            'wallet': wallet, 'original_date': date if kind == '实时年利率' else stamp(when)}
+
+
 def stock_window(item):
     query = parse_qs(urlsplit(item['url']).query)
     start = datetime.fromtimestamp(int(query['startTime'][0]) / 1000, timezone.utc)
@@ -172,7 +206,9 @@ def ingest(state, scope, item):
     path = urlsplit(item['url'])
     stock = scope == 'stock_orders'
     recurring_page = scope == 'recurring_history'
+    reward_page = scope == 'earn_rewards'
     expected = {'stock_orders': '/zh-CN/my/orders/stocks/orderhistory',
+                'earn_rewards': '/zh-CN/my/earn/history/simple-earn/flexible',
                 'recurring_history': '/zh-CN/my/orders/convert/recurringorder'}.get(scope, '/zh-CN/my/download-center')
     if path.scheme != 'https' or path.netloc != 'www.binance.com' or path.path != expected:
         raise ValueError('use the original main-account history for this product')
@@ -183,6 +219,9 @@ def ingest(state, scope, item):
         start, end, zone = recurring_window(item)
         scope = 'recurring_orders'
         rows = (conversion(row, zone) for row in item['rows'])
+    elif reward_page:
+        start, end, zone = reward_window(item)
+        rows = (flexible_reward(row, zone) for row in item['rows'])
     else:
         start, end, zone = export_window(item)
         if item['kind'] != EXPORTS[scope] or not re.fullmatch('[0-9a-f]{64}', item['file_digest']):
@@ -218,7 +257,7 @@ def ingest(state, scope, item):
         records[key] = row
     history['windows'] = merge_windows(history['windows'], start, end)
     history['as_of'] = max(item['as_of'], history.get('as_of', item['as_of']), key=utc)
-    if not stock and not recurring_page:
+    if scope in EXPORTS and not recurring_page:
         archives = history.setdefault('archives', {})
         windows = archives.get(item['file_digest'], [])
         if windows and isinstance(windows[0], str):
@@ -246,6 +285,19 @@ def matched_conversion_postings(rows, native):
                 matched.add(key)
                 candidates.popleft()
     return matched
+
+
+def supplementary_rewards(finance):
+    """Daily Earn accrual stays in Earn. Spot tier payouts can appear in both source statements."""
+    payouts = Counter((utc(r['time']).date(), r['asset'], Decimal(r['delta']))
+                      for r in finance.get('account_activity', {}).get('records', {}).values()
+                      if r['operation'] == TIER_REWARD and r['wallet'] == 'Spot')
+    for r in sorted(finance.get('earn_rewards', {}).get('records', {}).values(), key=lambda v: v['time']):
+        key = (utc(r['time']).date(), r['asset'], Decimal(r['delta']))
+        if r['operation'] == TIER_REWARD and payouts[key]:
+            payouts[key] -= 1
+        else:
+            yield r
 
 
 def movements(finance):
@@ -301,6 +353,9 @@ def movements(finance):
     counterpart = defaultdict(lambda: ZERO)
     exchanges = defaultdict(lambda: defaultdict(lambda: ZERO))
     rows = finance.get('account_activity', {}).get('records', {})
+    for reward in supplementary_rewards(finance):
+        qty = Decimal(reward['delta'])
+        add(reward['asset'], reward['time'], qty, {reward['asset']: qty}, reward['operation'])
     converted = matched_conversion_postings(rows, conversion_legs)
     ignored = {
         'Equity Order Fund Collection',
@@ -580,7 +635,8 @@ def derivative_value(ledger, marks):
 def account_income(ledger, end):
     totals = {}
     contract = {}
-    for r in ledger.get('finance', {}).get('account_activity', {}).get('records', {}).values():
+    finance = ledger.get('finance', {})
+    for r in chain(finance.get('account_activity', {}).get('records', {}).values(), supplementary_rewards(finance)):
         name = r['operation']
         if name not in CASH_RESULTS or utc(r['time']) > utc(end):
             continue
@@ -805,6 +861,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
         'fees': trading_fees(ledger, overview['as_of'], contract) if overview.get('as_of') and finance else None,
         'derivatives': derivatives,
         'booked_cash_results': income,
+        'flexible_reward_windows': finance.get('earn_rewards', {}).get('windows', []),
         'status': 'COMPLETE' if full else 'PARTIAL' if priced_any else 'UNKNOWN',
         'positions': result,
         **({'last_reconciled_valuation': previous_valuation} if previous_valuation else {}),

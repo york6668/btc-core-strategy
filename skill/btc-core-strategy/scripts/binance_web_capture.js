@@ -265,6 +265,50 @@ async function binanceRecurringOrders(tab) {
           display_offset_minutes:-new Date().getTimezoneOffset(),as_of:new Date().toISOString(),rows};
 }
 
+async function binanceEarnRewards(tab) {
+  const page = tab.playwright, url = await tab.url();
+  if (url !== 'https://www.binance.com/zh-CN/my/earn/history/simple-earn/flexible')
+    throw Error('需要主账户活期理财奖励历史');
+  const filters = await page.evaluate(()=>[...document.querySelectorAll('[class*=select-trigger]')]
+    .filter(e=>e.getBoundingClientRect().width).map(e=>e.innerText.trim()));
+  if (!filters.some(s=>/^币种\s+所有$/.test(s)) || !filters.some(s=>/^类型\s+奖励$/.test(s)))
+    throw Error('选择所有币种、类型奖励，然后点搜索');
+  const period = filters.find(s=>/^时间\s/.test(s)) || '';
+  const days = period.match(/近\s*(7|30|90|180)\s*天/);
+  const localDate = t => [t.getFullYear(), String(t.getMonth()+1).padStart(2,'0'), String(t.getDate()).padStart(2,'0')].join('-');
+  const now = new Date(), first = new Date(now);
+  if (days) first.setDate(first.getDate() - Number(days[1]) + 1);
+  const dates = days ? [localDate(first),localDate(now)] : (period.match(/\d{4}[-/]\d{2}[-/]\d{2}/g)||[]).map(s=>s.replaceAll('/','-'));
+  const headers = await page.getByRole('columnheader').allTextContents({timeoutMs:3000});
+  if (dates.length !== 2 || headers.join(',') !== '日期,币种,金额,类型')
+    throw Error('需核对奖励范围和日期、币种、金额、类型四列表头');
+  const active=page.locator('.bn-pagination-item.active'), one=page.locator('.bn-pagination-item').filter({hasText:/^1$/});
+  if (await one.count() && (await active.innerText()).trim() !== '1') await one.click();
+  const results=[], signatures=new Set();
+  for (let n=1;;n++) {
+    if (await active.count()) await active.filter({hasText:new RegExp('^'+n+'$')}).waitFor({state:'visible'});
+    const rows=await page.evaluate(()=>[...document.querySelectorAll('tbody tr')].map(r=>
+      [...r.querySelectorAll('td')].map(c=>c.innerText.trim())).filter(c=>c.length===4 && c.some(Boolean)));
+    if ((!rows.length && !/暂无(数据|记录)|无记录/.test(await page.domSnapshot())) ||
+        rows.some(r=>r.some(s=>!s) || !/^\d{4}\/\d{2}\/\d{2}/.test(r[0])))
+      throw Error('活期奖励页未读全');
+    const signature=JSON.stringify(rows);
+    if (signatures.has(signature)) throw Error('等待奖励分页刷新后重读该区间');
+    signatures.add(signature);
+    results.push(...rows);
+    const next=page.locator('.bn-pagination-next:not(.disabled)');
+    if (!await next.count()) break;
+    const previous=page.getByRole('row')
+      .filter({has:page.getByRole('cell',{name:rows[0][0],exact:true})})
+      .filter({has:page.getByRole('cell',{name:rows[0][1],exact:true})})
+      .filter({has:page.getByRole('cell',{name:rows[0][2],exact:true})});
+    await next.click();
+    await previous.first().waitFor({state:'hidden',timeoutMs:10000});
+  }
+  return {url,first_date:dates[0],last_date:dates[1],all_pages:true,all_assets:true,type:'奖励',
+          display_offset_minutes:-now.getTimezoneOffset(),as_of:new Date().toISOString(),rows:results};
+}
+
 async function binanceFinanceExport(tab, scope, period, requested) {
   const kinds = {spot_trades: '现货 - 交易历史', bot_trades: '交易机器人 - 交易历史', account_activity: '资金流水',
                  convert_orders: '闪兑 - 订单历史', recurring_orders: '闪兑 - 定投历史'};

@@ -332,7 +332,7 @@ def account_statement(cost):
                 for a, row in cost.get('positions', {}).items()
                 if row.get('quantity') is None or Decimal(row['quantity']) != 0}
     return {**{k: cost[k] for k in ('as_of', 'status', 'known_unrealized_usd', 'account_unrealized_usd',
-                                    'known_realized_usd', 'fees', 'booked_cash_results', 'derivatives',
+                                    'known_realized_usd', 'fees', 'booked_cash_results', 'flexible_reward_windows', 'derivatives',
                                     'last_reconciled_valuation') if k in cost},
             'holdings': holdings}
 

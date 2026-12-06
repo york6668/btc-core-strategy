@@ -118,7 +118,7 @@ FINANCE_FILES = {
     'account_activity': ('资金流水', ('交易流水', '资金流水', 'TransactionHistory', 'CapitalFlow')),
 }
 BROWSER_SCOPES = {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download',
-                  'stock_orders', 'recurring_history', *FINANCE_FILES}
+                  'stock_orders', 'recurring_history', 'earn_rewards', *FINANCE_FILES}
 
 
 def finance_file(path, scope, meta, owner):
