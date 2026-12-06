@@ -133,7 +133,29 @@ async function binanceFlexible(tab) {
     if (value.length === 2 && value[1] === symbol && /^[\d,.]+$/.test(value[0]) &&
         await redeem.count() === 1 && await redeem.isEnabled()) {
       const apr = rate < 0 ? '' : (await cells.nth(rate).innerText({timeoutMs:3000})).trim();
-      rows.push({symbol,quantity:value[0],product:'FLEXIBLE',apr_text:apr});
+      const row = {symbol,quantity:value[0],product:'FLEXIBLE',apr_text:apr};
+      const details = tr.getByRole('button',{name:'详情',exact:true});
+      if (await details.count() === 1) {
+        await details.click();
+        const drawer = page.getByRole('dialog',{name:'drawer'});
+        try {
+          const original = await drawer.innerText({timeoutMs:3000});
+          const base = /实时年利率\s*\n\s*(\d+(?:\.\d+)?%)/.exec(original);
+          if (original.trim().split('\n')[0] === symbol && base) {
+            const tier = drawer.getByText('阶梯年利率',{exact:true});
+            if (await tier.count()) {
+              await tier.click();
+              const tooltip = page.getByRole('tooltip').filter({hasText:'享有实时年利率之外的阶梯收益'});
+              row.rate_detail = {base:base[1],tiers:await tooltip.innerText({timeoutMs:3000})};
+            } else if (!apr.includes('最高')) row.rate_detail = {base:base[1],tiers:''};
+          }
+        } catch {
+          // The redeemable balance and displayed ceiling remain usable on their own.
+        } finally {
+          await drawer.locator('svg[class*="close"]').click();
+        }
+      }
+      rows.push(row);
     }
   }
   if (!rows.length) throw Error('缺少可核的活期稳定币行');

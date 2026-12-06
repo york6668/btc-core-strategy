@@ -179,7 +179,7 @@ def held_group_downside(group, estimates, horizon, fx):
 
 
 def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen, comparison=None, settled=Decimal(0)):
-    from .trading_accounts import COMMON_EXPOSURES
+    from .trading_accounts import COMMON_EXPOSURES, marginal_cash_yield
     if not isinstance(authored, dict):
         raise ValueError('give topup.size_review with the decisive account fact and reconsider_when')
     reason = decisions._text(authored.get('reason'), 'how the covered loss, marginal risk and retained cash affect this amount')
@@ -217,14 +217,7 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
     settlement = (funds.get('valuation_fx', {}).get(currency) or {}).get('price_usd')
     assumptions = comparison or authored
     days = assumptions.get('horizon_days')
-    cash_alternative = funds['pool'].get('cash_alternative') or {}
-    rate = cash_alternative.get('apr_pct')
     cost = assumptions.get('cost_pct')
-    cash_return = None
-    if comparison:
-        cash_return = Decimal(comparison['cash_return_pct'])
-    elif rate is not None and type(days) is int and days > 0:
-        cash_return = Decimal(rate) * days / 365
     if cost is not None:
         cost = decisions._decimal(cost, 'combined trading, conversion and funding costs')
         decisions._text(assumptions.get('cost_basis'), 'source of the estimated transaction costs')
@@ -257,17 +250,28 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
         base += share * (Decimal(estimate['base']) / entry - 1)
         adverse += share * (Decimal(estimate['adverse']) / entry - 1)
     comparable = not gaps and len(horizons) == 1
-    advantage = None
+    net_before_cash = None
     if comparison:
-        advantage = Decimal(comparison['net_advantage_pct']) / 100
-    elif comparable and cash_return is not None and cost is not None and assumptions.get('horizon') in horizons:
-        advantage = base - (cash_return + cost) / 100
+        net_before_cash = (Decimal(comparison['net_advantage_pct']) + Decimal(comparison['cash_return_pct'])) / 100
+    elif comparable and cost is not None and assumptions.get('horizon') in horizons:
+        net_before_cash = base - cost / 100
     horizon = next(iter(horizons)) if comparable else None
     estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values() if v.get('holding_estimate')}
     existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}))
     scenarios = []
     for amount in (Decimal(0), reduced, full):
         additional = max(Decimal(0), amount - settled)
+        yield_basis = marginal_cash_yield(funds, additional)
+        cash_return = None
+        if yield_basis and type(days) is int and days > 0:
+            cash_return = Decimal(yield_basis['annual_pct']) * days / 365
+        if comparison and amount == chosen and comparison.get('cash_reference'):
+            yield_basis = {'rate_type': comparison.get('cash_rate_type', 'DATED_REFERENCE'),
+                           'reference': comparison['cash_reference']}
+            cash_return = Decimal(comparison['cash_return_pct'])
+        upper = (yield_basis or {}).get('rate_type') == 'UPPER_BOUND'
+        advantage = (additional * (net_before_cash - cash_return / 100)
+                     if net_before_cash is not None and cash_return is not None else None)
         added = {a: decisions._amount_text(additional * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
         stress = None if not comparable or not settlement else additional * adverse * Decimal(settlement)
         additional_loss = Decimal(0) if not additional else stress
@@ -277,18 +281,24 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
             'known_group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None else None,
             'group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None and not held_gaps else None,
             'adverse_change_usd': '0' if not additional else None if stress is None else decisions._amount_text(stress),
-            'advantage_vs_cash': '0' if not additional else None if advantage is None else decisions._amount_text(additional * advantage),
+            'cash_yield_basis': yield_basis, 'cash_return_pct': str(cash_return) if cash_return is not None and not upper else None,
+            'cash_return_upper_pct': str(cash_return) if upper and cash_return is not None else None,
+            'advantage_vs_cash': '0' if not additional else decisions._amount_text(advantage) if advantage is not None and not upper else None,
+            'advantage_floor_vs_cash': decisions._amount_text(advantage) if advantage is not None and upper else None,
             'after_contributions': cash_forecast(funds, outstanding, additional, at)})
+    full_case = scenarios[-1]
     return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
             'group_known_unrealized_usd': decisions._amount_text(group_pnl) if group_pnl is not None else None,
             'loss_effect': loss_effect, 'existing_group_stress_gaps': held_gaps, 'index_stress_proxies': proxies,
             'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'missing_account_marks': unvalued, 'marks_as_of': times,
             'common_horizon': horizon, 'horizon_days': days,
-            'cash_return_pct': str(cash_return) if cash_return is not None else None,
+            'cash_return_pct': full_case['cash_return_pct'], 'cash_return_upper_pct': full_case['cash_return_upper_pct'],
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis'),
-            'cash_comparison_gap': None if advantage is not None else '需对齐各成分持有价值、持币收益与费用的同一期限',
+            'cash_comparison_gap': None if full_case['advantage_vs_cash'] is not None else
+                '已知理财年利率上限，实际资金档位待核' if full_case['cash_return_upper_pct'] is not None else
+                '需对齐各成分持有价值、持币收益与费用的同一期限',
             'currency': currency, 'cash_pool': funds['pool'], 'selected_amount':decisions._amount_text(chosen), 'scenarios': scenarios,
-            'cash_rate_type': cash_alternative.get('rate_type'),
+            'cash_rate_type': (full_case['cash_yield_basis'] or {}).get('rate_type'),
             'reason': reason, 'reconsider_when': reconsider}
 
 
@@ -467,6 +477,15 @@ def summary(choice):
                 day = scenarios[0]['after_contributions'][-1]['date']
                 paths = '、'.join(f"补 {s['amount']} 余 {Decimal(s['after_contributions'][-1]['balance']):,.2f}" for s in scenarios)
                 line += f" 留出截至 {day} 的定投后，{paths}。"
+            full = scenarios[-1]
+            source = full.get('cash_yield_basis') or {}
+            if source.get('rate_type') == 'MARGINAL' and full.get('cash_return_pct') is not None:
+                source_text = '、'.join(f"{qty} {unit}" for unit, qty in source['legs'].items())
+                line += (f" 以保留 {source_text} 测算，适用年利率 {Decimal(source['annual_pct']):.2f}%，"
+                         f"若该档利率延续 {review['horizon_days']} 天，预计收益 {Decimal(full['cash_return_pct']):.2f}%。")
+            elif full.get('cash_return_upper_pct') is not None:
+                line += (f" 当前凭据只核到理财展示上限，按该上限持续 {review['horizon_days']} 天测算，"
+                         f"持币收益最多 {Decimal(full['cash_return_upper_pct']):.2f}%，实际资金档位待核。")
         pnl=review['account_known_unrealized_usd']
         if pnl is None:
             line+=' 账户持仓成本或估值仍待对平。'

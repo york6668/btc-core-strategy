@@ -224,22 +224,29 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
     days = raw.get('horizon_days')
     if type(days) is not int or days <= 0:
         raise ValueError('use the same investment period in days to evaluate retaining the settlement currency')
-    from .trading_accounts import STABLECOINS
-    alternative = (funds.get('pool') or {}).get('cash_alternative') or {}
-    rate = alternative.get('apr_pct')
+    from .trading_accounts import STABLECOINS, marginal_cash_yield
+    alternative = marginal_cash_yield(funds, amount or 0) or {}
+    rate = alternative.get('annual_pct')
+    rate_type = alternative.get('rate_type')
     cash_reference = raw.get('cash_reference')
     if cash_reference is not None:
         subject = valuations.get(cash_reference.get('valuation'), {})
         proof = observed(db, cash_reference, subject, at, 0)
         quote = proof['quote']
-        m = re.search(r'(?:APR|年利率)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%', quote, re.I)
-        if not any(term(quote, u) for u in STABLECOINS) or not m:
-            raise Conflict('identify the stablecoin cash alternative and its applicable annual rate')
-        rate = m[1]
-    if rate is None or cash + Decimal('0.005') < Decimal(rate) * days / 365:
-        raise Conflict('support the common-horizon cash return with the account rate or the applicable dated tier')
+        values = re.findall(r'(?:APR|年利率)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%', quote, re.I)
+        if (not any(term(quote, u) for u in STABLECOINS) or len(values) != 1
+                or re.search(r'最高|阶梯|分层|加成|up to|tier|bonus', quote, re.I)):
+            raise Conflict('use a dated flat rate or the applicable quantity tiers from the account')
+        if rate_type == 'MARGINAL' and Decimal(values[0]) < Decimal(rate):
+            raise Conflict('account for the confirmed alternative already available on this amount')
+        rate, rate_type = values[0], 'DATED_REFERENCE'
+    if rate_type == 'UPPER_BOUND' and raw.get('cash_rate_type') != 'UPPER_BOUND':
+        raise Conflict('identify the maximum as a conservative cash return ceiling, or document the actual tier')
+    if rate is None or abs(cash - Decimal(rate) * days / 365) > Decimal('0.005'):
+        raise Conflict('match the horizon return to the rate applicable to this amount')
     costs = number(raw.get('cost_pct'), 'combined trading, FX and funding costs in percent')
-    result = {'horizon': horizon, 'horizon_days': days, 'cash_annual_rate_pct': rate, 'cash_reference': cash_reference, 'cash_return_pct': dec._amount_text(cash), 'cost_pct': dec._amount_text(costs),
+    result = {'horizon': horizon, 'horizon_days': days, 'cash_annual_rate_pct': rate, 'cash_rate_type': rate_type,
+              'cash_reference': cash_reference, 'cash_return_pct': dec._amount_text(cash), 'cost_pct': dec._amount_text(costs),
               'cash_basis': dec._text(raw.get('cash_basis'), 'retained shared-cash return and assumptions'),
               'cost_basis': dec._text(raw.get('cost_basis'), 'fees, spread and conversion assumptions'),
               'common_risk': dec._text(raw.get('common_risk'), 'common risk remaining across the original holdings'), 'legs': {}}

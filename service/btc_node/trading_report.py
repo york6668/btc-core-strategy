@@ -142,7 +142,7 @@ def account_statement_text(statement, pool):
             return '待核'
         n = Decimal(value)
         if 0 < abs(n) < Decimal('.01'):
-            return '−<0.01' if n < 0 else '<0.01'
+            return '负值，绝对值不足 0.01' if n < 0 else '不足 0.01'
         return f'{n:,.2f}'
 
     def when(value):

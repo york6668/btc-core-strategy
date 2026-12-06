@@ -337,6 +337,56 @@ def account_statement(cost):
             'holdings': holdings}
 
 
+def marginal_cash_yield(funds, amount):
+    """Compare retaining the last units of either redeemable product, including a split if necessary."""
+    amount = Decimal(amount)
+    if amount <= 0:
+        return None
+    rates = funds.get('cash_yield', {})
+    sources = funds.get('cash_sources', {})
+    routes = []
+    for order in (STABLECOINS, STABLECOINS[::-1]):
+        remaining = amount
+        interest = Decimal(0)
+        bounded = False
+        legs = {}
+        rate_times = {}
+        for unit in order:
+            src = sources.get(unit, {})
+            take = min(remaining, Decimal(src.get('redeemable') or 0), Decimal(src.get('included') or 0))
+            if take <= 0:
+                continue
+            rate = rates.get(unit, {})
+            kind = rate.get('rate_type')
+            if kind not in ('DISPLAYED', 'TIERED', 'UPPER_BOUND') or rate.get('apr_pct') is None:
+                break
+            if kind == 'TIERED' and src.get('earn_as_of') != rate.get('as_of'):
+                kind = 'UPPER_BOUND'
+            if kind == 'TIERED':
+                if not rate.get('quantity') or rate.get('base_apr_pct') is None or not rate.get('bonus_tiers'):
+                    break
+                balance = Decimal(rate['quantity'])
+                if take > balance:
+                    break
+                interest += take * Decimal(rate['base_apr_pct'])
+                for band in rate['bonus_tiers']:
+                    overlap = min(balance, Decimal(band['to'])) - max(balance - take, Decimal(band['from']))
+                    interest += max(Decimal(0), overlap) * Decimal(band['apr_pct'])
+            else:
+                interest += take * Decimal(rate['apr_pct'])
+            legs[unit] = number(take)
+            rate_times[unit] = rate.get('as_of')
+            bounded |= kind == 'UPPER_BOUND'
+            remaining -= take
+        if not remaining and not any(r['legs'] == legs for r in routes):
+            routes.append({'legs': legs, 'as_of': rate_times, 'annual_pct': number(interest / amount),
+                           'rate_type': 'UPPER_BOUND' if bounded else 'MARGINAL'})
+    if not routes:
+        return None
+    best = max(routes, key=lambda r: (Decimal(r['annual_pct']), r['rate_type'] == 'MARGINAL'))
+    return {**best, 'routes': routes}
+
+
 def planning_funds(payload, baskets, schedule=None):
     """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
     latest = payload.get('web', {}).get('overview') or {}
@@ -426,8 +476,8 @@ def planning_funds(payload, baskets, schedule=None):
         for day, amount in (schedule or {}).get(unit, {}).items():
             dates[day] = dates.get(day, Decimal(0)) + Decimal(amount)
     known = [Decimal(eligible[u]) for u in STABLECOINS if eligible[u] is not None]
-    rates = [{'currency': u, **{k: v[k] for k in ('apr_pct', 'as_of', 'rate_type') if k in v}}
-             for u, v in web.get('flexible', {}).items() if u in STABLECOINS and v.get('apr_pct') is not None and Decimal(v['quantity']) > 0]
+    rates = {u: {k: v[k] for k in ('quantity', 'as_of', 'apr_pct', 'rate_type', 'base_apr_pct', 'bonus_tiers') if k in v}
+             for u, v in web.get('flexible', {}).items() if u in STABLECOINS and v.get('apr_pct') is not None}
     total_rows = overview.get('assets', {})
     has_total = overview.get('unfiltered') or all(u in total_rows for u in STABLECOINS)
     pool = {
@@ -439,7 +489,7 @@ def planning_funds(payload, baskets, schedule=None):
         'monthly': number(sum(scheduled.get(u, Decimal(0)) for u in STABLECOINS)),
         'scheduled_dates': {day: number(amount) for day, amount in sorted(dates.items())},
         'outstanding': '0',
-        'cash_alternative': max(rates, key=lambda v: Decimal(v['apr_pct']), default=None),
+        'cash_yields': rates,
     }
     groups = {a: (a,) for a in rows}
     groups.update(COMMON_EXPOSURES)
@@ -457,8 +507,7 @@ def planning_funds(payload, baskets, schedule=None):
             'cash_sources': cash_sources, 'pool': pool,
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': web.get('cash_events', {}),
-            'cash_yield': {u: {k: row[k] for k in ('apr_pct', 'rate_type', 'as_of')}
-                           for u,row in web.get('flexible', {}).items() if 'apr_pct' in row},
+            'cash_yield': rates,
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()},
             'floating_pnl_usd': {a: row['known_unrealized_usd'] for a,row in cost['positions'].items() if 'known_unrealized_usd' in row},
             'basket_values_usd': {s: number(sum((Decimal(rows[a]['value_usd']) for a in b['weights'] if a in rows),

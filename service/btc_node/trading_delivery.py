@@ -226,6 +226,12 @@ def _edition_correction(db, base, portfolio, market):
             cash_change = corrected_cash_shortfall(db, old, now)
             if cash_change:
                 corrections.append(cash_change)
+            old_size = old['result'].get('size_review') or {}
+            if (old_size.get('cash_rate_type') == 'UPPER_BOUND' and old_size.get('cash_return_pct') is not None
+                    and 'cash_return_upper_pct' in review):
+                corrections.append('上份实收把活期展示的最高年利率用于整笔补仓金额。该数只表示上限，本次按可赎本金所在档位重新比较持币收益。'
+                                   if review.get('cash_rate_type') == 'MARGINAL' else
+                                   '上份实收把活期展示的最高年利率用于整笔补仓金额。实际档位尚待核实，原文的持币收益和净差额须按上限情景理解。')
             if corrections:
                 return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
                         'reason': ''.join(corrections)}

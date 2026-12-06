@@ -22,6 +22,40 @@ SYMBOL = re.compile(r'[A-Za-z0-9_.\-]{1,48}')
 VALUE = re.compile(r'[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?')
 
 
+def flexible_yield(row):
+    """Read the authenticated balance's displayed APR, real-time APR and bonus quantity bands."""
+    apr = re.fullmatch(r'(最高\s*)?(\d+(?:\.\d+)?)\s*%', row.get('apr_text', '').strip())
+    if not apr:
+        return {}
+    rate = {'apr_pct': num(dec(apr[2])), 'rate_type': 'UPPER_BOUND' if apr[1] else 'DISPLAYED'}
+    detail = row.get('rate_detail') or {}
+    if not isinstance(detail, dict) or not all(isinstance(detail.get(k, ''), str) for k in ('base', 'tiers')):
+        return rate
+    base = re.fullmatch(r'(\d+(?:\.\d+)?)%', detail.get('base', ''))
+    if not base:
+        return rate
+    base_rate = dec(base[1])
+    lines = [s.strip() for s in detail.get('tiers', '').splitlines() if s.strip()]
+    bands = []
+    if lines:
+        if lines[:2] != ['阶梯年利率', '享有实时年利率之外的阶梯收益！'] or len(lines) < 4 or len(lines) % 2:
+            return rate
+        for interval, bonus in zip(lines[2::2], lines[3::2]):
+            span = re.fullmatch(r'([\d,.]+)\s*[-–]\s*([\d,.]+)\s+' + re.escape(row['symbol']), interval)
+            pct = re.fullmatch(r'(\d+(?:\.\d+)?)%', bonus)
+            if not span or not pct:
+                return rate
+            low, high = dec(span[1]), dec(span[2])
+            if low != (Decimal(bands[-1]['to']) if bands else 0) or high <= low:
+                return rate
+            bands.append({'from': num(low), 'to': num(high), 'apr_pct': num(dec(pct[1]))})
+    if (apr[1] and not bands or
+            abs(base_rate + max((Decimal(b['apr_pct']) for b in bands), default=Decimal(0)) - dec(apr[2])) > Decimal('.02')):
+        return rate
+    return {**rate, 'rate_type': 'TIERED' if bands else 'DISPLAYED',
+            'base_apr_pct': num(base_rate), 'bonus_tiers': bands}
+
+
 def dec(value, *, signed=False):
     raw = str(value).strip()
     if not VALUE.fullmatch(raw):
@@ -568,8 +602,7 @@ def apply(previous, receipt):
                     raise ValueError('expected each observed redeemable stablecoin once')
                 seen.add(unit)
                 if unit not in amounts or utc(amounts[unit]['as_of']) <= utc(at):
-                    apr = re.fullmatch(r'(最高\s*)?(\d+(?:\.\d+)?)\s*%', row.get('apr_text', '').strip())
-                    rate = {'apr_pct': num(dec(apr[2])), 'rate_type': 'UPPER_BOUND' if apr[1] else 'DISPLAYED'} if apr else {}
+                    rate = flexible_yield(row)
                     amounts[unit] = {'quantity': num(dec(row['quantity'])), 'as_of': at, **rate}
         elif name == 'positions':
             sample = positions_view(item, {})
