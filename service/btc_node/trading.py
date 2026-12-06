@@ -1482,6 +1482,8 @@ def report_judgement_times(market, records, portfolio):
         times['allocation.' + subject] = stamp(datetime.fromtimestamp(known / 1000, timezone.utc))
     if portfolio:
         times['allocation.cash'] = stamp(datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc))
+        if portfolio['payload'].get('spot_discipline'):
+            times['allocation.spot'] = times['allocation.cash']
     return times
 
 
@@ -1562,16 +1564,10 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         members, terms = report_allocation(records, status, base, allocation_edits)
         basis = report_basis(db, run, market, records, chosen,
                              (portfolio or {}).get('payload'))
-        from .trading_report_inputs import allocation_changes
+        from .trading_report_inputs import add_spot_decision, allocation_changes
         changes['allocation'] = allocation_changes(base, allocation_edits, terms, basis, records, portfolio,
                                                   correction=purpose == 'CORRECTION', assessed_at=assessed_at)
-        spot = (portfolio or {}).get('payload', {}).get('spot_discipline')
-        if spot:
-            members.insert(members.index(position_key) if position_key in members else len(members), 'spot')
-            terms['spot'] = {k: spot[k] for k in ('decision', 'reductions') if k in spot}
-            terms['spot']['kind'] = 'SPOT'
-            changes['allocation']['spot'] = trading_portfolio.spot_action(spot) + ' ' + spot['reason']
-            source_times['allocation.spot'] = source_times['allocation.cash']
+        add_spot_decision(portfolio, public_copy['sections'], members, terms, changes['allocation'])
         reviewed.difference_update('allocation.' + subject for subject, record in records.items()
                                    if subject in changes['allocation'] and record['payload']['result'].get('comparison_at_price'))
         market_end = market['payload']['result']['valid_until']
@@ -1582,7 +1578,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         budgets = [expiries['allocation.' + subject] for subject, record in records.items()
                    if record['payload']['policy']['kind'] == 'MONTHLY']
         expiries['allocation.cash'] = min(budgets, key=millis, default=market_end)
-        if spot:
+        if 'spot' in terms:
             expiries['allocation.spot'] = market_end
         if position:
             if position_edit is not None or delivery.position_action(position) != 'NO_POSITION':
@@ -1644,10 +1640,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         document['position_explanation'] = explanation
     if support is None:
         document['decision_display'] = True
-        # A fully allocated monthly budget is not the available account cash.
-        document['omit_budget_balance'] = bool(terms['cash'] and
-            all(isinstance(row, dict) and row and all(v is not None and Decimal(v) == 0 for v in row.values())
-                for row in terms['cash'].values()) and not any(t.get('unavailable') for t in terms.values()))
+        document['omit_budget_balance'] = trading_report.fully_allocated_budget(terms)
     elif base and base.get('decision_display'):
         document['decision_display'] = True
         document['omit_budget_balance'] = base.get('omit_budget_balance', False)

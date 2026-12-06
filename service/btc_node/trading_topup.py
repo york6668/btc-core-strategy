@@ -332,36 +332,47 @@ def funding_paths(review):
     return paths
 
 
+_CASH = r'(?:同期)?(?:继续)?(?:留存|持币|持现|活期|现金|持有稳定币|holding cash|cash)'
+_NEGATION = r'(没有|并未|未能|不再|尚未|并不|不|未)?'
+_RELATIVE = r'(?:相较于?|相对于?|相比|比|与|较)\s*' + _CASH
+_BASIS = r'(?:相比|比较|的|基础情景|预期|净收益|净回报|净补偿|净优势|净差额|回报|收益|均|分别|都|皆|仍然|仍|已经|已|转为|转|为|是|约|\s)*'
+_CASH_CLAIMS = [
+    re.compile(_NEGATION + r'(高于|优于|超过|胜过|低于|劣于|不及|不如|低过|持平于|outperforms?|underperforms?)\s*' + _CASH, re.I),
+    re.compile(_NEGATION + _RELATIVE + _BASIS + r'(更划算|更合算|更有利|划算|合算|更高|更低|更差|更好|持平|多|少|正|负|[+-](?=\d))'),
+    re.compile(r'净(?:补偿|优势|差额)' + _BASIS + _NEGATION + r'([正负])'),
+]
+_ABOVE_CASH = {'高于', '优于', '超过', '胜过', '正', '+', '多', '更高', '更好', '划算', '更划算', '合算', '更合算', '更有利', 'outperform', 'outperforms'}
+
+
 def check_cash_claim(text, review, *, joint=False):
-    """Check explicit comparisons with cash, including an author submitting the opposite sign in prose."""
+    """Compare stated present-tense rankings with the signed, same-horizon calculation."""
     order = review.get('cash_order') or cash_order(review['scenarios'])
     whole_basket = False
-    for clause in re.split(r'[。；;！!？?\n]', text or ''):
+    for sentence in re.split(r'[。；;！!？?\n]', text or ''):
         if joint:
-            if re.search(r'整组|补仓|补\s*\d', clause):
+            if re.search(r'整组|补仓|补\s*\d', sentence):
                 whole_basket = True
-            elif re.search(r'定投|保护仓|合约|加密组|现货持仓', clause):
+            elif re.search(r'定投|保护仓|合约|加密组|现货持仓', sentence):
                 whole_basket = False
             if not whole_basket:
                 continue
-        if re.search(r'(?:若|如果|一旦|除非|直到|只有|待到|when |if ).*?(?:高于|低于|超过|转正|为正|为负|优于|劣于)'
-                     r'|(?:转正|转负|高于|低于)[^。；]{0,65}(?:时|才|之后|以后)[，,再才]', clause, re.I):
-            continue
-        cash = r'(?:同期)?(?:留存|持币|持现|活期|现金|持有稳定币|holding cash|cash)'
-        claim = re.search(r'(高于|优于|超过|胜过|低于|劣于|不及|低过|outperforms?\s+|underperforms?\s+)' + cash, clause, re.I)
-        relative = re.search(r'(?:相[对较]|相比|比)\s*' + cash + r'[^，。；]{0,24}?(?:为|仍|净收益)?(正|负|多|少|更高|更低)', clause)
-        net = re.search(r'(?:相对|相较|与)' + cash + r'[^，。；]{0,12}?(?:净补偿|净优势|净差额|净收益)[^，。；]{0,5}?(正|负)', clause)
-        advantage = re.search(r'(?:相对(?:现金|持币|留存)的?)?净(?:补偿|优势|差额)(?:均|分别|仍|都|皆|为|是|已|呈|实现)*([正负])', clause)
-        comparison = claim or relative or net or advantage
-        if not comparison:
-            continue
-        sign = comparison[1].strip().lower()
-        stated = 'AHEAD' if sign in ('高于', '优于', '超过', '胜过', '正', '多', '更高', 'outperform', 'outperforms') else 'BEHIND'
-        amounts = [amount for amount in order if re.search(r'(?<![\d.])' + re.escape(amount) + r'(?![\d.])', clause)]
-        ranks = {order[a] for a in amounts} if amounts else set(order.values())
-        if ranks and ((len(ranks) == 1 and ranks.isdisjoint({stated, 'UNKNOWN'})) or
-                      (re.search('均|两档都|各档都|both', clause, re.I) and ranks - {stated, 'UNKNOWN'})):
-            raise Conflict('the stated return versus cash contradicts the calculated amount comparison')
+        # A prospective trigger is not a claim about the current return.
+        present = re.split(r'若|如果|一旦|除非|直到|只有|待到|\bif\b|\bwhen\b', sentence, maxsplit=1, flags=re.I)[0]
+        for clause in re.split(r'[,，](?!\d{3}\b)', present):
+            if re.search(r'(?:转正|转负|高于|低于|超过).{0,45}(?:时|才|之后|以后|方可)', clause):
+                continue
+            amounts = [a for a in order if re.search(r'(?<![\d.])' + re.escape(a) + r'(?![\d.])', clause)]
+            ranks = {order[a] for a in amounts} if amounts else set(order.values())
+            for pattern in _CASH_CLAIMS:
+                for match in pattern.finditer(clause):
+                    negated, direction = match.groups()
+                    word = direction.lower()
+                    rank = 'EVEN' if word.startswith('持平') else 'AHEAD' if word in _ABOVE_CASH else 'BEHIND'
+                    allowed = {'AHEAD', 'BEHIND', 'EVEN'} - {rank} if negated else {rank}
+                    allowed.add('UNKNOWN')
+                    if ranks and (ranks.isdisjoint(allowed) or
+                                  (re.search(r'均|两档都|各档都|都比|both', clause, re.I) and ranks - allowed)):
+                        raise Conflict('the stated return versus cash contradicts the calculated amount comparison')
 
 
 def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen, comparison=None, settled=Decimal(0),

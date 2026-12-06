@@ -126,6 +126,13 @@ def sentences(source):
     return [unit for unit in units if any(c.isalnum() for c in _REFERENCES.sub('', unit))]
 
 
+def fully_allocated_budget(terms):
+    balances = terms.get('cash')
+    return bool(balances and all(isinstance(row, dict) and row and
+                all(value is not None and Decimal(value) == 0 for value in row.values()) for row in balances.values())
+                and not any(term.get('unavailable') for term in terms.values()))
+
+
 def cash_summary(balances, *, legacy=False):
     def display(unit, amount):
         return amount + ' ' + unit if amount is not None else unit + ' 待核定'

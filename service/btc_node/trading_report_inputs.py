@@ -185,6 +185,28 @@ def position_explanation(record, previous, edit=None):
     return summary
 
 
+def add_spot_decision(portfolio, public_sections, order, terms, allocation):
+    """Show the adopted holding action and the reasons specific to the existing portfolio."""
+    from .trading_portfolio import spot_action
+    from .trading_report import sentences
+    spot = (portfolio or {}).get('payload', {}).get('spot_discipline')
+    if not spot:
+        return
+    order.insert(order.index(POSITION_SUBJECT) if POSITION_SUBJECT in order else len(order), 'spot')
+    terms['spot'] = {'kind': 'SPOT', **_fields(spot, ('decision', 'reductions'))}
+    action = spot_action(spot)
+    reason = spot['reason']
+    public = {line for section in ('market', 'crosschecks')
+              for text in public_sections.get(section, {}).values() for line in sentences(text)}
+    duplicates = public | {action}
+    if spot['decision'] == 'HOLD':
+        duplicates.update(('持有现有现货。', '继续持有现货。'))
+    original = sentences(reason)
+    if any(line in duplicates for line in original):
+        reason = ' '.join(line for line in original if line not in duplicates)
+    allocation['spot'] = (action + ' ' + reason).rstrip()
+
+
 def intraday_presentation(document, base, notices, market, other_subjects):
     """Carry the actual displayed choices forward and feature the decisions affected by this update."""
     from .trading_report import intraday_leads, lead_excerpts, sentences

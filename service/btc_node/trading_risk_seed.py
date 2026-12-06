@@ -156,6 +156,7 @@ def _portfolio_inputs(db, run, release, assessed_at):
 
 def build(db, run, release, assessed_at, public_seed, previous):
     from .trading import MARKET, destination, report_allocation, report_basis, report_judgement_times
+    from .trading_report_inputs import add_spot_decision
     market = trading_decisions.current_market(db, MARKET)
     if not market or market['known_ms'] > millis(assessed_at):
         raise SeedPending('PUBLIC_MARKET_ADOPTION_REQUIRED')
@@ -177,6 +178,11 @@ def build(db, run, release, assessed_at, public_seed, previous):
     if sources['market_status'] != 'CURRENT':
         pending.update(name + '.' + item for name, (_, items) in trading_report.SECTIONS.items() for item in items)
     allocation = {}
+    add_spot_decision(portfolio, sections, order, terms, allocation)
+    if 'spot' in terms:
+        expiries['allocation.spot'] = market_end
+        if portfolio['payload']['market'] != sources['market'] or sources['market_status'] != 'CURRENT':
+            pending.add('allocation.spot')
     line = explanation = None
     for subject, record in records.items():
         path = 'allocation.' + subject
@@ -230,6 +236,7 @@ def build(db, run, release, assessed_at, public_seed, previous):
                 basis=report_basis(db, run, market, records, copy['sources'],
                                    portfolio['payload'] if portfolio else None),
                 public_market=copy['market'], market_sources=copy['sources'],
+                decision_display=True, omit_budget_balance=trading_report.fully_allocated_budget(terms),
                 seed_sources=sources)
     if explanation:
         seed['position_explanation'] = explanation
