@@ -468,7 +468,7 @@ def main():
     web.add_argument('--trades', type=Path, help='original futures trade CSV or ZIP from the same browser account')
     web.add_argument('--positions', type=Path, help='matching Binance position history export')
     web.add_argument('--orders', type=Path, help='matching Binance order history export')
-    for option in ('spot-trades', 'bot-trades', 'account-activity', 'convert-orders', 'recurring-orders', 'earn-reward-export'):
+    for option in ('spot-trades', 'bot-trades', 'account-activity', 'convert-orders', 'recurring-orders', 'earn-reward-export', 'rwusd-redemptions'):
         web.add_argument('--' + option, type=Path, help='matching original main-account Binance CSV or ZIP')
     web.add_argument('--status', action='store_true', help='inspect the last completed web coverage')
     web.add_argument('--resume', help='retry a previously captured receipt digest')

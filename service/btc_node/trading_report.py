@@ -179,13 +179,23 @@ def account_statement_text(statement, pool):
     if fees:
         detail = '，另有费用待核' if fees['unpriced_or_missing'] else ''
         lines.append(f"已计入成本或结算的手续费 {money(fees['known_usd'])} 美元{detail}。")
+        redemptions = fees.get('rwusd_redemptions')
+        if redemptions:
+            lines.append(f"其中 {redemptions['count']} 笔 RWUSD 赎回实扣 {redemptions['fee_usdc']} USDC，"
+                         "按到账净额记入现金。")
     booked = statement.get('booked_cash_results', {})
     income = [row for name, row in booked.items() if name not in
               ('Realized Profit and Loss', 'Fee', 'Funding Fee', 'Insurance Fund Refund', 'Strategy Trading Fee Rebate')]
     if income:
         lines.append(f"已核利息、分红及其他收益净额 {money(sum(Decimal(r['known_usd']) for r in income))} 美元。")
         if any(r['unpriced'] for r in income):
-            lines.append('部分原币收益缺少当期美元报价，已核净额只含可折算的流水。')
+            pending = [quantity(q) + ' ' + unit for r in income for unit, q in r.get('unpriced_original', {}).items()]
+            lines.append('部分原币收益缺少当期美元报价，已核净额只含可折算的流水。' +
+                         ('待折算收益含 ' + '、'.join(pending) + '。' if pending else ''))
+        rwusd = booked.get('RWUSD - Distribution') or {}
+        if 'RWUSD' in rwusd.get('original', {}) and not rwusd.get('unpriced'):
+            lines.append(f"其中 RWUSD 派息 {quantity(rwusd['original']['RWUSD'])} 份，按派息时每份可赎 1 USDC "
+                         f"及同期汇率折合 {money(rwusd['known_usd'])} 美元。")
     if 'flexible_reward_windows' in statement:
         windows = statement['flexible_reward_windows']
         if not windows:

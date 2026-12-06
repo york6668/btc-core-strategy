@@ -117,6 +117,7 @@ FINANCE_FILES = {
     'recurring_orders': ('闪兑 - 定投历史', ('闪兑定投历史', 'ConvertRecurring')),
     'account_activity': ('资金流水', ('交易流水', '资金流水', 'TransactionHistory', 'CapitalFlow')),
     'earn_reward_export': ('理财 - 赚币', ('赚币—活期历史记录',)),
+    'rwusd_redemptions': ('理财 - 赚币', ('赚币—RWUSD-历史记录',)),
 }
 BROWSER_SCOPES = {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download',
                   'stock_orders', 'recurring_history', 'earn_rewards', *FINANCE_FILES}
@@ -147,6 +148,7 @@ def finance_file(path, scope, meta, owner):
         names = set(reader.fieldnames or ())
         required = {
             'earn_reward_export': {'时间', '币种', '金额', '类型'},
+            'rwusd_redemptions': {'赎回日期', '赎回金额', '已收到', '手续费', '预计到达日期', '状态'},
             'convert_orders': {'时间', '卖出', '买入', '更新日期', '状态'},
             'recurring_orders': {'创建时间', '付款明细', '从', '到账数量', '到账币种', '结算日期', '计划 ID', '状态'},
         }.get(scope, columns)
@@ -260,7 +262,11 @@ def price_receipt(directory, key):
         finance = {}
         binance_costs.ingest(finance, name, item)
         moves, _ = binance_costs.movements(finance['finance'])
-        rates = binance_prices.history(binance_prices.price_requests(moves), directory / 'valuation-fx')
+        requests = binance_prices.price_requests(moves)
+        for order in finance['finance'].get('rwusd_redemptions', {}).get('records', {}).values():
+            for at in (order['time'], order['expected_arrival']):
+                requests['USDC'].add(binance_prices.previous_hour(at))
+        rates = binance_prices.history(requests, directory / 'valuation-fx')
         if rates:
             item['acquisition_fx'] = rates
     if not any('acquisition_fx' in item for item in body['scopes'].values()):

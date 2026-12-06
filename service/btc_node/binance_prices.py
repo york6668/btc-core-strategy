@@ -20,6 +20,8 @@ from .codec import utc, stamp
 
 SPOT = 'https://api.binance.com/api/v3/'
 COINBASE = 'https://api.exchange.coinbase.com/products/USDT-USD/'
+RWUSD_TERMS = 'https://www.binance.com/en/support/announcement/detail/b7b32965fc1e4c94a8bd290e5db56a82'
+RWUSD_LAUNCH = int(utc('2025-07-28T09:00:00Z').timestamp())
 ERRORS = (ValueError, KeyError, TypeError, IndexError, ArithmeticError, OSError, URLError)
 
 # Public research universe, independent of account holdings.
@@ -180,6 +182,10 @@ def history(requests, cache):
         if unit != 'USD' and re.fullmatch('[A-Z0-9]{1,24}', unit)
     }
     needs.setdefault('USDT', set()).update(h for hours in requests.values() for h in hours)
+    # Rewards are units of the Earn product, redeemable gross at one USDC per unit.
+    # The USDC/USD mark and any fee on an actual redemption are separate facts.
+    reward_hours = {h for h in needs.pop('RWUSD', ()) if h + 3600 >= RWUSD_LAUNCH}
+    needs.setdefault('USDC', set()).update(reward_hours)
     cache.mkdir(parents=True, exist_ok=True)
     jobs = defaultdict(set)
     for unit, hours in needs.items():
@@ -248,12 +254,21 @@ def history(requests, cache):
                 'known_at': max(product['known_at'], fx['known_at']),
                 'sources': list(dict.fromkeys([product['source'], fx['source']])),
             }
+    for h in reward_hours:
+        rate = result.get('USDC/' + str(h))
+        if rate:
+            result['RWUSD/' + str(h)] = {**rate, 'sources': [RWUSD_TERMS, *rate['sources']],
+                                         'redemption_asset': 'USDC', 'gross_units': '1'}
     return result
 
 
 def marks(products):
     requests = dict(products)
     requests['USDT'] = 'SPOT'
+    redeemable = 'RWUSD' in requests
+    if redeemable:
+        requests.pop('RWUSD')
+        requests.setdefault('USDC', 'SPOT')
 
     def sample(entry):
         unit, product = entry
@@ -302,4 +317,9 @@ def marks(products):
             return unit, None
 
     with ThreadPoolExecutor(max_workers=5) as pool:
-        return {u: r for u, r in pool.map(sample, requests.items()) if r}
+        result = {u: r for u, r in pool.map(sample, requests.items()) if r}
+    if redeemable and 'USDC' in result:
+        unit = result['USDC']
+        result['RWUSD'] = {**unit, 'source': RWUSD_TERMS, 'underlying_source': unit['source'],
+                           'redemption_asset': 'USDC', 'gross_units': '1'}
+    return result

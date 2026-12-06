@@ -192,6 +192,7 @@ def _edition_correction(db, base, portfolio, market):
     earlier = {r['object_id']: r for r in base.get('decisions', ())}
     objects = Entities(db)
     affected = []
+    account_corrections = []
     unconfirmed = set()
     for subject, ref in portfolio['payload']['decisions'].items():
         terms = base.get('allocation_terms', {}).get(subject, {})
@@ -224,6 +225,12 @@ def _edition_correction(db, base, portfolio, market):
             old_cost = old_funds.get('cost_account') or {}
             new_cost = (now.get('account_basis') or {}).get('planning_funds', {}).get('cost_account') or {}
             reward = new_cost.get('booked_cash_results', {}).get(REALTIME_REWARD) or {}
+            old_rwusd = old_cost.get('booked_cash_results', {}).get('RWUSD - Distribution') or {}
+            new_rwusd = new_cost.get('booked_cash_results', {}).get('RWUSD - Distribution') or {}
+            if (old_rwusd.get('unpriced') and new_rwusd.get('original') == old_rwusd.get('original')
+                    and new_rwusd.get('unpriced') == 0):
+                corrections.append('上份实收的收益净额未含可折算的 RWUSD 派息。本次按当时每份可赎 1 USDC '
+                                   '及同期美元汇率补计。')
             if ('已核利息、分红' in visible.get('cash', '') and old_cost.get('as_of') and reward.get('first_at')
                     and utc(reward['first_at']) <= utc(old_cost['as_of'])
                     and REALTIME_REWARD not in old_cost.get('booked_cash_results', {})):
@@ -241,8 +248,8 @@ def _edition_correction(db, base, portfolio, market):
                                    if review.get('cash_rate_type') == 'MARGINAL' else
                                    '上份实收把活期展示的最高年利率用于整笔补仓金额。实际档位尚待核实，原文的持币收益和净差额须按上限情景理解。')
             if corrections:
-                return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
-                        'reason': ''.join(corrections)}
+                affected.append(subject)
+                account_corrections.extend(corrections)
         # Correct the original statement against the assets observable when the recipient first saw it.
         if scoped_spot:
             original = trading_accounts.adopted_spot_view(db, old)
@@ -272,8 +279,13 @@ def _edition_correction(db, base, portfolio, market):
             wrong_members = [s for s, v in base.get('allocation_terms', {}).items() if v.get('kind') in ('MONTHLY','TOPUP')
                              and trading_decisions.single_currency_funding(visible.get(s))]
             if wrong_lead or wrong_members:
-                return {'report_id': base['report_id'], 'subjects': wrong_members, 'joint_conclusion': wrong_lead,
-                        'policy_scope': True, 'reason': '上份实收把资金覆盖写成了同币要求。定投和补仓共用可调配的 USDC 与 USDT，按面额 1:1 合计后统一预留。'}
+                return {'report_id': base['report_id'], 'subjects': list(dict.fromkeys(wrong_members + affected)),
+                        'joint_conclusion': wrong_lead, 'policy_scope': True,
+                        'reason': '上份实收把资金覆盖写成了同币要求。定投和补仓共用可调配的 USDC 与 USDT，按面额 1:1 合计后统一预留。' +
+                                  ''.join(account_corrections)}
+    if account_corrections:
+        return {'report_id': base['report_id'], 'subjects': list(dict.fromkeys(affected)), 'policy_scope': True,
+                'reason': ''.join(account_corrections)}
     if not affected and not base.get('limited') and joint_ref and joint_ref in base.get('decisions', ()):
         # Judge a displayed joint claim against the members it cited, within the same scheduled period.
         same_period = True

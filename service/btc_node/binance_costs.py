@@ -20,6 +20,7 @@ EXPORTS = {
     'convert_orders': '闪兑 - 订单历史',
     'recurring_orders': '闪兑 - 定投历史',
     'earn_reward_export': '理财 - 赚币',
+    'rwusd_redemptions': '理财 - 赚币',
 }
 SCOPES = {'stock_orders', 'recurring_history', 'earn_rewards', *EXPORTS}
 ZERO = Decimal(0)
@@ -88,6 +89,24 @@ def statement(raw, zone):
         'note': raw.get('备注') or '',
         'reference': raw.get('交易 ID'),
     }
+
+
+def rwusd_redemption(raw, zone):
+    if raw['状态'].casefold() not in ('success', 'successful', '成功'):
+        if raw['状态'].casefold() in ('pending', 'processing', 'canceled', 'cancelled', 'failed', '处理中', '已取消', '失败'):
+            return None
+        raise ValueError('unrecognized RWUSD redemption status')
+    gross, product = native_amount(raw['赎回金额'])
+    net, unit = native_amount(raw['已收到'])
+    fee, fee_unit = native_amount(raw['手续费'])
+    if (product != 'RWUSD' or unit != 'USDC' or fee_unit != unit
+            or net <= 0 or fee < 0 or gross != net + fee):
+        raise ValueError('redemption principal, actual proceeds and fee do not reconcile')
+    at = stamp(datetime.fromisoformat(raw['赎回日期']).replace(tzinfo=zone))
+    arrival = stamp(datetime.fromisoformat(raw['预计到达日期']).replace(tzinfo=zone))
+    if utc(arrival) < utc(at):
+        raise ValueError('redemption arrival precedes request')
+    return {'time': at, 'expected_arrival': arrival, 'gross': num(gross), 'received': num(net), 'fee': num(fee)}
 
 
 def conversion(raw, zone):
@@ -241,6 +260,10 @@ def ingest(state, scope, item):
             if item.get('subtype') != '活期 - 奖励' or not item.get('all_assets'):
                 raise ValueError('bind the original flexible rewards selection for all assets')
             scope, parse = 'earn_rewards', exported_reward
+        elif scope == 'rwusd_redemptions':
+            if item.get('subtype') != 'RWUSD - 赎回' or not item.get('all_assets'):
+                raise ValueError('bind the original RWUSD redemption selection for all assets')
+            parse = rwusd_redemption
         else:
             parse = conversion if scope in CONVERSIONS else statement if scope == 'account_activity' else execution
         rows = (parse(row, zone) for row in item['rows'])
@@ -316,6 +339,24 @@ def supplementary_rewards(finance):
             yield r
 
 
+def settled_redemptions(finance):
+    postings = defaultdict(list)
+    for key, row in finance.get('account_activity', {}).get('records', {}).items():
+        if row['operation'] == 'RWUSD - Redemption':
+            postings[(row['asset'], Decimal(row['delta']))].append((key, row['time']))
+    used = set()
+    for order in finance.get('rwusd_redemptions', {}).get('records', {}).values():
+        def matches(asset, amount, at):
+            return [(k, t) for k, t in postings[asset, amount] if k not in used
+                    and abs(utc(t) - utc(at)) <= timedelta(seconds=2)]
+
+        debits = matches('RWUSD', -Decimal(order['gross']), order['time'])
+        credits = matches('USDC', Decimal(order['received']), order['expected_arrival'])
+        if len(debits) == len(credits) == 1 and utc(credits[0][1]) >= utc(debits[0][1]):
+            used.update((debits[0][0], credits[0][0]))
+            yield order, debits[0], credits[0]
+
+
 def movements(finance):
     """Return economic movements once. Corresponding statement legs are controls."""
     by_asset = defaultdict(list)
@@ -373,6 +414,11 @@ def movements(finance):
         qty = Decimal(reward['delta'])
         add(reward['asset'], reward['time'], qty, {reward['asset']: qty}, reward['operation'])
     converted = matched_conversion_postings(rows, conversion_legs)
+    for order, (debit_key, debit_at), (credit_key, credit_at) in settled_redemptions(finance):
+        net = Decimal(order['received'])
+        add('RWUSD', debit_at, -Decimal(order['gross']), {'USDC': net}, 'RWUSD - Redemption')
+        add('USDC', credit_at, net, {'USDC': net}, 'RWUSD - Redemption')
+        converted.update((debit_key, credit_key))
     ignored = {
         'Equity Order Fund Collection',
         'Equity Order Cancel - Unlock Quote',
@@ -663,17 +709,20 @@ def account_income(ledger, end):
         if name in CONTRACT_RESULTS and r['wallet'] in ('USD-M Futures', 'COIN-M Futures'):
             buckets.append(contract)
         for bucket in buckets:
-            item = bucket.setdefault(name, {'original': defaultdict(Decimal), 'known_usd': ZERO, 'unpriced': 0,
+            item = bucket.setdefault(name, {'original': defaultdict(Decimal), 'unpriced_original': defaultdict(Decimal),
+                                            'known_usd': ZERO, 'unpriced': 0,
                                             'first_at': r['time']})
             item['first_at'] = min(item['first_at'], r['time'])
             item['original'][unit] += d
             if value is None:
                 item['unpriced'] += 1
+                item['unpriced_original'][unit] += d
             else:
                 item['known_usd'] += value
 
     def amounts(bucket):
         return {name: {'original': {a: num(n) for a, n in v['original'].items()},
+                       'unpriced_original': {a: num(n) for a, n in v['unpriced_original'].items()},
                        'known_usd': num(v['known_usd']), 'unpriced': v['unpriced'], 'first_at': v['first_at']}
                 for name, v in bucket.items()}
     return amounts(totals), amounts(contract)
@@ -684,6 +733,8 @@ def trading_fees(ledger, end, contract):
     native = defaultdict(Decimal)
     usd = ZERO
     missing = 0
+    redeemed = 0
+    redemption_fees = ZERO
     for scope in ('spot_trades', 'bot_trades', 'stock_orders'):
         for fill in ledger.get('finance', {}).get(scope, {}).get('records', {}).values():
             if utc(fill['time']) > utc(end):
@@ -702,11 +753,25 @@ def trading_fees(ledger, end, contract):
                     missing += 1
                 else:
                     usd += value
+    for order, _, (_, at) in settled_redemptions(ledger.get('finance', {})):
+        fee = Decimal(order['fee'])
+        if utc(at) > utc(end):
+            continue
+        redeemed += 1
+        if fee:
+            redemption_fees += fee
+            native['USDC'] += fee
+            value = value_in_usd({'USDC': fee}, at, ledger.get('acquisition_fx', {}))
+            if value is None:
+                missing += 1
+            else:
+                usd += value
     futures = contract.get('Fee', {})
     for unit, amount in futures.get('original', {}).items():
         native[unit] -= Decimal(amount)
     return {'original': {u: num(q) for u, q in native.items()}, 'known_usd': num(usd - Decimal(futures.get('known_usd', '0'))),
-            'unpriced_or_missing': missing + futures.get('unpriced', 0)}
+            'unpriced_or_missing': missing + futures.get('unpriced', 0),
+            **({'rwusd_redemptions': {'count': redeemed, 'fee_usdc': num(redemption_fees)}} if redeemed else {})}
 
 
 def account(ledger, marks, connector=None, spot=None, prior=None):
