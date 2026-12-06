@@ -197,7 +197,7 @@ PERSONAL_DECISION_FIELDS = (
 )
 TRADING_FIELDS = {
     'book_quote': ({'symbol': TEXT, 'currency': {'type':'string','enum':['USD']}}, ['symbol']),
-    'open': ({'market': OBJECT, 'bstocks': OBJECT}, ['market']),
+    'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'thesis_history': obj(
         {'key': TEXT, 'version': VERSION, 'as_of': TIME, 'after': VERSION,
