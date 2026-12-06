@@ -21,11 +21,9 @@ EXPORTS = {
 }
 SCOPES = {'stock_orders', 'recurring_history', *EXPORTS}
 ZERO = Decimal(0)
+CONTRACT_RESULTS = {'Realized Profit and Loss', 'Fee', 'Funding Fee', 'Insurance Fund Refund'}
 CASH_RESULTS = {
-    'Realized Profit and Loss',
-    'Fee',
-    'Funding Fee',
-    'Insurance Fund Refund',
+    *CONTRACT_RESULTS,
     'Cash Dividends',
     'Simple Earn Flexible Interest',
     'Simple Earn Locked Rewards',
@@ -578,27 +576,30 @@ def derivative_value(ledger, marks):
 
 def account_income(ledger, end):
     totals = {}
+    contract = {}
     for r in ledger.get('finance', {}).get('account_activity', {}).get('records', {}).values():
         name = r['operation']
         if name not in CASH_RESULTS or utc(r['time']) > utc(end):
             continue
-        item = totals.setdefault(name, {'original': defaultdict(Decimal), 'known_usd': ZERO, 'unpriced': 0})
         d = Decimal(r['delta'])
         unit = r['asset']
-        item['original'][unit] += d
         value = value_in_usd({unit: d}, r['time'], ledger.get('acquisition_fx', {}))
-        if value is None:
-            item['unpriced'] += 1
-        else:
-            item['known_usd'] += value
-    return {
-        k: {
-            'original': {a: num(n) for a, n in v['original'].items()},
-            'known_usd': num(v['known_usd']),
-            'unpriced': v['unpriced'],
-        }
-        for k, v in totals.items()
-    }
+        buckets = [totals]
+        if name in CONTRACT_RESULTS and r['wallet'] in ('USD-M Futures', 'COIN-M Futures'):
+            buckets.append(contract)
+        for bucket in buckets:
+            item = bucket.setdefault(name, {'original': defaultdict(Decimal), 'known_usd': ZERO, 'unpriced': 0})
+            item['original'][unit] += d
+            if value is None:
+                item['unpriced'] += 1
+            else:
+                item['known_usd'] += value
+
+    def amounts(bucket):
+        return {name: {'original': {a: num(n) for a, n in v['original'].items()},
+                       'known_usd': num(v['known_usd']), 'unpriced': v['unpriced']}
+                for name, v in bucket.items()}
+    return amounts(totals), amounts(contract)
 
 
 def account(ledger, marks, connector=None, spot=None):
@@ -727,12 +728,13 @@ def account(ledger, marks, connector=None, spot=None):
     if derivatives['known_usd'] is not None:
         unrealized += Decimal(derivatives['known_usd'])
     full = full and derivatives['complete']
-    income = account_income(ledger, overview['as_of']) if overview.get('as_of') else {}
+    income, contract = account_income(ledger, overview['as_of']) if overview.get('as_of') else ({}, {})
     realized_observed = any('realized_known_usd' in v for v in result.values())
     # The funding statement books derivative settlements in the margin currency.
     # The change in the currency's own acquisition value is a separate disposal.
-    contract_realized = income.get('Realized Profit and Loss', {})
-    realized_total = realized + Decimal(contract_realized.get('known_usd', '0'))
+    contract_net = sum((Decimal(item['known_usd']) for item in contract.values()), ZERO)
+    rebates = income.get('Strategy Trading Fee Rebate', {})
+    realized_total = realized + contract_net + Decimal(rebates.get('known_usd', '0'))
     return {
         'method': 'MOVING_WEIGHTED_AVERAGE',
         'derivatives': derivatives,
@@ -740,9 +742,11 @@ def account(ledger, marks, connector=None, spot=None):
         'status': 'COMPLETE' if full else 'PARTIAL' if priced_any else 'UNKNOWN',
         'positions': result,
         'known_unrealized_usd': num(unrealized) if priced_any or full else None,
-        'known_realized_usd': num(realized_total) if realized_observed or contract_realized else None,
+        'known_realized_usd': num(realized_total) if realized_observed or contract or rebates else None,
         'disposal_realized_known_usd': num(realized) if realized_observed else None,
-        'derivative_settled_pnl': contract_realized or None,
+        'derivative_settled_pnl': contract.get('Realized Profit and Loss'),
+        'derivative_net_settled_usd': num(contract_net) if contract else None,
+        'derivative_settlement_components': contract,
         'account_unrealized_usd': num(unrealized) if full else None,
         'fx_method': 'PREVIOUS_COMPLETED_HOURLY_CLOSE',
     }
