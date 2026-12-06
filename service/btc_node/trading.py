@@ -170,6 +170,8 @@ def public_context(db, run):
         affected = decisions.monitoring_details(current['payload']['result'])
         if affected:
             review['investment_findings_to_reassess'] = affected
+        if decisions.needs_risk_selection(current['payload']['result']['findings']['risks']):
+            review['risk_selection_to_adopt'] = 'Select the decisive conditions for the reader with findings.risks[].report=true.'
     if review and trading_theses.bindings(current) and not current['payload']['result'].get('scenario_sources'):
         review['economic_scenarios_to_bind'] = True
     archive = trading_archive.context(db, scope='PUBLIC', at=run['known_at'])
@@ -275,6 +277,9 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent and result is None and original and not current['payload']['result'].get('scenario_sources'):
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
     if independent and result is None and current:
+        prior_risks = (current['payload']['result'].get('findings') or {}).get('risks', [])
+        if decisions.needs_risk_selection(prior_risks):
+            raise Conflict('the earlier market did not select its decisive invalidations. Mark the relevant findings.risks with report:true at market adoption before reuse')
         affected = decisions.monitoring_details(current['payload']['result'])
         if affected:
             raise Conflict('replace the internal price checks with their investment implications before reuse: '

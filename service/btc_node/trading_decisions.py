@@ -542,6 +542,21 @@ def _finding_parts(value, names, path):
     return parts
 
 
+def reader_risks(risks):
+    """Respect the independent author's selection and the original wording of older decisions."""
+    if any('report' in risk for risk in risks):
+        return [risk for risk in risks if risk.get('report')]
+    return risks
+
+
+def needs_risk_selection(risks):
+    return len(risks) > 1 and not any('report' in r for r in risks)
+
+
+def invalidation_text(risks):
+    return '\n\n'.join(risk['condition'] + ' ' + risk['consequence'] for risk in reader_risks(risks))
+
+
 def finding_text(item):
     supporting = 'tradeoff' if 'tradeoff' in item else 'reason'
     return item['conclusion'] + ' ' + item[supporting]
@@ -627,7 +642,8 @@ def monitoring_details(result, scenarios=None):
     passages = {'markets.' + name: finding_text(item) for name, item in findings['markets'].items()}
     passages['opportunities'] = investment_text(result, 'participation')
     passages['crosscheck'] = finding_text(findings['crosscheck'])
-    for index, risk in enumerate(findings['risks']):
+    risks = reader_risks(findings['risks'])
+    for index, risk in enumerate(risks):
         passages[f'risks.{index}'] = risk['condition'] + ' ' + risk['consequence']
     paths = ['primary', *('alternative/' + str(i) for i in range(len(result['alternatives'])))]
     if scenarios is None:
@@ -635,7 +651,7 @@ def monitoring_details(result, scenarios=None):
     passages.update(zip(paths, scenarios))
     sources = result.get('scenario_sources', {})
     products = {path: _product(str(source.get('source', ''))) for path, source in sources.items()}
-    for index, risk in enumerate(findings['risks']):
+    for index, risk in enumerate(risks):
         source = risk.get('source', '')
         products[f'risks.{index}'] = _product(source, products.get(source))
     affected = set()
@@ -659,7 +675,7 @@ def public_findings(result, assessments, scenarios, conditions):
     value = result.get('findings')
     if not isinstance(value, dict) or value.keys() != {'markets', 'opportunities', 'crosscheck', 'risks'}:
         raise ValueError('submit result.findings with markets {BTC,SPX,NDX} each {conclusion,reason}, opportunities '
-                         '{conclusion,tradeoff}, crosscheck {conclusion,reason} and risks [{source,condition,consequence}]; '
+                         '{conclusion,tradeoff}, crosscheck {conclusion,reason} and risks [{source,condition,consequence,report?}]; '
                          'the report shows these adopted findings and scenario implications')
     markets = value['markets']
     if not isinstance(markets, dict) or markets.keys() != MARKET_LABELS.keys():
@@ -667,10 +683,21 @@ def public_findings(result, assessments, scenarios, conditions):
     markets = {name: _finding_parts(item, ('conclusion', 'reason'), 'markets.' + name) for name, item in markets.items()}
     opportunity = _finding_parts(value['opportunities'], ('conclusion', 'tradeoff'), 'opportunities')
     crosscheck = _finding_parts(value['crosscheck'], ('conclusion', 'reason'), 'crosscheck')
-    risks = value['risks']
-    if not isinstance(risks, list) or not risks:
+    raw_risks = value['risks']
+    if not isinstance(raw_risks, list) or not raw_risks:
         raise ValueError('identify the observable invalidation and its consequence for the affected judgement')
-    risks = [_finding_parts(risk, ('source', 'condition', 'consequence'), 'risks') for risk in risks]
+    risks = []
+    for raw in raw_risks:
+        if not isinstance(raw, dict):
+            raise ValueError('identify the source, condition and consequence of each investment risk')
+        risk = _finding_parts({k: v for k, v in raw.items() if k != 'report'}, ('source', 'condition', 'consequence'), 'risks')
+        if 'report' in raw:
+            if not isinstance(raw['report'], bool):
+                raise ValueError('use a boolean to select a decisive risk for the reader')
+            risk['report'] = raw['report']
+        risks.append(risk)
+    if needs_risk_selection(risks) or not reader_risks(risks):
+        raise ValueError('select the decisive invalidations with report:true when choosing among several risks; keep the remaining conditions in research')
     subjects = {'conclusion', 'primary', 'value', *('alternative/' + str(i) for i in range(len(result['alternatives']))),
                 *('assessment/' + name for name in markets), *('valuation/' + name for name in result.get('valuations', {}))}
     if any(risk['source'] not in subjects for risk in risks):
@@ -690,7 +717,7 @@ def public_findings(result, assessments, scenarios, conditions):
     observations = {compact(text) for text in notes if len(sentences(text)) > 1}
     passages = [finding_text(item) for item in (*markets.values(), crosscheck)]
     passages.append(investment_text({**result, 'findings': {'opportunities': opportunity}}, 'participation'))
-    passages.extend(risk['condition'] + ' ' + risk['consequence'] for risk in risks)
+    passages.extend(risk['condition'] + ' ' + risk['consequence'] for risk in reader_risks(risks))
     for text in [*passages, *scenarios]:
         body = compact(text)
         if any(route in body for route in routes) or any(raw != body and raw in body for raw in observations):
@@ -730,7 +757,7 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                  'primary': primary, 'alternatives': alternatives, 'findings': findings, 'cross_market': paths['cross_market'],
                  'value': investment_text({**paths, 'findings': findings}, 'participation'),
                  'crosscheck': finding_text(findings['crosscheck']),
-                 'invalidation': '\n\n'.join(x['condition'] + ' ' + x['consequence'] for x in findings['risks']),
+                 'invalidation': invalidation_text(findings['risks']),
                  'assessments': assessments, **horizon}
     if scenario_sources:
         judgement['scenario_sources'] = scenario_sources

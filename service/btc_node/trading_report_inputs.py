@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .codec import Conflict, millis
-from .trading_decisions import allocation_decision_text, binding, investment_text, position_choice, product_valuations
+from .trading_decisions import allocation_decision_text, binding, investment_text, position_choice, product_valuations, reader_risks
 from .trading_policy import POSITION_SUBJECT
 
 
@@ -125,7 +125,9 @@ def public_inputs(market):
     if 'findings' in result:
         from .trading_public_report import adopted_sections
         sections = adopted_sections(result)
-        public.update(findings=result['findings'], assessments=sections['market'], primary=sections['outlook']['primary'])
+        findings = result['findings']
+        public.update(findings={**findings, 'risks': reader_risks(findings['risks'])}, assessments=sections['market'],
+                      primary=sections['outlook']['primary'])
         public['alternatives'] = [investment_text(result, 'alternative/' + str(i)) for i in range(len(result['alternatives']))]
     public.update(decision=binding(market), known_ms=market['known_ms'], valuations=valuations,
                   theses=result.get('theses', {}), evidence=evidence_refs(market['dependencies']))
@@ -254,7 +256,7 @@ def intraday_presentation(db, document, base, notices, market, other_subjects):
         if path not in protected and finding['conclusion'] in base['modules'].get('market', {}).get(item, ''):
             cuts[path] = [finding['conclusion']]
     changed_markets = {p.split('.', 1)[1] for p in affected if p.startswith('market.')}
-    risks = findings.get('risks', [])
+    risks = reader_risks(findings.get('risks', []))
     if changed_markets and risks and 'risks.conditions' not in protected:
         sources = {'primary', *('assessment/' + k for k in changed_markets), *('valuation/' + k for k in changed_markets)}
         from .entities import Entities
@@ -264,11 +266,13 @@ def intraday_presentation(db, document, base, notices, market, other_subjects):
         if former and binding(former) == previous:
             prior_risks = former['payload']['result'].get('invalidation', prior_risks)
         selected = []
+        author_selected = any('report' in risk for risk in risks)
         for risk in risks:
             passage = risk['condition'] + ' ' + risk['consequence']
             if risk['source'] in sources or passage not in prior_risks:
                 selected.append(passage)
-                sources.discard(risk['source'])
+                if not author_selected:
+                    sources.discard(risk['source'])
         if 0 < len(selected) < len(risks):
             cuts['risks.conditions'] = selected
     # A public-only update carries each current personal action in its own item.
