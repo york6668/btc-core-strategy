@@ -1,6 +1,7 @@
 """Record report obligations and native delivery under the node's writer transaction."""
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 import json
 import re
@@ -152,6 +153,31 @@ def recovered_account_quotes(db, old, now):
     return recovered
 
 
+def corrected_cash_shortfall(db, old, now):
+    prior, current = (p['result'].get('size_review') or {} for p in (old, now))
+    unit = prior.get('currency')
+    if not unit or unit != current.get('currency'):
+        return None
+    def shortfalls(review):
+        return {(s['amount'], f['date']): Decimal(f['balance']) for s in review.get('scenarios', ())
+                for f in s.get('after_contributions') or []}
+    after = shortfalls(current)
+    if not any(q < 0 <= after[key] for key, q in shortfalls(prior).items() if key in after):
+        return None
+    basis = old.get('account_basis') or {}
+    funds = basis.get('planning_funds', {})
+    eligible = funds.get('eligible', {}).get(unit)
+    if eligible is None or not basis.get('snapshot'):
+        return None
+    spot = trading_accounts.snapshot(db, basis['snapshot']).get('scopes', {}).get('main_spot', {})
+    token = spot.get('view', {}).get('balances', {}).get('LD' + unit) or {}
+    if (spot.get('status') != 'CURRENT' or Decimal(token.get('free', '0')) <= Decimal(eligible)
+            or not funds.get('eligible_as_of', {}).get(unit)
+            or millis(spot['as_of']) <= millis(funds['eligible_as_of'][unit])):
+        return None
+    return '前次测出的定投资金缺口沿用了较早的活期余额。当时已确认的可赎回份额已超过该数，本次已按更新后的同币现金重算。'
+
+
 def _edition_correction(db, base, portfolio, market):
     if not base or not portfolio or portfolio['payload']['market'] != market:
         return None
@@ -187,10 +213,16 @@ def _edition_correction(db, base, portfolio, market):
                 return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
                         'reason': '上份实收补仓决定使用了资产页显示的盈亏。本次已按实际成交、费用和可核实的存量成本重新评估金额。'}
             recovered = recovered_account_quotes(db, old, now)
+            corrections = []
             if recovered:
                 details = '，'.join(pair + ' 涉及的' + '、'.join(sorted(assets)) for pair, assets in sorted(recovered.items()))
+                corrections.append('上份实收的已核浮盈亏缺少美元折算。本次补齐 ' + details + ' 持仓估值，并重新比较了补仓金额。')
+            cash_change = corrected_cash_shortfall(db, old, now)
+            if cash_change:
+                corrections.append(cash_change)
+            if corrections:
                 return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
-                        'reason': '上份实收的已核浮盈亏缺少美元折算。本次补齐 ' + details + ' 持仓估值，并重新比较了补仓金额。'}
+                        'reason': ''.join(corrections)}
         # Correct the original statement against the assets observable when the recipient first saw it.
         if scoped_spot:
             original = trading_accounts.adopted_spot_view(db, old)

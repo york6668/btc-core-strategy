@@ -330,6 +330,7 @@ def planning_funds(payload, baskets, schedule=None):
         scheduled[unit] = scheduled.get(unit, Decimal(0)) + Decimal(basket['budget'])
     balances, eligible, after, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}, {}
     spot_rows = spot.get('view', {}).get('balances', {})
+    cash_sources = {}
     web = payload.get('web', {})
     for unit, commitment in scheduled.items():
         row = rows.get(unit, {})
@@ -349,22 +350,45 @@ def planning_funds(payload, baskets, schedule=None):
         earned = web.get('flexible', {}).get(unit)
         ld = spot_rows.get('LD' + unit)
         full_flexible = bool(earned)
-        if ld and not earned:
+        if ld and (not earned or (millis(spot['as_of']) > millis(earned['as_of'])
+                                  and Decimal(ld['free']) > Decimal(earned['quantity']))):
+            # LD is a verified component. If it alone exceeds an older full
+            # product balance, that older figure cannot cap available cash.
             earned = {'quantity': ld['free'], 'as_of': spot['as_of']}
+            full_flexible = False
         earn_wallet = parts.get('理财账户', {})
         earn = Decimal(earned['quantity']) if earned else Decimal(0)
-        if earn_wallet:
+        if earned and earn_wallet and millis(earn_wallet['as_of']) >= millis(earned['as_of']):
+            if Decimal(earn_wallet['quantity']) < earn:
+                full_flexible = False
             earn = min(earn, Decimal(earn_wallet['quantity']))
         zero_spot = row.get('wallets_complete') and Decimal(native.get('quantity', '0')) == 0
         zero_earn = row.get('wallets_complete') and Decimal(earn_wallet.get('quantity', '0')) == 0
         usable = None
+        times = [t for t in (spot_at, (earned or {}).get('as_of')) if t]
         if known_spot is not None or earned or (zero_spot and zero_earn):
-            usable = Decimal(known_spot or '0') + earn
-            if holding:
-                usable = min(usable, Decimal(holding['quantity']))
-        times = [t for t in (spot_at, (earned or {}).get('as_of'), row.get('as_of')) if t]
+            spot_free = Decimal(known_spot or '0')
+            usable = spot_free + earn
+            if holding and usable > Decimal(holding['quantity']):
+                # The earlier aggregate can prevent double-counting a transfer.
+                # A later directly redeemable balance in one wallet is itself a floor.
+                cap = Decimal(holding['quantity'])
+                at = millis(row['as_of'])
+                if earned and millis(earned['as_of']) > at:
+                    cap = max(cap, earn)
+                if spot_at and millis(spot_at) > at:
+                    cap = max(cap, spot_free)
+                if usable > cap:
+                    times.append(row['as_of'])
+                    usable = cap
+                    full_flexible = False
+        cash_sources[unit] = {'spot_free': known_spot, 'spot_as_of': spot_at,
+                              'redeemable': number(earn) if earned else None, 'earn_as_of': (earned or {}).get('as_of'),
+                              'earn_source': 'FULL_PRODUCT' if full_flexible else 'OBSERVED_COMPONENT' if earned else None}
+        if not times and row.get('as_of'):
+            times.append(row['as_of'])
         observed_at[unit] = min(times, key=millis) if times else None
-        coverage[unit] = bool((known_spot is not None or zero_spot) and (full_flexible or zero_earn))
+        coverage[unit] = bool((known_spot is not None or zero_spot) and (full_flexible or (zero_earn and not earn)))
         eligible[unit] = number(usable) if usable is not None else None
         after[unit] = number(max(Decimal(0), usable - commitment)) if usable is not None else None
     groups = {a: (a,) for a in rows}
@@ -380,6 +404,7 @@ def planning_funds(payload, baskets, schedule=None):
     return {'ledger': payload.get('web_snapshot'), 'cost_account':cost,'valuation_fx':fx, 'valuation_as_of': overview.get('as_of'),
             'complete': overview.get('total_usd') is not None, 'total_usd': overview.get('total_usd'),
             'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
+            'cash_sources': cash_sources,
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': web.get('cash_events', {}),
             'cash_yield': {u: {k: row[k] for k in ('apr_pct', 'rate_type', 'as_of')}
