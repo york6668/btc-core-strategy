@@ -393,31 +393,41 @@ def allocation_updates(db, base, portfolio, market):
         date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
         retired_premise = trading_decisions.account_premise(before, measured=subject in base.get('account_assessed_members', ()))
         prior_ref = previously_shown.get(ref['object_id'])
-        risk_explained = False
-        assessed_risk = any(result.get(key) for key in ('risk_acceptance', 'case_basis', 'unit_assessment'))
-        if (prior_ref and assessed_risk and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'}
-                and not changed and not date_changed):
-            old = objects.get('PLAN', ref['object_id'], version=prior_ref['version'])
-            if old and trading_decisions.binding(old) == prior_ref:
-                previous = old['payload']['result']
-                risk_explained = any(result.get(key) and not previous.get(key)
-                                     for key in ('risk_acceptance', 'case_basis', 'unit_assessment'))
-        value_changed = False
-        if prior_ref and prior_ref != ref and result.get('size_review'):
+        old = objects.get('PLAN', ref['object_id'], version=prior_ref['version']) if prior_ref and prior_ref != ref else None
+        previous = old['payload']['result'] if old and trading_decisions.binding(old) == prior_ref else {}
+        prior_size, size = previous.get('size_review'), result.get('size_review')
+        risk_explained = bool(previous and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and
+                              any(result.get(k) and not previous.get(k) for k in ('risk_acceptance', 'case_basis', 'unit_assessment')))
+        value_changed = entry_changed = False
+        if prior_size and size:
             from .trading_topup import cash_order, funding_paths
-            old = objects.get('PLAN', ref['object_id'], version=prior_ref['version'])
-            prior_size = (old or {}).get('payload', {}).get('result', {}).get('size_review')
-            if prior_size and trading_decisions.binding(old) == prior_ref:
-                current_size = result['size_review']
-                value_changed = list(cash_order(prior_size['scenarios']).values()) != list(cash_order(current_size['scenarios']).values())
-                risk_explained = (funding_paths(prior_size) != funding_paths(current_size)
-                                  or bool(prior_size.get('risk_tradeoff')) != bool(current_size.get('risk_tradeoff')))
-        if not (changed or date_changed or retired_premise or risk_explained or value_changed):
+            value_changed = list(cash_order(prior_size['scenarios']).values()) != list(cash_order(size['scenarios']).values())
+            old_risk, new_risk = prior_size.get('risk_tradeoff') or {}, size.get('risk_tradeoff') or {}
+            risk_explained = (funding_paths(prior_size) != funding_paths(size)
+                              or any(old_risk.get(k) != new_risk.get(k) for k in ('source', 'quote'))
+                              or bool(prior_size.get('decisive_factor') and size.get('decisive_factor') and
+                                      prior_size['decisive_factor'] != size['decisive_factor']))
+            old_watch = previous['topup'].get('watch') or {}
+            new_watch = result['topup'].get('watch') or {}
+            changed = changed or any(old_watch.get(k) != new_watch.get(k) for k in ('basket', 'amount'))
+            entry_changed = any((old_watch.get('entry') or {}).get(k) != (new_watch.get('entry') or {}).get(k)
+                                for k in ('asset', 'measure', 'currency', 'ceiling', 'test'))
+        if not (changed or date_changed or retired_premise or risk_explained or value_changed or entry_changed):
             continue
         reader = trading_decisions.allocation_decision_text(member['payload']) or result['reason']
-        after = next((s for s in trading_report.sentences(reader) if s not in before), None)
-        if not after and (value_changed or (risk_explained and result.get('size_review'))):
-            raise Conflict('revise the basket sizing reason to explain the changed return or funding risk even when the amount stays the same')
+        comparison = before
+        if previous:
+            # The same action can have different wording in an older edition.
+            comparison += '\n' + (trading_decisions.allocation_decision_text(old['payload']) or previous['reason'])
+        focus = reader
+        if size and not (changed or date_changed):
+            if value_changed or risk_explained:
+                focus = reader.removesuffix(' ' + size['reconsider_when'])
+            elif entry_changed:
+                focus = size['reconsider_when']
+        after = next((s for s in trading_report.sentences(focus) if s not in comparison), None)
+        if not after and size and (value_changed or risk_explained or entry_changed or changed):
+            raise Conflict('revise the basket sizing reason or entry condition to explain what changed for the reader')
         if after:
             impact = 'PLAN' if changed or date_changed else 'VALUE' if value_changed else 'RISK'
             changes.append({'member': ref, 'change': {'impact': impact, 'base_report_id': base['report_id'],
