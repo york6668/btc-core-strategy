@@ -285,7 +285,8 @@ async function binanceStockOrders(tab) {
   const rows=[],seen=new Set();
   let current=1;
   for(;;){
-    const list=page.locator('tr.bn-web-table-row-level-0');
+    const list=page.getByRole('table').filter({has:page.getByRole('columnheader',{name:'创建时间',exact:true})})
+      .locator(':scope > tbody > tr.bn-web-table-row-level-0');
     const count=await list.count();
     if(!count && !/暂无(?:数据|记录)|没有(?:数据|记录)/.test(await page.domSnapshot())) throw Error('委托记录尚未加载');
     for(let j=0;j<count;j++){

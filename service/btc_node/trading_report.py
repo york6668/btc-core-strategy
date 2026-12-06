@@ -171,6 +171,10 @@ def account_statement_text(statement, pool):
     scope = '全账户持仓' if statement.get('status') == 'COMPLETE' else f'已核成本及报价部分（{covered}/{len(items)} 项有可计入份额）'
     lines.append(f"{scope}浮盈亏 {money(statement.get('known_unrealized_usd'))} 美元，已核已实现净损益 "
                  f"{money(statement.get('known_realized_usd'))} 美元。")
+    previous = statement.get('last_reconciled_valuation')
+    if previous:
+        lines.append(f"供对照，上次账本按当时已核份额计算的浮盈亏为 {money(previous['known_unrealized_usd'])} 美元，"
+                     f"最近估值 {when(previous.get('latest_mark_at'))}，当时已核已实现净损益 {money(previous.get('known_realized_usd'))} 美元。")
     fees = statement.get('fees')
     if fees:
         detail = '，另有费用待核' if fees['unpriced_or_missing'] else ''
@@ -203,6 +207,14 @@ def account_statement_text(statement, pool):
                 line += '，部分原币成本待折价'
         if row.get('missing_valuation_pair'):
             line += '，缺 ' + row['missing_valuation_pair'] + ' 报价'
+        if row.get('missing_history'):
+            names = {'spot_trades': '现货成交', 'bot_trades': '机器人成交', 'stock_orders': '证券成交', 'account_activity': '资金流水'}
+            line += '，待补' + '、'.join(names.get(k,k) + '（已核至 ' + when(t) + '）'
+                                        for k,t in row['missing_history'].items())
+        prior = row.get('last_reconciled_basis')
+        if prior:
+            line += (f"，上次已核 {quantity(prior['priced_cost_quantity'])} 的成本为 {money(prior['open_cost_usd'])}"
+                     f"（{when(prior.get('quantity_as_of'))}）")
         lines.append(line + '。')
     derivatives = statement.get('derivatives', {})
     for symbol, position in derivatives.get('positions', {}).items():

@@ -15,7 +15,7 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 7
+BASIS_REVISION = 8
 STABLECOINS = ('USDC', 'USDT')
 STABLE_POOL = 'USDC+USDT'
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
@@ -142,7 +142,8 @@ def import_snapshot(db, run, material):
             raise Conflict('account valuation was not known by this snapshot')
         native = scopes['main_spot'].get('view')
         payload['cost_account'] = binance_costs.account(web['payload'], marks, underlying_positions(native) if native else {},
-                                                         scopes['main_spot'] if native else None)
+                                                         scopes['main_spot'] if native else None,
+                                                         (previous or {}).get('payload', {}).get('cost_account'))
         payload['valuation_marks'] = marks
         for key, event in payload['web'].get('cash_events', {}).items():
             if event['kind'] != 'SPEND' or event.get('recommendation'):
@@ -322,12 +323,13 @@ def account_statement(cost):
     """Carry the priced and unpriced holdings from the bound ledger into the formal report."""
     fields = ('quantity', 'quantity_as_of', 'last_verified_quantity', 'known_quantity', 'unknown_quantity',
               'priced_cost_quantity', 'open_cost_usd', 'price_usd', 'mark_as_of', 'known_unrealized_usd',
-              'missing_valuation_pair', 'gap')
+              'missing_valuation_pair', 'gap', 'missing_history', 'last_reconciled_basis')
     holdings = {a: {k: row[k] for k in fields if k in row}
                 for a, row in cost.get('positions', {}).items()
                 if row.get('quantity') is None or Decimal(row['quantity']) != 0}
     return {**{k: cost[k] for k in ('as_of', 'status', 'known_unrealized_usd', 'account_unrealized_usd',
-                                    'known_realized_usd', 'fees', 'booked_cash_results', 'derivatives') if k in cost},
+                                    'known_realized_usd', 'fees', 'booked_cash_results', 'derivatives',
+                                    'last_reconciled_valuation') if k in cost},
             'holdings': holdings}
 
 

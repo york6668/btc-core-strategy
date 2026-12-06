@@ -635,7 +635,7 @@ def trading_fees(ledger, end, contract):
             'unpriced_or_missing': missing + futures.get('unpriced', 0)}
 
 
-def account(ledger, marks, connector=None, spot=None):
+def account(ledger, marks, connector=None, spot=None, prior=None):
     from .binance_ledger import portfolio_holding
 
     finance = ledger.get('finance', {})
@@ -712,6 +712,11 @@ def account(ledger, marks, connector=None, spot=None):
                 unknown_quantity=num(qty),
                 gap='MISSING_HISTORY_WINDOW' if not all(covered) else 'QUANTITY_MISMATCH',
             )
+            if not all(covered):
+                entry['missing_history'] = {
+                    scope: max((w[1] for w in finance.get(scope, {}).get('windows', ())
+                                if utc(w[1]) <= utc(end)), default=None, key=utc)
+                    for scope, window in zip(scopes, covered) if not window}
         else:
             entry.update(book, start=start)
             priced = Decimal(book['priced_cost_quantity'])
@@ -740,6 +745,32 @@ def account(ledger, marks, connector=None, spot=None):
                              native_mark_as_of=quote['as_of'])
             entry['missing_valuation_pair'] = (quote['currency'] if quote else a) + '/USD'
         result[a] = entry
+    # A later wallet observation cannot establish the cost of trades in an uncovered interval.
+    # Keep the independently reconciled lot and its original clocks available for comparison.
+    prior = prior or {}
+    previous_rows = prior.get('positions', {})
+    historical = False
+    for asset, entry in result.items():
+        if not entry.get('gap') or entry.get('quantity') == '0':
+            continue
+        old = previous_rows.get(asset, {})
+        previous_cost = old.get('last_reconciled_basis')
+        if Decimal(old.get('priced_cost_quantity') or '0') > 0:
+            previous_cost = {k: old[k] for k in ('quantity_as_of', 'priced_cost_quantity', 'open_cost_usd',
+                              'known_unrealized_usd', 'mark_as_of') if k in old}
+        if previous_cost:
+            entry['last_reconciled_basis'] = previous_cost
+            historical = True
+    previous_valuation = None
+    if historical:
+        previous_valuation = prior.get('last_reconciled_valuation')
+        if prior.get('known_unrealized_usd') is not None:
+            previous_valuation = {k: prior[k] for k in ('as_of', 'status', 'known_unrealized_usd', 'known_realized_usd')
+                                  if k in prior}
+            prior_times = [r['mark_as_of'] for r in previous_rows.values()
+                           if r.get('known_unrealized_usd') is not None and r.get('mark_as_of')]
+            if prior_times:
+                previous_valuation['latest_mark_at'] = max(prior_times, key=utc)
     full = bool(
         overview.get('unfiltered')
         and overview.get('complete')
@@ -776,6 +807,7 @@ def account(ledger, marks, connector=None, spot=None):
         'booked_cash_results': income,
         'status': 'COMPLETE' if full else 'PARTIAL' if priced_any else 'UNKNOWN',
         'positions': result,
+        **({'last_reconciled_valuation': previous_valuation} if previous_valuation else {}),
         'known_unrealized_usd': num(unrealized) if priced_any or full else None,
         'known_realized_usd': num(realized_total) if realized_observed or contract or rebates else None,
         'disposal_realized_known_usd': num(realized) if realized_observed else None,
