@@ -250,6 +250,10 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     checks = {} if thesis_reviews is None else thesis_reviews
     if not isinstance(checks, dict):
         raise ValueError('hourly reviews must be keyed by their stable cycle subjects')
+    if independent and result is None and current and any(
+            value.get('holding_case') and not (value.get('holding_estimate') or value.get('holding_value_gap'))
+            for value in current['payload']['result'].get('valuations', {}).values()):
+        raise Conflict('publish the missing holding estimates or the specific unavailable economic inputs before reuse')
     if independent and result is None and original and not current['payload']['result'].get('scenario_sources'):
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
     if independent and result is None and current:
@@ -944,15 +948,31 @@ def invoke(db, method, params):
         return result
     if action == 'book_quote':
         from .binance_prices import ticker, equity_book
-        if material(db,run).get('market_binding'):
-            raise Conflict('collect the public offer before market freeze')
+        bound = material(db, run).get('market_binding')
         pair = params['symbol']
-        content, receipt = equity_book(pair) if params.get('currency')=='USD' else ticker(pair)
+        equity = params.get('currency') == 'USD'
+        execution_basis = None
+        if bound:
+            # An execution quote may be refreshed without rewriting the independent value judgement.
+            valuations = frozen_market(db, run)['payload']['result']['valuations']
+            assets = {asset for name, value in valuations.items() for asset in value.get('assets', [name])}
+            if equity:
+                covered = pair in assets
+            else:
+                covered = any(pair == asset + unit for asset in assets for unit in ('USDC', 'USDT'))
+            if not covered:
+                raise Conflict('refresh only a product assessed in this frozen market')
+            execution_basis = {'market': bound, 'run': run['ref']}
+        content, receipt = equity_book(pair) if equity else ticker(pair)
         end = receipt['received_at']
-        evidence = register_evidence(db,{**run,'known_at':end},source='Binance native order book',url=receipt['url'],
-                                     observed_at=end,retrieved_at=end,content=content)
+        evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',
+                                     url=receipt['url'], observed_at=receipt['requested_at'], retrieved_at=end,
+                                     content=content)
         key = 'trading.public.' + evidence['digest']
-        db.metadata(key,{**db.metadata(key),'direct_book_receipt':receipt},write=True)
+        meta = {**db.metadata(key), 'direct_book_receipt': receipt}
+        if execution_basis:
+            meta['execution_basis'] = execution_basis
+        db.metadata(key, meta, write=True)
         return {'source':evidence,'quote':content,'receipt':receipt}
     if action == 'source':
         material(db, run)

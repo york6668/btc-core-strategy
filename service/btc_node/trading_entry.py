@@ -18,13 +18,15 @@ def number(value, label):
     return dec._decimal(value, label)
 
 
-def observed(db, raw, valuation, at, after):
+def observed(db, raw, valuation, at, after, *, execution_basis=None):
     if not isinstance(raw, dict):
         raise ValueError('provide the observed product record from the frozen market')
     source = raw.get('source')
     if (not isinstance(source, dict) or source.get('type') not in ('BLOB', 'OBSERVATION')
-            or source not in valuation.get('evidence', ())):
-        raise Conflict('use the original source of this frozen valuation')
+            or source not in valuation.get('evidence', ()) and not (
+                execution_basis and source.get('type') == 'BLOB' and 'sample' not in source
+                and (db.metadata('trading.public.' + source['digest'].removeprefix('sha256:')) or {}).get('execution_basis') == execution_basis)):
+        raise Conflict('use the frozen valuation source or a native execution quote bound to this run and market')
     quote = dec._text(raw.get('quote'), 'verbatim product observation')
     timing = dec._quoted_observation(db, source, quote, with_time=True)
     if not timing or not after < timing['observed_ms'] <= timing.get('known_ms', millis(at)) <= millis(at):
@@ -32,8 +34,10 @@ def observed(db, raw, valuation, at, after):
     return {'source': source, 'quote': quote, **timing}
 
 
-def ask(db, raw, valuation, asset, at, after):
-    proof = observed(db, raw, valuation, at, after)
+def ask(db, raw, valuation, asset, at, after, *, execution_basis=None):
+    proof = observed(db, raw, valuation, at, after, execution_basis=execution_basis)
+    if proof['source'] not in valuation.get('evidence', ()):
+        proof['execution_basis'] = execution_basis
     currency = dec._text(raw.get('currency'), 'actual quote currency')
     price = number(raw.get('price'), 'executable offer')
     if raw.get('asset') != asset or not re.fullmatch(r'[A-Z][A-Z0-9]{1,9}', currency) or price <= 0:
@@ -211,7 +215,7 @@ def value_supported(passage, amount, unit):
     return False
 
 
-def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None):
+def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None):
     legs = raw.get('legs') if isinstance(raw, dict) else None
     if not isinstance(legs, dict) or legs.keys() != weights.keys():
         raise ValueError('compare every original-weight constituent with cash over the same holding period')
@@ -244,7 +248,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         case = value.get('holding_case') or {}
         if asset not in value.get('assets', ()) or not value.get('reference') or not case.get('observation'):
             raise Conflict('each investment leg requires its corresponding frozen holding assessment')
-        offer = ask(db, leg.get('offer'), value, asset, at, after)
+        offer = ask(db, leg.get('offer'), value, asset, at, after, execution_basis=execution_basis)
         if amount is not None:
             if offer.get('session_verified') is False:
                 raise Conflict('bind the current exchange session, including its actual closing time')
@@ -265,6 +269,8 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         estimate = value.get('holding_estimate', {})
         measured = (estimate.get('asset') == asset and estimate.get('currency') == offer['currency'] and
                     estimate.get('horizon') == horizon and anchor == estimate.get('premise'))
+        if funds.get('cost_account') and not measured:
+            raise Conflict('each actionable leg needs its independently supported value over the common horizon')
         if not (measured and fair == Decimal(estimate['base'])) and (
                 anchor not in (value.get('assessment'), value.get('price_implication'), case.get('countercase'), case.get('transmission'))
                 or not value_supported(anchor, fair, offer['currency'])):

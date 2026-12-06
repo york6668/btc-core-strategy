@@ -56,11 +56,11 @@ def entry_terms(db, raw, valuations, basket, at):
     return terms
 
 
-def entry_observation(db, observation, terms, entry, known_at, at):
+def entry_observation(db, observation, terms, entry, known_at, at, *, execution_basis=None):
     after = millis(known_at)
     if entry['measure'] == 'ECONOMIC_VALUE':
         return trading_entry.economics(db, observation, terms, entry, at, after)
-    proof = trading_entry.ask(db, observation, terms, entry['asset'], at, after)
+    proof = trading_entry.ask(db, observation, terms, entry['asset'], at, after, execution_basis=execution_basis)
     if proof['currency'] != entry['currency'] or Decimal(proof['price']) > Decimal(entry['ceiling']):
         raise Conflict('the actual executable offer is outside this product entry')
     return proof
@@ -203,10 +203,13 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
             'cash_return_pct': str(cash_return) if cash_return is not None else None,
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis'),
             'cash_comparison_gap': None if advantage is not None else '需对齐各成分持有价值、持币收益与费用的同一期限',
-            'currency': currency, 'scenarios': scenarios, 'reason': reason, 'reconsider_when': reconsider}
+            'currency': currency, 'selected_amount':decisions._amount_text(chosen), 'scenarios': scenarios,
+            'cash_rate_type': (funds.get('cash_yield', {}).get(currency) or {}).get('rate_type'),
+            'reason': reason, 'reconsider_when': reconsider}
 
 
-def assess(db, policy, proposal, judgement, selected, market, previous, at):
+def assess(db, policy, proposal, judgement, selected, market, previous, at, *, run_ref=None):
+    execution_basis = {'market':market, 'run':run_ref} if run_ref else None
     mandate = policy['inputs']
     prior_result = (previous or {}).get('payload', {}).get('result', {})
     prior = prior_result.get('topup', {})
@@ -299,7 +302,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
                 if not registered or trigger['source'] != watch['entry']['source']:
                     raise Conflict('resolve the exact previously registered entry')
                 price = terms[trigger['source']]
-                observed = entry_observation(db, plan.get('observation'), price, watch['entry'], prior['entry_recorded_at'], at)
+                observed = entry_observation(db, plan.get('observation'), price, watch['entry'], prior['entry_recorded_at'], at, execution_basis=execution_basis)
                 if (trigger['quote'] != price.get('price_implication') or previous['payload']['market'] == market):
                     raise Conflict('recheck the original product in the newly frozen market')
                 if 'periods' in observed:
@@ -311,7 +314,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
                 if any(item.get('signal') == signal for item in issued.values()):
                     raise Conflict('this original opportunity has already been allocated')
                 judgement['basket_comparison'] = trading_entry.basket_value(
-                    db, plan.get('basket_comparison'), basket['weights'], terms, at, millis(prior['entry_recorded_at']), observed, funds, unit, actual)
+                    db, plan.get('basket_comparison'), basket['weights'], terms, at, millis(prior['entry_recorded_at']), observed, funds, unit, actual, execution_basis=execution_basis)
                 future_gap = max((-Decimal(row['balance']) for row in forecast[1:]), default=Decimal(0))
                 if future_gap > 0:
                     # A later projected contribution is a scenario. Weigh the incremental shortfall, not a perpetual cash floor.
@@ -354,9 +357,9 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at):
             plan.get('basket_comparison') and cash[unit]['outside'] is not None and cash[unit]['outside'] >= 0):
         source = terms.get(watch['entry']['source'], {})
         try:
-            observed = entry_observation(db, plan['observation'], source, watch['entry'], prior['entry_recorded_at'], at)
+            observed = entry_observation(db, plan['observation'], source, watch['entry'], prior['entry_recorded_at'], at, execution_basis=execution_basis)
             trading_entry.basket_value(db, plan['basket_comparison'], basket['weights'], terms, at,
-                                       millis(prior['entry_recorded_at']), observed, funds, unit, Decimal(watch['amount']))
+                                       millis(prior['entry_recorded_at']), observed, funds, unit, Decimal(watch['amount']), execution_basis=execution_basis)
         except (ValueError, Conflict):
             pass
         else:
@@ -394,6 +397,8 @@ def summary(choice):
     line = topup_action(choice)
     review=choice.get('size_review')
     if review:
+        if choice['decision'] == 'WAIT':
+            line = f"整组补仓继续等待，本次补仓 0 {review['currency']}。"
         pnl=review['account_known_unrealized_usd']
         if pnl is None:
             line+=' 账户持仓成本或估值仍待对平。'
@@ -405,7 +410,14 @@ def summary(choice):
         if group is not None:
             delta = Decimal(group)
             line += f" 本组及重叠敞口的已核持仓净浮{'亏' if delta < 0 else '盈'} {abs(delta):,.2f} 美元。"
-        line += ' ' + review['reason'] + ' ' + review['reconsider_when']
+        line += ' ' + review['reason']
+        gaps = {}
+        for asset, reason in (review.get('valuation_gaps') or {}).items():
+            if reason not in line:
+                gaps.setdefault(reason, []).append(asset)
+        for reason, assets in gaps.items():
+            line += ' ' + '、'.join(assets) + '仍需核实' + '（' + reason.rstrip('。') + '）' + '。'
+        line += ' ' + review['reconsider_when']
     spot = choice.get('spot_discipline', {})
     if spot.get('decision') == 'REDUCE':
         reductions = '、'.join(f'{qty} {asset}' for asset, qty in spot['reductions'].items())

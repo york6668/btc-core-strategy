@@ -14,6 +14,21 @@ from .binance_ledger import dec, num, symbol, export_window, merge_windows
 SCOPES = {'spot_trades', 'bot_trades', 'account_activity', 'stock_orders'}
 EXPORTS = {'spot_trades': '现货 - 交易历史', 'bot_trades': '交易机器人 - 交易历史', 'account_activity': '资金流水'}
 ZERO = Decimal(0)
+CASH_RESULTS = {
+    'Realized Profit and Loss',
+    'Fee',
+    'Funding Fee',
+    'Insurance Fund Refund',
+    'Cash Dividends',
+    'Simple Earn Flexible Interest',
+    'Simple Earn Locked Rewards',
+    'BFUSD Daily Reward',
+    'RWUSD - Distribution',
+    'RWUSD - Boost Reward Distribution',
+    'Strategy Trading Fee Rebate',
+    'Copy Portfolio - Profit Sharing',
+    'Copy Portfolio (Spot) - Profit Sharing with Leader',
+}
 
 
 def native_amount(raw):
@@ -139,6 +154,8 @@ def ingest(state, scope, item):
             raise ValueError('financial record outside original export window')
         if stock:
             key = row['order_id'] + '/' + str(row['sequence'])
+        elif scope == 'account_activity' and row.get('reference'):
+            key = fingerprint(encode([row['reference'], row['wallet'], row['asset'], row['operation']]))
         elif row.get('trade_id'):
             key = row['asset'] + '/' + row['unit'] + '/' + str(row['trade_id'])
         else:
@@ -202,6 +219,9 @@ def movements(finance):
         'Simple Earn Flexible Subscription',
         'Simple Earn Flexible Redemption',
         'Simple Earn Flexible - Futures Margin Swap',
+        'Simple Earn Locked Subscription',
+        'Simple Earn Locked Redemption',
+        'Inter-Wallet Transfer',
     }
     for r in rows:
         at, name, a, wallet = r['time'], r['operation'], r['asset'], r['wallet']
@@ -233,21 +253,11 @@ def movements(finance):
             'BFUSD Subscription',
             'RWUSD - Subscription',
             'RWUSD - Redemption',
+            'Multi-Asset Mode Auto Exchange',
         ):
             detail = r['note'] if name == 'Small Assets Exchange BNB' else ''
             exchanges[(at, wallet, name, detail)][a] += d
-        elif name in (
-            'Simple Earn Flexible Interest',
-            'RWUSD - Distribution',
-            'RWUSD - Boost Reward Distribution',
-            'BFUSD Daily Reward',
-            'Cash Dividends',
-            'Strategy Trading Fee Rebate',
-            'Funding Fee',
-            'Fee',
-            'Realized Profit and Loss',
-            'Copy Portfolio - Profit Sharing',
-        ):
+        elif name in CASH_RESULTS:
             add(a, at, d, {a: abs(d)}, name)
         elif name.startswith(('Copy Portfolio (UM) -', 'Copy Portfolio (Spot) -')):
             # Principal moves between the user's wallets and copy portfolio.
@@ -298,10 +308,12 @@ def movements(finance):
 
 
 def finance_status(state):
-    return {
-        s: {'records': len(v['records']), 'windows': v['windows'], 'as_of': v['as_of']}
-        for s, v in state.get('finance', {}).items()
-    }
+    result = {}
+    for scope, history in state.get('finance', {}).items():
+        times = [record['time'] for record in history['records'].values()]
+        result[scope] = {'records': len(times), 'windows': history['windows'], 'as_of': history['as_of'],
+                         'first_event_at': min(times, default=None), 'last_event_at': max(times, default=None)}
+    return result
 
 
 def products(ledger):
@@ -361,18 +373,7 @@ def inventory(terminal, events, start, end, rates):
     income = defaultdict(Decimal)
     realized_unknown = ZERO
     for at, q, terms, kind in ordered:
-        if kind in (
-            'Simple Earn Flexible Interest',
-            'RWUSD - Distribution',
-            'RWUSD - Boost Reward Distribution',
-            'BFUSD Daily Reward',
-            'Cash Dividends',
-            'Strategy Trading Fee Rebate',
-            'Funding Fee',
-            'Fee',
-            'Realized Profit and Loss',
-            'Copy Portfolio - Profit Sharing',
-        ):
+        if kind in CASH_RESULTS:
             income[kind] += q
         if q > 0:
             if terms is not None:
@@ -483,18 +484,7 @@ def account_income(ledger, end):
     totals = {}
     for r in ledger.get('finance', {}).get('account_activity', {}).get('records', {}).values():
         name = r['operation']
-        if name not in (
-            'Realized Profit and Loss',
-            'Fee',
-            'Funding Fee',
-            'Cash Dividends',
-            'Simple Earn Flexible Interest',
-            'BFUSD Daily Reward',
-            'RWUSD - Distribution',
-            'RWUSD - Boost Reward Distribution',
-            'Strategy Trading Fee Rebate',
-            'Copy Portfolio - Profit Sharing',
-        ) or utc(r['time']) > utc(end):
+        if name not in CASH_RESULTS or utc(r['time']) > utc(end):
             continue
         item = totals.setdefault(name, {'original': defaultdict(Decimal), 'known_usd': ZERO, 'unpriced': 0})
         d = Decimal(r['delta'])
@@ -594,6 +584,15 @@ def account(ledger, marks, connector=None, spot=None):
             )
         else:
             entry.update(book, start=start)
+            priced = Decimal(book['priced_cost_quantity'])
+            if priced:
+                entry['average_entry_price_usd'] = num(Decimal(book['open_cost_usd']) / priced)
+            if len(book['open_cost']) == 1 and Decimal(book['known_quantity']):
+                unit, amount = next(iter(book['open_cost'].items()))
+                entry['average_entry_cost_native'] = {
+                    'currency': unit,
+                    'price': num(Decimal(amount) / Decimal(book['known_quantity'])),
+                }
             realized += Decimal(book['realized_known_usd'])
         m = dollar_mark(a, marks)
         if m:

@@ -72,7 +72,7 @@
 
    对有效 TOPUP 主体，读取 policies[subject].baskets、inputs、prior_topup 与 account_view.planning_funds。用 Docker 账本里的 USDC、USDT 分别规划，eligible 是现货可用和已核同币活期份额；先安排各组定投。total_usd 和全账户 exposures 用于衡量风险。从同一版 planning_funds.cost_account 读取逐项成交成本、已核和待追溯数量、估值时点、已实现及未实现损益。网页盈亏只供对账。以真实可用现金核算支出和下期定投，QQQ 与 QQQM 的共同敞口使用 NASDAQ_100，执行按原组权重。存量浮亏和定投后价格改善均可提前复评。跨月承接已登记预算。选当轮的 WAIT、BUY、CANCEL 或 UNRESOLVED，提交 reason、risk、opportunity_cost、valid_until、conditions、account_effect 和 topup。
 
-   topup.watch={id,basket,amount,entry,cancel_when,valid_through}。价格和经济证据、整组与现金的比较、分币资金到期测算及原笔占用按固定方法 decision-design.md 的“整组低点补仓的投资判断”执行。每次有登记预案时提交 topup.size_review。用实际持仓比较等待、缩额及原额，说明哪项事实决定金额，并给能改变金额的可观察条件。即使本次等待，也在补仓正文保留与结论有关的已核损益、覆盖缺口及改判条件。条件、整组价值和同币资金都成立时，当轮给出处于预算内的实际组别、金额、币种及剩余。已建议占用及真实扣款从 Docker 回读。
+   topup.watch={id,basket,amount,entry,cancel_when,valid_through}。价格和经济证据、整组与现金的比较、分币资金到期测算及原笔占用按固定方法 decision-design.md 的“整组低点补仓的投资判断”执行。若决策时盘口已过期，可在同一轮用 trading.book_quote 重新取该成分卖一及数量。沿当前冻结的独立价值和真实盘口提交，不重新打开市场判断。每次有登记预案时提交 topup.size_review。用实际持仓比较等待、缩额及原额，说明哪项事实决定金额，并给能改变金额的可观察条件。即使本次等待，也在补仓正文保留与结论有关的已核损益、覆盖缺口及改判条件。条件、整组价值和同币资金都成立时，当轮给出处于预算内的实际组别、金额、币种及剩余。已建议占用及真实扣款从 Docker 回读。
 
    对冲作者独立读取 `trading.personal {"hedge_only":true}`。policy.account_view.holdings 提供子账户可读的币安主账户现货，position_observation 提供另一来源的合约仓位和核对时间。以 holdings 的同一底层资产合计和冻结行情判断保护价值。原生 BTC 与 BTC 理财合并后直接衡量，按 BTC 只列一次。产品行缺报价时仍评估每 BTC 的保护；其他底层资产使用同轮相关性或下跌敏感度证据。月度计划、预算、拟买金额和独立追加不进入对冲输入。主账户合约数量未知时按每 BTC 给条件方向。policy.position_confirmation 绑定币安合约的上次核对结果，报告写明该时点。已确认全平时，保护价值仍按现货和行情评估，原单的回补字段省略。
 

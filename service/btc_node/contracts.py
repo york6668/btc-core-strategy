@@ -157,7 +157,7 @@ MARKET_RESULT = {
                    'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
                    'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
-                   'For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,base,adverse,premise} in the public valuation, with estimated per-unit total values over the stated horizon and actual observed holding evidence. If no defensible estimate exists give holding_value_gap with the missing economic input. Use trading.book_quote before freezing fresh native offers. '
+                   'For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,base,adverse,premise} in the public valuation, with estimated per-unit total values over the stated horizon and actual observed holding evidence. If no defensible estimate exists give holding_value_gap with the missing economic input. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
                    'Use reference=null when a product comparison cannot be established. Spot decisions cite valuations covering their products. Propose substantive changes to named independent '

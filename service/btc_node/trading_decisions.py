@@ -1723,7 +1723,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     if kind == 'TOPUP':
         from . import trading_topup
         trading_topup.assess(database, policy, result, judgement, selected, binding(public),
-                             current_decision(database, subject), run['known_at'])
+                             current_decision(database, subject), run['known_at'], run_ref=run['ref'])
     if kind == 'POSITION':
         _position(database, judgement, applied_policy, policy, result, subject=subject, market_inputs=selected, at=run['known_at'])
         if subject != POSITION_SUBJECT and result.get('value_zone') is not None:
