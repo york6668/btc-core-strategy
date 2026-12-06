@@ -142,8 +142,8 @@ async function binanceCashDetail(tab, detail, fields) {
 async function binancePositions(tab) {
   const url=await tab.url(), page=tab.playwright;
   const address=new URL(url);
-  const inverse=/^\/zh-CN\/delivery\/[A-Z0-9]+USD(?:_\w+)?$/.test(address.pathname);
-  if (address.origin!=='https://www.binance.com' || (!inverse && !/^\/zh-CN\/futures\/[A-Z0-9_]+(?:USDT|USDC)(?:_\d+)?$/.test(address.pathname)))
+  const inverse=/^\/zh-CN\/delivery\/[A-Z0-9]+USD(?:_(?:PERP(?:ETUAL)?|(?:NEXT_)?QUARTER|\d+))?$/i.test(address.pathname);
+  if (address.origin!=='https://www.binance.com' || (!inverse && !/^\/zh-CN\/futures\/[A-Z0-9_]+(?:USDT|USDC)(?:_\d+)?$/i.test(address.pathname)))
     throw Error('需要对应产品的币安合约仓位页');
   const snapshot=await page.domSnapshot();
   const count=snapshot.match(/tab "仓位\s*\((\d+)\)" \[selected\]/);

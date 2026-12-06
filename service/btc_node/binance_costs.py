@@ -170,7 +170,13 @@ def ingest(state, scope, item):
     history['windows'] = merge_windows(history['windows'], start, end)
     history['as_of'] = max(item['as_of'], history.get('as_of', item['as_of']), key=utc)
     if not stock:
-        history.setdefault('archives', {})[item['file_digest']] = [start, end]
+        archives = history.setdefault('archives', {})
+        windows = archives.get(item['file_digest'], [])
+        if windows and isinstance(windows[0], str):
+            windows = [windows]
+        if [start, end] not in windows:
+            windows = sorted([*windows, [start, end]])
+        archives[item['file_digest']] = windows
 
 
 def movements(finance):

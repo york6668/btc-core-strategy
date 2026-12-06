@@ -352,7 +352,9 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
         other_outstanding = reserve_balances(funds, limits, earlier, earlier_paid)[unit]['outstanding']
         review = size_review(funds, basket, watch['amount'], terms, other_outstanding, at,
                              plan.get('size_review'), actual or Decimal(0), judgement.get('basket_comparison'))
-        judgement['size_review']=review
+        if choice == 'UNRESOLVED':
+            review['selected_amount'] = None
+        judgement['size_review'] = review
     if (choice == 'WAIT' and registered and watch == old_watch and plan.get('observation') and
             plan.get('basket_comparison') and cash[unit]['outside'] is not None and cash[unit]['outside'] >= 0):
         source = terms.get(watch['entry']['source'], {})
