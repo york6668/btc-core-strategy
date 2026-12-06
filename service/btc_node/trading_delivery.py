@@ -242,6 +242,12 @@ def _edition_correction(db, base, portfolio, market):
             if cash_change:
                 corrections.append(cash_change)
             old_size = old['result'].get('size_review') or {}
+            if (old_size.get('common_horizon') and old_size.get('horizon_days') and not old_size.get('valuation_gaps')
+                    and old_size.get('cash_rate_type') == 'MARGINAL' and old_size.get('cost_pct') is not None
+                    and old_size.get('cash_comparison_gap') and not review.get('cash_comparison_gap')
+                    and any(s.get('advantage_vs_cash') is not None and Decimal(s['amount']) > 0
+                            for s in review.get('scenarios', ()))):
+                corrections.append('上份实收的方案比较漏列了缩额和原额相对持币的金额差。本轮把现金与整组估值绑定到同一个冻结持有期，列出各档净差额。')
             if (old_size.get('cash_rate_type') == 'UPPER_BOUND' and old_size.get('cash_return_pct') is not None
                     and 'cash_return_upper_pct' in review):
                 corrections.append('上份实收把活期展示的最高年利率用于整笔补仓金额。该数只表示上限，本次按可赎本金所在档位重新比较持币收益。'

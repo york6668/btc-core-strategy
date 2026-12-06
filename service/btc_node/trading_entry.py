@@ -215,13 +215,39 @@ def value_supported(passage, amount, unit):
     return False
 
 
+def cash_holding_period(estimates, assumptions):
+    """Use one frozen investment period for the basket and the cash alternative."""
+    label, days = assumptions.get('horizon'), assumptions.get('horizon_days')
+    if days is not None and (type(days) is not int or days <= 0):
+        raise ValueError('give a positive calendar-day count for the cash comparison')
+    labels = {e.get('horizon') for e in estimates}
+    if len(labels) != 1 or None in labels:
+        return label, days
+    frozen = labels.pop()
+    recorded = {e['horizon_days'] for e in estimates if 'horizon_days' in e}
+    # Older frozen estimates can explicitly name the duration from their observed market close.
+    # Preserve this clock and reject a different cash accrual period.
+    if not recorded:
+        literal = re.fullmatch(r'(?:自|从)[^，。；,;\n]*起\s*([1-9]\d*)\s*(?:个自然日|天|日)(?:[，。；,;].*)?', frozen)
+        if literal:
+            recorded.add(int(literal[1]))
+    if label is not None and label != frozen:
+        raise Conflict('The basket already has a frozen holding period. Omit horizon to use it, or use its exact reference: ' + frozen)
+    if len(recorded) > 1 or recorded and days is not None and days not in recorded:
+        raise Conflict('the cash comparison must use the same calendar days as the frozen basket')
+    if recorded:
+        days = recorded.pop()
+    return frozen, days
+
+
 def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None):
     legs = raw.get('legs') if isinstance(raw, dict) else None
     if not isinstance(legs, dict) or legs.keys() != weights.keys():
         raise ValueError('compare every original-weight constituent with cash over the same holding period')
-    horizon = dec._text(raw.get('horizon'), 'common holding horizon for the basket and cash')
+    estimates = [valuations.get(legs[a].get('valuation'), {}).get('holding_estimate') or {} for a in weights]
+    period, days = cash_holding_period(estimates, raw)
+    horizon = dec._text(period, 'common holding horizon for the basket and cash')
     cash = number(raw.get('cash_return_pct'), 'cash total return over the common horizon')
-    days = raw.get('horizon_days')
     if type(days) is not int or days <= 0:
         raise ValueError('use the same investment period in days to evaluate retaining the settlement currency')
     from .trading_accounts import STABLECOINS, marginal_cash_yield

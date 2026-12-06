@@ -1281,6 +1281,11 @@ def _valuation(database, name, terms, condition_ids, evidence):
         item['holding_estimate'] = {'asset': estimate['asset'], 'currency': estimate['currency'], 'base': _amount_text(base),
                                     'adverse': _amount_text(adverse), 'horizon': _text(estimate.get('horizon'), 'estimate horizon'),
                                     'premise': _text(estimate.get('premise'), 'observed drivers and valuation assumptions')}
+        if 'horizon_days' in estimate:
+            days = estimate['horizon_days']
+            if type(days) is not int or days <= 0:
+                raise ValueError('freeze a positive calendar-day count for the investment period')
+            item['holding_estimate']['horizon_days'] = days
     if ('holding_case' in item and not item.get('holding_estimate') and not terms.get('holding_value_gap')):
         raise ValueError('provide the common-horizon unit valuation or state the actual missing economic input for '+name)
     if terms.get('holding_value_gap'):

@@ -224,6 +224,7 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
     base = adverse = Decimal(0)
     gaps = {}
     horizons = set()
+    basket_estimates = []
     times = {}
     for asset, weight in basket['weights'].items():
         value = next((v for v in terms.values() if (v.get('holding_estimate') or {}).get('asset') == asset),
@@ -246,6 +247,7 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
             gaps[asset] = '缺少可对齐币种的标时估值或卖一'
             continue
         horizons.add(estimate['horizon'])
+        basket_estimates.append(estimate)
         share = Decimal(str(weight)) / 100
         base += share * (Decimal(estimate['base']) / entry - 1)
         adverse += share * (Decimal(estimate['adverse']) / entry - 1)
@@ -253,8 +255,10 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
     net_before_cash = None
     if comparison:
         net_before_cash = (Decimal(comparison['net_advantage_pct']) + Decimal(comparison['cash_return_pct'])) / 100
-    elif comparable and cost is not None and assumptions.get('horizon') in horizons:
-        net_before_cash = base - cost / 100
+    elif comparable and cost is not None:
+        _, days = trading_entry.cash_holding_period(basket_estimates, assumptions)
+        if days is not None:
+            net_before_cash = base - cost / 100
     horizon = next(iter(horizons)) if comparable else None
     estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values() if v.get('holding_estimate')}
     existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}))
