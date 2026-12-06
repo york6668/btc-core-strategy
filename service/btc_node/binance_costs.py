@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 import re
@@ -11,8 +11,15 @@ from urllib.parse import parse_qs, urlsplit
 from .codec import Conflict, encode, fingerprint, stamp, utc
 from .binance_ledger import dec, num, symbol, export_window, merge_windows
 
-SCOPES = {'spot_trades', 'bot_trades', 'account_activity', 'stock_orders'}
-EXPORTS = {'spot_trades': '现货 - 交易历史', 'bot_trades': '交易机器人 - 交易历史', 'account_activity': '资金流水'}
+CONVERSIONS = {'convert_orders', 'recurring_orders'}
+EXPORTS = {
+    'spot_trades': '现货 - 交易历史',
+    'bot_trades': '交易机器人 - 交易历史',
+    'account_activity': '资金流水',
+    'convert_orders': '闪兑 - 订单历史',
+    'recurring_orders': '闪兑 - 定投历史',
+}
+SCOPES = {'stock_orders', 'recurring_history', *EXPORTS}
 ZERO = Decimal(0)
 CASH_RESULTS = {
     'Realized Profit and Loss',
@@ -81,6 +88,38 @@ def statement(raw, zone):
     }
 
 
+def conversion(raw, zone):
+    status = raw['status']
+    if status not in ('成功', 'Successful', 'SUCCESS'):
+        if status.casefold() in ('失败', '已取消', '未成交', '处理中', '进行中', '已过期', 'failed', 'failure',
+                                 'canceled', 'cancelled', 'expired', 'pending', 'processing', 'new'):
+            return None
+        raise ValueError('unrecognized conversion status')
+    spent, source = native_amount(raw['spent'])
+    received, target = native_amount(raw['received'])
+    created = stamp(datetime.fromisoformat(raw['created']).replace(tzinfo=zone))
+    at = stamp(datetime.fromisoformat(raw['settled']).replace(tzinfo=zone))
+    if min(spent, received) <= 0 or source == target or at < created:
+        raise ValueError('invalid settled conversion amounts or time')
+    result = {'time': at, 'created': created, 'from_asset': source, 'spent': num(spent),
+              'to_asset': target, 'received': num(received)}
+    if 'plan' in raw:
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', raw['plan']):
+            raise ValueError('missing native recurring plan identity')
+        result['plan'] = raw['plan']
+    return result
+
+
+def recurring_window(item):
+    days = {'最近7天': 7, '近30天': 30, '近90天': 90}[item['period']]
+    if not (item.get('all_pages') and item.get('all_wallets') and item.get('all_assets')):
+        raise ValueError('read all recurring order pages, wallets and assets')
+    zone = timezone(timedelta(minutes=int(item['display_offset_minutes'])))
+    end = utc(item['as_of'])
+    midnight = end.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    return stamp(midnight - timedelta(days=days - 1)), stamp(end), zone
+
+
 def stock_window(item):
     query = parse_qs(urlsplit(item['url']).query)
     start = datetime.fromtimestamp(int(query['startTime'][0]) / 1000, timezone.utc)
@@ -134,24 +173,35 @@ def stock_fills(row, zone):
 def ingest(state, scope, item):
     path = urlsplit(item['url'])
     stock = scope == 'stock_orders'
-    expected = '/zh-CN/my/orders/stocks/orderhistory' if stock else '/zh-CN/my/download-center'
+    recurring_page = scope == 'recurring_history'
+    expected = {'stock_orders': '/zh-CN/my/orders/stocks/orderhistory',
+                'recurring_history': '/zh-CN/my/orders/convert/recurringorder'}.get(scope, '/zh-CN/my/download-center')
     if path.scheme != 'https' or path.netloc != 'www.binance.com' or path.path != expected:
         raise ValueError('use the original main-account history for this product')
     if stock:
         start, end, zone = stock_window(item)
         rows = (fill for order in item['rows'] for fill in stock_fills(order, zone))
+    elif recurring_page:
+        start, end, zone = recurring_window(item)
+        scope = 'recurring_orders'
+        rows = (conversion(row, zone) for row in item['rows'])
     else:
         start, end, zone = export_window(item)
         if item['kind'] != EXPORTS[scope] or not re.fullmatch('[0-9a-f]{64}', item['file_digest']):
             raise ValueError('bind the authenticated download row and its original archive')
-        parse = statement if scope == 'account_activity' else execution
+        parse = conversion if scope in CONVERSIONS else statement if scope == 'account_activity' else execution
         rows = (parse(row, zone) for row in item['rows'])
     history = state.setdefault('finance', {}).setdefault(scope, {'records': {}, 'windows': []})
     records = history['records']
+    if scope == 'recurring_orders':
+        rows = sorted((r for r in rows if r is not None), key=encode)
     counts = Counter()
     for row in rows:
-        if utc(row['time']) < utc(start) or utc(row['time']) > utc(end):
-            raise ValueError('financial record outside original export window')
+        if row is None:  # Pending and cancelled orders have no cash or inventory effect.
+            continue
+        original_date = utc(row.get('created', row['time']))
+        if not utc(start) <= original_date <= utc(end) or utc(row['time']) > utc(item['as_of']):
+            raise ValueError('financial record outside original observation or export window')
         if stock:
             key = row['order_id'] + '/' + str(row['sequence'])
         elif scope == 'account_activity' and row.get('reference'):
@@ -161,7 +211,8 @@ def ingest(state, scope, item):
         else:
             # Several native exports omit trade IDs. Preserve multiplicity within
             # each complete second and merge overlapping exports by occurrence.
-            digest = fingerprint(encode(row))
+            identity = [row['plan'], row['created'], row['from_asset'], row['to_asset']] if 'plan' in row else row
+            digest = fingerprint(encode(identity))
             counts[digest] += 1
             key = digest + '/' + str(counts[digest])
         if key in records and records[key] != row:
@@ -169,7 +220,7 @@ def ingest(state, scope, item):
         records[key] = row
     history['windows'] = merge_windows(history['windows'], start, end)
     history['as_of'] = max(item['as_of'], history.get('as_of', item['as_of']), key=utc)
-    if not stock:
+    if not stock and not recurring_page:
         archives = history.setdefault('archives', {})
         windows = archives.get(item['file_digest'], [])
         if windows and isinstance(windows[0], str):
@@ -177,6 +228,26 @@ def ingest(state, scope, item):
         if [start, end] not in windows:
             windows = sorted([*windows, [start, end]])
         archives[item['file_digest']] = windows
+
+
+def matched_conversion_postings(rows, native):
+    # Match signed original quantities in time order. Equal-sized recurring
+    # orders may repeat close together, and a single statement leg is used once.
+    posted = defaultdict(list)
+    for key, row in rows.items():
+        if row['operation'] == 'Binance Convert':
+            posted[(row['asset'], Decimal(row['delta']))].append((utc(row['time']), key))
+    matched = set()
+    tolerance = timedelta(seconds=2)
+    for leg, times in native.items():
+        candidates = deque(sorted(times))
+        for at, key in sorted(posted[leg]):
+            while candidates and candidates[0] < at - tolerance:
+                candidates.popleft()
+            if candidates and candidates[0] <= at + tolerance:
+                matched.add(key)
+                candidates.popleft()
+    return matched
 
 
 def movements(finance):
@@ -216,9 +287,23 @@ def movements(finance):
     for scope in ('spot_trades', 'bot_trades', 'stock_orders'):
         for r in finance.get(scope, {}).get('records', {}).values():
             fill(r, scope)
+    # A Convert statement can post the two legs a second apart, or post
+    # two recurring purchases in the same second. Match original signed
+    # amounts individually before grouping any remaining statement legs.
+    conversion_legs = defaultdict(list)
+    for scope in sorted(CONVERSIONS):
+        for r in finance.get(scope, {}).get('records', {}).values():
+            at = r['time']
+            debit, credit = Decimal(r['spent']), Decimal(r['received'])
+            src, dst = r['from_asset'], r['to_asset']
+            add(src, at, -debit, {dst: credit}, 'Binance Convert')
+            add(dst, at, credit, {src: debit}, 'Binance Convert')
+            for asset, delta in ((src, -debit), (dst, credit)):
+                conversion_legs[(asset, delta)].append(utc(at))
     counterpart = defaultdict(lambda: ZERO)
     exchanges = defaultdict(lambda: defaultdict(lambda: ZERO))
-    rows = finance.get('account_activity', {}).get('records', {}).values()
+    rows = finance.get('account_activity', {}).get('records', {})
+    converted = matched_conversion_postings(rows, conversion_legs)
     ignored = {
         'Equity Order Fund Collection',
         'Equity Order Cancel - Unlock Quote',
@@ -229,7 +314,9 @@ def movements(finance):
         'Simple Earn Locked Redemption',
         'Inter-Wallet Transfer',
     }
-    for r in rows:
+    for key, r in rows.items():
+        if key in converted:
+            continue
         at, name, a, wallet = r['time'], r['operation'], r['asset'], r['wallet']
         d = Decimal(r['delta'])
         if (
@@ -262,7 +349,10 @@ def movements(finance):
             'Multi-Asset Mode Auto Exchange',
         ):
             detail = r['note'] if name == 'Small Assets Exchange BNB' else ''
-            exchanges[(at, wallet, name, detail)][a] += d
+            # A Convert can move principal from Funding to Spot before execution.
+            # These equal signed postings cancel at main-account level.
+            group_wallet = '' if name == 'Binance Convert' else wallet
+            exchanges[(at, group_wallet, name, detail)][a] += d
         elif name in CASH_RESULTS:
             add(a, at, d, {a: abs(d)}, name)
         elif name.startswith(('Copy Portfolio (UM) -', 'Copy Portfolio (Spot) -')):

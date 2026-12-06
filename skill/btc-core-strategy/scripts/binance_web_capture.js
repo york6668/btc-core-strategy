@@ -196,8 +196,46 @@ async function binanceExport(tab, kind, period, requested, product) {
   throw Error('这个日期区间的原始导出尚未完成');
 }
 
+async function binanceRecurringOrders(tab) {
+  const page = tab.playwright, url = await tab.url();
+  if (url !== 'https://www.binance.com/zh-CN/my/orders/convert/recurringorder')
+    throw Error('需要主账户闪兑的定投历史');
+  const snapshot = await page.domSnapshot();
+  const period = snapshot.match(/generic: (最近7天|近30天|近90天)/)?.[1];
+  const filters = await page.getByRole('combobox').allTextContents({timeoutMs:3000});
+  if (!period || !filters.some(t=>/钱包\s*所有/.test(t)) ||
+      (await page.getByRole('combobox',{name:'币种'}).innerText({timeoutMs:3000})).trim() !== '币种')
+    throw Error('请选择完整时间窗口、所有钱包与所有币种');
+  const header = await page.getByRole('columnheader').allTextContents({timeoutMs:3000});
+  const columns = ['创建时间','卖出','买入','结算日期','计划 ID','状态'].map(name=>header.indexOf(name));
+  if (columns.some(i=>i<0)) throw Error('需要定投成交日期、状态、实际两腿和计划标识');
+  const pageOne = page.locator('.bn-pagination-item').filter({hasText:/^1$/});
+  if (await pageOne.count()) await pageOne.click();
+  const rows = [], seen = new Set();
+  for (let i=1;;i++) {
+    const active = page.locator('.bn-pagination-item.active');
+    if (await active.count()) await active.filter({hasText:new RegExp('^'+i+'$')}).waitFor({state:'visible'});
+    const batch = await page.evaluate(index=>Array.from(document.querySelectorAll('table tbody tr'))
+      .map(tr=>Array.from(tr.querySelectorAll('td'),c=>c.innerText.trim()))
+      .map(row=>index.map(j=>row[j])).filter(row=>/^\d{4}-\d\d-\d\d /.test(row[0])),columns);
+    if (!batch.length && !/暂无(数据|记录)|无记录/.test(await page.domSnapshot()))
+      throw Error('无法确认定投历史是否加载完成');
+    const signature=JSON.stringify(batch);
+    if (seen.has(signature)) throw Error('定投分页未返回新记录');
+    seen.add(signature);
+    for (const [created,spent,received,settled,plan,status] of batch)
+      rows.push({created,spent,received,settled,plan,status});
+    const next=page.locator('.bn-pagination-next:not(.disabled)');
+    if (!await next.count()) break;
+    await next.click();
+  }
+  return {url,period,all_pages:true,all_wallets:true,all_assets:true,
+          display_offset_minutes:-new Date().getTimezoneOffset(),as_of:new Date().toISOString(),rows};
+}
+
 async function binanceFinanceExport(tab, scope, period, requested) {
-  const kinds = {spot_trades: '现货 - 交易历史', bot_trades: '交易机器人 - 交易历史', account_activity: '资金流水'};
+  const kinds = {spot_trades: '现货 - 交易历史', bot_trades: '交易机器人 - 交易历史', account_activity: '资金流水',
+                 convert_orders: '闪兑 - 订单历史', recurring_orders: '闪兑 - 定投历史'};
   const url = await tab.url();
   if (url !== 'https://www.binance.com/zh-CN/my/download-center' || !kinds[scope])
     throw Error('请核对主账户下载中心和导出类型');

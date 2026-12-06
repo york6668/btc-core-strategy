@@ -113,10 +113,12 @@ def order_rows(stream, account):
 FINANCE_FILES = {
     'spot_trades': ('现货 - 交易历史', ('现货交易历史', 'SpotTradeHistory')),
     'bot_trades': ('交易机器人 - 交易历史', ('交易机器人交易历史', 'TradingBotsTradeHistory')),
+    'convert_orders': ('闪兑 - 订单历史', ('闪兑订单历史', 'ConvertOrderHistory')),
+    'recurring_orders': ('闪兑 - 定投历史', ('闪兑定投历史', 'ConvertRecurring')),
     'account_activity': ('资金流水', ('交易流水', '资金流水', 'TransactionHistory', 'CapitalFlow')),
 }
 BROWSER_SCOPES = {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download',
-                  'stock_orders', *FINANCE_FILES}
+                  'stock_orders', 'recurring_history', *FINANCE_FILES}
 
 
 def finance_file(path, scope, meta, owner):
@@ -133,8 +135,20 @@ def finance_file(path, scope, meta, owner):
         '时间', '交易对', '方向', '价格', '已执行', '金额', '手续费'}
     def read(stream):
         reader = csv.DictReader(io.TextIOWrapper(stream, encoding='utf-8-sig', newline=''))
+        if scope == 'recurring_orders':
+            # The native CSV calls both adjacent columns 到 (quantity, currency).
+            headers = list(reader.fieldnames or ())
+            at = headers.index('到')
+            if headers[at:at + 2] != ['到', '到'] or headers.count('到') != 2:
+                raise ValueError('cannot identify the original received quantity and currency')
+            headers[at:at + 2] = ['到账数量', '到账币种']
+            reader.fieldnames = headers
         names = set(reader.fieldnames or ())
-        if not columns <= names or (scope == 'account_activity' and not names.intersection(uid_names)):
+        required = {
+            'convert_orders': {'时间', '卖出', '买入', '更新日期', '状态'},
+            'recurring_orders': {'创建时间', '付款明细', '从', '到账数量', '到账币种', '结算日期', '计划 ID', '状态'},
+        }.get(scope, columns)
+        if not required <= names or (scope == 'account_activity' and not names.intersection(uid_names)):
             raise ValueError('unrecognized main-account financial history columns')
         for row in reader:
             if no_data(row):
@@ -142,7 +156,15 @@ def finance_file(path, scope, meta, owner):
             uid = next((row[k] for k in uid_names if row.get(k)), None)
             if scope == 'account_activity' and uid is None or uid is not None and account_id(uid) != owner:
                 raise ValueError('select the verified main account in this financial export')
-            yield {k: v for k, v in row.items() if k is not None and k not in uid_names}
+            if scope == 'convert_orders':
+                yield {'created': row['时间'], 'spent': row['卖出'], 'received': row['买入'],
+                       'settled': row['更新日期'], 'status': row['状态']}
+            elif scope == 'recurring_orders':
+                yield {'created': row['创建时间'], 'spent': row['付款明细'] + ' ' + row['从'],
+                       'received': row['到账数量'] + ' ' + row['到账币种'], 'plan': row['计划 ID'],
+                       'settled': row['结算日期'], 'status': row['状态']}
+            else:
+                yield {k: v for k, v in row.items() if k is not None and k not in uid_names}
     rows = export_rows(path, read)
     with path.open('rb') as original:
         hasher = hashlib.sha256()
