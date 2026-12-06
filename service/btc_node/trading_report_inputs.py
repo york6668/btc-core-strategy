@@ -207,28 +207,45 @@ def add_spot_decision(portfolio, public_sections, order, terms, allocation):
     allocation['spot'] = (action + ' ' + reason).rstrip()
 
 
-def intraday_presentation(document, base, notices, market, other_subjects):
+def intraday_presentation(db, document, base, notices, market, other_subjects):
     """Carry the actual displayed choices forward and feature the decisions affected by this update."""
     from .trading_report import intraday_leads, lead_excerpts, sentences
     document['change_leads'] = intraday_leads(document, notices)
     affected = {n['change']['path'] for n in notices}
-    protected = affected | {lead['path'] for lead in lead_excerpts(document.get('presentation', {}))}
-    protected.update(document['pending_review'])
-    protected.update('allocation.' + subject for subject in other_subjects)
-    cuts = {}
+    pending = set(document['pending_review']) | {'allocation.' + subject for subject in other_subjects}
     modules = document['modules']
     terms = document['allocation_terms']
     previous_terms = base.get('allocation_terms', {})
+    steady_monthly = {s for s, current in terms.items() if current.get('kind') == 'MONTHLY' and
+                      current.get('decision') == 'CONTINUE' and current.get('planned_date') and
+                      current.get('amount') == current.get('budget') and
+                      all(previous_terms.get(s, {}).get(k) == current.get(k)
+                          for k in ('decision', 'amount', 'planned_date', 'currency'))}
+    leads = lead_excerpts(document.get('presentation', {}))
+    kept = []
+    for lead in leads:
+        path = lead['path']
+        subject = path.removeprefix('allocation.')
+        if (path not in affected | pending and subject in steady_monthly and
+                sentences(modules['allocation'][subject])[:1] == [lead['quote']]):
+            continue
+        kept.append(lead)
+    if kept != leads:
+        document['presentation'] = {k: v for k, v in document.get('presentation', {}).items()
+                                    if k not in ('lead', 'additional_lead')}
+        if kept:
+            document['presentation']['lead'] = kept[0]
+            document['presentation']['additional_lead'] = kept[1:]
+    protected = affected | pending | {lead['path'] for lead in kept}
+    cuts = {}
     for subject, current in terms.items():
         path = 'allocation.' + subject
         if path in protected or current.get('unavailable'):
             continue
-        if current.get('kind') == 'MONTHLY' and current.get('planned_date') and current.get('amount') == current.get('budget'):
-            prior = previous_terms.get(subject, {})
-            if all(prior.get(k) == current.get(k) for k in ('decision', 'amount', 'planned_date', 'currency')):
-                parts = sentences(modules['allocation'][subject])
-                if len(parts) > 1:
-                    cuts[path] = parts[:1]
+        if subject in steady_monthly:
+            parts = sentences(modules['allocation'][subject])
+            if len(parts) > 1:
+                cuts[path] = parts[:1]
         if current.get('kind') == 'SPOT' and current.get('decision') == 'HOLD' and previous_terms.get(subject, {}).get('decision') == 'HOLD':
             cuts[path] = sentences(modules['allocation'][subject])[:1]
     findings = market['payload']['result'].get('findings', {})
@@ -240,17 +257,23 @@ def intraday_presentation(document, base, notices, market, other_subjects):
     risks = findings.get('risks', [])
     if changed_markets and risks and 'risks.conditions' not in protected:
         sources = {'primary', *('assessment/' + k for k in changed_markets), *('valuation/' + k for k in changed_markets)}
+        from .entities import Entities
+        previous = base.get('public_market')
+        former = Entities(db).get(previous['kind'], previous['object_id'], version=previous['version']) if previous else None
         prior_risks = base['modules'].get('risks', {}).get('conditions', '')
+        if former and binding(former) == previous:
+            prior_risks = former['payload']['result'].get('invalidation', prior_risks)
         selected = []
         for risk in risks:
             passage = risk['condition'] + ' ' + risk['consequence']
             if risk['source'] in sources or passage not in prior_risks:
                 selected.append(passage)
+                sources.discard(risk['source'])
         if 0 < len(selected) < len(risks):
             cuts['risks.conditions'] = selected
     # A public-only update carries each current personal action in its own item.
     # The full joint explanation remains with the portfolio source and in the daily edition.
-    if affected and all(not p.startswith('allocation.') for p in protected) and document.get('portfolio_conclusion'):
+    if affected and all(not p.startswith('allocation.') for p in affected | pending) and document.get('portfolio_conclusion'):
         topup = next((s for s, t in terms.items() if t.get('kind') == 'TOPUP' and not t.get('unavailable')), None)
         if topup:
             source = modules['allocation'][topup]

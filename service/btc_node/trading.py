@@ -880,11 +880,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             if recommended > eligible or eligible - recommended >= Decimal('0.01'):
                 raise Conflict('allocate the actual currency shortfall across the scheduled baskets')
     trading_decisions.check_joint_reason(conclusion, records, scenarios=trading_portfolio.scenario_effects(assessed))
-    for record in records.values():
-        sizing = record['payload']['result'].get('size_review')
-        if sizing:
-            from .trading_topup import check_cash_claim
-            check_cash_claim(conclusion, sizing, joint=True)
+    from .trading_topup import check_joint_sizing
+    check_joint_sizing(db, conclusion, records, prior_refs)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()
     if affected:
@@ -1645,7 +1642,11 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         document['decision_display'] = True
         document['omit_budget_balance'] = base.get('omit_budget_balance', False)
     if support is None and portfolio and portfolio['payload'].get('conclusion'):
-        headline = {'source': reference(portfolio), 'text': portfolio['payload']['conclusion'], 'placement': 'lead'}
+        from .trading_topup import joint_sizing_text
+        plan = portfolio['payload']
+        prior_refs = {s: item.get('previous') for s, item in plan.get('member_reviews', {}).items()}
+        headline = {'source': reference(portfolio), 'placement': 'lead',
+                    'text': joint_sizing_text(db, plan['conclusion'], records, prior_refs)}
         document['portfolio_conclusion'] = headline
         body = trading_report.render(document)
     measured = (set(base.get('account_assessed_members', ())) if support else
@@ -1926,7 +1927,7 @@ def feedback(db, run, release, action, params):
             if base and not daily_update and changed_notices:
                 from .trading_report_inputs import intraday_presentation
                 other_subjects = {open_notices[k]['subject'] for k in obligations if k in open_notices and not open_notices[k].get('change')}
-                intraday_presentation(document, base, changed_notices, frozen_market(db, run), other_subjects)
+                intraday_presentation(db, document, base, changed_notices, frozen_market(db, run), other_subjects)
                 body = trading_report.render(document)
             for notice in changed_notices:
                 if notice['change']['impact'] == 'PLAN_READY':

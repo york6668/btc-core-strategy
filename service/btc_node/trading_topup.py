@@ -375,6 +375,58 @@ def check_cash_claim(text, review, *, joint=False):
                         raise Conflict('the stated return versus cash contradicts the calculated amount comparison')
 
 
+def joint_sizing_text(db, conclusion, records, prior_refs):
+    """Keep decision-bearing sentences when a funded basket loses to cash at both sizes."""
+    from .entities import Entities
+    monthly = [row['payload'] for row in records.values() if row['payload']['policy']['kind'] == 'MONTHLY']
+    if any(m['result']['decision'] != 'CONTINUE' or m['result'].get('amount') != m['policy'].get('budget')
+           or m['result'].get('account_constraint') for m in monthly):
+        return conclusion
+    for subject, row in records.items():
+        choice = row['payload']['result']
+        review = choice.get('size_review')
+        if not review or choice['decision'] != 'WAIT' or review.get('decisive_factor') not in (None, 'NET_RETURN'):
+            continue
+        order = review.get('cash_order') or cash_order(review['scenarios'])
+        if set(order.values()) != {'BEHIND'} or not all(path == [] for path in funding_paths(review)):
+            continue
+        original = sentences(conclusion)
+        kept = []
+        for line in original:
+            currencies = 'USDC' in line.upper() and 'USDT' in line.upper()
+            conversion = re.search(r'(?<![\d.])1\s*[:：∶]\s*1(?![\d.])|一比一|按面[额值]|等值合[计并]', line)
+            alternatives = ('分别' in line and len(order) > 1 and re.search(r'补仓|补\s*\d|整组|提前投入', line)
+                            and re.search(r'收益|净补偿|差额', line) and
+                            all(re.search(r'(?<![\d.])' + re.escape(a) + r'(?![\d.])', line) for a in order))
+            refreshed = re.fullmatch(r'(?:主账户|钱包|现货账户|账户)(?:现货|余额|资产)?\s*'
+                                     r'(?:[\d/:\-\s]+(?:JST|UTC))?\s*(?:已同步|已核对|已核实)[。.]?', line, re.I)
+            if not ((currencies and conversion) or alternatives or refreshed):
+                kept.append(line)
+        if kept == original:
+            continue
+        prior = prior_refs.get(subject)
+        if prior:
+            former = Entities(db).get(prior['kind'], prior['object_id'], version=prior['version'])
+            old = (former or {}).get('payload', {}).get('result', {}).get('size_review')
+            if old and decisions.binding(former) == prior and any(path != [] for path in funding_paths(old)):
+                continue
+        if not any(re.search(r'等|补\s*0|暂缓', line) for line in kept):
+            kept.insert(0, summary(choice))
+        conclusion = ' '.join(kept)
+    return conclusion
+
+
+def check_joint_sizing(db, conclusion, records, prior_refs):
+    for row in records.values():
+        review = row['payload']['result'].get('size_review')
+        if review:
+            check_cash_claim(conclusion, review, joint=True)
+    if joint_sizing_text(db, conclusion, records, prior_refs) != conclusion:
+        raise Conflict('the monthly choices and all compared sizes are funded. Give the joint action and the '
+                       'decisive net return versus cash. Keep the routine stablecoin conversion and each '
+                       'alternative dollar result in the bound account and sizing assessment')
+
+
 def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen, comparison=None, settled=Decimal(0),
                 *, quote_amount=None):
     if not isinstance(authored, dict):
