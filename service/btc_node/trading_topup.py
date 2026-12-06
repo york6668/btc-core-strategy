@@ -118,6 +118,25 @@ def cash_forecast(funds, unit, outstanding, amount, at):
     return rows
 
 
+def held_group_downside(group, estimates, horizon, fx):
+    total = Decimal(0)
+    gaps = []
+    for asset, row in group.items():
+        amount = row.get('quantity')
+        if amount is not None and Decimal(amount) == 0:
+            continue
+        estimate = estimates.get(asset, {})
+        unit = estimate.get('currency')
+        rate = '1' if unit == 'USD' else (fx.get(unit) or {}).get('price_usd')
+        priced = Decimal(row.get('priced_cost_quantity', '0'))
+        if (not horizon or amount is None or Decimal(amount) != priced or row.get('open_cost_usd') is None
+                or estimate.get('horizon') != horizon or not rate):
+            gaps.append(asset)
+            continue
+        total += priced * Decimal(estimate['adverse']) * Decimal(rate) - Decimal(row['open_cost_usd'])
+    return (None if gaps else total), gaps
+
+
 def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen, comparison=None):
     from .trading_accounts import COMMON_EXPOSURES
     if not isinstance(authored, dict):
@@ -141,6 +160,15 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
         if pair:
             unvalued.setdefault(pair, []).append(asset)
     pnls = [Decimal(item['known_unrealized_usd']) for item in group.values() if 'known_unrealized_usd' in item]
+    group_pnl = sum(pnls) if pnls else None
+    account_pnl = account.get('known_unrealized_usd')
+    loss_effect = authored.get('loss_effect')
+    if loss_effect is not None:
+        loss_effect = decisions._text(loss_effect, 'effect of measured losses on the selected amount')
+    elif any(x is not None and Decimal(x) < 0 for x in (account_pnl, group_pnl)):
+        if not re.search(r'浮亏|亏损|账面亏|未实现损失|unrealized loss|unrealised loss', reason, re.I):
+            raise ValueError('topup.size_review.loss_effect: explain how the observed loss affected size, or why another fact determined it')
+        loss_effect = reason
     unknown = [asset for asset, item in group.items() if item.get('quantity') is None or item.get('gap') or
                (Decimal(item['quantity']) and (item.get('known_unrealized_usd') is None or
                 Decimal(item.get('priced_cost_quantity', '0')) < Decimal(item['quantity'])))]
@@ -192,19 +220,26 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
         advantage = Decimal(comparison['net_advantage_pct']) / 100
     elif comparable and cash_return is not None and cost is not None and assumptions.get('horizon') in horizons:
         advantage = base - (cash_return + cost) / 100
+    horizon = next(iter(horizons)) if comparable else None
+    estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values() if v.get('holding_estimate')}
+    existing_downside, held_gaps = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}))
     scenarios = []
     for amount in (Decimal(0), reduced, full):
         added = {a: decisions._amount_text(amount * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
         stress = None if not comparable or not settlement else amount * adverse * Decimal(settlement)
+        additional_loss = Decimal(0) if not amount else stress
+        combined = existing_downside + additional_loss if existing_downside is not None and additional_loss is not None else None
         scenarios.append({
             'amount': decisions._amount_text(amount), 'added_exposure': added,
+            'group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None else None,
             'adverse_change_usd': '0' if not amount else None if stress is None else decisions._amount_text(stress),
             'advantage_vs_cash': '0' if not amount else None if advantage is None else decisions._amount_text(amount * advantage),
             'after_contributions': cash_forecast(funds, currency, outstanding, amount, at)})
     return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
-            'group_known_unrealized_usd': decisions._amount_text(sum(pnls)) if pnls else None,
+            'group_known_unrealized_usd': decisions._amount_text(group_pnl) if group_pnl is not None else None,
+            'loss_effect': loss_effect, 'existing_group_stress_gaps': held_gaps,
             'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'missing_account_marks': unvalued, 'marks_as_of': times,
-            'common_horizon': next(iter(horizons)) if comparable else None, 'horizon_days': days,
+            'common_horizon': horizon, 'horizon_days': days,
             'cash_return_pct': str(cash_return) if cash_return is not None else None,
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis'),
             'cash_comparison_gap': None if advantage is not None else '需对齐各成分持有价值、持币收益与费用的同一期限',
@@ -419,6 +454,9 @@ def summary(choice):
         if group is not None:
             delta = Decimal(group)
             line += f" 本组及重叠敞口的已核持仓净浮{'亏' if delta < 0 else '盈'} {abs(delta):,.2f} 美元。"
+        impact = review.get('loss_effect')
+        if impact and impact != review['reason']:
+            line += ' ' + impact
         line += ' ' + review['reason']
         gaps = {}
         for asset, reason in (review.get('valuation_gaps') or {}).items():
