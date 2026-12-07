@@ -1,0 +1,959 @@
+"""Replay original main-account executions and cash activity at their observed quantities."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict, deque
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal
+from itertools import chain
+import re
+from urllib.parse import parse_qs, urlsplit
+
+from .codec import Conflict, encode, fingerprint, stamp, utc
+from .binance_ledger import dec, num, symbol, export_window, merge_windows
+
+CONVERSIONS = {'convert_orders', 'recurring_orders'}
+EXPORTS = {
+    'spot_trades': '现货 - 交易历史',
+    'bot_trades': '交易机器人 - 交易历史',
+    'account_activity': '资金流水',
+    'convert_orders': '闪兑 - 订单历史',
+    'recurring_orders': '闪兑 - 定投历史',
+    'earn_reward_export': '理财 - 赚币',
+    'rwusd_redemptions': '理财 - 赚币',
+}
+SCOPES = {'stock_orders', 'recurring_history', 'earn_rewards', *EXPORTS}
+ZERO = Decimal(0)
+REALTIME_REWARD = 'Simple Earn Real-Time APR'
+TIER_REWARD = 'Simple Earn Flexible Interest'
+CONTRACT_RESULTS = {'Realized Profit and Loss', 'Fee', 'Funding Fee', 'Insurance Fund Refund'}
+CASH_RESULTS = {
+    *CONTRACT_RESULTS,
+    'Cash Dividends',
+    REALTIME_REWARD, TIER_REWARD,
+    'Simple Earn Locked Rewards',
+    'BFUSD Daily Reward',
+    'RWUSD - Distribution',
+    'RWUSD - Boost Reward Distribution',
+    'Strategy Trading Fee Rebate',
+    'Copy Portfolio - Profit Sharing',
+    'Copy Portfolio (Spot) - Profit Sharing with Leader',
+}
+
+
+def native_amount(raw):
+    match = re.fullmatch(r'([+-]?[\d,.]+)\s*([A-Za-z0-9_.-]+)', raw.strip())
+    if not match:
+        raise ValueError('expected an original amount with its settlement asset')
+    return dec(match[1], signed=True), symbol(match[2])
+
+
+def execution(raw, zone):
+    quantity, asset = native_amount(raw['已执行'])
+    amount, unit = native_amount(raw['金额'])
+    fee, fee_asset = native_amount(raw['手续费'])
+    price = dec(raw['价格'])
+    if (
+        asset + unit != raw['交易对']
+        or raw['方向'] not in ('BUY', 'SELL')
+        or min(quantity, amount, price) <= 0
+        or abs(quantity * price - amount)
+        > max(Decimal('0.00000001'), Decimal(1).scaleb(amount.as_tuple().exponent))
+    ):
+        raise ValueError('the original execution size, instruments and price do not reconcile')
+    return {
+        'time': stamp(datetime.fromisoformat(raw['时间']).replace(tzinfo=zone)),
+        'asset': asset,
+        'unit': unit,
+        'side': raw['方向'],
+        'price': num(price),
+        'quantity': num(quantity),
+        'amount': num(amount),
+        'fee': num(fee),
+        'fee_asset': fee_asset,
+        'order_id': raw.get('订单编号'),
+        'trade_id': raw.get('交易 ID'),
+        **(
+            {'conversion': [raw.get('AOR 兑换交易对'), raw.get('AOR 兑换率')]} if raw.get('AOR 兑换交易对') else {}
+        ),
+    }
+
+
+def statement(raw, zone):
+    return {
+        'time': stamp(datetime.fromisoformat(raw['时间']).replace(tzinfo=zone)),
+        'wallet': raw['账户'],
+        'operation': raw['操作'],
+        'asset': symbol(raw['币种']),
+        'delta': num(dec(raw['变更'], signed=True)),
+        'note': raw.get('备注') or '',
+        'reference': raw.get('交易 ID'),
+    }
+
+
+def rwusd_redemption(raw, zone):
+    if raw['状态'].casefold() not in ('success', 'successful', '成功'):
+        if raw['状态'].casefold() in ('pending', 'processing', 'canceled', 'cancelled', 'failed', '处理中', '已取消', '失败'):
+            return None
+        raise ValueError('unrecognized RWUSD redemption status')
+    gross, product = native_amount(raw['赎回金额'])
+    net, unit = native_amount(raw['已收到'])
+    fee, fee_unit = native_amount(raw['手续费'])
+    if (product != 'RWUSD' or unit != 'USDC' or fee_unit != unit
+            or net <= 0 or fee < 0 or gross != net + fee):
+        raise ValueError('redemption principal, actual proceeds and fee do not reconcile')
+    at = stamp(datetime.fromisoformat(raw['赎回日期']).replace(tzinfo=zone))
+    arrival = stamp(datetime.fromisoformat(raw['预计到达日期']).replace(tzinfo=zone))
+    if utc(arrival) < utc(at):
+        raise ValueError('redemption arrival precedes request')
+    return {'time': at, 'expected_arrival': arrival, 'gross': num(gross), 'received': num(net), 'fee': num(fee)}
+
+
+def conversion(raw, zone):
+    status = raw['status']
+    if status not in ('成功', 'Successful', 'SUCCESS'):
+        if status.casefold() in ('失败', '已取消', '未成交', '处理中', '进行中', '已过期', 'failed', 'failure',
+                                 'canceled', 'cancelled', 'expired', 'pending', 'processing', 'new'):
+            return None
+        raise ValueError('unrecognized conversion status')
+    spent, source = native_amount(raw['spent'])
+    received, target = native_amount(raw['received'])
+    created = stamp(datetime.fromisoformat(raw['created']).replace(tzinfo=zone))
+    at = stamp(datetime.fromisoformat(raw['settled']).replace(tzinfo=zone))
+    if min(spent, received) <= 0 or source == target or at < created:
+        raise ValueError('invalid settled conversion amounts or time')
+    result = {'time': at, 'created': created, 'from_asset': source, 'spent': num(spent),
+              'to_asset': target, 'received': num(received)}
+    if 'plan' in raw:
+        if not re.fullmatch(r'[A-Za-z0-9_-]+', raw['plan']):
+            raise ValueError('missing native recurring plan identity')
+        result['plan'] = raw['plan']
+    return result
+
+
+def recurring_window(item):
+    days = {'最近7天': 7, '近30天': 30, '近90天': 90}[item['period']]
+    if not (item.get('all_pages') and item.get('all_wallets') and item.get('all_assets')):
+        raise ValueError('read all recurring order pages, wallets and assets')
+    zone = timezone(timedelta(minutes=int(item['display_offset_minutes'])))
+    end = utc(item['as_of'])
+    midnight = end.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    return stamp(midnight - timedelta(days=days - 1)), stamp(end), zone
+
+
+def reward_window(item):
+    if not (item.get('all_pages') and item.get('all_assets') and item.get('type') == '奖励'):
+        raise ValueError('read all assets and pages of flexible rewards for the selected dates')
+    zone = timezone(timedelta(minutes=int(item['display_offset_minutes'])))
+    start, last = (datetime.strptime(item[k], '%Y-%m-%d').replace(tzinfo=zone) for k in ('first_date','last_date'))
+    end = min(last + timedelta(days=1), utc(item['as_of']))
+    if start >= end or (last - start).days not in range(180):
+        raise ValueError('invalid flexible rewards observation dates')
+    return stamp(start), stamp(end), zone
+
+
+def flexible_reward(row, zone):
+    date, asset, amount, kind = row
+    if kind == '实时年利率':
+        # The exchange publishes one total for the preceding UTC day. Value
+        # that quantity at its closing mark, retaining the original precision.
+        day = datetime.strptime(date, '%Y/%m/%d (UTC 0)').replace(tzinfo=timezone.utc)
+        when = day + timedelta(days=1)
+        operation, wallet = REALTIME_REWARD, 'Earn'
+    elif kind == '阶梯年利率':
+        when = datetime.strptime(date, '%Y/%m/%d %H:%M:%S').replace(tzinfo=zone)
+        operation, wallet = TIER_REWARD, 'Spot'
+    else:
+        raise ValueError('unknown flexible rewards type')
+    quantity = dec(amount)
+    if not quantity:
+        raise ValueError('expected positive original crypto reward')
+    return {'time': stamp(when), 'operation': operation, 'asset': symbol(asset), 'delta': num(quantity),
+            'wallet': wallet, 'original_date': date if kind == '实时年利率' else stamp(when)}
+
+
+def exported_reward(row, zone):
+    if row['类型'] == 'Real-time APR Rewards':
+        day = datetime.strptime(row['时间'], '%Y-%m-%d').strftime('%Y/%m/%d')
+        return flexible_reward([day + ' (UTC 0)', row['币种'], row['金额'], '实时年利率'], zone)
+    if row['类型'] == 'Bonus Tiered APR Rewards':
+        return flexible_reward([row['时间'].replace('-', '/'), row['币种'], row['金额'], '阶梯年利率'], zone)
+    raise ValueError('unknown reward type in original flexible export')
+
+
+def stock_window(item):
+    query = parse_qs(urlsplit(item['url']).query)
+    start = datetime.fromtimestamp(int(query['startTime'][0]) / 1000, timezone.utc)
+    end = datetime.fromtimestamp((int(query['endTime'][0]) + 1) / 1000, timezone.utc)
+    zone = timezone(timedelta(minutes=int(item['display_offset_minutes'])))
+    if (
+        start.astimezone(zone).isoformat(timespec='seconds')[:19] != item['first_date'] + 'T00:00:00'
+        or (end - timedelta(milliseconds=1)).astimezone(zone).date().isoformat() != item['last_date']
+        or not item['all_pages']
+        or start >= end
+    ):
+        raise ValueError('bind the complete securities order pages and the displayed dates and time zone')
+    return stamp(start), stamp(min(end, utc(item['as_of']))), zone
+
+
+def stock_fills(row, zone):
+    if not re.fullmatch(r'[\w-]{6,100}', row['order_id']) or row['side'] not in ('买入', '卖出'):
+        raise ValueError('use the full order ID from the expanded securities order')
+
+    def dollars(raw):
+        if not raw.startswith('$'):
+            raise ValueError('the original securities price or fee must identify USD')
+        return dec(raw[1:])
+
+    fees = dollars(row['fee']) if row['fee'] != '-' else None
+    trades = sorted(
+        (stamp(datetime.fromisoformat(t).replace(tzinfo=zone)), dollars(p), dec(q)) for t, p, q in row['fills']
+    )
+    gross = sum((p * q for _, p, q in trades), ZERO)
+    if not gross or any(q <= 0 or p <= 0 for _, p, q in trades):
+        raise ValueError('missing executed shares or price')
+    paid = ZERO
+    for i, (t, p, q) in enumerate(trades):
+        fee = None if fees is None else fees - paid if i == len(trades) - 1 else fees * (p * q) / gross
+        paid += fee or ZERO
+        yield {
+            'order_id': row['order_id'],
+            'sequence': i,
+            'time': t,
+            'asset': symbol(row['asset']),
+            'unit': 'USD',
+            'side': 'BUY' if row['side'] == '买入' else 'SELL',
+            'price': num(p),
+            'quantity': num(q),
+            'amount': num(p * q),
+            'fee': None if fee is None else num(fee),
+            'fee_asset': 'USD',
+        }
+
+
+def ingest(state, scope, item):
+    path = urlsplit(item['url'])
+    exported = scope in EXPORTS
+    stock = scope == 'stock_orders'
+    recurring_page = scope == 'recurring_history'
+    reward_page = scope == 'earn_rewards'
+    expected = {'stock_orders': '/zh-CN/my/orders/stocks/orderhistory',
+                'earn_rewards': '/zh-CN/my/earn/history/simple-earn/flexible',
+                'recurring_history': '/zh-CN/my/orders/convert/recurringorder'}.get(scope, '/zh-CN/my/download-center')
+    if path.scheme != 'https' or path.netloc != 'www.binance.com' or path.path != expected:
+        raise ValueError('use the original main-account history for this product')
+    if stock:
+        start, end, zone = stock_window(item)
+        rows = (fill for order in item['rows'] for fill in stock_fills(order, zone))
+    elif recurring_page:
+        start, end, zone = recurring_window(item)
+        scope = 'recurring_orders'
+        rows = (conversion(row, zone) for row in item['rows'])
+    elif reward_page:
+        start, end, zone = reward_window(item)
+        rows = (flexible_reward(row, zone) for row in item['rows'])
+    else:
+        start, end, zone = export_window(item)
+        if item['kind'] != EXPORTS[scope] or not re.fullmatch('[0-9a-f]{64}', item['file_digest']):
+            raise ValueError('bind the authenticated download row and its original archive')
+        if scope == 'earn_reward_export':
+            if item.get('subtype') != '活期 - 奖励' or not item.get('all_assets'):
+                raise ValueError('bind the original flexible rewards selection for all assets')
+            scope, parse = 'earn_rewards', exported_reward
+        elif scope == 'rwusd_redemptions':
+            if item.get('subtype') != 'RWUSD - 赎回' or not item.get('all_assets'):
+                raise ValueError('bind the original RWUSD redemption selection for all assets')
+            parse = rwusd_redemption
+        else:
+            parse = conversion if scope in CONVERSIONS else statement if scope == 'account_activity' else execution
+        rows = (parse(row, zone) for row in item['rows'])
+    history = state.setdefault('finance', {}).setdefault(scope, {'records': {}, 'windows': []})
+    records = history['records']
+    if scope == 'recurring_orders':
+        rows = sorted((r for r in rows if r is not None), key=encode)
+    counts = Counter()
+    for row in rows:
+        if row is None:  # Pending and cancelled orders have no cash or inventory effect.
+            continue
+        original_date = utc(row.get('created', row['time']))
+        if not utc(start) <= original_date <= utc(end) or utc(row['time']) > utc(item['as_of']):
+            raise ValueError('financial record outside original observation or export window')
+        if stock:
+            key = row['order_id'] + '/' + str(row['sequence'])
+        elif scope == 'account_activity' and row.get('reference'):
+            key = fingerprint(encode([row['reference'], row['wallet'], row['asset'], row['operation']]))
+        elif row.get('trade_id'):
+            key = row['asset'] + '/' + row['unit'] + '/' + str(row['trade_id'])
+        else:
+            # Several native exports omit trade IDs. Preserve multiplicity within
+            # each complete second and merge overlapping exports by occurrence.
+            identity = [row['plan'], row['created'], row['from_asset'], row['to_asset']] if 'plan' in row else row
+            digest = fingerprint(encode(identity))
+            counts[digest] += 1
+            key = digest + '/' + str(counts[digest])
+        if key in records and records[key] != row:
+            raise Conflict('conflicting financial record for the same original identity')
+        records[key] = row
+    history['windows'] = merge_windows(history['windows'], start, end)
+    history['as_of'] = max(item['as_of'], history.get('as_of', item['as_of']), key=utc)
+    if exported:
+        archives = history.setdefault('archives', {})
+        windows = archives.get(item['file_digest'], [])
+        if windows and isinstance(windows[0], str):
+            windows = [windows]
+        if [start, end] not in windows:
+            windows = sorted([*windows, [start, end]])
+        archives[item['file_digest']] = windows
+
+
+def matched_conversion_postings(rows, native):
+    # Match signed original quantities in time order. Equal-sized recurring
+    # orders may repeat close together, and a single statement leg is used once.
+    posted = defaultdict(list)
+    for key, row in rows.items():
+        if row['operation'] == 'Binance Convert':
+            posted[(row['asset'], Decimal(row['delta']))].append((utc(row['time']), key))
+    matched = set()
+    tolerance = timedelta(seconds=2)
+    for leg, times in native.items():
+        candidates = deque(sorted(times))
+        for at, key in sorted(posted[leg]):
+            while candidates and candidates[0] < at - tolerance:
+                candidates.popleft()
+            if candidates and candidates[0] <= at + tolerance:
+                matched.add(key)
+                candidates.popleft()
+    return matched
+
+
+def supplementary_rewards(finance):
+    """Daily Earn accrual stays in Earn. Spot tier payouts can appear in both source statements."""
+    payouts = Counter((utc(r['time']).date(), r['asset'], Decimal(r['delta']))
+                      for r in finance.get('account_activity', {}).get('records', {}).values()
+                      if r['operation'] == TIER_REWARD and r['wallet'] == 'Spot')
+    for r in sorted(finance.get('earn_rewards', {}).get('records', {}).values(), key=lambda v: v['time']):
+        key = (utc(r['time']).date(), r['asset'], Decimal(r['delta']))
+        if r['operation'] == TIER_REWARD and payouts[key]:
+            payouts[key] -= 1
+        else:
+            yield r
+
+
+def settled_redemptions(finance):
+    postings = defaultdict(list)
+    for key, row in finance.get('account_activity', {}).get('records', {}).items():
+        if row['operation'] == 'RWUSD - Redemption':
+            postings[(row['asset'], Decimal(row['delta']))].append((key, row['time']))
+    used = set()
+    for order in finance.get('rwusd_redemptions', {}).get('records', {}).values():
+        def matches(asset, amount, at):
+            return [(k, t) for k, t in postings[asset, amount] if k not in used
+                    and abs(utc(t) - utc(at)) <= timedelta(seconds=2)]
+
+        debits = matches('RWUSD', -Decimal(order['gross']), order['time'])
+        credits = matches('USDC', Decimal(order['received']), order['expected_arrival'])
+        if len(debits) == len(credits) == 1 and utc(credits[0][1]) >= utc(debits[0][1]):
+            used.update((debits[0][0], credits[0][0]))
+            yield order, debits[0], credits[0]
+
+
+def movements(finance):
+    """Return economic movements once. Corresponding statement legs are controls."""
+    by_asset = defaultdict(list)
+    equity = set()
+    controls = defaultdict(lambda: ZERO)
+
+    def add(asset, time, qty, amount=None, kind='TRADE'):
+        if qty:
+            by_asset[asset].append((time, qty, amount, kind))
+
+    def fill(r, scope):
+        at, a, u = r['time'], r['asset'], r['unit']
+        q, v = Decimal(r['quantity']), Decimal(r['amount'])
+        direction = 1 if r['side'] == 'BUY' else -1
+        fee, f = r['fee'], r['fee_asset']
+        charge = Decimal(fee) if fee is not None else ZERO
+        net = q * direction - (charge if f == a else ZERO)
+        cash = -v * direction - (charge if f == u else ZERO)
+        basis = {u: -cash * direction}
+        if f not in (a, u) and charge:
+            basis[f] = charge * direction
+            add(f, at, -charge, {f: charge})
+        add(a, at, net, basis if fee is not None and not r.get('conversion') else None)
+        if scope == 'stock_orders':
+            equity.add(a)
+            controls[('equity', at, a)] += q * direction
+        else:
+            add(u, at, cash, {u: abs(cash)})
+            wallet = 'Spot' if scope == 'spot_trades' else 'Strategy'
+            controls[(wallet, at, a)] += net
+            controls[(wallet, at, u)] += cash
+            if f not in (a, u):
+                controls[(wallet, at, f)] -= charge
+
+    for scope in ('spot_trades', 'bot_trades', 'stock_orders'):
+        for r in finance.get(scope, {}).get('records', {}).values():
+            fill(r, scope)
+    # A Convert statement can post the two legs a second apart, or post
+    # two recurring purchases in the same second. Match original signed
+    # amounts individually before grouping any remaining statement legs.
+    conversion_legs = defaultdict(list)
+    for scope in sorted(CONVERSIONS):
+        for r in finance.get(scope, {}).get('records', {}).values():
+            at = r['time']
+            debit, credit = Decimal(r['spent']), Decimal(r['received'])
+            src, dst = r['from_asset'], r['to_asset']
+            add(src, at, -debit, {dst: credit}, 'Binance Convert')
+            add(dst, at, credit, {src: debit}, 'Binance Convert')
+            for asset, delta in ((src, -debit), (dst, credit)):
+                conversion_legs[(asset, delta)].append(utc(at))
+    counterpart = defaultdict(lambda: ZERO)
+    exchanges = defaultdict(lambda: defaultdict(lambda: ZERO))
+    rows = finance.get('account_activity', {}).get('records', {})
+    for reward in supplementary_rewards(finance):
+        qty = Decimal(reward['delta'])
+        add(reward['asset'], reward['time'], qty, {reward['asset']: qty}, reward['operation'])
+    converted = matched_conversion_postings(rows, conversion_legs)
+    for order, (debit_key, debit_at), (credit_key, credit_at) in settled_redemptions(finance):
+        net = Decimal(order['received'])
+        add('RWUSD', debit_at, -Decimal(order['gross']), {'USDC': net}, 'RWUSD - Redemption')
+        add('USDC', credit_at, net, {'USDC': net}, 'RWUSD - Redemption')
+        converted.update((debit_key, credit_key))
+    ignored = {
+        'Equity Order Fund Collection',
+        'Equity Order Cancel - Unlock Quote',
+        'Simple Earn Flexible Subscription',
+        'Simple Earn Flexible Redemption',
+        'Simple Earn Flexible - Futures Margin Swap',
+        'Simple Earn Locked Subscription',
+        'Simple Earn Locked Redemption',
+        'Inter-Wallet Transfer',
+    }
+    for key, r in rows.items():
+        if key in converted:
+            continue
+        at, name, a, wallet = r['time'], r['operation'], r['asset'], r['wallet']
+        d = Decimal(r['delta'])
+        if (
+            name.startswith('Transfer Between ')
+            or name in ignored
+            or name in ('Transfer Funds to Spot', 'Transfer Funds to Funding Wallet')
+            or not d
+        ):
+            continue
+        if name in (
+            'Transaction Buy',
+            'Transaction Spend',
+            'Transaction Revenue',
+            'Transaction Sold',
+            'Transaction Fee',
+        ):
+            counterpart[(wallet, at, a)] += d
+        elif name in ('Equity Buy Fill - Credit Base', 'Equity Sell Fill - Debit Base'):
+            instrument = a.removeprefix('EQ_')
+            equity.add(instrument)
+            counterpart[('equity', at, instrument)] += d
+        elif name.startswith('Equity ') and 'Fill' in name and ('Quote' in name or 'Commission' in name):
+            add(a, at, d, {a: abs(d)}, 'SETTLEMENT')
+        elif name in (
+            'Binance Convert',
+            'Small Assets Exchange BNB',
+            'BFUSD Subscription',
+            'RWUSD - Subscription',
+            'RWUSD - Redemption',
+            'Multi-Asset Mode Auto Exchange',
+        ):
+            detail = r['note'] if name == 'Small Assets Exchange BNB' else ''
+            # A Convert can move principal from Funding to Spot before execution.
+            # These equal signed postings cancel at main-account level.
+            group_wallet = '' if name == 'Binance Convert' else wallet
+            exchanges[(at, group_wallet, name, detail)][a] += d
+        elif name in CASH_RESULTS:
+            add(a, at, d, {a: abs(d)}, name)
+        elif name.startswith(('Copy Portfolio (UM) -', 'Copy Portfolio (Spot) -')):
+            # Principal moves between the user's wallets and copy portfolio.
+            continue
+        else:
+            add(a, at, d, None, name)
+    # Funding books equity cash/stock legs seconds after execution and clips shares
+    # to 8 places. Consume each side of the same instrument once across that posting.
+    equity_keys = sorted(
+        set(k for k in controls if k[0] == 'equity') | set(k for k in counterpart if k[0] == 'equity'),
+        key=lambda k: (k[2], utc(k[1])),
+    )
+    clusters = []
+    for k in equity_keys:
+        if not clusters or k[2] != clusters[-1][0][2] or (utc(k[1]) - utc(clusters[-1][0][1])).total_seconds() > 5:
+            clusters.append([])
+        clusters[-1].append(k)
+    for keys in clusters:
+        for sign in (-1, 1):
+            posted = [k for k in keys if counterpart.get(k, ZERO) * sign > 0]
+            filled = [k for k in keys if controls.get(k, ZERO) * sign > 0]
+            if not posted or not filled:
+                continue
+            difference = sum((counterpart[k] for k in posted), ZERO) - sum((controls[k] for k in filled), ZERO)
+            if abs(difference) <= Decimal('0.00000001') * (len(posted) + len(filled)):
+                for k in posted:
+                    counterpart.pop(k)
+                for k in filled:
+                    controls.pop(k)
+    for k, d in counterpart.items():
+        residual = d - controls.get(k, ZERO)
+        # Securities statement clips shares to eight decimal places per fill.
+        if k[0] == 'equity' and abs(residual) <= Decimal('0.0000001'):
+            continue
+        if residual:
+            add(k[2], k[1], residual, None, 'UNMATCHED_STATEMENT')
+    for (at, _, kind, _note), legs in exchanges.items():
+        outgoing = [(a, -q) for a, q in legs.items() if q < 0]
+        incoming = [(a, q) for a, q in legs.items() if q > 0]
+        if len(outgoing) == len(incoming) == 1:
+            (a, spent), (b, received) = outgoing[0], incoming[0]
+            add(a, at, -spent, {b: received}, kind)
+            add(b, at, received, {a: spent}, kind)
+        else:
+            for a, d in legs.items():
+                add(a, at, d, None, kind)
+    return by_asset, equity
+
+
+def finance_status(state):
+    result = {}
+    for scope, history in state.get('finance', {}).items():
+        times = [record['time'] for record in history['records'].values()]
+        result[scope] = {'records': len(times), 'windows': history['windows'], 'as_of': history['as_of'],
+                         'first_event_at': min(times, default=None), 'last_event_at': max(times, default=None)}
+    return result
+
+
+def products(ledger):
+    rows = ledger.get('overview', {}).get('assets', {})
+    result = dict.fromkeys(rows, 'SPOT')
+    for r in ledger.get('finance', {}).get('stock_orders', {}).get('records', {}).values():
+        result[r['asset']] = 'EQUITY'
+    for r in ledger.get('finance', {}).get('account_activity', {}).get('records', {}).values():
+        if r['asset'].startswith('EQ_'):
+            result[r['asset'][3:]] = 'EQUITY'
+    for scope, state in (('USD-M', ledger), ('COIN-M', ledger.get('coin_futures', {}))):
+        for position in state.get('positions', {}).get('rows', {}).values():
+            result[position['symbol']] = scope
+    return result
+
+
+def value_in_usd(components, at, rates):
+    from .binance_prices import previous_hour
+
+    total = ZERO
+    for unit, q in components.items():
+        if unit == 'USD':
+            total += q
+        else:
+            fx = rates.get(unit + '/' + str(previous_hour(at)))
+            if not fx:
+                return None
+            total += q * Decimal(fx['usd'])
+    return total
+
+
+def dollar_mark(asset, marks):
+    row = marks.get(asset)
+    if not row:
+        return None
+    if row['currency'] == 'USD':
+        return Decimal(row['price']), row['as_of']
+    fx = marks.get(row['currency'])
+    if fx and fx['currency'] == 'USD':
+        return Decimal(row['price']) * Decimal(fx['price']), min(row['as_of'], fx['as_of'], key=utc)
+
+
+def inventory(terminal, events, start, end, rates):
+    # A closing balance identifies the opening quantity after undoing all covered
+    # movements. Opening inventory and external deposits carry unknown acquisition cost.
+    ordered = sorted(
+        (e for e in events if utc(start) <= utc(e[0]) <= utc(end)), key=lambda e: (utc(e[0]), e[1] < 0)
+    )
+    opening = terminal - sum((q for _, q, _, _ in ordered), ZERO)
+    tolerance = Decimal('0.00000001')
+    if opening < -tolerance:
+        return None
+    balance = max(opening, ZERO)
+    known = priced = cost = realized = ZERO
+    native = defaultdict(Decimal)
+    realized_native = defaultdict(Decimal)
+    income = defaultdict(Decimal)
+    realized_unknown = ZERO
+    for at, q, terms, kind in ordered:
+        if kind in CASH_RESULTS:
+            income[kind] += q
+        if q > 0:
+            if terms is not None:
+                known += q
+                for u, n in terms.items():
+                    native[u] += n
+                usd = value_in_usd(terms, at, rates)
+                if usd is not None:
+                    priced += q
+                    cost += usd
+            balance += q
+        else:
+            if -q > balance + tolerance:
+                return None
+            if not balance:
+                continue
+            fraction = min(-q / balance, Decimal(1))
+            if terms is not None:
+                for u, n in terms.items():
+                    realized_native[u] += n * known / balance
+                for u, n in native.items():
+                    realized_native[u] -= n * fraction
+                proceeds = value_in_usd(terms, at, rates)
+                if proceeds is not None:
+                    realized += proceeds * priced / balance - cost * fraction
+                    realized_unknown += (balance - priced) * fraction
+                else:
+                    realized_unknown += -q
+            elif kind == 'TRADE' or kind == 'UNMATCHED_STATEMENT':
+                realized_unknown += -q
+            balance = max(ZERO, balance + q)
+            known *= 1 - fraction
+            priced *= 1 - fraction
+            cost *= 1 - fraction
+            for u in native:
+                native[u] *= 1 - fraction
+    return {
+        'opening_unknown_quantity': num(max(opening, ZERO)),
+        'known_quantity': num(min(terminal, known)),
+        'unknown_quantity': num(max(ZERO, terminal - known)),
+        'priced_cost_quantity': num(min(terminal, priced)),
+        'open_cost': {u: num(v) for u, v in native.items() if v},
+        'open_cost_usd': num(cost),
+        'realized_known_usd': num(realized),
+        'realized_known_native': {u: num(v) for u, v in realized_native.items() if v},
+        'unpriced_disposals_quantity': num(realized_unknown),
+        'income_by_operation': {k: num(v) for k, v in income.items() if v},
+    }
+
+
+def derivative_value(ledger, marks):
+    rows = {}
+    total = ZERO
+    times = {}
+    complete = True
+    for scope, data in (('USD-M', ledger), ('COIN-M', ledger.get('coin_futures', {}))):
+        pos = data.get('positions', {})
+        complete &= bool(pos.get('complete'))
+        times[scope] = pos.get('as_of')
+        subsequent = data.get('subsequent_fills', {}).get('latest') or {}
+        contracts = pos.get('rows', {})
+        if subsequent and (not pos.get('as_of') or utc(subsequent['as_of']) > utc(pos['as_of'])):
+            contracts = subsequent.get('rows', {})
+            times[scope] = subsequent['as_of']
+            complete &= not bool(subsequent.get('unresolved'))
+        for key, p in contracts.items():
+            name = p.get('symbol') or key.split(':')[0]
+            sign = -1 if (p.get('leg') or key.rsplit(':', 1)[-1]) == 'SHORT' else 1
+            mark = marks.get(name)
+            if not mark or not p.get('entry_price') or not p.get('quantity'):
+                complete = False
+                rows[key] = {'quantity': p.get('quantity'), 'entry_price': p.get('entry_price'),
+                             'gap': 'MISSING_ENTRY_OR_CONTRACT_MARK'}
+                continue
+            now, entry, qty = map(Decimal, (mark['price'], p['entry_price'], p['quantity']))
+            if scope == 'COIN-M':
+                spec = data.get('contract_specs', {}).get(name)
+                if not spec or not entry or not now:
+                    complete = False
+                    rows[key] = {'quantity': p['quantity'], 'entry_price': p['entry_price'], 'price': mark['price'],
+                                 'mark_as_of': mark['as_of'], 'gap': 'MISSING_CONTRACT_SPECIFICATION'}
+                    continue
+                pnl = sign * qty * Decimal(spec['face']) * (1 / entry - 1 / now)
+                unit = spec['currency']
+            else:
+                pnl = sign * qty * (now - entry)
+                unit = mark['currency']
+            fx = dollar_mark(unit, marks)
+            rows[key] = {
+                'quantity': p['quantity'],
+                'pnl': num(pnl),
+                'currency': unit,
+                'entry_price': p['entry_price'],
+                'price': mark['price'],
+                'mark_as_of': mark['as_of'],
+            }
+            if fx:
+                rows[key]['pnl_usd'] = num(pnl * fx[0])
+                total += pnl * fx[0]
+            else:
+                complete = False
+    return {
+        'known_usd': num(total) if rows and any('pnl_usd' in r for r in rows.values()) or complete else None,
+        'complete': complete,
+        'positions': rows,
+        'position_as_of': times,
+    }
+
+
+def account_income(ledger, end):
+    totals = {}
+    contract = {}
+    finance = ledger.get('finance', {})
+    for r in chain(finance.get('account_activity', {}).get('records', {}).values(), supplementary_rewards(finance)):
+        name = r['operation']
+        if name not in CASH_RESULTS or utc(r['time']) > utc(end):
+            continue
+        d = Decimal(r['delta'])
+        unit = r['asset']
+        value = value_in_usd({unit: d}, r['time'], ledger.get('acquisition_fx', {}))
+        buckets = [totals]
+        if name in CONTRACT_RESULTS and r['wallet'] in ('USD-M Futures', 'COIN-M Futures'):
+            buckets.append(contract)
+        for bucket in buckets:
+            item = bucket.setdefault(name, {'original': defaultdict(Decimal), 'unpriced_original': defaultdict(Decimal),
+                                            'known_usd': ZERO, 'unpriced': 0,
+                                            'first_at': r['time']})
+            item['first_at'] = min(item['first_at'], r['time'])
+            item['original'][unit] += d
+            if value is None:
+                item['unpriced'] += 1
+                item['unpriced_original'][unit] += d
+            else:
+                item['known_usd'] += value
+
+    def amounts(bucket):
+        return {name: {'original': {a: num(n) for a, n in v['original'].items()},
+                       'unpriced_original': {a: num(n) for a, n in v['unpriced_original'].items()},
+                       'known_usd': num(v['known_usd']), 'unpriced': v['unpriced'], 'first_at': v['first_at']}
+                for name, v in bucket.items()}
+    return amounts(totals), amounts(contract)
+
+
+def trading_fees(ledger, end, contract):
+    """Disclose recorded charges separately; inventory and derivatives already include them."""
+    native = defaultdict(Decimal)
+    usd = ZERO
+    missing = 0
+    redeemed = 0
+    redemption_fees = ZERO
+    for scope in ('spot_trades', 'bot_trades', 'stock_orders'):
+        for fill in ledger.get('finance', {}).get(scope, {}).get('records', {}).values():
+            if utc(fill['time']) > utc(end):
+                continue
+            if fill['fee'] is None:
+                missing += 1
+                continue
+            amount = Decimal(fill['fee'])
+            if amount:
+                unit = fill['fee_asset']
+                native[unit] += amount
+                terms = ({fill['unit']: amount * Decimal(fill['price'])}
+                         if unit == fill['asset'] else {unit: amount})
+                value = value_in_usd(terms, fill['time'], ledger.get('acquisition_fx', {}))
+                if value is None:
+                    missing += 1
+                else:
+                    usd += value
+    for order, _, (_, at) in settled_redemptions(ledger.get('finance', {})):
+        fee = Decimal(order['fee'])
+        if utc(at) > utc(end):
+            continue
+        redeemed += 1
+        if fee:
+            redemption_fees += fee
+            native['USDC'] += fee
+            value = value_in_usd({'USDC': fee}, at, ledger.get('acquisition_fx', {}))
+            if value is None:
+                missing += 1
+            else:
+                usd += value
+    futures = contract.get('Fee', {})
+    for unit, amount in futures.get('original', {}).items():
+        native[unit] -= Decimal(amount)
+    return {'original': {u: num(q) for u, q in native.items()}, 'known_usd': num(usd - Decimal(futures.get('known_usd', '0'))),
+            'unpriced_or_missing': missing + futures.get('unpriced', 0),
+            **({'rwusd_redemptions': {'count': redeemed, 'fee_usdc': num(redemption_fees)}} if redeemed else {})}
+
+
+def account(ledger, marks, connector=None, spot=None, prior=None):
+    from .binance_ledger import portfolio_holding
+
+    finance = ledger.get('finance', {})
+    moves, equity = movements(finance)
+    overview = ledger.get('overview', {})
+    assets = overview.get('assets', {})
+    subjects = set(assets) | set(moves)
+    if connector:
+        subjects.update(connector)
+    result = {}
+    realized = unrealized = ZERO
+    priced_any = False
+    for a in sorted(subjects):
+        row = assets.get(a)
+        if row:
+            qty = Decimal(row['quantity'])
+            end = row['as_of']
+            if spot and spot.get('view') and utc(spot['as_of']) > utc(end):
+                current = portfolio_holding(a, row, spot)
+                if current['quantity_changed_since_valuation']:
+                    if current['quantity_basis'] != 'UPDATED_SPOT_COMPONENT':
+                        result[a] = {
+                            'quantity': None,
+                            'last_verified_quantity': num(qty),
+                            'quantity_as_of': end,
+                            'known_quantity': '0',
+                            'unknown_quantity': None,
+                            'gap': 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
+                        }
+                        continue
+                    qty = Decimal(current['quantity'])
+                    end = spot['as_of']
+        elif (connector or {}).get(a, {}).get('status') == 'NONZERO':
+            q = connector[a].get('quantity')
+            result[a] = {
+                'quantity': q,
+                'known_quantity': '0',
+                'unknown_quantity': q,
+                'gap': 'ONLY_SPOT_WALLET_OBSERVED',
+            }
+            continue
+        elif overview.get('complete') and overview.get('unfiltered'):
+            qty = ZERO
+            end = overview['as_of']
+        else:
+            result[a] = {'known_quantity': '0', 'unknown_quantity': None, 'gap': 'NO_ACCOUNT_BALANCE_AT_CUTOFF'}
+            continue
+        scopes = (
+            ('stock_orders', 'account_activity')
+            if a in equity
+            else ('spot_trades', 'bot_trades', 'account_activity')
+        )
+        covered = [
+            next(
+                (
+                    win
+                    for win in reversed(finance.get(s, {}).get('windows', []))
+                    if utc(win[0]) <= utc(end) <= utc(win[1])
+                ),
+                None,
+            )
+            for s in scopes
+        ]
+        start = max((w[0] for w in covered if w), default=end, key=utc)
+        entry = {'quantity': num(qty), 'quantity_as_of': end}
+        book = (
+            inventory(qty, moves.get(a, ()), start, end, ledger.get('acquisition_fx', {}))
+            if all(covered)
+            else None
+        )
+        if book is None:
+            entry.update(
+                known_quantity='0',
+                unknown_quantity=num(qty),
+                gap='MISSING_HISTORY_WINDOW' if not all(covered) else 'QUANTITY_MISMATCH',
+            )
+            if not all(covered):
+                entry['missing_history'] = {
+                    scope: max((w[1] for w in finance.get(scope, {}).get('windows', ())
+                                if utc(w[1]) <= utc(end)), default=None, key=utc)
+                    for scope, window in zip(scopes, covered) if not window}
+        else:
+            entry.update(book, start=start)
+            priced = Decimal(book['priced_cost_quantity'])
+            if priced:
+                entry['average_entry_price_usd'] = num(Decimal(book['open_cost_usd']) / priced)
+            if len(book['open_cost']) == 1 and Decimal(book['known_quantity']):
+                unit, amount = next(iter(book['open_cost'].items()))
+                entry['average_entry_cost_native'] = {
+                    'currency': unit,
+                    'price': num(Decimal(amount) / Decimal(book['known_quantity'])),
+                }
+            realized += Decimal(book['realized_known_usd'])
+        m = dollar_mark(a, marks)
+        if m:
+            price, at = m
+            entry.update(price_usd=num(price), mark_as_of=at, mark_source=marks[a]['source'])
+            if book and Decimal(book['priced_cost_quantity']):
+                diff = Decimal(book['priced_cost_quantity']) * price - Decimal(book['open_cost_usd'])
+                entry['known_unrealized_usd'] = num(diff)
+                unrealized += diff
+                priced_any = True
+        elif book and Decimal(book['priced_cost_quantity']):
+            quote = marks.get(a)
+            if quote:
+                entry.update(native_price=quote['price'], native_price_currency=quote['currency'],
+                             native_mark_as_of=quote['as_of'])
+            entry['missing_valuation_pair'] = (quote['currency'] if quote else a) + '/USD'
+        result[a] = entry
+    # A later wallet observation cannot establish the cost of trades in an uncovered interval.
+    # Keep the independently reconciled lot and its original clocks available for comparison.
+    prior = prior or {}
+    previous_rows = prior.get('positions', {})
+    historical = False
+    for asset, entry in result.items():
+        if not entry.get('gap') or entry.get('quantity') == '0':
+            continue
+        old = previous_rows.get(asset, {})
+        previous_cost = old.get('last_reconciled_basis')
+        if Decimal(old.get('priced_cost_quantity') or '0') > 0:
+            previous_cost = {k: old[k] for k in ('quantity_as_of', 'priced_cost_quantity', 'open_cost_usd',
+                              'known_unrealized_usd', 'mark_as_of') if k in old}
+        if previous_cost:
+            entry['last_reconciled_basis'] = previous_cost
+            historical = True
+    previous_valuation = None
+    if historical:
+        previous_valuation = prior.get('last_reconciled_valuation')
+        if prior.get('known_unrealized_usd') is not None:
+            previous_valuation = {k: prior[k] for k in ('as_of', 'status', 'known_unrealized_usd', 'known_realized_usd')
+                                  if k in prior}
+            prior_times = [r['mark_as_of'] for r in previous_rows.values()
+                           if r.get('known_unrealized_usd') is not None and r.get('mark_as_of')]
+            if prior_times:
+                previous_valuation['latest_mark_at'] = max(prior_times, key=utc)
+    full = bool(
+        overview.get('unfiltered')
+        and overview.get('complete')
+        and result
+        and all(
+            v.get('quantity') is not None
+            and (
+                not Decimal(v['quantity'])
+                or (
+                    not v.get('gap')
+                    and Decimal(v['priced_cost_quantity']) == Decimal(v['quantity'])
+                    and 'price_usd' in v
+                )
+            )
+            for v in result.values()
+        )
+    )
+    derivatives = derivative_value(ledger, marks)
+    if derivatives['known_usd'] is not None:
+        unrealized += Decimal(derivatives['known_usd'])
+    full = full and derivatives['complete']
+    income, contract = account_income(ledger, overview['as_of']) if overview.get('as_of') else ({}, {})
+    realized_observed = any('realized_known_usd' in v for v in result.values())
+    # The funding statement books derivative settlements in the margin currency.
+    # The change in the currency's own acquisition value is a separate disposal.
+    contract_net = sum((Decimal(item['known_usd']) for item in contract.values()), ZERO)
+    rebates = income.get('Strategy Trading Fee Rebate', {})
+    realized_total = realized + contract_net + Decimal(rebates.get('known_usd', '0'))
+    return {
+        'method': 'MOVING_WEIGHTED_AVERAGE',
+        'as_of': overview.get('as_of'),
+        'fees': trading_fees(ledger, overview['as_of'], contract) if overview.get('as_of') and finance else None,
+        'derivatives': derivatives,
+        'booked_cash_results': income,
+        'flexible_reward_windows': finance.get('earn_rewards', {}).get('windows', []),
+        'status': 'COMPLETE' if full else 'PARTIAL' if priced_any else 'UNKNOWN',
+        'positions': result,
+        **({'last_reconciled_valuation': previous_valuation} if previous_valuation else {}),
+        'known_unrealized_usd': num(unrealized) if priced_any or full else None,
+        'known_realized_usd': num(realized_total) if realized_observed or contract or rebates else None,
+        'disposal_realized_known_usd': num(realized) if realized_observed else None,
+        'derivative_settled_pnl': contract.get('Realized Profit and Loss'),
+        'derivative_net_settled_usd': num(contract_net) if contract else None,
+        'derivative_settlement_components': contract,
+        'account_unrealized_usd': num(unrealized) if full else None,
+        'fx_method': 'PREVIOUS_COMPLETED_HOURLY_CLOSE',
+    }

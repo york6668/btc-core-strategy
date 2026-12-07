@@ -1,0 +1,375 @@
+"""Select adopted sources for each part of the investment report."""
+from __future__ import annotations
+
+from .codec import Conflict, millis
+from .trading_decisions import allocation_decision_text, binding, investment_text, position_choice, product_valuations, reader_risks
+from .trading_policy import POSITION_SUBJECT
+
+
+MODULE_SOURCES = {
+    'market': ['public.conclusion', 'public.assessments', 'public.valuations'],
+    'outlook': {'primary': 'public.primary', 'alternative': 'public.alternatives'},
+    'opportunities': {'comparison': ['public.value', 'public.valuations']},
+    'allocation': ['allocation.conclusion', 'allocation.members', 'allocation.spot_discipline'],
+    'crosschecks': {'evidence': 'public.crosscheck'},
+    'risks': {'conditions': 'public.invalidation'},
+}
+
+
+def _cash_components(terms):
+    return {name: {key: member.get(key) for key in ('currency', 'budget', 'amount', 'month', 'unavailable')}
+            for name, member in terms.items() if member.get('kind') == 'MONTHLY'}
+
+
+def allocation_changes(base, edits, terms, basis, records, portfolio, *, correction, assessed_at):
+    """Apply edits to confirmed allocation text only where its own sources or scope warrant them."""
+    from .trading_report import cash_summary, edit_item
+    edits = dict(edits)
+    output = {}
+    prior_copy = (base or {}).get('modules', {}).get('allocation', {})
+    for subject, record in records.items():
+        paragraph = allocation_decision_text(record['payload'])
+        if paragraph is not None:
+            if subject in edits or prior_copy.get(subject) != paragraph:
+                output[subject] = paragraph
+            edits.pop(subject, None)
+    if portfolio is not None:
+        cash = cash_summary(terms['cash'])
+        partial = any(v.get('unavailable') and v.get('kind') in (None, 'MONTHLY') for k, v in terms.items() if k != 'cash')
+        if partial:
+            cash = cash + ' 上述金额仅涵盖已核月度组，全部预算余量待核。' if cash else '本期月度预算余量待核。'
+        output['cash'] = cash or '本期没有适用的月度预算。'
+        edits.pop('cash', None)
+    if not base or not base['seeded']:
+        return {**edits, **output}
+    old_terms = base.get('allocation_terms', {})
+    for subject, change in edits.items():
+        prior = base['modules']['allocation'].get(subject)
+        if prior is None or subject == POSITION_SUBJECT or change == prior:
+            output[subject] = change
+            continue
+        path = 'allocation.' + subject
+        if subject == 'cash':
+            was, now = _cash_components(old_terms), _cash_components(terms)
+            changed = old_terms.get('cash') != terms['cash'] or was != now
+            replaced = was.keys() != now.keys() or old_terms.get('cash', {}).keys() != terms['cash'].keys()
+            record = portfolio
+        else:
+            was, now = old_terms.get(subject, {}), terms.get(subject, {})
+            changed = was != now or base.get('basis', {}).get(path) != basis.get(path)
+            replaced = any(was.get(key) != now.get(key) for key in ('kind', 'decision', 'currency', 'unavailable'))
+            record = records.get(subject) or portfolio
+        # A bound local edit can also retire wording that no longer explains the choice.
+        # Replacing the entire item still requires a change of scope or an actual item correction.
+        whole = isinstance(change, dict) and 'replace_all' in change
+        explanation = change if whole else (change.get('correction') if isinstance(change, dict) else None)
+        explained = (isinstance(explanation, dict) and record is not None and explanation.get('source') == binding(record)
+                     and isinstance(explanation.get('reason'), str) and bool(explanation['reason'].strip()))
+        expiry = base.get('valid_until', {}).get(path)
+        due = path in base.get('pending_review', {}) or (expiry and millis(expiry) <= millis(assessed_at))
+        correcting_item = explained and (not whole or correction or due or path in base.get('_excerpted_items', ()))
+        if not changed and not correcting_item:
+            raise Conflict('retain the confirmed wording for unchanged allocation inputs: ' + subject)
+        if whole and not (explained and (replaced or correcting_item)):
+            raise Conflict('preserve the valid parts of the allocation item or bind its replacement to its decision: ' + subject)
+        if correcting_item and not whole:
+            change = {key: value for key, value in change.items() if key != 'correction'}
+        output[subject] = edit_item(prior, change, allow_full=whole)
+    return output
+
+
+def _fields(source, names):
+    return {name: source[name] for name in names if name in source}
+
+
+def _conditions(result):
+    return [_fields(item, ('id', 'review_of', 'market_condition', 'criterion', 'review_at', 'observation_end'))
+            for item in result['conditions']]
+
+
+def previous_display(base):
+    if not base:
+        return None
+    from .trading_report import displayed_modules, portfolio_lead
+    presentation = base.get('presentation', {})
+    display = {'modules': displayed_modules(base), 'lead': presentation.get('lead')}
+    if presentation.get('additional_lead'):
+        display['additional_lead'] = presentation['additional_lead']
+    if base.get('portfolio_conclusion', {}).get('placement') == 'lead':
+        display['portfolio_conclusion'] = portfolio_lead(base['portfolio_conclusion'])
+    if base.get('arrangement_lead'):
+        display['arrangement_lead'] = base['arrangement_lead']
+    if base.get('change_leads'):
+        display['change_leads'] = base['change_leads']
+    if base.get('execution_updates'):
+        display['execution_updates'] = base['execution_updates']
+    return display
+
+
+def public_inputs(market):
+    if market['kind'] != 'DECISION' or market['scope'] != 'PUBLIC':
+        raise Conflict('report writing needs the frozen public market judgement')
+    result = market['payload']['result']
+    public = _fields(result, ('conclusion', 'primary', 'alternatives', 'value', 'crosscheck', 'invalidation', 'assessments', 'valid_until', 'scenario_sources'))
+    if result.get('rate_expectation'):
+        public['rate_expectation'] = result['rate_expectation']
+    if result.get('event_comparisons'):
+        public['event_comparisons'] = result['event_comparisons']
+    valuations = product_valuations(result)
+    if 'invalidation' in result:
+        from .trading_report import MARKET_LABELS
+        public['assessments'] = _fields(result['assessments'], MARKET_LABELS)
+        valuations = {name: _fields(terms, ('assets', 'assessment', 'value_zone')) for name, terms in valuations.items()}
+    else:
+        public['conditions'] = _conditions(result)
+    if 'findings' in result:
+        from .trading_public_report import adopted_sections
+        sections = adopted_sections(result)
+        findings = result['findings']
+        public.update(findings={**findings, 'risks': reader_risks(findings['risks'])}, assessments=sections['market'],
+                      primary=sections['outlook']['primary'])
+        public['alternatives'] = [investment_text(result, 'alternative/' + str(i)) for i in range(len(result['alternatives']))]
+    public.update(decision=binding(market), known_ms=market['known_ms'], valuations=valuations,
+                  theses=result.get('theses', {}), evidence=evidence_refs(market['dependencies']))
+    return public
+
+
+def evidence_refs(dependencies):
+    return [_fields(ref, ('type', 'kind', 'object_id', 'version', 'digest', 'product',
+                          'series', 'item_key', 'observation_key', 'sample')) for ref in dependencies]
+
+
+def prior_position(db, destination, position, at):
+    from .entities import Entities
+    from . import trading_portfolio
+    from .trading_delivery import position_action, previous_display
+    shown = previous_display(db, destination=destination, decision_id=position['object_id'], at=at)
+    if not shown:
+        return None
+    ref = shown['decision']
+    objects = Entities(db)
+    prior = objects.get(ref['kind'], ref['object_id'], version=ref['version'])
+    view = _fields(shown, ('report_id', 'completed_at', 'decision', 'position_line', 'position_pending_review'))
+    if not prior or binding(prior) != ref:
+        return view
+    choice = trading_portfolio._choice(prior)
+    view.update(action=position_action(prior), value_zone=choice.get('value_zone'))
+    if 'cover_timing' in choice:
+        view['cover_timing'] = choice['cover_timing']
+    return view
+
+
+def position_explanation(record, previous, edit=None):
+    """Report the selected price judgement; compare directions only against an actual display."""
+    from .trading_delivery import position_action, position_transition
+    ref = binding(record)
+    previous_id = previous and previous['report_id']
+    if edit is not None:
+        required = {'decision', 'previous_report_id'}
+        if not isinstance(edit, dict) or not required <= edit.keys() <= required | {'reason', 'comparison'}:
+            raise ValueError('identify the adopted short judgement and its previous display')
+        if edit['decision'] != ref or edit['previous_report_id'] != previous_id:
+            raise Conflict('review the current position decision and its last confirmed display')
+    payload = record['payload']
+    summary = {'decision': ref, 'market': payload['market'], 'reason': position_choice(payload['result'])['reason']}
+    change = position_transition(record, previous)
+    if change:
+        summary.update(transition=change, previous_report_id=previous_id)
+    elif previous and not previous.get('position_pending_review') and position_action(record) in ('REDUCE', 'INCREASE'):
+        zone = payload['result'].get('value_zone')
+        current_zone = _fields(zone, ('lower', 'upper', 'quote_unit')) if zone else None
+        timing = previous.get('cover_timing')
+        if timing and payload['result'].get('cover_timing') and timing != payload['result']['cover_timing']:
+            before = {'NOW': '现价先回补', 'AT_ZONE': '等首个回补价带', 'ON_SIGNAL': '等市场信号再复评'}[timing]
+            summary.update(comparison='上次建议' + before + '。', previous_report_id=previous_id)
+        elif previous.get('value_zone') != current_zone:
+            summary.update(comparison='本轮重估了这一方向的适用价位。', previous_report_id=previous_id)
+    return summary
+
+
+def add_spot_decision(portfolio, public_sections, order, terms, allocation):
+    """Show the adopted holding action and the reasons specific to the existing portfolio."""
+    from .trading_portfolio import spot_action
+    from .trading_report import sentences
+    spot = (portfolio or {}).get('payload', {}).get('spot_discipline')
+    if not spot:
+        return
+    order.insert(order.index(POSITION_SUBJECT) if POSITION_SUBJECT in order else len(order), 'spot')
+    terms['spot'] = {'kind': 'SPOT', **_fields(spot, ('decision', 'reductions'))}
+    action = spot_action(spot)
+    reason = spot['reason']
+    public = {line for section in ('market', 'crosschecks')
+              for text in public_sections.get(section, {}).values() for line in sentences(text)}
+    duplicates = public | {action}
+    if spot['decision'] == 'HOLD':
+        duplicates.update(('持有现有现货。', '继续持有现货。'))
+    original = sentences(reason)
+    if any(line in duplicates for line in original):
+        reason = ' '.join(line for line in original if line not in duplicates)
+    allocation['spot'] = (action + ' ' + reason).rstrip()
+
+
+def intraday_presentation(db, document, base, notices, market, other_subjects):
+    """Carry the actual displayed choices forward and feature the decisions affected by this update."""
+    from .trading_report import intraday_leads, lead_excerpts, sentences
+    document['change_leads'] = intraday_leads(document, notices)
+    affected = {n['change']['path'] for n in notices}
+    pending = set(document['pending_review']) | {'allocation.' + subject for subject in other_subjects}
+    modules = document['modules']
+    terms = document['allocation_terms']
+    previous_terms = base.get('allocation_terms', {})
+    steady_monthly = {s for s, current in terms.items() if current.get('kind') == 'MONTHLY' and
+                      current.get('decision') == 'CONTINUE' and current.get('planned_date') and
+                      current.get('amount') == current.get('budget') and
+                      all(previous_terms.get(s, {}).get(k) == current.get(k)
+                          for k in ('decision', 'amount', 'planned_date', 'currency'))}
+    leads = lead_excerpts(document.get('presentation', {}))
+    kept = []
+    for lead in leads:
+        path = lead['path']
+        subject = path.removeprefix('allocation.')
+        if (path not in affected | pending and subject in steady_monthly and
+                sentences(modules['allocation'][subject])[:1] == [lead['quote']]):
+            continue
+        kept.append(lead)
+    if kept != leads:
+        document['presentation'] = {k: v for k, v in document.get('presentation', {}).items()
+                                    if k not in ('lead', 'additional_lead')}
+        if kept:
+            document['presentation']['lead'] = kept[0]
+            document['presentation']['additional_lead'] = kept[1:]
+    protected = affected | pending | {lead['path'] for lead in kept}
+    cuts = {}
+    for subject, current in terms.items():
+        path = 'allocation.' + subject
+        if path in protected or current.get('unavailable'):
+            continue
+        if subject in steady_monthly:
+            parts = sentences(modules['allocation'][subject])
+            if len(parts) > 1:
+                cuts[path] = parts[:1]
+        if current.get('kind') == 'SPOT' and current.get('decision') == 'HOLD' and previous_terms.get(subject, {}).get('decision') == 'HOLD':
+            cuts[path] = sentences(modules['allocation'][subject])[:1]
+    findings = market['payload']['result'].get('findings', {})
+    for item, finding in findings.get('markets', {}).items():
+        path = 'market.' + item
+        if path not in protected and finding['conclusion'] in base['modules'].get('market', {}).get(item, ''):
+            cuts[path] = [finding['conclusion']]
+    changed_markets = {p.split('.', 1)[1] for p in affected if p.startswith('market.')}
+    risks = reader_risks(findings.get('risks', []))
+    if changed_markets and risks and 'risks.conditions' not in protected:
+        sources = {'primary', *('assessment/' + k for k in changed_markets), *('valuation/' + k for k in changed_markets)}
+        from .entities import Entities
+        previous = base.get('public_market')
+        former = Entities(db).get(previous['kind'], previous['object_id'], version=previous['version']) if previous else None
+        prior_risks = base['modules'].get('risks', {}).get('conditions', '')
+        if former and binding(former) == previous:
+            prior_risks = former['payload']['result'].get('invalidation', prior_risks)
+        selected = []
+        author_selected = any('report' in risk for risk in risks)
+        for risk in risks:
+            passage = risk['condition'] + ' ' + risk['consequence']
+            if risk['source'] in sources or passage not in prior_risks:
+                selected.append(passage)
+                if not author_selected:
+                    sources.discard(risk['source'])
+        if 0 < len(selected) < len(risks):
+            cuts['risks.conditions'] = selected
+    # A public-only update carries each current personal action in its own item.
+    # The full joint explanation remains with the portfolio source and in the daily edition.
+    if affected and all(not p.startswith('allocation.') for p in affected | pending) and document.get('portfolio_conclusion'):
+        topup = next((s for s, t in terms.items() if t.get('kind') == 'TOPUP' and not t.get('unavailable')), None)
+        if topup:
+            source = modules['allocation'][topup]
+            first = sentences(source)[:2]
+            if first:
+                end = source.index(first[-1]) + len(first[-1])
+                lead = {'path': 'allocation.' + topup, 'quote': source[:end]}
+                monthly = {s: t for s, t in terms.items() if t.get('kind') == 'MONTHLY'}
+                dates = {t.get('planned_date') for t in monthly.values()}
+                if (len(dates) == 1 and None not in dates and all(t.get('decision') == 'CONTINUE' and
+                        all(t.get(k) == previous_terms.get(s, {}).get(k) for k in ('planned_date', 'amount', 'currency'))
+                        for s, t in monthly.items())):
+                    lead['schedule'] = f"{dates.pop()} 的 {len(monthly)} 组定投照原安排。"
+                document['arrangement_lead'] = lead
+                document['portfolio_conclusion']['placement'] = 'members'
+    if cuts:
+        document['presentation'] = {**document.get('presentation', {}), 'shorten': cuts}
+
+
+def writing_inputs(market, portfolio, records, position_line, previous_position=None, *, hedge=None):
+    """Project public analysis once and expose only choices adopted by the matching portfolio."""
+    public = public_inputs(market)
+    allocation = {'portfolio': None, 'members': {}, 'cash_sources': [], 'unavailable_members': []}
+    sources = MODULE_SOURCES
+    if 'invalidation' not in public:
+        sources = {**sources, 'opportunities': {'comparison': ['public.value', 'public.valuations', 'public.assessments']},
+                   'crosschecks': {'evidence': ['public.assessments', 'public.evidence']},
+                   'risks': {'conditions': ['public.conditions', 'public.valid_until']}}
+    inputs = {'public': public, 'module_sources': sources, 'allocation': allocation, 'hedge_advice': None}
+    if hedge:
+        payload = hedge['payload']
+        choice = payload['result']
+        inputs['hedge_advice'] = {
+            'source': binding(hedge), 'market': payload['market'], 'direction': position_line,
+            'account': payload.get('account_basis'), 'previous_display': previous_position,
+            **_fields(payload['policy'], ('position_status', 'position_confirmation', 'entry_reference')),
+            **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison',
+                               'unit_assessment', 'cover_timing', 'value_zone', 'valid_until'))}
+    if portfolio is None or portfolio['payload']['market'] != public['decision']:
+        allocation['status'] = 'NEEDS_ADOPTION'
+        return inputs
+    plan = portfolio['payload']
+    allocation['portfolio'] = binding(portfolio)
+    allocation['conclusion'] = plan.get('conclusion')
+    # The exact portfolio reference also addresses the full account statement and cash pool.
+    if 'spot_discipline' in plan:
+        allocation['spot_discipline'] = plan['spot_discipline']
+    allocation['scenarios'] = _fields(plan, ('primary', 'alternatives'))
+    allocation['interactions'] = plan.get('interactions', [])
+    allocation['compensation'] = plan.get('compensation', {})
+    allocation['ended_members'] = plan.get('policy_status', {}).get('ended', [])
+    unavailable = set(plan.get('unavailable_members', {})) | (records.keys() - plan['decisions'].keys())
+    for subject, ref in plan['decisions'].items():
+        record = records.get(subject)
+        if (not record or record['scope'] != 'PERSONAL' or binding(record) != ref
+                or record['payload']['subject'] != subject):
+            unavailable.add(subject)
+            continue
+        payload = record['payload']
+        policy, choice = payload['policy'], payload['result']
+        member = _fields(policy, ('kind', 'budget', 'currency'))
+        if policy.get('weights'):
+            member['planned_weights_pct'] = policy['weights']
+        member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'case_basis', 'risk', 'runner_up_amount',
+                                       'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
+        if policy['kind'] == 'TOPUP':
+            member.update(reserves=choice['topup']['reserves'], remaining=choice['topup']['remaining'])
+        member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
+        if payload.get('account_basis'):
+            member['account_assessment'] = payload['account_basis']['assessment']
+        comparison = choice.get('comparison_at_price') or {}
+        if 'holding_period' in comparison:
+            member['holding_period'] = comparison['holding_period']
+        else:
+            member.update(_fields(choice, ('opportunity_cost', 'comparisons', 'price_basis', 'supporting_price_bases',
+                                           'comparison_at_price', 'amount_basis', 'month_close_reason')))
+        paragraph = allocation_decision_text(payload)
+        if paragraph is not None:
+            member['decision_paragraph'] = paragraph
+        previous = plan.get('member_reviews', {}).get(subject, {})
+        if previous.get('input_review'):
+            member['input_review'] = previous['input_review']
+        if 'relation' in previous:
+            member['previous_choice_review'] = _fields(previous, ('previous', 'relation', 'reason'))
+        if subject == POSITION_SUBJECT:
+            member.update(direction=position_line, decision_paragraph=position_choice(choice)['reason'],
+                          previous_display=_fields(previous_position or {}, ('report_id', 'decision', 'action', 'value_zone', 'cover_timing')))
+            member.update(_fields(choice, ('direction_comparison', 'unit_assessment', 'cover_timing')))
+            member.update(_fields(policy, ('position_account', 'position_status', 'entry_reference', 'position_confirmation')))
+        allocation['members'][subject] = member
+        if policy['kind'] == 'MONTHLY':
+            allocation['cash_sources'].append(subject)
+    allocation['unavailable_members'] = sorted(unavailable)
+    allocation['status'] = 'PARTIAL' if unavailable else 'ADOPTED'
+    return inputs

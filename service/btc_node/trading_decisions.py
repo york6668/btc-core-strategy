@@ -5,22 +5,34 @@ the applicable policy and evidence. This module owns decision applicability.
 """
 from __future__ import annotations
 
-from datetime import datetime
+import re
+import unicodedata
+from calendar import monthrange
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .codec import Conflict, identity, millis, utc
+from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .entities import Entities
+from .trading_accounts import STABLECOINS
+from .trading_policy import POSITION_SUBJECT
 
 
 MARKET_PREFIX = 'trading/market/'
 PERSONAL_PREFIX = 'trading/personal/'
 REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
+PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
+CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
+ALLOCATION_METHOD = 'MONTHLY_POLICY_AND_COMPENSATION_V3'
+SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
+SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
+POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
-    'MONTHLY': {'CONTINUE', 'SKIP', 'UNRESOLVED'},
+    'MONTHLY': {'CONTINUE', 'DEFER', 'SKIP', 'UNRESOLVED'},
     'OPPORTUNITY': {'PARTICIPATE', 'WAIT', 'AVOID', 'UNRESOLVED'},
-    'POSITION': {'KEEP', 'REDUCE', 'EXIT', 'HEDGE', 'NO_POSITION', 'UNRESOLVED'},
+    'TOPUP': {'WAIT', 'BUY', 'CANCEL', 'UNRESOLVED'},
+    'POSITION': POSITION_ACTIONS | {'INCREASE', 'HEDGE', 'NO_POSITION', 'UNRESOLVED'},
 }
 OUTCOMES = {'SUPPORTED', 'PARTIAL', 'REFUTED', 'NOT_TRIGGERED', 'UNKNOWN'}
 
@@ -44,15 +56,15 @@ def _time(value, label):
     return millis(value)
 
 
-def _decimal(value, label):
+def _decimal(value, label, *, signed=False):
     if type(value) not in {str, int, float}:
         raise ValueError(label + ' requires an amount')
     try:
         amount = Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError(label + ' requires an amount') from exc
-    if not amount.is_finite() or amount < 0:
-        raise ValueError(label + ' requires a finite nonnegative amount')
+    if not amount.is_finite() or (not signed and amount < 0):
+        raise ValueError(label + (' requires a finite amount' if signed else ' requires a finite nonnegative amount'))
     return amount
 
 
@@ -83,8 +95,17 @@ def _evidence(value, *, required=True):
     return value
 
 
-def _conditions(values, *, known_at, valid_until):
-    if not isinstance(values, list) or not values:
+def _condition_reference(value):
+    if not isinstance(value, dict) or set(value) != {'target', 'condition_id', 'reason'}:
+        raise ValueError('a condition transition needs its original target, condition_id and reason')
+    if not isinstance(value['target'], dict) or set(value['target']) != {'kind', 'object_id', 'version', 'digest'}:
+        raise ValueError('a condition transition needs an exact decision reference')
+    return {'target': value['target'], 'condition_id': _text(value['condition_id'], 'prior condition identity'),
+            'reason': _text(value['reason'], 'condition transition reason')}
+
+
+def _conditions(values, *, valid_until, personal=False, allow_empty=False):
+    if not isinstance(values, list) or (not values and not allow_empty):
         raise ValueError('a decision needs a testable review condition')
     ids = set()
     conditions = []
@@ -93,29 +114,45 @@ def _conditions(values, *, known_at, valid_until):
             raise ValueError('a review condition needs an identity, criterion and time')
         condition_id = _text(value.get('id'), 'condition identity')
         review_at = _time(value.get('review_at'), 'condition review time')
-        if condition_id in ids or not known_at < review_at <= valid_until:
+        if condition_id in ids or review_at > valid_until:
             raise ValueError('review conditions need unique identities and times within the decision horizon')
         ids.add(condition_id)
-        conditions.append({'id': condition_id, 'criterion': _text(value.get('criterion'), 'review criterion'),
-                           'review_at': value['review_at']})
+        condition = {'id': condition_id, 'criterion': _text(value.get('criterion'), 'review criterion'),
+                     'review_at': value['review_at']}
+        if personal:
+            condition['review_of'] = value['review_of']
+            if 'market_condition' in value:
+                condition['market_condition'] = value['market_condition']
+        if value.get('observation_end') is not None:
+            _time(value['observation_end'], 'original observation cutoff')
+            condition['observation_end'] = value['observation_end']
+        if 'predecessor' in value:
+            condition['predecessor'] = _condition_reference(value['predecessor'])
+        conditions.append(condition)
     return conditions
 
 
-def _horizon(result, run):
+def _horizon(result, run, *, personal=False, allow_empty=False):
     cutoff = _time(run.get('known_at'), 'frozen knowledge cutoff')
     expiry = _time(result.get('valid_until'), 'decision expiry')
     if expiry <= cutoff or expiry <= millis():
         raise ValueError('a new decision must have a future expiry')
-    return {'valid_until': result['valid_until'],
-            'conditions': _conditions(result.get('conditions'), known_at=cutoff, valid_until=expiry)}
+    horizon = {'valid_until': result['valid_until'],
+               'conditions': _conditions(result.get('conditions'), valid_until=expiry,
+                                         personal=personal, allow_empty=allow_empty)}
+    if 'retired_conditions' in result:
+        if not isinstance(result['retired_conditions'], list):
+            raise ValueError('retired conditions must be a list of original conditions and reasons')
+        horizon['retired_conditions'] = [_condition_reference(item) for item in result['retired_conditions']]
+    return horizon
 
 
-def current_market(database, subject):
-    return Entities(database).get('DECISION', _object_id(MARKET_PREFIX, subject))
+def current_market(database, subject, *, as_of=None):
+    return Entities(database).get('DECISION', _object_id(MARKET_PREFIX, subject), as_of=as_of)
 
 
-def current_decision(database, subject):
-    return Entities(database).get('PLAN', _object_id(PERSONAL_PREFIX, subject))
+def current_decision(database, subject, *, as_of=None):
+    return Entities(database).get('PLAN', _object_id(PERSONAL_PREFIX, subject), as_of=as_of)
 
 
 def binding(record):
@@ -137,18 +174,253 @@ def _bound_record(objects, reference, *, current=False):
     return record
 
 
+# These refer to the investor's execution, as distinct from publicly observed order flow.
+_ACCOUNT_PREMISE = re.compile(
+    r'(?:原(?:有)?(?:空单|仓位|持仓|单)|该笔空单)(?:若|如|如果|是否|尚|仍|还)*(?:在仓|仍在|还在|持有|已平|存在)'
+    r'|(?:若|如|如果|假如|假设|倘若)[^，。；\n]{0,8}(?:原单|原空单|原仓|该笔仓位)(?:尚|仍|还|已|未|在)'
+    r'|(?:若|如|如果|是否|你|您|用户|首批|第一批|上批|上一笔|首笔|前一批|前次|上次建议)(?:你|您|已|未|尚未|已经|仍未|仅|部分|全部|完全|经|做了|曾|还没|尚无){1,5}'
+    r'(?:执行|采纳|操作|回补|成交|买入|卖出|下单|平仓|减仓|减持|加仓|做|买|卖)'
+    r'|(?:若|如果|假设|倘若|如)(?:你|您|用户|当前|目前|原本|仍然|仍|还|尚)*(?:有仓|无仓|空仓|持有该合约|持有原单)'
+    r'|是否(?:已经|已|部分|全部)?(?:执行|采纳|回补|买入|卖出|成交|平仓)|(?:已执行|未执行|部分执行)(?:者|的用户|的话|则|时)'
+    r'|(?:实际(?:在仓|仓位|持仓)|(?:确认|核实)(?:您的|你的|实际|当前)?(?:余仓|剩余仓位|剩余张数)|(?:您的|你的|用户的)(?:执行情况|成交情况))'
+    r"|\b(?:if|unless|assuming|whether)\s+(?:(?:you|the investor)\s+(?:have\s+|had\s+|already\s+|not\s+|partially\s+)*(?:bought|sold|filled|executed|covered|accepted|declined|still hold)"
+    r"|(?:the |your |original |first |prior |short |hedge |position |tranche |order |is |was |remains |has |been |not |already |partially |still )+(?:open|closed|held|filled|covered|executed))\b",
+    re.IGNORECASE)
+
+
+_ORIGINAL_SHORT = r'(?:主账户的?)?原(?:有)?\s*(?:BTCUSDT\s*)?(?:保护性?)?(?:空单|空仓|仓位|仓|单)'
+_SHORT_SCOPE = re.compile(
+    r'(?:若|如果|如)' + _ORIGINAL_SHORT + r'(?:仍在|尚在|还在|仍存续)|'
+    + _ORIGINAL_SHORT + r'(?:若|如|如果)(?:仍在|尚在|还在|仍存续)|'
+    + r'以' + _ORIGINAL_SHORT + r'(?:仍在|尚在|还在|仍存续)为前提', re.I)
+
+
+def account_premise(value, *, measured=False, allow_position_scope=True):
+    if isinstance(value, str):
+        text = unicodedata.normalize('NFKC', value)
+        if _SHORT_SCOPE.search(text):
+            if not allow_position_scope:
+                return True
+            text = _SHORT_SCOPE.sub('', text)
+        if measured:
+            text = re.sub(r'实际(?=持仓|仓位)', '', text)
+        return bool(_ACCOUNT_PREMISE.search(text))
+    if isinstance(value, dict):
+        return any(account_premise(v, measured=measured, allow_position_scope=allow_position_scope and k not in
+                                   {'conditions', 'criterion', 'reassess_when', 'switch_when', 'plan_steps'})
+                   for k, v in value.items() if k not in {'source', 'target', 'quote', 'id'})
+    return isinstance(value, (list, tuple)) and any(
+        account_premise(v, measured=measured, allow_position_scope=allow_position_scope) for v in value)
+
+
+def require_economic_reason(value, *, measured=False, allow_position_scope=True):
+    if account_premise(value, measured=measured, allow_position_scope=allow_position_scope):
+        raise ValueError('base the recommendation and every review condition on policy and public market economics; '
+                         'remove premises about whether any investor held, accepted, filled or covered an order')
+
+
+_ADVANCE_CONTRIBUTION = re.compile(
+    r'(?:提前|提早|预先)(?:小额|部分|一笔|动用月度预算)?(?:分批|入场|买入|加仓|投入|投资|参与|部署资金|加密组|定投)'
+    r'|(?:定投日|计划日|政策日)(?:之)?前[^，。；\n]{0,12}(?:先买|分批买|分批投|买入一部分|动用本期预算)'
+    r'|(?:现在|今天|现时|本日)(?:先)?(?:分批|买入首批|预支定投)|(?:预支|提前动用)(?:本期|月度|定投)预算'
+    r'|\b(?:early (?:tranche|contribution|entry)|(?:advance|front[- ]load) (?:the |this )?(?:scheduled |monthly )?(?:purchase|contribution)'
+    r'|(?:buy|invest|deploy)\b[^.;\n]{0,45}\b(?:ahead of|before) the (?:scheduled|policy) date)', re.I)
+_COVER_SEQUENCE = re.compile(
+    r'(?:首批|首次|第一批|首笔|第一笔|余仓|剩余仓位)(?:回补|先减|减仓|继续等|等|另核|另看|另评|复评|回补条件)'
+    r'|(?:回补|减仓|复评|提前复评)(?:的)?(?:首批|第一批|余仓)'
+    r'|\b(?:first (?:cover|buyback)|remaining (?:short|tranche) (?:after|once)|cover the first tranche)', re.I)
+
+
+def _proposes_advance(text):
+    for clause in re.split(r'[。；，\n]', text):
+        for match in _ADVANCE_CONTRIBUTION.finditer(clause):
+            before = clause[:match.start()]
+            if re.search(r'(不(?:再|会|应|宜|安排|建议|允许)?|无需|禁止|不考虑|do not |no )$', before, re.I):
+                continue
+            if re.search(r'(?:企业|公司|矿企|供应商|客户|项目方|发行人|市场参与者)(?:已|正|计划|可能|将)?$', before):
+                continue
+            return True
+    return False
+
+
+_SINGLE_CURRENCY_FUNDING = re.compile(
+    r'(?:同币(?:种)?|单(?:一)?币(?:种)?|同一币种)(?:的|已核|可用|可调配)*'
+    r'(?:资金|余额|预算|预留)[^,;。!?\n]{0,16}(?:覆盖|判断|是否足够|不足|充足|可行|留足|才(?:能|可))'
+    r'|按(?:结算币种|币种|单币)分别(?:判断|预留|核减|核算)(?:资金|预算|余额|定投)'
+    r'|(?:定投|补仓|预算|可调配资金|资金可行性)(?:的?资金)?(?:只能(?:用|使用)|仅(?:按|计算)|只(?:按|计入))\s*(?:USDC|USDT)'
+    r'(?!\s*(?:结算|交收|计价|报价))', re.I)
+SHARED_FUNDING_REASON = '资金可行性须用 USDC 和 USDT 按 1:1 合计的已核可调配金额及同一份日期预留。原币可说明订单结算或费用。'
+
+
+def single_currency_funding(text):
+    if not isinstance(text, str):
+        return False
+    for clause in re.split(r'[,;。!?\n]', unicodedata.normalize('NFKC', text)):
+        for match in _SINGLE_CURRENCY_FUNDING.finditer(clause):
+            before = clause[:match.start()]
+            if (not re.search(r'此前|上份|上次|旧稿|原报告|曾按|误用|误把|不再|不能|不必|不应|无需|不按', before)
+                    and not re.search(r'误判|错误|已撤回|应撤回', clause[match.start():])):
+                return True
+    return False
+
+
+def shared_funding(policy, account):
+    funds = (account or {}).get('planning_funds') or policy.get('planning_funds') or {}
+    return (policy.get('kind') == 'MONTHLY' and policy.get('currency') in STABLECOINS
+            or bool(funds.get('pool')))
+
+
+def policy_reason_gap(kind, result, subject, *, shared_funds=False):
+    """Check the author's own claims; public quotes and historical receipts retain their original wording."""
+    claims = [result.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'material_risk', 'amount_basis',
+                                          'month_close_reason', 'gap')]
+    acceptance = result.get('risk_acceptance')
+    if isinstance(acceptance, dict):
+        claims.extend(acceptance.values())
+    comparison = result.get('comparison_at_price')
+    if isinstance(comparison, dict):
+        claims.append(comparison.get('switch_when', ''))
+    alternatives = result.get('comparisons')
+    if isinstance(alternatives, list):
+        claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
+    if shared_funds and kind in ('MONTHLY', 'TOPUP'):
+        sizing = result.get('size_review')
+        if sizing is None and isinstance(result.get('topup'), dict):
+            sizing = result['topup'].get('size_review')
+        if isinstance(sizing, dict):
+            claims.extend(sizing.get(k) for k in ('reason', 'loss_effect', 'reconsider_when'))
+        constraint = result.get('account_constraint')
+        if isinstance(constraint, dict):
+            claims.append(constraint.get('reason'))
+        claims.extend(condition.get('market_condition') for condition in (result.get('conditions') or ())
+                      if isinstance(condition, dict))
+        if any(single_currency_funding(text) for text in claims):
+            return SHARED_FUNDING_REASON
+    if kind == 'OPPORTUNITY' and isinstance(result.get('incremental_value'), dict):
+        terms = result['incremental_value']
+        parts = (terms.get('at_price'), terms.get('concentration'), result.get('opportunity_cost'), terms.get('switch_when'))
+        reason = result.get('reason')
+        if (isinstance(reason, str) and all(isinstance(part, str) and part.strip() for part in parts)
+                and reason.strip() == ' '.join(dict.fromkeys(part.strip() for part in parts))):
+            return 'adopt the decisive reason for this opportunity from the comparison of buying and waiting'
+    if kind == 'MONTHLY' and any(_proposes_advance(c) for c in claims if isinstance(c, str)):
+        return 'assess the scheduled amount and its holding-period risk; an early purchase of the monthly budget is outside this policy'
+    if kind == 'POSITION' and subject == POSITION_SUBJECT and result.get('decision') != 'REDUCE':
+        unit = result.get('unit_assessment')
+        if isinstance(unit, dict):
+            claims.extend(unit.get(k, '') for k in ('protection', 'rebound', 'carry', 'reassess_when'))
+        if any(_COVER_SEQUENCE.search(c) for c in claims if isinstance(c, str)):
+            return 'give the selected hedge direction at the current price; only a reduction sets first cover terms'
+    return None
+
+
+def joint_reason_gap(conclusion, records, *, scenarios=()):
+    monthly = any(r['payload']['policy']['kind'] == 'MONTHLY' for r in records.values())
+    pooled = any(shared_funding(r['payload']['policy'], r['payload'].get('account_basis')) for r in records.values())
+    for text in (conclusion, *scenarios):
+        if pooled and single_currency_funding(text):
+            return SHARED_FUNDING_REASON
+        clauses = re.split(r'[。；，\n]', text)
+        if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
+            return 'explain the joint risk effect of the adopted allocations without reopening the monthly timing decision'
+    topups = [r['payload']['result'] for r in records.values() if r['payload']['policy']['kind'] == 'TOPUP']
+    if len(topups) == 1:
+        choice = topups[0]
+        for match in re.finditer(r'(?:本轮|本次|这次)(?:建议)?(?:整组)?补(?:仓)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(USDC|USDT)(?![A-Za-z])', conclusion, re.I):
+            unit = choice.get('topup', {}).get('currency')
+            if (choice.get('amount') is None or Decimal(match[1].replace(',', '')) != Decimal(choice['amount'])
+                    or unit and unit != match[2].upper()):
+                return 'state the amount and currency selected by the adopted whole-basket decision'
+    return None
+
+
+def check_joint_reason(conclusion, records, *, scenarios=()):
+    gap = joint_reason_gap(conclusion, records, scenarios=scenarios)
+    if gap:
+        raise ValueError(gap)
+
+
+def assessment_gap(payload):
+    if payload.get('subject') == POSITION_SUBJECT and payload['policy'].get('review_focus') != SHORT_REVIEW:
+        return 'holdings_hedge_reassessment_required'
+    if payload.get('allocation_method') != ALLOCATION_METHOD:
+        return 'new_policy_assessment'
+    result = payload['result']
+    if payload['policy']['kind'] == 'TOPUP' and 'outstanding' not in result.get('topup', {}):
+        return 'reassess_basket_entry_from_product_value'
+    sizing = result.get('size_review')
+    if sizing:
+        from .trading_topup import check_cash_claim
+        try:
+            for text in (result['reason'], sizing.get('reason'), sizing.get('loss_effect')):
+                check_cash_claim(text, sizing)
+        except Conflict:
+            return 'reassess_comparison_with_cash'
+    constraint = result.get('account_constraint') or {}
+    if constraint.get('kind') == 'CONCENTRATION' and 'alternatives' not in constraint:
+        return 'reassess_concentration_and_cost_of_waiting'
+    if account_premise(result, measured=bool(payload.get('account_basis')),
+                       allow_position_scope=payload.get('policy', {}).get('review_focus') == SHORT_REVIEW):
+        return 'execution_premise_to_retire'
+    if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject'),
+                         shared_funds=shared_funding(payload['policy'], payload.get('account_basis'))):
+        return 'reassess_policy_reason'
+    if payload.get('subject') == POSITION_SUBJECT and result['decision'] not in {'UNRESOLVED', 'NO_POSITION'} and not result.get('unit_assessment'):
+        return 'unit_contract_assessment_required'
+    return None
+
+
+def _plan_period(payload):
+    result = payload['result']
+    gap = assessment_gap(payload)
+    # A corrected explanation can keep an independently bound economic observation.
+    if gap == 'reassess_policy_reason':
+        gap = None
+    return (payload.get('allocation_method'), gap, result.get('planned_date', result.get('month')),
+            payload.get('policy', {}).get('basis') if payload.get('allocation_method') == ALLOCATION_METHOD else None,
+            payload.get('policy', {}).get('review_focus'))
+
+
 def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_version, reason):
     previous = objects.get(kind, object_id)
     version = previous['version'] if previous else 0
     if type(expected_version) is not int or expected_version != version:
         raise Conflict('the affected trading decision changed before submission')
-    if kind != 'REVIEW' and previous:
-        prior = previous['payload']
-        if {key: value for key, value in prior.items() if key != 'condition_sources'} == payload:
-            return previous
-        carried = _carry_conditions(objects, previous, payload['result']['conditions'], at=run['known_at'])
-        if carried:
-            payload = {**payload, 'condition_sources': carried}
+    if kind == 'PLAN':
+        for condition in payload['result']['conditions']:
+            predecessor = condition.get('predecessor')
+            if predecessor:
+                origin = _bound_record(objects, predecessor['target'])
+                if (origin['kind'] != kind or origin['object_id'] != object_id
+                        or _plan_period(origin['payload']) != _plan_period(payload)):
+                    raise Conflict('start a fresh market condition for this policy period; a retired decision cannot govern it')
+                prior = next((c for c in origin['payload']['result']['conditions']
+                              if c['id'] == predecessor['condition_id']), None)
+                if not prior or prior.get('review_of') != condition.get('review_of'):
+                    raise Conflict('the previous condition must review the same economic decision')
+    if kind == 'PLAN' and previous and _plan_period(previous['payload']) != _plan_period(payload):
+        if payload['result'].get('retired_conditions'):
+            raise ValueError('retire conditions within their original mandate; the new mandate starts independently')
+        _condition_transitions(objects, None, payload['result'], {}, at=run['known_at'])
+    elif kind != 'REVIEW':
+        prior = previous['payload'] if previous else {}
+        prior_conditions = {c['id']: c for c in prior.get('result', {}).get('conditions', [])}
+        # Provenance already established for the same test is part of its normal form.
+        for condition in payload['result']['conditions']:
+            original = prior_conditions.get(condition['id'], {})
+            if ('predecessor' in original and 'predecessor' not in condition
+                    and _condition_basis(condition) == _condition_basis(original)):
+                condition['predecessor'] = original['predecessor']
+        derived = {'condition_sources', 'open_prior_conditions', 'predecessor_reviews'}
+        if {key: value for key, value in prior.items() if key not in derived} == payload:
+            if decision_state(objects.db, previous, at=run['known_at'])['status'] != 'NEEDS_REVIEW':
+                return previous
+        monthly_risks = None
+        if kind == 'PLAN' and payload['policy']['kind'] == 'MONTHLY':
+            monthly_risks = monthly_holding_risks(payload['market_inputs'], {'inputs': payload['policy']})
+        transitions = _condition_transitions(objects, previous, payload['result'], prior_conditions,
+                                             at=run['known_at'], monthly_risks=monthly_risks)
+        payload = {**payload, **transitions}
     # The business horizon belongs to the decision itself. Generic expiry
     # handling must not require closing an unrelated or unverified forecast.
     known = run['known_at']
@@ -161,12 +433,311 @@ def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_v
     return objects.get(kind, object_id)
 
 
-def adopt_market(database, *, subject, expected_version, result, evidence, run):
-    primary = _text(result.get('primary'), 'primary market scenario')
+def _rate_expectation(terms, evidence, at):
+    """Keep a shared discount-rate baseline with the prices for which it was known."""
+    if not isinstance(terms, dict):
+        raise ValueError('rate_expectation needs the asset valuation cutoff and its public basis')
+    cutoff = _time(terms.get('as_of'), 'asset valuation cutoff')
+    sources = _evidence(terms.get('evidence'))
+    assets = terms.get('assets')
+    if (cutoff > millis(at) or any(ref not in evidence for ref in sources) or not isinstance(assets, list)
+            or not assets or not all(isinstance(a, str) and a.strip() for a in assets)):
+        raise ValueError('bind the affected assets and their actual public rate evidence at the valuation cutoff')
+    result = {'assets': sorted(set(assets)), 'as_of': terms['as_of'], 'evidence': sources,
+              'baseline': _text(terms.get('baseline'), 'what policy is priced and which incremental risk remains')}
+    future = terms.get('fed_funds')
+    if future is not None:
+        if not isinstance(future, dict):
+            raise ValueError('identify the monthly Fed funds contract used before the cutoff')
+        effective = date.fromisoformat(_text(future.get('effective_on'), 'first date at the expected new rate'))
+        if (future.get('contract_month') != effective.strftime('%Y-%m')
+                or _time(future.get('known_at'), 'known futures price time') > cutoff):
+            raise ValueError('use a contract covering the change and a futures price already available at the asset cutoff')
+        quote = _decimal(future.get('price'), 'Fed funds contract price')
+        prior = _return_percent(future.get('effr_pct'))
+        days = monthrange(effective.year, effective.month)[1]
+        change = (100 - quote - prior) * 100 * days / (days - effective.day + 1)
+        result['fed_funds'] = {'price': _amount_text(quote), 'effr_pct': _amount_text(prior),
+                               'effective_on': effective.isoformat(), 'contract_month': future['contract_month'],
+                               'known_at': future['known_at'], 'implied_change_bp': _amount_text(change.quantize(Decimal('.01')))}
+    return result
+
+
+def _cross_market(result, alternatives):
+    """Bind the joint pricing comparison to the markets and valuations in this public assessment."""
+    from .trading_report import MARKET_LABELS
+    cases = result.get('cross_market')
+    covered = set()
+    if not isinstance(cases, list) or not cases:
+        raise ValueError('supply result.cross_market as [{markets:[...],primary,alternatives:[...],participation}]; '
+                         'group BTC, SPX and NDX by economic exposure, with valuation/<name> for other relevant assets')
+    available = set(MARKET_LABELS) | {'valuation/' + name for name in result.get('valuations', {})}
+    for case in cases:
+        if not isinstance(case, dict) or case.keys() != {'markets', 'primary', 'alternatives', 'participation'}:
+            raise ValueError('give the affected markets, primary effect, one effect per alternative and participation versus waiting')
+        markets = case['markets']
+        if (not isinstance(markets, list) or not markets or not all(isinstance(m, str) and m in available for m in markets)
+                or len(set(markets)) != len(markets) or covered.intersection(markets)):
+            raise ValueError('bind distinct groups to the actual public market findings or product valuations in this decision')
+        covered.update(markets)
+        if not isinstance(case['alternatives'], list) or len(case['alternatives']) != alternatives:
+            raise ValueError('assess each group under every competing public scenario, in order')
+        for text in (case['primary'], *case['alternatives'], case['participation']):
+            _text(text, 'pricing effect or opportunity cost for ' + ', '.join(markets))
+    if not MARKET_LABELS.keys() <= covered:
+        raise ValueError('cover BTC, SPX and NDX; group shared drivers and explain independent pricing or bounded uncertainty')
+    return cases
+
+
+def investment_text(result, path, *, include_premise=False):
+    """Use the author's synthesis for readers and retain every group effect for portfolio research."""
+    from .trading_report import MARKET_LABELS
+    case, _, index = path.partition('/')
+    if case == 'participation':
+        text = finding_text(result['findings']['opportunities'])
+    else:
+        original = result['alternatives'][int(index)] if index else result['primary']
+        text = original if include_premise else result.get('scenario_sources', {}).get(path, {}).get('implication', original)
+    if not include_premise:
+        return text
+    for group in result.get('cross_market', []):
+        effect = group['alternatives'][int(index)] if index else group[case]
+        names = '、'.join(MARKET_LABELS.get(m, m.removeprefix('valuation/')) for m in group['markets'])
+        text += ' ' + names + '方面，' + effect.strip()
+    return text
+
+
+def _scenario(database, value, theses, evidence, at, path, sources):
+    if isinstance(value, str) and not theses:
+        return _text(value, 'economic market scenario')
+    if not isinstance(value, dict) or set(value) != {'source', 'quote', 'implication'}:
+        raise ValueError('give the economic scenario, or select a cycle thesis passage and its pricing implication')
+    from . import trading_theses
+    source = value['source']
+    quote = _text(value['quote'], 'the economic premise in its bound source')
+    if isinstance(source, dict):
+        source = _evidence([source])[0]
+        if source not in evidence:
+            raise ValueError('use an observation bound to this public judgement')
+        _quoted_observation(database, source, quote)
+    else:
+        name = _text(source, 'cycle thesis field')
+        key, _, field = name.removeprefix('thesis/').rpartition('/')
+        if not name.startswith('thesis/') or key not in theses or field not in ('claim', 'driver', 'alternative'):
+            raise ValueError('use a field of a cycle thesis bound to this public market')
+        thesis = trading_theses.bound(database, theses[key], at)['payload']
+        if quote not in (thesis.get(field) or ''):
+            raise ValueError('the economic premise must occur in its exact cycle thesis')
+    implication = _text(value['implication'], 'what this path implies at the current price')
+    sources[path] = {'source': source, 'quote': quote, 'implication': implication}
+    return quote + ' ' + implication
+
+
+def _finding_parts(value, names, path):
+    if not isinstance(value, dict) or value.keys() != set(names):
+        raise ValueError(f'{path} requires {", ".join(names)} from the investment assessment')
+    parts = {key: _text(value[key], path + '.' + key) for key in names}
+    if parts[names[-2]] == parts[names[-1]]:
+        raise ValueError(path + ' must distinguish the conclusion from its basis or the trigger from its consequence')
+    return parts
+
+
+def reader_risks(risks):
+    """Respect the independent author's selection and the original wording of older decisions."""
+    if any('report' in risk for risk in risks):
+        return [risk for risk in risks if risk.get('report')]
+    return risks
+
+
+def needs_risk_selection(risks):
+    return len(risks) > 1 and not any('report' in r for r in risks)
+
+
+def invalidation_text(risks):
+    return '\n\n'.join(risk['condition'] + ' ' + risk['consequence'] for risk in reader_risks(risks))
+
+
+def finding_text(item):
+    supporting = 'tradeoff' if 'tradeoff' in item else 'reason'
+    return item['conclusion'] + ' ' + item[supporting]
+
+
+def market_assessments(result):
+    assessments = dict(result['assessments'])
+    if 'findings' in result:
+        assessments.update({name: finding_text(item) for name, item in result['findings']['markets'].items()})
+    return assessments
+
+
+_MARKET_NUMBER = re.compile(r'(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.])')
+_CLOCK = re.compile(r'(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?!\d)')
+_NEXT_CHECK = re.compile(r'(?:先|再|随后|依次|接着)(?:看|核(?:查|实|对)?|查|验证|观察)([^，。；;！？\n]*)')
+_CLOSE_PRINT = re.compile(r'(?:收盘(?:价)?(?:为|于)?|收于|收|回吐至|回落至)\s*([\d,.]+(?:\s*[／/]\s*[\d,.]+)*)')
+
+
+_PRICE_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+_PRICE_GROUP = re.compile(r'(?<![\d.:])(' + _PRICE_NUMBER + r'(?:\s*(?:[、／/–—~～]|至|到|和|与)\s*' + _PRICE_NUMBER
+                          + r')*)\s*(USDT|USDC|USD(?:/股)?|美元(?:/股)?|点)(?![a-zA-Z])', re.I)
+_PRODUCT = re.compile(r'BTCUSDT|BTC|比特币|BNB|XAUT|QQQ|VOO|SPX|NDX', re.I)
+
+
+def _product(text, default=None):
+    names = _PRODUCT.findall(text)
+    return {'BTCUSDT': 'BTC', '比特币': 'BTC'}.get(names[-1].upper(), names[-1].upper()) if names else default
+
+
+def _price_levels(text, product, *, registered=False):
+    levels = set()
+    units = set()
+    for match in _PRICE_GROUP.finditer(text):
+        unit = match[2].upper().replace('美元', 'USD')
+        instrument = _product(text[:match.start()].rsplit('。', 1)[-1], product)
+        if instrument:
+            levels.update((instrument, unit, Decimal(n.replace(',', ''))) for n in _MARKET_NUMBER.findall(match[1]))
+            units.add(unit)
+    # Research price ladders can share the instrument and quote unit over several clauses.
+    named = {_product(name) for name in _PRODUCT.findall(text)}
+    if registered and product and len(units) == 1 and not named - {product}:
+        unit = next(iter(units))
+        for n in re.findall(r'(?<![\d.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?)(?![\d.]|\s*(?:万|亿|份|股|枚|张|%|bp))', text, re.I):
+            levels.add((product, unit, Decimal(n.replace(',', ''))))
+    return levels
+
+
+def monitoring_details(result, scenarios=None):
+    """Identify internal watch levels and observed close sequences in the author's public findings."""
+    from .trading_report import sentences
+    findings = result.get('findings')
+    if not findings:
+        return []
+    def timed_closes(text, product):
+        observations = set()
+        venue_units = None
+        for sentence in sentences(text):
+            declared = re.search(r'首项为\s*(USDT|USDC|USD)[、，,]其余为\s*(USDT|USDC|USD)', sentence, re.I)
+            if declared:
+                venue_units = tuple(declared.groups())
+            times = _CLOCK.findall(sentence)
+            prices = []
+            for close in _CLOSE_PRINT.finditer(sentence):
+                quoted = _PRICE_GROUP.match(sentence, close.start(1))
+                if quoted:
+                    name = _product(sentence[:close.start()], product)
+                    prices.extend((name, quoted[2].upper(), Decimal(n.replace(',', '')))
+                                  for n in _MARKET_NUMBER.findall(quoted[1]))
+                elif venue_units:
+                    printed = _MARKET_NUMBER.findall(close[1])
+                    if len(printed) > 1:
+                        prices.extend((product, venue_units[int(index > 0)], Decimal(n.replace(',', '')))
+                                      for index, n in enumerate(printed))
+            if len(times) == len(prices):
+                observations.update(zip(times, prices))
+            elif len(times) == 1:
+                observations.update((times[0], price) for price in prices)
+        return observations
+
+    levels = set()
+    for condition in result['conditions']:
+        levels.update(_price_levels(condition['criterion'], _product(condition['id']), registered=True))
+    passages = {'markets.' + name: finding_text(item) for name, item in findings['markets'].items()}
+    passages['opportunities'] = investment_text(result, 'participation')
+    passages['crosscheck'] = finding_text(findings['crosscheck'])
+    risks = reader_risks(findings['risks'])
+    for index, risk in enumerate(risks):
+        passages[f'risks.{index}'] = risk['condition'] + ' ' + risk['consequence']
+    paths = ['primary', *('alternative/' + str(i) for i in range(len(result['alternatives'])))]
+    if scenarios is None:
+        scenarios = [investment_text(result, path) for path in paths]
+    passages.update(zip(paths, scenarios))
+    sources = result.get('scenario_sources', {})
+    products = {path: _product(str(source.get('source', ''))) for path, source in sources.items()}
+    for index, risk in enumerate(risks):
+        source = risk.get('source', '')
+        products[f'risks.{index}'] = _product(source, products.get(source))
+    affected = set()
+    for path, text in passages.items():
+        product = products.get(path) or (_product(path) if path.startswith('markets.') else None)
+        for check in _NEXT_CHECK.finditer(text):
+            local = _product(text[:check.start()].rsplit('。', 1)[-1], product)
+            if _price_levels(check[1], local) & levels:
+                affected.add(path)
+    for name in findings['markets']:
+        path = 'markets.' + name
+        matches = timed_closes(passages[path], name) & timed_closes(result['assessments'].get(name, ''), name)
+        if len({clock for clock, _ in matches}) > 1 and len({price for _, price in matches}) > 1:
+            affected.add(path)
+    return sorted(affected)
+
+
+def public_findings(result, assessments, scenarios, conditions):
+    """Adopt the author's investment arguments separately from the observations used to test them."""
+    from .trading_report import MARKET_LABELS, sentences
+    value = result.get('findings')
+    if not isinstance(value, dict) or value.keys() != {'markets', 'opportunities', 'crosscheck', 'risks'}:
+        raise ValueError('submit result.findings with markets {BTC,SPX,NDX} each {conclusion,reason}, opportunities '
+                         '{conclusion,tradeoff}, crosscheck {conclusion,reason} and risks [{source,condition,consequence,report?}]; '
+                         'the report shows these adopted findings and scenario implications')
+    markets = value['markets']
+    if not isinstance(markets, dict) or markets.keys() != MARKET_LABELS.keys():
+        raise ValueError('give each of BTC, SPX and NDX its pricing conclusion and decisive reason')
+    markets = {name: _finding_parts(item, ('conclusion', 'reason'), 'markets.' + name) for name, item in markets.items()}
+    opportunity = _finding_parts(value['opportunities'], ('conclusion', 'tradeoff'), 'opportunities')
+    crosscheck = _finding_parts(value['crosscheck'], ('conclusion', 'reason'), 'crosscheck')
+    raw_risks = value['risks']
+    if not isinstance(raw_risks, list) or not raw_risks:
+        raise ValueError('identify the observable invalidation and its consequence for the affected judgement')
+    risks = []
+    for raw in raw_risks:
+        if not isinstance(raw, dict):
+            raise ValueError('identify the source, condition and consequence of each investment risk')
+        risk = _finding_parts({k: v for k, v in raw.items() if k != 'report'}, ('source', 'condition', 'consequence'), 'risks')
+        if 'report' in raw:
+            if not isinstance(raw['report'], bool):
+                raise ValueError('use a boolean to select a decisive risk for the reader')
+            risk['report'] = raw['report']
+        risks.append(risk)
+    if needs_risk_selection(risks) or not reader_risks(risks):
+        raise ValueError('select the decisive invalidations with report:true when choosing among several risks; keep the remaining conditions in research')
+    subjects = {'conclusion', 'primary', 'value', *('alternative/' + str(i) for i in range(len(result['alternatives']))),
+                *('assessment/' + name for name in markets), *('valuation/' + name for name in result.get('valuations', {}))}
+    if any(risk['source'] not in subjects for risk in risks):
+        raise ValueError('bind each invalidation to the actual scenario, market or valuation it would change')
+    # A decisive observation may be quoted. Successive instructions copied from an internal
+    # review route, or a whole observation paragraph embedded in other claims, remain research.
+    def compact(text):
+        return ''.join(text.split())
+
+    routes = set()
+    for condition in conditions:
+        lines = sentences(condition['criterion'])
+        routes.update(compact(a + b) for a, b in zip(lines, lines[1:]))
+    notes = list(assessments.values())
+    notes.extend(v['price_implication'] for v in result.get('valuations', {}).values()
+                 if isinstance(v, dict) and isinstance(v.get('price_implication'), str))
+    observations = {compact(text) for text in notes if len(sentences(text)) > 1}
+    passages = [finding_text(item) for item in (*markets.values(), crosscheck)]
+    passages.append(investment_text({**result, 'findings': {'opportunities': opportunity}}, 'participation'))
+    passages.extend(risk['condition'] + ' ' + risk['consequence'] for risk in reader_risks(risks))
+    for text in [*passages, *scenarios]:
+        body = compact(text)
+        if any(route in body for route in routes) or any(raw != body and raw in body for raw in observations):
+            raise ValueError('summarize what changes the investment judgement; leave the copied monitoring sequence or observation block in the research inputs')
+    findings = {'markets': markets, 'opportunities': opportunity, 'crosscheck': crosscheck, 'risks': risks}
+    affected = monitoring_details({**result, 'findings': findings, 'assessments': assessments, 'conditions': conditions}, scenarios)
+    if affected:
+        raise ValueError('adopt what the observed move or decisive threshold changes in ' + ', '.join(affected)
+                         + '; keep individual timed closes and next-price checks in assessments and conditions')
+    return findings
+
+
+def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None):
+    scenario_sources = {}
     alternatives = result.get('alternatives')
     if not isinstance(alternatives, list) or not alternatives:
         raise ValueError('a market judgement needs a competing scenario')
-    alternatives = [_text(value, 'competing market scenario') for value in alternatives]
+    primary = _scenario(database, result.get('primary'), theses or {}, evidence, run['known_at'], 'primary', scenario_sources)
+    alternatives = [_scenario(database, value, theses or {}, evidence, run['known_at'], f'alternative/{i}', scenario_sources)
+                    for i, value in enumerate(alternatives)]
     if primary in alternatives or len(set(alternatives)) != len(alternatives):
         raise ValueError('market scenarios must be distinct')
     assessments = result.get('assessments', {})
@@ -174,10 +745,36 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run):
         raise ValueError('scoped public assessments must use named investment questions')
     assessments = {_text(key, 'actual market subject'): _text(value, 'scoped market assessment')
                    for key, value in assessments.items()}
+    horizon = _horizon(result, run)
+    valuations = result.get('valuations', {})
+    if not isinstance(valuations, dict) or valuations.keys() & assessments.keys():
+        raise ValueError('write each product valuation once, separately from other market assessments')
+    paths = {'primary': primary, 'alternatives': alternatives, 'scenario_sources': scenario_sources,
+             'cross_market': _cross_market(result, len(alternatives))}
+    arguments = [investment_text(paths, 'primary'), *(investment_text(paths, f'alternative/{i}') for i in range(len(alternatives)))]
+    findings = public_findings(result, assessments, arguments, horizon['conditions'])
     judgement = {'conclusion': _text(result.get('conclusion'), 'market conclusion'),
-                 'primary': primary, 'alternatives': alternatives,
-                 'value': _text(result.get('value'), 'risk and reward at current prices'),
-                 'assessments': assessments, **_horizon(result, run)}
+                 'primary': primary, 'alternatives': alternatives, 'findings': findings, 'cross_market': paths['cross_market'],
+                 'value': investment_text({**paths, 'findings': findings}, 'participation'),
+                 'crosscheck': finding_text(findings['crosscheck']),
+                 'invalidation': invalidation_text(findings['risks']),
+                 'assessments': assessments, **horizon}
+    if scenario_sources:
+        judgement['scenario_sources'] = scenario_sources
+    if event_comparisons:
+        judgement['event_comparisons'] = event_comparisons
+    if result.get('rate_expectation') is not None:
+        judgement['rate_expectation'] = _rate_expectation(result['rate_expectation'], evidence, run['known_at'])
+    if theses:
+        judgement['theses'] = theses
+        evidence = [*evidence, *({'type': 'ENTITY', **ref} for ref in theses.values())]
+    if valuations:
+        condition_ids = {condition['id'] for condition in judgement['conditions']}
+        judgement['valuations'] = {_text(name, 'valuation subject'): _valuation(database, name, terms, condition_ids, evidence)
+                                   for name, terms in valuations.items()}
+        if not any(v.get('holding_case') for v in judgement['valuations'].values()):
+            raise ValueError('form the holding-period investment cases before using the asset valuations for policy; '
+                             'record UNESTABLISHED where the original evidence cannot distinguish the explanations')
     return _save(Entities(database), kind='DECISION', object_id=_object_id(MARKET_PREFIX, subject), scope='PUBLIC',
                  payload={'subject': subject, 'result': judgement}, evidence=_evidence(evidence), run=run,
                  expected_version=expected_version, reason=judgement['conclusion'])
@@ -194,7 +791,7 @@ def _monthly(result, judgement, budget):
         amount = _decimal(candidate.get('amount'), 'alternative amount')
         if amount in alternatives or amount > budget:
             raise ValueError('basket alternatives must be unique and fit its own budget')
-        alternatives[amount] = _text(candidate.get('reason'), 'alternative risk and return basis')
+        alternatives[amount] = _text(candidate.get('reason'), 'why this contribution is preferable or inferior for this capital')
     if not {Decimal(0), budget} <= alternatives.keys():
         raise ValueError('a basket must compare its full contribution and skipping')
     judgement['comparisons'] = [{'amount': _amount_text(amount), 'reason': alternatives[amount]}
@@ -208,11 +805,372 @@ def _monthly(result, judgement, budget):
     # The selected alternative is the amount source. Accept `amount` as its
     # spelling for callers that already express a choice by contribution size.
     amount = _decimal(result.get('amount'), 'selected basket contribution')
-    if amount not in alternatives or ((amount == 0) != (choice == 'SKIP')):
+    if amount not in alternatives or ((amount == 0) != (choice in {'SKIP', 'DEFER'})):
         raise ValueError('the selected contribution must match the chosen basket alternative')
     judgement['amount'] = _amount_text(amount)
+    other = alternatives.keys() - {amount}
+    if 'runner_up_amount' in result:
+        runner_up = _decimal(result['runner_up_amount'], 'next-best contribution')
+    elif len(other) == 1:
+        runner_up = next(iter(other))
+    else:
+        raise ValueError('identify the next-best compared contribution in runner_up_amount')
+    if runner_up not in other:
+        raise ValueError('the next-best contribution must be a different compared alternative')
+    judgement['runner_up_amount'] = _amount_text(runner_up)
     if 0 < amount < budget:
         judgement['amount_basis'] = _text(result.get('amount_basis'), 'why a partial amount beats the full plan')
+
+
+def needs_nav_review(name, value):
+    # GLD's official fund NAV and its US closing quote normally have different fixings.
+    return ('GLD' in value.get('assets', (name,)) and value.get('reference') is not None
+            and 'nav_comparison' not in value)
+
+
+def monthly_price_bases(selected, choice):
+    """Bind the current-price judgements used to rank the basket. Raw observations stay in basis."""
+    valuations = {key: v for key, v in selected.items() if key.startswith('valuation/')}
+    sources = choice.get('price_basis')
+    if sources is None:
+        sources = [key for key, value in valuations.items() if value.get('price_implication') and not needs_nav_review(key, value)]
+    elif not isinstance(sources, list):
+        sources = [sources]
+    supporting = choice.get('supporting_price_bases', [])
+    if not isinstance(supporting, list):
+        raise ValueError('supporting_price_bases must list the other bound price judgements')
+    sources = [*sources, *supporting]
+    if not sources:
+        raise ValueError('a ranked basket needs a frozen judgement about the value at the compared price')
+    anchors = {}
+    for source in sources:
+        name = source.get('valuation') if isinstance(source, dict) else source
+        if not isinstance(name, str) or name not in valuations or name in anchors:
+            raise ValueError('cite each decisive bound valuation once in price_basis')
+        implication = valuations[name].get('price_implication')
+        if not implication:
+            raise ValueError('complete the current-price judgement for ' + name + ' before ranking the basket')
+        if needs_nav_review(name, valuations[name]):
+            raise ValueError('the fund price and NAV fixing have not been compared; rank from another decisive valuation '
+                             'or reassess the fund without treating their difference as a cost')
+        anchor = {'valuation': name, 'quote': implication}
+        if isinstance(source, dict) and source != anchor:
+            raise ValueError('price_basis must cite the current frozen price implication for ' + name)
+        anchors[name] = anchor
+    return list(anchors.values())
+
+
+def _ranking_basis(database, selected, anchor, at):
+    """Bind the reason for preferring an amount to a public input independent of the basket simulation."""
+    if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'}:
+        raise ValueError('in comparison_at_price.ranking_basis cite {source,quote} from a selected public market input')
+    name = _text(anchor['source'], 'bound market input used to rank the amounts')
+    quote = _text(anchor['quote'], 'decisive passage in the frozen market input')
+    value = selected.get(name)
+    if name.startswith('thesis/') and value:
+        from . import trading_theses
+        value = trading_theses.bound(database, value, at)['payload']
+    if isinstance(value, dict):
+        passages = [value.get(k) for k in ('assessment', 'basis', 'price_implication', 'driver', 'alternative',
+                                           'priced_in', 'claim', 'conclusion', 'reason', 'baseline')]
+    else:
+        passages = value if isinstance(value, list) else [value]
+    if not any(isinstance(p, str) and quote in p for p in passages):
+        raise ValueError('the ranking passage must occur in the cited frozen market input from market_refs')
+    return {'source': name, 'quote': quote}
+
+
+def _monthly_reason(policy, choice, rationale):
+    group = '／'.join(policy['inputs']['weights'])
+    action = {'DEFER': '月内暂缓', 'SKIP': '结束本月计划', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
+    unit = policy['currency']
+    deadline = '，复评期限 ' + choice['defer_until'] if choice.get('defer_until') else ''
+    constraint = choice.get('account_constraint')
+    if constraint and Decimal(choice['amount']) < Decimal(policy['budget']):
+        difference = _amount_text(Decimal(policy['budget']) - Decimal(choice['amount']))
+        cause = '本期可用资金不足' if constraint['kind'] == 'FUNDING' else constraint['exposure'] + ' 的敞口限制了新增投入'
+        return (f"{choice['planned_date']} {group} 组{action}，{cause}，由 {policy['budget']} {unit} "
+                f"调至 {choice['amount']} {unit}，减少 {difference} {unit}{deadline}。{rationale}")
+    return f"{choice['planned_date']} {group} 组{action}，建议 {choice['amount']} {unit}{deadline}。{rationale}"
+
+
+def _return_percent(value):
+    try:
+        rate = Decimal(str(value))
+    except InvalidOperation as error:
+        raise ValueError('give a scenario total return in percent') from error
+    if not rate.is_finite() or rate < -100:
+        raise ValueError('a cash or unlevered spot scenario return must be finite and at least -100 percent')
+    return rate
+
+
+def _basket_comparison(raw, policy, judgement):
+    if not isinstance(raw, dict):
+        raise ValueError('supply the investment holding period, what would reverse the choice and any comparable cases')
+    holding = _text(raw.get('holding_period'), 'holding_period for the investment purpose (next review belongs in conditions)')
+    comparison = {'holding_period': holding,
+                  'horizon': _text(raw.get('horizon', holding), 'common time horizon of the scenario returns'),
+                  'switch_when': _text(raw.get('switch_when'), 'observable change that would reverse the choice')}
+    cases = raw.get('cases', [])
+    if not isinstance(cases, list):
+        raise ValueError('cases must be a list of comparable scenarios')
+    weights = policy['inputs']['weights']
+    extra = abs(Decimal(judgement['amount']) - Decimal(judgement['runner_up_amount']))
+    for case in cases:
+        if not isinstance(case, dict) or not isinstance(case.get('returns_pct'), dict) or case['returns_pct'].keys() != weights.keys():
+            raise ValueError('each measured scenario needs total returns for the confirmed constituents, including assumed flat legs')
+        assumption = _text(case.get('assumption'), 'basis and assumptions of the scenario')
+        rates = {k: _return_percent(v) for k, v in case['returns_pct'].items()}
+        cash = _return_percent(case.get('cash_pct'))
+        basket = sum(Decimal(str(w)) * rates[k] for k, w in weights.items()) / 100
+        comparison.setdefault('cases', []).append({
+            'assumption': assumption, 'returns_pct': {k: _amount_text(v) for k, v in rates.items()},
+            'cash_pct': _amount_text(cash), 'more_invested_advantage': _amount_text(extra * (basket - cash) / 100)})
+    return comparison
+
+
+def allocation_decision_text(payload):
+    choice = payload['result']
+    if payload['policy']['kind'] == 'TOPUP':
+        from .trading_topup import summary
+        return summary(choice)
+    if payload['policy']['kind'] == 'OPPORTUNITY' and payload.get('allocation_method') == ALLOCATION_METHOD:
+        policy = payload['policy']
+        action = {'WAIT': '等待', 'PARTICIPATE': '参与', 'AVOID': '回避', 'UNRESOLVED': '待复评'}[choice['decision']]
+        asset = policy.get('asset', '')
+        amount = choice.get('amount')
+        size = ('，建议 ' + amount + ' ' + policy['currency']) if amount is not None else ''
+        name = f'独立 {asset} 现货机会' if asset else '独立现货机会'
+        return f"{choice.get('month', '')} {name}{action}{size}。".lstrip() + choice['reason']
+    return monthly_decision_text(choice)
+
+
+def monthly_decision_text(choice):
+    if 'planned_date' in choice:
+        return choice['reason']
+    comparison = choice.get('comparison_at_price')
+    if not comparison:
+        return None
+    if 'holding_period' in comparison:
+        return choice['reason']
+    # Earlier decisions stored the adopted explanation in separate passages.
+    parts = [choice['reason']]
+    for sentence in (choice['opportunity_cost'], comparison['switch_when'], choice.get('month_close_reason')):
+        if sentence and not any(sentence in part for part in parts):
+            parts.append(sentence)
+    return '\n\n'.join(parts)
+
+
+def _next_month(day):
+    year, month = (day.year + 1, 1) if day.month == 12 else (day.year, day.month + 1)
+    return date(year, month, 1)
+
+
+def contribution_schedule(policy, at, previous=None, *, run_ref=None):
+    zone = ZoneInfo(policy['calendar'])
+    today = utc(at).astimezone(zone).date()
+    day = policy['day_of_month']
+    anchor = today.replace(day=min(day, monthrange(today.year, today.month)[1]))
+    first = policy.get('first_plan_date')
+    if first and anchor < date.fromisoformat(first):
+        return {'planned_date': first}
+    payload = (previous or {}).get('payload', {})
+    prior = payload.get('result', {})
+    if (run_ref is not None and previous and previous.get('source_ref') == run_ref
+            and prior.get('settled_deferral') and prior.get('planned_date') == anchor.isoformat()):
+        return {'planned_date': prior['planned_date']}
+    until = None
+    if prior.get('decision') == 'DEFER' and previous.get('known_ms', 0) <= millis(at):
+        if prior.get('planned_date') == anchor.isoformat():
+            mandate = payload.get('policy', {})
+            same_budget = all(mandate.get(k) == policy.get(k) for k in ('budget', 'currency', 'calendar', 'day_of_month'))
+            if same_budget and mandate.get('weights') == policy['inputs']['weights']:
+                until = prior.get('defer_until')
+        elif (not payload.get('allocation_method') and prior.get('month') == anchor.strftime('%Y-%m')
+              and prior.get('valid_until') and prior.get('conditions')):
+            # The old monthly writer bounded DEFER by valid_until and an in-month
+            # review. Carry only that window for the identical investment mandate.
+            inputs = {k: v for k, v in policy['inputs'].items() if k != 'day_of_month'}
+            historical = {k: v for k, v in inputs.items() if k not in ('purpose', 'constraints', 'effective_from')}
+            bases = {fingerprint(encode({'kind': 'MONTHLY', 'inputs': v})) for v in (inputs, historical)}
+            if payload.get('policy', {}).get('basis') in bases:
+                until = prior['valid_until']
+    following = _next_month(anchor)
+    boundary = datetime(following.year, following.month, 1, tzinfo=zone)
+    if until and utc(at) < utc(until) <= boundary and utc(until).astimezone(zone).date() >= anchor:
+        return {'planned_date': anchor.isoformat(), 'deferred_until': until}
+    if today > anchor:
+        anchor = following.replace(day=min(day, monthrange(following.year, following.month)[1]))
+    return {'planned_date': anchor.isoformat()}
+
+
+def planned_date(policy, at, previous=None):
+    return contribution_schedule(policy, at, previous)['planned_date']
+
+
+def account_constraint(result, policy, selected=None, *, at=None):
+    constraint = result.get('account_constraint')
+    if constraint is None:
+        return None
+    view = policy.get('account_view', {})
+    funds = view.get('planning_funds', {})
+    if not isinstance(constraint, dict) or not view.get('basis') or constraint.get('basis') != view['basis']:
+        raise Conflict('bind the account exception to the reconciled whole-account snapshot')
+    kind = constraint.get('kind')
+    unit = policy['currency']
+    if kind == 'FUNDING':
+        from .trading_accounts import STABLECOINS
+        if unit in STABLECOINS:
+            from .trading_topup import cash_forecast
+            pool = funds['pool']
+            forecast = cash_forecast(funds, Decimal(pool['outstanding']), Decimal(0), at)
+            row = next((v for v in forecast or () if v['date'] == result.get('planned_date')), None)
+            if not row or not pool['complete'] or Decimal(row['balance']) >= 0:
+                raise ValueError('the reconciled shared cash does not establish a dated contribution shortfall')
+            capacity = max(Decimal(0), Decimal(row['balance']) + Decimal(row['contribution']))
+            facts = {'eligible': _amount_text(capacity), 'scheduled': row['contribution'], 'currency': pool['currency']}
+        else:
+            eligible = funds['eligible'].get(unit)
+            if not funds.get('funding_coverage', {}).get(unit) or eligible is None or Decimal(eligible) >= Decimal(funds['monthly'][unit]):
+                raise ValueError('the reconciled wallets do not establish a shortfall for the scheduled currency')
+            facts = {'eligible': eligible, 'scheduled': funds['monthly'][unit], 'currency': unit}
+    elif kind == 'CONCENTRATION':
+        group = constraint.get('exposure')
+        from .trading_accounts import COMMON_EXPOSURES
+        group = next((name for name, members in COMMON_EXPOSURES.items() if group in members), group)
+        exposure = funds.get('exposures', {}).get(group)
+        rate, total = funds.get('usd_per_unit', {}).get(unit), funds.get('total_usd')
+        if not exposure or not rate or not total or Decimal(total) <= 0:
+            raise Conflict('identify the measured risk group, whole-account value and settlement-currency valuation')
+        weights = policy['inputs']['weights']
+        fraction = sum((Decimal(str(weights.get(a, 0))) for a in exposure['assets']), Decimal(0)) / 100
+        amounts = {_decimal(c.get('amount'), 'compared contribution') for c in result.get('comparisons', ())}
+        budget = Decimal(policy['budget'])
+        if (fraction <= 0 or not {Decimal(0), budget} <= amounts or not any(0 < a < budget for a in amounts)
+                or any(a > budget for a in amounts)):
+            raise ValueError('compare full, reduced and zero contributions for the affected risk exposure')
+        held = Decimal(exposure['value_usd'])
+        paths = {_amount_text(a): {'value_usd': _amount_text(held + a * Decimal(rate) * fraction),
+                                   'account_pct': _amount_text((held + a * Decimal(rate) * fraction) * 100 / Decimal(total))}
+                 for a in sorted(amounts)}
+        facts = {'exposure': group, 'assets': exposure['assets'], 'current_usd': exposure['value_usd'],
+                 'total_usd': total, 'alternatives': paths}
+        limit = constraint.get('policy_limit_pct')
+        if limit is not None:
+            cap = _decimal(limit, 'confirmed exposure capacity in percent')
+            if not 0 < cap <= 100 or not re.search(re.escape(group) + r'\s*(?:风险上限|敞口上限|exposure limit)\s*'
+                    + re.escape(_amount_text(cap)) + r'\s*[%％]', str(policy['inputs'].get('constraints', '')), re.I):
+                raise Conflict('use the actual group limit in the confirmed mandate')
+            if Decimal(paths[_amount_text(budget)]['account_pct']) <= cap:
+                raise Conflict('full investment is already inside this risk capacity')
+            feasible = [a for a in amounts if Decimal(paths[_amount_text(a)]['account_pct']) <= cap]
+            if result.get('amount') is not None and _decimal(result['amount'], 'selected amount') != max(feasible, default=Decimal(0)):
+                raise Conflict('select the largest compared contribution consistent with the stated capacity')
+            facts['policy_limit_pct'] = _amount_text(cap)
+        else:
+            basis = _decision_case(selected or {}, constraint.get('risk_basis'), policy, states={'IMPAIRED', 'OPEN_RISK'})
+            if set(exposure['assets']).isdisjoint((selected or {})[basis['source']]['assets']):
+                raise Conflict('the cited risk must affect this actual correlated holding')
+            scenarios = (result.get('comparison_at_price') or {}).get('cases', [])
+            if len(scenarios) < 2:
+                raise ValueError('compare the loss avoided and the upside foregone across the adverse and recovery cases')
+            gaps = []
+            for case in scenarios:
+                rates = case.get('returns_pct', {})
+                if rates.keys() != weights.keys():
+                    raise ValueError('use the same original basket for each concentration outcome')
+                gaps.append(sum(Decimal(str(w)) * _return_percent(rates[a]) / 100 for a,w in weights.items())
+                            - _return_percent(case.get('cash_pct')))
+            if min(gaps) >= 0 or max(gaps) <= 0:
+                raise ValueError('show both the material risk of adding and the opportunity cost of waiting')
+            facts.update(risk_basis=basis, risk_tradeoff=_text(constraint.get('risk_tradeoff'),
+                         'why the selected exposure is tolerable and the extra concentration outweighs the cost of waiting'))
+    else:
+        raise ValueError('select the observed funding or concentration constraint')
+    return {'kind': kind, 'basis': view['basis'], **facts,
+            'reason': _text(constraint.get('reason'), 'how this exposure or cash constraint changes the contribution')}
+
+
+def scheduled_contribution(database, result, judgement, policy, selected, run, previous):
+    schedule = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])
+    target = schedule['planned_date']
+    if result.get('planned_date') != target:
+        raise Conflict('assess the contribution for the policy date ' + target)
+    choice = judgement['decision']
+    group = '／'.join(policy['inputs']['weights'])
+    budget, unit = policy['budget'], policy['currency']
+    judgement.update(planned_date=target, month=target[:7])
+    if utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() == target:
+        judgement['assessed_on_policy_date'] = True
+    previous_payload = (previous or {}).get('payload', {})
+    if schedule.get('deferred_until') and previous_payload.get('allocation_method') != ALLOCATION_METHOD:
+        judgement['deferred_from'] = {'decision': binding(previous), 'until': schedule['deferred_until']}
+    elif previous_payload.get('result', {}).get('planned_date') == target:
+        origin = previous_payload['result'].get('deferred_from')
+        if origin:
+            judgement['deferred_from'] = origin
+    if target < utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() and choice != 'DEFER':
+        judgement['settled_deferral'] = True
+    constraint = account_constraint(result, policy, selected, at=run['known_at'])
+    if constraint:
+        judgement['account_constraint'] = constraint
+    if choice == 'UNRESOLVED':
+        if result.get('amount') is not None:
+            raise ValueError('an unresolved major risk has no selected contribution')
+        risk = _text(result.get('material_risk'), 'which material risk could reverse the scheduled allocation')
+        if not constraint:
+            judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
+                                                    states={'IMPAIRED', 'OPEN_RISK'})
+        reason = _text(result.get('reason'), 'why the outstanding risk could change the scheduled amount')
+        judgement.update(amount=None, material_risk=risk, reason=f"{target} {group} 组基准 {budget} {unit}，本期金额待复评。"
+                         + ' '.join(dict.fromkeys((risk, reason, judgement['gap'], judgement['opportunity_cost']))))
+        return
+    amount = _decimal(result.get('amount'), 'recommended contribution')
+    if choice == 'CONTINUE' and amount == Decimal(budget):
+        if monthly_holding_risks(selected, policy):
+            acceptance = result.get('risk_acceptance')
+            if not isinstance(acceptance, dict):
+                raise ValueError('explain why the dated basket can bear its material holding risk and what would change its amount')
+            judgement['risk_acceptance'] = {k: _text(acceptance.get(k), label) for k, label in (
+                ('reason', 'why this exposure is tolerable at the scheduled date given its weight and holding period'),
+                ('switch_when', 'what observable change would alter the scheduled amount'))}
+            reason = ' '.join(dict.fromkeys(judgement['risk_acceptance'].values()))
+        else:
+            reason = _text(result.get('reason'), 'why the scheduled contribution remains appropriate')
+        judgement.update(amount=budget, reason=f"{target} {group} 组按定投基准安排 {budget} {unit}。" + reason)
+        return
+    risk = _text(result.get('material_risk'), 'identify the material risk left uncompensated at the current price')
+    judgement['material_risk'] = risk
+    _monthly(result, judgement, Decimal(budget))
+    if choice == 'SKIP':
+        judgement['month_close_reason'] = _text(result.get('month_close_reason'), 'why skip the scheduled contribution')
+    if choice == 'DEFER':
+        end = utc(_text(result.get('defer_until'), 'deadline of this scheduled risk exception'))
+        zone = ZoneInfo(policy['calendar'])
+        following = _next_month(date.fromisoformat(target))
+        boundary = datetime(following.year, following.month, 1, tzinfo=zone)
+        if (end <= utc(run['known_at']) or end.astimezone(zone).date().isoformat() < target or end > boundary
+                or not any(millis(run['known_at']) < millis(c['review_at']) <= millis(end) for c in judgement['conditions'])
+                or (schedule.get('deferred_until') and end > utc(schedule['deferred_until']))):
+            raise ValueError('use an outstanding review within the original in-month deferral window')
+        judgement['defer_until'] = result['defer_until']
+    if not constraint or result.get('price_basis'):
+        primary, *supporting = monthly_price_bases(selected, result)
+        judgement['price_basis'] = primary
+        if supporting:
+            judgement['supporting_price_bases'] = supporting
+    comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
+    anchor = result['comparison_at_price'].get('ranking_basis')
+    if constraint:
+        comparison['ranking_basis'] = {'source': 'account', 'quote': constraint['reason']}
+    else:
+        judgement['case_basis'] = _decision_case(selected, anchor, policy, states={'IMPAIRED'})
+        comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
+    judgement['comparison_at_price'] = comparison
+    rationale = _text(result.get('reason'), 'why the evidenced impairment warrants this departure from the '
+                      'standing contribution despite the strongest case for investing; use scenarios to test the cost')
+    judgement['report_selected_amount'] = True
+    judgement['reason'] = _monthly_reason(policy, judgement, rationale)
 
 
 def _monthly_window(policy, judgement, run):
@@ -222,8 +1180,12 @@ def _monthly_window(policy, judgement, run):
         raise ValueError('unknown planning calendar') from exc
     decided = utc(run['known_at']).astimezone(tz)
     year, month = (decided.year + 1, 1) if decided.month == 12 else (decided.year, decided.month + 1)
-    if millis(judgement['valid_until']) > millis(datetime(year, month, 1, tzinfo=tz)):
+    month_end = millis(datetime(year, month, 1, tzinfo=tz))
+    if millis(judgement['valid_until']) > month_end:
         raise ValueError('a monthly choice cannot outlive the confirmed planning month')
+    if judgement['decision'] == 'DEFER' and not any(
+            millis(run['known_at']) < millis(c['review_at']) < month_end for c in judgement['conditions']):
+        raise ValueError('deferring this contribution needs an outstanding review within the planning month')
     return decided.strftime('%Y-%m')
 
 
@@ -242,25 +1204,529 @@ def _opportunity(judgement, policy, result, budget):
     zone = result.get('value_zone')
     if zone is None and choice != 'PARTICIPATE':
         return
+    judgement['value_zone'] = _value_zone(zone)
+
+
+def _value_zone(zone):
     if not isinstance(zone, dict):
-        raise ValueError('participation requires an established value zone')
+        raise ValueError('an established value zone needs its bounds, quote unit and basis')
     low = _decimal(zone.get('lower'), 'value zone lower bound')
     high = _decimal(zone.get('upper'), 'value zone upper bound')
     if not 0 < low < high:
         raise ValueError('established value zone needs ordered positive bounds')
-    judgement['value_zone'] = {'lower': _amount_text(low), 'upper': _amount_text(high),
-                               'quote_unit': _text(zone.get('quote_unit'), 'value zone quote unit'),
-                               'basis': _text(zone.get('basis'), 'value zone evidence basis')}
+    return {'lower': _amount_text(low), 'upper': _amount_text(high),
+            'quote_unit': _text(zone.get('quote_unit'), 'value zone quote unit'),
+            'basis': _text(zone.get('basis'), 'value zone evidence basis')}
 
 
-def market_inputs(record):
+def _quoted_observation(database, source, quote, *, valuation=False, with_time=False):
+    """Bind the economic datum used by the author to the original frozen observation."""
+    timing = None
+    if source['type'] == 'ENTITY':
+        if valuation and source['object_id'].startswith('trading/forecast/'):
+            raise ValueError('use the asset economic observation as the primary valuation reference')
+        record = Entities(database).get(source['kind'], source['object_id'], version=source['version'])
+        if not record or record['scope'] != 'PUBLIC' or record['digest'] != source['digest']:
+            raise ValueError('use the exact public research or observation for the valuation')
+        value = record['payload']
+    elif source['type'] == 'OBSERVATION':
+        row = database.one('SELECT digest,observed_ms,known_ms FROM observations WHERE product=%s AND series=%s '
+                           'AND item_key=%s AND observation_key=%s',
+                           tuple(source[k] for k in ('product', 'series', 'item_key', 'observation_key')))
+        if not row:
+            raise ValueError('the cited valuation observation is unavailable')
+        value = database.value(row['digest'])
+        if with_time:
+            timing = {k: row[k] for k in ('observed_ms', 'known_ms')}
+    elif 'sample' in source:
+        from .trading_theses import packet_observation
+        meta = database.metadata('trading.public.' + source['digest'].removeprefix('sha256:'))
+        _, value, timing = packet_observation(database, source, meta)
+    else:
+        value = database.value(source['digest'].removeprefix('sha256:'))
+    if isinstance(value, dict) and 'content' in value:
+        from urllib.parse import urlsplit
+        host = urlsplit(value.get('url', '')).hostname or ''
+        if valuation and (host == 'polymarket.com' or host.endswith('.polymarket.com')):
+            raise ValueError('use the asset economic observation as the primary valuation reference')
+        if with_time and value.get('observed_at'):
+            timing = {'observed_ms': millis(value['observed_at']), **({'known_ms':millis(value['known_at'])} if value.get('known_at') else {})}
+        value = value['content']
+    original = value if isinstance(value, str) else encode(value).decode('utf-8')
+    if quote not in original:
+        raise ValueError('the quoted observation must occur in its frozen original')
+    return timing if with_time else None
+
+
+def _valuation(database, name, terms, condition_ids, evidence):
+    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap'}
+    if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
+        raise ValueError('identify the factual value comparison for this product, or explicitly record reference=null')
+    basis = _text(terms.get('basis'), 'the independent value comparison that supports this price judgement')
+    sources = list(_evidence(terms.get('evidence', []), required=False))
+    reference = terms['reference']
+    if reference is not None:
+        if not isinstance(reference, dict) or set(reference) != {'source', 'quote'}:
+            raise ValueError('a valuation reference identifies its decisive observation with source and quote')
+        source = _evidence([reference['source']])[0]
+        if source not in evidence:
+            raise ValueError('cite valuation evidence from this frozen market judgement')
+        quote = _text(reference['quote'], 'the observed value used in the price comparison')
+        _quoted_observation(database, source, quote, valuation=True)
+        if quote not in basis:
+            raise ValueError('use the observed number or source phrase in the valuation basis')
+        reference = {'source': source, 'quote': quote}
+        if source not in sources:
+            sources.append(source)
+    if not sources or any(source not in evidence for source in sources):
+        raise ValueError('cite valuation evidence from this frozen market judgement')
+    assets = terms.get('assets', [name])
+    if not isinstance(assets, list) or not assets or any(not isinstance(a, str) or not a.strip() for a in assets):
+        raise ValueError('identify the products covered by this valuation')
+    refs = terms.get('condition_ids', [])
+    if (not isinstance(refs, list) or any(not isinstance(key, str) or key not in condition_ids for key in refs)
+            or len(refs) != len(set(refs))):
+        raise ValueError('a valuation must cite distinct conditions of this market judgement')
+    item = {'assessment': _text(terms.get('assessment'), 'price attractiveness over the investment horizon'),
+            'basis': basis, 'reference': reference,
+            'evidence': sources, 'assets': sorted(set(a.strip() for a in assets))}
+    if 'holding_case' in terms:
+        case = terms['holding_case']
+        if not isinstance(case, dict) or set(case) != {'state', 'horizon', 'observation', 'transmission', 'countercase'}:
+            raise ValueError('holding_case needs state,horizon,observation,transmission,countercase')
+        state = case['state']
+        if state not in ('INTACT', 'IMPAIRED', 'OPEN_RISK', 'UNESTABLISHED'):
+            raise ValueError('assess the uncompensated economic risk over the investment horizon')
+        observation = case['observation']
+        if observation is not None:
+            if (not isinstance(observation, dict) or set(observation) != {'source', 'quote'}
+                    or not isinstance(observation['source'], dict) or observation['source'] not in evidence
+                    or observation['source'].get('type') not in {'BLOB', 'OBSERVATION'}):
+                raise ValueError('bind the directly observed fact to its original frozen public source')
+            quote = _text(observation['quote'], 'original observed fact supporting the holding case')
+            _quoted_observation(database, observation['source'], quote)
+            if observation['source'] not in sources:
+                sources.append(observation['source'])
+        elif state != 'UNESTABLISHED':
+            raise ValueError('a conditional payout or unobserved scenario cannot establish a holding-period mechanism')
+        item['holding_case'] = {'state': state, 'observation': observation,
+                                **{k: _text(case[k], 'economic holding case ' + k)
+                                   for k in ('horizon', 'transmission', 'countercase')}}
+    if terms.get('holding_estimate') is not None:
+        estimate = terms['holding_estimate']
+        if (not isinstance(estimate, dict) or not isinstance(estimate.get('currency'), str)
+                or not re.fullmatch('[A-Z][A-Z0-9]{1,9}', estimate['currency'])
+                or estimate.get('asset') not in item['assets'] or not (item.get('holding_case') or {}).get('observation')):
+            raise ValueError('bind the projected holding value to the actual public product, unit and economic evidence')
+        base = _decimal(estimate.get('base'), 'central per-unit holding value including distributions')
+        adverse = _decimal(estimate.get('adverse'), 'adverse per-unit holding value')
+        if adverse > base:
+            raise ValueError('order the adverse and central holding values')
+        item['holding_estimate'] = {'asset': estimate['asset'], 'currency': estimate['currency'], 'base': _amount_text(base),
+                                    'adverse': _amount_text(adverse), 'horizon': _text(estimate.get('horizon'), 'estimate horizon'),
+                                    'premise': _text(estimate.get('premise'), 'observed drivers and valuation assumptions')}
+        if 'horizon_days' in estimate:
+            days = estimate['horizon_days']
+            if type(days) is not int or days <= 0:
+                raise ValueError('freeze a positive calendar-day count for the investment period')
+            item['holding_estimate']['horizon_days'] = days
+    if ('holding_case' in item and not item.get('holding_estimate') and not terms.get('holding_value_gap')):
+        raise ValueError('provide the common-horizon unit valuation or state the actual missing economic input for '+name)
+    if terms.get('holding_value_gap'):
+        if item.get('holding_estimate'):
+            raise ValueError('use the supported estimate or identify the missing economic input')
+        item['holding_value_gap']=_text(terms['holding_value_gap'],'which original economic evidence is missing for the horizon value')
+    if 'price_implication' in terms:
+        item['price_implication'] = _text(terms['price_implication'], 'what this price requires and what remains at risk')
+    if 'nav_comparison' in terms:
+        nav = terms['nav_comparison']
+        if nav is not None:
+            if not isinstance(nav, dict) or not {'market_at', 'nav_at'} <= nav.keys():
+                raise ValueError('supply the actual price and NAV fixing instants, or nav_comparison=null')
+            same = _time(nav['market_at'], 'market price fixing') == _time(nav['nav_at'], 'fund NAV fixing')
+            nav = {'market_at': nav['market_at'], 'nav_at': nav['nav_at'], 'same_time': same}
+        item['nav_comparison'] = nav
+    if refs:
+        item['condition_ids'] = sorted(refs)
+    if 'value_zone' in terms:
+        item['value_zone'] = _value_zone(terms['value_zone'])
+    return item
+
+
+def product_valuations(result):
+    """Expose a single judgement per product, including historical split-format assessments."""
+    return {name: terms if 'assessment' in terms else {**terms, 'assessment': result['assessments'][name]}
+            for name, terms in result.get('valuations', {}).items()}
+
+
+def _decision_case(selected, anchor, policy, *, states=None, subject=None):
+    """Use the public economic conclusion for the affected asset, formed before allocation."""
+    if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'} or not isinstance(anchor['source'], str):
+        raise ValueError('cite case_basis {source:"valuation/<name>",quote:<its full assessment>}')
+    name = anchor['source']
+    valuation = selected.get(name, {}) if name.startswith('valuation/') else {}
+    case = valuation.get('holding_case')
+    if not case or anchor['quote'] != valuation['assessment']:
+        raise ValueError('cite the complete adopted holding-period assessment for the relevant product; '
+                         'a price observation, simulated outcome or excerpt cannot rank the choices')
+    fields = policy.get('inputs', {})
+    assets = set(fields.get('weights', {}))
+    if policy['kind'] == 'OPPORTUNITY' and fields.get('asset'):
+        assets = {fields['asset']}
+    elif subject in {POSITION_SUBJECT, 'independent-opportunity'}:
+        assets = {'BTC'}
+    if assets and assets.isdisjoint(valuation['assets']):
+        raise ValueError('the economic reason must cover an asset in this policy')
+    if states and case['state'] not in states:
+        raise ValueError('the public holding-period judgement does not support this exception; use the scheduled '
+                         'contribution for ordinary volatility, or reassess a concrete material impairment upstream')
+    return {**anchor, 'state': case['state']}
+
+
+def basket_valuations(market_inputs, policy):
+    assets = set(policy['inputs']['weights'])
+    return {source: value for source, value in market_inputs.items()
+            if source.startswith('valuation/') and not assets.isdisjoint(value.get('assets', ()))}
+
+
+def monthly_holding_risks(inputs, policy):
+    return {key: value for key, value in basket_valuations(inputs, policy).items()
+            if value.get('holding_case', {}).get('state') in {'IMPAIRED', 'OPEN_RISK'}}
+
+
+def applies_to_monthly_risk(condition, risks):
+    if condition.get('review_of') in {'policy_date', 'account'}:
+        return True
+    valuation = risks.get(condition.get('review_of'))
+    return bool(valuation and ('market_condition' not in condition
+                               or condition['market_condition'] in valuation.get('conditions', {})))
+
+
+def monthly_review_conditions(result, policy, risks, target, at):
+    """A monthly review can reconsider only this dated contribution, from its date or its frozen holding risks."""
+    values = result.get('conditions')
+    if not isinstance(values, list):
+        raise ValueError('use an empty conditions list when only the standing schedule applies')
+    values = list(values)
+    if any(not isinstance(v, dict) or not isinstance(v.get('review_of'), str)
+           or ('market_condition' in v and not isinstance(v['market_condition'], str)) for v in values):
+        raise ValueError('a monthly condition must identify the policy date or an applicable frozen holding risk')
+    explicit = {(v['review_of'], v.get('market_condition')) for v in values}
+    for scope, risk in risks.items():
+        for cid, check in risk.get('conditions', {}).items():
+            due = check.get('next_review_at')
+            if ((scope, cid) in explicit or (scope, None) in explicit or not due or not check.get('pending')
+                    or check.get('observation_closed') or not millis(at) < millis(due) <= millis(result['valid_until'])):
+                continue
+            condition = {'id': scope + '/' + cid, 'review_of': scope, 'market_condition': cid, 'review_at': due}
+            if check.get('observation_end'):
+                condition['observation_end'] = check['observation_end']
+            values.append(condition)
+    conditions = []
+    for value in values:
+        scope = value.get('review_of')
+        market_id = value.get('market_condition')
+        if scope == 'policy_date':
+            day = utc(_text(value.get('review_at'), 'policy date review time')).astimezone(ZoneInfo(policy['calendar'])).date()
+            if day.isoformat() != target or market_id is not None:
+                raise ValueError('a policy_date review belongs on its scheduled local date')
+            criterion = f'在计划日 {target} 复核本组定投金额。'
+        elif scope == 'account' and result.get('account_constraint') and not market_id:
+            criterion = f'依据主账户的资金与已有敞口复核 {target} 本组定投金额。'
+        elif isinstance(scope, str) and scope in risks:
+            public = risks[scope]
+            if market_id is None:
+                trigger = '复核' + '／'.join(public['assets']) + '的持有期判断是否改变。'
+            else:
+                observed = public.get('conditions', {}).get(market_id)
+                if not observed:
+                    raise ValueError('market_condition must belong to the selected public holding risk')
+                trigger = observed['criterion']
+            criterion = f'{trigger} 据此复核 {target} 本组定投金额。'
+        else:
+            raise ValueError('a monthly condition must review the policy date or an applicable frozen holding risk')
+        if value.get('criterion', criterion) != criterion:
+            raise ValueError('the service derives the monthly criterion from its dated policy and frozen market input')
+        conditions.append({**value, 'criterion': criterion})
+    return conditions
+
+
+def overlay_review_conditions(result, policy, selected, subject):
+    """Use a frozen economic observation to reopen the overlay's own choice."""
+    unit = result.get('unit_assessment') or {}
+    if not isinstance(unit, dict):
+        raise ValueError('unit_assessment must bind the adopted contract and cycle observations')
+    short = subject == POSITION_SUBJECT
+    anchors = [unit.get('cycle_basis'), unit.get('basis'), result.get('case_basis')]
+    sources = [anchor['source'] for anchor in anchors if isinstance(anchor, dict) and isinstance(anchor.get('source'), str)]
+    values = result.get('conditions')
+    if not isinstance(values, list):
+        raise ValueError('supply the economic review conditions for this investment purpose')
+    conditions = []
+    for value in values:
+        if not isinstance(value, dict):
+            raise ValueError('identify the frozen observation that reopens the overlay decision')
+        source = value.get('review_of', sources[0] if sources else None)
+        if not isinstance(source, str) or source not in selected:
+            raise ValueError('bind the review to the overlay assessment or an underlying valuation from market_refs')
+        observed = selected[source]
+        asset = policy['inputs'].get('asset') or policy['inputs'].get('product')
+        if not asset and subject in (POSITION_SUBJECT, 'independent-opportunity'):
+            asset = 'BTC'
+        if (sources and source not in sources
+                and (not source.startswith('valuation/') or asset not in observed.get('assets', ()))):
+            raise ValueError('choose the source for this overlay or its underlying valuation')
+        cid = value.get('market_condition')
+        if cid is None:
+            if short:
+                trigger = unit.get('reassess_when') or result.get('gap') or '复核本周期的新市场证据。'
+            else:
+                trigger = '复核该现货估值的折价和需求是否改变。' if policy['kind'] == 'OPPORTUNITY' else '复核该合约的下行保护、反弹损失及持有成本。'
+        else:
+            check = observed.get('conditions', {}).get(cid) if isinstance(observed, dict) and isinstance(cid, str) else None
+            if not check:
+                raise ValueError('the named public condition must belong to the cited underlying valuation')
+            trigger = check['criterion']
+        target = '币安实际现货的净保护价值' if short else (
+            '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向')
+        criterion = trigger + ' 据此重估' + target + '。'
+        if value.get('criterion', criterion) != criterion:
+            raise ValueError('the overlay review criterion is derived from its source and investment purpose')
+        conditions.append({**value, 'review_of': source, 'criterion': criterion})
+    return conditions
+
+
+def legacy_valuation_names(record):
+    return [name for name, value in record['payload']['result'].get('valuations', {}).items() if 'reference' not in value]
+
+
+def covers_spot_policy(subject, policy, selected, *, choice):
+    if policy['kind'] == 'MONTHLY' and choice == 'UNRESOLVED':
+        # The gap and available inputs are saved on this member. No amount is ranked.
+        return True
+    scoped = [value for key, value in selected.items() if key.startswith('valuation/') and value
+              and value.get('evidence') and 'reference' in value]
+    covered = {asset for value in scoped for asset in value['assets']}
+    fields = policy.get('inputs', {})
+    required = set(fields.get('weights', {}))
+    asset = fields.get('asset') or fields.get('product')
+    if asset:
+        required.add(asset)
+    elif policy['kind'] == 'OPPORTUNITY' and subject == 'independent-opportunity':
+        # The original separately budgeted BTC policy predates an explicit asset field.
+        required.add('BTC')
+    if choice == 'PARTICIPATE' or policy['kind'] == 'MONTHLY':
+        measured = {asset for value in scoped if value['reference'] for asset in value['assets']}
+        if not measured.intersection(required or covered):
+            return False
+    return bool(covered) and required <= covered
+
+
+def market_inputs(database, record, *, at, state=None):
     result = record['payload']['result']
-    return {**{key: result[key] for key in ('conclusion', 'primary', 'alternatives', 'value')},
-            **{'assessment/' + key: val for key, val in result['assessments'].items()}}
+    inputs = {**{key: result[key] for key in ('conclusion', 'primary', 'alternatives', 'value')},
+              **{'assessment/' + key: val for key, val in market_assessments(result).items()},
+              **{'thesis/' + key: ref for key, ref in result.get('theses', {}).items()}}
+    if result.get('cross_market'):
+        inputs['value'] = investment_text(result, 'participation', include_premise=True)
+        inputs['primary'] = investment_text(result, 'primary', include_premise=True)
+        inputs['alternatives'] = [investment_text(result, f'alternative/{i}', include_premise=True)
+                                  for i in range(len(result['alternatives']))]
+    inputs.update({k: result[k] for k in ('crosscheck', 'invalidation') if k in result})
+    for name, comparison in result.get('event_comparisons', {}).items():
+        inputs['forecast/' + name] = {key: comparison[key] for key in ('conclusion', 'reason', 'probability')}
+    if result.get('rate_expectation'):
+        inputs['rate_expectation'] = result['rate_expectation']
+    valuations = product_valuations(result)
+    checks = {}
+    if any(terms.get('condition_ids') for terms in valuations.values()):
+        if state is None:
+            state = decision_state(database, record, at=at)
+        for condition in state['conditions']:
+            if not condition.get('from_prior_version'):
+                check = {key: condition[key] for key in ('criterion', 'observation_end', 'pending', 'next_review_at')
+                         if key in condition}
+                if condition.get('observation_closed'):
+                    check['observation_closed'] = True
+                check['outcome'] = (condition['review'] or {}).get('outcome')
+                checks[condition['id']] = (check, condition.get('review_ref'))
+    for name, terms in valuations.items():
+        value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
+                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap') if key in terms}
+        if 'condition_ids' in terms:
+            value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
+                                   if 'evidence' in terms else checks[key][0] for key in terms['condition_ids']}
+        inputs['valuation/' + name] = value
+        # Previously adopted report items can still cite the old assessment path.
+        inputs.setdefault('assessment/' + name, value['assessment'])
+    return inputs
+
+
+def position_choice(result):
+    """Direction and rationale for the contract under evaluation."""
+    return result.get('conditional_actions', {}).get('PRESENT', result)
+
+
+def _contract_basis(database, selected, citation, at, instrument):
+    basis = _ranking_basis(database, selected, citation, at)
+    source, quote = basis['source'], basis['quote']
+    product = r'永续|合约|期货|perp|futures?|swap|derivative'
+    if (source.startswith('valuation/') or not any(instrument.upper() in passage.upper()
+            and re.search(product, passage, re.I) for passage in (source, quote))
+            or (re.search(r'现货|\bspot\b', quote, re.I) and not re.search(product, quote, re.I))):
+        raise ValueError('cite the frozen quote for the same perpetual contract')
+    return basis
+
+
+def _contract_prices(basis, currency, *, current=False):
+    quote = re.sub(r'(?<=\d)\s*-\s*(?=\d)', '–', basis['quote'])
+    # The cited excerpt starts at the relevant quote. A spot/index price or scenario later in it is a different basis.
+    other = r'现货|指数|資金費|资金费|\bspot\b|\bindex\b|\bfunding\b'
+    if current:
+        other += r'|若|假设|跌至|涨至|反弹至|回落至|回补区|情景|\bscenario\b|\btarget\b'
+    excerpt = re.split(other, quote, maxsplit=1, flags=re.I)[0]
+    return {n for product, unit, n in _price_levels(excerpt, 'BTC') if product == 'BTC' and unit == currency}
+
+
+def _cover_terms(database, result, selected, at, instrument, currency):
+    timing = result.get('cover_timing')
+    zone = result.get('value_zone')
+    if timing not in ('NOW', 'AT_ZONE', 'ON_SIGNAL') or (zone is not None) != (timing == 'AT_ZONE'):
+        raise ValueError('choose NOW, AT_ZONE with an evidenced first cover range, or ON_SIGNAL to wait for reassessment')
+    if zone is None:
+        return {'cover_timing': timing}
+    if not isinstance(zone, dict) or zone.get('quote_unit') != currency:
+        raise ValueError('price a first cover range in the currency of the protective contract')
+    basis = _contract_basis(database, selected, zone.get('basis'), at, instrument)
+    values = _value_zone({**zone, 'basis': basis['quote']})
+    bounds = {Decimal(values['lower']), Decimal(values['upper'])}
+    mentions_range = re.search(r'区间|价带|支撑区|承接区|回补区|range|band|zone', basis['quote'], re.I)
+    if not mentions_range or not bounds <= _contract_prices(basis, currency):
+        raise ValueError('cite the identified contract range and both endpoints for the first cover')
+    return {'cover_timing': timing, 'value_zone': {**values, 'basis': basis}}
+
+
+def hedge_scenarios(current_price, scenarios):
+    """Incremental P&L per BTC from now, in the quote currency of the linear short."""
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError('provide the priced scenarios or omit scenarios when no price is established')
+    result = []
+    for scenario in scenarios:
+        if not isinstance(scenario, dict) or set(scenario) != {'case', 'exit_price', 'funding', 'fees_slippage'}:
+            raise ValueError('identify the scenario, exit price, signed net funding and incremental costs per BTC')
+        exit_price = _decimal(scenario['exit_price'], 'scenario exit price')
+        funding = _decimal(scenario['funding'], 'signed funding', signed=True) if scenario['funding'] is not None else None
+        costs = _decimal(scenario['fees_slippage'], 'fees and slippage') if scenario['fees_slippage'] is not None else None
+        if exit_price <= 0 or costs is not None and costs < 0:
+            raise ValueError('scenario price must be positive and trading costs nonnegative')
+        gross = current_price - exit_price
+        net = gross + funding - costs if funding is not None and costs is not None else None
+        result.append({'case': _text(scenario['case'], 'scenario basis'), 'exit_price': _amount_text(exit_price),
+                       'funding': _amount_text(funding) if funding is not None else None,
+                       'fees_slippage': _amount_text(costs) if costs is not None else None,
+                       'gross_per_btc': _amount_text(gross), 'net_per_btc': _amount_text(net) if net is not None else None})
+    return result
+
+
+def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at):
+    choice = judgement['decision']
+    view = policy.get('account_view', {})
+    original = subject == POSITION_SUBJECT
+    confirmation = policy.get('position_confirmation') if original else None
+    confirmed_closed = confirmation is not None and confirmation['status'] == 'ABSENT'
+    can_cover = choice == 'REDUCE' and not confirmed_closed
+    main_contract = (view.get('account'), view.get('wallet'), view.get('instrument')) == ('MAIN', 'USDⓈ-M', 'BTCUSDT')
+    absent = view.get('status') == 'ABSENT' and (not original or main_contract)
+    observed = bool(confirmation and confirmation.get('source') == 'BINANCE_WEB' and view.get('status') in ('PRESENT', 'ABSENT'))
+    feasible = ({'KEEP', 'INCREASE'} if absent else SHORT_DIRECTIONS | {'EXIT'}) if observed else SHORT_DIRECTIONS
+    if ((choice == 'NO_POSITION' and not absent) or (absent and not observed and choice != 'NO_POSITION')
+            or result.get('conditional_actions') is not None):
+        raise ValueError('assess the contract from its current price and policy purpose')
+    if original and not can_cover and (result.get('value_zone') is not None or result.get('cover_timing') is not None):
+        raise ValueError('first cover terms require an adopted reduction and a short that may still be open')
+    if original:
+        if choice not in feasible | {'UNRESOLVED', 'NO_POSITION'}:
+            raise ValueError('assess increasing, keeping or reducing the spot hedge')
+        if choice in feasible:
+            assets = result.get('hedged_assets')
+            if (not isinstance(assets, list) or not all(isinstance(a, str) for a in assets)
+                    or len(set(assets)) != len(assets) or (choice == 'INCREASE' or choice == 'KEEP' and not absent) and not assets
+                    or any(view['holdings'].get(a, {}).get('status') != 'NONZERO' for a in assets)):
+                raise ValueError('identify observed nonzero underlying assets in account_view.holdings, once per asset')
+            accounts = view.get('accounts', {})
+            overview = accounts.get('web_overview', {})
+            if accounts.get('main_spot', {}).get('status') != 'CURRENT' and not (
+                    overview.get('last_complete_at') and overview['last_complete_at'] == overview.get('as_of')
+                    and set(assets) <= overview.get('holdings', {}).keys()):
+                raise ValueError('identify a dated complete main-account overview or current spot holdings for the hedge')
+            comparison = result.get('direction_comparison')
+            if not isinstance(comparison, dict) or comparison.keys() != feasible:
+                raise ValueError('compare feasible hedge actions for this position: ' + ', '.join(sorted(feasible)))
+            proxies = result.get('exposure_basis', {})
+            if not isinstance(proxies, dict) or proxies.keys() != set(assets) - {'BTC'}:
+                raise ValueError('cite the frozen exposure relationship for each non-BTC asset counted in the hedge')
+            if proxies:
+                verified = {}
+                for asset, anchor in proxies.items():
+                    citation = _ranking_basis(database, market_inputs, anchor, at)
+                    marked = market_inputs[citation['source']]
+                    if (asset not in citation['quote'].upper() and
+                            not (isinstance(marked, dict) and asset in marked.get('assets', ()))):
+                        raise ValueError('the hedge exposure citation must identify the observed asset ' + asset)
+                    verified[asset] = citation
+                judgement['exposure_basis'] = verified
+            judgement['hedged_assets'] = sorted(assets)
+            judgement['direction_comparison'] = {action: _text(reason, 'net hedge trade-off at this price')
+                                                for action, reason in comparison.items()}
+    if original and choice in feasible:
+        unit = result.get('unit_assessment')
+        if (not isinstance(unit, dict) or not {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
+                or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs', 'scenarios'}):
+            raise ValueError('supply basis, current_price, horizon, cycle_basis, costs and reassess_when for the scoped hedge')
+        contract = policy['inputs']['position']
+        instrument = contract.get('instrument') or 'BTCUSDT'
+        basis = _contract_basis(database, market_inputs, unit['basis'], at, instrument)
+        currency = contract.get('currency') or 'USDT'
+        price = _decimal(unit['current_price'], 'current contract price')
+        if price <= 0 or price not in _contract_prices(basis, currency, current=True):
+            raise ValueError('bind current_price to the observed price in the frozen perpetual quote')
+        cycle = _ranking_basis(database, market_inputs, unit['cycle_basis'], at)
+        price_sentence = re.split(r'[。；;\n]', basis['quote'], maxsplit=1)[0]
+        if (cycle == basis or cycle['quote'] in price_sentence
+                or cycle['source'] == 'alternatives'
+                or re.fullmatch(r'[\d,.\s–—/-]+(?:USDT|USD)?', cycle['quote'], re.I)
+                or re.match(r'^(若|如果|假设|倘若|一旦|if\b|assuming\b)', cycle['quote'], re.I)):
+            raise ValueError('cite a distinct cycle observation beyond the contract quote; the two excerpts may share a source')
+        cycle_value = market_inputs[cycle['source']]
+        if cycle['source'].startswith('valuation/') and 'BTC' not in cycle_value.get('assets', ()):
+            raise ValueError('use a cycle observation applicable to BTC')
+        horizon = _text(unit['horizon'], 'how long or under what market conditions the observed spot exposure needs protection')
+        trigger = _text(unit['reassess_when'], 'next observation that calls for reassessing protection')
+        judgement['unit_assessment'] = {'basis': basis, 'current_price': _amount_text(price),
+                                        'horizon': horizon,
+                                        'cycle_basis': cycle, 'reassess_when': trigger,
+                                        'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
+        if 'scenarios' in unit:
+            judgement['unit_assessment']['scenarios'] = hedge_scenarios(price, unit['scenarios'])
+        if can_cover:
+            judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
+        judgement['reason'] = _text(result.get('reason'), 'why this hedge direction fits now and what would change it')
+    entry = policy.get('entry_reference')
+    applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
+    if original:
+        applied_policy.update(position_account='MAIN', position_status=view['status'] if main_contract else 'UNKNOWN',
+                              review_focus=SHORT_REVIEW)
+        if confirmation:
+            applied_policy.update(position_confirmation=confirmation, position_status=confirmation['status'])
+    elif view:
+        applied_policy.update(position_status=view['status'], position_account=view['account'])
+    if entry:
+        applied_policy['entry_reference'] = entry
 
 
 def adopt_personal(database, *, subject, expected_version, market, policy, result, evidence, run,
-                   fact_refs=(), fact_history=None, market_refs=('conclusion',)):
+                   market_refs=('conclusion',)):
+    require_economic_reason(result, measured=bool(policy.get('account_view')), allow_position_scope=subject == POSITION_SUBJECT)
     objects = Entities(database)
     public = _bound_record(objects, market, current=True)
     if public['kind'] != 'DECISION' or public['scope'] != 'PUBLIC':
@@ -268,50 +1734,134 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     as_of = _time(run.get('known_at'), 'frozen knowledge cutoff')
     if public['known_ms'] > as_of or _time(public['payload']['result']['valid_until'], 'market expiry') <= as_of:
         raise Conflict('the public judgement is outside the applicable decision window')
-    if decision_state(database, public, at=run['known_at'])['status'] != 'CURRENT':
+    state = decision_state(database, public, at=run['known_at'])
+    if state['status'] != 'CURRENT':
         raise Conflict('the public judgement requires reassessment before personal adoption')
-    inputs = market_inputs(public)
+    inputs = market_inputs(database, public, at=run['known_at'], state=state)
     if (not isinstance(market_refs, (list, tuple)) or not market_refs or len(set(market_refs)) != len(market_refs)
             or any(field not in inputs for field in market_refs)):
         raise ValueError('select the exact parts of the market judgement this decision depends on')
     kind = policy.get('kind')
+    reason_gap = policy_reason_gap(kind, result, subject, shared_funds=shared_funding(policy, policy.get('account_view')))
+    if reason_gap:
+        raise ValueError(reason_gap)
+    fields = policy['inputs']
+    if not all(fields.get(key) for key in ('purpose', 'constraints', 'effective_from')):
+        raise Conflict('capture this policy with its effective date, purpose and constraints before deciding this subject')
+    if fields['effective_from'] > utc(run['known_at']).astimezone(ZoneInfo(policy.get('calendar', 'UTC'))).date().isoformat():
+        raise Conflict('the mandate was not yet effective at this decision cutoff')
+    selected = {field: inputs[field] for field in market_refs}
+    rate = inputs.get('rate_expectation')
+    if kind == 'MONTHLY' and rate and set(policy.get('inputs', {}).get('weights', ())).intersection(rate['assets']):
+        selected['rate_expectation'] = rate
     choice = result.get('decision')
+    standing = (kind == 'MONTHLY' and choice == 'CONTINUE'
+                and _decimal(result.get('amount'), 'contribution') == Decimal(policy['budget']))
+    if kind == 'MONTHLY':
+        selected.update(basket_valuations(inputs, policy))
+        risks = monthly_holding_risks(inputs, policy)
+        previous = current_decision(database, subject)
+        target = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])['planned_date']
+        result = {**result, 'conditions': monthly_review_conditions(result, policy, risks, target, run['known_at'])}
+    elif kind == 'TOPUP':
+        for basket in policy['baskets'].values():
+            selected.update(basket_valuations(inputs, {'inputs': basket}))
+        if 'conditions' not in result:
+            result = {**result, 'conditions': []}
+    elif kind in ('OPPORTUNITY', 'POSITION'):
+        result = {**result, 'conditions': overlay_review_conditions(result, policy, selected, subject)}
+    if not standing and not (kind == 'MONTHLY' and result.get('account_constraint')) and kind in {'MONTHLY', 'OPPORTUNITY'} and not covers_spot_policy(
+            subject, policy, selected, choice=choice):
+        raise ValueError('cover the products and cite a supported price comparison when ranking monthly capital or adding exposure')
     if kind not in CHOICES or choice not in CHOICES[kind]:
         raise ValueError('the choice must match its investment purpose')
-    applied_policy = {'kind': kind, 'basis': _text(policy.get('basis'), 'applicable policy and facts')}
-    judgement = {'decision': choice, 'reason': _text(result.get('reason'), 'decisive reason'),
+    applied_policy = {'kind': kind, 'basis': _text(policy.get('basis'), 'applicable policy and facts'),
+                      **{key: fields[key] for key in ('purpose', 'constraints', 'effective_from')}}
+    if policy.get('source'):
+        applied_policy['source'] = policy['source']
+    ranked_monthly = kind == 'MONTHLY' and choice != 'UNRESOLVED'
+    judgement = {'decision': choice,
                  'risk': _text(result.get('risk'), 'principal risk'),
                  'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
-                 **_horizon(result, run)}
+                 **_horizon(result, run, personal=True, allow_empty=kind in {'MONTHLY', 'TOPUP'} or choice in {'UNRESOLVED', 'NO_POSITION'})}
+    ranked_short = kind == 'POSITION' and subject == POSITION_SUBJECT and choice in SHORT_DIRECTIONS
+    if not (ranked_monthly or ranked_short):
+        judgement['reason'] = _text(result.get('reason'), 'decisive reason')
+    steps = result.get('plan_steps', {})
+    if not isinstance(steps, dict) or steps:
+        raise ValueError('a condition reopens its economic decision; submit the new choice after reassessment')
+    judgement['plan_steps'] = {}
     if millis(judgement['valid_until']) > millis(public['payload']['result']['valid_until']):
         raise ValueError('the personal decision cannot outlive its frozen market judgement')
     if choice == 'UNRESOLVED':
         judgement['gap'] = _text(result.get('gap'), 'missing evidence that could change the choice')
+    if standing and (risks or result.get('case_basis')):
+        judgement['case_basis'] = _decision_case(risks or selected, result.get('case_basis'), policy)
+    if ((kind == 'OPPORTUNITY' and choice != 'UNRESOLVED')
+            or (kind in ('OPPORTUNITY', 'POSITION') and result.get('case_basis'))):
+        states = {'INTACT', 'IMPAIRED', 'OPEN_RISK'} if choice not in {'WAIT', 'UNRESOLVED'} else None
+        judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy, states=states, subject=subject)
     if kind == 'MONTHLY' or (kind == 'OPPORTUNITY' and 'budget' in policy):
         budget = _decimal(policy.get('budget'), 'applicable budget')
         if budget <= 0:
             raise ValueError('an applicable contribution policy needs a positive budget')
         applied_policy.update(budget=_amount_text(budget), currency=_text(policy.get('currency'), 'policy currency'))
-        if kind == 'MONTHLY' or 'calendar' in policy:
-            judgement['month'] = _monthly_window(policy, judgement, run)
         if kind == 'MONTHLY':
-            _monthly(result, judgement, budget)
+            applied_policy.update(calendar=policy['calendar'], day_of_month=policy['day_of_month'], weights=policy['inputs']['weights'])
+            scheduled_contribution(database, result, judgement, policy, selected, run, previous)
         else:
+            if 'calendar' in policy:
+                judgement['month'] = _monthly_window(policy, judgement, run)
             _opportunity(judgement, policy, result, budget)
+            if choice != 'UNRESOLVED':
+                extra = result.get('incremental_value')
+                if not isinstance(extra, dict):
+                    raise ValueError('assess the incremental spot purchase at its own price against the dated basket')
+                judgement['incremental_value'] = {k: _text(extra.get(k), label) for k, label in (
+                    ('at_price', 'the value of adding at the current spot price relative to waiting'),
+                    ('concentration', 'the additional concentration over the standing monthly allocation'),
+                    ('switch_when', 'the price or demand evidence that would change the incremental choice'))}
+            if fields.get('asset') or subject == 'independent-opportunity':
+                applied_policy['asset'] = fields.get('asset') or 'BTC'
+    if kind == 'OPPORTUNITY' and 'limit' in policy.get('inputs', {}):
+        applied_policy['limit'] = policy['inputs']['limit']
+    if kind == 'TOPUP':
+        from . import trading_topup
+        trading_topup.assess(database, policy, result, judgement, selected, binding(public),
+                             current_decision(database, subject), run['known_at'], run_ref=run['ref'])
     if kind == 'POSITION':
-        held = policy.get('position_status')
-        if choice == 'NO_POSITION' and held != 'ABSENT':
-            raise ValueError('absence of a position needs confirmed facts')
-        if held == 'UNKNOWN' and choice != 'UNRESOLVED':
-            raise ValueError('an unknown position has no unconditional holding decision')
-        if held == 'ABSENT' and choice != 'NO_POSITION':
-            raise ValueError('an absent position cannot supply current holding or protection')
+        _position(database, judgement, applied_policy, policy, result, subject=subject, market_inputs=selected, at=run['known_at'])
+        if subject != POSITION_SUBJECT and result.get('value_zone') is not None:
+            held_action = judgement.get('conditional_actions', {}).get('PRESENT', judgement)
+            if held_action['decision'] != 'REDUCE':
+                raise ValueError('a short cover zone applies to a partial reduction of an existing position')
+            judgement['value_zone'] = _value_zone(result['value_zone'])
+    account_view = policy.get('account_view')
+    account_basis = {}
+    if account_view:
+        effect = result.get('account_effect')
+        if not isinstance(effect, dict) or effect.get('basis') != account_view['basis']:
+            raise Conflict('assess this member against the current account_view and bind result.account_effect.basis')
+        from . import trading_accounts
+        assessment = _text(effect.get('assessment'), 'effect of account coverage on this choice')
+        unsupported = trading_accounts.unbacked_spot(account_view, trading_accounts.member_claims(result, assessment))
+        if unsupported:
+            raise ValueError('the current account snapshot does not support the stated holding or weight for ' + unsupported)
+        account_basis = {'account_basis': {'basis': account_view['basis'], 'basis_revision': trading_accounts.BASIS_REVISION,
+                                           'snapshot': account_view['snapshot'], 'assessment': assessment,
+                                           **({'planning_funds': account_view['planning_funds']} if kind == 'TOPUP' else {}),
+                                           'holdings': {a: account_view['holdings'][a] for a in account_view['assets']}}}
+    in_position = judgement.get('conditional_actions', {}).get('PRESENT')
+    evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')
     return _save(objects, kind='PLAN', object_id=_object_id(PERSONAL_PREFIX, subject), scope='PERSONAL',
-                 payload={'subject': subject, 'market': binding(public), 'policy': applied_policy,
-                          'market_inputs': {field: inputs[field] for field in market_refs},
-                          'fact_refs': list(fact_refs), 'fact_history': fact_history or {}, 'result': judgement},
+                 payload={'subject': subject, 'allocation_method': ALLOCATION_METHOD,
+                          'market': binding(public), 'policy': applied_policy, **account_basis,
+                          'market_inputs': selected,
+                          'result': judgement},
                  evidence=[{'type': 'BLOB', 'digest': public['digest'], 'relation': 'FROZEN_MARKET_BASIS'},
-                           *_evidence(evidence, required=choice != 'UNRESOLVED')], run=run,
+                           *([{'type': 'BLOB', 'digest': account_view['snapshot']['digest'], 'relation': 'ACCOUNT_SCOPE_AT_ADOPTION'}]
+                             if account_view else []),
+                           *_evidence(evidence, required=evidence_required)], run=run,
                  expected_version=expected_version, reason=judgement['reason'])
 
 
@@ -349,7 +1899,7 @@ def save_review_target(database, *, subject, source_key, provenance, conditions,
 
 
 def _condition_basis(condition):
-    return {key: value for key, value in condition.items() if key != 'original_review'}
+    return {key: value for key, value in condition.items() if key not in {'original_review', 'predecessor'}}
 
 
 def _condition_lineage(objects, record, condition, versions):
@@ -359,6 +1909,9 @@ def _condition_lineage(objects, record, condition, versions):
         if previous_version not in versions:
             versions[previous_version] = objects.get(record['kind'], record['object_id'], version=previous_version)
         previous = versions[previous_version]
+        if (previous and record['kind'] == 'PLAN'
+                and _plan_period(previous['payload']) != _plan_period(record['payload'])):
+            break
         if not previous or not any(_condition_basis(item) == basis for item in previous['payload']['result']['conditions']):
             break
         lineage.append(previous)
@@ -390,20 +1943,73 @@ def _condition_history(objects, record, condition, *, at, versions):
     return origin, latest
 
 
-def _carry_conditions(objects, previous, conditions, *, at):
-    prior = {condition['id']: condition for condition in previous['payload']['result']['conditions']}
-    carried, versions = {}, {}
-    for condition in conditions:
-        condition_id = condition['id']
-        original = prior.get(condition_id)
-        if original is None or _condition_basis(original) != _condition_basis(condition):
-            continue
-        origin, review = _condition_history(objects, previous, original, at=at, versions=versions)
-        source = {'target': binding(origin)}
-        if review and review['object_id'] != _review_id(origin, condition_id):
-            source['prior_review'] = binding(review)
-        carried[condition_id] = source
-    return carried
+def _linked_condition(objects, ref, *, owner, max_version):
+    record = _bound_record(objects, ref['target'])
+    if (owner is None or record['kind'] != owner['kind'] or record['object_id'] != owner['object_id']
+            or record['version'] > max_version):
+        raise ValueError('condition transitions must refer to an earlier version of the same decision')
+    condition = next((c for c in record['payload']['result']['conditions'] if c['id'] == ref['condition_id']), None)
+    if condition is None:
+        raise ValueError('the prior condition does not exist in its referenced decision')
+    return record, condition
+
+
+def _condition_transitions(objects, previous, result, prior, *, at, monthly_risks=None):
+    """Keep still-open, displaced tests visible at their original version and clock."""
+    version = previous['version'] if previous else 0
+    carried, versions, handled, retired = {}, {}, set(), set()
+    predecessor_reviews = {}
+
+    def prior_result(ref):
+        record, criterion = _linked_condition(objects, ref, owner=previous, max_version=version)
+        origin, review = _condition_history(objects, record, criterion, at=at, versions=versions)
+        return (origin['version'], criterion['id']), binding(review) if review else None
+
+    for ref in result.get('retired_conditions', []):
+        key, _ = prior_result(ref)
+        if key in retired:
+            raise ValueError('a condition can be retired only once in a decision')
+        retired.add(key)
+    for condition in result['conditions']:
+        cid = condition['id']
+        original = prior.get(cid)
+        same_test = original is not None and _condition_basis(condition) == _condition_basis(original)
+        parent_key = None
+        if (same_test and 'predecessor' in original and original['predecessor'] != condition['predecessor']
+                and prior_result(original['predecessor'])[0] != prior_result(condition['predecessor'])[0]):
+            raise ValueError('the predecessor of an existing test cannot silently change')
+        if 'predecessor' in condition:
+            parent_key, predecessor_reviews[cid] = prior_result(condition['predecessor'])
+            handled.add(parent_key)
+        if same_test:
+            origin, review = _condition_history(objects, previous, original, at=at, versions=versions)
+            if parent_key is not None and parent_key[0] >= origin['version']:
+                raise ValueError('a predecessor must precede formation of the actual test')
+            source = {'target': binding(origin)}
+            if review and review['object_id'] != _review_id(origin, cid):
+                source['prior_review'] = binding(review)
+            carried[cid] = source
+            handled.add((origin['version'], cid))
+        elif (millis(condition['review_at']) <= millis(at) or
+              (condition.get('observation_end') and millis(condition['observation_end']) <= millis(at))):
+            raise ValueError('a newly formed condition must use a prospective review time and observation cutoff')
+    if handled.intersection(retired):
+        raise ValueError('a continued condition cannot also be retired')
+    derived = {'condition_sources': carried} if carried else {}
+    if predecessor_reviews:
+        derived['predecessor_reviews'] = predecessor_reviews
+    if previous:
+        open_refs = []
+        for check in decision_state(objects.db, previous, at=at)['conditions']:
+            key = check['origin']['version'], check['id']
+            if monthly_risks is not None and not applies_to_monthly_risk(check, monthly_risks):
+                continue
+            if check['pending'] and key not in handled and key not in retired:
+                open_refs.append({'target': check['target'], 'condition_id': check['id'],
+                                  'review_version': (check['review_ref'] or {}).get('version', 0)})
+        if open_refs:
+            derived['open_prior_conditions'] = open_refs
+    return derived
 
 
 def _later_evidence(database, objects, evidence, *, original, cutoff, observation_end=None):
@@ -416,9 +2022,13 @@ def _later_evidence(database, objects, evidence, *, original, cutoff, observatio
             sample = objects.get(reference['kind'], reference['object_id'], version=reference['version'])
         elif reference['type'] == 'BLOB':
             tagged = database.metadata('trading.public.' + reference['digest'].removeprefix('sha256:'))
-            if not tagged or tagged['provider'] != 'PUBLIC_SOURCE_RETRIEVAL':
+            if tagged and 'sample' in reference:
+                from .trading_theses import packet_sample
+                _, _, sample = packet_sample(database, reference, tagged)
+            elif tagged and tagged['provider'] == 'PUBLIC_SOURCE_RETRIEVAL':
+                sample = {'observed_ms': millis(tagged['observed_at']), 'known_ms': millis(tagged['known_at'])}
+            else:
                 continue  # The newest packet clock cannot date its constituent observations.
-            sample = {'observed_ms': millis(tagged['observed_at']), 'known_ms': millis(tagged['known_at'])}
         else:
             continue  # An undated blob or a prior judgement is supporting material only.
         if (sample and original < sample['observed_ms'] <= sample['known_ms'] <= cutoff
@@ -427,8 +2037,60 @@ def _later_evidence(database, objects, evidence, *, original, cutoff, observatio
     return False
 
 
+def _realized_comparison(record, observed, known):
+    policy, result = record['payload']['policy'], record['payload']['result']
+    if policy.get('kind') != 'MONTHLY' or result.get('amount') is None or 'planned_date' not in result:
+        raise ValueError('compare a priced recommendation with its scheduled monthly benchmark')
+    start, end = utc(observed['start_at']), utc(observed['end_at'])
+    if (millis(start) < record['known_ms'] or not millis(start) < millis(end) <= known
+            or start.astimezone(ZoneInfo(policy['calendar'])).date().isoformat() < result['planned_date']):
+        raise ValueError('use comparable prices after the recommendation and scheduled date, within the known window')
+    returns = observed['returns_pct']
+    if not isinstance(returns, dict) or returns.keys() != policy['weights'].keys():
+        raise ValueError('include the observed total return of each basket constituent')
+    basket = sum(Decimal(w) * _return_percent(returns[k]) for k, w in policy['weights'].items()) / 100
+    cash = _return_percent(observed['cash_pct'])
+    excess = (Decimal(result['amount']) - Decimal(policy['budget'])) * (basket - cash) / 100
+    return {'start_at': observed['start_at'], 'end_at': observed['end_at'], 'returns_pct': returns,
+            'cash_pct': _amount_text(cash), 'currency': policy['currency'], 'hypothetical_excess': _amount_text(excess),
+            'basis': _text(observed.get('basis'), 'source and timing of the public total returns')}
+
+
+def _review_change(database, record, change, at):
+    """Resolve the economic claim that the new evidence would actually change."""
+    if not isinstance(change, dict) or set(change) != {'source', 'after'}:
+        raise ValueError('REVISE needs judgement_change {source,after} identifying the investment conclusion '
+                         'that changed. Record corroboration, new figures and open conditions with KEEP.')
+    result = record['payload']['result']
+    if record['kind'] == 'PLAN':
+        claims = {k: result[k] for k in ('reason', 'risk', 'opportunity_cost') if k in result}
+        require_economic_reason(change, measured=bool(record['payload'].get('account_basis')))
+    else:
+        claims = {k: result[k] for k in ('conclusion', 'primary', 'value', 'crosscheck', 'invalidation') if k in result}
+        if 'findings' in result:
+            claims.update({'assessment/' + name: finding_text(item) for name, item in result['findings']['markets'].items()})
+        claims.update({'alternative/' + str(i): value for i, value in enumerate(result['alternatives'])})
+        if result.get('cross_market'):
+            for path in ('primary', *('alternative/' + str(i) for i in range(len(result['alternatives'])))):
+                claims[path] = investment_text(result, path, include_premise=True)
+        for name, terms in product_valuations(result).items():
+            claims['valuation/' + name] = terms['assessment']
+            if terms.get('price_implication'):
+                claims['valuation/' + name + '/price_implication'] = terms['price_implication']
+        if isinstance(change.get('source'), str) and change['source'].startswith('thesis/'):
+            from . import trading_theses
+            claims.update(trading_theses.field_sources(database, record, at))
+    name = _text(change.get('source'), 'original economic claim')
+    after = _text(change.get('after'), 'changed investment implication of the observed fact')
+    before = claims.get(name)
+    if not before or before.strip() == after:
+        raise ValueError('identify a different economic judgement about price, the holding period or allocation '
+                         'from this target; record an unchanged judgement with KEEP')
+    return {'target': binding(record), 'source': name, 'before': before, 'after': after}
+
+
 def record_review(database, *, target, condition_id, outcome, explanation, evidence, run,
-                  impact='KEEP', next_review_at=None):
+                  impact='KEEP', next_review_at=None, benchmark_comparison=None, judgement_change=None):
     objects = Entities(database)
     selected = _bound_record(objects, target)
     condition = next((item for item in selected['payload']['result']['conditions'] if item['id'] == condition_id), None)
@@ -436,6 +2098,11 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
         raise ValueError('review must address an original condition and its effect')
     if outcome == 'UNKNOWN' and impact != 'KEEP':
         raise ValueError('missing evidence cannot revise the original judgement by itself')
+    if judgement_change is not None and impact != 'REVISE':
+        raise ValueError('record a change of economic judgement with REVISE')
+    change = None
+    if impact == 'REVISE' and 'original' not in selected['payload']:
+        change = _review_change(database, selected, judgement_change, run['known_at'])
     known = _time(run.get('known_at'), 'review knowledge cutoff')
     original, last = _condition_history(objects, selected, condition, at=run['known_at'], versions={})
     current = objects.get(selected['kind'], selected['object_id'], as_of=run['known_at'])
@@ -466,9 +2133,68 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
     meaning = {'subject': binding(original), 'condition_id': condition_id, 'outcome': outcome, 'impact': impact,
                'revision_required': revision_reviewed is not None, 'revision_reviewed_ms': revision_reviewed,
                'explanation': _text(explanation, 'review explanation'), 'next_review_at': next_review_at}
+    if benchmark_comparison is not None:
+        if outcome == 'UNKNOWN' or not references:
+            raise ValueError('a hypothetical benchmark comparison needs subsequent public evidence')
+        if not _later_evidence(database, objects, references, original=millis(benchmark_comparison['end_at']) - 1, cutoff=known):
+            raise ValueError('cite public return data observed at or after the benchmark closing time')
+        meaning['benchmark_comparison'] = _realized_comparison(selected, benchmark_comparison, known)
+    if impact == 'REVISE':
+        meaning['revision_review_version'] = (previous['version'] if previous else 0) + 1
+        if change:
+            meaning['judgement_change'] = change
+    elif last and 'revision_review_version' in last['payload']:
+        meaning['revision_review_version'] = last['payload']['revision_review_version']
     return _save(objects, kind='REVIEW', object_id=object_id, scope=original['scope'], payload=meaning,
                  evidence=[{'type': 'BLOB', 'digest': original['digest'], 'relation': 'ORIGINAL_JUDGEMENT'}, *references],
                  run=run, expected_version=previous['version'] if previous else 0, reason=meaning['explanation'])
+
+
+def _condition_check(objects, record, condition, *, at, versions):
+    origin, review = _condition_history(objects, record, condition, at=at, versions=versions)
+    last = review['payload'] if review else None
+    deadline = last['next_review_at'] if last and last['next_review_at'] else condition['review_at']
+    original_deadline = millis(condition['review_at']) if condition['review_at'] else None
+    open_check = (last is None and 'original_review' not in condition
+                  or last is not None and (last['outcome'] in {'PARTIAL', 'UNKNOWN'} or bool(last['next_review_at'])
+                                           or (last['outcome'] == 'NOT_TRIGGERED' and
+                                               (original_deadline is None or review['known_ms'] < original_deadline))))
+    now = millis(at)
+    window = {'observation_closed': millis(condition['observation_end']) <= now} if condition.get('observation_end') else {}
+    return {**condition, **window, 'target': binding(record), 'origin': binding(origin), 'next_review_at': deadline, 'review': last,
+            'pending': open_check, 'due': open_check and deadline is not None and millis(deadline) <= now,
+            'prior_due_unchecked': original_deadline is not None and original_deadline <= now and review is None,
+            'reviewed_ms': review['recorded_ms'] if review else None,
+            'review_ref': binding(review) if review else None, 'review_known_ms': review['known_ms'] if review else None}
+
+
+def _condition_detail(objects, record, condition, *, at, versions):
+    check = _condition_check(objects, record, condition, at=at, versions=versions)
+    if 'predecessor' in condition:
+        prior, original = _linked_condition(objects, condition['predecessor'], owner=record,
+                                            max_version=record['version'] - 1)
+        check['prior_check'] = _condition_check(objects, prior, original, at=at, versions=versions)
+        check['prior_review_at_adoption'] = record['payload'].get('predecessor_reviews', {}).get(condition['id'])
+    return check
+
+
+def _revised_since(check, reviewed_version, record):
+    last = check['review'] or {}
+    if 'revision_review_version' in last:
+        return last['revision_review_version'] > reviewed_version
+    return bool(last.get('revision_required') and
+                last.get('revision_reviewed_ms', check['review_known_ms']) >= record['known_ms'])
+
+
+def condition_detail(database, *, target, condition_id, scope, at):
+    objects = Entities(database)
+    record = _bound_record(objects, target)
+    if record['scope'] != scope or record['known_ms'] > millis(at):
+        raise ValueError('condition is outside the current phase and knowledge time')
+    condition = next((c for c in record['payload']['result']['conditions'] if c['id'] == condition_id), None)
+    if condition is None:
+        raise ValueError('condition does not belong to the referenced decision')
+    return {'condition': _condition_detail(objects, record, condition, at=at, versions={})}
 
 
 def decision_state(database, record, *, at, policy=None):
@@ -485,24 +2211,36 @@ def decision_state(database, record, *, at, policy=None):
     requires_revision = False
     versions = {}
     for condition in result['conditions']:
-        origin, review = _condition_history(objects, record, condition, at=at, versions=versions)
-        last = review['payload'] if review else None
+        check = _condition_detail(objects, record, condition, at=at, versions=versions)
+        last = check['review']
         if last and last['revision_required']:
-            requires_revision |= last.get('revision_reviewed_ms', review['known_ms']) >= record['known_ms']
-        deadline = last['next_review_at'] if last and last['next_review_at'] else condition['review_at']
-        original_deadline = millis(condition['review_at']) if condition['review_at'] else None
-        open_check = (last is None and 'original_review' not in condition
-                      or last is not None and (last['outcome'] in {'PARTIAL', 'UNKNOWN'} or bool(last['next_review_at'])
-                                               or (last['outcome'] == 'NOT_TRIGGERED' and
-                                                   (original_deadline is None or review['known_ms'] < original_deadline))))
-        checks.append({**condition, 'target': binding(record), 'origin': binding(origin), 'next_review_at': deadline, 'review': last,
-                       'pending': open_check, 'due': open_check and deadline is not None and millis(deadline) <= as_of,
-                       'prior_due_unchecked': original_deadline is not None and original_deadline <= as_of and review is None,
-                       'reviewed_ms': review['recorded_ms'] if review else None})
+            requires_revision |= last.get('revision_reviewed_ms', check['review_known_ms']) >= record['known_ms']
+        if 'prior_check' in check:
+            seen = check['prior_review_at_adoption'] or {}
+            requires_revision |= _revised_since(check['prior_check'], seen.get('version', 0), record)
+        checks.append(check)
+    for ref in payload.get('open_prior_conditions', []):
+        prior, original = _linked_condition(objects, ref, owner=record, max_version=record['version'] - 1)
+        check = _condition_check(objects, prior, original, at=at, versions=versions)
+        changed = _revised_since(check, ref.get('review_version', 0), record)
+        requires_revision |= changed
+        if changed or check['pending']:
+            checks.append({**check, 'from_prior_version': True})
     if 'original' in payload:
         return {'status': 'HISTORICAL', 'conditions': checks}
     expired = millis(result['valid_until']) <= as_of
-    policy_changed = policy is not None and payload.get('policy', {}).get('basis') != policy.get('basis')
+    applied_policy = payload.get('policy', {})
+    policy_changed = policy is not None and applied_policy.get('basis') != policy.get('basis')
+    if policy is not None and policy.get('kind') == 'POSITION':
+        entry = policy.get('entry_reference')
+        mode = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
+        policy_changed |= applied_policy.get('entry_reference') != entry or applied_policy.get('analysis_mode') != mode
+        policy_changed |= applied_policy.get('position_confirmation') != policy.get('position_confirmation')
+        if payload['subject'] == POSITION_SUBJECT and result.get('decision') not in {'UNRESOLVED', 'NO_POSITION'}:
+            if applied_policy.get('review_focus') in {SHORT_REVIEW, 'CYCLE_TAIL_REDUCTION'}:
+                requires_revision |= not result.get('unit_assessment', {}).get('cycle_basis')
+            else:
+                requires_revision |= 'direction_comparison' not in result
     if expired:
         status = 'EXPIRED'
     elif policy_changed or requires_revision:

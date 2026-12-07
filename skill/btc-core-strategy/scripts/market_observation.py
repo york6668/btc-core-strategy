@@ -12,6 +12,7 @@ import concurrent.futures
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import sys
 import time
@@ -55,6 +56,35 @@ ALLOWED_ENDPOINTS = {
 
 class ObservationError(ValueError):
     pass
+
+
+def bstock_url(symbol):
+    if not re.fullmatch(r'[A-Z0-9]{1,20}B', symbol):
+        raise ValueError('invalid Binance bStock symbol')
+    return 'https://data-api.binance.vision/api/v3/ticker/24hr?symbol=' + symbol + 'USDT'
+
+
+def collect_bstocks(underlyings):
+    """Each tokenized security has its own source clock and independent failure scope."""
+    def observe(asset):
+        url = bstock_url(asset)
+        try:
+            with urllib.request.urlopen(url, timeout=8) as response:
+                row = json.load(response)
+            if row['symbol'] != asset + 'USDT':
+                return None
+            quote = {k: row[k] for k in ('bidPrice', 'askPrice', 'lastPrice')}
+            for price in quote.values():
+                number(price, positive=True)
+            if float(quote['askPrice']) < float(quote['bidPrice']):
+                return None
+            return {**quote, 'url': url, 'retrieved_at': datetime.now(UTC).isoformat(),
+                    'observed_at': datetime.fromtimestamp(int(row['closeTime']) / 1000, UTC).isoformat()}
+        except (OSError, KeyError, TypeError, OverflowError, ValueError):
+            return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
+        quotes = {asset: row for asset, row in zip(underlyings, executor.map(observe, underlyings)) if row}
+    return {'underlyings': underlyings, 'quotes': quotes}
 
 
 def canonical(value):

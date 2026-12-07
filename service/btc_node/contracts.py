@@ -10,6 +10,7 @@ TIME = {'type': 'string', 'format': 'date-time', 'description': 'Explicit ISO 86
 SCOPE = {'type': 'string', 'enum': ['PUBLIC', 'PERSONAL']}
 VERSION = {'type': 'integer', 'minimum': 0}
 MARKET_BINDING = obj({'object_id':TEXT,'version':VERSION,'digest':TEXT}, ['object_id','version','digest'])
+LEAD_EXCERPT = obj({'path': TEXT, 'quote': TEXT}, ['path', 'quote'])
 SPEC = obj({'kind': TEXT, 'object_id': TEXT, 'scope': SCOPE, 'product': {'type': ['string','null']},
     'observed_at': TIME, 'known_at': TIME, 'identified_at': TIME,
     'change_reason': TEXT, 'source_ref': TEXT, 'method_version': TEXT,
@@ -116,15 +117,107 @@ PARAMETERS = {
 OBJECT = {'type': 'object'}
 OBJECTS = {'type': 'array', 'items': OBJECT}
 STRINGS = {'type': 'array', 'items': TEXT}
+CONDITION_LOOKUP = obj({'target': OBJECT, 'condition_id': TEXT}, ['target', 'condition_id'])
+THESIS_TEST = obj({'outcome': {'type': 'string', 'enum': ['SUPPORTED', 'REFUTED', 'UNRESOLVED']}, 'reason': TEXT},
+                  ['outcome', 'reason'])
+DECISION_RESULT = {
+    'type': 'object',
+    'description': 'Decision with conditions [{id,criterion,review_at}]. For a bounded forecast supply '
+                   'observation_end. A changed condition may cite predecessor {target,condition_id,reason}; '
+                   'retired_conditions uses the same references for deliberately ended questions.',
+}
+MARKET_RESULT = {
+    **DECISION_RESULT,
+    'description': DECISION_RESULT['description'] + ' Distinguish the event, its transmission and what the current '
+                   'asset price implies. Compare the primary path with its strongest economic alternative over the investment horizon. '
+                   'Identify a mechanism or valuation change before carrying an intraday observation into that horizon. '
+                   'For an established cycle path supply primary or an alternative as {source,quote,implication}. '
+                   'Use source=thesis/<key>/<field> for its economic premise. Explain what it means at this price. '
+                   'With active cycle theses bind each path to its premise; without a thesis use economic prose. Put confirmation levels and observation times in conditions. '
+                   'Submit findings={markets:{BTC,SPX,NDX},opportunities,crosscheck,risks}. Each market and crosscheck '
+                   'is {conclusion,reason}, opportunities is {conclusion,tradeoff}, risks is a list of '
+                   '{source,condition,consequence,report?} identifying the judgement that would change. Mark the '
+                   'decisive reader-facing risks report=true. Other research risks stay available for review. '
+                   'Select the reader-facing risks explicitly when submitting several observations. '
+                   'Give result.cross_market as [{markets:[...],primary,alternatives:[...],participation}]. Cover BTC, SPX, NDX once '
+                   'per assessment; group markets with the same driver and include other relevant valuation/<name> entries. '
+                   'For each group explain the pricing impact on the primary path and each alternative in order, and the cost '
+                   'of participating versus waiting. Use their joint impact in the author’s scenario implications and participation decision. Keep individual group effects and the original '
+                   'observations in assessments, valuations and conditions. The service derives value, crosscheck and invalidation. '
+                   'Count overlapping cash-flow or discount-rate effects once. '
+                   'Write each product valuation once in valuations[name] with '
+                   'assessment (current-price judgement), basis (independent value comparison and downside), '
+                   'evidence (exact references from this market), optional assets (defaults to name), value_zone '
+                   'and condition_ids. For valuations used to rank a monthly basket, write price_implication: what the dated buy price '
+                   'requires, the remaining upside or downside, and what changes that comparison. '
+                   'Record a relevant policy baseline once in rate_expectation={assets,as_of,baseline,evidence,'
+                   'fed_funds?}. For a one-step path, fed_funds={contract_month,effective_on,known_at,price,effr_pct}; '
+                   'later prices may corroborate the baseline separately. Include reference={source,quote}, '
+                   'with the observed datum in both the frozen source and asset basis. '
+                   'Form holding_case {state,horizon,observation:{source,quote},transmission,countercase} in applicable valuations. '
+                   'The assessment is the conclusion weighing the competing explanations at the current price. '
+                   'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
+                   'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
+                   'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
+                   'For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,horizon_days?,base,adverse,premise} in the public valuation. Give horizon_days for a measured calendar-day horizon, with estimated per-unit total values over the stated horizon and actual observed holding evidence. If no defensible estimate exists give holding_value_gap with the missing economic input. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
+                   'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
+                   'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
+                   'Use reference=null when a product comparison cannot be established. Spot decisions cite valuations covering their products. Propose substantive changes to named independent '
+                   'cycle judgements in theses; unchanged judgements retain their exact references.',
+}
+PERSONAL_RESULT = {
+    **DECISION_RESULT,
+    'description': 'MONTHLY supplies planned_date from policies, decision, amount, reason, risk and opportunity_cost. '
+                   'Use conditions [{id,review_of,review_at,market_condition?}], omit criterion. For MONTHLY use [] or review_of=policy_date on its date or a frozen impaired/open valuation key. '
+                   'Evaluate the amount on its scheduled date. At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for that amount. A lower amount requires material_risk, '
+                   'comparisons including zero and the baseline, runner_up_amount, price_basis and comparison_at_price '
+                   '{holding_period,ranking_basis:{source,quote},switch_when,horizon?,cases?}. For an exception cite an IMPAIRED holding_case '
+                   'via source=valuation/<name>, quote=its full assessment, or bind account_constraint={kind:FUNDING or CONCENTRATION,basis,reason} '
+                   'to account_view when the reconciled funding or exposure independently changes the contribution. Write reason as the policy trade-off independently of scenario payouts. '
+                   'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
+                   'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
+                   'TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
+                   'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '
+                   'Before choosing, read trading.personal {topup_comparison:{cost_pct,cost_basis,reduced_amount?,basket_comparison?,comparison_amount?}}. For a watch submit topup.size_review {reason,reconsider_when,cash_order,decisive_factor?,reduced_amount?,horizon?,horizon_days?,cost_pct?,cost_basis?,loss_effect?}. Set decisive_factor to NET_RETURN, FUNDING, EXPOSURE, ENTRY or EVIDENCE for the chosen amount. Give the decisive reason only. A confirmed positive entry can be deferred for a fundable smaller size only with risk_tradeoff {source,quote,reason} weighing the frozen holding countercase at that size. Compare waiting, reduced and registered size with the bound cost_account, next contributions and the same-horizon cash alternative. For one common frozen investment period, omit the personal horizon label in size_review and basket_comparison. Use the frozen calendar days, or supply horizon_days when an older public valuation only names the period. BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
+                   'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
+                   'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
+                   'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
+                   'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
+                   'For trading.hedge_advice cite only the current main_spot snapshot and frozen market. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
+                   'direction_comparison {INCREASE,KEEP,REDUCE}, and unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when}. '
+                   'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
+                   'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage} per BTC; unknown costs are null. '
+                   'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',
+}
+PERSONAL_DECISION_FIELDS = (
+    {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,
+     'result': PERSONAL_RESULT, 'evidence': OBJECTS,
+     'market_refs': STRINGS, 'entry_reference': TEXT,
+     'notification': {'type': 'object', 'description': 'Use scope=DIRECTION only for an ordinary update of the '
+                      'original short direction. Ordinary original-short updates default to that projection.'}},
+    ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
+)
 TRADING_FIELDS = {
-    'open': ({'market': OBJECT}, ['market']),
-    'public': ({}, []),
+    'book_quote': ({'symbol': TEXT, 'currency': {'type':'string','enum':['USD']}}, ['symbol']),
+    'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT}, ['market']),
+    'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
+                'thesis_history': obj(
+        {'key': TEXT, 'version': VERSION, 'as_of': TIME, 'after': VERSION,
+         'stream': {'type': 'string', 'enum': ['THESES', 'REVIEWS', 'RECAPS']},
+         'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['key'])}, []),
     'personal_ready': ({}, []),
-    'personal': ({}, []),
+    'import_accounts': ({}, []),
+    'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
+    'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'topup_comparison': obj({'basket': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
+                                           'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
+                                           'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
+                  'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
     'seed_policy': ({}, []),
     'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':VERSION,
                 'active':{'type':'boolean'}}, ['subject','kind','fields','refs','expected_version']),
-    'feedback': ({}, []),
+    'feedback': ({'decision_id': TEXT, 'before_report_id': TEXT, 'writing_inputs': {'type': 'boolean'},
+                  'risk_seed_inputs': {'type': 'boolean'}, 'public_writing_inputs': {'type': 'boolean'}}, []),
     'inherit_feedback': ({'retain': OBJECTS}, []),
     'assess_feedback': ({'outcome': TEXT, 'reason': TEXT, 'evidence': OBJECTS}, ['outcome','reason','evidence']),
     'source': ({'digest': TEXT}, ['digest']),
@@ -133,27 +226,82 @@ TRADING_FIELDS = {
     'research_result': ({'object_id': TEXT, 'version': VERSION, 'digest': TEXT}, ['object_id','version','digest']),
     'evidence': ({'source': TEXT, 'url': TEXT, 'observed_at': TIME, 'retrieved_at': TIME, 'content': TEXT},
                  ['source', 'url', 'observed_at', 'retrieved_at', 'content']),
-    'market': ({'evidence': OBJECTS, 'result': OBJECT, 'expected_version': VERSION,
-                'market': OBJECT, 'reason': TEXT, 'notification': OBJECT}, ['evidence']),
-    'personal_decision': ({'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,
-                           'facts': OBJECT, 'fact_refs': OBJECTS, 'result': OBJECT, 'evidence': OBJECTS,
-                           'market_refs': STRINGS, 'notification': OBJECT},
-                          ['subject', 'expected_version', 'policy_basis', 'facts', 'fact_refs', 'market_refs', 'result', 'evidence']),
+    'market': ({'evidence': OBJECTS, 'result': MARKET_RESULT, 'expected_version': VERSION,
+                'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
+                'forecast_comparisons': {'type': 'object', 'description': 'Per market slug give conclusion, reason, '
+                    'same_information and optional probability and evidence. Supply its original forecast reference '
+                    'to revise on new evidence without taking a quote.'},
+                'notification': OBJECT, 'public_copy': OBJECT}, ['evidence']),
+    'forecast': ({'terms': OBJECT, 'outcome': TEXT, 'prediction': TEXT, 'basis': TEXT, 'invalidation': TEXT,
+                  'seen_odds': {'type': 'boolean'}, 'evidence': OBJECTS, 'cutoff': TIME, 'probability': {'type': 'array'}},
+                 ['terms', 'outcome', 'prediction', 'basis', 'invalidation', 'seen_odds', 'evidence']),
+    'forecast_quote': ({'forecast': OBJECT, 'receipt': OBJECT, 'failure': TEXT}, ['forecast']),
+    'forecast_settle': ({'forecast': OBJECT, 'receipt': OBJECT, 'official_receipt': OBJECT, 'evidence': OBJECT, 'observed_value': TEXT,
+                         'official_outcome': TEXT, 'reason': TEXT}, ['forecast', 'receipt']),
+    'thesis_recap': ({'target': OBJECT, 'expected_version': VERSION, 'direction': THESIS_TEST,
+                      'mechanism': THESIS_TEST, 'timing': THESIS_TEST, 'lesson': TEXT, 'evidence': OBJECTS},
+                     ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
+    'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT}, PERSONAL_DECISION_FIELDS[1]),
+    'portfolio_decision': (
+        {'expected_version': VERSION, 'market': OBJECT,
+         'conclusion': {**TEXT, 'description': 'Reader-facing joint choice and decisive economic rationale. With a basket reserve this paragraph is the complete headline. Keep its entry levels and review schedule in the internal watch.'},
+         'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, all contributions and the shared stablecoin reserve. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
+         'alternatives': STRINGS,
+         'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
+                          'items': obj(
+             {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
+         'spot_discipline': {**OBJECT, 'description': 'Independent existing spot decision {decision:HOLD/REDUCE/UNRESOLVED,reason,reductions?,cases?}. For each cut bind cases[asset]={source,quote,tradeoff} to a frozen holding risk and the actual reduced exposure.'},
+         'member_reviews': {'type': 'object', 'additionalProperties': obj({
+             'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',
+                                                    'READY', 'ADDITIONAL']},
+             'reason': TEXT, 'review_basis': TEXT, 'public_review_basis': TEXT},
+             ['relation', 'reason'])},
+         'compensation': {'type': 'object', 'additionalProperties': obj({'primary': TEXT, 'alternatives': STRINGS},
+                            ['primary', 'alternatives'])},
+         'decisions': {'type': 'array', 'items': obj(*PERSONAL_DECISION_FIELDS)}, 'reuse': OBJECT},
+        ['expected_version', 'market', 'conclusion', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse', 'spot_discipline'],
+    ),
     'review': ({'target': OBJECT, 'condition_id': TEXT, 'outcome': TEXT, 'explanation': TEXT, 'evidence': OBJECTS,
-                'impact': TEXT, 'next_review_at': TIME}, ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
+                'impact': {'type': 'string', 'enum': ['KEEP', 'REVISE'],
+                           'description': 'KEEP records an observation or confirmation. REVISE changes an investment claim on the target.'},
+                'judgement_change': obj({'source': TEXT, 'after': TEXT}, ['source', 'after']),
+                'next_review_at': TIME, 'notification': OBJECT, 'benchmark_comparison': OBJECT},
+               ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
     'research': ({'scope': SCOPE, 'subject': TEXT, 'question': TEXT, 'evidence': OBJECTS,
                   'expected_version': VERSION, 'outcome': OBJECT},
                  ['scope', 'subject', 'question', 'evidence', 'expected_version']),
-    'report': ({'purpose': TEXT, 'event_ref': TEXT, 'body': TEXT, 'complete': {'type': 'boolean'},
-                'valid_until': TIME, 'decisions': OBJECTS, 'reason': TEXT, 'obligation_ids': STRINGS,
-                'supersedes': OBJECT, 'legacy_coverage': OBJECT},
-               ['purpose', 'body', 'decisions', 'reason']),
+    'report': ({'purpose': TEXT, 'event_ref': TEXT, 'change': OBJECT,
+                'base_report_id': {'type': ['string', 'null'], 'description': 'The structured baseline from trading.feedback, or null on first use.'},
+                'assessed_at': TIME, 'public_copy_id': TEXT,
+                'changes': {'type': 'object', 'description': 'Regular reports edit allocation only. For existing-position '
+                            'supply its adopted decision reference, previous_report_id (null before first display), '
+                            'reason and optional comparison. Omit comparison for the same displayed REDUCE or INCREASE '
+                            'decision. Explain a new decision with the same direction against the last confirmed display. '
+                            'Public items are frozen by trading.market public_copy. Limited reports submit '
+                            'only their public risk note.'},
+                'presentation': obj({'lead': LEAD_EXCERPT,
+                                     'additional_lead': {'type': 'array', 'items': LEAD_EXCERPT, 'maxItems': 2}}, ['lead']),
+                'pending_review': STRINGS,
+                'reviewed_unchanged': STRINGS,
+                'market_sources': OBJECT,
+                'public_seed': obj({'market': OBJECT, 'sections': OBJECT, 'reviewed_unchanged': STRINGS}, ['market', 'sections']),
+                'complete': {'type': 'boolean', 'description': 'Delivery as a complete daily report. '
+                             'Use false for an intraday update after daily feedback is confirmed. '
+                             'Regular updates still include all six modules and applicable decisions.'},
+                'valid_until': TIME, 'decisions': OBJECTS, 'reason': {'type': 'string', 'minLength': 1, 'description': 'For a correction of a delivered report, '
+                    'this reader-facing explanation appears first. Identify the former error and current arrangement.'},
+                'obligation_ids': STRINGS,
+                'supersedes': OBJECT, 'legacy_coverage': OBJECT, 'decision_coverage': OBJECT},
+               ['purpose', 'base_report_id', 'assessed_at', 'changes', 'decisions', 'reason']),
     'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT},
                        ['report_id', 'anchor_ref', 'expected_destination']),
     'record_delivery': ({'report_id': TEXT, 'action': TEXT, 'receipt': OBJECT}, ['report_id', 'action', 'receipt']),
 }
+TRADING_FIELDS['preview_report'] = TRADING_FIELDS['report']
 PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_ref', *required])
                    for action, (fields, required) in TRADING_FIELDS.items()})
+PARAMETERS['trading.web_sync_status'] = obj({}, [])
+PARAMETERS['trading.import_web_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 
 
 def validate_object_read(method, params):

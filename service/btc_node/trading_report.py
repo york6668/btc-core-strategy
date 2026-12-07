@@ -1,0 +1,592 @@
+"""Compose the displayed investment report from the destination's confirmed edition."""
+from __future__ import annotations
+
+import re
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from .codec import Conflict, utc
+from .trading_policy import POSITION_SUBJECT
+
+
+SECTIONS = {
+    'market': ('核心判断与当前定价', ('BTC', 'SPX', 'NDX')),
+    'outlook': ('中期展望与情景', ('primary', 'alternative')),
+    'opportunities': ('投资机会与风险收益', ('comparison',)),
+    'allocation': ('资产配置与持仓纪律', ()),
+    'crosschecks': ('交叉验证与分歧', ('evidence',)),
+    'risks': ('关键风险与失效条件', ('conditions',)),
+}
+TOKYO = ZoneInfo('Asia/Tokyo')
+MARKET_LABELS = {'BTC': 'BTC', 'SPX': '标普 500（SPX）', 'NDX': '纳指 100（NDX）'}
+
+
+def _display_time(value):
+    return utc(value).astimezone(TOKYO).strftime('%Y-%m-%d %H:%M JST')
+
+
+def expired_risks(document, at):
+    moment = utc(at)
+    return {note['event_ref'] for note in document['risk_updates']
+            if note.get('valid_until') and utc(note['valid_until']) <= moment}
+
+
+def replace_passage(prior, change):
+    if isinstance(change, str) and change.strip():
+        return change
+    if not isinstance(change, dict) or set(change) != {'from', 'to'}:
+        raise ValueError('supply new report text or one exact {from,to} passage replacement')
+    old, new = change['from'], change['to']
+    if not isinstance(old, str) or not old.strip() or not isinstance(new, str):
+        raise ValueError('a passage edit needs the original text and its replacement')
+    start = prior.find(old) if prior is not None else -1
+    if start < 0 or prior.find(old, start + 1) >= 0:
+        raise Conflict('the original passage must occur exactly once in the confirmed report item')
+    result = prior.replace(old, new, 1)
+    if not result.strip():
+        raise ValueError('a report item cannot be emptied')
+    return result
+
+
+# Source references stay with the displayed copy, but they do not constitute a retained investment judgement.
+_REFERENCES = re.compile(
+    r'!?\[(?:\\.|[^\]\\\n])*\]\((?:\\.|[^()\\\n]|\([^()\n]*\))*\)'
+    r'|!?\[[^\]\n]*\]\[[^\]\n]*\]|\[\^[^\]\n]+\]|^\s*\[[^\]\n]+\]:[^\n]*'
+    r'|<a\b[^>]*>[^<]*</a>|</?[a-z][\w:-]*(?:\s+[^<>]*)?\s*/?>'
+    r'|https?://[^\s<>\[\]()。，；！？、]+|&(?:#\d+|#x[\da-f]+|[a-z]+);', re.I | re.M)
+
+
+def edit_item(prior, change, *, allow_full=False):
+    """Apply independent edits against the same original. The author validates any whole-item exception."""
+    if prior is None:
+        if isinstance(change, str) and change.strip():
+            return change
+        raise ValueError('a missing report item needs its independently supported initial text')
+    if isinstance(change, dict) and set(change) == {'replace_all', 'source', 'reason'}:
+        if not allow_full or not isinstance(change['reason'], str) or not change['reason'].strip():
+            raise Conflict('replace a whole report item only for a verified invalidation or substantive correction')
+        text = change['replace_all']
+        if not change['source'] or not isinstance(text, str) or not text.strip() or text == prior:
+            raise ValueError('identify why the whole prior item is obsolete and its actual new text and source')
+        return text
+    if isinstance(change, dict) and set(change) == {'from', 'to'}:
+        edits = [change]
+    elif isinstance(change, dict) and set(change) == {'edits'} and isinstance(change['edits'], list):
+        edits = change['edits']
+    else:
+        raise ValueError('edit an existing report item with exact {from,to} replacements against its original text')
+    if not edits:
+        raise ValueError('omit an unchanged item from the report edits')
+    spans = []
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {'from', 'to'}:
+            raise ValueError('each edit needs the exact from and to text')
+        old, new = edit['from'], edit['to']
+        if not isinstance(old, str) or not old.strip() or not isinstance(new, str) or new == old:
+            raise ValueError('each edit needs a real change to a nonempty original passage')
+        start = prior.find(old)
+        if start < 0 or prior.find(old, start + 1) >= 0:
+            raise Conflict('each original passage must occur exactly once before any edits')
+        spans.append((start, start + len(old), new))
+    # Mask the original offsets, so even keeping half of a URL cannot disguise a whole-item rewrite.
+    judgement = _REFERENCES.sub(lambda match: ' ' * len(match[0]), prior)
+    source_end, retained_judgement, parts = 0, [], []
+    for start, end, replacement in sorted(spans):
+        if start < source_end:
+            raise Conflict('report edits overlap in the original text')
+        untouched = prior[source_end:start]
+        retained_judgement.append(judgement[source_end:start])
+        parts.extend([untouched, replacement])
+        source_end = end
+    retained_judgement.append(judgement[source_end:])
+    if not any(c.isalnum() for c in ''.join(retained_judgement)):
+        raise Conflict('the edits consume the whole original judgement; verify a full replacement explicitly')
+    result = ''.join(parts) + prior[source_end:]
+    if not result.strip() or result == prior:
+        raise ValueError('supply a material change to the cited passages')
+    return result
+
+
+_SENTENCE_END = re.compile(r"""(?:[。！？!?]+|\.(?=[”’」』）"'*_]*(?:\s|$)))[”’」』）"'*_]*|\n\s*\n""")
+
+
+def _sentence_spans(source):
+    # Keep offsets while preventing punctuation in a URL or its link label from making a boundary.
+    prose = _REFERENCES.sub(lambda match: 'x' * len(match[0]), source)
+    cuts = [0, *(m.end() for m in _SENTENCE_END.finditer(prose)), len(source)]
+    for left, right in zip(cuts, cuts[1:]):
+        unit = source[left:right]
+        if unit.strip():
+            yield left + len(unit) - len(unit.lstrip()), left + len(unit.rstrip())
+
+
+def sentences(source):
+    """Return the original display units, excluding citation-only tails."""
+    units = (source[start:end] for start, end in _sentence_spans(source))
+    return [unit for unit in units if any(c.isalnum() for c in _REFERENCES.sub('', unit))]
+
+
+def fully_allocated_budget(terms):
+    balances = terms.get('cash')
+    return bool(balances and all(isinstance(row, dict) and row and
+                all(value is not None and Decimal(value) == 0 for value in row.values()) for row in balances.values())
+                and not any(term.get('unavailable') for term in terms.values()))
+
+
+def cash_summary(balances, *, legacy=False):
+    def display(unit, amount):
+        return amount + ' ' + unit if amount is not None else unit + ' 待核定'
+    if any(isinstance(v, dict) for v in balances.values()):
+        label = ' 规划留存 ' if legacy else ' 按计划投入后，月度预算预计留存 '
+        return '。'.join(month + label + '、'.join(display(u, n) for u, n in values.items())
+                        for month, values in balances.items()) + '。'
+    return '、'.join(display(unit, amount) for unit, amount in balances.items())
+
+
+def account_statement_text(statement, pool):
+    def money(value):
+        if value is None:
+            return '待核'
+        n = Decimal(value)
+        if 0 < abs(n) < Decimal('.01'):
+            return '负值，绝对值不足 0.01' if n < 0 else '不足 0.01'
+        return f'{n:,.2f}'
+
+    def when(value):
+        return utc(value).astimezone(TOKYO).strftime('%m-%d %H:%M') if value else '时点待核'
+
+    def quantity(value):
+        if value is None:
+            return '待核'
+        n = Decimal(value)
+        if n and abs(n) < Decimal('0.0000000001'):
+            return format(n, '.3g')
+        return format(n, '.10f').rstrip('0').rstrip('.') or '0'
+
+    lines = []
+    if pool:
+        lines.append(f"USDC＋USDT 按 1:1 合计，账户余额 {money(pool['balance'])}（{when(pool.get('balance_as_of'))}），已核可调配 {money(pool['eligible'])}，"
+                     f"已建议待扣 {money(pool['outstanding'])}。")
+        for unit, source in pool.get('sources', {}).items():
+            if source.get('included') is not None:
+                lines.append(f"{unit} 计入 {money(source['included'])}，现货核对 {when(source.get('spot_as_of'))}，"
+                             f"理财核对 {when(source.get('earn_as_of'))}。")
+    if not statement:
+        return ' '.join(lines)
+    items = statement['holdings']
+    covered = sum(v.get('known_unrealized_usd') is not None for v in items.values())
+    scope = '全账户持仓' if statement.get('status') == 'COMPLETE' else f'已核成本及报价部分（{covered}/{len(items)} 项有可计入份额）'
+    lines.append(f"{scope}浮盈亏 {money(statement.get('known_unrealized_usd'))} 美元，已核已实现净损益 "
+                 f"{money(statement.get('known_realized_usd'))} 美元。")
+    previous = statement.get('last_reconciled_valuation')
+    if previous:
+        lines.append(f"供对照，上次账本按当时已核份额计算的浮盈亏为 {money(previous['known_unrealized_usd'])} 美元，"
+                     f"最近估值 {when(previous.get('latest_mark_at'))}，当时已核已实现净损益 {money(previous.get('known_realized_usd'))} 美元。")
+    fees = statement.get('fees')
+    if fees:
+        detail = '，另有费用待核' if fees['unpriced_or_missing'] else ''
+        lines.append(f"已计入成本或结算的手续费 {money(fees['known_usd'])} 美元{detail}。")
+        redemptions = fees.get('rwusd_redemptions')
+        if redemptions:
+            lines.append(f"其中 {redemptions['count']} 笔 RWUSD 赎回实扣 {redemptions['fee_usdc']} USDC，"
+                         "按到账净额记入现金。")
+    booked = statement.get('booked_cash_results', {})
+    income = [row for name, row in booked.items() if name not in
+              ('Realized Profit and Loss', 'Fee', 'Funding Fee', 'Insurance Fund Refund', 'Strategy Trading Fee Rebate')]
+    if income:
+        lines.append(f"已核利息、分红及其他收益净额 {money(sum(Decimal(r['known_usd']) for r in income))} 美元。")
+        if any(r['unpriced'] for r in income):
+            pending = [quantity(q) + ' ' + unit for r in income for unit, q in r.get('unpriced_original', {}).items()]
+            lines.append('部分原币收益缺少当期美元报价，已核净额只含可折算的流水。' +
+                         ('待折算收益含 ' + '、'.join(pending) + '。' if pending else ''))
+        rwusd = booked.get('RWUSD - Distribution') or {}
+        if 'RWUSD' in rwusd.get('original', {}) and not rwusd.get('unpriced'):
+            lines.append(f"其中 RWUSD 派息 {quantity(rwusd['original']['RWUSD'])} 份，按派息时每份可赎 1 USDC "
+                         f"及同期汇率折合 {money(rwusd['known_usd'])} 美元。")
+    if 'flexible_reward_windows' in statement:
+        windows = statement['flexible_reward_windows']
+        if not windows:
+            lines.append('活期理财另有直接累积在持仓内的实时收益，逐日原件待同步。')
+        else:
+            spans = '、'.join(when(start) + ' 至 ' + when(end) for start, end in windows)
+            lines.append(f'活期奖励已核区间为 {spans}。实时收益按原币逐日计量，按当日收盘折价，阶梯奖励与现货到账逐笔对账。')
+    if items:
+        lines.append('持仓明细（金额为美元，时间为日本时间）。')
+    for asset, row in sorted(items.items()):
+        qty = row.get('quantity')
+        known = row.get('priced_cost_quantity')
+        price = row.get('price_usd')
+        value = Decimal(qty) * Decimal(price) if qty is not None and price is not None else None
+        cost = row.get('open_cost_usd') if known is not None and Decimal(known) > 0 else None
+        line = (f"{asset} 数量 {quantity(qty)}（{when(row.get('quantity_as_of'))}），已核成本 {money(cost)}，"
+                f"估值 {money(value)}（{when(row.get('mark_as_of'))}），已核浮盈亏 {money(row.get('known_unrealized_usd'))}")
+        if qty is None:
+            if row.get('last_verified_quantity') is not None:
+                line += '，上次核实数量 ' + quantity(row['last_verified_quantity'])
+            line += '，余额待对账'
+        else:
+            if known is not None and Decimal(known) < Decimal(qty):
+                line += '，已折算成本的数量 ' + quantity(known)
+            if row.get('unknown_quantity') is not None and Decimal(row['unknown_quantity']) > 0:
+                line += '，原始成本待追溯 ' + quantity(row['unknown_quantity'])
+            if known is not None and Decimal(known) < Decimal(row.get('known_quantity') or '0'):
+                line += '，部分原币成本待折价'
+        if row.get('missing_valuation_pair'):
+            line += '，缺 ' + row['missing_valuation_pair'] + ' 报价'
+        if row.get('missing_history'):
+            names = {'spot_trades': '现货成交', 'bot_trades': '机器人成交', 'stock_orders': '证券成交', 'account_activity': '资金流水'}
+            line += '，待补' + '、'.join(names.get(k,k) + '（已核至 ' + when(t) + '）'
+                                        for k,t in row['missing_history'].items())
+        prior = row.get('last_reconciled_basis')
+        if prior:
+            line += (f"，上次已核 {quantity(prior['priced_cost_quantity'])} 的成本为 {money(prior['open_cost_usd'])}"
+                     f"（{when(prior.get('quantity_as_of'))}）")
+        lines.append(line + '。')
+    derivatives = statement.get('derivatives', {})
+    for symbol, position in derivatives.get('positions', {}).items():
+        lines.append(f"{symbol} 合约数量 {quantity(position.get('quantity'))}，开仓价 {position.get('entry_price') or '待核'}，"
+                     f"标记价 {position.get('price') or '待核'}（{when(position.get('mark_as_of'))}），"
+                     f"浮盈亏 {money(position.get('pnl_usd'))} 美元。")
+    if derivatives and not derivatives['complete']:
+        lines.append('合约持仓或其估值仍有缺项。')
+    return '\n'.join(lines)
+
+
+def check_allocation_amounts(item, text, terms):
+    """Check the actual final copy against the amounts known for this allocation."""
+    if terms.get('unavailable') or item == POSITION_SUBJECT:
+        return
+    if item == 'cash':
+        if any(isinstance(v, dict) for v in terms.values()):
+            if cash_summary(terms) not in text and cash_summary(terms, legacy=True) not in text:
+                raise Conflict('show the separate planning balances for the respective months')
+            return
+        required = terms.items()
+    else:
+        keys = ('amount', 'budget', 'runner_up_amount') if terms.get('kind') == 'MONTHLY' and not terms.get('report_selected_amount') else ('amount',)
+        required = [(terms.get('currency'), terms[key]) for key in keys if key in terms]
+    if terms.get('kind') == 'TOPUP' and terms.get('decision') == 'BUY':
+        required.extend(terms['remaining'].items())
+        if not all(re.search(r'(?<![A-Za-z0-9])' + re.escape(asset) + r'(?![A-Za-z0-9])', text, re.IGNORECASE)
+                   for asset in terms['weights']):
+            raise Conflict('show the adopted whole basket for the top-up')
+    prose = _REFERENCES.sub(' ', text)
+    number = r'\d+(?:,\d{3})*(?:\.\d+)?'
+    amounts = number + r'(?:\s*(?:、|，|/|／|和|与|或)\s*' + number + r')*'
+    for currency, amount in required:
+        if amount is None or not currency:
+            continue
+        pattern = r'(?<![\d.,−-])(' + amounts + r')\s*' + re.escape(currency) + r'(?![A-Za-z])'
+        if not any(Decimal(value.replace(',', '')) == Decimal(str(amount))
+                   for group in re.findall(pattern, prose, flags=re.IGNORECASE) for value in re.findall(number, group)):
+            raise Conflict('show the adopted amount and its currency in the allocation item: ' + item)
+
+
+def _report_item(document, path):
+    if isinstance(path, str):
+        section, _, item = path.partition('.')
+        source = document['modules'].get(section, {}).get(item)
+        if source is not None:
+            return section, item, source
+    raise ValueError('select an item from this complete report edition')
+
+
+def lead_excerpts(presentation):
+    lead = presentation.get('lead')
+    return [lead, *presentation.get('additional_lead', [])] if lead is not None else []
+
+
+def present(document, presentation):
+    """Bind this edition's display to exact excerpts without modifying its complete authored copy."""
+    if presentation is None:
+        return document
+    if not isinstance(presentation, dict) or presentation.keys() - {'lead', 'additional_lead'}:
+        raise ValueError('write the final wording in its report item; presentation selects only the lead')
+    additional = presentation.get('additional_lead', [])
+    if not isinstance(additional, list) or len(additional) > 2:
+        raise ValueError('select up to two additional lead excerpts')
+    if additional and (document['limited'] or presentation.get('lead') is None):
+        raise ValueError('additional excerpts require a regular report lead')
+    lead_paths = set()
+    for lead in lead_excerpts(presentation):
+        if not isinstance(lead, dict) or set(lead) != {'path', 'quote'} or not isinstance(lead['path'], str):
+            raise ValueError('select the lead by its report item and exact quote')
+        path = lead['path']
+        if path in lead_paths:
+            raise ValueError('select one continuous lead excerpt per report item')
+        lead_paths.add(path)
+        if document['limited']:
+            event = next((n for n in document['risk_updates'] if path == 'risk_updates.' + n['event_ref']), None)
+            if not event or not event.get('valid_until') or utc(event['valid_until']) <= utc(document['assessed_at']):
+                raise Conflict('the public risk lead must come from a verified current risk event')
+            source = event['text']
+        else:
+            section, item, source = _report_item(document, path)
+            if path in document['pending_review']:
+                raise Conflict('this judgement must stay with its status in the original report item')
+            if section == 'allocation' and item == POSITION_SUBJECT:
+                explanation = document.get('position_explanation')
+                if not explanation or not isinstance(lead['quote'], str) or not source.startswith(lead['quote']):
+                    raise Conflict('lead with the bound position direction and its applicable premise')
+        quote = lead['quote']
+        if not isinstance(quote, str) or not any(c.isalnum() for c in _REFERENCES.sub('', quote)):
+            raise ValueError('select a substantive lead from the adopted item')
+        spans = list(_sentence_spans(source))
+        ends = {end for _, end in spans}
+        if sum(source.startswith(quote, start) and start + len(quote) in ends for start, _ in spans) != 1:
+            raise Conflict('select unambiguous complete sentences from the adopted item')
+    return {**document, 'presentation': presentation}
+
+
+def displayed_modules(document):
+    """Text actually shown under each item, independent of the full decision copy and the lead."""
+    shorten = document.get('presentation', {}).get('shorten', {})
+    sections = document['modules']
+    if shorten:
+        sections = {name: {item: '\n\n'.join(shorten[name + '.' + item]) if name + '.' + item in shorten else text
+                           for item, text in entries.items()} for name, entries in sections.items()}
+    if document.get('omit_budget_balance') and 'allocation.cash' not in document['pending_review']:
+        sections = {**sections, 'allocation': {**sections['allocation'], 'cash': ''}}
+    return sections
+
+
+def _item_label(name, item):
+    if name == 'market':
+        return '**' + MARKET_LABELS[item] + '**　'
+    if name == 'outlook':
+        return '**主情景**　' if item == 'primary' else '**竞争情景**　'
+    return ''
+
+
+def portfolio_lead(joint):
+    text = joint['text']
+    reason = joint.get('reason')
+    return text + ' ' + reason if reason and reason not in text else text
+
+
+def intraday_leads(document, notices):
+    """Move the verified change from its adopted item to the first screen of an intraday edition."""
+    sections = displayed_modules(document)
+    leads = []
+    for notice in notices:
+        change = notice['change']
+        if change['impact'] == 'PLAN_READY':
+            continue
+        path = change['path']
+        section, item = path.split('.', 1)
+        source = sections[section].get(item, '')
+        excerpt = change['after']
+        start = source.find(excerpt)
+        if start < 0 or path in document['pending_review']:
+            continue
+        spans = [(a, b) for a, b in _sentence_spans(source) if a < start + len(excerpt) and b > start]
+        if not spans:
+            continue
+        left = 0 if item == POSITION_SUBJECT else spans[0][0]
+        lead = next((item for item in lead_excerpts(document.get('presentation', {}))
+                     if item['path'] == path and excerpt in item['quote']), {'path': path, 'quote': source[left:spans[-1][1]]})
+        if lead not in leads:
+            leads.append(lead)
+    return leads
+
+
+def policy_binding(status, records):
+    binding = status['policy_version']
+    used = {subject: record['payload']['policy']['basis'] for subject, record in records.items()}
+    if any(binding['report_bases'].get(subject) != value for subject, value in used.items()):
+        raise Conflict('the adopted decision and its policy version differ; recover the frozen decision')
+    result = {k: binding[k] for k in ('version', 'effective_from')}
+    result['members'] = used
+    if status['unavailable']:
+        result['unavailable'] = sorted(status['unavailable'])
+    return result
+
+
+def render(document):
+    sections = displayed_modules(document)
+    moment = _display_time(document['assessed_at'])
+    if document['limited']:
+        heading = '公开风险更新于 ' + moment
+        last_review = document['reviewed_at']
+        if last_review:
+            heading += '。其余判断沿用 ' + _display_time(last_review) + ' 的组合评估。'
+    else:
+        heading = '评估时间 ' + moment
+    parts = [heading]
+    if document.get('correction_reason'):
+        parts.append('**更正**　' + document['correction_reason'])
+    joint = document.get('portfolio_conclusion') or {}
+    joint_leads = not document['limited'] and joint.get('placement') == 'lead'
+    changes = document.get('change_leads', [])
+    featured = {}
+    for change in changes:
+        name, item = change['path'].split('.', 1)
+        parts.append('**本轮变化**　' + (_item_label(name, item) if name == 'market' else '') + change['quote'])
+        featured.setdefault(change['path'], []).append(change['quote'])
+    if joint_leads:
+        parts.append('**本轮安排**　' + portfolio_lead(joint))
+    arrangement = document.get('arrangement_lead')
+    if arrangement:
+        parts.append('**本轮安排**　' + arrangement['quote'] + (' ' + arrangement['schedule'] if arrangement.get('schedule') else ''))
+        featured.setdefault(arrangement['path'], []).append(arrangement['quote'])
+    featured_event = None
+    for lead in lead_excerpts(document.get('presentation', {})):
+        if document['limited']:
+            event = next(n for n in document['risk_updates'] if lead['path'] == 'risk_updates.' + n['event_ref'])
+            parts.append('**' + _display_time(event['at']) + ' 风险更新（有效至 '
+                         + _display_time(event['valid_until']) + '）。** ' + lead['quote'])
+            if lead['quote'] == event['text']:
+                featured_event = event['event_ref']
+        else:
+            # A scenario or market-specific observation still needs its attribution above the modules.
+            name, item = lead['path'].split('.', 1)
+            if any(lead['quote'] in quote for quote in featured.get(lead['path'], [])):
+                continue
+            if not joint_leads or lead['quote'] not in portfolio_lead(joint):
+                parts.append(_item_label(name, item) + lead['quote'])
+            if document.get('decision_display'):
+                featured.setdefault(lead['path'], []).append(lead['quote'])
+    for name, (title, items) in SECTIONS.items():
+        parts.append('## ' + title)
+        if name == 'allocation' and not document['limited'] and joint and joint.get('placement', 'allocation') == 'allocation':
+            parts.append(portfolio_lead(joint))
+        order = document['member_order'] if name == 'allocation' else items
+        for item in order:
+            path = name + '.' + item
+            passage = sections[name][item]
+            for quote in featured.get(path, ()):
+                passage = passage.replace(quote, '', 1).strip()
+            marked = document['pending_review'].get(path)
+            if not passage and not marked:
+                continue
+            paragraph = _item_label(name, item) + passage
+            if marked:
+                if 'judgement_times' in document:
+                    source_at = document['judgement_times'].get(name + '.' + item)
+                    origin = ('原判断采纳于 ' + _display_time(source_at) + '。'
+                              if source_at else '该项原判断的采纳时点待核。')
+                    paragraph += '\n\n' + origin + _display_time(marked) + ' 标记为待复评。'
+                else:
+                    paragraph += '\n\n截至 ' + _display_time(marked) + '，此项待复评。'
+            parts.append(paragraph)
+            if name == 'allocation':
+                for update in document.get('execution_updates', []):
+                    if update['subject'] == item:
+                        parts.append('**已采纳原计划的条件复核。** ' + _display_time(update['formed_at'])
+                                     + ' 提出的原安排已有核验结果。' + update['judgement'] + ' ' + update['execution'])
+        if name == 'risks':
+            expired = expired_risks(document, document['assessed_at'])
+            for update in document['risk_updates']:
+                if update['event_ref'] == featured_event:
+                    continue
+                formed = _display_time(update['at'])
+                until = update.get('valid_until')
+                window = ('有效至 ' + _display_time(until)) if until else '原有效期未核实'
+                if not until or update['event_ref'] in expired:
+                    label = '此前风险提示已到复核时点。' if until else '此前风险提示的有效期待核。'
+                    original = '\n'.join('> ' + line for line in update['text'].split('\n'))
+                    parts.append('**' + label + '** ' + formed + ' 的原提示（' + window + '）\n\n' + original)
+                else:
+                    parts.append('**' + formed + ' 风险更新（' + window + '）。** ' + update['text'])
+    policy = document.get('policy_version')
+    if policy:
+        suffix = '；部分条款待核' if policy.get('unavailable') else ''
+        parts.append('策略版本 ' + policy['version'][:12] + ' · 北京时间生效日 '
+                     + (policy['effective_from'] or '待核') + suffix)
+    return '\n\n'.join(parts)
+
+
+def compose(base, changes, assessed_at, position_line=None, limited=False, *, members=None,
+            pending_review=(), event_ref=None, position_reviewed=False, risk_valid_until=None,
+            source_times=None, reviewed_unchanged=(), risk_event_at=None):
+    """Return exact rendered text and the complete edition that produced it."""
+    if not isinstance(assessed_at, str) or not assessed_at:
+        raise ValueError('report assessment time is required')
+    moment = utc(assessed_at)
+    if base and moment < utc(base['assessed_at']):
+        raise Conflict('the destination has a later assessment; review its edition before updating')
+    if not isinstance(changes, dict) or changes.keys() - SECTIONS.keys():
+        raise ValueError('report changes must address the defined investment sections')
+    if limited:
+        if (set(changes) != {'risks'} or not isinstance(changes['risks'], dict)
+                or set(changes['risks']) != {'conditions'} or not isinstance(event_ref, str) or not event_ref):
+            raise ValueError('limited feedback needs its verified event and the public risk update')
+        if not isinstance(risk_valid_until, str) or utc(risk_valid_until) <= moment:
+            raise ValueError('the public risk update needs its own future validity boundary')
+        if not base or not base.get('seeded'):
+            raise Conflict('a public risk report needs the complete edition of its adopted decisions')
+        if risk_event_at is not None and utc(risk_event_at) > moment:
+            raise ValueError('risk wording cannot be assessed after its reporting time')
+        order = list(base['member_order'])
+    else:
+        if (not isinstance(members, (list, tuple)) or not all(isinstance(s, str) and s for s in members)
+                or len(set(members)) != len(members) or 'cash' not in members):
+            raise ValueError('specify the adopted allocation members in display order, including cash')
+        order = list(members)
+    if not isinstance(pending_review, (list, tuple)):
+        raise ValueError('identify the specific report items affected by unresolved evidence')
+    if not limited and pending_review:
+        raise ValueError('new risk review markers belong to a verified public risk update')
+    seeded = bool(base and base['seeded'])
+    prior = base['modules'] if base else {}
+    pending = dict(base['pending_review']) if base else {}
+    prior_times = (base or {}).get('judgement_times', {})
+    judgement_times = {}
+    updates = list(base['risk_updates']) if base else []
+    modules = {}
+    paths = set()
+    for name, (_, default_items) in SECTIONS.items():
+        items = order if name == 'allocation' else default_items
+        edits = changes.get(name, {})
+        if not isinstance(edits, dict) or edits.keys() - set(items):
+            raise ValueError('unknown report item in ' + name)
+        section = {}
+        for item in items:
+            path = name + '.' + item
+            paths.add(path)
+            old = prior.get(name, {}).get(item)
+            if name == 'allocation' and item == POSITION_SUBJECT and not limited:
+                if item in edits:
+                    raise ValueError('the original protective short is displayed from its adopted direction')
+                section[item] = position_line or '原 BTCUSDT 保护性空单：当前方向待复评。'
+                if position_line and position_reviewed:
+                    pending.pop(path, None)
+            elif item in edits and not limited:
+                section[item] = replace_passage(old, edits[item])
+                pending.pop(path, None)
+            elif old is not None and (limited or seeded):
+                section[item] = old
+            else:
+                raise Conflict('supply the current adopted assessment for report item ' + path)
+            source_at = prior_times.get(path)
+            if not limited and (item in edits or (path in reviewed_unchanged and path not in pending)
+                                or (name == 'allocation' and item == POSITION_SUBJECT)):
+                source_at = (source_times or {}).get(path)
+            if source_at is not None:
+                judgement_times[path] = source_at
+        modules[name] = section
+    if any(not isinstance(path, str) or path not in paths for path in pending_review):
+        raise ValueError('pending review must identify an applicable report item')
+    pending = {path: time for path, time in pending.items() if path in paths}
+    pending.update({path: assessed_at for path in pending_review})
+    if limited:
+        previous = next((u for u in updates if u['event_ref'] == event_ref), None)
+        risk = replace_passage(previous['text'] if previous else None, changes['risks']['conditions'])
+        prior_until = previous.get('valid_until') if previous else None
+        if prior_until and utc(risk_valid_until) > utc(prior_until):
+            raise Conflict('a continuing public risk needs new evidence to extend its original window')
+        if previous is None or previous['text'] != risk or not prior_until or utc(prior_until) != utc(risk_valid_until):
+            updates = [u for u in updates if u['event_ref'] != event_ref]
+            updates.append({'event_ref': event_ref, 'at': risk_event_at or assessed_at,
+                            'valid_until': risk_valid_until, 'text': risk})
+    elif 'conditions' in changes.get('risks', {}):
+        # An explicit regular risk assessment reconciles outstanding public events.
+        updates = []
+    document = {'base_report_id': base['report_id'] if base else None, 'modules': modules,
+                'assessed_at': assessed_at, 'reviewed_at': (base or {}).get('reviewed_at') if limited else assessed_at,
+                'limited': limited, 'seeded': seeded or not limited, 'member_order': order,
+                'pending_review': pending, 'risk_updates': updates, 'judgement_times': judgement_times}
+    body = render(document)
+    if '{{existing_position}}' in body or (position_line and body.count(position_line) != 1):
+        raise ValueError('the adopted original position belongs only in its allocation item')
+    return body, document

@@ -110,7 +110,7 @@ v4 模型评估中的 `UNRESOLVED_PRICE_OBSERVATION` 可用 `evidence_dimension=
 | `robustness`、`portfolio_analysis` | 收敛失败、等待成本、不利价格路径及各模块承受能力 |
 | `recommendations`、独立报告的`maintenance` | 组合评估后的建议、适用条件与有效期；报告复核依据、触发条件、未解决项和最迟复核时间 |
 
-[美债机会成本与风险补偿](core-strategy.md#美债机会成本与风险补偿)沿用上述承载：原始报价、利率和公共成本资料进入 EvidenceBundle；选择的基准、情景、期限、公式、计算结果及不确定性保留在因素与前瞻正文并引用原始输入，不把派生年化或假设终值登记为 PUBLIC_RAW/verified_facts。补偿与等待风险进入 robustness，采纳后的实质吸引力变化进入 conclusion.business_meaning；回报门槛不写成 recommendations 的正式目标价。没有定量依据仍可保存具体受限判断，不新增必填利率、固定期限、评分或自动交易字段。
+[现货估值与风险补偿](core-strategy.md#现货估值与风险补偿)沿用上述承载：原始报价、利率和公共成本资料进入 EvidenceBundle；选择的基准、情景、期限、公式、计算结果及不确定性保留在因素与前瞻正文并引用原始输入，不把派生年化或假设终值登记为 PUBLIC_RAW/verified_facts。补偿与等待风险进入 robustness，采纳后的实质吸引力变化进入 conclusion.business_meaning；回报门槛不写成 recommendations 的正式目标价。没有定量依据仍可保存具体受限判断，不新增必填利率、固定期限、评分或自动交易字段。
 
 `outlook.semantic`继续使用status、baseline、alternatives与next_evidence；情景继续使用direction、horizon、mechanism、formation_conditions和invalidation_conditions。`horizon`表示情景的投资分析窗口，仍按现有unit/minimum/maximum格式，不用它伪造尚未知的因素兑现期。只有有依据的事件时滞才在现有narrative说明，不要求预测兑现日期，最迟报告复核绑定maintenance.recheck_at；三者不互相替代。同一情景中的短期与中期差异在正文及采纳后的业务含义中说明，不能仅因期限不同而伪装成相互排斥的alternatives。
 
@@ -306,7 +306,7 @@ AUTHORED_REPORT_V1 的源稿与会话文本允许单个文件结束 LF，以及�
 
 `investment-policy` 的 `MONTHLY_PORTFOLIO_PLANNING_V1` 从已确认的 `regular_baskets` 承接组合配置。正常个人入口通过 `decision_contract` 提供适用格式。分组月度决定使用 `BTC_ALLOCATION_CHOICE_V5`，其他月度规划保留 `BTC_ALLOCATION_CHOICE_V4`，非月度组合规划使用 `BTC_ALLOCATION_CHOICE_V3`。历史决定按原格式读取。
 
-`portfolio_plan.monthly_plan.regular.baskets` 逐组对应输入配置的成员及预算。`comparison_scope` 和 `comparison_amounts` 绑定该组定投候选和所选金额，`evaluation_window_id` 绑定原决定的该组窗口。`CONTINUE` 是正的规划金额，部分继续需要 `amount_basis`。`SKIP` 金额为零。`UNRESOLVED` 金额为 null，对应会影响排序的具体缺口。比较和复核使用既有 `investment_decision` 与 `judgement-evaluate`。
+`portfolio_plan.monthly_plan.regular.baskets` 逐组对应输入配置的成员及预算。`comparison_scope` 和 `comparison_amounts` 绑定该组定投候选和所选金额，`evaluation_window_id` 绑定原决定的该组窗口。`CONTINUE` 是正的规划金额，部分继续需要 `amount_basis`。`DEFER` 为本轮暂缓并在月内复核，`SKIP` 为本月跳过，两者金额为零。`UNRESOLVED` 金额为 null，对应会影响排序的具体缺口。比较和复核使用既有 `investment_decision` 与 `judgement-evaluate`。
 
 `report_contract_revision=10` 对已完成的分组月度方案校验逐组的决定、理由、适用金额和改判条件。完整月度稿核已确认的全部组，有界更新核其实际展示的组。缺逐组决定的历史方案沿正常个人评估补足，原决定及其已送达正文按原契约读取。语义审阅与报告表达见[手机报告](mobile-report.md)。
 

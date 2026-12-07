@@ -11,6 +11,7 @@
   "observation_db": "/absolute/local/btc-data/.strategy/market_observation.sqlite3",
   "legacy_revision2_dir": "/absolute/local/btc-runtime/legacy/revision2",
   "codex_state_db": "/absolute/local/codex/actual-state-database.sqlite",
+  "binance_account": null,
   "automation_id": "LOCAL_AUTOMATION_ID",
   "usage_history_automation_ids": [],
   "report_destination": "EXISTING_LOCAL_DESTINATION",

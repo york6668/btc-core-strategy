@@ -1,13 +1,16 @@
 """Record report obligations and native delivery under the node's writer transaction."""
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 import json
 import re
 from zoneinfo import ZoneInfo
 
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
-from .entities import Entities
+from .entities import Entities, key as entity_key
+from . import trading_accounts, trading_decisions, trading_policy, trading_portfolio, trading_report
+from .binance_costs import REALTIME_REWARD
 
 
 REPORT = 'trading/report/'
@@ -70,7 +73,9 @@ def _put(db, key, original, payload, reason, *, active=True, dependencies=()):
 
 
 def _body_dependency(value):
-    return ({'type': 'BLOB', 'digest': value['body_hash'], 'relation': 'FROZEN_REPORT'},)
+    evidence = value.get('feedback_assessment', {}).get('evidence', [])
+    return [{'type': 'BLOB', 'digest': value['body_hash'], 'relation': 'FROZEN_REPORT'},
+            *({**ref, 'relation': 'FEEDBACK_BASIS'} for ref in evidence)]
 
 
 def _body(db, value):
@@ -91,6 +96,411 @@ def _last_key(destination):
     return 'trading.reported.' + _channel(destination)
 
 
+def _edition_key(destination):
+    return 'trading.report.edition.' + _channel(destination)
+
+
+def report_base(db, destination, *, identity_only=False, stored=False):
+    """The last modular edition actually displayed at this destination."""
+    displayed = db.metadata(_edition_key(destination))
+    if displayed is None:
+        return None
+    if identity_only:
+        return {'report_id': displayed['report_id']}
+    record = _by_id(db, displayed['report_id'], REPORT)['payload']
+    base = {**record['document'], **displayed, 'decisions': record['decisions']}
+    if not stored and base.get('presentation', {}).get('shorten'):
+        base['modules'] = trading_report.displayed_modules(base)
+        base['_excerpted_items'] = list(base['presentation']['shorten'])
+        base['presentation'] = {k: v for k, v in base['presentation'].items() if k != 'shorten'}
+    if 'feedback_assessment' in record:
+        base['feedback_assessment'] = record['feedback_assessment']
+    return base
+
+
+def _check_report_base(db, destination, expected):
+    latest = report_base(db, destination, identity_only=True)
+    if (latest and latest['report_id']) != expected:
+        raise Conflict('a different complete edition was displayed; rebase the changes before dispatch')
+
+
+def economic_edition(base):
+    if not base or not base.get('seeded') or base.get('allocation_method') != trading_decisions.ALLOCATION_METHOD:
+        return False
+    displayed = trading_report.displayed_modules(base)['allocation']
+    measured = base.get('account_assessed_members', ())
+    return not any(trading_decisions.account_premise(text, measured=subject in measured)
+                   for subject, text in displayed.items()) and not any(
+        trading_decisions.policy_reason_gap(terms.get('kind'), {**terms, 'reason': displayed.get(s, '')}, s)
+        for s, terms in base.get('allocation_terms', {}).items() if terms.get('kind') in ('MONTHLY', 'POSITION'))
+
+
+def recovered_account_quotes(db, old, now):
+    before = old.get('account_basis') or {}
+    prior = (before.get('planning_funds', {}).get('cost_account') or {}).get('positions', {})
+    current = (now.get('account_basis', {}).get('planning_funds', {}).get('cost_account') or {}).get('positions', {})
+    if not before.get('snapshot') or not (old['result'].get('size_review') or {}):
+        return {}
+    added = [a for a, r in prior.items() if r.get('priced_cost_quantity') not in (None, '0')
+             and r.get('known_unrealized_usd') is None and current.get(a, {}).get('known_unrealized_usd') is not None]
+    if not added:
+        return {}
+    marks = trading_accounts.snapshot(db, before['snapshot']).get('valuation_marks', {})
+    recovered = {}
+    for asset in added:
+        currency = (marks.get(asset) or {}).get('currency')
+        if currency and currency != 'USD' and currency not in marks:
+            recovered.setdefault(currency + '/USD', []).append(asset)
+    return recovered
+
+
+def corrected_cash_shortfall(db, old, now):
+    prior, current = (p['result'].get('size_review') or {} for p in (old, now))
+    unit = prior.get('currency')
+    if not unit or unit != current.get('currency'):
+        return None
+    def shortfalls(review):
+        return {(s['amount'], f['date']): Decimal(f['balance']) for s in review.get('scenarios', ())
+                for f in s.get('after_contributions') or []}
+    after = shortfalls(current)
+    cleared = any(q < 0 <= after[key] for key, q in shortfalls(prior).items() if key in after)
+    pool = current.get('cash_pool')
+    if cleared and pool and pool['eligible'] is not None and not prior.get('cash_pool'):
+        line = (f"前次资金测算只采用了 {unit} 余额。本次把可调配的 USDC 和 USDT 按 1:1 合计，"
+                f"已核可调配资金为 {Decimal(pool['eligible']):,.2f}。")
+        return line + '前次据此预计的定投资金缺口应撤回。'
+    if not cleared:
+        return None
+    basis = old.get('account_basis') or {}
+    funds = basis.get('planning_funds', {})
+    eligible = funds.get('eligible', {}).get(unit)
+    if eligible is None or not basis.get('snapshot'):
+        return None
+    spot = trading_accounts.snapshot(db, basis['snapshot']).get('scopes', {}).get('main_spot', {})
+    token = spot.get('view', {}).get('balances', {}).get('LD' + unit) or {}
+    if (spot.get('status') != 'CURRENT' or Decimal(token.get('free', '0')) <= Decimal(eligible)
+            or not funds.get('eligible_as_of', {}).get(unit)
+            or millis(spot['as_of']) <= millis(funds['eligible_as_of'][unit])):
+        return None
+    return '前次测出的定投资金缺口沿用了较早的活期余额。当时已确认的可赎回份额已超过该数，本次已按更新后的可调配资金重算。'
+
+
+def _edition_correction(db, base, portfolio, market):
+    if not base or not portfolio or portfolio['payload']['market'] != market:
+        return None
+    visible = trading_report.displayed_modules(base)['allocation']
+    earlier = {r['object_id']: r for r in base.get('decisions', ())}
+    objects = Entities(db)
+    affected = []
+    account_corrections = []
+    unconfirmed = set()
+    for subject, ref in portfolio['payload']['decisions'].items():
+        terms = base.get('allocation_terms', {}).get(subject, {})
+        kind = terms.get('kind')
+        passage = visible.get(subject, '')
+        policy_gap = trading_decisions.policy_reason_gap(kind, {**terms, 'reason': passage}, subject)
+        scoped_spot = subject in base.get('account_assessed_members', ()) and kind in {'MONTHLY', 'OPPORTUNITY'}
+        check_cost = bool(kind == 'TOPUP' and passage)
+        if not (policy_gap or scoped_spot or check_cost):
+            continue
+        old_ref = earlier.get(ref['object_id'])
+        if not old_ref:
+            continue
+        prior = objects.get('PLAN', ref['object_id'], version=old_ref['version'])
+        current = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if not prior or trading_decisions.binding(prior) != old_ref or not current or trading_decisions.binding(current) != ref:
+            continue
+        old, now = prior['payload'], current['payload']
+        if trading_decisions.assessment_gap(now) or old['policy']['kind'] != kind:
+            continue
+        if check_cost:
+            old_funds = old.get('account_basis', {}).get('planning_funds', {})
+            review = now['result'].get('size_review') or {}
+            if (old_funds.get('floating_pnl_usd') and 'cost_account' not in old_funds
+                    and review.get('account_known_unrealized_usd') is not None):
+                return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
+                        'reason': '上份实收补仓决定使用了资产页显示的盈亏。本次已按实际成交、费用和可核实的存量成本重新评估金额。'}
+            recovered = recovered_account_quotes(db, old, now)
+            corrections = []
+            old_cost = old_funds.get('cost_account') or {}
+            new_cost = (now.get('account_basis') or {}).get('planning_funds', {}).get('cost_account') or {}
+            reward = new_cost.get('booked_cash_results', {}).get(REALTIME_REWARD) or {}
+            old_rwusd = old_cost.get('booked_cash_results', {}).get('RWUSD - Distribution') or {}
+            new_rwusd = new_cost.get('booked_cash_results', {}).get('RWUSD - Distribution') or {}
+            if ('已核利息、分红' in visible.get('cash', '') and old_rwusd.get('unpriced') and new_rwusd.get('original') == old_rwusd.get('original')
+                    and new_rwusd.get('unpriced') == 0):
+                corrections.append('上份实收的收益净额未含可折算的 RWUSD 派息。本次按当时每份可赎 1 USDC '
+                                   '及同期美元汇率补计。')
+            if ('已核利息、分红' in visible.get('cash', '') and old_cost.get('as_of') and reward.get('first_at')
+                    and utc(reward['first_at']) <= utc(old_cost['as_of'])
+                    and REALTIME_REWARD not in old_cost.get('booked_cash_results', {})):
+                corrections.append('上份实收的收益合计遗漏了直接累积在活期持仓里的实时收益。本次按逐日原件补计，并与发至现货的阶梯奖励核重。')
+            if recovered and ('浮盈亏' in visible.get('cash', '') or '净浮' in passage):
+                details = '，'.join(pair + ' 涉及的' + '、'.join(sorted(assets)) for pair, assets in sorted(recovered.items()))
+                corrections.append('上份实收的已核浮盈亏缺少美元折算。本次补齐 ' + details + ' 持仓估值，并重新比较了补仓金额。')
+            cash_change = corrected_cash_shortfall(db, old, now)
+            shown_funding = passage + visible.get('cash', '') + (base.get('portfolio_conclusion') or {}).get('text', '')
+            if cash_change and re.search(r'缺口|不足|不够|短缺', shown_funding):
+                corrections.append(cash_change)
+            old_size = old['result'].get('size_review') or {}
+            if old_size.get('scenarios'):
+                from .trading_topup import check_cash_claim
+                try:
+                    check_cash_claim(passage, old_size)
+                    headline = base.get('portfolio_conclusion') or {}
+                    if headline.get('placement') != 'members':
+                        check_cash_claim(headline.get('text'), old_size, joint=True)
+                except Conflict:
+                    corrections.append('上份实收对整组补仓相对持币的回报方向表述有误。请按原轮同期限净差额说明正确的排序及本轮安排。')
+            if ('需对齐' in passage and old_size.get('common_horizon') and old_size.get('horizon_days') and not old_size.get('valuation_gaps')
+                    and old_size.get('cash_rate_type') == 'MARGINAL' and old_size.get('cost_pct') is not None
+                    and old_size.get('cash_comparison_gap') and not review.get('cash_comparison_gap')
+                    and any(s.get('advantage_vs_cash') is not None and Decimal(s['amount']) > 0
+                            for s in review.get('scenarios', ()))):
+                corrections.append('上份实收的方案比较漏列了缩额和原额相对持币的金额差。本轮把现金与整组估值绑定到同一个冻结持有期，列出各档净差额。')
+            if (re.search('年利率|年化|持币收益|活期收益', passage) and old_size.get('cash_rate_type') == 'UPPER_BOUND' and old_size.get('cash_return_pct') is not None
+                    and 'cash_return_upper_pct' in review):
+                corrections.append('上份实收把活期展示的最高年利率用于整笔补仓金额。该数只表示上限，本次按可赎本金所在档位重新比较持币收益。'
+                                   if review.get('cash_rate_type') == 'MARGINAL' else
+                                   '上份实收把活期展示的最高年利率用于整笔补仓金额。实际档位尚待核实，原文的持币收益和净差额须按上限情景理解。')
+            if corrections:
+                affected.append(subject)
+                account_corrections.extend(corrections)
+        # Correct the original statement against the assets observable when the recipient first saw it.
+        if scoped_spot:
+            original = trading_accounts.adopted_spot_view(db, old)
+            asset = trading_accounts.unbacked_spot(original, [passage])
+            if asset:
+                present = trading_accounts.adopted_spot_view(db, now)
+                claims = trading_accounts.member_claims(now['result'], now.get('account_basis', {}).get('assessment'))
+                if trading_accounts.unbacked_spot(present, claims) is None:
+                    unconfirmed.add(asset)
+                    affected.append(subject)
+                continue
+        if not policy_gap:
+            continue
+        same_scope = (old['result'].get('planned_date') and old['result']['planned_date'] == now['result'].get('planned_date')
+                      if kind == 'MONTHLY' else old['result'].get('unit_assessment'))
+        if same_scope:
+            affected.append(subject)
+    conclusion = base.get('portfolio_conclusion') or {}
+    joint_ref = conclusion.get('source')
+    joint_error = False
+    if (not base.get('limited') and portfolio['payload'].get('cash_pool') and joint_ref
+            and joint_ref in base.get('decisions', ()) and trading_decisions.binding(portfolio) != joint_ref
+            and not trading_decisions.single_currency_funding(portfolio['payload']['conclusion'])):
+        original = objects.get('PLAN', joint_ref['object_id'], version=joint_ref['version'])
+        if original and trading_decisions.binding(original) == joint_ref and original['payload'].get('cash_pool'):
+            wrong_lead = trading_decisions.single_currency_funding(trading_report.portfolio_lead(conclusion))
+            wrong_members = [s for s, v in base.get('allocation_terms', {}).items() if v.get('kind') in ('MONTHLY','TOPUP')
+                             and trading_decisions.single_currency_funding(visible.get(s))]
+            if wrong_lead or wrong_members:
+                return {'report_id': base['report_id'], 'subjects': list(dict.fromkeys(wrong_members + affected)),
+                        'joint_conclusion': wrong_lead, 'policy_scope': True,
+                        'reason': '上份实收把资金覆盖写成了同币要求。定投和补仓共用可调配的 USDC 与 USDT，按面额 1:1 合计后统一预留。' +
+                                  ''.join(account_corrections)}
+    if account_corrections:
+        return {'report_id': base['report_id'], 'subjects': list(dict.fromkeys(affected)), 'policy_scope': True,
+                'reason': ''.join(account_corrections)}
+    if not affected and not base.get('limited') and joint_ref and joint_ref in base.get('decisions', ()):
+        # Judge a displayed joint claim against the members it cited, within the same scheduled period.
+        same_period = True
+        past = {}
+        for subject, ref in portfolio['payload']['decisions'].items():
+            origin = earlier.get(ref['object_id'])
+            record = objects.get('PLAN', ref['object_id'], version=origin['version']) if origin else None
+            if not record or trading_decisions.binding(record) != origin:
+                same_period = False
+                break
+            if record['payload']['policy']['kind'] == 'MONTHLY':
+                now = objects.get('PLAN', ref['object_id'], version=ref['version'])
+                if not now or record['payload']['result'].get('planned_date') != now['payload']['result'].get('planned_date'):
+                    same_period = False
+                    break
+            past[subject] = record
+        if same_period and past:
+            gap = trading_decisions.joint_reason_gap(conclusion['text'], past)
+            joint_error = bool(gap and gap != trading_decisions.SHARED_FUNDING_REASON)
+    if affected or joint_error:
+        reason = ('上份实收把计划配置或产品单位写成已有的 ' + '、'.join(sorted(unconfirmed)) +
+                  ' 持仓或占比。请按原快照核实同一底层资产的合计敞口、估值分母及计划新增。' if unconfirmed else
+                  '上份实收的配置说明写入了该项政策和正式决定未采纳的安排。请按当前决定向原目的地更正。')
+        return {'report_id': base['report_id'], 'subjects': affected, 'policy_scope': True,
+                'joint_conclusion': joint_error, 'reason': reason,
+                **({'unconfirmed_spot': sorted(unconfirmed)} if unconfirmed else {})}
+    # An earlier edition appended the full internal scenario to the reader's adopted conclusion.
+    # Check the actual delivered source and its recorded presentation before requesting a correction.
+    topups = [s for s, term in base.get('allocation_terms', {}).items() if term.get('kind') == 'TOPUP' and s in visible]
+    if topups and joint_ref and joint_ref in base.get('decisions', ()) and conclusion.get('reason'):
+        original = objects.get('PLAN', joint_ref['object_id'], version=joint_ref['version'])
+        if (original and trading_decisions.binding(original) == joint_ref
+                and original['payload']['primary'] == conclusion['reason']
+                and conclusion['reason'] not in conclusion['text']):
+            return {'report_id': base['report_id'], 'subjects': topups, 'policy_scope': True, 'joint_conclusion': True,
+                    'reason': '上份实收将用于复评整组补仓的内部情景附在了首屏。请按正式组合结论交付当前安排。'}
+    return missing_monthly_comparison(db, base, portfolio, market)
+
+
+def allocation_correction(db, base, portfolio, market):
+    due = _edition_correction(db, base, portfolio, market)
+    if due or not base or not portfolio or portfolio['payload']['market'] != market:
+        return due
+    prior_id = base.get('base_report_id')
+    if (not base.get('account_assessed_members') or not isinstance(prior_id, str) or not prior_id.startswith(REPORT)
+            or base.get('corrects') == prior_id):
+        return None
+    # An ordinary update can contain repaired wording without ever notifying the reader of the original error.
+    # Recover the omitted notice from the actual parent edition, keeping the latest receipt as the editing baseline.
+    prior = Entities(db).get('DELIVERY', prior_id)
+    if not prior or prior['payload']['status'] != 'DELIVERED':
+        return None
+    original = prior['payload']
+    document = original.get('document') or {}
+    if not document.get('account_assessed_members'):
+        return None
+    previous = {**document, 'report_id': prior_id, 'decisions': original['decisions']}
+    missed = _edition_correction(db, previous, portfolio, market)
+    if missed and missed.get('unconfirmed_spot'):
+        return {**missed, 'reason': '此前实收将计划配置或产品单位表述为已有的 ' + '、'.join(missed['unconfirmed_spot']) +
+                ' 持仓或占比。请向原收件方说明所引快照支持的合计敞口、估值范围和该组计划新增。'}
+    return None
+
+
+def allocation_updates(db, base, portfolio, market):
+    if (not base or not portfolio or portfolio['payload']['market'] != market
+            or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
+        return []
+    displayed = trading_report.displayed_modules(base)['allocation']
+    previously_shown = {r['object_id']: r for r in base.get('decisions', ())}
+    objects = Entities(db)
+    changes = []
+    spot = portfolio['payload'].get('spot_discipline')
+    prior_spot = base.get('allocation_terms', {}).get('spot', {})
+    if spot and prior_spot and displayed.get('spot') and any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions')):
+        changes.append({'member': trading_decisions.binding(portfolio),
+                        'change': {'impact': 'PLAN', 'base_report_id': base['report_id'], 'path': 'allocation.spot',
+                                   'before': displayed['spot'], 'after': trading_portfolio.spot_action(spot)}})
+    for subject, ref in portfolio['payload']['decisions'].items():
+        prior = base.get('allocation_terms', {}).get(subject)
+        before = displayed.get(subject)
+        if not prior or not before:
+            continue
+        member = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if trading_decisions.assessment_gap(member['payload']):
+            continue
+        result = member['payload']['result']
+        changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
+        date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
+        retired_premise = trading_decisions.account_premise(before, measured=subject in base.get('account_assessed_members', ()))
+        prior_ref = previously_shown.get(ref['object_id'])
+        old = objects.get('PLAN', ref['object_id'], version=prior_ref['version']) if prior_ref and prior_ref != ref else None
+        previous = old['payload']['result'] if old and trading_decisions.binding(old) == prior_ref else {}
+        prior_size, size = previous.get('size_review'), result.get('size_review')
+        risk_explained = bool(previous and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and
+                              any(result.get(k) and not previous.get(k) for k in ('risk_acceptance', 'case_basis', 'unit_assessment')))
+        value_changed = entry_changed = False
+        if prior_size and size:
+            from .trading_topup import cash_order, funding_paths
+            value_changed = list(cash_order(prior_size['scenarios']).values()) != list(cash_order(size['scenarios']).values())
+            old_risk, new_risk = prior_size.get('risk_tradeoff') or {}, size.get('risk_tradeoff') or {}
+            risk_explained = (funding_paths(prior_size) != funding_paths(size)
+                              or any(old_risk.get(k) != new_risk.get(k) for k in ('source', 'quote'))
+                              or bool(prior_size.get('decisive_factor') and size.get('decisive_factor') and
+                                      prior_size['decisive_factor'] != size['decisive_factor']))
+            old_watch = previous['topup'].get('watch') or {}
+            new_watch = result['topup'].get('watch') or {}
+            changed = changed or any(old_watch.get(k) != new_watch.get(k) for k in ('basket', 'amount'))
+            entry_changed = any((old_watch.get('entry') or {}).get(k) != (new_watch.get('entry') or {}).get(k)
+                                for k in ('asset', 'measure', 'currency', 'ceiling', 'test'))
+        if not (changed or date_changed or retired_premise or risk_explained or value_changed or entry_changed):
+            continue
+        reader = trading_decisions.allocation_decision_text(member['payload']) or result['reason']
+        comparison = before
+        if previous:
+            # The same action can have different wording in an older edition.
+            comparison += '\n' + (trading_decisions.allocation_decision_text(old['payload']) or previous['reason'])
+        focus = reader
+        if size and not (changed or date_changed):
+            if value_changed or risk_explained:
+                focus = reader.removesuffix(' ' + size['reconsider_when'])
+            elif entry_changed:
+                focus = size['reconsider_when']
+        after = next((s for s in trading_report.sentences(focus) if s not in comparison), None)
+        if not after and size and (value_changed or risk_explained or entry_changed or changed):
+            raise Conflict('revise the basket sizing reason or entry condition to explain what changed for the reader')
+        if after:
+            impact = 'PLAN' if changed or date_changed else 'VALUE' if value_changed else 'RISK'
+            changes.append({'member': ref, 'change': {'impact': impact, 'base_report_id': base['report_id'],
+                            'path': 'allocation.' + subject, 'before': before, 'after': after}})
+    return changes
+
+
+def missing_monthly_comparison(db, base, portfolio, market):
+    """Find a first substantive tranche comparison that never reached the last confirmed edition."""
+    if not base or not portfolio or portfolio['payload']['market'] != market:
+        return None
+    objects = Entities(db)
+    displayed = {r['object_id']: r for r in base.get('decisions', ())}
+    visible = trading_report.displayed_modules(base)['allocation']
+    affected = []
+    rate_update = False
+    for subject, ref in portfolio['payload']['decisions'].items():
+        terms = base.get('allocation_terms', {}).get(subject, {})
+        before = displayed.get(ref['object_id'])
+        if terms.get('kind') != 'MONTHLY' or not before:
+            continue
+        current = objects.get(ref['kind'], ref['object_id'], version=ref['version'])
+        if not current or current['digest'] != ref['digest']:
+            continue
+        choice = current['payload']['result']
+        comparison = choice.get('comparison_at_price')
+        if not comparison or terms.get('month') != choice.get('month'):
+            continue
+        prior = objects.get(before['kind'], before['object_id'], version=before['version'])
+        if not prior or prior['digest'] != before['digest']:
+            continue
+        rate = current['payload'].get('market_inputs', {}).get('rate_expectation')
+        prior_result = prior['payload']['result']
+        if choice.get('planned_date') != prior_result.get('planned_date'):
+            continue
+        if prior_result['decision'] == 'UNRESOLVED' or 'allocation.' + subject in base.get('pending_review', {}):
+            continue
+        if (rate and millis(rate['as_of']) <= prior['known_ms']
+                and 'rate_expectation' not in prior['payload'].get('market_inputs', {})):
+            affected.append(subject)
+            rate_update = True
+            continue
+        leads = [lead['quote'] for lead in trading_report.lead_excerpts(base.get('presentation') or {})
+                 if lead['path'] == 'allocation.' + subject]
+        shown = '\n'.join([*leads, visible.get(subject, '')])
+        prior_policy = prior['payload']['policy']
+        adopted_terms = {key: prior_result.get(key) for key in ('decision', 'amount', 'runner_up_amount', 'month')}
+        adopted_terms.update(currency=prior_policy.get('currency'), budget=prior_policy.get('budget'))
+        if any(terms.get(key) != value for key, value in adopted_terms.items()):
+            affected.append(subject)
+            continue
+        try:
+            trading_report.check_allocation_amounts(subject, shown, terms)
+        except Conflict:
+            affected.append(subject)
+            continue
+        # Both structured formats display the original author's reason. The old
+        # format also appended working notes. Earlier free-form copy needs review
+        # by its author when the monetary terms alone cannot establish an omission.
+        if (not base.get('decision_display') and prior_result.get('comparison_at_price')
+                and ' '.join(prior_result['reason'].split()) not in ' '.join(shown.split())):
+            affected.append(subject)
+    if affected:
+        reason = ('上份实收缺少当时的政策定价对现买与留存排序的影响。' if rate_update else
+                  '上份实收的月度段落缺少已核定的分批与留存取舍或本月安排。')
+        return {'report_id': base['report_id'], 'subjects': affected, 'reason': reason + '请向原目的地交付更正。'}
+
+
+def _later_display(displayed, previous):
+    return not previous or (utc(displayed['completed_at']), displayed['report_id']) > (
+        utc(previous['completed_at']), previous['report_id'])
+
+
 def _day_key(destination, day):
     return 'trading.report.day.' + _channel(destination) + '.' + day
 
@@ -107,10 +517,134 @@ def _message_text(value):
     return value[:-1] if value.endswith('\n') and not value.endswith(('\n\n', '\r\n')) else value
 
 
+def position_action(record):
+    return trading_decisions.position_choice(record['payload']['result'])['decision']
+
+
+def position_transition(record, previous):
+    if not previous or previous.get('position_pending_review'):
+        return None
+    before = previous.get('action')
+    if before == position_action(record):
+        return None
+    labels = {'REDUCE': '减持', 'KEEP': '维持规模', 'INCREASE': '增持', 'EXIT': '平仓'}
+    return '上次建议' + labels[before] if before in labels else None
+
+
+def _main_hedge_line(payload, choice, transition):
+    status = payload['policy']['position_status']
+    if payload['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW:
+        confirmation = payload['policy'].get('position_confirmation') or {}
+        closed = confirmation.get('status') == 'ABSENT'
+        web = confirmation.get('source') == 'BINANCE_WEB'
+        prefix = '原 BTCUSDT 空单已全部平仓（用户确认）。' if closed else ''
+        if web:
+            when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
+            position = ('空仓' if closed else '空单余量 ' + confirmation['quantity'] + ' BTC'
+                        if status == 'PRESENT' else '仓位待核')
+            prefix = f'币安主账户上次核对（{when}）为{position}。'
+            if closed and choice in {'KEEP', 'NO_POSITION', 'INCREASE'}:
+                action = '评估重新建立 BTC 保护。' if choice == 'INCREASE' else '维持零保护，暂不开新仓。'
+                return prefix + action
+        if choice == 'UNRESOLVED':
+            return prefix + 'BTC 对冲参考待核。' + payload['result'].get('gap', '')
+        if choice == 'NO_POSITION':
+            return prefix or '主账户已确认没有这笔 BTCUSDT 空单。'
+        action = {'INCREASE': '可加强保护', 'KEEP': '可维持保护', 'REDUCE': '可减弱保护', 'EXIT': '建议退出剩余保护'}[choice]
+        if choice == 'REDUCE' and not closed:
+            result = payload['result']
+            timing = result.get('cover_timing')
+            if timing == 'NOW':
+                action += '，现价可先回补部分' if web else '，若原空单仍在，现价可先回补部分'
+            elif timing == 'AT_ZONE':
+                zone = result['value_zone']
+                action += ('，可在 ' if web else '，若原空单仍在，可在 ') + f"{zone['lower']}–{zone['upper']} {zone['quote_unit']} 区间先回补"
+            else:
+                action += '，首次回补等待下述市场信号'
+        result = payload['result']
+        assets = '、'.join(result['hedged_assets']) or '无已确认的相关非零敞口'
+        price = result['unit_assessment']['current_price']
+        condition = '，若原空单仍在' if status == 'UNKNOWN' and choice == 'KEEP' else ''
+        return prefix + f'币安现货对冲（{assets}），BTCUSDT 永续参考 {price} USDT{condition}，' + action + (
+            '（' + transition + '）' if transition else '') + '。'
+    subject = ('若主账户的原 BTCUSDT 保护空单仍在，' if status == 'UNKNOWN' else '主账户 BTCUSDT 保护空单，')
+    result = payload['result']
+    if choice == 'NO_POSITION':
+        return '主账户已确认没有这笔 BTCUSDT 保护空单。'
+    if choice == 'UNRESOLVED':
+        return subject + '调整方向待复评。'
+    if choice == 'REDUCE':
+        timing = result['cover_timing']
+        if timing == 'AT_ZONE':
+            zone = result['value_zone']
+            action = f"等永续合约进入 {zone['lower']}–{zone['upper']} {zone['quote_unit']} 后再考虑首次回补"
+        elif timing == 'ON_SIGNAL':
+            action = '先等待下述市场信号，再复评首次回补'
+        else:
+            action = '建议按当前合约价先回补一部分'
+    else:
+        action = {'KEEP': '建议保留现有保护，目前无需调整',
+                  'INCREASE': '建议增加保护', 'EXIT': '建议退出这笔保护'}[choice]
+    if status == 'UNKNOWN' and (choice in ('EXIT', 'INCREASE') or (choice == 'REDUCE' and result['cover_timing'] == 'NOW')):
+        action += '，操作前先核实主账户合约余仓'
+    line = subject + action + ('（' + transition + '）' if transition else '') + '。'
+    unit = result['unit_assessment']
+    price = unit['current_price']
+    entry = payload['policy'].get('entry_reference')
+    if entry:
+        return line + f"本轮永续参考 {price} USDT，原开仓参考 {entry['price']} {entry['currency']}。"
+    return line + f'本轮永续参考 {price} USDT。'
+
+
+def position_line(record, reason=None, *, transition=None, legacy=False):
+    payload = record['payload']
+    choice = position_action(record)
+    policy = payload.get('policy', {})
+    account = payload.get('account_basis')
+    standalone = account is None and (choice in ('UNRESOLVED', 'NO_POSITION')
+                                      or 'current_price' in (payload['result'].get('unit_assessment') or {}))
+    if policy.get('position_account') == 'MAIN' and (standalone or (account or {}).get('basis_revision', 0) >= 3):
+        line = _main_hedge_line(payload, choice, transition)
+        return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()
+    # Old frozen reports are compared with their original rendering on recovery.
+    labels = {'REDUCE': '建议减持空单', 'KEEP': '建议维持空头保护规模', 'INCREASE': '建议增持空单',
+              'EXIT': '建议平掉空单', 'NO_POSITION': '原单已平', 'UNRESOLVED': '调整方向待定'}
+    if choice == 'NO_POSITION' and payload.get('account_basis'):
+        labels['NO_POSITION'] = '当前没有这笔保护'
+    if legacy:
+        labels.update(KEEP='建议不变（维持现有空单规模）', EXIT='建议平掉剩余空单')
+    if choice not in labels:
+        raise Conflict('reassess the original short before displaying its direction')
+    conditional = ('PRESENT' in payload['result'].get('conditional_actions', {}) or
+                   (policy.get('position_status') == 'UNKNOWN' and policy.get('entry_reference') is not None))
+    premise = '（若原单仍在）' if legacy and conditional else ''
+    label = labels[choice]
+    if transition:
+        action = '维持现有空单规模' if legacy and choice == 'KEEP' else label
+        label = action + '，' + transition
+    line = '原 BTCUSDT 保护性空单' + premise + '：' + label + '。'
+    if payload.get('account_basis') and policy.get('position_status') == 'UNKNOWN':
+        account = {'MAIN': '主账户', 'AGENTIC': '子账户'}.get(policy.get('position_account'), '所属账户')
+        line += account + '合约的实际保护量待核，方向按每单位保护价值评估。'
+    return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()
+
+
+def explained_position(record, explanation):
+    """Render the current reason together with the comparison adopted for this edition."""
+    if not explanation:
+        return position_line(record)
+    text = ' '.join(explanation[key] for key in ('reason', 'comparison') if key in explanation)
+    return position_line(record, text, transition=explanation.get('transition'), legacy='market' not in explanation)
+
+
 def _request_body(body):
     return ('VERBATIM：请将下方正文逐字作为唯一回复，保留所有 Markdown、换行、空格和顺序。'
             '不要整理、润色、压缩、补充解释、加前后缀或代码围栏；不要调用工具或重新分析。'
             '正文从下一空行开始直至消息结束。\n\n' + _message_text(body))
+
+
+def _restore_links(text):
+    return URL_TOKEN.sub(lambda match: '[' + match[1] + '](' + match[2] + ')', text)
 
 
 def _display_match(body, displayed):
@@ -118,7 +652,7 @@ def _display_match(body, displayed):
         return 'EXACT'
     if _message_text(body) == _message_text(displayed):
         return 'TERMINAL_LF_ONLY'
-    restored = URL_TOKEN.sub(lambda match: '[' + match[1] + '](' + match[2] + ')', displayed)
+    restored = _restore_links(displayed)
     if restored != displayed and _message_text(restored) == _message_text(body):
         return 'PLATFORM_URL_MARKUP'
     return 'MISMATCH'
@@ -211,6 +745,125 @@ def _archived_attempts(db, destination):
     return result
 
 
+def _closed_reports(db, destination):
+    query = ('SELECT e.object_id,e.last_checked_ms,v.digest FROM entities e JOIN entity_versions v '
+             'ON e.entity_key=v.entity_key AND e.current_version=v.version '
+             'WHERE e.kind=%s AND e.scope=%s AND e.product=%s AND e.active=0 AND e.object_id LIKE %s ')
+    params = ('DELIVERY', 'PERSONAL', _channel(destination), REPORT + '%')
+    cursor = ()
+    while True:
+        continuation = 'AND (e.last_checked_ms,e.object_id)<(%s,%s) ' if cursor else ''
+        rows = db.rows(query + continuation + 'ORDER BY e.last_checked_ms DESC,e.object_id DESC LIMIT 64',
+                       params + cursor)
+        yield from rows
+        if len(rows) < 64:
+            return
+        cursor = (rows[-1]['last_checked_ms'], rows[-1]['object_id'])
+
+
+def _report_position_line(report):
+    document = report.get('document') or {}
+    if 'modules' in document:
+        return trading_report.displayed_modules(document).get('allocation', {}).get(trading_policy.POSITION_SUBJECT)
+    return report.get('position_line')
+
+
+def _displayed_member(db, report, decision_id):
+    ref = next((r for r in report['decisions'] if r['object_id'] == decision_id), None)
+    if decision_id != trading_decisions.PERSONAL_PREFIX + trading_policy.POSITION_SUBJECT:
+        return {'decision': ref} if ref else None
+
+    line = _report_position_line(report)
+    if not line and ref is None:
+        return None
+    body = _restore_links(report['receipt']['assistant']['body']).strip('\n')
+    if not line or f'\n\n{line}\n\n' not in f'\n\n{body}\n\n':
+        return {'decision': None}
+    document = report.get('document') or {}
+    explanation = document.get('position_explanation') or {}
+    source = explanation.get('decision') or {}
+    # A limited risk report may show an inherited position without adopting personal decisions.
+    if (ref is None and document.get('limited') and source.get('kind') == 'PLAN'
+            and source.get('object_id') == decision_id and type(source.get('version')) is int
+            and explanation.get('reason')):
+        origin = Entities(db).get('PLAN', decision_id, version=source['version'])
+        if origin and trading_decisions.binding(origin) == source and explained_position(origin, explanation) == line:
+            ref = source
+    shown = {'decision': ref, 'position_line': line}
+    if ref and source == ref and explanation.get('reason'):
+        shown['position_explanation'] = explanation
+    if 'allocation.' + trading_policy.POSITION_SUBJECT in document.get('pending_review', {}):
+        shown['position_pending_review'] = True
+    return shown
+
+
+def previous_display(db, *, destination, decision_id, at, before_report_id=None):
+    """Find a confirmed display of this decision, using display time rather than acknowledgement order."""
+    _text(decision_id, 'decision object identity')
+    before = None
+    if before_report_id is not None:
+        anchor = _by_id(db, before_report_id, REPORT)['payload']
+        if (anchor['status'] != 'DELIVERED' or _channel(anchor['destination']) != _channel(destination)
+                or not (_displayed_member(db, anchor, decision_id) or {}).get('decision')):
+            raise Conflict('the comparison cursor must be a delivered report citing this decision at this destination')
+        before = (utc(anchor['receipt']['assistant']['completed_at']), before_report_id)
+
+    cutoff = utc(at)
+    best = None
+    found = None
+    for row in _closed_reports(db, destination):
+        # A receipt cannot confirm a display later than the recording time.
+        if best and row['last_checked_ms'] < millis(best[0]):
+            break
+        report = db.value(row['digest'])['payload']
+        if report['status'] != 'DELIVERED':
+            continue
+        assistant = report['receipt']['assistant']
+        order = (utc(assistant['completed_at']), report['report_id'])
+        if order[0] > cutoff or (before and order >= before) or (best and order <= best):
+            continue
+        member = _displayed_member(db, report, decision_id)
+        if member is None:
+            continue
+        best = order
+        # A more recent visible position with no verifiable binding breaks the comparison.
+        found = ({'report_id': report['report_id'], 'completed_at': assistant['completed_at'],
+                  'receipt_ref': assistant['record_ref'], 'body': assistant['body'], 'source': 'NATIVE_READBACK',
+                  **member} if member['decision'] else None)
+    return found
+
+
+def position_already_displayed(db, destination, record, at):
+    decision_id = record['object_id']
+    ref = trading_decisions.binding(record)
+    previous = previous_display(db, destination=destination, decision_id=decision_id, at=at)
+    if not previous or previous['decision'] != ref or previous.get('position_pending_review'):
+        return False
+    explanation = previous.get('position_explanation') or {}
+    confirmed_closed = (position_action(record) == 'NO_POSITION'
+                        and record['payload'].get('policy', {}).get('position_status') == 'ABSENT')
+    if not explanation.get('reason') and not confirmed_closed:
+        return False
+    line = explained_position(record, explanation)
+    if previous['position_line'] != line:
+        return False
+    # An unresolved send may show an older decision or its older explanation, including in a risk edition.
+    for report in _records(db, destination):
+        if report.get('status') not in {'SENDING', 'UNKNOWN'}:
+            continue
+        visible = _report_position_line(report)
+        binding = next((r for r in report.get('decisions', []) if r['object_id'] == decision_id), None)
+        if visible is None and binding is None:
+            continue
+        document = report.get('document') or {}
+        inherited = binding is None and document.get('limited') and explanation.get('decision') == ref
+        if (visible != line or (document.get('position_explanation') or {}) != explanation
+                or (binding != ref and not inherited)
+                or 'allocation.' + trading_policy.POSITION_SUBJECT in document.get('pending_review', {})):
+            return False
+    return True
+
+
 def context(db, *, destination, at=None):
     at = utc(at)
     day = at.astimezone(DAY).date().isoformat()
@@ -241,6 +894,8 @@ def context(db, *, destination, at=None):
                            (historical and historical.get('credited_day') == day))
     return {'day': day, 'daily_due': not delivered_today, 'last_delivered': last,
             'obligations': obligations, 'pending': pending, 'reconcile': reconcile,
+            'due_obligation_ids': [item['obligation_id'] for item in obligations if item['status'] == 'OPEN'
+                                   and (item['due_at'] is None or utc(item['due_at']) <= at)],
             'archived_attempts': _archived_attempts(db, destination),
             'legacy_feedback_review': {'captured_at': archive['captured_at'], 'candidates': len(archive['candidates'])}
             if archive is not None else None}
@@ -289,7 +944,8 @@ def inherit_open(db, *, destination, legacy_root, retain=()):
     return {**archived, 'inherited': inherited}
 
 
-def require_report(db, *, subject, trigger_ref, reason, kind='UPDATE', due_at=None, legacy_destination=None):
+def require_report(db, *, subject, trigger_ref, reason, kind='UPDATE', due_at=None, legacy_destination=None,
+                   decision=None, scope=None, change=None):
     _text(subject, 'feedback subject')
     _text(trigger_ref, 'original feedback trigger')
     _text(reason, 'why feedback is needed')
@@ -297,17 +953,71 @@ def require_report(db, *, subject, trigger_ref, reason, kind='UPDATE', due_at=No
         raise ValueError('invalid feedback purpose')
     due_at = stamp(due_at) if due_at is not None else None
     return _require_obligation(db, kind=kind, subject=subject, trigger_ref=trigger_ref,
-                               reason=reason, due_at=due_at, legacy_destination=legacy_destination)
+                               reason=reason, due_at=due_at, legacy_destination=legacy_destination, decision=decision,
+                               scope=scope, change=change)
 
 
 def _obligation_id(value):
-    return OBLIGATION + identity(value['kind'], value['subject'], value['trigger_ref'])
+    change = value.get('change')
+    if change:
+        if change['impact'] == 'PLAN_READY':
+            return OBLIGATION + identity(_channel(value['destination']), value['kind'], value['subject'],
+                                         change['impact'], value['trigger_ref'])
+        # Another market version or portfolio binding can adopt exactly the same unsent change.
+        parts = [_channel(value['destination']), value['kind'], value['subject'], change['base_report_id'],
+                 change['path'], change['impact'], change['before'], change['after']]
+        return OBLIGATION + identity(*parts)
+    parts = [value['kind'], value['subject'], value['trigger_ref']]
+    if 'scope' in value:
+        parts.extend((value['scope'], value['decision']['version']))
+    return OBLIGATION + identity(*parts)
+
+
+def pending_public_risks(db, destination):
+    return [{'obligation_id': item['obligation_id'], **item['public_risk']} for item in _records(db, destination)
+            if item.get('public_risk') and item.get('destination') == destination
+            and item['status'] == 'OPEN' and not item['report_id']]
+
+
+def risk_note(db, destination, event_ref):
+    key = _obligation_id({'kind': 'RISK', 'subject': 'material-feedback', 'trigger_ref': identity([], event_ref)})
+    record = Entities(db).get('DELIVERY', key)
+    if record and record['payload'].get('public_risk'):
+        if record['payload'].get('destination') != destination:
+            raise Conflict('recover the original risk feedback at its bound destination')
+        return record['payload']['public_risk']
+
+
+def defer_public_risk(db, destination, support, params, missing):
+    event = support['event_ref']
+    note = {'event_ref': event, 'valid_until': support['valid_until'], 'assessed_at': params['assessed_at'],
+            'text': params['changes']['risks']['conditions'], 'pending_review': params.get('pending_review', [])}
+    if not isinstance(note['text'], str) or not note['text'].strip() or SECRET.search(note['text']):
+        raise ValueError('provide the verified public risk text to retain it until a complete edition is available')
+    if not isinstance(note['pending_review'], list) or not all(isinstance(p, str) and p for p in note['pending_review']):
+        raise ValueError('pending risk review items must be report paths')
+    value = require_report(db, subject='material-feedback', trigger_ref=identity([], event), reason=params['reason'],
+                           kind='RISK', legacy_destination=destination)
+    original = risk_note(db, destination, event)
+    if original and (original['valid_until'] != note['valid_until'] or original['text'] != note['text']):
+        raise Conflict('the original public risk wording and its validity are already retained')
+    if not original and value['status'] == 'OPEN' and not value['report_id']:
+        row = _by_id(db, value['obligation_id'], OBLIGATION)
+        _put(db, value['obligation_id'], row, {**value, 'destination': destination, 'public_risk': note},
+             'Keep the verified public event until its complete source edition is ready')
+    return {'status': 'AWAITING_REPORT_BASIS' if not value['report_id'] else value['status'],
+            'obligation_id': value['obligation_id'], 'report_id': value['report_id'], 'missing': missing}
 
 
 def _existing_obligation(db, value, legacy_destination):
     objects = Entities(db)
     prior = objects.get('DELIVERY', _obligation_id(value))
-    if prior is not None or legacy_destination is None:
+    if prior is None and 'change' in value:
+        original = {k: v for k, v in value.items() if k not in {'change', 'destination'}}
+        prior = objects.get('DELIVERY', _obligation_id(original))
+        if prior and prior['payload'].get('destination') not in (None, legacy_destination):
+            prior = None
+    if prior is not None or legacy_destination is None or 'scope' in value:
         return prior
     channel = _channel(legacy_destination)
     kind, subject, trigger_ref = (value[field] for field in ('kind', 'subject', 'trigger_ref'))
@@ -315,9 +1025,16 @@ def _existing_obligation(db, value, legacy_destination):
     return objects.get('DELIVERY', OBLIGATION + identity(*legacy_identity))
 
 
-def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legacy=None, legacy_destination=None):
+def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legacy=None, legacy_destination=None,
+                        decision=None, scope=None, change=None):
     payload = {'subject': subject, 'trigger_ref': trigger_ref, 'reason': reason, 'kind': kind, 'due_at': due_at,
                'created_at': stamp(), 'report_id': None, 'status': 'OPEN'}
+    if decision is not None:
+        payload['decision'] = decision
+    if scope is not None:
+        payload['scope'] = scope
+    if change is not None:
+        payload.update(change=change, destination=validate_destination(legacy_destination))
     prior = _existing_obligation(db, payload, legacy_destination)
     if prior:
         return prior['payload']
@@ -334,8 +1051,104 @@ def get(db, *, report_id):
     return {**value, 'body': _body(db, value)}
 
 
-def prepare(db, *, destination, body, decisions, obligation_ids, reason, run_ref, complete,
-            supersedes=None, support=None, legacy_coverage=None):
+def check_displayed_correction(db, destination, original, event):
+    report = _by_id(db, event, REPORT)['payload']
+    if (report['status'] != 'DELIVERED' or _channel(report['destination']) != _channel(destination)
+            or _confirmed_display(db, report, report['receipt']) == 'MISMATCH'):
+        raise Conflict('the correction must refer to a confirmed display at this destination')
+    if original is not None:
+        _exact(original, 'report_id reason', 'report replacement')
+        if original['report_id'] != event:
+            draft = _by_id(db, original['report_id'], REPORT)['payload']
+            if draft.get('document', {}).get('corrects') != event:
+                raise Conflict('replace the outstanding draft of this correction')
+
+
+def _check_decision_coverage(db, obligation, decisions, body, coverage, position_line=None, document=None):
+    # Event and daily notifications also have trigger references. Only an actual
+    # decision version under the original subject establishes a decision binding.
+    event = obligation.get('public_risk')
+    if event:
+        expired = millis(event['valid_until']) <= millis()
+        if not expired and coverage is None and event['text'] in body:
+            return
+        _exact(coverage, 'excerpt', 'review of the retained public risk')
+        excerpt = _text(coverage['excerpt'], 'current impact of the original public risk')
+        if excerpt not in body or (expired and excerpt == event['text']):
+            raise Conflict('explain the reviewed effect of the retained public risk in this edition')
+        return
+    subject = obligation['subject']
+    origin = obligation.get('decision')
+    if origin is None and HASH.fullmatch(obligation['trigger_ref']) and len(subject) <= 240:
+        possible = (entity_key('DECISION', trading_decisions.MARKET_PREFIX + subject),
+                    entity_key('PLAN', trading_decisions.PERSONAL_PREFIX + subject))
+        origin = db.one('SELECT e.kind,e.object_id,v.version,v.digest FROM entities e JOIN entity_versions v '
+                        'ON e.entity_key=v.entity_key WHERE v.entity_key IN (%s,%s) AND v.digest=%s '
+                        'AND v.known_ms<=%s ORDER BY v.version DESC LIMIT 1',
+                        (*possible, obligation['trigger_ref'], millis(obligation['created_at'])))
+    ref = next((r for r in decisions if origin and r['kind'] == origin['kind']
+                and r['object_id'] == origin['object_id']), None)
+    change = obligation.get('change')
+    if change and change['impact'] == 'PLAN_READY' and subject in document.get('member_order', []):
+        updates = document.get('execution_updates', [])
+        if not any(update['obligation_id'] == obligation['obligation_id'] and update['decision'] == origin
+                   and update['subject'] == subject and update['judgement'] == change['after'] for update in updates):
+            raise Conflict('show the original user-accepted plan and its verified execution condition')
+        return
+    if change and ref and not (coverage or {}).get('policy'):
+        if ref['version'] < origin['version'] or (ref['version'] == origin['version'] and ref != origin):
+            raise Conflict('cite the original material decision or its reviewed successor')
+        section, item = change['path'].split('.', 1)
+        visible = [trading_report.displayed_modules(document)[section].get(item, '')]
+        visible.extend(lead['quote'] for lead in trading_report.lead_excerpts(document.get('presentation', {}))
+                       if lead['path'] == change['path'])
+        excerpt = change['after']
+        if coverage is not None:
+            _exact(coverage, 'excerpt', 'displayed investment change')
+            excerpt = _text(coverage['excerpt'], 'displayed investment change')
+        if change['after'] not in excerpt or not any(excerpt in text for text in visible):
+            raise Conflict('show the material judgement or its reviewed excerpt in the affected report item')
+        return
+    if subject == trading_policy.POSITION_SUBJECT and origin and position_line and ref:
+        if ref['version'] < origin['version'] or (ref['version'] == origin['version'] and ref != origin):
+            raise Conflict('cite the adopted original position decision or its actual successor')
+        if coverage is not None:
+            _exact(coverage, 'excerpt', 'position direction coverage')
+            if coverage['excerpt'] != position_line:
+                raise Conflict('the original position obligation is displayed only through its adopted direction')
+        elif ref != origin:
+            raise Conflict('identify the successor direction displayed in the original position allocation item')
+        return
+    if coverage is None:
+        if origin and ref != origin:
+            raise Conflict('cite the original decision or explain its successor in the report: ' + subject)
+        return
+    if not origin:
+        raise Conflict('decision coverage needs an identifiable original decision')
+    if 'policy' not in coverage:
+        _exact(coverage, 'excerpt', 'successor decision coverage')
+        excerpt = _text(coverage['excerpt'], 'displayed explanation of the decision')
+        shown = body
+        if document and document.get('modules'):
+            modules = trading_report.displayed_modules(document)
+            if origin['kind'] == 'PLAN':
+                shown = modules['allocation'].get(subject, '')
+            else:
+                shown = '\n\n'.join(text for section, items in modules.items() if section != 'allocation'
+                                      for text in items.values())
+        if not ref or ref['version'] < origin['version'] or (ref['version'] == origin['version'] and ref != origin) or excerpt not in shown:
+            raise Conflict('the cited decision and its owed explanation must appear in the appropriate report item')
+        return
+    _exact(coverage, 'policy excerpt', 'retired decision coverage')
+    excerpt = _text(coverage['excerpt'], 'displayed explanation of the retired decision')
+    owner = trading_policy.confirmed_scope_end(db, subject) if origin['kind'] == 'PLAN' else None
+    if not owner or trading_decisions.binding(owner) != coverage['policy'] or excerpt not in body:
+        raise Conflict('retired decision coverage needs the confirmed scope ending and its displayed explanation')
+
+
+def prepare(db, *, destination, body, document, decisions, obligation_ids, reason, run_ref, complete,
+            supersedes=None, support=None, legacy_coverage=None, decision_coverage=None, position_line=None,
+            feedback_assessment=None):
     destination = validate_destination(destination)
     for value, name in ((body, 'frozen report body'), (reason, 'report reason'), (run_ref, 'original run')):
         _text(value, name)
@@ -343,6 +1156,8 @@ def prepare(db, *, destination, body, decisions, obligation_ids, reason, run_ref
         raise ValueError('report coverage must state whether it is complete')
     if SECRET.search(body):
         raise ValueError('report contains private credential material')
+    if body != trading_report.render(document):
+        raise Conflict('the frozen body must be the rendered complete report edition')
     body_bytes = body.encode('utf-8')
     body_hash = fingerprint(body_bytes)
     if support is not None:
@@ -364,15 +1179,28 @@ def prepare(db, *, destination, body, decisions, obligation_ids, reason, run_ref
         legacy_coverage = {}
     if not isinstance(legacy_coverage, dict) or not set(legacy_coverage) <= set(obligation_ids):
         raise ValueError('coverage must name the actual original outstanding feedback')
-    key = REPORT + identity(destination, body_hash, sorted(obligation_ids), decisions, complete, support,
-                            supersedes['report_id'] if supersedes else None)
+    if decision_coverage is None:
+        decision_coverage = {}
+    if (not isinstance(decision_coverage, dict) or not decision_coverage.keys() <= set(obligation_ids)
+            or any(not isinstance(value, dict) for value in decision_coverage.values())):
+        raise ValueError('decision coverage requires an original obligation and its exact displayed explanation')
+    identity_parts = [destination, body_hash, document, sorted(obligation_ids), decisions, complete, support,
+                      supersedes['report_id'] if supersedes else None]
+    if decision_coverage:
+        identity_parts.append(decision_coverage)
+    if position_line:
+        identity_parts.append(position_line)
+    key = REPORT + identity(*identity_parts)
     prior = Entities(db).get('DELIVERY', key)
     if prior:
         return {**prior['payload'], 'body': body}
+    _check_report_base(db, destination, document['base_report_id'])
     obligations = [_by_id(db, item, OBLIGATION) for item in obligation_ids]
     old = _by_id(db, supersedes['report_id'], REPORT) if supersedes else None
     for row in obligations:
         entry = row['payload']
+        _check_decision_coverage(db, entry, decisions, body, decision_coverage.get(entry['obligation_id']),
+                                 position_line, document)
         bound = entry.get('destination')
         if not row['active'] or (bound is not None and _channel(bound) != _channel(destination)):
             raise Conflict('only open obligations for the original approved destination may be covered')
@@ -386,27 +1214,49 @@ def prepare(db, *, destination, body, decisions, obligation_ids, reason, run_ref
             raise Conflict('an active report already owns this feedback; review its replacement explicitly')
     if old:
         prior_report = old['payload']
-        if _channel(prior_report['destination']) != _channel(destination) or prior_report.get('superseded_by'):
+        if (_channel(prior_report['destination']) != _channel(destination)
+                or (prior_report.get('superseded_by') and prior_report['status'] != 'DELIVERED')):
             raise Conflict('replacement requires the active original report and destination')
         if prior_report['status'] == 'BLOCKED':
             raise Conflict('the rejected original delivery needs recovery in its original authorization scope')
-        if not set(prior_report['obligation_ids']) <= set(obligation_ids):
+        corrected_display = (prior_report['status'] == 'DELIVERED' and document['purpose'] == 'CORRECTION'
+                             and document.get('corrects') == prior_report['report_id'])
+        if prior_report['status'] == 'DELIVERED' and not corrected_display:
+            raise Conflict('use a correction to address a report already displayed')
+        if not corrected_display and not set(prior_report['obligation_ids']) <= set(obligation_ids):
             raise Conflict('replacement must explicitly cover the prior feedback obligations')
-        if (prior_report['decisions'] == decisions and set(prior_report['obligation_ids']) == set(obligation_ids)
+        old_document = prior_report.get('document')
+        needs_recomposition = (prior_report['status'] in {'PENDING', 'NOT_SENT_CONFIRMED'}
+                               and (old_document is None or not old_document.get('seeded')
+                                    or not old_document.get('public_market')
+                                    or old_document.get('public_copy_id') != document.get('public_copy_id')
+                                    or old_document.get('risk_public_copy') != document.get('risk_public_copy')
+                                    or old_document.get('legacy_public_review') != document.get('legacy_public_review')
+                                    or old_document.get('seed_sources') != document.get('seed_sources')
+                                    or old_document['base_report_id'] != document['base_report_id']
+                                    or _risk_window_changed(old_document, document['assessed_at'])))
+        if (not needs_recomposition and prior_report['decisions'] == decisions
+                and set(prior_report['obligation_ids']) == set(obligation_ids)
                 and prior_report['status'] != 'CORRECTION_REQUIRED'):
             raise Conflict('replacement requires changed related decisions or a documented communication correction')
     if db.put_blob(body_bytes) != body_hash:
         raise Conflict('stored report bytes differ from the submitted body')
     payload = {'report_id': key, 'destination': destination, 'body_hash': body_hash,
+               'document': document,
                'decisions': decisions, 'obligation_ids': obligation_ids, 'reason': reason,
                'run_ref': run_ref, 'complete': complete, 'status': 'PENDING', 'created_at': stamp(), 'attempt': None,
                'attempt_count': 0, 'supersedes': supersedes}
+    if feedback_assessment is not None:
+        payload['feedback_assessment'] = {**feedback_assessment, 'report_id': key}
     if support is not None:
         payload['support'] = support
     if legacy_coverage:
         payload['legacy_coverage'] = legacy_coverage
+    payload['decision_coverage'] = decision_coverage
+    if position_line:
+        payload['position_line'] = position_line
     _put(db, key, None, payload, 'Freeze reviewed report', dependencies=_body_dependency(payload))
-    if old:
+    if old and old['payload']['status'] != 'DELIVERED':
         # Preserve the old request for readback if it may already have reached the target.
         prior_report = {**old['payload'], 'superseded_by': key}
         if prior_report['status'] in {'PENDING', 'NOT_SENT_CONFIRMED'}:
@@ -418,6 +1268,24 @@ def prepare(db, *, destination, body, decisions, obligation_ids, reason, run_ref
     return {**payload, 'body': body}
 
 
+def _risk_window_changed(document, at):
+    return (trading_report.expired_risks(document, document['assessed_at'])
+            != trading_report.expired_risks(document, at))
+
+
+def _check_inflight_editions(db, destination, report):
+    # Once either external request has been dispatched their display order is
+    # outside the writer transaction. Different full editions can undo one
+    # another even if their authors changed disjoint items of the same base.
+    for other in _records(db, destination):
+        if (other.get('status') not in {'SENDING', 'UNKNOWN'} or 'document' not in other
+                or other['report_id'] == report['report_id']):
+            continue
+        if report['document'] != other['document'] or report['decisions'] != other['decisions']:
+            raise Conflict('resolve the outstanding display before sending a different report edition: '
+                           + other['report_id'])
+
+
 def begin(db, *, destination, report_id, anchor_ref, run_ref):
     row = _by_id(db, report_id, REPORT)
     value = row['payload']
@@ -426,12 +1294,23 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref):
     if value['status'] not in {'PENDING', 'NOT_SENT_CONFIRMED'} or value.get('superseded_by'):
         return {'report_id': report_id, 'ready_to_send': False, 'status': value['status'],
                 'attempt_id': (value.get('attempt') or {}).get('attempt_id')}
+    if not value.get('document', {}).get('public_market'):
+        raise Conflict('recompose this unsent draft with independently frozen public sections and its original obligations')
+    _check_report_base(db, destination, value['document']['base_report_id'])
+    if _risk_window_changed(value['document'], None):
+        raise Conflict('an earlier risk note reached its review boundary; recompose before sending')
+    _check_inflight_editions(db, destination, value)
     if value.get('support') and millis(value['support']['valid_until']) <= millis():
         raise Conflict('review the now-expired public report before sending')
     for identifier in value['obligation_ids']:
         obligation = _by_id(db, identifier, OBLIGATION)
         if not obligation['active'] or obligation['payload']['report_id'] != report_id:
             raise Conflict('this report no longer owns its outstanding feedback')
+        if 'decision_coverage' in value:
+            coverage = value['decision_coverage'].get(identifier)
+            _check_decision_coverage(db, obligation['payload'], value['decisions'],
+                                     _body(db, value) if coverage or obligation['payload'].get('public_risk') else '',
+                                     coverage, value.get('position_line'), value.get('document'))
     _text(anchor_ref, 'actual target readback cursor')
     _text(run_ref, 'actual sending run')
     number = value['attempt_count'] + 1
@@ -555,8 +1434,10 @@ def _finalize_feedback(db, value, receipt):
     delivered = {'report_id': report_id, 'completed_at': assistant['completed_at'],
                  'receipt_ref': assistant['record_ref']}
     previous = db.metadata(_last_key(destination))
-    if not previous or millis(delivered['completed_at']) > millis(previous['completed_at']):
+    if _later_display(delivered, previous):
         db.metadata(_last_key(destination), delivered, write=True)
+    if 'document' in value and _later_display(delivered, db.metadata(_edition_key(destination))):
+        db.metadata(_edition_key(destination), delivered, write=True)
     day = utc(assistant['completed_at']).astimezone(DAY).date().isoformat()
     daily_key = _day_key(destination, day)
     credited = db.metadata(daily_key)
@@ -712,7 +1593,7 @@ def reconcile_archived(db, *, destination, report_id, receipt):
     displayed = {'report_id': report_id, 'completed_at': completed_at,
                  'receipt_ref': receipt['assistant']['record_ref'], 'archived_confirmation': key}
     last = db.metadata(_last_key(target)) or _historical_feedback(db, target, utc())
-    if not last or millis(last['completed_at']) < millis(completed_at):
+    if _later_display(displayed, last):
         db.metadata(_last_key(target), displayed, write=True)
     day = _archive_credited_day(artifact, completed_at)
     if day:

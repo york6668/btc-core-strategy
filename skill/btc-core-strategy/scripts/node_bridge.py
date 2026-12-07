@@ -363,9 +363,9 @@ def forward_if_enabled(argv, *, requested_release=None):
     raise SystemExit(result['returncode'])
 
 
-def sync_facts(project, directory, *, allow_missing=False):
+def sync_facts(project, directory, *, allow_missing=False, policy_only=False):
     """Atomically expose a frozen generation; original files remain authority."""
-    names = ('资产配置.md', '操作记录.md', '纠正记录.md')
+    names = ('资产配置.md', '纠正记录.md') if policy_only else ('资产配置.md', '操作记录.md', '纠正记录.md')
     def current_file(name):
         try:
             return (project / name).read_bytes()
@@ -391,7 +391,7 @@ def sync_facts(project, directory, *, allow_missing=False):
         raise ValueError('confirmed files changed during native capture; retry')
     temporary = directory / ('.current-' + uuid.uuid4().hex)
     temporary.symlink_to(generation, target_is_directory=True)
-    os.replace(temporary, directory / 'current')
+    os.replace(temporary, directory / ('policy-current' if policy_only else 'current'))
     return hashes
 
 

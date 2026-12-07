@@ -1,29 +1,40 @@
 """Source-bound views of the confirmed policy, resolved by investment subject.
 
-Views neither change the authoritative local files nor confirm an execution.
-The one-time bridge exists for already recorded, source-verifiable policies.
+Views reflect confirmed local policy without changing files or confirming an
+execution. The existing short's opening-price reference is held by this projection.
 """
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import json
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .codec import Conflict, encode, fingerprint, identity, millis
+from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 from .fact_views import NAMES
 
 
 PREFIX = 'trading/policy/'
 SEED = 'trading.policy.bootstrap'
-KINDS = {'MONTHLY', 'OPPORTUNITY', 'POSITION'}
+POSITION_SUBJECT = 'existing-position'
+POSITION_OWNER = PREFIX + POSITION_SUBJECT
+KINDS = {'MONTHLY', 'OPPORTUNITY', 'POSITION', 'TOPUP'}
 FIELDS = {
-    'MONTHLY': {'weights', 'budget', 'currency', 'calendar', 'purpose', 'constraints'},
+    'MONTHLY': {'weights', 'budget', 'currency', 'calendar', 'day_of_month', 'purpose', 'constraints'},
     'OPPORTUNITY': {'asset', 'product', 'budget', 'minimum', 'currency', 'calendar', 'limit', 'purpose', 'constraints'},
     'POSITION': {'position', 'baseline', 'purpose', 'constraints'},
+    'TOPUP': {'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
 }
 NUM = r'(?:[0-9]+(?:,[0-9]{3})*)(?:\.[0-9]+)?'
+OPENING_PRICE = re.compile(
+    r'(?:[-*]\s*)?(?:用户告知\s*)?[「“"]?\s*(?:空单\s*)?'
+    r'(?:开(?:仓|单)(?:参考)?价(?:格)?|开仓参考|opening price|entry price)\s*(?:为|是|[:：=])?\s*'
+    + NUM + r'(?:\s*[A-Z]+)?\s*[」”"]?', re.IGNORECASE,
+)
+PRICE_CACHE_SCOPE = re.compile(r'按已有\s*\w+\s*分析范围[，,]\s*以\s*[A-Z]+\s*缓存该价格条件')
 
 
 def _text(value, label):
@@ -63,9 +74,14 @@ def _calendar(value):
 def _policy(kind, fields):
     if kind not in KINDS or not isinstance(fields, dict):
         raise ValueError('confirmed investment purpose and fields are required')
-    if not fields.keys() <= FIELDS[kind]:
+    if not fields.keys() <= FIELDS[kind] | {'effective_from'}:
         raise ValueError('policy fields must describe this investment subject')
     values = dict(fields)
+    if 'effective_from' in values:
+        start = date.fromisoformat(_text(values['effective_from'], 'effective policy date'))
+        values['effective_from'] = start.isoformat()
+        for key in ('purpose', 'constraints'):
+            values[key] = _text(values.get(key), 'the applicable confirmed ' + key)
     view = {'kind': kind}
     if kind == 'MONTHLY':
         weights = values.get('weights')
@@ -79,6 +95,11 @@ def _policy(kind, fields):
                     calendar=_calendar(values.get('calendar')))
         values.update({k: view[k] for k in ('budget', 'currency', 'calendar')},
                       weights={symbol: _normalized(weight) for symbol, weight in weights.items()})
+        if 'day_of_month' in values:
+            day = values['day_of_month']
+            if type(day) is not int or not 1 <= day <= 31:
+                raise ValueError('day_of_month must be a calendar day from 1 to 31')
+            view['day_of_month'] = day
     elif kind == 'OPPORTUNITY' and 'budget' in values:
         budget = _number(values['budget'], 'opportunity maximum')
         minimum = _number(values['minimum'], 'opportunity minimum') if 'minimum' in values else None
@@ -90,21 +111,45 @@ def _policy(kind, fields):
         if values.get('calendar') is not None:
             view['calendar'] = _calendar(values['calendar'])
         values.update({k: v for k, v in view.items() if k != 'kind'})
+    elif kind == 'TOPUP':
+        reserves = values.get('reserves')
+        from .trading_accounts import STABLECOINS, STABLE_POOL
+        if not isinstance(reserves, dict) or not reserves or not (reserves.keys() <= set(STABLECOINS) or reserves.keys() == {STABLE_POOL}):
+            raise ValueError('fund the whole-basket reserve only from the confirmed USDC and USDT currencies')
+        values['reserves'] = {_text(unit, 'settlement currency'): _normalized(_number(amount, 'reserve'))
+                              for unit, amount in reserves.items()}
+        unit = _text(values.get('first_currency'), 'first tranche currency')
+        amount = _number(values.get('first_amount'), 'first planned tranche')
+        if unit not in STABLECOINS or amount > sum(Decimal(v) for v in values['reserves'].values()):
+            raise ValueError('the first tranche must fit the shared reserve')
+        values.update(first_basket=_text(values.get('first_basket'), 'first scheduled basket'), first_amount=_normalized(amount))
     elif kind == 'POSITION':
         position = values.get('position') or {}
-        if not isinstance(position, dict) or position.get('status', 'UNKNOWN') not in {'PRESENT', 'ABSENT', 'UNKNOWN'}:
-            raise ValueError('invalid confirmed position state')
-        view['position_status'] = position.get('status', 'UNKNOWN')
-        if view['position_status'] != 'UNKNOWN' and not position.get('observed_at'):
-            raise ValueError('a confirmed position state needs its confirmation time')
+        if not isinstance(position, dict):
+            raise ValueError('identify the contract under assessment')
+        values.pop('baseline', None)
+        values['position'] = {k: position[k] for k in ('instrument', 'product', 'direction', 'currency')
+                              if k in position and position[k] is not None}
     view['basis'] = fingerprint(encode({'kind': kind, 'inputs': values}))
     return {**view, 'inputs': values}
 
 
-def _files(db):
+def _source_directory(db):
     project = Path(db.settings['project'])
+    policy_file = project / NAMES[0]
+    if policy_file.is_symlink():
+        original = policy_file.readlink()
+        if original.is_absolute() and original.parent.name == 'current':
+            policy_directory = original.parent.with_name('policy-current')
+            if policy_directory.is_dir():
+                return policy_directory
+    return project
+
+
+def _files(db):
+    project = _source_directory(db)
     result = {}
-    for name in NAMES:
+    for name in (NAMES[0], NAMES[2]):
         try:
             result[name] = (project / name).read_bytes()
         except FileNotFoundError:
@@ -170,18 +215,77 @@ def _basket_in(quote, fields):
 
 def _verify_fields(policy, refs):
     source = '\n'.join(ref['quote'] for ref in refs)
+    inputs = policy['inputs']
+    if 'effective_from' in inputs:
+        for key in ('purpose', 'constraints', 'effective_from'):
+            if not any(inputs[key] in ref['quote'] for ref in refs):
+                raise Conflict('cite the confirmed wording for policy ' + key)
+    if policy['kind'] == 'TOPUP':
+        rows = [line for line in source.splitlines() if line.startswith('- 初始补仓参数 ')]
+        if len(rows) != 1 or json.loads(rows[0].removeprefix('- 初始补仓参数 ')) != {
+                k: inputs[k] for k in ('reserves', 'first_basket', 'first_amount', 'first_currency')}:
+            raise Conflict('bind the exact confirmed basket and currency reserves in the policy section')
     if policy['kind'] == 'MONTHLY' and not _basket_in(source, policy['inputs']):
         raise Conflict('basket budget and product weights need their actual confirmed wording')
+    if policy.get('day_of_month') is not None:
+        if not re.search(r'每月\s*' + str(policy['day_of_month']) + r'\s*[日号]', source):
+            raise Conflict('cite the confirmed monthly contribution day')
     if policy['kind'] == 'OPPORTUNITY' and 'budget' in policy:
         amounts = {Decimal(policy[key]) for key in ('budget', 'minimum') if key in policy}
         if not amounts <= _number_tokens(source) or not _has_unit(source, policy['currency']):
             raise Conflict('independent contribution range needs its actual confirmed wording')
-    if policy['kind'] == 'POSITION':
-        position = policy['inputs'].get('position') or {}
-        entry = position.get('entry_reference')
-        if entry is not None and (_number(entry.get('price'), 'opening price') not in _number_tokens(source)
-                                  or not _has_unit(source, _text(entry.get('currency'), 'opening price currency'))):
-            raise Conflict('opening price needs its own confirmed wording')
+
+
+def _effective_sections(terms, refs, files):
+    # Use the actual heading inside the cited span, including a multi-line citation.
+    for ref in refs:
+        if terms['effective_from'] not in ref['quote']:
+            continue
+        lines = files[ref['file']].decode().splitlines()
+        for index in range(ref['line_start'] - 1, ref['line_end']):
+            title = re.match(r'^(#{1,6})\s+', lines[index])
+            if not title or terms['effective_from'] not in lines[index]:
+                continue
+            boundary = next((i for i in range(index + 1, len(lines))
+                             if re.match(r'^#{1,' + str(len(title[1])) + r'}\s+', lines[i])), len(lines))
+            yield ref['file'], lines, index, boundary
+
+
+def _verify_effective_section(terms, refs, files):
+    sections = list(_effective_sections(terms, refs, files))
+    for name, lines, start, end in sections:
+        for clause in refs:
+            if clause['file'] == name and terms['constraints'] in clause['quote']:
+                span = lines[max(start, clause['line_start'] - 1):min(end, clause['line_end'])]
+                if terms['constraints'] in '\n'.join(span):
+                    return
+    if sections:
+        raise Conflict('cite the adjustment constraints in the effective policy section')
+
+
+def _declared_basket_purpose(policy, refs, files):
+    """A use declared on the effective basket mandate also binds profiles captured before it was labelled."""
+    if policy['kind'] != 'MONTHLY' or 'effective_from' not in policy['inputs']:
+        return policy, refs
+    found = {}
+    for name, lines, start, end in _effective_sections(policy['inputs'], refs, files):
+        for index in range(start, end):
+            line = lines[index]
+            match = re.search(r'(?:^|[。；]\s*)(?:定投)?资金用途(?:为|[：:])\s*([^。；\n]+。?)', line)
+            if match and _basket_in(line, policy['inputs']):
+                found[match[1].strip()] = {'file': name, 'line_start': index + 1, 'line_end': index + 1,
+                                          'quote': match.group().lstrip('。； ').strip()}
+    if len(found) > 1:
+        raise Conflict('resolve the conflicting declared capital uses for this effective basket')
+    if not found:
+        return policy, refs
+    purpose, source = next(iter(found.items()))
+    if purpose != policy['inputs'].get('purpose'):
+        policy = _policy('MONTHLY', {**policy['inputs'], 'purpose': purpose})
+    if not any(r['file'] == source['file'] and r['line_start'] <= source['line_start'] <= r['line_end']
+               and source['quote'] in r['quote'] for r in refs):
+        refs = [*refs, source]
+    return policy, refs
 
 
 def _store(db, *, subject, kind, policy, refs, files, expected_version, run, active, ended_reason=None):
@@ -207,7 +311,7 @@ def _store(db, *, subject, kind, policy, refs, files, expected_version, run, act
 
 
 def _verify_unchanged(db, original, refs):
-    project = Path(db.settings['project'])
+    project = _source_directory(db)
     try:
         changed = any((project / name).read_bytes() != original[name] for name in {r['file'] for r in refs})
     except FileNotFoundError as exc:
@@ -221,23 +325,53 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
     if len(subject) > 240 or kind not in KINDS or type(active) is not bool or not isinstance(fields, dict):
         raise ValueError('invalid policy subject, purpose or scope status')
     ended_reason = _text(fields.get('reason'), 'why the confirmed scope ended') if not active else None
+    existing_short = subject == POSITION_SUBJECT and kind == 'POSITION'
+    if kind == 'POSITION' and active:
+        supplied = fields.get('position') or {}
+        if not isinstance(supplied, dict):
+            raise ValueError('invalid confirmed position state')
+        if supplied.keys() - {'instrument', 'product', 'direction', 'currency'}:
+            raise ValueError('register contract identity and purpose separately from a trade confirmation')
+        owner = Entities(db).get('PROFILE', POSITION_OWNER) if existing_short else None
+        previous = ((owner or {}).get('payload', {}).get('policy') or {}).get('inputs', {}).get('position', {})
+        position = {k: previous[k] for k in ('instrument', 'product', 'direction', 'currency') if k in previous}
+        position.update(supplied)
+        if position or 'position' in fields:
+            fields = {**fields, 'position': position}
     policy = _policy(kind, fields) if active else None
+    if active:
+        inputs = policy['inputs']
+        if 'effective_from' not in inputs:
+            raise ValueError('bind effective_from, purpose and constraints to the current confirmed clauses')
+        zone = ZoneInfo(inputs.get('calendar', 'UTC'))
+        if inputs['effective_from'] > utc(run['known_at']).astimezone(zone).date().isoformat():
+            raise ValueError('a future policy cannot replace the current mandate')
+    if active and kind == 'MONTHLY' and 'day_of_month' not in policy:
+        raise ValueError('include the confirmed day_of_month for this monthly policy')
     files = _files(db)
+    if existing_short:
+        refs = _position_refs(refs)
     refs = _live_refs(refs, files)
     if policy:
-        _verify_fields(policy, refs)
-        if kind == 'POSITION' and policy['position_status'] != 'UNKNOWN':
-            quoted = '\n'.join(ref['quote'] for ref in refs)
-            if policy['position_status'] == 'ABSENT':
-                state_words = r'已平仓|已清仓|未持有|不持有|无(?:实际)?(?:持仓|仓位|现仓|空单)|仓位已归零|无仓'
-            else:
-                state_words = r'已开仓|仍持有|目前持有|当前持有|实际持有|在仓|尚未平仓'
-            if not re.search(state_words, quoted):
-                raise Conflict('confirmed position state needs its own explicit source wording')
-        position = fields.get('position') or {}
-        for source in (position, position.get('entry_reference') or {}, fields.get('baseline') or {}):
-            if source.get('observed_at') and millis(source['observed_at']) > millis(run['known_at']):
-                raise ValueError('confirmed fact observation cannot postdate the source view')
+        declared, refs = _declared_basket_purpose(policy, refs, files)
+        if declared['inputs']['purpose'] != policy['inputs']['purpose']:
+            raise Conflict('use the declared capital purpose from the effective basket mandate: ' + declared['inputs']['purpose'])
+        declared_scope = declared_scopes(files, run['known_at']).get(subject)
+        if declared_scope:
+            if declared_scope.get('ended'):
+                raise Conflict('this mandate ended in the effective policy')
+            start = declared_scope['line_start']
+            lines = files[declared_scope['file']].decode().splitlines()
+            end = next((n for n, line in enumerate(lines[start:], start) if re.match(r'^#{1,2} ', line)), len(lines))
+            scoped_refs = [r for r in refs if r['file'] == declared_scope['file'] and start <= r['line_start']
+                           and r['line_end'] <= end]
+            if (declared_scope['kind'] != kind or inputs['effective_from'] != declared_scope['effective_from']
+                    or not any(r['line_start'] == start for r in scoped_refs)):
+                raise Conflict('cite the effective subject declaration in its own policy section')
+            _verify_fields(policy, scoped_refs)
+        else:
+            _verify_fields(policy, refs)
+        _verify_effective_section(policy['inputs'], refs, files)
     result = _store(db, subject=subject, kind=kind, policy=policy, refs=refs, files=files,
                     expected_version=expected_version, run=run, active=active, ended_reason=ended_reason)
     _verify_unchanged(db, files, refs)
@@ -247,6 +381,23 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
 def _clauses(references):
     return [{**ref, 'quote': part.strip()} for ref in references
             for part in re.split(r'[。；;\n]', ref['quote']) if part.strip()]
+
+
+def _position_refs(refs):
+    """Leave standalone legacy price wording to the stored price's audit."""
+    if not isinstance(refs, list):
+        return refs
+    result = []
+    for ref in refs:
+        if (not isinstance(ref, dict) or set(ref) != {'file', 'line_start', 'line_end', 'quote'}
+                or not isinstance(ref['quote'], str)):
+            result.append(ref)
+            continue
+        clauses = _clauses([ref])
+        nonprice = [part for part in clauses if not
+                    (OPENING_PRICE.fullmatch(_plain(part['quote'])) or PRICE_CACHE_SCOPE.fullmatch(_plain(part['quote'])))]
+        result.extend(nonprice if len(nonprice) < len(clauses) else [ref])
+    return result
 
 
 def _legacy_views(db, release, files):
@@ -302,15 +453,8 @@ def _legacy_views(db, release, files):
         source = raw['short_position']
         refs = [*source['source_refs'], *[ref for ref in clauses if '空单' in ref['quote']
                                          and any(term in ref['quote'] for term in ('补偿', '动态条件'))]]
-        entry = source.get('entry_reference')
-        if entry is not None:
-            try:
-                price_refs = _live_refs([entry['source_ref']], files)
-            except ValueError:
-                short['entry_reference'] = None
-            else:
-                refs = [*refs, *price_refs]
-        verify('existing-position', 'POSITION', {'position': short, 'purpose': plan['short_objective']}, refs)
+        short.pop('entry_reference', None)
+        verify(POSITION_SUBJECT, 'POSITION', {'position': short, 'purpose': plan['short_objective']}, refs)
     return scopes, gaps
 
 
@@ -332,34 +476,321 @@ def seed(db, release, run):
     db.metadata(SEED, {'unavailable': gaps}, write=True)
 
 
-def inputs(db, release):
-    """Applicable policies and source gaps, without requiring whole-file equality."""
+def _scope_refs(view, files):
+    refs = _position_refs(view['refs']) if view['subject'] == POSITION_SUBJECT else view['refs']
+    if view['kind'] == 'POSITION' and view['applicable']:
+        # Holding confirmations can expire or move independently of a contract mandate.
+        terms = view['policy']['inputs']
+        confirmed = [terms[k] for k in ('purpose', 'constraints') if k in terms and 'effective_from' in terms]
+        refs = [r for r in refs if r['file'] != NAMES[1] and
+                (any(value in r['quote'] for value in confirmed)
+                 or not re.search(r'实际仓位状态|若原单|首批已|首批未|已平仓|已开仓|实际持有|部分执行', r['quote']))]
+    if view['subject'] == POSITION_SUBJECT and view['applicable'] and not refs:
+        for number, line in enumerate(files.get(NAMES[0], b'').decode().splitlines(), 1):
+            if line.strip().startswith('- BTCUSDT 保护性空单用于保护月度现货积累'):
+                refs.append({'file': NAMES[0], 'line_start': number, 'line_end': number, 'quote': line.strip()})
+        if not refs:
+            raise Conflict('confirm the purpose of the protective contract independently of any execution record')
+    return _live_refs(refs, files)
+
+
+def _scheduled_policy(view, refs, files):
+    policy = view['policy']
+    if policy['kind'] != 'MONTHLY' or 'day_of_month' in policy:
+        return _declared_basket_purpose(policy, refs, files)
+    # Earlier profiles store the budget and basket. Bind the date to the same
+    # authoritative project document before projecting or persisting a new policy.
+    name = NAMES[0]
+    matches = []
+    for line_no, line in enumerate(files.get(name, b'').decode().splitlines(), 1):
+        match = re.fullmatch(r'- 常规定投日为北京时间每月\s*(\d{1,2})\s*[日号]。', line.strip())
+        if match and policy['calendar'] == 'Asia/Shanghai':
+            matches.append((int(match[1]), {'file': name, 'line_start': line_no,
+                                           'line_end': line_no, 'quote': line.strip()}))
+    if len(matches) != 1:
+        raise Conflict('capture the applicable monthly contribution day with its confirmed wording')
+    day, source = matches[0]
+    return _declared_basket_purpose(_policy('MONTHLY', {**policy['inputs'], 'day_of_month': day}), [*refs, source], files)
+
+
+def explicit_mandates(files, at, *, declarations=None):
+    """Resolve typed reserve and retirement clauses from the node's own confirmed policy."""
+    lines = files.get(NAMES[0], b'').decode().splitlines()
+    for subject, decl in (declared_scopes(files, at) if declarations is None else declarations).items():
+        if not decl.get('ended') and decl['kind'] != 'TOPUP':
+            continue
+        start = decl['line_start']
+        refs = [{'file': NAMES[0], 'line_start': start, 'line_end': start, 'quote': lines[start-1]}]
+        terms = {}
+        for n, line in enumerate(lines[start:], start+1):
+            if line.startswith('## '):
+                break
+            prefix, _, content = line.partition(' ')
+            if prefix != '-' or not content:
+                continue
+            if decl.get('ended'):
+                terms['reason'] = content
+            else:
+                key, _, value = content.partition(' ')
+                if key == '初始补仓参数':
+                    terms.update(json.loads(value))
+                elif key in ('用途', '约束'):
+                    terms[{'用途': 'purpose', '约束': 'constraints'}[key]] = value
+                else:
+                    continue
+            refs.append({'file': NAMES[0], 'line_start': n, 'line_end': n, 'quote': line})
+            if decl.get('ended'):
+                break
+        if decl.get('ended'):
+            yield subject, decl['kind'], None, refs, _text(terms.get('reason'), 'confirmed retirement reason')
+        else:
+            policy = _policy('TOPUP', {**terms, 'effective_from': decl['effective_from']})
+            _verify_fields(policy, refs)
+            yield subject, 'TOPUP', policy, refs, None
+
+
+def persist_monthly_terms(db, run):
     files = _files(db)
+    objects = Entities(db)
+    for subject, kind, policy, refs, reason in explicit_mandates(files, run['known_at']):
+        owner = objects.get('PROFILE', PREFIX + subject)
+        old = owner['payload'] if owner else {}
+        if old.get('refs') == refs and old.get('policy') == policy and old.get('ended_reason') == reason:
+            continue
+        _store(db, subject=subject, kind=kind, policy=policy, refs=refs, files=files,
+               expected_version=owner['version'] if owner else 0, run=run, active=policy is not None, ended_reason=reason)
+        _verify_unchanged(db, files, refs)
+    for row in _owners(db):
+        owner = objects.get('PROFILE', row['object_id'])
+        view = owner['payload']
+        if not (view['applicable'] and view['kind'] == 'MONTHLY'):
+            continue
+        try:
+            policy, refs = _scheduled_policy(view, _scope_refs(view, files), files)
+        except ValueError:
+            continue  # inputs() reports the gap for this group only.
+        if policy == view['policy'] and refs == view['refs']:
+            continue
+        _store(db, subject=view['subject'], kind='MONTHLY', policy=policy, refs=refs, files=files,
+               expected_version=owner['version'], run=run, active=True)
+        _verify_unchanged(db, files, refs)
+
+
+def _owners(db):
+    return db.rows("SELECT object_id FROM entities WHERE kind='PROFILE' AND scope='PERSONAL' "
+                   'AND LEFT(object_id,%s)=%s ORDER BY object_id', (len(PREFIX), PREFIX))
+
+
+def confirmed_scope_end(db, subject):
+    owner = Entities(db).get('PROFILE', PREFIX + subject)
+    if not owner or owner['payload'].get('applicable') is not False or not owner['payload'].get('ended_reason'):
+        return None
+    try:
+        refs = _scope_refs(owner['payload'], _files(db))
+    except ValueError:
+        return None
+    return owner if refs else None
+
+
+def declared_scopes(files, at, *, plan_date=None, scheduled=None):
+    """Explicit subject headings in the private policy extend or revise its active scope."""
+    result = {}
+    today = utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    for index, line in enumerate(files.get(NAMES[0], b'').decode().splitlines(), 1):
+        match = re.fullmatch(r'## (\d{4}-\d{2}-\d{2}) (END )?(MONTHLY|POSITION|OPPORTUNITY|TOPUP) ([a-z0-9][a-z0-9-]*)', line)
+        if match:
+            start, end, kind, subject = match.groups()
+            day = (plan_date or (scheduled or {}).get(subject, today)) if kind == 'MONTHLY' else today
+            if start > day:
+                continue
+            if start >= result.get(subject, {}).get('effective_from', ''):
+                result[subject] = {'kind': kind, 'effective_from': start, 'file': NAMES[0], 'line_start': index, **({'ended': True} if end else {})}
+    return result
+
+
+def _known_files(db, objects, owners, at):
+    if at is None:
+        return _files(db)
+    # Prefer the newest immutable original that was already witnessed at the cutoff.
+    # One profile may witness a declaration before its own subject is registered.
+    sources = {}
+    for name in (NAMES[0], NAMES[2]):
+        record = objects.get('FACT_PROJECTION', name, as_of=at)
+        digest = (record or {}).get('payload', {}).get('file_hash')
+        if digest:
+            sources[name] = (record['known_ms'], digest.removeprefix('sha256:'))
+    for owner in owners:
+        view = owner['payload']
+        names = sorted({ref['file'] for ref in view['refs']})
+        blobs = [dep['digest'] for dep in owner['dependencies'] if dep.get('relation') == 'LOCAL_POLICY_SOURCE']
+        if len(blobs) == len(names):
+            for name, digest in zip(names, blobs):
+                if owner['known_ms'] >= sources.get(name, (-1, None))[0]:
+                    sources[name] = (owner['known_ms'], digest)
+    return {name: db.blobs.get(digest) for name, (_, digest) in sources.items()}
+
+
+def _first_plan(terms, refs, files):
+    for _, lines, start, end in _effective_sections(terms, refs, files):
+        for line in lines[start + 1:end]:
+            match = re.match(r'^- 自\s*(\d{4}-\d{2}-\d{2})\s*起[，,].*每月', line)
+            if match:
+                return date.fromisoformat(match[1]).isoformat()
+    return None
+
+
+def _confirmed_revision(objects, subject, clause, files):
+    """Later extraction is admissible only when every term matches the earlier original."""
+    candidate = objects.get('PROFILE', PREFIX + subject)
+    while candidate:
+        view = candidate['payload']
+        policy = view.get('policy')
+        if policy and view['applicable'] and policy['inputs'].get('effective_from') == clause['effective_from']:
+            try:
+                refs = _scope_refs(view, files)
+                _verify_fields(policy, refs)
+                _verify_effective_section(policy['inputs'], refs, files)
+            except ValueError:
+                pass
+            else:
+                return {**policy, 'source_clauses': refs}
+        candidate = (objects.get('PROFILE', PREFIX + subject, version=candidate['version'] - 1)
+                     if candidate['version'] > 1 else None)
+
+
+def version(policies, state):
+    """Identify the applicable mandates independently of balances and unrelated edits."""
+    basis = {s: {'basis': p['basis'], 'first_plan_date': p.get('first_plan_date')}
+             for s, p in policies.items()}
+    ends = {s: state.get('ended_dates', {}).get(s) for s in state['ended']}
+    dates = [p['inputs'].get('effective_from') for p in policies.values()] + list(ends.values())
+    return {'version': fingerprint(encode({'mandates': basis, 'ended': ends})),
+            'effective_from': max((d for d in dates if d), default=None),
+            'report_bases': {s: p['basis'] for s, p in policies.items()}}
+
+
+def inputs(db, release, *, at=None, plan_date=None):
+    """Applicable policies and source gaps, without requiring whole-file equality."""
+    if plan_date is not None:
+        plan_date = date.fromisoformat(plan_date).isoformat()
+    today = utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    objects = Entities(db)
+    owners = [owner for row in _owners(db) if (owner := objects.get('PROFILE', row['object_id'], as_of=at))]
+    files = _known_files(db, objects, owners, at)
     marker = db.metadata(SEED)
     if marker is None:
         try:
             old, gaps = _legacy_views(db, release, files)
         except (ValueError, OSError):
             old, gaps = {}, {'existing-policy': 'the previous confirmed policy requires source review'}
-        current = {subject: policy for subject, (policy, _) in old.items()}
+        current = {}
+        for subject, (policy, refs) in old.items():
+            try:
+                current[subject], _ = _scheduled_policy({'policy': policy}, refs, files)
+            except ValueError as error:
+                gaps[subject] = str(error)
     else:
         current, gaps = {}, dict(marker['unavailable'])
-    objects = Entities(db)
-    views = db.rows("SELECT object_id FROM entities WHERE kind='PROFILE' AND scope='PERSONAL' "
-                    'AND LEFT(object_id,%s)=%s ORDER BY object_id', (len(PREFIX), PREFIX))
-    for row in views:
-        view = objects.get('PROFILE', row['object_id'])['payload']
+    ended = []
+    capture = {}
+    from .trading_decisions import current_decision, planned_date
+    scheduled = {}
+    for owner in owners:
+        view = owner['payload']
+        policy = view.get('policy') or {}
+        if not plan_date and policy.get('kind') == 'MONTHLY' and policy.get('day_of_month'):
+            subject = view['subject']
+            scheduled[subject] = planned_date(policy, at, current_decision(db, subject, as_of=at))
+    declarations = declared_scopes(files, at, plan_date=plan_date, scheduled=scheduled)
+    monthly_refs = {}
+    for registered in owners:
+        owner = registered
+        while owner:
+            view = owner['payload']
+            terms = (view.get('policy') or {}).get('inputs', {})
+            applicable_date = (plan_date or scheduled.get(view['subject'], today)) if view['kind'] == 'MONTHLY' else today
+            if view['applicable'] and terms.get('effective_from', '') <= applicable_date:
+                break
+            if not view['applicable'] and (declarations.get(view['subject'], {}).get('ended')
+                                           or not view.get('ended_reason')):
+                break
+            owner = (objects.get('PROFILE', owner['object_id'], version=owner['version'] - 1)
+                     if owner['version'] > 1 else None)
+        if not owner:
+            continue
+        view = owner['payload']
         subject = view['subject']
         current.pop(subject, None)
         gaps.pop(subject, None)
         try:
-            _live_refs(view['refs'], files)
+            refs = _scope_refs(view, files)
+            if view['applicable']:
+                policy, refs = _scheduled_policy(view, refs, files)
+                if policy['kind'] == 'MONTHLY':
+                    monthly_refs[subject] = refs
+                if 'effective_from' not in policy['inputs']:
+                    capture[subject] = owner['version']
+                if policy == view['policy']:
+                    source = {'source': {k: owner[k] for k in ('kind', 'object_id', 'version', 'digest')}}
+                else:
+                    source = {'source_clauses': [r for r in refs if r not in view['refs']]}
+                current[subject] = {**policy, **source}
         except ValueError:
             gaps[subject] = 'the confirmed wording of this scope needs review'
+            if view['applicable']:
+                capture[subject] = owner['version']
         else:
             if view['applicable']:
-                current[subject] = view['policy']
-    known_applicability = bool(current or (marker is not None and views and not gaps))
+                continue
+            elif view.get('ended_reason') and refs:
+                ended.append(subject)
+            else:
+                gaps[subject] = 'the original confirmed basis for ending this scope needs review'
+    for subject, kind, policy, refs, reason in explicit_mandates(files, at, declarations=declarations):
+        capture.pop(subject, None)
+        gaps.pop(subject, None)
+        if reason:
+            current.pop(subject, None)
+            if subject not in ended:
+                ended.append(subject)
+        elif current.get(subject, {}).get('basis') != policy['basis']:
+            current[subject] = {**policy, 'source_clauses': refs}
+    for subject, clause in declarations.items():
+        policy = current.get(subject, {})
+        if subject in ended or (policy.get('kind') == clause['kind']
+                                and policy.get('inputs', {}).get('effective_from', '') >= clause['effective_from']):
+            continue
+        recovered = _confirmed_revision(objects, subject, clause, files)
+        if recovered:
+            current[subject] = recovered
+            monthly_refs.pop(subject, None)
+            gaps.pop(subject, None)
+            capture.pop(subject, None)
+            continue
+        owner = objects.get('PROFILE', PREFIX + subject, as_of=at)
+        capture[subject] = owner['version'] if owner else 0
+        gaps[subject] = 'capture the effective declaration in the confirmed policy document'
+    for subject, policy in list(current.items()):
+        if policy['kind'] != 'MONTHLY' or 'effective_from' not in policy['inputs']:
+            continue
+        refs = policy.get('source_clauses') if subject not in monthly_refs else monthly_refs[subject]
+        if not refs:
+            continue
+        first = _first_plan(policy['inputs'], refs, files)
+        if first and plan_date and plan_date < first:
+            del current[subject]
+            capture.pop(subject, None)
+            gaps.pop(subject, None)
+        elif first:
+            policy['first_plan_date'] = first
+    known_applicability = bool(current or (marker is not None and owners and not gaps))
     status = 'PARTIAL' if current and gaps else 'CURRENT' if known_applicability else (
         'CONFIRMED_POLICY_REQUIRES_RECHECK' if gaps else 'NO_CONFIRMED_POLICY')
-    return current, {'state': status, 'unavailable': gaps}
+    capture.update({s: 0 for s, p in current.items()
+                    if s not in capture and 'effective_from' not in p['inputs']})
+    result = {'state': status, 'unavailable': gaps, 'ended': ended,
+              'ended_dates': {s: declarations[s]['effective_from'] for s in ended if s in declarations}}
+    if capture:
+        result['capture_policy_terms'] = capture
+        result['declarations'] = {s: declarations[s] for s in capture if s in declarations}
+    return current, result

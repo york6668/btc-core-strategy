@@ -6,10 +6,124 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from datetime import datetime, timezone
 
 from native_usage import require_admission
 from node_bridge import decode_node_response, sync_facts
+
+
+def event_request(release, method, params, operation, call, run_key):
+    # The host owns public HTTP. The service records clocks, identities and market decisions.
+    service = str(release / 'service')
+    if service not in sys.path:
+        sys.path.insert(0, service)
+    from btc_node import market_events as events
+    if method == 'trading.public':
+        if len(params) != 1 and set(params) != {'options_expiry', 'previous_options'}:
+            raise ValueError('request one source at a time')
+        ready = call('trading.public', {})
+        if not ready['ok']:
+            return ready
+        if 'expectation_quote' in params:
+            request = params['expectation_quote']
+            if not isinstance(request, dict) or set(request) not in ({'market_slug', 'outcome'}, {'market_slug', 'outcome', 'as_of'}):
+                raise ValueError('expectation_quote needs the exact market_slug and outcome, with an optional historical as_of')
+            provider = 'Polymarket Gamma'
+            try:
+                source = events.receipt(request['market_slug'])
+                raw = json.loads(source['content'])
+                terms = events.terms(raw)
+                if 'as_of' in request:
+                    provider = 'Polymarket CLOB price history'
+                    quote, historical = events.historical_pricing(raw, request['outcome'], request['as_of'])
+                else:
+                    historical = None
+                    quote = events.pricing(raw, request['outcome'], source['retrieved_at'])
+            except (OSError, ValueError, KeyError) as error:
+                return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'source': provider,
+                                                'reason': str(error)}}
+            identity = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+            saved = call('trading.evidence', source, 'expectation:' + run_key + ':' + identity)
+            if not saved['ok']:
+                return saved
+            result = {**quote, 'terms': terms, 'outcome': request['outcome'], 'updated_at': source['observed_at'],
+                      'retrieved_at': source['retrieved_at'], 'evidence': saved['result']}
+            if historical:
+                identity = hashlib.sha256(json.dumps(historical, sort_keys=True).encode()).hexdigest()
+                stored = call('trading.evidence', historical, 'expectation-history:' + run_key + ':' + identity)
+                if not stored['ok']:
+                    return stored
+                result.update(terms_evidence=saved['result'], terms_retrieved_at=source['retrieved_at'],
+                              evidence=stored['result'], updated_at=historical['observed_at'], retrieved_at=historical['retrieved_at'])
+        elif 'options_expiry' in params:
+            import deribit_options
+            try:
+                result, sources = deribit_options.collect(params['options_expiry'])
+            except (OSError, ValueError, KeyError) as error:
+                return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'source': 'Deribit',
+                                                'expiry': params['options_expiry'], 'reason': str(error)}}
+            result['evidence'] = []
+            for source in sources:
+                identity = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+                saved = call('trading.evidence', source, 'option:' + run_key + ':' + identity)
+                if not saved['ok']:
+                    return saved
+                result['evidence'].append({'url': source['url'], 'source': saved['result']})
+            if 'previous_options' in params:
+                earlier = []
+                for ref in params['previous_options']:
+                    original = call('trading.source', {'digest': ref['source']['digest']})
+                    if not original['ok']:
+                        return original
+                    if ref['url'] != original['result'].get('url'):
+                        raise ValueError('the earlier reference names a different source')
+                    earlier.append(original['result'])
+                result['previous'] = {**deribit_options.compare_previous(result, earlier),
+                                      'evidence': params['previous_options']}
+        else:
+            try:
+                result = events.discover(search=params.get('event_search'), event=params.get('event_slug'))
+            except (OSError, ValueError, KeyError) as error:
+                return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'source': 'Polymarket Gamma',
+                                                'reason': str(error)}}
+        return {'ok': True, 'result': result}
+    if not operation:
+        raise ValueError('supply the original operation identity')
+    if method == 'trading.forecast':
+        if 'terms' in params:
+            raise ValueError('the host reads the published terms using market_slug')
+        market_slug = params['market_slug']
+        raw = json.loads(events.receipt(market_slug)['content'])
+        if raw.get('closed') or not raw.get('active') or not raw.get('acceptingOrders'):
+            raise ValueError('the market is not accepting a prospective comparison')
+        return call(method, {**{k: v for k, v in params.items() if k != 'market_slug'}, 'terms': events.terms(raw)}, operation)
+    if 'receipt' in params or 'official_receipt' in params:
+        raise ValueError('the host reads the original Gamma response')
+    detail = call('trading.public', {'forecast': params['forecast']})
+    if not detail['ok']:
+        return detail
+    data = detail['result']
+    if method == 'trading.forecast_quote' and data['this_run'].get('quote', {}).get('status') not in (None, 'UNAVAILABLE'):
+        return {'ok': True, 'result': data['this_run']}
+    if method == 'trading.forecast_settle' and data['settlement'] and data['settlement']['status'] in events.FINAL_SETTLEMENTS:
+        return {'ok': True, 'result': data['settlement']}
+    try:
+        source = events.receipt(data['terms']['slug'])
+    except (OSError, ValueError, KeyError) as error:
+        if method == 'trading.forecast_quote':
+            return call(method, {**params, 'failure': str(error)}, operation)
+        return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'source': 'Polymarket Gamma', 'reason': str(error)}}
+    if method == 'trading.forecast_settle' and 'evidence' not in params:
+        official_url = events.binance_close_url(data['terms'])
+        if official_url and events.utc(source['retrieved_at']) >= events.utc(data['terms']['end_at']):
+            try:
+                content, retrieved = events.get(official_url)
+            except OSError:
+                return call(method, {**params, 'receipt': source}, operation)
+            params = {**params, 'official_receipt': {'source': 'Binance BTCUSDT final 1m candle', 'url': official_url,
+                      'content': content, 'observed_at': data['terms']['end_at'], 'retrieved_at': retrieved}}
+    return call(method, {**params, 'receipt': source}, operation)
 
 
 def read_native_result(config, root, outcome):
@@ -57,6 +171,8 @@ def request(config, run_id, arguments, stdin):
     method = value['method']
     if not isinstance(method, str) or not method.startswith('trading.'):
         raise ValueError('the trading entry only accepts closed-loop operations')
+    if method in {'trading.import_web_accounts', 'trading.import_accounts'}:
+        raise ValueError('this operation uses its dedicated host entry')
     params = value.get('params', {})
     if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:
         raise ValueError('supply only the method, its parameters and the stable write identity')
@@ -67,6 +183,10 @@ def request(config, run_id, arguments, stdin):
             envelope['operation_id'] = operation
         response = subprocess.run(arguments, input=json.dumps(envelope).encode(), capture_output=True)
         return decode_node_response(response, operation)
+
+    if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
+            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry'}):
+        return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':
         if params:
@@ -79,17 +199,36 @@ def request(config, run_id, arguments, stdin):
         require_admission(config)
         import market_observation
         market = market_observation.validate_evidence(market_observation.collect())
-        prepared = call(method, {'market': market}, 'trading-open:' + key)
+        sys.path.insert(0, str(release / 'service'))
+        from btc_node import binance_prices
+        evidence = {'market': market, 'fund_histories': binance_prices.fund_histories()}
+        if config.get('public_bstocks'):
+            evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
+        prepared = call(method, evidence, 'trading-open:' + key)
         return call('trading.public', {}) if prepared['ok'] else prepared
 
+    if method == 'trading.personal' and ('condition' in params or 'followup' in params):
+        # Exact historical reads use the service's phase check and need no policy import.
+        return call(method, params)
     public_risk = method == 'trading.report' and params.get('purpose') == 'RISK' and params.get('decisions') == []
-    if method in {'trading.personal', 'trading.personal_decision', 'trading.policy', 'trading.seed_policy',
-                  'trading.report', 'trading.begin_delivery'} and not public_risk:
+    silent_review = method == 'trading.assess_feedback' and params.get('outcome') == 'SILENT'
+    if (silent_review or method in {'trading.personal', 'trading.portfolio_decision', 'trading.hedge_advice',
+                                    'trading.policy', 'trading.seed_policy', 'trading.report',
+                                    'trading.begin_delivery'}) and not public_risk:
         binding = call('trading.personal_ready', {})
         if not binding['ok'] and method != 'trading.begin_delivery':
             return binding
         if binding['ok']:
-            sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True)
+            sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
+                       policy_only=not (method == 'trading.personal' and params.get('operation_records')))
+            ordinary_personal = method == 'trading.personal' and not params.get('operation_records')
+            if (config.get('binance_account') and not binding['result'].get('account_snapshot')
+                    and (ordinary_personal or method in {'trading.portfolio_decision', 'trading.hedge_advice'} or silent_review)):
+                from binance_accounts import capture
+                capture(config, run, Path(config['docker_service']['fact_bridge_dir']), binding['result'].get('valuation_products', {}))
+                imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
+                if not imported['ok']:
+                    return imported
     if method == 'trading.personal':
         seeded = call('trading.seed_policy', {}, 'trading-policy:' + key)
         if not seeded['ok']:
