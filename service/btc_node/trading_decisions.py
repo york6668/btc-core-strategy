@@ -1628,6 +1628,24 @@ def hedge_scenarios(current_price, scenarios):
     return result
 
 
+def _flat_hedge_focus(result, judgement):
+    from .trading_report import exact_passage
+    selected = judgement['direction_comparison']['KEEP']
+    focus = result.get('report_focus')
+    if focus is None:
+        focus = {'reason': judgement['reason'], 'reassess_when': judgement['risk']}
+        reason_sources = (selected,)
+    else:
+        reason_sources = (selected, judgement['reason'])
+    if (not isinstance(focus, dict) or set(focus) != {'reason', 'reassess_when'}
+            or not any(exact_passage(source, focus['reason']) for source in reason_sources)
+            or not exact_passage(judgement['risk'], focus['reassess_when'])):
+        raise ValueError('select report_focus.reason from the adopted reason or KEEP comparison and '
+                         'report_focus.reassess_when from the principal economic risk, using complete sentences '
+                         'that explain why protection stays at zero and which economic observation would change it')
+    return dict(focus)
+
+
 def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at):
     choice = judgement['decision']
     view = policy.get('account_view', {})
@@ -1711,6 +1729,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         if can_cover:
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         judgement['reason'] = _text(result.get('reason'), 'why this hedge direction fits now and what would change it')
+        if observed and absent and choice == 'KEEP':
+            judgement['report_focus'] = _flat_hedge_focus(result, judgement)
     entry = policy.get('entry_reference')
     applied_policy['analysis_mode'] = PRICE_BASELINE_DIRECTIONAL if entry else CONTRACT_DIRECTIONAL
     if original:

@@ -126,6 +126,15 @@ def sentences(source):
     return [unit for unit in units if any(c.isalnum() for c in _REFERENCES.sub('', unit))]
 
 
+def exact_passage(source, quote):
+    """Identify one unambiguous passage, including its original sentence boundaries."""
+    if not isinstance(quote, str) or not quote.strip():
+        return False
+    spans = list(_sentence_spans(source))
+    ends = {end for _, end in spans}
+    return sum(source.startswith(quote, start) and start + len(quote) in ends for start, _ in spans) == 1
+
+
 def fully_allocated_budget(terms):
     balances = terms.get('cash')
     return bool(balances and all(isinstance(row, dict) and row and
@@ -331,9 +340,7 @@ def present(document, presentation):
         quote = lead['quote']
         if not isinstance(quote, str) or not any(c.isalnum() for c in _REFERENCES.sub('', quote)):
             raise ValueError('select a substantive lead from the adopted item')
-        spans = list(_sentence_spans(source))
-        ends = {end for _, end in spans}
-        if sum(source.startswith(quote, start) and start + len(quote) in ends for start, _ in spans) != 1:
+        if not exact_passage(source, quote):
             raise Conflict('select unambiguous complete sentences from the adopted item')
     return {**document, 'presentation': presentation}
 

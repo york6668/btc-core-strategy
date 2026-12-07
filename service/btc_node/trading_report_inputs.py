@@ -178,10 +178,19 @@ def position_explanation(record, previous, edit=None, *, material_quotes=()):
     selected = choice.get('direction_comparison', {}).get('KEEP')
     reassess = choice.get('unit_assessment', {}).get('reassess_when')
     if payload['policy'].get('position_status') == 'ABSENT' and choice.get('decision') == 'KEEP' and selected and reassess:
-        from .trading_report import sentences
+        from .trading_report import exact_passage, sentences
+        focus = choice.get('report_focus')
+        if focus:
+            selected, reassess = focus['reason'], focus['reassess_when']
+        else:
+            # Earlier decisions may already isolate the investment trigger in their signed risk.
+            if exact_passage(reassess, choice.get('risk')):
+                reassess = choice['risk']
+            if exact_passage(selected, reason):
+                selected = reason
         parts = list(dict.fromkeys((selected, reassess)))
         sources = [reason, choice.get('risk', ''), choice.get('opportunity_cost', ''),
-                   *choice['direction_comparison'].values()]
+                   choice['unit_assessment']['reassess_when'], *choice['direction_comparison'].values()]
         for quote in material_quotes:
             if any(quote in part for part in parts):
                 continue
@@ -341,7 +350,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             'display_reason': position_explanation(hedge, previous_position)['reason'],
             'account': payload.get('account_basis'), 'previous_display': previous_position,
             **_fields(payload['policy'], ('position_status', 'position_confirmation', 'entry_reference')),
-            **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison',
+            **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison', 'report_focus',
                                'unit_assessment', 'cover_timing', 'value_zone', 'valid_until'))}
     if portfolio is None or portfolio['payload']['market'] != public['decision']:
         allocation['status'] = 'NEEDS_ADOPTION'
