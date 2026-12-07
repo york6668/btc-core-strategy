@@ -347,8 +347,15 @@ _ABOVE_CASH = {'高于', '优于', '超过', '胜过', '正', '+', '多', '更�
 def check_cash_claim(text, review, *, joint=False):
     """Compare stated present-tense rankings with the signed, same-horizon calculation."""
     order = review.get('cash_order') or cash_order(review['scenarios'])
+    sentence_end = r'[。；;！!？?\n]'
+    prospective_recheck = r'(?:时|才|之后|以后|方可)\s*(?:再)?(?:重比|重评|复评|复核|重新比较|重新评估)'
+    registered_rechecks = {
+        sentence.strip()
+        for sentence in re.split(sentence_end, review.get('reconsider_when') or '')
+        if re.search(prospective_recheck, sentence)
+    }
     whole_basket = False
-    for sentence in re.split(r'[。；;！!？?\n]', text or ''):
+    for sentence in re.split(sentence_end, text or ''):
         if joint:
             if re.search(r'整组|补仓|补\s*\d', sentence):
                 whole_basket = True
@@ -356,6 +363,8 @@ def check_cash_claim(text, review, *, joint=False):
                 whole_basket = False
             if not whole_basket:
                 continue
+        if sentence.strip() in registered_rechecks:
+            continue
         # A prospective trigger is not a claim about the current return.
         present = re.split(r'若|如果|一旦|除非|直到|只有|待到|\bif\b|\bwhen\b', sentence, maxsplit=1, flags=re.I)[0]
         for clause in re.split(r'[,，](?!\d{3}\b)', present):
