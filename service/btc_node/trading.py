@@ -406,9 +406,9 @@ def run_policies(db, run, release, *, account_ref=None):
     return policies(db, release, at=run['known_at'], account_ref=account_ref, policy_cutoff=cutoff)
 
 
-def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None):
+def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None, effective_date=None):
     cutoff = policy_cutoff or at
-    scope, status = trading_policy.inputs(db, release, at=cutoff, plan_date=plan_date)
+    scope, status = trading_policy.inputs(db, release, at=cutoff, plan_date=plan_date, effective_date=effective_date)
     status['policy_version'] = trading_policy.version(scope, status)
     status['policy_version']['research_cutoff'] = cutoff
     for subject, policy in scope.items():

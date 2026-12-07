@@ -28,6 +28,7 @@ FIELDS = {
     'POSITION': {'position', 'baseline', 'purpose', 'constraints'},
     'TOPUP': {'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
 }
+DECLARATION = re.compile(r'^## (\d{4}-\d{2}-\d{2}) (END )?(MONTHLY|POSITION|OPPORTUNITY|TOPUP) ([a-z0-9][a-z0-9-]*)$', re.MULTILINE)
 NUM = r'(?:[0-9]+(?:,[0-9]{3})*)(?:\.[0-9]+)?'
 OPENING_PRICE = re.compile(
     r'(?:[-*]\s*)?(?:用户告知\s*)?[「“"]?\s*(?:空单\s*)?'
@@ -343,9 +344,6 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         inputs = policy['inputs']
         if 'effective_from' not in inputs:
             raise ValueError('bind effective_from, purpose and constraints to the current confirmed clauses')
-        zone = ZoneInfo(inputs.get('calendar', 'UTC'))
-        if inputs['effective_from'] > utc(run['known_at']).astimezone(zone).date().isoformat():
-            raise ValueError('a future policy cannot replace the current mandate')
     if active and kind == 'MONTHLY' and 'day_of_month' not in policy:
         raise ValueError('include the confirmed day_of_month for this monthly policy')
     files = _files(db)
@@ -356,7 +354,8 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         declared, refs = _declared_basket_purpose(policy, refs, files)
         if declared['inputs']['purpose'] != policy['inputs']['purpose']:
             raise Conflict('use the declared capital purpose from the effective basket mandate: ' + declared['inputs']['purpose'])
-        declared_scope = declared_scopes(files, run['known_at']).get(subject)
+        day = utc(run['known_at']).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+        declared_scope = declared_scopes(files, run['known_at'], effective_date=max(day, inputs['effective_from'])).get(subject)
         if declared_scope:
             if declared_scope.get('ended'):
                 raise Conflict('this mandate ended in the effective policy')
@@ -581,9 +580,22 @@ def _owners(db):
                    'AND LEFT(object_id,%s)=%s ORDER BY object_id', (len(PREFIX), PREFIX))
 
 
+def _end_date(owner):
+    view = owner['payload']
+    pattern = r'^## (\d{4}-\d{2}-\d{2}) END ' + re.escape(view['kind'] + ' ' + view['subject']) + r'$'
+    for ref in view['refs']:
+        match = re.search(pattern, ref['quote'], flags=re.MULTILINE)
+        if match:
+            return match[1]
+    # Legacy unlabelled retirements took effect when the user decision was recorded.
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(owner['known_ms'] / 1000, timezone.utc).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+
+
 def confirmed_scope_end(db, subject):
     owner = Entities(db).get('PROFILE', PREFIX + subject)
-    if not owner or owner['payload'].get('applicable') is not False or not owner['payload'].get('ended_reason'):
+    if (not owner or owner['payload'].get('applicable') is not False or not owner['payload'].get('ended_reason')
+            or _end_date(owner) > utc().astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()):
         return None
     try:
         refs = _scope_refs(owner['payload'], _files(db))
@@ -592,12 +604,12 @@ def confirmed_scope_end(db, subject):
     return owner if refs else None
 
 
-def declared_scopes(files, at, *, plan_date=None, scheduled=None):
+def declared_scopes(files, at, *, plan_date=None, scheduled=None, effective_date=None):
     """Explicit subject headings in the private policy extend or revise its active scope."""
     result = {}
-    today = utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    today = effective_date or utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
     for index, line in enumerate(files.get(NAMES[0], b'').decode().splitlines(), 1):
-        match = re.fullmatch(r'## (\d{4}-\d{2}-\d{2}) (END )?(MONTHLY|POSITION|OPPORTUNITY|TOPUP) ([a-z0-9][a-z0-9-]*)', line)
+        match = DECLARATION.fullmatch(line)
         if match:
             start, end, kind, subject = match.groups()
             day = (plan_date or (scheduled or {}).get(subject, today)) if kind == 'MONTHLY' else today
@@ -676,11 +688,12 @@ def version(policies, state):
             'report_bases': {s: p['basis'] for s, p in policies.items()}}
 
 
-def inputs(db, release, *, at=None, plan_date=None):
+def inputs(db, release, *, at=None, plan_date=None, effective_date=None):
     """Applicable policies and source gaps, without requiring whole-file equality."""
     if plan_date is not None:
         plan_date = date.fromisoformat(plan_date).isoformat()
-    today = utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    today = (date.fromisoformat(effective_date).isoformat() if effective_date else
+             utc(at).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat())
     objects = Entities(db)
     owners = [owner for row in _owners(db) if (owner := objects.get('PROFILE', row['object_id'], as_of=at))]
     files = _known_files(db, objects, owners, at)
@@ -699,6 +712,7 @@ def inputs(db, release, *, at=None, plan_date=None):
     else:
         current, gaps = {}, dict(marker['unavailable'])
     ended = []
+    end_dates = {}
     capture = {}
     from .trading_decisions import current_decision, planned_date
     scheduled = {}
@@ -708,7 +722,7 @@ def inputs(db, release, *, at=None, plan_date=None):
         if not plan_date and policy.get('kind') == 'MONTHLY' and policy.get('day_of_month'):
             subject = view['subject']
             scheduled[subject] = planned_date(policy, at, current_decision(db, subject, as_of=at))
-    declarations = declared_scopes(files, at, plan_date=plan_date, scheduled=scheduled)
+    declarations = declared_scopes(files, at, plan_date=plan_date, scheduled=scheduled, effective_date=today)
     monthly_refs = {}
     for registered in owners:
         owner = registered
@@ -718,8 +732,7 @@ def inputs(db, release, *, at=None, plan_date=None):
             applicable_date = (plan_date or scheduled.get(view['subject'], today)) if view['kind'] == 'MONTHLY' else today
             if view['applicable'] and terms.get('effective_from', '') <= applicable_date:
                 break
-            if not view['applicable'] and (declarations.get(view['subject'], {}).get('ended')
-                                           or not view.get('ended_reason')):
+            if not view['applicable'] and _end_date(owner) <= applicable_date:
                 break
             owner = (objects.get('PROFILE', owner['object_id'], version=owner['version'] - 1)
                      if owner['version'] > 1 else None)
@@ -751,6 +764,7 @@ def inputs(db, release, *, at=None, plan_date=None):
                 continue
             elif view.get('ended_reason') and refs:
                 ended.append(subject)
+                end_dates[subject] = _end_date(owner)
             else:
                 gaps[subject] = 'the original confirmed basis for ending this scope needs review'
     for subject, kind, policy, refs, reason in explicit_mandates(files, at, declarations=declarations):
@@ -758,12 +772,20 @@ def inputs(db, release, *, at=None, plan_date=None):
         gaps.pop(subject, None)
         if reason:
             current.pop(subject, None)
+            end_dates[subject] = declarations[subject]['effective_from']
             if subject not in ended:
                 ended.append(subject)
-        elif current.get(subject, {}).get('basis') != policy['basis']:
-            current[subject] = {**policy, 'source_clauses': refs}
+        else:
+            if subject in ended:
+                ended.remove(subject)
+                end_dates.pop(subject, None)
+            if current.get(subject, {}).get('basis') != policy['basis']:
+                current[subject] = {**policy, 'source_clauses': refs}
     for subject, clause in declarations.items():
         policy = current.get(subject, {})
+        if subject in ended and not clause.get('ended') and clause['effective_from'] > end_dates[subject]:
+            ended.remove(subject)
+            end_dates.pop(subject)
         if subject in ended or (policy.get('kind') == clause['kind']
                                 and policy.get('inputs', {}).get('effective_from', '') >= clause['effective_from']):
             continue
@@ -795,8 +817,7 @@ def inputs(db, release, *, at=None, plan_date=None):
         'CONFIRMED_POLICY_REQUIRES_RECHECK' if gaps else 'NO_CONFIRMED_POLICY')
     capture.update({s: 0 for s, p in current.items()
                     if s not in capture and 'effective_from' not in p['inputs']})
-    result = {'state': status, 'unavailable': gaps, 'ended': ended,
-              'ended_dates': {s: declarations[s]['effective_from'] for s in ended if s in declarations}}
+    result = {'state': status, 'unavailable': gaps, 'ended': ended, 'ended_dates': end_dates}
     if capture:
         result['capture_policy_terms'] = capture
         result['declarations'] = {s: declarations[s] for s in capture if s in declarations}

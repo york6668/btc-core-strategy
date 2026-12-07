@@ -33,21 +33,44 @@ def policy_snapshot(at=None, plan_date=None):
         name = trading_policy.NAMES[0]
         files = trading_policy._files(db)
         release = (Path(settings['release_root']).parent / 'current').resolve(strict=True)
-        policies, state = trading_policy.inputs(db, release, at=at, plan_date=plan_date)
-        report_policies, report_state = trading.policies(db, release, at=at, plan_date=plan_date)
+        def edition(target, effective=None):
+            policies, state = trading_policy.inputs(db, release, at=at, plan_date=target, effective_date=effective)
+            report_policies, report_state = trading.policies(db, release, at=at, plan_date=target, effective_date=effective)
+            binding = report_state['policy_version']
+            scopes = {}
+            for subject, policy in sorted(report_policies.items()):
+                original = policies[subject]
+                terms = {k: v for k, v in original['inputs'].items() if k in PUBLIC_TERMS}
+                scopes[subject] = {'kind': policy['kind'], 'basis': original['basis'], 'terms': terms,
+                                   'report_basis': policy['basis'], 'first_plan_date': policy.get('first_plan_date')}
+            return {'source_file': name, 'source_sha256': digest(files[name]), 'version': binding['version'],
+                    'effective_from': binding['effective_from'], 'cutoff': at, 'plan_date': target,
+                    'state': report_state['state'], 'unavailable': report_state['unavailable'],
+                    'scopes': scopes, 'ended': sorted(state['ended']), 'ended_dates': state['ended_dates']}
+
+        result = edition(plan_date)
+        if at is None and plan_date is None:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            today = datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+            # The immutable file must carry already-confirmed changes even if nobody
+            # confirms another policy on the day they become applicable.
+            dates = {m[1] for m in trading_policy.DECLARATION.finditer(files[name].decode()) if m[1] > today}
+            objects = trading_policy.Entities(db)
+            for row in trading_policy._owners(db):
+                owner = objects.get('PROFILE', row['object_id'])
+                view = owner['payload']
+                day = ((view.get('policy') or {}).get('inputs', {}).get('effective_from')
+                       if view['applicable'] else trading_policy._end_date(owner))
+                if day and day > today:
+                    dates.add(day)
+            if dates:
+                current = edition(today, today)
+                periods = [(today, current)] + [(day, edition(day, day)) for day in sorted(dates)]
+                result['dated_versions'] = [{'from': day, 'policy': policy} for day, policy in periods]
         if trading_policy._files(db).get(name) != files[name]:
             raise ValueError('policy source changed during the read')
-        binding = report_state['policy_version']
-        scopes = {}
-        for subject, policy in sorted(report_policies.items()):
-            original = policies[subject]
-            terms = {k: v for k, v in original['inputs'].items() if k in PUBLIC_TERMS}
-            scopes[subject] = {'kind': policy['kind'], 'basis': original['basis'], 'terms': terms,
-                               'report_basis': policy['basis'], 'first_plan_date': policy.get('first_plan_date')}
-        return {'source_file': name, 'source_sha256': digest(files[name]), 'version': binding['version'],
-                'effective_from': binding['effective_from'], 'cutoff': at, 'plan_date': plan_date,
-                'state': report_state['state'], 'unavailable': report_state['unavailable'],
-                'scopes': scopes, 'ended': sorted(state['ended']), 'ended_dates': state['ended_dates']}
+        return result
     finally:
         db.connection.rollback()
         db.close()
@@ -123,6 +146,15 @@ def public_markdown(snapshot):
         lines.extend(['', '## 已终止条款'])
         for s in snapshot['ended']:
             lines.extend(['', name(s) + '自 ' + snapshot['ended_dates'][s] + ' 起终止。'])
+    for interval in snapshot.get('dated_versions', []):
+        policy = interval['policy']
+        day = interval['from']
+        heading = '## 自 ' + day + ' 起适用的已确认条款'
+        if policy['version'] == snapshot['version']:
+            lines.extend(['', heading, '', '适用上列版本 ' + policy['version'][:12] + '。'])
+        else:
+            body = public_markdown(policy).split('\n', 2)[-1]
+            lines.extend(['', heading, '', body.replace('\n## ', '\n### ')])
     return '\n'.join(lines)
 
 
