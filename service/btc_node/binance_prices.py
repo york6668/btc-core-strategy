@@ -122,7 +122,8 @@ def equity_book(asset):
         return stamp(t.replace(tzinfo=ZoneInfo('America/New_York')))
 
     opens, closes = session('marketOpeningTime'), session('marketClosingTime')
-    if data['mrktStatus'].lower() != 'open' or not utc(opens) <= utc() < utc(closes):
+    regular = data['mrktStatus'].casefold() in ('open', 'u.s. trading session')
+    if not regular or not utc(opens) <= utc() < utc(closes):
         raise ValueError('US regular market is closed; keep its last price for valuation only')
     route = 'nbstream.binance.com/equity/stream?streams=' + asset + '@quote'
     start = stamp()
