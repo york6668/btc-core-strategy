@@ -627,7 +627,14 @@ def _known_files(db, objects, owners, at):
             for name, digest in zip(names, blobs):
                 if owner['known_ms'] >= sources.get(name, (-1, None))[0]:
                     sources[name] = (owner['known_ms'], digest)
-    return {name: db.blobs.get(digest) for name, (_, digest) in sources.items()}
+    files = {}
+    for name, (_, digest) in sources.items():
+        try:
+            files[name] = db.blobs.get(digest)
+        except (FileNotFoundError, Conflict):
+            # The reference checks below retain the gap for the affected subjects.
+            continue
+    return files
 
 
 def _first_plan(terms, refs, files):

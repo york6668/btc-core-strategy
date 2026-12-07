@@ -69,7 +69,9 @@ def read_node(config_path, at=None, plan_date=None):
     original = Path(config['project_dir']) / snapshot['source_file']
     if digest(original.read_bytes()) != snapshot['source_sha256']:
         raise ValueError('the confirmed source and the running service differ; refresh the policy bridge')
-    return {'page_url': config['policy_publication']['page_url'], **snapshot}
+    destination = config['policy_publication']
+    return {**{key: destination[key] for key in ('page_url', 'repository', 'branch', 'path') if key in destination},
+            **snapshot}
 
 
 def public_markdown(snapshot):

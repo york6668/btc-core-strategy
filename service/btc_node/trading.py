@@ -401,9 +401,16 @@ def reconcile_monthly_cash(funds, commitments):
     return pending
 
 
-def policies(db, release, *, account_ref=None, at=None, plan_date=None):
-    scope, status = trading_policy.inputs(db, release, at=at, plan_date=plan_date)
+def run_policies(db, run, release, *, account_ref=None):
+    cutoff = material(db, run)['public_known_at']
+    return policies(db, release, at=run['known_at'], account_ref=account_ref, policy_cutoff=cutoff)
+
+
+def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None):
+    cutoff = policy_cutoff or at
+    scope, status = trading_policy.inputs(db, release, at=cutoff, plan_date=plan_date)
     status['policy_version'] = trading_policy.version(scope, status)
+    status['policy_version']['research_cutoff'] = cutoff
     for subject, policy in scope.items():
         if policy['kind'] != 'POSITION':
             continue
@@ -513,7 +520,7 @@ def hedge_context(db, run, scope, status, market, inputs=None):
 
 
 def report_hedge(db, run, release, market):
-    scope, status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    scope, status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
     context = hedge_context(db, run, scope, status, market)
     if context.get('review', {}).get('status') not in {'CURRENT', 'UNRESOLVED'}:
         return None
@@ -526,7 +533,7 @@ def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal)
     if proposal['subject'] != subject:
         raise ValueError('hedge advice addresses only the main-account BTCUSDT hedge')
     market = frozen_market(db, run)
-    scope, _ = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
     if subject not in scope:
         raise Conflict('capture the confirmed hedge mandate before assessing it')
     proposal.setdefault('notification', {'reason': '本轮实际币安现货所需的保护方向有更新。'})
@@ -560,7 +567,7 @@ def personal_context(db, run, release):
     from . import trading_decisions as decisions
     market = frozen_market(db, run)
     account_ref = trading_accounts.run_reference(db, run)
-    scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref)
+    scope, status = run_policies(db, run, release, account_ref=account_ref)
     inputs = decisions.market_inputs(db, market, at=run['known_at'])
     hedge = hedge_context(db, run, scope, status, market, inputs)
     scope, status = allocation_scope(scope, status)
@@ -774,7 +781,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         raise Conflict('the portfolio must use the exact frozen market that was assessed')
     trading_policy.persist_monthly_terms(db, run)
     account_ref = trading_accounts.run_reference(db, run)
-    scope, policy_status = policies(db, release, at=run['known_at'], account_ref=account_ref)
+    scope, policy_status = run_policies(db, run, release, account_ref=account_ref)
     scope, policy_status = allocation_scope(scope, policy_status)
     previous = trading_portfolio.current(db)
     if expected_version != (previous['version'] if previous else 0):
@@ -1116,7 +1123,7 @@ def invoke(db, method, params):
                 raise ValueError('request the basket comparison on its own')
             from . import trading_topup
             market = frozen_market(db, run)
-            scope, _ = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+            scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
             subject = 'basket-topup'
             if subject not in scope:
                 raise Conflict('the whole-basket policy must be active for a size comparison')
@@ -1135,7 +1142,7 @@ def invoke(db, method, params):
             return trading_portfolio.followup(db, params['followup'], as_of=run['known_at'])
         if params.get('hedge_only'):
             market = frozen_market(db, run)
-            scope, status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+            scope, status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
             inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
             return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs}
         return personal_context(db, run, release)
@@ -1304,7 +1311,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
 
 def validate_report_decisions(db, run, release, refs, *, complete=False, whole_layout=False, frozen_display=False):
     market = frozen_market(db, run)
-    applicable, status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run, require=not frozen_display))
+    applicable, status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run, require=not frozen_display))
     required, allocation_status = allocation_scope(applicable, status)
     if complete and allocation_status['state'] != 'CURRENT':
         raise Conflict('recheck the confirmed policies before issuing a complete personal report')
@@ -2041,7 +2048,7 @@ def _require_current_feedback_review(db, run, release, market):
     due = _unchecked_due_condition(decisions.decision_state(db, market, at=run['known_at']))
     if due:
         raise Conflict('check the due market condition before choosing silence: ' + due)
-    scope, scope_status = policies(db, release, at=run['known_at'], account_ref=trading_accounts.run_reference(db, run))
+    scope, scope_status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
     hedge = hedge_context(db, run, scope, scope_status, market)
     if hedge.get('policy'):
         reviewed = hedge['review']
