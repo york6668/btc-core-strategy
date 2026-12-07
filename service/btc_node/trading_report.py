@@ -421,10 +421,17 @@ def render(document):
     joint = document.get('portfolio_conclusion') or {}
     joint_leads = not document['limited'] and joint.get('placement') == 'lead'
     changes = document.get('change_leads', [])
+    summary = document.get('change_summary')
+    if summary:
+        parts.append('**本轮变化**　' + summary)
     featured = {}
     for change in changes:
         name, item = change['path'].split('.', 1)
-        parts.append('**本轮变化**　' + (_item_label(name, item) if name == 'market' else '') + change['quote'])
+        if summary:
+            if change['quote'] not in summary or item == POSITION_SUBJECT:
+                continue
+        else:
+            parts.append('**本轮变化**　' + (_item_label(name, item) if name == 'market' else '') + change['quote'])
         featured.setdefault(change['path'], []).append(change['quote'])
     if joint_leads:
         parts.append('**本轮安排**　' + portfolio_lead(joint))

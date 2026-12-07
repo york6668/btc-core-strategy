@@ -99,7 +99,9 @@ def previous_display(base):
         display['portfolio_conclusion'] = portfolio_lead(base['portfolio_conclusion'])
     if base.get('arrangement_lead'):
         display['arrangement_lead'] = base['arrangement_lead']
-    if base.get('change_leads'):
+    if base.get('change_summary'):
+        display['change_summary'] = base['change_summary']
+    elif base.get('change_leads'):
         display['change_leads'] = base['change_leads']
     if base.get('execution_updates'):
         display['execution_updates'] = base['execution_updates']
@@ -159,7 +161,7 @@ def prior_position(db, destination, position, at):
     return view
 
 
-def position_explanation(record, previous, edit=None):
+def position_explanation(record, previous, edit=None, *, material_quotes=()):
     """Report the selected price judgement; compare directions only against an actual display."""
     from .trading_delivery import position_action, position_transition
     ref = binding(record)
@@ -171,7 +173,26 @@ def position_explanation(record, previous, edit=None):
         if edit['decision'] != ref or edit['previous_report_id'] != previous_id:
             raise Conflict('review the current position decision and its last confirmed display')
     payload = record['payload']
-    summary = {'decision': ref, 'market': payload['market'], 'reason': position_choice(payload['result'])['reason']}
+    choice = position_choice(payload['result'])
+    reason = choice['reason']
+    selected = choice.get('direction_comparison', {}).get('KEEP')
+    reassess = choice.get('unit_assessment', {}).get('reassess_when')
+    if payload['policy'].get('position_status') == 'ABSENT' and choice.get('decision') == 'KEEP' and selected and reassess:
+        from .trading_report import sentences
+        parts = list(dict.fromkeys((selected, reassess)))
+        sources = [reason, choice.get('risk', ''), choice.get('opportunity_cost', ''),
+                   *choice['direction_comparison'].values()]
+        for quote in material_quotes:
+            if any(quote in part for part in parts):
+                continue
+            for source in sources:
+                if quote in source:
+                    # Preserve the author's context when the changed economics determine the decision.
+                    passage = next((sentence for sentence in sentences(source) if quote in sentence), source)
+                    parts.append(passage)
+                    break
+        reason = ' '.join(parts)
+    summary = {'decision': ref, 'market': payload['market'], 'reason': reason}
     change = position_transition(record, previous)
     if change:
         summary.update(transition=change, previous_report_id=previous_id)
@@ -209,10 +230,12 @@ def add_spot_decision(portfolio, public_sections, order, terms, allocation):
     allocation['spot'] = (action + ' ' + reason).rstrip()
 
 
-def intraday_presentation(db, document, base, notices, market, other_subjects):
+def intraday_presentation(db, document, base, notices, market, other_subjects, *, reason=None):
     """Carry the actual displayed choices forward and feature the decisions affected by this update."""
     from .trading_report import intraday_leads, lead_excerpts, sentences
     document['change_leads'] = intraday_leads(document, notices)
+    if reason and any(n['change']['impact'] != 'PLAN_READY' for n in notices):
+        document['change_summary'] = reason
     affected = {n['change']['path'] for n in notices}
     pending = set(document['pending_review']) | {'allocation.' + subject for subject in other_subjects}
     modules = document['modules']
@@ -228,6 +251,9 @@ def intraday_presentation(db, document, base, notices, market, other_subjects):
     for lead in leads:
         path = lead['path']
         subject = path.removeprefix('allocation.')
+        if document.get('change_summary'):
+            # The reviewed change leads this edition. Each supporting judgement stays with its decision.
+            continue
         if (path not in affected | pending and subject in steady_monthly and
                 sentences(modules['allocation'][subject])[:1] == [lead['quote']]):
             continue
@@ -312,6 +338,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         choice = payload['result']
         inputs['hedge_advice'] = {
             'source': binding(hedge), 'market': payload['market'], 'direction': position_line,
+            'display_reason': position_explanation(hedge, previous_position)['reason'],
             'account': payload.get('account_basis'), 'previous_display': previous_position,
             **_fields(payload['policy'], ('position_status', 'position_confirmation', 'entry_reference')),
             **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison',

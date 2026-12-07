@@ -1498,7 +1498,7 @@ def report_judgement_times(market, records, portfolio):
     return times
 
 
-def compose_report(db, run, release, target, refs, support, complete, params, *, purpose):
+def compose_report(db, run, release, target, refs, support, complete, params, *, purpose, position_quotes=()):
     from . import trading_delivery as delivery, trading_risk_seed
     base = delivery.report_base(db, target)
     if params.pop('base_report_id') != (base['report_id'] if base else None):
@@ -1595,7 +1595,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
             if position_edit is not None or delivery.position_action(position) != 'NO_POSITION':
                 from .trading_report_inputs import position_explanation, prior_position
                 previous = prior_position(db, target, position, run['known_at'])
-                explanation = position_explanation(position, previous, position_edit)
+                explanation = position_explanation(position, previous, position_edit, material_quotes=position_quotes)
             line = delivery.explained_position(position, explanation)
             marked = (base or {}).get('pending_review', {}).get('allocation.' + trading_policy.POSITION_SUBJECT)
             position_reviewed = bool(marked and position['known_ms'] > millis(marked))
@@ -1882,13 +1882,32 @@ def feedback(db, run, release, action, params):
             params['changes'] = {'risks': {'conditions': risk_text}}
             first = next(paragraph.strip() for paragraph in risk_text.split('\n\n') if paragraph.strip())
             presentation = {'lead': {'path': 'risk_updates.' + event, 'quote': first}}
+        obligations = set(params.pop('obligation_ids', []))
+        open_notices = {}
+        changed_notices = []
+        daily_update = False
+        if purpose == 'UPDATE':
+            status = delivery.context(db, destination=target, at=run['known_at'])
+            daily_update = complete and status['daily_due']
+            open_notices = {item['obligation_id']: item for item in status['obligations']}
+            if obligations - open_notices.keys():
+                raise Conflict('use the outstanding feedback for this destination')
+            if not obligations and event:
+                obligations.update(key for key, item in open_notices.items() if event == item['trigger_ref'])
+            changed_notices = [open_notices[key] for key in sorted(obligations) if open_notices[key].get('change')]
+        changes_to_show = [item['change'] for item in changed_notices]
+        if change:
+            changes_to_show.append(change)
+        position_quotes = [item['after'] for item in changes_to_show
+                           if isinstance(item, dict) and item.get('path') == 'allocation.' + trading_policy.POSITION_SUBJECT
+                           and isinstance(item.get('after'), str) and item['after'].strip()]
         expected_copy = params.pop('public_copy_id', None)
         if support and expected_copy is not None:
             raise ValueError('the public event uses its own evidence and edition')
         recovery = dict(params) if support else None
         try:
             body, document, position_line, base = compose_report(db, run, release, target, refs, support, complete,
-                                                                 params, purpose=purpose)
+                                                                 params, purpose=purpose, position_quotes=position_quotes)
         except (trading_risk_seed.SeedPending, trading_public_report.LegacyReviewRequired) as gap:
             if support is None:
                 raise
@@ -1912,19 +1931,8 @@ def feedback(db, run, release, action, params):
             document = trading_report.present(document, presentation)
         if presentation is not None or displayed_correction or document.get('decision_display'):
             body = trading_report.render(document)
-        obligations = set(params.pop('obligation_ids', []))
-        daily_update = False
         direct_notice = None
-        open_notices = {}
         if purpose == 'UPDATE':
-            status = delivery.context(db, destination=target, at=run['known_at'])
-            daily_update = complete and status['daily_due']
-            open_notices = {item['obligation_id']: item for item in status['obligations']}
-            if obligations - open_notices.keys():
-                raise Conflict('use the outstanding feedback for this destination')
-            if not obligations:
-                # Existing callers may already name the original source with event_ref.
-                obligations.update(key for key, item in open_notices.items() if event and event == item['trigger_ref'])
             if change is not None and not obligations:
                 source = next((ref for ref in refs if ref['digest'] == event and
                                (ref['object_id'] != trading_portfolio.OBJECT_ID or change.get('path') == 'allocation.spot')), None)
@@ -1939,14 +1947,19 @@ def feedback(db, run, release, action, params):
             if not obligations and direct_notice is None and not daily_update:
                 raise Conflict('no material feedback is due; an ordinary update needs the changed judgement '
                                'or the original verified plan execution obligation')
-            changed_notices = [open_notices[key] for key in sorted(obligations) if open_notices[key].get('change')]
             if direct_notice:
                 notice_id = delivery._obligation_id({**direct_notice, 'kind': purpose, 'destination': target})
                 changed_notices.append({**direct_notice, 'obligation_id': notice_id})
             if base and not daily_update and changed_notices:
                 from .trading_report_inputs import intraday_presentation
                 other_subjects = {open_notices[k]['subject'] for k in obligations if k in open_notices and not open_notices[k].get('change')}
-                intraday_presentation(db, document, base, changed_notices, frozen_market(db, run), other_subjects)
+                earlier = material(db, run).get('feedback_assessment') or {}
+                summary = plain(params['reason'], 'what changed and why it affects this arrangement')
+                if (earlier.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in earlier
+                        and not earlier.get('correction_of') and earlier.get('reason_source') != 'ALLOCATION_COMPARISON'):
+                    summary = earlier['reason']
+                intraday_presentation(db, document, base, changed_notices, frozen_market(db, run), other_subjects,
+                                      reason=summary)
                 body = trading_report.render(document)
             for notice in changed_notices:
                 if notice['change']['impact'] == 'PLAN_READY':
@@ -2101,6 +2114,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence):
         raise ValueError('record the real feedback determination')
     refs = public_evidence(db, evidence, required=outcome != 'EVIDENCE_LIMITED')
     correction = None
+    derived_reason = False
     if outcome != 'EVIDENCE_LIMITED' and snapshot.get('market_binding'):
         target = destination(db)
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
@@ -2109,6 +2123,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence):
         if outcomes:
             if outcome != 'REPORT_REQUIRED':
                 reason = ' '.join(dict.fromkeys(item['change']['after'] for item in outcomes))
+                derived_reason = True
             for item in outcomes:
                 ref = item['member']
                 member = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
@@ -2129,5 +2144,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence):
               'decided_at': run['known_at'], 'recorded_by': 'ASSESS_FEEDBACK'}
     if correction:
         result.update(correction_of=correction['report_id'], obligation_id=obligation['obligation_id'])
+    elif derived_reason:
+        result['reason_source'] = 'ALLOCATION_COMPARISON'
     db.metadata(material_key(run['ref']), {**snapshot, 'feedback_assessment': result}, write=True)
     return result
