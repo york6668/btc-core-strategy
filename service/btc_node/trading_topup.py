@@ -344,6 +344,17 @@ _CASH_CLAIMS = [
 _ABOVE_CASH = {'高于', '优于', '超过', '胜过', '正', '+', '多', '更高', '更好', '划算', '更划算', '合算', '更合算', '更有利', 'outperform', 'outperforms'}
 
 
+def _current_cash_clauses(sentence, registered_rechecks):
+    # An explicit return to the present starts a new assertion after a conditional.
+    statements = re.split(r'[,，](?=\s*(?:但|不过|然而)?(?:目前|当前|现在|本轮实际))', sentence)
+    for statement in statements:
+        if statement.strip() in registered_rechecks:
+            continue
+        current = re.split(r'若|如果|一旦|除非|直到|只有|待到|\bif\b|\bwhen\b', statement, maxsplit=1, flags=re.I)[0]
+        # Coordinated prerequisites share their closing 时/才 even across a comma.
+        yield from re.split(r'[,，](?!\d{3}\b)(?!\s*(?:且|并且|而且))', current)
+
+
 def check_cash_claim(text, review, *, joint=False):
     """Compare stated present-tense rankings with the signed, same-horizon calculation."""
     order = review.get('cash_order') or cash_order(review['scenarios'])
@@ -363,17 +374,13 @@ def check_cash_claim(text, review, *, joint=False):
                 whole_basket = False
             if not whole_basket:
                 continue
-        if sentence.strip() in registered_rechecks:
-            continue
-        # A prospective trigger is not a claim about the current return.
-        present = re.split(r'若|如果|一旦|除非|直到|只有|待到|\bif\b|\bwhen\b', sentence, maxsplit=1, flags=re.I)[0]
-        for clause in re.split(r'[,，](?!\d{3}\b)', present):
-            if re.search(r'(?:转正|转负|高于|低于|超过).{0,45}(?:时|才|之后|以后|方可)', clause):
-                continue
+        for clause in _current_cash_clauses(sentence, registered_rechecks):
             amounts = [a for a in order if re.search(r'(?<![\d.])' + re.escape(a) + r'(?![\d.])', clause)]
             ranks = {order[a] for a in amounts} if amounts else set(order.values())
             for pattern in _CASH_CLAIMS:
                 for match in pattern.finditer(clause):
+                    if re.search(r'(?<![同当])时(?!间|点|段|效)|之后|以后|才|方可', clause[match.end():]):
+                        continue
                     negated, direction = match.groups()
                     word = direction.lower()
                     rank = 'EVEN' if word.startswith('持平') else 'AHEAD' if word in _ABOVE_CASH else 'BEHIND'
