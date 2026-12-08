@@ -298,9 +298,16 @@ def incremental_size(cases, pct):
     if not smaller:
         return None
     lower = selected['advantage_vs_cash'] if selected['advantage_vs_cash'] is not None else selected['advantage_floor_vs_cash']
+    if lower is None and selected.get('cash_order') == 'AHEAD':
+        lower = selected.get('advantage_vs_dated_cash')
     margins = []
     for case in smaller:
         upper = case['advantage_vs_cash'] if case['advantage_vs_cash'] is not None else case.get('advantage_ceiling_vs_cash')
+        if upper is None and case.get('advantage_vs_dated_cash') is not None:
+            smaller_route = case['cash_yield_basis']
+            selected_route = selected['cash_yield_basis'] or {}
+            if smaller_route['as_of'] == selected_route.get('as_of') and smaller_route['legs'].keys() == selected_route.get('legs', {}).keys():
+                upper = case['advantage_vs_dated_cash']
         if (upper is None or lower is None or Decimal(lower) <= Decimal(upper)
                 or case.get('adverse_change_cash') is None or selected.get('adverse_change_cash') is None):
             raise Conflict('use the smaller fundable size until the additional net advantage over it can be supported')

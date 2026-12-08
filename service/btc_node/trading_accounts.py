@@ -366,13 +366,16 @@ def marginal_cash_yield(funds, amount):
                 if not rate.get('quantity') or rate.get('base_apr_pct') is None or not rate.get('bonus_tiers'):
                     break
                 balance = Decimal(rate['quantity'])
-                if different_dates:
-                    floor = Decimal(src['redeemable'])
+                floor = Decimal(src['redeemable'])
+                if src.get('earn_source') == 'FULL_PRODUCT':
+                    balance = floor
+                    dated |= different_dates
+                elif different_dates or src.get('earn_source') == 'OBSERVED_COMPONENT':
                     last_tier = max(Decimal(b['to']) for b in rate['bonus_tiers'])
                     if floor - take >= last_tier:
                         # Every feasible balance leaves this entire withdrawal above the last bonus band.
                         balance = floor
-                        dated = True
+                        dated |= different_dates
                     else:
                         kind = 'UPPER_BOUND'
             if kind == 'TIERED':

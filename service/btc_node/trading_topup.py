@@ -335,6 +335,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                            'reference': comparison['cash_reference']}
             cash_return = Decimal(comparison['cash_return_pct'])
         upper = (yield_basis or {}).get('rate_type') == 'UPPER_BOUND'
+        dated = risk_adjusted and (yield_basis or {}).get('rate_type') == 'DATED_MARGINAL'
         advantage = (additional * (net_before_cash - cash_return / 100)
                      if net_before_cash is not None and cash_return is not None else None)
         bounds = {}
@@ -388,10 +389,12 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             'known_group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None else None,
             'group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None and not held_gaps else None,
             'adverse_change_usd': '0' if not additional else None if stress is None else decisions._amount_text(stress),
-            'cash_yield_basis': yield_basis, 'cash_return_pct': str(cash_return) if cash_return is not None and not upper else None,
+            'cash_yield_basis': yield_basis, 'cash_return_pct': str(cash_return) if cash_return is not None and not (upper or dated) else None,
+            'dated_cash_return_pct': str(cash_return) if dated and cash_return is not None else None,
             'cash_return_upper_pct': str(cash_return) if upper and cash_return is not None else None,
-            'advantage_vs_cash': '0' if not additional else decisions._amount_text(advantage) if advantage is not None and not upper else None,
+            'advantage_vs_cash': '0' if not additional else decisions._amount_text(advantage) if advantage is not None and not (upper or dated) else None,
             'advantage_floor_vs_cash': decisions._amount_text(advantage) if advantage is not None and upper else None,
+            'advantage_vs_dated_cash': decisions._amount_text(advantage) if advantage is not None and dated else None,
             'after_contributions': cash_forecast(funds, outstanding, additional, at), **bounds})
     full_case = scenarios[-1]
     return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
@@ -406,6 +409,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             'cash_return_pct': full_case['cash_return_pct'], 'cash_return_upper_pct': full_case['cash_return_upper_pct'],
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis'),
             'cash_comparison_gap': None if full_case['advantage_vs_cash'] is not None else
+                '按最近已观察利率的现金情景比较，利率与余额核对日不同' if full_case.get('dated_cash_return_pct') is not None else
                 '已知理财年利率上限，实际资金档位待核' if full_case['cash_return_upper_pct'] is not None else
                 '需对齐各成分持有价值、持币收益与费用的同一期限',
             'currency': currency, 'cash_pool': funds['pool'], 'scenarios': scenarios,
@@ -420,12 +424,24 @@ def cash_order(scenarios):
             continue
         exact = row.get('advantage_vs_cash')
         floor = row.get('advantage_floor_vs_cash')
+        dated = row.get('advantage_vs_dated_cash')
         if exact is not None:
             difference = Decimal(exact)
             rank = 'AHEAD' if difference > 0 else 'BEHIND' if difference < 0 else 'EVEN'
         else:
             ceiling = row.get('advantage_ceiling_vs_cash')
-            if floor is not None and Decimal(floor) > 0:
+            if dated is not None:
+                # A dated tier remains a separate alternative when the confirmed route implies a different choice.
+                compared = [Decimal(dated)]
+                if row.get('advantage_ceiling_vs_cash') is not None:
+                    compared.append(Decimal(row['advantage_ceiling_vs_cash']))
+                if min(compared) > 0:
+                    rank = 'AHEAD'
+                elif max(compared) < 0:
+                    rank = 'BEHIND'
+                else:
+                    rank = 'EVEN' if all(v == 0 for v in compared) else 'UNKNOWN'
+            elif floor is not None and Decimal(floor) > 0:
                 rank = 'AHEAD'
             elif ceiling is not None and Decimal(ceiling) < 0:
                 rank = 'BEHIND'
