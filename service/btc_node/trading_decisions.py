@@ -1318,6 +1318,40 @@ def _valuation(database, name, terms, condition_ids, evidence):
                 or not re.fullmatch('[A-Z][A-Z0-9]{1,9}', estimate['currency'])
                 or estimate.get('asset') not in item['assets'] or not (item.get('holding_case') or {}).get('observation')):
             raise ValueError('bind the projected holding value to the actual public product, unit and economic evidence')
+        share_terms = estimate.get('share_terms')
+        if share_terms is not None:
+            # The issuer's unit and its conversion to token value belong to valuation, not trade expenses.
+            share_unit = _text(share_terms.get('currency'), 'underlying reporting currency')
+            target_unit = estimate['currency']
+            underlying = _text(share_terms.get('underlying'), 'listed underlying share class')
+            rights = share_terms['rights']
+            def observed_ratio(item):
+                ref = item.get('source')
+                quote = _text(item.get('quote'), 'original conversion or rights observation')
+                ratio = _decimal(item.get('value'), 'observed units per input unit')
+                if ratio <= 0 or ref not in sources:
+                    raise ValueError('bind a positive conversion to the original valuation evidence')
+                _quoted_observation(database, ref, quote, valuation=True)
+                if ratio not in [Decimal(v.replace(',', '')) for v in re.findall(r'(?<![\d.])\d[\d,]*(?:\.\d+)?', quote)]:
+                    raise ValueError('cite the numerical ratio as published, with inverse=true for the opposite direction')
+                return 1 / ratio if item.get('inverse') is True else ratio
+            factor = observed_ratio(rights)
+            unit = share_unit
+            conversions = share_terms.get('fx', [])
+            for leg in conversions:
+                if leg['from'] != unit or leg['to'] == unit:
+                    raise ValueError('match each consecutive underlying valuation currency')
+                factor *= observed_ratio(leg)
+                unit = leg['to']
+            if unit != target_unit:
+                raise ValueError('finish the valuation conversion in the quoted token unit')
+            estimate = dict(estimate)
+            for k in ('base', 'adverse'):
+                value = _decimal(share_terms.get(k), 'terminal per listed share') * factor
+                if k in estimate and _decimal(estimate[k], 'terminal per token') != value:
+                    raise ValueError('use the calculated per-token terminal value, or omit it')
+                estimate[k] = _amount_text(value)
+            share_terms = {**share_terms, 'underlying': underlying, 'factor': _amount_text(factor)}
         base = _decimal(estimate.get('base'), 'central per-unit holding value including distributions')
         adverse = _decimal(estimate.get('adverse'), 'adverse per-unit holding value')
         if adverse > base:
@@ -1325,6 +1359,21 @@ def _valuation(database, name, terms, condition_ids, evidence):
         item['holding_estimate'] = {'asset': estimate['asset'], 'currency': estimate['currency'], 'base': _amount_text(base),
                                     'adverse': _amount_text(adverse), 'horizon': _text(estimate.get('horizon'), 'estimate horizon'),
                                     'premise': _text(estimate.get('premise'), 'observed drivers and valuation assumptions')}
+        if share_terms is not None:
+            item['holding_estimate']['share_terms'] = share_terms
+        driver = estimate.get('linear_driver')
+        if driver is not None:
+            # A price-implied operating threshold is meaningful only for an explicitly linear scenario bridge.
+            ref = driver.get('source')
+            if ref not in sources:
+                raise ValueError('cite the frozen operating observation used to calibrate this driver')
+            quote = _text(driver.get('quote'), 'original operating evidence')
+            _quoted_observation(database, ref, quote, valuation=True)
+            item['holding_estimate']['linear_driver'] = {
+                key: _text(driver.get(key), key) for key in ('metric', 'unit', 'assumption')}
+            item['holding_estimate']['linear_driver'].update(
+                base=_amount_text(_decimal(driver.get('base'), 'base driver', signed=True)),
+                adverse=_amount_text(_decimal(driver.get('adverse'), 'adverse driver', signed=True)), source=ref, quote=quote)
         if 'horizon_days' in estimate:
             days = estimate['horizon_days']
             if type(days) is not int or days <= 0:
@@ -1544,7 +1593,7 @@ def market_inputs(database, record, *, at, state=None):
             state = decision_state(database, record, at=at)
         for condition in state['conditions']:
             if not condition.get('from_prior_version'):
-                check = {key: condition[key] for key in ('criterion', 'observation_end', 'pending', 'next_review_at')
+                check = {key: condition[key] for key in ('criterion', 'origin', 'observation_end', 'pending', 'next_review_at')
                          if key in condition}
                 if condition.get('observation_closed'):
                     check['observation_closed'] = True

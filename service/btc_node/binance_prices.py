@@ -162,6 +162,20 @@ def holding_observations(spec, receipt, cutoff):
     return result
 
 
+def bnb_burn_share(inputs):
+    fees, burn = inputs.get('dailyFees', {}), inputs.get('dailyRevenue', {})
+    if not fees.get('day') or fees['day'] != burn.get('day'):
+        return {}
+    windows = {}
+    for n in (7, 90):
+        key = f'total_{n}d_usd'
+        if fees.get(key) is None or burn.get(key) is None or Decimal(fees[key]) <= 0:
+            continue
+        windows[str(n)] = {'fees_usd': fees[key], 'burn_usd': burn[key],
+                           'burn_share_pct': str(100 * Decimal(burn[key]) / Decimal(fees[key]))}
+    return {'end_date': fees['day'], 'windows': windows, 'sources': [fees['source'], burn['source']]} if windows else {}
+
+
 def get(url, *, dated_history=False):
     start = stamp()
     request = Request(url, headers={'User-Agent': 'Mozilla/5.0 (public market data)', 'Cache-Control': 'no-cache'})
@@ -182,6 +196,20 @@ def ticker(pair):
     if data.get('symbol') != pair or min(Decimal(data[k]) for k in ('bidPrice', 'askPrice', 'askQty')) <= 0:
         raise ValueError('no executable native book')
     return content, receipt
+
+
+def spot_book(pair, limit=20):
+    if not re.fullmatch('[A-Z0-9]{3,32}', pair) or type(limit) is not int or not 1 <= limit <= 5000:
+        raise ValueError('invalid native depth request')
+    info, info_receipt = get(SPOT + 'exchangeInfo?' + urlencode({'symbol': pair}))
+    rows = json.loads(info)['symbols']
+    if len(rows) != 1 or rows[0]['symbol'] != pair or rows[0]['status'] != 'TRADING' or 'LIMIT' not in rows[0]['orderTypes']:
+        raise ValueError('the spot instrument is not open for limit orders')
+    data, receipt = get(SPOT + 'depth?' + urlencode({'symbol': pair, 'limit': limit}))
+    book = json.loads(data)
+    if not book.get('asks') or type(book.get('lastUpdateId')) != int:
+        raise ValueError('no visible asks in native depth response')
+    return data, {**receipt, 'exchange_info': {'content': info, **info_receipt}}
 
 
 def equity_book(asset):

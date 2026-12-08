@@ -348,8 +348,9 @@ def marginal_cash_yield(funds, amount):
     for order in (STABLECOINS, STABLECOINS[::-1]):
         remaining = amount
         interest = Decimal(0)
-        bounded = False
+        bounded = dated = False
         legs = {}
+        balance_times = {}
         rate_times = {}
         for unit in order:
             src = sources.get(unit, {})
@@ -360,12 +361,21 @@ def marginal_cash_yield(funds, amount):
             kind = rate.get('rate_type')
             if kind not in ('DISPLAYED', 'TIERED', 'UPPER_BOUND') or rate.get('apr_pct') is None:
                 break
-            if kind == 'TIERED' and src.get('earn_as_of') != rate.get('as_of'):
-                kind = 'UPPER_BOUND'
+            different_dates = src.get('earn_as_of') != rate.get('as_of')
             if kind == 'TIERED':
                 if not rate.get('quantity') or rate.get('base_apr_pct') is None or not rate.get('bonus_tiers'):
                     break
                 balance = Decimal(rate['quantity'])
+                if different_dates:
+                    floor = Decimal(src['redeemable'])
+                    last_tier = max(Decimal(b['to']) for b in rate['bonus_tiers'])
+                    if floor - take >= last_tier:
+                        # Every feasible balance leaves this entire withdrawal above the last bonus band.
+                        balance = floor
+                        dated = True
+                    else:
+                        kind = 'UPPER_BOUND'
+            if kind == 'TIERED':
                 if take > balance:
                     break
                 interest += take * Decimal(rate['base_apr_pct'])
@@ -376,11 +386,13 @@ def marginal_cash_yield(funds, amount):
                 interest += take * Decimal(rate['apr_pct'])
             legs[unit] = number(take)
             rate_times[unit] = rate.get('as_of')
+            balance_times[unit] = src.get('earn_as_of')
             bounded |= kind == 'UPPER_BOUND'
             remaining -= take
         if not remaining and not any(r['legs'] == legs for r in routes):
             routes.append({'legs': legs, 'as_of': rate_times, 'annual_pct': number(interest / amount),
-                           'rate_type': 'UPPER_BOUND' if bounded else 'MARGINAL'})
+                           'balance_as_of': balance_times,
+                           'rate_type': 'UPPER_BOUND' if bounded else 'DATED_MARGINAL' if dated else 'MARGINAL'})
     if not routes:
         return None
     best = max(routes, key=lambda r: (Decimal(r['annual_pct']), r['rate_type'] == 'MARGINAL'))
@@ -504,7 +516,7 @@ def planning_funds(payload, baskets, schedule=None):
     return {'ledger': payload.get('web_snapshot'), 'cost_account':cost,'valuation_fx':fx, 'valuation_as_of': overview.get('as_of'),
             'complete': overview.get('total_usd') is not None, 'total_usd': overview.get('total_usd'),
             'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
-            'cash_sources': cash_sources, 'pool': pool,
+            'cash_sources': cash_sources, 'pool': pool, 'spot_fees': web.get('spot_fees', {}),
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': web.get('cash_events', {}),
             'cash_yield': rates,
@@ -601,7 +613,9 @@ def member_view(payload, ref, subject, policy):
         view['planning_funds'] = funds
         stable['planning_funds'] = {k: funds[k] for k in
                                     ('complete', 'total_usd', 'pool', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
-                                     'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events','cost_account') if k in funds}
+                                     'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events', 'cost_account') if k in funds}
+        if policy['kind'] == 'TOPUP' and funds.get('spot_fees'):
+            stable['planning_funds']['spot_fees'] = funds['spot_fees']
         if funds.get('cost_account'):
             cost=funds['cost_account']
             stable['planning_funds']['cost_account']={

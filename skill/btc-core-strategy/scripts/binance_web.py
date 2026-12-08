@@ -119,7 +119,7 @@ FINANCE_FILES = {
     'earn_reward_export': ('理财 - 赚币', ('赚币—活期历史记录',)),
     'rwusd_redemptions': ('理财 - 赚币', ('赚币—RWUSD-历史记录',)),
 }
-BROWSER_SCOPES = {'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download',
+BROWSER_SCOPES = {'spot_fees', 'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download',
                   'stock_orders', 'recurring_history', 'earn_rewards', *FINANCE_FILES}
 
 

@@ -163,6 +163,9 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
             proof = register_evidence(db, run, source=spec['asset'] + ' ' + spec['series'], url=spec['url'],
                                       observed_at=receipt['retrieved_at'], retrieved_at=receipt['retrieved_at'], content=receipt['content'])
             inputs.setdefault(spec['asset'], {})[spec['series']] = {**facts, 'source': proof}
+        burn = binance_prices.bnb_burn_share(inputs.get('BNB', {}))
+        if burn:
+            inputs['BNB']['fee_burn'] = burn
         value['holding_inputs'] = inputs
         db.metadata(identity_key, value, write=True)
     trading_archive.capture(db, release=release, as_of=run['known_at'])
@@ -408,13 +411,19 @@ def reconcile_monthly_cash(funds, commitments):
     pool = funds['pool']
     dates = pool['scheduled_dates']
     pending = Decimal(0)
+    pending_units = {}
     for key, entry in commitments.items():
         day = entry['date']
         if day in dates:
             dates[day] = trading_accounts.number(max(Decimal(0), Decimal(dates[day]) - paid[key]))
         elif entry['due_advice']:
-            pending += max(Decimal(0), Decimal(entry.get('current_amount',entry['amount'])) - paid[key])
+            amount = max(Decimal(0), Decimal(entry.get('current_amount',entry['amount'])) - paid[key])
+            pending += amount
+            unit = entry['currency']
+            pending_units[unit] = pending_units.get(unit, Decimal(0)) + amount
     pool['monthly_pending'] = trading_accounts.number(pending)
+    if pending_units:
+        pool['monthly_pending_by_currency'] = {u: trading_accounts.number(x) for u, x in pending_units.items()}
     pool['monthly_paid'] = {key: trading_accounts.number(amount) for key, amount in paid.items() if amount}
     return pending
 
@@ -698,6 +707,10 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         if result['decision'] == 'SKIP' and not result.get('month_close_reason'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
     topup_plan = result.get('topup') or {}
+    if not frozen_display and topup_plan.get('groups') and any(
+            'net_returns_pct' not in case
+            for group in topup_plan['groups'].values() for case in group.get('cases', ())):
+        return {**state, 'status': 'NEEDS_REVIEW', 'compare_holding_scenarios_and_cash': True}
     watches = [topup_plan.get('watch'), *(g.get('watch') for g in topup_plan.get('groups', {}).values())]
     if not frozen_display and any(w and millis(w['valid_through']) <= millis(run['known_at']) for w in watches):
         return {**state, 'status': 'NEEDS_REVIEW', 'expired_basket_entry': True}
@@ -1095,7 +1108,7 @@ def invoke(db, method, params):
         db.metadata(material_key(run['ref']), {**snapshot, 'thesis_recap_at': run['known_at']}, write=True)
         return result
     if action == 'book_quote':
-        from .binance_prices import ticker, equity_book
+        from .binance_prices import spot_book, equity_book
         bound = material(db, run).get('market_binding')
         pair = params['symbol']
         equity = params.get('currency') == 'USD'
@@ -1107,11 +1120,11 @@ def invoke(db, method, params):
             if equity:
                 covered = pair in assets
             else:
-                covered = any(pair == asset + unit for asset in assets for unit in ('USDC', 'USDT'))
+                covered = pair in ('USDCUSDT', 'USDTUSDC') or any(pair == asset + unit for asset in assets for unit in ('USDC', 'USDT'))
             if not covered:
                 raise Conflict('refresh only a product assessed in this frozen market')
             execution_basis = {'market': bound, 'run': run['ref']}
-        content, receipt = equity_book(pair) if equity else ticker(pair)
+        content, receipt = equity_book(pair) if equity else spot_book(pair, params.get('levels', 20))
         end = receipt['received_at']
         evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',
                                      url=receipt['url'], observed_at=receipt['requested_at'], retrieved_at=end,

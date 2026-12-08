@@ -34,6 +34,53 @@ def observed(db, raw, valuation, at, after, *, execution_basis=None):
     return {'source': source, 'quote': quote, **timing}
 
 
+def equity_rules(db, ref, asset, at):
+    source = ref.get('source') or {}
+    digest = source.get('digest', '').removeprefix('sha256:')
+    if source.get('type') != 'BLOB' or source.get('sample') or not db.metadata('trading.public.' + digest):
+        raise Conflict('bind the original regular-session trading rules for this security')
+    stored = db.value(digest)
+    url = urlsplit(stored['url'])
+    quote = dec._text(ref.get('quote'), 'original per-security trading rules')
+    if millis(stored['known_at']) > millis(at) or quote not in stored['content']:
+        raise Conflict('the cited rules must be known at the time of sizing')
+    if url.hostname == 'api.binance.com' and url.path == '/sapi/v1/equity/market/exchangeInfo':
+        data = json.loads(stored['content'])
+        row = next((r for r in data['symbols'] if r['symbol'] == asset), {})
+        if row.get('tradability') != 'BUY_SELL':
+            raise Conflict('this security is not open for purchases')
+        step = row['stepSize'] if row.get('fractionable') else '1'
+        return {'LOT_SIZE': {'stepSize': step, 'minQty': row['minQty'], 'maxQty': row['maxQty']},
+                'NOTIONAL': {'minNotional': row['minNotional'], 'maxNotional': row['maxNotional']}}
+    if (url.hostname != 'www.binance.com' or not url.path.endswith('/trade-parameters')
+            or parse_qs(url.query).get('biz') != ['stocks']):
+        raise Conflict('use the stock trading parameters published by the execution venue')
+    header = ref.get('header', '')
+    if header not in stored['content'] or not re.search(r'Min\. Order Size.*Max\. Order Size.*Min\. Price Movement.*Min\. Amount Movement', header, re.I):
+        raise Conflict('bind the headings of the native stock parameters table')
+    cells = quote.strip().strip('|').split('|') if '|' in quote else quote.strip().split('\t')
+    if len(cells) < 5 or not term(cells[0], asset):
+        raise Conflict('quote the complete row for this listed security')
+    filters = {}
+    for cell, field in zip(cells[1:5], ('min', 'max', 'price', 'step')):
+        m = re.fullmatch(r'\s*(?:\$\s*)?([\d,]+(?:\.\d+)?)\s*(USD|Shares?|'+re.escape(asset)+r')?\s*', cell, re.I)
+        if not m:
+            raise Conflict('the native trading parameter needs its numeric value and unit')
+        value = dec._amount_text(number(m[1].replace(',', ''), 'stock parameter'))
+        in_usd = '$' in cell or (m[2] or '').upper() == 'USD'
+        if field in ('min', 'max') and in_usd:
+            filters.setdefault('NOTIONAL', {})[field + 'Notional'] = value
+        elif field in ('min', 'max') and m[2]:
+            filters.setdefault('LOT_SIZE', {})[field + 'Qty'] = value
+        elif field == 'price':
+            filters['PRICE_FILTER'] = {'tickSize': value}
+        elif field == 'step' and not in_usd and Decimal(value) > 0:
+            filters.setdefault('LOT_SIZE', {})['stepSize'] = value
+        else:
+            raise Conflict('the trading row must distinguish share quantities from USD values')
+    return filters
+
+
 def ask(db, raw, valuation, asset, at, after, *, execution_basis=None):
     proof = observed(db, raw, valuation, at, after, execution_basis=execution_basis)
     if proof['source'] not in valuation.get('evidence', ()):
@@ -76,6 +123,32 @@ def ask(db, raw, valuation, asset, at, after, *, execution_basis=None):
                         and endpoint.path == '/equity/stream' and parse_qs(endpoint.query).get('streams') == [asset + '@quote']
                         and millis(session['open']) <= frame['T'] <= millis(at) < millis(session['close']))
         proof.update(observed_ms=frame['T'],quantity=dec._amount_text(number(frame['as'],'ask shares')),session_verified=verified)
+        if raw.get('rules'):
+            proof.update(filters=equity_rules(db, raw['rules'], asset, at), rules_source=raw['rules']['source'])
+    elif isinstance(record, dict) and 'asks' in record:
+        receipt = (db.metadata('trading.public.' + proof['source']['digest'].removeprefix('sha256:')) or {}).get('direct_book_receipt') or {}
+        pair = asset + currency
+        info = receipt.get('exchange_info') or {}
+        if (quote != venue.get('content') or endpoint.hostname != 'api.binance.com' or endpoint.path != '/api/v3/depth'
+                or parse_qs(endpoint.query).get('symbol') != [pair] or receipt.get('url') != venue.get('url')
+                or receipt.get('received_at') != venue.get('known_at') or not receipt.get('requested_at')
+                or not 0 <= millis(receipt['received_at']) - millis(receipt['requested_at']) <= 60_000
+                or info.get('url') != 'https://api.binance.com/api/v3/exchangeInfo?symbol=' + pair):
+            raise Conflict('use the native depth and instrument rules captured for this pair')
+        rows = json.loads(info['content'])['symbols']
+        if (len(rows) != 1 or rows[0]['symbol'] != pair or rows[0]['baseAsset'] != asset or rows[0]['quoteAsset'] != currency
+                or rows[0]['status'] != 'TRADING' or 'LIMIT' not in rows[0]['orderTypes']):
+            raise Conflict('the execution rules do not belong to the open spot pair')
+        asks = record['asks']
+        prices = [number(level[0], 'native ask') for level in asks]
+        bid_prices = [number(level[0], 'native bid') for level in record.get('bids', ())]
+        if (bid_prices != sorted(set(bid_prices), reverse=True) or any(number(q, 'native bid quantity') <= 0 for _, q in record.get('bids', ()))
+                or not prices or prices[0] != price or prices != sorted(set(prices))
+                or any(number(level[1], 'native ask quantity') <= 0 for level in asks)):
+            raise Conflict('use the ordered price and quantity levels from the native book')
+        proof.update(observed_ms=millis(receipt['requested_at']), quantity=asks[0][1], asks=asks,
+                     filters={f['filterType']: f for f in rows[0]['filters']}, bids=record.get('bids', []),
+                     update_id=record['lastUpdateId'])
     elif isinstance(record, dict):
         pair = record.get('symbol', record.get('asset'))
         unit = record.get('currency', record.get('quoteAsset'))
@@ -227,34 +300,85 @@ def cash_holding_period(estimates, assumptions):
     if days is not None and (type(days) is not int or days <= 0):
         raise ValueError('give a positive calendar-day count for the cash comparison')
     labels = {e.get('horizon') for e in estimates}
-    if len(labels) != 1 or None in labels:
+    if not estimates or None in labels:
         return label, days
-    frozen = labels.pop()
-    recorded = {e['horizon_days'] for e in estimates if 'horizon_days' in e}
-    # Older frozen estimates can explicitly name the duration from their observed market close.
-    # Preserve this clock and reject a different cash accrual period.
-    if not recorded:
-        literal = re.fullmatch(r'(?:自|从)[^，。；,;\n]*起\s*([1-9]\d*)\s*(?:个自然日|天|日)(?:[，。；,;].*)?', frozen)
-        if literal:
-            recorded.add(int(literal[1]))
-    if label is not None and label != frozen:
-        raise Conflict('The basket already has a frozen holding period. Omit horizon to use it, or use its exact reference: ' + frozen)
+    clocks = []
+    for estimate in estimates:
+        n = estimate.get('horizon_days')
+        if n is None:
+            literal = re.fullmatch(r'(?:自|从)[^，。；,;\n]*起\s*([1-9]\d*)\s*(?:个自然日|天|日)(?:[，。；,;].*)?', estimate['horizon'])
+            n = int(literal[1]) if literal else None
+        clocks.append(n)
+    recorded = set(clocks) - {None}
     if len(recorded) > 1 or recorded and days is not None and days not in recorded:
         raise Conflict('the cash comparison must use the same calendar days as the frozen basket')
+    if len(labels) != 1 and (None in clocks or not recorded):
+        return None, days
     if recorded:
         days = recorded.pop()
+    frozen = next(iter(labels)) if len(labels) == 1 else str(days) + ' 天'
+    if label is not None and label != frozen and label not in labels:
+        raise Conflict('use the period of the frozen basket: ' + frozen)
     return frozen, days
 
 
-def order_depth(offer, principal, weight, funds, currency):
-    from .trading_accounts import STABLECOINS
-    if offer['currency'] == currency or offer['currency'] in STABLECOINS and currency in STABLECOINS:
+def order_fill(offer, principal, weight, funds, currency):
+    """Price a marketable limit at the last required ask, preserving any cash below one lot."""
+    if offer['currency'] == currency:
         rate = Decimal(1)
-    elif offer['currency'] == 'USD' and funds.get('valuation_fx', {}).get(currency):
-        rate = Decimal(funds['valuation_fx'][currency]['price_usd'])
     else:
-        raise Conflict('bind the settlement conversion before sizing this order leg')
-    return Decimal(offer['quantity']) * Decimal(offer['price']) >= principal * Decimal(str(weight)) / 100 * rate
+        mark = funds.get('valuation_fx', {})
+        source = '1' if currency == 'USD' else (mark.get(currency) or {}).get('price_usd')
+        target = '1' if offer['currency'] == 'USD' else (mark.get(offer['currency']) or {}).get('price_usd')
+        if not source or not target:
+            return {'covered': False, 'gap': '兑换计价待核'}
+        rate = Decimal(source) / Decimal(target)
+    target = principal * Decimal(str(weight)) / 100 * rate
+    if target <= 0 or not offer.get('quantity'):
+        return {'covered': False, 'gap': '可成交数量待核'}
+    levels = [(Decimal(p), Decimal(q)) for p, q in offer.get('asks', [(offer['price'], offer['quantity'])])]
+    filters = offer.get('filters', {})
+    lot = filters.get('LOT_SIZE', {})
+    step = Decimal(lot.get('stepSize', '0'))
+    remaining, quantity = target, Decimal(0)
+    for price, available in levels:
+        if remaining <= available * price:
+            quantity += remaining / price
+            remaining = Decimal(0)
+            break
+        remaining -= available * price
+        quantity += available
+    if remaining and (not step or remaining >= step * price):
+        return {'covered': False, 'gap': '可见卖盘不足', 'visible_notional': dec._amount_text(target - remaining)}
+    if step:
+        # A marketable limit reserves the full quantity at its worst permitted price.
+        quantity = (min(quantity, target / price) // step) * step
+    if not quantity or quantity < Decimal(lot.get('minQty', '0')) or (Decimal(lot.get('maxQty', '0')) and quantity > Decimal(lot['maxQty'])):
+        return {'covered': False, 'gap': '数量不符交易步长或数量限额'}
+    pending, spend, count = quantity, Decimal(0), 0
+    for price, available in levels:
+        take = min(pending, available)
+        spend += take * price
+        pending -= take
+        count += 1
+        if pending <= 0:
+            break
+    limit_value = quantity * price
+    for f in (filters.get('NOTIONAL', {}), filters.get('MIN_NOTIONAL', {})):
+        if limit_value < Decimal(f.get('minNotional', '0')) or (Decimal(f.get('maxNotional', '0')) and limit_value > Decimal(f['maxNotional'])):
+            return {'covered': False, 'gap': '数量取整后不符名义金额限额'}
+    pf = filters.get('PRICE_FILTER', {})
+    tick = Decimal(pf.get('tickSize', '0'))
+    if (price < Decimal(pf.get('minPrice', '0')) or (Decimal(pf.get('maxPrice', '0')) and price > Decimal(pf['maxPrice']))
+            or (tick and price % tick)):
+        return {'covered': False, 'gap': '最末卖价不符限价规则'}
+    return {'covered': True, 'quantity': dec._amount_text(quantity), 'vwap': dec._amount_text(spend / quantity),
+            'notional': dec._amount_text(spend), 'unspent': dec._amount_text(max(Decimal(0), target - spend)),
+            'levels_used': count, 'worst_ask': dec._amount_text(price), 'currency': offer['currency']}
+
+
+def order_depth(offer, principal, weight, funds, currency):
+    return order_fill(offer, principal, weight, funds, currency)['covered']
 
 
 def valuation_conversion(funds, source, target, at):
@@ -274,6 +398,183 @@ def valuation_conversion(funds, source, target, at):
     return source_usd / target_usd, marks
 
 
+def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
+    """Resolve personal spot rates and dated venue tariffs separately from the executable price."""
+    if raw is None:
+        return None
+    legs = raw.get('legs', {})
+    if legs.keys() != weights.keys():
+        raise ValueError('identify the fees for every trading leg')
+    funding = raw.get('funding_unit', currency)
+    if funding not in ('USDC', 'USDT'):
+        raise ValueError('identify the stablecoin actually used')
+    model = {'funding_unit': funding, 'settlement_currency': currency, 'legs': {}}
+    for asset, item in legs.items():
+        unit = item['currency']
+        if unit not in (currency, 'USD'):
+            raise Conflict('use the quoted payment currency of the basket')
+        if item.get('basis') == 'MAIN':
+            actual = funds.get('spot_fees', {}).get(asset + unit, {})
+            if actual.get('scope') != 'MAIN' or millis(actual['as_of']) > millis(at):
+                raise Conflict('the synchronized main account has no applicable taker rate for this pair')
+            model['legs'][asset] = {**actual, 'rate_pct': actual['taker_pct'], 'minimum': '0', 'currency': unit}
+            continue
+        source, quote = item.get('source') or {}, item.get('quote')
+        digest = source.get('digest', '').removeprefix('sha256:')
+        if source.get('type') != 'BLOB' or source.get('sample') or not db.metadata('trading.public.' + digest):
+            raise Conflict('cite the observed venue tariff for this market')
+        evidence = db.value(digest)
+        endpoint = urlsplit(evidence['url'])
+        path = 'stocks' if unit == 'USD' else 'trading'
+        if (endpoint.hostname != 'www.binance.com' or not endpoint.path.endswith('/fee/' + path)
+                or millis(evidence['known_at']) > millis(at) or not quote or quote not in evidence['content']):
+            raise Conflict('bind the original fee table for the execution venue and product')
+        rate = number(item['rate_pct'], 'published fee percentage')
+        minimum = number(item.get('minimum', '0'), 'per-order minimum')
+        if (rate >= 100 or rate not in [Decimal(x) for x in re.findall(r'(\d+(?:\.\d+)?)\s*%', quote)]
+                or minimum and minimum not in [Decimal(x or y) for x,y in re.findall(r'(\d+(?:\.\d+)?)\s*USD|\$\s*(\d+(?:\.\d+)?)', quote)]
+                or unit == 'USD' and minimum <= 0):
+            raise Conflict('identify the percentage and applicable minimum on the dated tariff')
+        ceiling = None
+        if unit == 'USD':
+            # Include the undiscounted tariff when the publication also shows a temporary promotion.
+            standard = re.search(r'Trading spread(.*?)Account \(Opening', evidence['content'], re.I | re.S)
+            table = re.search(r'Min Fee per Order(.*?)Currency Conversion', evidence['content'], re.I | re.S)
+            if standard and table:
+                rates = [Decimal(v) for v in re.findall(r'(\d+(?:\.\d+)?)\s*%', standard[1] + table[1])]
+                minima = [Decimal(v) for v in re.findall(r'(\d+(?:\.\d+)?)\s+USD', table[1])]
+                if rates and minima and minimum == max(minima):
+                    ceiling = max(rates)
+        else:
+            regular = re.search(r'(?:Regular User|普通用户)(.*?)(?:VIP\s*1|$)', quote, re.I | re.S)
+            if regular:
+                regular_rates = re.search(r'(\d+(?:\.\d+)?)%\s*/\s*(\d+(?:\.\d+)?)%', regular[1])
+                stable_rate = re.search(r'(?:Standard|标准)\s*/\s*(\d+(?:\.\d+)?)%', regular[1], re.I)
+                if regular_rates and (unit != 'USDC' or stable_rate):
+                    ceiling = Decimal(stable_rate[1] if unit == 'USDC' else regular_rates[2])
+        model['legs'][asset] = {'scope': 'PUBLISHED_CEILING' if ceiling is not None and rate >= ceiling else 'PUBLISHED_REFERENCE', 'rate_pct': dec._amount_text(rate), 'minimum': dec._amount_text(minimum),
+                                'currency': unit, 'source': source, 'quote': quote, 'as_of': evidence['known_at']}
+    conversion = raw.get('conversion')
+    targets = {row['currency'] for row in model['legs'].values()} - {funding}
+    if not targets:
+        if conversion:
+            raise Conflict('the payment currency already settles these orders directly')
+    else:
+        if len(targets) != 1:
+            raise Conflict('bind the actual funding route to each traded currency')
+        target = next(iter(targets))
+        if target == 'USD':
+            proof = next((r['source'] for r in model['legs'].values() if r.get('source')), None)
+            original = db.value(proof['digest'].removeprefix('sha256:'))['content'] if proof else ''
+            if not re.search(r'conversion spread is fully absorbed|zero conversion (?:fee|cost)|0 conversion fees|免.*兑换费', original, re.I):
+                raise Conflict('verify the funding conversion terms for the direct-equity order')
+            model['equity_conversion'] = {'from': 'USDC', 'to': 'USD', 'cost_pct': '0', 'source': proof}
+            target = 'USDC'
+        if funding != target:
+            proof = (conversion or {}).get('offer') or {}
+            base, unit = proof.get('asset'), proof.get('currency')
+            if {base, unit} != {funding, target}:
+                raise Conflict('cite the stablecoin pair actually exchanged before placing the basket orders')
+            quote = ask(db, proof, {}, base, at, 0, execution_basis=execution_basis)
+            if not quote.get('asks'):
+                raise Conflict('use current native depth for the funding conversion')
+            commission = funds.get('spot_fees', {}).get(base + unit, {})
+            if commission.get('scope') != 'MAIN' or millis(commission['as_of']) > millis(at):
+                raise Conflict('price the main-account conversion fee for this pair')
+            model['conversion'] = {'from': funding, 'to': target, 'offer': quote, 'commission': commission}
+        elif conversion:
+            raise Conflict('there is no additional stablecoin exchange on this route')
+    return model
+
+
+def size_cost(model, amount, weights, funds):
+    """Budget one order per member, including each order minimum and its own payment currency."""
+    funding = model['funding_unit']
+    charges, rates = {}, {}
+    conversion = model.get('conversion', {})
+    fx_cost = Decimal(0)
+    conversion_view = None
+    if conversion:
+        book = conversion['offer']
+        if book['asset'] == funding:
+            lot = book['filters']['LOT_SIZE']
+            step = Decimal(lot['stepSize'])
+            quantity = (amount // step) * step
+            if not Decimal(lot['minQty']) <= quantity <= Decimal(lot['maxQty']):
+                raise Conflict('the funding conversion fails the native lot limits')
+            remain, gross = quantity, Decimal(0)
+            for price, available in book['bids']:
+                take = min(remain, Decimal(available))
+                gross += take * Decimal(price)
+                remain -= take
+                if not remain:
+                    break
+            if remain or not gross:
+                raise Conflict('visible bids do not cover the actual funding conversion')
+            for f in (book['filters'].get('NOTIONAL', {}), book['filters'].get('MIN_NOTIONAL', {})):
+                limit_value = quantity * Decimal(price)
+                if limit_value < Decimal(f.get('minNotional', '0')) or (Decimal(f.get('maxNotional', '0')) and limit_value > Decimal(f['maxNotional'])):
+                    raise Conflict('the funding conversion fails the native notional limits')
+            unspent = amount - quantity
+        else:
+            fill = order_fill(book, amount, 100, funds, funding)
+            if not fill['covered']:
+                raise Conflict(fill['gap'])
+            gross, unspent = Decimal(fill['quantity']), Decimal(fill['unspent'])
+        received = gross * (1 - Decimal(conversion['commission']['taker_pct']) / 100)
+        fx_cost = amount - received
+        conversion_view = {'from': funding, 'to': conversion['to'], 'received': dec._amount_text(received),
+                           'unspent': dec._amount_text(unspent), 'fee': dec._amount_text(gross - received)}
+    for asset, term in model['legs'].items():
+        settlement = model['settlement_currency']
+        rate = Decimal(1)
+        if term['currency'] != settlement:
+            if term['currency'] != 'USD' or settlement not in funds.get('valuation_fx', {}):
+                raise Conflict('bind the settlement FX mark used to size the actual fees')
+            rate = Decimal(funds['valuation_fx'][settlement]['price_usd'])
+        rates[asset] = rate
+        leg = (amount - fx_cost) * Decimal(str(weights[asset])) / 100 * rate
+        pct = Decimal(term['rate_pct'])
+        minimum = Decimal(term['minimum'])
+        # The USD stock tariff rounds up to the cent. Spot rates apply to traded principal.
+        fee = max(minimum, leg * pct / (100 + pct))
+        if term['currency'] == 'USD':
+            from decimal import ROUND_CEILING
+            fee = fee.quantize(Decimal('0.01'), rounding=ROUND_CEILING)
+        charges[asset] = fee
+    total = sum(fee / rates[a] for a, fee in charges.items()) + fx_cost
+    if total >= amount:
+        raise Conflict('trading and conversion costs consume this amount')
+    return {'cost_pct': dec._amount_text(100 * total / amount), 'cash_cost': dec._amount_text(total),
+            'fees_by_asset': {a: dec._amount_text(v) for a, v in charges.items()}, 'funding_unit': funding,
+            'quote_units_per_settlement': {a: dec._amount_text(v) for a, v in rates.items()},
+            'conversion': conversion_view or model.get('equity_conversion')}
+
+
+def quoted_charges(charges, model, fills, amount):
+    if not charges or fills.keys() != model['legs'].keys() or not all(f['covered'] for f in fills.values()):
+        return charges
+    from decimal import ROUND_CEILING
+    fees = {}
+    spent = Decimal(0)
+    for asset, fill in fills.items():
+        term = model['legs'][asset]
+        value = Decimal(fill['notional'])
+        fee = max(Decimal(term['minimum']), value * Decimal(term['rate_pct']) / 100)
+        if term['currency'] == 'USD':
+            fee = fee.quantize(Decimal('0.01'), rounding=ROUND_CEILING)
+        spent += value / Decimal(charges['quote_units_per_settlement'][asset])
+        fees[asset] = fee
+    conversion = charges.get('conversion') or {}
+    received = Decimal(conversion.get('received', amount))
+    original_left = Decimal(conversion.get('unspent', '0'))
+    fee_total = sum(fee / Decimal(charges['quote_units_per_settlement'][a]) for a, fee in fees.items())
+    net_cost = amount - received - original_left + fee_total
+    return {**charges, 'reserve_cost_pct': charges['cost_pct'], 'cost_pct': dec._amount_text(100 * net_cost / amount),
+            'cash_cost': dec._amount_text(net_cost), 'fees_by_asset': {a: dec._amount_text(v) for a, v in fees.items()},
+            'trade_debit': dec._amount_text(spent + fee_total), 'settlement_unspent': dec._amount_text(received - spent - fee_total)}
+
+
 def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None,
                  require_positive=True, cash_budget=False):
     legs = raw.get('legs') if isinstance(raw, dict) else None
@@ -282,7 +583,6 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
     estimates = [valuations.get(legs[a].get('valuation'), {}).get('holding_estimate') or {} for a in weights]
     period, days = cash_holding_period(estimates, raw)
     horizon = dec._text(period, 'common holding horizon for the basket and cash')
-    cash = number(raw.get('cash_return_pct'), 'cash total return over the common horizon')
     if type(days) is not int or days <= 0:
         raise ValueError('use the same investment period in days to evaluate retaining the settlement currency')
     from .trading_accounts import STABLECOINS, marginal_cash_yield
@@ -290,6 +590,8 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
     rate = alternative.get('annual_pct')
     rate_type = alternative.get('rate_type')
     cash_reference = raw.get('cash_reference')
+    if cash_budget and rate is not None:
+        cash_reference = None
     if cash_reference is not None:
         subject = valuations.get(cash_reference.get('valuation'), {})
         proof = observed(db, cash_reference, subject, at, 0)
@@ -303,9 +605,13 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         rate, rate_type = values[0], 'DATED_REFERENCE'
     if rate_type == 'UPPER_BOUND' and raw.get('cash_rate_type') != 'UPPER_BOUND':
         raise Conflict('identify the maximum as a conservative cash return ceiling, or document the actual tier')
+    cash = (Decimal(rate) * days / 365 if cash_budget and rate is not None and raw.get('cash_return_pct') is None
+            else number(raw.get('cash_return_pct'), 'cash total return over the common horizon'))
     if rate is None or abs(cash - Decimal(rate) * days / 365) > Decimal('0.005'):
         raise Conflict('match the horizon return to the rate applicable to this amount')
-    costs = number(raw.get('cost_pct'), 'combined trading, FX and funding costs in percent')
+    model = fee_terms(db, raw.get('fees'), weights, funds, currency, at, execution_basis=execution_basis)
+    charges = size_cost(model, amount, weights, funds) if model and amount is not None else None
+    costs = Decimal(charges['cost_pct']) if charges else number(raw.get('cost_pct'), 'combined trading, FX and funding costs in percent')
     invested = Decimal(1) - costs / 100 if cash_budget else Decimal(1)
     if invested <= 0:
         raise ValueError('the gross cash budget must cover the costs and leave investable principal')
@@ -314,7 +620,12 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
               'cash_basis': dec._text(raw.get('cash_basis'), 'retained shared-cash return and assumptions'),
               'cost_basis': dec._text(raw.get('cost_basis'), 'fees, spread and conversion assumptions'),
               'common_risk': dec._text(raw.get('common_risk'), 'common risk remaining across the original holdings'), 'legs': {}}
-    gross = Decimal(0)
+    if model:
+        result.update(fee_terms=model, charges=charges)
+    gross = {k: Decimal(0) for k in ('BASE', 'HOLDING_RISK', 'ADVERSE')}
+    selection = raw.get('decision_case', 'HOLDING_RISK')
+    if selection not in gross:
+        raise ValueError('choose a frozen economic scenario for the basket')
     for asset, weight in weights.items():
         leg = legs[asset]
         value = valuations.get(leg.get('valuation'), {})
@@ -322,13 +633,16 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         if asset not in value.get('assets', ()) or not value.get('reference') or not case.get('observation'):
             raise Conflict('each investment leg requires its corresponding frozen holding assessment')
         offer = ask(db, leg.get('offer'), value, asset, at, after, execution_basis=execution_basis)
+        if model and offer['currency'] != model['legs'][asset]['currency']:
+            raise Conflict('price the tariff in the actual book currency')
         if amount is not None:
             if offer.get('session_verified') is False:
                 raise Conflict('bind the current exchange session, including its actual closing time')
             if 'quantity' not in offer or (offer['currency'] == 'USD' and not offer.get('session_verified')):
                 raise Conflict('verify offered quantity for every original-weight leg')
-            if not order_depth(offer, amount * invested, weight, funds, currency):
-                raise Conflict('the native offer is too small for this tranche at the original weights')
+            fill = order_fill(offer, amount * invested, weight, funds, currency)
+            if not fill['covered']:
+                raise Conflict(fill['gap'])
         if asset == trigger.get('asset') and 'price' in trigger and offer != trigger:
             raise Conflict('use the same executable entry quote for the trigger and its basket leg')
         fair = number(leg.get('holding_value'), 'horizon value per unit of the frozen product')
@@ -337,7 +651,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         value_unit = estimate.get('currency', offer['currency']) if cash_budget else offer['currency']
         rate, fx_marks = valuation_conversion(funds, value_unit, offer['currency'], at)
         measured = (estimate.get('asset') == asset and estimate.get('currency') == value_unit and
-                    estimate.get('horizon') == horizon and anchor == estimate.get('premise'))
+                    (estimate.get('horizon') == horizon or estimate.get('horizon_days') == days) and anchor == estimate.get('premise'))
         if funds.get('cost_account') and not measured:
             raise Conflict('each actionable leg needs its independently supported value over the common horizon')
         if not (measured and fair == Decimal(estimate['base'])) and (
@@ -346,6 +660,8 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
             raise Conflict('ground each estimated holding value in its original frozen product valuation and quote currency')
         item = {'valuation': leg['valuation'], 'offer': offer, 'holding_value': dec._amount_text(fair * rate),
                 'value_basis': anchor, 'state': case['state']}
+        if amount is not None:
+            item['fill'] = fill
         if fx_marks:
             item['valuation_fx'] = {'currency': value_unit, 'holding_value': dec._amount_text(fair), 'marks': fx_marks}
         if case['state'] != 'INTACT':
@@ -365,9 +681,21 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
             if fx_marks:
                 item['valuation_fx']['risk_value'] = dec._amount_text(downside)
             fair = downside
-        gross += Decimal(str(weight)) * (fair * rate / Decimal(offer['price']) - 1)
+        entry_price = Decimal(fill['vwap'] if amount is not None else offer['price'])
+        spent = Decimal(fill['notional']) if amount is not None else Decimal(1)
+        fraction = spent / (spent + Decimal(fill['unspent'])) if amount is not None else Decimal(1)
+        central = Decimal(item['holding_value'])
+        terminal = Decimal(estimate['adverse']) * rate if measured else fair * rate
+        for k, value in (('BASE', central), ('ADVERSE', terminal), ('HOLDING_RISK', fair * rate)):
+            gross[k] += Decimal(str(weight)) * fraction * (value / entry_price - 1)
         result['legs'][asset] = item
-    advantage = gross * invested - cash - costs
+    if charges:
+        charges = quoted_charges(charges, model, {a: leg['fill'] for a, leg in result['legs'].items()}, amount)
+        result.update(charges=charges, cost_pct=charges['cost_pct'])
+        costs = Decimal(charges['cost_pct'])
+    advantages = {k: value * invested - cash - costs for k, value in gross.items()}
+    advantage = advantages[selection]
     if require_positive and advantage <= 0:
         raise Conflict('the original-weight investment offers no positive advantage over holding the settlement currency')
-    return {**result, 'net_advantage_pct': dec._amount_text(advantage)}
+    return {**result, 'net_advantage_pct': dec._amount_text(advantage), 'decision_case': selection,
+            'scenario_advantage_pct': {k: dec._amount_text(v) for k, v in advantages.items()}}

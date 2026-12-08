@@ -178,7 +178,7 @@ PERSONAL_RESULT = {
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'For TOPUP policy sizing=AVAILABLE_CASH_PERCENT read topup_comparison:{} for the common base and eligible groups. '
                    'Submit topup={groups:{basket_id:{decision,reason,reconsider_when,gap?,watch?,pct?,sizes?,comparison_pct?,observation?,basket_comparison?,exclusion_basis?}},retention_reason,settlements?}. '
-                   'Use sizes:[{pct,cost_pct,cost_basis,horizon_days?}], watch:{id,entry,cancel_when,valid_through}; the service derives amounts. '
+                   'Use sizes:[{pct,cost_pct?,cost_basis,horizon_days?}], books, fees and watch:{id,entry,cancel_when,valid_through}. Compare cash_routes, net_returns_pct, fills and marginal size. When scenarios disagree give decision_case and scenario_basis:{source,quote}. MARKET_CONDITION binds the adopted product condition_id, criterion and origin; observe its review_ref. '
                    'For each proportional basket quote, give holding_value and risk_case.value in the frozen estimate currency. The bound dated FX marks translate those values to the executable quote currency. '
                    'Legacy TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
                    'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '
@@ -202,7 +202,7 @@ PERSONAL_DECISION_FIELDS = (
     ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
 )
 TRADING_FIELDS = {
-    'book_quote': ({'symbol': TEXT, 'currency': {'type':'string','enum':['USD']}}, ['symbol']),
+    'book_quote': ({'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000}, 'currency': {'type':'string','enum':['USD']}}, ['symbol']),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'thesis_history': obj(
@@ -213,7 +213,7 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
-                  'topup_comparison': obj({'basket': TEXT, 'sizes': OBJECTS, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
+                  'topup_comparison': obj({'basket': TEXT, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
                                            'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
                                            'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),

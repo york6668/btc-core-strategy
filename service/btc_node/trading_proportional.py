@@ -28,7 +28,11 @@ def capital(funds, prior, at, additions=None):
     issued = dict(prior.get('issued', {}))
     assignments = topup.settlement_refs(funds, issued, prior.get('settlements', {}), additions)
     settled = topup.settled_amounts(funds, issued, assignments, cap_at_advice=True)
-    pending = sum((Decimal(item['amount']) - settled[key] for key, item in issued.items()), Decimal(0))
+    encumbered = {}
+    for key, item in issued.items():
+        unit = item.get('funding_unit', item['currency'])
+        encumbered[unit] = encumbered.get(unit, Decimal(0)) + Decimal(item['amount']) - settled[key]
+    pending = sum(encumbered.values(), Decimal(0))
     pool = funds.get('pool', {})
     committed = pending + Decimal(pool.get('monthly_pending', '0'))
     dates = topup.cash_forecast(funds, committed, Decimal(0), at) if pool.get('scheduled_dates') and pool.get('eligible') is not None else None
@@ -38,6 +42,7 @@ def capital(funds, prior, at, additions=None):
         base = max(Decimal(0), min(today, *(Decimal(row['balance']) for row in dates)))
     return {'base': amount_text(base), 'eligible': pool.get('eligible'), 'complete': pool.get('complete', False),
             'balance_as_of': pool.get('balance_as_of'), 'after_contributions': dates,
+            'pending_topups_by_currency': {u: amount_text(x) for u, x in encumbered.items()},
             'pending_topups': amount_text(pending), 'pending_monthly': pool.get('monthly_pending', '0')}, issued, assignments
 
 
@@ -51,7 +56,18 @@ def value_gaps(terms, basket):
     return gaps
 
 
-def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct=None):
+def observed_books(db, raw, basket, terms, at, market, run_ref):
+    if not isinstance(raw, dict) or raw.keys() - basket['weights'].keys():
+        raise ValueError('quote only constituents of this basket')
+    books = {}
+    for asset, observation in raw.items():
+        valuation = next((v for v in terms.values() if asset in v.get('assets', ())), {})
+        books[asset] = {'offer': trading_entry.ask(db, observation, valuation, asset, at, 0,
+                                                   execution_basis={'market': market, 'run': run_ref})}
+    return books
+
+
+def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct=None, books=None, decision_case=None, fees=None):
     if not isinstance(sizes, list):
         raise ValueError('supply candidate sizes as a list of {pct,cost_pct,cost_basis}')
     if not sizes:
@@ -62,7 +78,8 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     pending = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
     cases = []
     amounts = set()
-    price_legs = (offer or {}).get('legs')
+    quotes = {**(books or {}), **(offer or {}).get('legs', {})}
+    model = fees or (offer or {}).get('fee_terms')
     for item in sizes:
         if not isinstance(item, dict):
             raise ValueError('each size needs its percentage and cost estimate')
@@ -71,24 +88,48 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
         if amount <= 0 or amount in amounts:
             raise ValueError('compare distinct positive amounts after rounding the shares of cash')
         amounts.add(amount)
-        cost = decisions._decimal(item.get('cost_pct'), 'cost percentage at this size')
+        charges = trading_entry.size_cost(model, amount, basket['weights'], funds) if model else None
+        cost = Decimal(charges['cost_pct']) if charges else decisions._decimal(item.get('cost_pct'), 'cost percentage at this size')
+        item = {**item, 'cost_pct': amount_text(cost), 'charges': charges}
         decisions._text(item.get('cost_basis'), 'execution cost basis at this size')
         proof = offer if pct == offered_pct else None
+        invested = amount * (1 - cost / 100)
+        price_legs = {a: {**leg, 'fill': trading_entry.order_fill(leg['offer'], invested, basket['weights'][a],
+                                                                  funds, basket['currency'])}
+                      for a, leg in quotes.items()}
+        if charges:
+            charges = trading_entry.quoted_charges(charges, model, {a: l['fill'] for a, l in price_legs.items()}, amount)
+            cost = Decimal(charges['cost_pct'])
+            item.update(cost_pct=charges['cost_pct'], charges=charges)
         if proof and Decimal(proof['cost_pct']) != cost:
             raise Conflict('the execution comparison and size must use the same trading costs')
         view = topup.compare_sizes(funds, basket, amount, terms, pending, at, item, comparison=proof,
-                                   quote_amount=amount, amounts=(amount,), risk_adjusted=True, price_legs=price_legs)
+                                   quote_amount=amount, amounts=(amount,), risk_adjusted=True, price_legs=price_legs,
+                                   decision_case=decision_case)
         row = view['scenarios'][0]
-        invested = amount * (1 - cost / 100)
-        depth = (all(trading_entry.order_depth(price_legs[a]['offer'], invested, w, funds, basket['currency'])
-                     for a, w in basket['weights'].items()) if price_legs else None)
+        depth = (price_legs.keys() == basket['weights'].keys() and all(l['fill']['covered'] for l in price_legs.values())
+                 if price_legs else None)
         cases.append({**row, 'pct': amount_text(pct), 'cost_pct': amount_text(cost), 'cost_basis': item['cost_basis'],
                       'estimated_cost': amount_text(amount * cost / 100),
+                      'charges': charges, 'fee_basis': {a: f['scope'] for a, f in model['legs'].items()} if model else 'ESTIMATE',
+                      'decision_case': view['decision_case'], 'net_returns_pct': view['net_returns_pct'],
+                      'leg_values': view['leg_values'], 'fills': {a: leg['fill'] for a, leg in price_legs.items()},
                       'price_basis': view['price_basis'], 'price_as_of': view['marks_as_of'], 'depth_covers_size': depth,
                       'cash_order': view['cash_order'][row['amount']],
                       'horizon_days': view['horizon_days'], 'net_basket_return_pct': view['net_basket_return_pct'],
                       'group_cost_gaps': view['group_cost_gaps'], 'valuation_gaps': view['valuation_gaps']})
-    return sorted(cases, key=lambda row: Decimal(row['pct']))
+    cases.sort(key=lambda row: Decimal(row['pct']))
+    for lower, higher in zip(cases, cases[1:]):
+        increments = []
+        for route in higher.get('cash_routes', ()):
+            prior = next((r for r in lower.get('cash_routes', ()) if list(r['legs']) == list(route['legs'])
+                          and r['as_of'] == route['as_of']), None)
+            if prior:
+                increments.append({'legs': list(route['legs']), 'smaller_pct': lower['pct'],
+                                   'advantage': {k: amount_text(Decimal(v) - Decimal(prior['advantage'][k]))
+                                                 for k, v in route['advantage'].items() if k in prior['advantage']}})
+        higher['increment_over_smaller'] = increments
+    return cases
 
 
 def preview(db, policy, selected, market, previous, at, request, run_ref):
@@ -99,7 +140,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     result = {'cash': cash, 'market': market, 'account_basis': policy.get('account_view', {}).get('basis'),
               'baskets': {key: {**basket, 'valuation_gaps': value_gaps(topup.basket_valuations(selected, basket), basket)}
                           for key, basket in baskets.items()}}
-    if not request.keys() <= {'basket', 'sizes', 'pct', 'basket_comparison', 'settlements'}:
+    if not request.keys() <= {'basket', 'sizes', 'pct', 'basket_comparison', 'books', 'fees', 'decision_case', 'settlements'}:
         raise ValueError('use basket and percentage sizes under the proportional policy')
     if not request.get('basket'):
         if request.keys() - {'settlements'}:
@@ -115,10 +156,15 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
         offered_pct = percent(request.get('pct'))
         if cash['base'] is None or not budget(Decimal(cash['base']), offered_pct):
             raise Conflict('no confirmed cash for this offer')
-        offer = trading_entry.basket_value(db, request['basket_comparison'], basket['weights'], terms, at, 0, {},
+        comparison = {**request['basket_comparison'], 'decision_case': request.get('decision_case', 'HOLDING_RISK')}
+        offer = trading_entry.basket_value(db, comparison, basket['weights'], terms, at, 0, {},
                                            funds, basket['currency'], budget(Decimal(cash['base']), offered_pct),
                                            execution_basis={'market': market, 'run': run_ref}, require_positive=False, cash_budget=True)
-    cases = size_cases(funds, basket, terms, cash, at, request.get('sizes', []), offer=offer, offered_pct=offered_pct)
+    books = observed_books(db, request.get('books', {}), basket, terms, at, market, run_ref)
+    fees = trading_entry.fee_terms(db, request.get('fees'), basket['weights'], funds, basket['currency'], at,
+                                   execution_basis={'market': market, 'run': run_ref})
+    cases = size_cases(funds, basket, terms, cash, at, request.get('sizes', []), offer=offer, offered_pct=offered_pct,
+                       books=books, decision_case=request.get('decision_case'), fees=fees)
     if offered_pct and not any(Decimal(c['pct']) == offered_pct for c in cases):
         raise ValueError('include the quoted percentage in the size comparison')
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
@@ -148,25 +194,40 @@ def registered_watch(db, group, basket, raw, prior, terms, at):
     entry = prior['entry'] if same else topup.entry_terms(db, raw['entry'], terms, basket, at)
     if entry['source'] not in terms:
         raise Conflict('reassess this watch against a current valuation of its own product')
+    registered_at = prior['registered_at'] if same else at
+    if entry['measure'] == 'MARKET_CONDITION':
+        from .entities import Entities
+        from .codec import stamp
+        from datetime import datetime, timezone
+        check = terms[entry['source']].get('conditions', {}).get(entry['condition_id'], {})
+        if check.get('origin') != entry['origin'] or check.get('criterion') != entry['criterion']:
+            raise Conflict('renew the basket watch for the currently adopted public condition')
+        origin = decisions._bound_record(Entities(db), entry['origin'])
+        original_value = origin['payload']['result'].get('valuations', {}).get(entry['source'].removeprefix('valuation/'), {})
+        if (entry['asset'] in original_value.get('assets', [entry['source'].removeprefix('valuation/')])
+                and entry['condition_id'] in original_value.get('condition_ids', ())):
+            established = max(origin['known_ms'], origin['recorded_ms'])
+            registered_at = stamp(datetime.fromtimestamp(established / 1000, timezone.utc))
     return {'basket': group, 'id': key, 'entry': entry, 'weights': basket['weights'], 'currency': basket['currency'],
-            'cancel_when': cancel, 'valid_through': raw['valid_through'], 'registered_at': prior['registered_at'] if same else at}
+            'cancel_when': cancel, 'valid_through': raw['valid_through'], 'registered_at': registered_at}
 
 
-def verify_buy(db, basket, terms, funds, market, run_ref, previous_market, at, row, watch, amount, issued):
+def verify_buy(db, basket, terms, funds, market, run_ref, at, row, watch, amount, issued):
     key, entry = watch['id'], watch['entry']
-    if millis(watch['registered_at']) >= millis(at) or market == previous_market:
-        raise Conflict('recheck the previously registered opportunity against a newly frozen market')
+    if millis(watch['registered_at']) >= millis(at):
+        raise Conflict('recheck the registered opportunity with evidence observed after its formation')
     if key in issued:
         raise Conflict('this opportunity already has an issued recommendation')
     for item in issued.values():
         old = item.get('entry') or {}
         if (item['basket'] == watch['basket'] and item.get('valid_through') and millis(item['valid_through']) > millis(at)
-                and all(old.get(k) == entry.get(k) for k in ('asset', 'measure', 'currency', 'ceiling', 'test'))):
+                and all(old.get(k) == entry.get(k) for k in ('asset', 'measure', 'currency', 'ceiling', 'test', 'origin', 'condition_id'))):
             raise Conflict('retain the already issued recommendation for this live economic entry')
     execution = {'market': market, 'run': run_ref}
     observed = topup.entry_observation(db, row.get('observation'), terms[entry['source']], entry,
                                        watch['registered_at'], at, execution_basis=execution)
-    event = ([(v['period'], v['value']) for v in observed['periods']] if 'periods' in observed
+    event = ([entry['origin'], entry['condition_id']] if 'review_ref' in observed else
+             [(v['period'], v['value']) for v in observed['periods']] if 'periods' in observed
              else (observed['currency'], observed['price'], observed['observed_ms']))
     signal = fingerprint(encode([watch['basket'], observed['asset'], entry['measure'], entry.get('test'), event]))
     if any(item.get('signal') == signal for item in issued.values()):
@@ -194,6 +255,15 @@ def combined_allocation(groups, funds, cash, total, at):
         combined['growth_scenario_principal_by_asset'] = {asset: amount_text(value) for asset, value in growth.items()}
     if not chosen:
         return combined
+    funding = {}
+    for case in chosen:
+        unit = case['charges']['funding_unit']
+        funding[unit] = funding.get(unit, Decimal(0)) + Decimal(case['amount'])
+    if any(Decimal(funds['eligible'].get(unit) or '0') - Decimal(cash.get('pending_topups_by_currency', {}).get(unit, '0'))
+           - Decimal(funds['pool'].get('monthly_pending_by_currency', {}).get(unit, '0')) < draw for unit, draw in funding.items()):
+        raise Conflict('combine the actual settlement currency draws before sizing concurrent purchases')
+    combined['funding_by_currency'] = {k: amount_text(v) for k, v in funding.items()}
+    combined['simultaneous_adverse_change_cash'] = amount_text(sum(Decimal(c['adverse_change_cash']) for c in chosen))
     committed = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
     combined['after_contributions'] = topup.cash_forecast(funds, committed, total, at)
     if len(chosen) == 1:
@@ -260,6 +330,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         if not isinstance(row, dict) or row.get('decision') not in ('WAIT', 'BUY', 'UNRESOLVED'):
             raise ValueError('each active basket needs its own BUY, WAIT or UNRESOLVED decision')
         action = row['decision']
+        if row.get('basket_comparison') and row.get('decision_case'):
+            row = {**row, 'basket_comparison': {**row['basket_comparison'], 'decision_case': row['decision_case']}}
         terms = topup.basket_valuations(selected, basket)
         gaps = value_gaps(terms, basket)
         result = {'decision': action, 'currency': basket['currency'], 'weights': basket['weights'],
@@ -286,7 +358,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                 raise Conflict('price the registered percentage and independently value each constituent to verify an entry')
             if offer_pct != pct:
                 raise Conflict('the executable comparison must cover the recommended percentage')
-            offer, observation, signal = verify_buy(db, basket, terms, funds, market, run_ref, prior_payload.get('market'),
+            offer, observation, signal = verify_buy(db, basket, terms, funds, market, run_ref,
                                                     at, row, result['watch'], amount, issued)
             result.update(basket_comparison=offer, observation=observation)
             result['amount'] = amount_text(amount)
@@ -313,9 +385,21 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                                                    funds, basket['currency'], budget(base, offer_pct),
                                                    execution_basis={'market': market, 'run': run_ref}, cash_budget=True, require_positive=False)
                 result['basket_comparison'] = offer
-        cases = size_cases(funds, basket, terms, cash, at, row.get('sizes', []), offer=offer, offered_pct=offer_pct)
+        books = observed_books(db, row.get('books', {}), basket, terms, at, market, run_ref)
+        fees = trading_entry.fee_terms(db, row.get('fees'), basket['weights'], funds, basket['currency'], at,
+                                       execution_basis={'market': market, 'run': run_ref})
+        if offer and fees and offer.get('fee_terms') != fees:
+            raise Conflict('bind the same funding route and fees to the chosen offer and all candidate sizes')
+        cases = size_cases(funds, basket, terms, cash, at, row.get('sizes', []), offer=offer, offered_pct=offer_pct,
+                           books=books, decision_case=row.get('decision_case'), fees=fees)
         if offer and not any(Decimal(c['pct']) == offer_pct for c in cases):
             raise ValueError('include the amount covered by the executable offers in the size comparison')
+        opposed = any(min(Decimal(v) for v in r['advantage'].values()) < 0 < max(Decimal(v) for v in r['advantage'].values())
+                      for c in cases for r in c.get('cash_routes', ()) if r.get('advantage'))
+        if opposed and action in ('WAIT', 'BUY'):
+            if not row.get('decision_case'):
+                raise ValueError('name the scenario behind the allocation when economically plausible outcomes disagree')
+            result['scenario_basis'] = decisions._ranking_basis(db, terms, row.get('scenario_basis'), at)
         if pct and (len(cases) < 2 or amount_text(pct) not in [case['pct'] for case in cases]):
             raise ValueError('compare the proposed percentage and a distinct alternative with retaining cash')
         unresolved_comparison = cases and all(c['cash_order'] == 'UNKNOWN' for c in cases)
@@ -334,11 +418,20 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                                        and case.get('adverse_change_cash') is not None for case in cases):
             raise Conflict('the chosen amount must have a positive measured advantage over available cash')
         if action == 'BUY':
+            if any(not leg['offer'].get('filters', {}).get('LOT_SIZE') for leg in offer['legs'].values()):
+                raise Conflict('confirm each chosen product’s quantity increments and order limits')
+            if not offer.get('fee_terms') or any(f['scope'] not in ('MAIN', 'PUBLISHED_CEILING')
+                                                  for f in offer['fee_terms']['legs'].values()):
+                raise Conflict('bind the main-account rate or applicable dated venue tariff and actual funding path')
+            issued[result['watch']['id']]['funding_unit'] = offer['fee_terms']['funding_unit']
             marginal = incremental_size(cases, amount_text(pct))
             if marginal:
                 result['increment_over_smaller'] = marginal
         if cases:
             result['cases'] = cases
+            result['decision_case'] = cases[0]['decision_case']
+            if books:
+                result['book_sources'] = {asset: leg['offer']['source'] for asset, leg in books.items()}
         if pct:
             result.update(planned_pct=amount_text(pct), planned_amount=amount_text(amount))
         groups[group] = result
@@ -352,7 +445,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         raise Conflict('the total must equal the newly recommended amounts across groups')
     outstanding = Decimal(cash['pending_topups']) + total
     judgement.update(amount=None if action == 'UNRESOLVED' else amount_text(total),
-                     topup={'cash': cash, 'groups': groups, 'issued': issued, 'settlements': assignments,
+                     topup={'cash': cash, 'groups': groups, 'recommended_total': amount_text(total), 'issued': issued, 'settlements': assignments,
                             'outstanding': {STABLE_POOL: amount_text(outstanding)}, 'total_pct': amount_text(total_pct),
                             'retained': amount_text(base - total) if base is not None else None,
                             'retention_reason': retention, 'combined': combined_allocation(groups, funds, cash, total, at)})
@@ -386,10 +479,32 @@ def retained_text(plan):
     return f"预留定投后{qualified}留存 {retained:,.2f} U"
 
 
+def scenario_text(group):
+    cases = group.get('cases') or []
+    if not group.get('scenario_basis') or not cases:
+        return ''
+    case = next((c for c in cases if c['pct'] == group.get('planned_pct')), cases[0])
+    route = case.get('confirmed_cash_route') or next(iter(case.get('cash_routes', ())), {})
+    diff = route.get('advantage', {})
+    stress = 'HOLDING_RISK' if diff.get('HOLDING_RISK') != diff.get('BASE') else 'ADVERSE'
+    if not diff or stress not in diff or 'BASE' not in diff:
+        return ''
+    source = '、'.join(route['legs'])
+    price = {'OFFER': '按当轮卖盘', 'MARK': '按标时参考价', 'MIXED': '按已有卖盘及其余参考价'}[case['price_basis']]
+    return (f"{price}试算 {case['pct']}%（{case['amount']} {group['currency']}），若已观察的{source}利率延续 "
+            f"{case['horizon_days']} 天，扣费后基础情景相对留存 {Decimal(diff['BASE']):+.2f} U，"
+            f"压力情景相差 {Decimal(diff[stress]):+.2f} U。")
+
+
 def summary(choice):
     plan = choice['topup']
     group_actions = actions(plan)
     lines = []
+    if 'recommended_total' in plan:
+        pending = [group_actions[k]['label'] for k, r in plan['groups'].items() if r['decision'] == 'UNRESOLVED']
+        lines.append('本轮建议额外补仓 ' + plan['recommended_total'] + ' U' +
+                     ('，' + '、'.join(pending) + '的金额待核。' if pending else '。'))
     for key, row in plan['groups'].items():
-        lines.append(action_text(group_actions[key]) + '。' + (row.get('gap') or row['reason']) + ' ' + row['reconsider_when'])
+        lines.append(action_text(group_actions[key]) + '。' + (row.get('gap') or row['reason']) +
+                     scenario_text(row) + ' ' + row['reconsider_when'])
     return ' '.join([*lines, retained_text(plan) + '。' + plan['retention_reason']])

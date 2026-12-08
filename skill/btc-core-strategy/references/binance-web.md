@@ -17,6 +17,8 @@ U 本位线性合约的闭合周期使用币安原始成交 ID、汇总平仓量
 
 钱包总览按资产表头对应列读取资产价格、成本价和浮动盈亏，保留显示货币和时点。登录的理财账户选中“活期”后用 binanceFlexible(tab) 读取有赎回入口的 USDC、USDT 本金。在同一主账户身份下用 binanceSave 提交 {overview,flexible}，分别回读入库结果。
 
+需要核实单个现货交易对的个人费率时，在已登录主账户的该交易对页面，定位同时显示“我的／您的”及吃单费率的真实详情，用 binanceSpotFee(tab,detail) 取原文，经原 binanceSave 的 spot_fees 同步并按交易对与时点回读。公开普通用户表、子账户查询和历史成交费用分别标明来源。未见个人费率时仍可使用有依据的公开费率范围测算。
+
 已有补仓建议需要对账时，读取实际原币扣款或原币理财确认到账日期的币安单笔资金明细。用 binanceCashDetail(tab,detail,fields) 读取可见的原始详情，按 cash_activity 一起导入。fields 为 reference（完整交易号）、kind（SPEND 或 MATURITY）、currency、quantity、asset、settles_at、time_text，页面另列时区时给 display_offset。客户自定义单号可用 recommendation。其他交易号的用途只有在操作记录明确列出该号和建议 ID 时才能由现有 facts.project 的 OPERATIONS 对象 topup/<交易号> 关联。股票美元成交额与稳定币实际扣款各按其凭据入库。未取得扣款与用途关联时保留原占用。定期资金须有本息之外可确认的同币本金、到账日和已确认赎回状态，撤销时同步同一笔原记录。
 
 

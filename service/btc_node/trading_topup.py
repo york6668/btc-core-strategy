@@ -28,10 +28,12 @@ def quotes_price(quote, price, currency=None):
 
 
 def entry_terms(db, raw, valuations, basket, at):
-    if not isinstance(raw, dict) or raw.get('measure') not in ('PRODUCT_PRICE', 'ECONOMIC_VALUE'):
+    if not isinstance(raw, dict) or raw.get('measure') not in ('PRODUCT_PRICE', 'ECONOMIC_VALUE', 'MARKET_CONDITION'):
         raise ValueError('define the basket entry using an actual product price or a test of its economic value')
     is_price = raw['measure'] == 'PRODUCT_PRICE'
-    keys = {'measure', 'asset', 'source', 'quote', 'criterion'} | ({'currency', 'ceiling'} if is_price else {'test'})
+    is_condition = raw['measure'] == 'MARKET_CONDITION'
+    keys = {'measure', 'asset', 'source', 'quote', 'criterion'} | (
+        {'currency', 'ceiling'} if is_price else {'condition_id', 'origin'} if is_condition else {'test'})
     if set(raw) != keys:
         raise ValueError('identify the decisive asset, frozen valuation and observable entry criterion')
     anchor = decisions._ranking_basis(db, valuations, {k: raw[k] for k in ('source', 'quote')}, at)
@@ -47,7 +49,12 @@ def entry_terms(db, raw, valuations, basket, at):
                 *(item.get('criterion') for item in valuation.get('conditions', {}).values())]
     if not any(terms['criterion'] == p or terms['criterion'] in sentences(p) for p in passages if p):
         raise ValueError('select the observable product criterion from its frozen assessment, price implication, holding case or condition')
-    if is_price:
+    if is_condition:
+        check = valuation.get('conditions', {}).get(raw['condition_id'], {})
+        if not check.get('origin') or raw['origin'] != check['origin'] or terms['criterion'] != check['criterion']:
+            raise Conflict('use this product’s previously registered public condition and exact origin')
+        terms.update(condition_id=raw['condition_id'], origin=check['origin'])
+    elif is_price:
         unit = decisions._text(raw['currency'], 'price currency per unit of the named product')
         ceiling = decisions._decimal(raw['ceiling'], 'maximum price per unit of the named product')
         if not re.fullmatch('[A-Z][A-Z0-9]{1,9}', unit) or ceiling <= 0 or not quotes_price(anchor['quote'], ceiling, unit):
@@ -60,6 +67,23 @@ def entry_terms(db, raw, valuations, basket, at):
 
 def entry_observation(db, observation, terms, entry, known_at, at, *, execution_basis=None, require_met=True):
     after = millis(known_at)
+    if entry['measure'] == 'MARKET_CONDITION':
+        from .entities import Entities
+        check = (terms.get('conditions') or {}).get(entry['condition_id'], {})
+        ref = check.get('review_ref')
+        if (not ref or not isinstance(observation, dict) or observation.get('review_ref') != ref
+                or check.get('origin') != entry['origin'] or check.get('criterion') != entry['criterion']):
+            raise Conflict('reprice from the latest review of this product’s original condition')
+        review = Entities(db).get('REVIEW', ref['object_id'], version=ref['version'])
+        if (not review or decisions.binding(review) != ref or review['scope'] != 'PUBLIC'
+                or review['payload']['subject'] != entry['origin']
+                or review['payload']['condition_id'] != entry['condition_id'] or not after < review['known_ms'] <= millis(at)):
+            raise Conflict('the registered condition requires a subsequent bound public review')
+        met = review['payload']['outcome'] == 'SUPPORTED'
+        if require_met and not met:
+            raise Conflict('the complete registered condition has not been supported')
+        return {'asset': entry['asset'], 'review_ref': ref, 'observed_ms': review['known_ms'],
+                'outcome': review['payload']['outcome'], 'entry_met': met}
     if entry['measure'] == 'ECONOMIC_VALUE':
         return trading_entry.economics(db, observation, terms, entry, at, after, require_met=require_met)
     proof = trading_entry.ask(db, observation, terms, entry['asset'], at, after, execution_basis=execution_basis)
@@ -144,7 +168,7 @@ def cash_forecast(funds, outstanding, amount, at):
     return rows
 
 
-def held_group_downside(group, estimates, horizon, fx):
+def held_group_downside(group, estimates, horizon, fx, days=None):
     from .trading_accounts import COMMON_EXPOSURES
     total = Decimal(0)
     gaps = []
@@ -154,7 +178,7 @@ def held_group_downside(group, estimates, horizon, fx):
         estimate = estimates.get(asset, {})
         unit = estimate.get('currency')
         rate = '1' if unit == 'USD' else (fx.get(unit) or {}).get('price_usd')
-        if horizon and estimate.get('horizon') == horizon and rate:
+        if horizon and (estimate.get('horizon') == horizon or days and estimate.get('horizon_days') == days) and rate:
             return Decimal(estimate['adverse']) * Decimal(rate)
         return None
     for asset, row in group.items():
@@ -182,7 +206,7 @@ def held_group_downside(group, estimates, horizon, fx):
 
 
 def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *, comparison=None,
-                  quote_amount=None, settled=Decimal(0), amounts=None, risk_adjusted=False, price_legs=None):
+                  quote_amount=None, settled=Decimal(0), amounts=None, risk_adjusted=False, price_legs=None, decision_case=None):
     from .trading_accounts import COMMON_EXPOSURES, marginal_cash_yield
     full = Decimal(tranche)
     if amounts is None:
@@ -213,14 +237,16 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
     days = assumptions.get('horizon_days')
     cost = assumptions.get('cost_pct')
     if cost is not None:
-        cost = decisions._decimal(cost, 'combined trading, conversion and funding costs')
+        cost = decisions._decimal(cost, 'combined trading, conversion and funding costs', signed=bool(assumptions.get('charges')))
         decisions._text(assumptions.get('cost_basis'), 'source of the estimated transaction costs')
-    invested = Decimal(1) - cost / 100 if risk_adjusted and cost is not None else Decimal(1)
+    reserve = (assumptions.get('charges') or {}).get('reserve_cost_pct')
+    allocated_cost = Decimal(reserve) if reserve is not None else cost
+    invested = Decimal(1) - allocated_cost / 100 if risk_adjusted and cost is not None else Decimal(1)
     if invested <= 0:
         raise ValueError('the estimated costs consume the entire cash budget')
     base = adverse = risk_case = Decimal(0)
     gaps = {}
-    horizons = set()
+    leg_values = {}
     basket_estimates = []
     times = {}
     for asset, weight in basket['weights'].items():
@@ -229,15 +255,16 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         estimate = value.get('holding_estimate') or {}
         position = positions.get(asset, {})
         leg = (price_legs or (comparison or {}).get('legs', {})).get(asset, {})
-        if estimate.get('asset') != asset:
-            gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'
-            continue
-        unit = estimate['currency']
+        measured = estimate.get('asset') == asset
+        unit = estimate['currency'] if measured else (leg.get('offer') or {}).get('currency', 'USD')
         fx = '1' if unit == 'USD' else (funds.get('valuation_fx', {}).get(unit) or {}).get('price_usd')
+        if leg and leg.get('fill') and not leg['fill']['covered']:
+            gaps[asset] = leg['fill']['gap']
+            continue
         if leg and (risk_adjusted or leg['offer']['currency'] == unit):
             offer = leg['offer']
             offer_to_value, _ = trading_entry.valuation_conversion(funds, offer['currency'], unit, at)
-            entry = Decimal(offer['price']) * offer_to_value
+            entry = Decimal(leg.get('fill', {}).get('vwap', offer['price'])) * offer_to_value
             times[asset] = leg['offer']['observed_ms']
         elif position.get('price_usd') and fx:
             entry = Decimal(position['price_usd']) / Decimal(fx)
@@ -245,9 +272,22 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         else:
             gaps[asset] = '缺少可对齐币种的标时估值或卖一'
             continue
-        horizons.add(estimate['horizon'])
+        leg_values[asset] = {'entry': decisions._amount_text(entry), 'currency': unit, 'as_of': times[asset],
+                             'weight': str(weight)}
+        if not measured:
+            gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'
+            continue
         basket_estimates.append(estimate)
         share = Decimal(str(weight)) / 100
+        fill = leg.get('fill')
+        if fill:
+            spent = Decimal(fill['notional'])
+            leg_values[asset]['filled_fraction'] = decisions._amount_text(spent / (spent + Decimal(fill['unspent'])))
+            share *= Decimal(leg_values[asset]['filled_fraction'])
+        leg_values[asset].update(base=estimate['base'], adverse=estimate['adverse'], horizon=estimate['horizon'],
+                                 horizon_days=estimate.get('horizon_days'))
+        if estimate.get('linear_driver'):
+            leg_values[asset]['linear_driver'] = estimate['linear_driver']
         base += share * (Decimal(estimate['base']) / entry - 1)
         adverse += share * (Decimal(estimate['adverse']) / entry - 1)
         if risk_adjusted:
@@ -259,17 +299,30 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                 if terminal is None:
                     terminal = estimate['base'] if state == 'INTACT' else estimate['adverse']
                 risk_case += share * (Decimal(terminal) / entry - 1)
-    comparable = not gaps and len(horizons) == 1
+    durations = {e['horizon_days'] for e in basket_estimates if e.get('horizon_days')}
+    if risk_adjusted and (len(durations) > 1 or days and durations and days not in durations):
+        horizon = None
+        for estimate in basket_estimates:
+            if days is None or estimate.get('horizon_days') != days:
+                gaps[estimate['asset']] = '该项冻结估值的期限与本档比较期限不一致'
+    else:
+        horizon, days = trading_entry.cash_holding_period(basket_estimates, assumptions)
+    comparable = bool(basket_estimates) and not gaps and horizon is not None
     net_before_cash = None
-    if comparison:
+    returns = {}
+    selection = decision_case or ('HOLDING_RISK' if risk_adjusted else 'BASE')
+    if selection not in ('BASE', 'HOLDING_RISK', 'ADVERSE'):
+        raise ValueError('choose BASE, HOLDING_RISK or ADVERSE for the allocation judgement')
+    if comparable and cost is not None and days is not None:
+        gross_cases = {'BASE': base, 'ADVERSE': adverse}
+        if risk_adjusted:
+            gross_cases['HOLDING_RISK'] = risk_case
+        returns = {name: gross * invested - cost / 100 for name, gross in gross_cases.items()}
+        net_before_cash = returns[selection]
+    if comparison and not risk_adjusted:
         net_before_cash = (Decimal(comparison['net_advantage_pct']) + Decimal(comparison['cash_return_pct'])) / 100
-    elif comparable and cost is not None:
-        _, days = trading_entry.cash_holding_period(basket_estimates, assumptions)
-        if days is not None:
-            net_before_cash = (risk_case * invested if risk_adjusted else base) - cost / 100
-    horizon = next(iter(horizons)) if comparable else None
     estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values() if v.get('holding_estimate')}
-    existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}))
+    existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}), days)
     scenarios = []
     for amount in amounts:
         additional = max(Decimal(0), amount - settled)
@@ -277,7 +330,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         cash_return = None
         if yield_basis and type(days) is int and days > 0:
             cash_return = Decimal(yield_basis['annual_pct']) * days / 365
-        if comparison and amount == quote_amount and comparison.get('cash_reference'):
+        if comparison and amount == quote_amount and comparison.get('cash_reference') and not risk_adjusted:
             yield_basis = {'rate_type': comparison.get('cash_rate_type', 'DATED_REFERENCE'),
                            'reference': comparison['cash_reference']}
             cash_return = Decimal(comparison['cash_return_pct'])
@@ -285,17 +338,44 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         advantage = (additional * (net_before_cash - cash_return / 100)
                      if net_before_cash is not None and cash_return is not None else None)
         bounds = {}
-        if risk_adjusted and upper and net_before_cash is not None and cash_return is not None:
-            confirmed = [route for route in yield_basis.get('routes', ()) if route['rate_type'] == 'MARGINAL']
+        if risk_adjusted and yield_basis and type(days) is int and days > 0:
+            routes = []
+            for route in yield_basis.get('routes', ()):
+                cash_pct = Decimal(route['annual_pct']) * days / 365
+                thresholds = {}
+                for asset, leg in leg_values.items():
+                    if cost is None:
+                        continue
+                    fraction = invested * Decimal(leg.get('filled_fraction', '1'))
+                    required = Decimal(leg['entry']) * (1 + (cash_pct + cost) / (100 * fraction))
+                    target = {'terminal': decisions._amount_text(required), 'currency': leg['currency']}
+                    driver = leg.get('linear_driver')
+                    if driver and Decimal(leg['base']) != Decimal(leg['adverse']):
+                        relative = (required - Decimal(leg['adverse'])) / (Decimal(leg['base']) - Decimal(leg['adverse']))
+                        needed = Decimal(driver['adverse']) + relative * (Decimal(driver['base']) - Decimal(driver['adverse']))
+                        target.update(metric=driver['metric'], unit=driver['unit'], implied=decisions._amount_text(needed),
+                                      extrapolated=not 0 <= relative <= 1)
+                    thresholds[asset] = target
+                routes.append({**route, 'standalone_break_even': thresholds, 'cash_return_pct': decisions._amount_text(cash_pct),
+                               'retained_gain': decisions._amount_text(additional * cash_pct / 100),
+                               'advantage': {k: decisions._amount_text(additional * (v - cash_pct / 100))
+                                             for k, v in returns.items()}})
+            bounds['cash_routes'] = routes
+            confirmed = [route for route in routes if route['rate_type'] == 'MARGINAL']
             if confirmed:
                 best = max(confirmed, key=lambda route: Decimal(route['annual_pct']))
-                known_return = Decimal(best['annual_pct']) * days / 365
-                bounds = {'confirmed_cash_route': best, 'confirmed_cash_return_pct': decisions._amount_text(known_return),
-                          'advantage_ceiling_vs_cash': decisions._amount_text(additional * (net_before_cash - known_return / 100))}
+                bounds.update(confirmed_cash_route=best, confirmed_cash_return_pct=best['cash_return_pct'])
+                if selection in best['advantage']:
+                    bounds['advantage_ceiling_vs_cash'] = best['advantage'][selection]
         added = {a: decisions._amount_text(additional * invested * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
+        for asset, weight in basket['weights'].items():
+            fill = ((price_legs or {}).get(asset) or {}).get('fill')
+            if fill and fill.get('covered'):
+                used = Decimal(fill['notional'])
+                added[asset] = decisions._amount_text(Decimal(added[asset]) * used / (used + Decimal(fill['unspent'])))
         stress = None if not comparable or not settlement else additional * adverse * Decimal(settlement)
-        if risk_adjusted and comparable:
-            adverse_cash = additional * (adverse * invested - (1 - invested))
+        if risk_adjusted and comparable and cost is not None:
+            adverse_cash = additional * (adverse * invested - cost / 100)
             bounds['adverse_change_cash'] = decisions._amount_text(adverse_cash)
             stress = adverse_cash * Decimal(settlement) if settlement else None
         additional_loss = Decimal(0) if not additional else stress
@@ -317,7 +397,9 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
     return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
             'group_known_unrealized_usd': decisions._amount_text(group_pnl) if group_pnl is not None else None,
             'net_basket_return_pct': decisions._amount_text(net_before_cash * 100) if net_before_cash is not None else None,
-            'price_basis': 'OFFER' if comparison or price_legs else 'MARK',
+            'net_returns_pct': {k: decisions._amount_text(v * 100) for k, v in returns.items()},
+            'decision_case': selection, 'leg_values': leg_values,
+            'price_basis': 'MIXED' if price_legs and price_legs.keys() != basket['weights'].keys() else 'OFFER' if comparison or price_legs else 'MARK',
             'existing_group_stress_gaps': held_gaps, 'index_stress_proxies': proxies,
             'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'missing_account_marks': unvalued, 'marks_as_of': times,
             'common_horizon': horizon, 'horizon_days': days,

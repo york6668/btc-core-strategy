@@ -574,6 +574,8 @@ def apply(previous, receipt):
             path = re.fullmatch(pattern, url.path, re.IGNORECASE)
         elif name == 'flexible':
             path = url.path in (ROUTES['flexible'], ROUTES['flexible'] + '/simple-earn/flexible')
+        elif name == 'spot_fees':
+            path = re.fullmatch(r'/[a-zA-Z-]+/trade/[A-Z0-9]+_(?:USDT|USDC)', url.path)
         elif name == 'cash_activity':
             path = url.path in ('/zh-CN/my/wallet/history/overview', '/zh-CN/my/orders/convert/history',
                                 '/zh-CN/my/orders/exchange/tradehistory', '/zh-CN/my/wallet/account/earn')
@@ -584,6 +586,16 @@ def apply(previous, receipt):
         at = moment(item['as_of'])
         if name == 'overview':
             ledger[name] = asset_view(item, ledger.get(name, {}))
+        elif name == 'spot_fees':
+            pair = url.path.rsplit('/', 1)[1].replace('_', '')
+            original = item['original']
+            rates = re.findall(r'(?:Taker(?: fee)?|吃单(?:手续费率|费率)?)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%', original, re.I)
+            if (product != 'USD-M' or len(rates) != 1 or not re.search(r'我的|您的|你的|\byour\b', original, re.I)
+                    or dec(rates[0]) >= 100):
+                raise ValueError('read the personal taker rate displayed for this spot pair')
+            stored = state.setdefault('spot_fees', {})
+            if pair not in stored or millis(at) >= millis(stored[pair]['as_of']):
+                stored[pair] = {'taker_pct': num(dec(rates[0])), 'as_of': at, 'url': item['url'], 'scope': 'MAIN'}
         elif name == 'cash_activity':
             events = state.setdefault('cash_events', {})
             for row in item['rows']:
@@ -733,7 +745,7 @@ def personal_view(ledger):
             observation = {'status': 'PRESENT' if book else 'ABSENT', 'as_of': after['as_of'],
                            'source': 'BINANCE_WEB', **(book or {'quantity': '0'})}
     view = {'overview': decision_overview(ledger.get('overview', {})), 'positions': positions, 'short': observation,
-            'trade_windows': ledger.get('windows', []), 'flexible': ledger.get('flexible', {}),
+            'trade_windows': ledger.get('windows', []), 'spot_fees': ledger.get('spot_fees', {}), 'flexible': ledger.get('flexible', {}),
             'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
                             for k, event in ledger.get('cash_events', {}).items()}}
     if 'coin_futures' in ledger:

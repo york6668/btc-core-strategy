@@ -171,6 +171,14 @@ async function binanceCashDetail(tab, detail, fields) {
   return {url, as_of:new Date().toISOString(), rows:[{...fields,original}]};
 }
 
+async function binanceSpotFee(tab, detail) {
+  const url = await tab.url();
+  const location = new URL(url);
+  if (location.origin !== 'https://www.binance.com' || !/\/trade\/[A-Z0-9]+_(USDT|USDC)$/.test(location.pathname)
+      || await detail.count() !== 1 || !await detail.isVisible()) throw Error('需要当前交易对显示的个人吃单费率');
+  return {url, as_of: new Date().toISOString(), original: await detail.innerText({timeoutMs:3000})};
+}
+
 async function binancePositions(tab) {
   const url=await tab.url(), page=tab.playwright;
   const address=new URL(url);
