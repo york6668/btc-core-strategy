@@ -74,7 +74,7 @@
 
    对有效 TOPUP，先看 inputs.sizing。AVAILABLE_CASH_PERCENT 使用 `trading.personal {"topup_comparison":{}}` 读取同版 Docker 账本的已核可用 USDC＋USDT、已建议待结算款、两期定投日期和共同可补资金。已确认到账或到期资金按日期计入。只核实部分余额时用已核下限，资金待核时逐组保留未知。全账户敞口、原始成本和既有浮亏用于判断风险。额外补仓与本期定投各自评估。
 
-   对 baskets 内每一组单独评额外补仓。向 trading.personal 的 topup_comparison 提交 basket、sizes 和已取得的 books，各档以 pct 表示，给 cost_basis，只有估算费用时才给 cost_pct。已有部分成分报价或估值也提交。每档核对 cash_routes 中同金额同期限留存两种稳定币的收益，DATED_MARGINAL 标明余额日和费率日。看 net_returns_pct 和各路线的 advantage，基础、持有风险和全组压力采用相同的买价、费用和期间。若排序相反，组内给 decision_case 和 scenario_basis={source,quote}，reason 解释采用该情景的现有证据、集中敞口或下行代价。增投比较用 increment_over_smaller。核对难以估值的成分在 standalone_break_even 中持平所需的单位终值，再用财报和估值模型反推隐含经营条件。
+   对 baskets 内每一组单独评额外补仓。向 trading.personal 的 topup_comparison 提交 basket、sizes 和已取得的 books，各档以 pct 表示，给 cost_basis，只有估算费用时才给 cost_pct。已有部分成分报价或估值也提交。每档核对 cash_routes 中同金额同期限留存两种稳定币的收益，DATED_MARGINAL 标明余额日和费率日。看 net_returns_pct 和各路线的 advantage，基础、持有风险和全组压力采用相同的买价、费用和期间。若排序相反，组内给 decision_case 和 scenario_basis={source,quote}，reason 解释采用该情景的现有证据、集中敞口或下行代价。增投比较用 increment_over_smaller。核对难以估值的成分在 standalone_break_even 中持平所需的单位终值，再用财报和估值模型反推隐含经营条件。整组卖盘可核而估值未全时，break_even_invested_return_pct 给出已可买份额相对留存的持平回报。待核组的 reason 用本轮已确认的盘口、权益或经营披露说明仍影响金额的具体缺项。已用同币种购买时，底层换算只用于估值，缺主账户费率只影响净成交成本。
 
    按实际支付路径核各组盘口和费用。股票代币直接以 USDT 结算时，原股汇率与代币权益只进入估值。盘口、规则、费率和未用零头随各档金额重算。适用费率已核时在 basket_comparison 给 fees，其他档沿用同一套条款。买盘、价格或披露已有对应公开条件时，选该估值的 MARKET_CONDITION 及其 origin；trading.review 取得后置证据后，在该轮绑定实际 review_ref，刷新当轮盘口并重算金额。命中后也可选择等或待核。逐组提交 topup.groups、retention_reason 和适用的 settlements。第一句写本轮建议投入的合计以及仍待核的组，各组给金额、决定性理由和下次会改变动作的事实。完整量化比较留在对应成员。字段与实例见固定方法的“整组低点补仓的投资判断”。
 

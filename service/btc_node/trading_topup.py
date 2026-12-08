@@ -274,16 +274,17 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             continue
         leg_values[asset] = {'entry': decisions._amount_text(entry), 'currency': unit, 'as_of': times[asset],
                              'weight': str(weight)}
-        if not measured:
-            gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'
-            continue
-        basket_estimates.append(estimate)
         share = Decimal(str(weight)) / 100
         fill = leg.get('fill')
         if fill:
             spent = Decimal(fill['notional'])
-            leg_values[asset]['filled_fraction'] = decisions._amount_text(spent / (spent + Decimal(fill['unspent'])))
-            share *= Decimal(leg_values[asset]['filled_fraction'])
+            fraction = spent / (spent + Decimal(fill['unspent']))
+            leg_values[asset]['filled_fraction'] = decisions._amount_text(fraction)
+            share *= fraction
+        if not measured:
+            gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'
+            continue
+        basket_estimates.append(estimate)
         leg_values[asset].update(base=estimate['base'], adverse=estimate['adverse'], horizon=estimate['horizon'],
                                  horizon_days=estimate.get('horizon_days'))
         if estimate.get('linear_driver'):
@@ -341,6 +342,11 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         bounds = {}
         if risk_adjusted and yield_basis and type(days) is int and days > 0:
             routes = []
+            allocated = None
+            if (cost is not None and leg_values.keys() == basket['weights'].keys() and
+                    all('filled_fraction' in leg for leg in leg_values.values())):
+                allocated = invested * sum(Decimal(leg['weight']) * Decimal(leg['filled_fraction']) / 100
+                                           for leg in leg_values.values())
             for route in yield_basis.get('routes', ()):
                 cash_pct = Decimal(route['annual_pct']) * days / 365
                 thresholds = {}
@@ -361,6 +367,8 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                                'retained_gain': decisions._amount_text(additional * cash_pct / 100),
                                'advantage': {k: decisions._amount_text(additional * (v - cash_pct / 100))
                                              for k, v in returns.items()}})
+                if allocated:
+                    routes[-1]['break_even_invested_return_pct'] = decisions._amount_text((cash_pct + cost) / allocated)
             bounds['cash_routes'] = routes
             confirmed = [route for route in routes if route['rate_type'] == 'MARGINAL']
             if confirmed:

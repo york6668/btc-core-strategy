@@ -502,15 +502,22 @@ def retained_text(plan):
 
 def scenario_text(group):
     cases = group.get('cases') or []
-    if not group.get('scenario_basis') or not cases:
+    if not cases:
         return ''
     case = next((c for c in cases if c['pct'] == group.get('planned_pct')), cases[0])
     route = case.get('confirmed_cash_route') or next(iter(case.get('cash_routes', ())), {})
+    source = '、'.join(route.get('legs', ()))
+    if group['decision'] == 'UNRESOLVED' and case.get('depth_covers_size') and case.get('valuation_gaps'):
+        required = route.get('break_even_invested_return_pct')
+        if required is not None and route['rate_type'] in ('MARGINAL', 'DATED_MARGINAL'):
+            return (f"按本档费用估算，试投 {case['amount']} {group['currency']} 时，若 {source} 利率延续，"
+                    f"实际可买份额在 {case['horizon_days']} 天内含分配回报达到 {Decimal(required):.2f}%，才与留存打平。")
+    if not group.get('scenario_basis'):
+        return ''
     diff = route.get('advantage', {})
     stress = 'HOLDING_RISK' if diff.get('HOLDING_RISK') != diff.get('BASE') else 'ADVERSE'
     if not diff or stress not in diff or 'BASE' not in diff:
         return ''
-    source = '、'.join(route['legs'])
     price = {'OFFER': '按当轮卖盘', 'MARK': '按标时参考价', 'MIXED': '按已有卖盘及其余参考价'}[case['price_basis']]
     return (f"{price}试算 {case['pct']}%（{case['amount']} {group['currency']}），若已观察的{source}利率延续 "
             f"{case['horizon_days']} 天，扣费后基础情景相对留存 {Decimal(diff['BASE']):+.2f} U，"
@@ -526,6 +533,6 @@ def summary(choice):
         lines.append('本轮建议额外补仓 ' + plan['recommended_total'] + ' U' +
                      ('，' + '、'.join(pending) + '的金额待核。' if pending else '。'))
     for key, row in plan['groups'].items():
-        lines.append(action_text(group_actions[key]) + '。' + (row.get('gap') or row['reason']) +
+        lines.append(action_text(group_actions[key]) + '。' + (row.get('reason') or row['gap']) +
                      scenario_text(row) + ' ' + row['reconsider_when'])
     return ' '.join([*lines, retained_text(plan) + '。' + plan['retention_reason']])
