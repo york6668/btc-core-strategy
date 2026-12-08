@@ -340,19 +340,23 @@ def order_fill(offer, principal, weight, funds, currency):
     filters = offer.get('filters', {})
     lot = filters.get('LOT_SIZE', {})
     step = Decimal(lot.get('stepSize', '0'))
-    remaining, quantity = target, Decimal(0)
+    remaining, quantity, affordable = target, Decimal(0), Decimal(0)
     for price, available in levels:
         if remaining <= available * price:
             quantity += remaining / price
             remaining = Decimal(0)
+        else:
+            remaining -= available * price
+            quantity += available
+        if step:
+            # A higher limit can require more reserved cash for units already available at a lower limit.
+            affordable = max(affordable, min(quantity, target / price))
+        if not remaining:
             break
-        remaining -= available * price
-        quantity += available
     if remaining and (not step or remaining >= step * price):
         return {'covered': False, 'gap': '可见卖盘不足', 'visible_notional': dec._amount_text(target - remaining)}
     if step:
-        # A marketable limit reserves the full quantity at its worst permitted price.
-        quantity = (min(quantity, target / price) // step) * step
+        quantity = (affordable // step) * step
     if not quantity or quantity < Decimal(lot.get('minQty', '0')) or (Decimal(lot.get('maxQty', '0')) and quantity > Decimal(lot['maxQty'])):
         return {'covered': False, 'gap': '数量不符交易步长或数量限额'}
     pending, spend, count = quantity, Decimal(0), 0
