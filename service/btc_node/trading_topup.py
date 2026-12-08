@@ -182,7 +182,7 @@ def held_group_downside(group, estimates, horizon, fx):
 
 
 def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *, comparison=None,
-                  quote_amount=None, settled=Decimal(0), amounts=None, risk_adjusted=False):
+                  quote_amount=None, settled=Decimal(0), amounts=None, risk_adjusted=False, price_legs=None):
     from .trading_accounts import COMMON_EXPOSURES, marginal_cash_yield
     full = Decimal(tranche)
     if amounts is None:
@@ -228,7 +228,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                      next((v for v in terms.values() if asset in v.get('assets', ())), {}))
         estimate = value.get('holding_estimate') or {}
         position = positions.get(asset, {})
-        leg = (comparison or {}).get('legs', {}).get(asset, {})
+        leg = (price_legs or (comparison or {}).get('legs', {})).get(asset, {})
         if estimate.get('asset') != asset:
             gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'
             continue
@@ -253,7 +253,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             if state not in ('OPEN_RISK', 'IMPAIRED', 'INTACT'):
                 gaps[asset] = '该产品的持有依据仍待核实'
             else:
-                terminal = estimate['base'] if state == 'INTACT' else estimate['adverse']
+                terminal = (leg.get('risk_case') or {}).get('value', estimate['base'] if state == 'INTACT' else estimate['adverse'])
                 risk_case += share * (Decimal(terminal) / entry - 1)
     comparable = not gaps and len(horizons) == 1
     net_before_cash = None
@@ -280,6 +280,14 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         upper = (yield_basis or {}).get('rate_type') == 'UPPER_BOUND'
         advantage = (additional * (net_before_cash - cash_return / 100)
                      if net_before_cash is not None and cash_return is not None else None)
+        bounds = {}
+        if risk_adjusted and upper and net_before_cash is not None and cash_return is not None:
+            confirmed = [route for route in yield_basis.get('routes', ()) if route['rate_type'] == 'MARGINAL']
+            if confirmed:
+                best = max(confirmed, key=lambda route: Decimal(route['annual_pct']))
+                known_return = Decimal(best['annual_pct']) * days / 365
+                bounds = {'confirmed_cash_route': best, 'confirmed_cash_return_pct': decisions._amount_text(known_return),
+                          'advantage_ceiling_vs_cash': decisions._amount_text(additional * (net_before_cash - known_return / 100))}
         added = {a: decisions._amount_text(additional * invested * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
         stress = None if not comparable or not settlement else additional * adverse * Decimal(settlement)
         if risk_adjusted and stress is not None:
@@ -298,12 +306,12 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             'cash_return_upper_pct': str(cash_return) if upper and cash_return is not None else None,
             'advantage_vs_cash': '0' if not additional else decisions._amount_text(advantage) if advantage is not None and not upper else None,
             'advantage_floor_vs_cash': decisions._amount_text(advantage) if advantage is not None and upper else None,
-            'after_contributions': cash_forecast(funds, outstanding, additional, at)})
+            'after_contributions': cash_forecast(funds, outstanding, additional, at), **bounds})
     full_case = scenarios[-1]
     return {'account_status': account['status'], 'account_known_unrealized_usd': account.get('known_unrealized_usd'),
             'group_known_unrealized_usd': decisions._amount_text(group_pnl) if group_pnl is not None else None,
             'net_basket_return_pct': decisions._amount_text(net_before_cash * 100) if net_before_cash is not None else None,
-            'price_basis': 'OFFER' if comparison else 'MARK',
+            'price_basis': 'OFFER' if comparison or price_legs else 'MARK',
             'existing_group_stress_gaps': held_gaps, 'index_stress_proxies': proxies,
             'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'missing_account_marks': unvalued, 'marks_as_of': times,
             'common_horizon': horizon, 'horizon_days': days,
@@ -328,7 +336,13 @@ def cash_order(scenarios):
             difference = Decimal(exact)
             rank = 'AHEAD' if difference > 0 else 'BEHIND' if difference < 0 else 'EVEN'
         else:
-            rank = 'AHEAD' if floor is not None and Decimal(floor) > 0 else 'UNKNOWN'
+            ceiling = row.get('advantage_ceiling_vs_cash')
+            if floor is not None and Decimal(floor) > 0:
+                rank = 'AHEAD'
+            elif ceiling is not None and Decimal(ceiling) < 0:
+                rank = 'BEHIND'
+            else:
+                rank = 'UNKNOWN'
         order[row['amount']] = rank
     return order
 

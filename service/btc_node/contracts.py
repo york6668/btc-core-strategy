@@ -177,7 +177,7 @@ PERSONAL_RESULT = {
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'For TOPUP policy sizing=AVAILABLE_CASH_PERCENT read topup_comparison:{} for the common base and eligible groups. '
-                   'Submit topup={groups:{basket_id:{decision,reason,reconsider_when,gap?,watch?,pct?,sizes?,observation?,basket_comparison?}},retention_reason,settlements?}. '
+                   'Submit topup={groups:{basket_id:{decision,reason,reconsider_when,gap?,watch?,pct?,sizes?,comparison_pct?,observation?,basket_comparison?,exclusion_basis?}},retention_reason,settlements?}. '
                    'Use sizes:[{pct,cost_pct,cost_basis,horizon_days?}], watch:{id,entry,cancel_when,valid_through}; the service derives amounts. '
                    'Legacy TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
                    'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '

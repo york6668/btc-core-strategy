@@ -246,6 +246,17 @@ def cash_holding_period(estimates, assumptions):
     return frozen, days
 
 
+def order_depth(offer, principal, weight, funds, currency):
+    from .trading_accounts import STABLECOINS
+    if offer['currency'] == currency or offer['currency'] in STABLECOINS and currency in STABLECOINS:
+        rate = Decimal(1)
+    elif offer['currency'] == 'USD' and funds.get('valuation_fx', {}).get(currency):
+        rate = Decimal(funds['valuation_fx'][currency]['price_usd'])
+    else:
+        raise Conflict('bind the settlement conversion before sizing this order leg')
+    return Decimal(offer['quantity']) * Decimal(offer['price']) >= principal * Decimal(str(weight)) / 100 * rate
+
+
 def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None,
                  require_positive=True, cash_budget=False):
     legs = raw.get('legs') if isinstance(raw, dict) else None
@@ -299,13 +310,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
                 raise Conflict('bind the current exchange session, including its actual closing time')
             if 'quantity' not in offer or (offer['currency'] == 'USD' and not offer.get('session_verified')):
                 raise Conflict('verify offered quantity for every original-weight leg')
-            if offer['currency']==currency or offer['currency'] in STABLECOINS and currency in STABLECOINS:
-                unit_rate=Decimal(1)
-            elif offer['currency']=='USD' and funds.get('valuation_fx',{}).get(currency):
-                unit_rate=Decimal(funds['valuation_fx'][currency]['price_usd'])
-            else:
-                raise Conflict('bind the settlement conversion before sizing this order leg')
-            if Decimal(offer['quantity'])*Decimal(offer['price']) < amount*invested*Decimal(str(weight))/100*unit_rate:
+            if not order_depth(offer, amount * invested, weight, funds, currency):
                 raise Conflict('the native offer is too small for this tranche at the original weights')
         if asset == trigger.get('asset') and 'price' in trigger and offer != trigger:
             raise Conflict('use the same executable entry quote for the trigger and its basket leg')
