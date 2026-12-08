@@ -115,7 +115,10 @@ def _choice(record):
     payload = record['payload']
     result = payload['result']
     choice = {key: result[key] for key in ('decision', 'amount', 'month', 'planned_date', 'defer_until', 'cover_timing') if key in result}
-    if 'topup' in result:
+    if 'groups' in result.get('topup', {}):
+        from .trading_proportional import actions
+        choice['groups'] = actions(result['topup'])
+    elif 'topup' in result:
         plan = result['topup']
         watch = plan.get('watch') or {}
         choice.update(reserves=plan['reserves'], remaining=plan['remaining'], basket=watch.get('basket'),
@@ -175,7 +178,7 @@ def compare_members(database, prior_refs, records, reuse, reviews):
             if relation in ('CONTINUE', 'READY') and prior_choice != current_choice:
                 raise ValueError('changed action, amount, month or established price terms need a revised assessment')
             if relation == 'REPRICE' and any(prior_choice.get(k) != current_choice.get(k)
-                                             for k in ('decision', 'amount', 'currency', 'month', 'conditional_actions', 'plan_steps')):
+                                             for k in ('decision', 'amount', 'currency', 'month', 'conditional_actions', 'plan_steps', 'groups')):
                 raise ValueError('repricing the same arrangement must preserve its action and size')
             if relation == 'ADDITIONAL' and decisions.binding(current_record) == previous:
                 raise ValueError('an additional action must be a separately assessed choice')

@@ -14,7 +14,7 @@ import re
 PUBLIC_TERMS = {
     'effective_from', 'purpose', 'constraints', 'weights', 'budget', 'currency',
     'calendar', 'day_of_month', 'asset', 'product', 'minimum', 'limit',
-    'reserves', 'first_basket', 'first_amount', 'first_currency',
+    'reserves', 'first_basket', 'first_amount', 'first_currency', 'sizing',
 }
 
 
@@ -126,11 +126,13 @@ def public_markdown(snapshot):
         if p['kind'] == 'MONTHLY':
             continue
         if p['kind'] == 'TOPUP':
-            reserve = '、'.join(f'{value} {unit}' for unit, value in t['reserves'].items())
-            lines.extend(['', '## 整组低点补仓', '', t['purpose'], '', t['constraints'], '',
-                          f"初始补仓预算 {reserve}，已含首笔 {t['first_amount']} {t['first_currency']}，先评{name(t['first_basket'])}。"])
+            lines.extend(['', '## 整组低点补仓', '', t['purpose'], '', t['constraints']])
+            proportional = t.get('sizing') == 'AVAILABLE_CASH_PERCENT'
+            if not proportional:
+                reserve = '、'.join(f'{value} {unit}' for unit, value in t['reserves'].items())
+                lines.extend(['', f"初始补仓预算 {reserve}，已含首笔 {t['first_amount']} {t['first_currency']}，先评{name(t['first_basket'])}。"])
             periods = re.search(r'后续(两|一|二|三|\d+)期定投', t['constraints'])
-            if periods and set(t['reserves']) == {'USDC+USDT'} and all(g['currency'] in ('USDC', 'USDT') for g in groups.values()):
+            if periods and (proportional or set(t['reserves']) == {'USDC+USDT'}) and all(g['currency'] in ('USDC', 'USDT') for g in groups.values()):
                 n = {'一': 1, '两': 2, '二': 2, '三': 3}.get(periods[1])
                 n = int(periods[1]) if n is None else n
                 total = sum(Decimal(g['budget']) for g in groups.values()) * n

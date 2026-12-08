@@ -379,7 +379,9 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             member['planned_weights_pct'] = policy['weights']
         member.update(_fields(choice, ('decision', 'amount', 'month', 'reason', 'case_basis', 'risk', 'runner_up_amount',
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
-        if policy['kind'] == 'TOPUP':
+        if 'groups' in choice.get('topup', {}):
+            member.update({key: choice['topup'][key] for key in ('groups', 'cash', 'combined', 'retained', 'retention_reason')})
+        elif policy['kind'] == 'TOPUP':
             member.update(reserves=choice['topup']['reserves'], remaining=choice['topup']['remaining'])
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))
         if payload.get('account_basis'):

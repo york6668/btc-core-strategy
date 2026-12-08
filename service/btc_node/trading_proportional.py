@@ -1,0 +1,331 @@
+"""Size whole-basket additions against one dated, reconciled stablecoin balance."""
+from decimal import Decimal, ROUND_DOWN
+
+from . import trading_decisions as decisions, trading_entry, trading_topup as topup
+from .codec import Conflict, encode, fingerprint, millis
+from .trading_accounts import COMMON_EXPOSURES, STABLE_POOL, marginal_cash_yield
+
+
+def amount_text(value):
+    return None if value is None else decisions._amount_text(value)
+
+
+def percent(raw):
+    value = decisions._decimal(raw, 'share of available top-up cash in percent')
+    if not 0 < value <= 100:
+        raise ValueError('a proposed positive allocation must be within 100% of available cash')
+    return value
+
+
+def budget(base, pct):
+    return (base * pct / 100).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
+
+
+def capital(funds, prior, at, additions=None):
+    issued = dict(prior.get('issued', {}))
+    assignments = topup.settlement_refs(funds, issued, prior.get('settlements', {}), additions)
+    settled = topup.settled_amounts(funds, issued, assignments, cap_at_advice=True)
+    pending = sum((Decimal(item['amount']) - settled[key] for key, item in issued.items()), Decimal(0))
+    pool = funds.get('pool', {})
+    committed = pending + Decimal(pool.get('monthly_pending', '0'))
+    dates = topup.cash_forecast(funds, committed, Decimal(0), at) if pool.get('scheduled_dates') and pool.get('eligible') is not None else None
+    base = None
+    if dates and len(dates) >= 2:
+        today = Decimal(pool['eligible']) - committed
+        base = max(Decimal(0), min(today, *(Decimal(row['balance']) for row in dates)))
+    return {'base': amount_text(base), 'eligible': pool.get('eligible'), 'complete': pool.get('complete', False),
+            'balance_as_of': pool.get('balance_as_of'), 'after_contributions': dates,
+            'pending_topups': amount_text(pending), 'pending_monthly': pool.get('monthly_pending', '0')}, issued, assignments
+
+
+def value_gaps(terms, basket):
+    gaps = {}
+    for asset in basket['weights']:
+        values = [v for v in terms.values() if asset in v.get('assets', ())]
+        if not any((v.get('holding_estimate') or {}).get('asset') == asset for v in values):
+            gaps[asset] = next((v['holding_value_gap'] for v in values if v.get('holding_value_gap')),
+                               '缺少对应产品的独立持有期估值')
+    return gaps
+
+
+def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct=None):
+    if not isinstance(sizes, list):
+        raise ValueError('supply candidate sizes as a list of {pct,cost_pct,cost_basis}')
+    if not sizes:
+        return []
+    if cash['base'] is None or 'cost_account' not in funds:
+        raise Conflict('a measured size needs confirmed spendable cash and the bound account')
+    base = Decimal(cash['base'])
+    pending = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
+    cases = []
+    amounts = set()
+    for item in sizes:
+        if not isinstance(item, dict):
+            raise ValueError('each size needs its percentage and cost estimate')
+        pct = percent(item.get('pct'))
+        amount = budget(base, pct)
+        if amount <= 0 or amount in amounts:
+            raise ValueError('compare distinct positive amounts after rounding the shares of cash')
+        amounts.add(amount)
+        cost = decisions._decimal(item.get('cost_pct'), 'cost percentage at this size')
+        decisions._text(item.get('cost_basis'), 'execution cost basis at this size')
+        proof = offer if pct == offered_pct else None
+        if proof and Decimal(proof['cost_pct']) != cost:
+            raise Conflict('the execution comparison and size must use the same trading costs')
+        view = topup.compare_sizes(funds, basket, amount, terms, pending, at, item, comparison=proof,
+                                   quote_amount=amount, amounts=(amount,), risk_adjusted=True)
+        row = view['scenarios'][0]
+        cases.append({**row, 'pct': amount_text(pct), 'cost_pct': amount_text(cost), 'cost_basis': item['cost_basis'],
+                      'estimated_cost': amount_text(amount * cost / 100),
+                      'price_basis': view['price_basis'], 'cash_order': view['cash_order'][row['amount']],
+                      'horizon_days': view['horizon_days'], 'net_basket_return_pct': view['net_basket_return_pct'],
+                      'group_cost_gaps': view['group_cost_gaps'], 'valuation_gaps': view['valuation_gaps']})
+    return sorted(cases, key=lambda row: Decimal(row['pct']))
+
+
+def preview(db, policy, selected, market, previous, at, request, run_ref):
+    prior = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
+    funds = policy.get('planning_funds', {})
+    cash, _, _ = capital(funds, prior, at, request.get('settlements'))
+    baskets = policy['baskets']
+    result = {'cash': cash, 'market': market, 'account_basis': policy.get('account_view', {}).get('basis'),
+              'baskets': {key: {**basket, 'valuation_gaps': value_gaps(topup.basket_valuations(selected, basket), basket)}
+                          for key, basket in baskets.items()}}
+    if not request.keys() <= {'basket', 'sizes', 'pct', 'basket_comparison', 'settlements'}:
+        raise ValueError('use basket and percentage sizes under the proportional policy')
+    if not request.get('basket'):
+        if request.keys() - {'settlements'}:
+            raise ValueError('choose a basket to compare its percentage sizes')
+        return result
+    group = request['basket']
+    if group not in baskets:
+        raise ValueError('choose an active whole basket')
+    basket = baskets[group]
+    terms = topup.basket_valuations(selected, basket)
+    offer = offered_pct = None
+    if request.get('basket_comparison'):
+        offered_pct = percent(request.get('pct'))
+        if cash['base'] is None or not budget(Decimal(cash['base']), offered_pct):
+            raise Conflict('no confirmed cash for this offer')
+        offer = trading_entry.basket_value(db, request['basket_comparison'], basket['weights'], terms, at, 0, {},
+                                           funds, basket['currency'], budget(Decimal(cash['base']), offered_pct),
+                                           execution_basis={'market': market, 'run': run_ref}, require_positive=False, cash_budget=True)
+    cases = size_cases(funds, basket, terms, cash, at, request.get('sizes', []), offer=offer, offered_pct=offered_pct)
+    if offered_pct and not any(Decimal(c['pct']) == offered_pct for c in cases):
+        raise ValueError('include the quoted percentage in the size comparison')
+    return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
+
+
+def previous_watch(prior, group):
+    if 'groups' in prior:
+        return (prior['groups'].get(group) or {}).get('watch')
+    watch = prior.get('watch') or {}
+    if watch.get('basket') == group and prior.get('entry_recorded_at') and prior.get('weights') and prior.get('currency'):
+        return {**watch, 'weights': prior['weights'], 'currency': prior['currency'], 'registered_at': prior['entry_recorded_at']}
+
+
+def registered_watch(db, group, basket, raw, prior, terms, at):
+    fields = {'id', 'entry', 'cancel_when', 'valid_through'}
+    if isinstance(raw, dict) and prior and all(raw[k] == prior.get(k) for k in raw.keys() - fields):
+        raw = {k: v for k, v in raw.items() if k in fields}
+    if not isinstance(raw, dict) or set(raw) != fields:
+        raise ValueError('give the opportunity id, economic entry, cancellation and expiry for this group')
+    key = decisions._text(raw['id'], 'opportunity identity')
+    cancel = decisions._text(raw['cancel_when'], 'economic invalidation of the opportunity')
+    if millis(raw['valid_through']) <= millis(at):
+        raise Conflict('renew or withdraw the expired basket opportunity')
+    same = (prior and prior['id'] == key and prior['entry'] == raw['entry'] and prior['cancel_when'] == cancel and
+            prior['weights'] == basket['weights'] and prior['currency'] == basket['currency'] and
+            millis(prior['valid_through']) > millis(at))
+    entry = prior['entry'] if same else topup.entry_terms(db, raw['entry'], terms, basket, at)
+    if entry['source'] not in terms:
+        raise Conflict('reassess this watch against a current valuation of its own product')
+    return {'basket': group, 'id': key, 'entry': entry, 'weights': basket['weights'], 'currency': basket['currency'],
+            'cancel_when': cancel, 'valid_through': raw['valid_through'], 'registered_at': prior['registered_at'] if same else at}
+
+
+def verify_buy(db, basket, terms, funds, market, run_ref, previous_market, at, row, watch, amount, issued):
+    key, entry = watch['id'], watch['entry']
+    if millis(watch['registered_at']) >= millis(at) or market == previous_market:
+        raise Conflict('recheck the previously registered opportunity against a newly frozen market')
+    if key in issued:
+        raise Conflict('this opportunity already has an issued recommendation')
+    for item in issued.values():
+        old = item.get('entry') or {}
+        if (item['basket'] == watch['basket'] and item.get('valid_through') and millis(item['valid_through']) > millis(at)
+                and all(old.get(k) == entry.get(k) for k in ('asset', 'measure', 'currency', 'ceiling', 'test'))):
+            raise Conflict('retain the already issued recommendation for this live economic entry')
+    execution = {'market': market, 'run': run_ref}
+    observed = topup.entry_observation(db, row.get('observation'), terms[entry['source']], entry,
+                                       watch['registered_at'], at, execution_basis=execution)
+    event = ([(v['period'], v['value']) for v in observed['periods']] if 'periods' in observed
+             else (observed['currency'], observed['price'], observed['observed_ms']))
+    signal = fingerprint(encode([watch['basket'], observed['asset'], entry['measure'], entry.get('test'), event]))
+    if any(item.get('signal') == signal for item in issued.values()):
+        raise Conflict('the same observed opportunity has already been funded')
+    offer = trading_entry.basket_value(db, row.get('basket_comparison'), basket['weights'], terms, at,
+                                       millis(watch['registered_at']), observed, funds, basket['currency'], amount,
+                                       execution_basis=execution, cash_budget=True, require_positive=False)
+    return offer, observed, signal
+
+
+def combined_allocation(groups, funds, cash, total, at):
+    chosen = [next(c for c in row['cases'] if c['pct'] == row['planned_pct'])
+              for row in groups.values() if row['decision'] == 'BUY']
+    shared = {key: sum((Decimal(c['added_exposure'].get(asset, '0')) for c in chosen for asset in assets), Decimal(0))
+              for key, assets in COMMON_EXPOSURES.items()}
+    combined = {'common_exposures': {key: amount_text(value) for key, value in shared.items() if value},
+                'after_contributions': cash['after_contributions']}
+    if not chosen:
+        return combined
+    committed = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
+    combined['after_contributions'] = topup.cash_forecast(funds, committed, total, at)
+    if len(chosen) == 1:
+        return combined
+    # Until each holding horizon ends, the remaining simultaneous allocations draw on the same yield tiers.
+    interest = Decimal(0)
+    start = 0
+    paths = []
+    for end in sorted({c['horizon_days'] for c in chosen}):
+        principal = sum(Decimal(c['amount']) for c in chosen if c['horizon_days'] >= end)
+        basis = marginal_cash_yield(funds, principal)
+        if not basis:
+            raise Conflict('confirm the cash alternative on the combined amount before recommending simultaneous purchases')
+        rate = Decimal(basis['annual_pct'])
+        for row in groups.values():
+            offer = row.get('basket_comparison') or {}
+            if offer.get('cash_reference') and offer['horizon_days'] >= end:
+                rate = max(rate, Decimal(offer['cash_annual_rate_pct']))
+        interest += principal * rate * (end - start) / 36500
+        paths.append({'from_day': start, 'through_day': end, 'principal': amount_text(principal),
+                      'compared_annual_pct': amount_text(rate), 'yield_basis': basis})
+        start = end
+    net = sum(Decimal(c['amount']) * Decimal(c['net_basket_return_pct']) / 100 for c in chosen)
+    if net <= interest:
+        raise Conflict('compare a different combination or retain cash: combined costs and cash yield absorb the advantage')
+    return {**combined, 'cash_yield_periods': paths, 'net_gain_less_compared_cash': amount_text(net - interest)}
+
+
+def assess(db, policy, proposal, judgement, selected, market, previous, at, run_ref):
+    plan = proposal.get('topup') or {}
+    inputs = plan.get('groups')
+    baskets = policy['baskets']
+    if not baskets or not isinstance(inputs, dict) or inputs.keys() != baskets.keys():
+        raise ValueError('assess every active scheduled basket separately in topup.groups')
+    retention = decisions._text(plan.get('retention_reason'), 'why the combined exposure and value of waiting justify this total')
+    prior_payload = (previous or {}).get('payload', {})
+    prior = prior_payload.get('result', {}).get('topup', {})
+    funds = policy.get('planning_funds', {})
+    cash, issued, assignments = capital(funds, prior, at, plan.get('settlements'))
+    base = Decimal(cash['base']) if cash['base'] is not None else None
+    groups = {}
+    watch_ids = set()
+    total = total_pct = Decimal(0)
+    for group, basket in baskets.items():
+        row = inputs[group]
+        if not isinstance(row, dict) or row.get('decision') not in ('WAIT', 'BUY', 'UNRESOLVED'):
+            raise ValueError('each active basket needs its own BUY, WAIT or UNRESOLVED decision')
+        action = row['decision']
+        terms = topup.basket_valuations(selected, basket)
+        gaps = value_gaps(terms, basket)
+        result = {'decision': action, 'currency': basket['currency'], 'weights': basket['weights'],
+                  'reason': decisions._text(row.get('reason'), 'decisive evidence for this basket'),
+                  'reconsider_when': decisions._text(row.get('reconsider_when'), 'observable condition for the next assessment'),
+                  'amount': None if action == 'UNRESOLVED' else '0', 'valuation_gaps': gaps}
+        if action == 'UNRESOLVED':
+            result['gap'] = decisions._text(row.get('gap'), 'missing evidence that could change this group')
+        if row.get('watch'):
+            result['watch'] = registered_watch(db, group, basket, row['watch'], previous_watch(prior, group), terms, at)
+            key = result['watch']['id']
+            if key in watch_ids or (key in issued and issued[key]['basket'] != group):
+                raise Conflict('each basket opportunity needs its own identity')
+            watch_ids.add(key)
+        pct = percent(row['pct']) if row.get('pct') is not None else None
+        amount = budget(base, pct) if base is not None and pct else None
+        if pct and ('watch' not in result or amount is None or amount <= 0):
+            raise ValueError('bind a planned positive percentage to an observable entry and available cash')
+        offer = None
+        if action == 'BUY' or row.get('observation') or row.get('basket_comparison'):
+            if not pct or gaps:
+                raise Conflict('price the registered percentage and independently value each constituent to verify an entry')
+            offer, observation, signal = verify_buy(db, basket, terms, funds, market, run_ref, prior_payload.get('market'),
+                                                    at, row, result['watch'], amount, issued)
+            result.update(basket_comparison=offer, observation=observation)
+        if action == 'BUY':
+            result['amount'] = amount_text(amount)
+            watch = result['watch']
+            issued[watch['id']] = {k: watch[k] for k in ('basket', 'entry', 'weights', 'valid_through', 'currency')}
+            issued[watch['id']].update(amount=result['amount'], pct=amount_text(pct), base=cash['base'], issued_at=at, signal=signal)
+            total_pct += pct
+            total += amount
+        cases = size_cases(funds, basket, terms, cash, at, row.get('sizes', []), offer=offer, offered_pct=pct)
+        if pct and (len(cases) < 2 or amount_text(pct) not in [case['pct'] for case in cases]):
+            raise ValueError('compare the proposed percentage and a distinct alternative with retaining cash')
+        if action == 'WAIT' and gaps and (base != 0 or not cash['complete']):
+            exclusion = row.get('exclusion_basis')
+            if not exclusion:
+                raise Conflict('record an unresolved valuation or cite decisive frozen evidence for waiting despite the gaps')
+            result['exclusion_basis'] = decisions._ranking_basis(db, terms, exclusion, at)
+        if action == 'WAIT' and not gaps and base and len(cases) < 2:
+            raise ValueError('compare a smaller and a larger percentage for a funded, valued basket before choosing to wait')
+        if action == 'WAIT' and base is None:
+            raise Conflict('mark the available cash as unresolved when it has no confirmed lower bound')
+        if action == 'WAIT' and offer and any(c['cash_order'] == 'AHEAD' for c in cases):
+            result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
+        if action == 'BUY' and not any(case['pct'] == amount_text(pct) and case['cash_order'] == 'AHEAD' for case in cases):
+            raise Conflict('the chosen amount must have a positive measured advantage over available cash')
+        if cases:
+            result['cases'] = cases
+        if pct:
+            result.update(planned_pct=amount_text(pct), planned_amount=amount_text(amount))
+        groups[group] = result
+    if total_pct > 100 or (base is not None and total > base):
+        raise Conflict('the simultaneous recommendations exceed the shared available cash')
+    actions = {row['decision'] for row in groups.values()}
+    action = 'BUY' if 'BUY' in actions else 'UNRESOLVED' if actions == {'UNRESOLVED'} else 'WAIT'
+    if judgement['decision'] != action:
+        raise ValueError('aggregate the group actions: BUY if any buys, UNRESOLVED if all unresolved, otherwise WAIT')
+    if proposal.get('amount') is not None and (action == 'UNRESOLVED' or decisions._decimal(proposal['amount'], 'total recommended cash') != total):
+        raise Conflict('the total must equal the newly recommended amounts across groups')
+    outstanding = Decimal(cash['pending_topups']) + total
+    judgement.update(amount=None if action == 'UNRESOLVED' else amount_text(total),
+                     topup={'cash': cash, 'groups': groups, 'issued': issued, 'settlements': assignments,
+                            'outstanding': {STABLE_POOL: amount_text(outstanding)}, 'total_pct': amount_text(total_pct),
+                            'retained': amount_text(base - total) if base is not None else None,
+                            'retention_reason': retention, 'combined': combined_allocation(groups, funds, cash, total, at)})
+
+
+def actions(plan):
+    result = {}
+    for key, row in plan['groups'].items():
+        selected = {k: row[k] for k in ('decision', 'currency', 'amount', 'weights')}
+        if row['decision'] == 'BUY':
+            selected.update(pct=row['planned_pct'], tranche_id=row['watch']['id'])
+        result[key] = selected
+    return result
+
+
+def action_text(row):
+    group = '／'.join(row['weights'])
+    if row['decision'] == 'UNRESOLVED':
+        return group + ' 额外补仓待核'
+    if row['decision'] == 'BUY':
+        return f"{group} 补 {row['amount']} {row['currency']}（可补资金的 {row['pct']}%）"
+    return f"{group} 补 0 {row['currency']}"
+
+
+def retained_text(plan):
+    if plan['retained'] is None:
+        return '预留定投后的可留存金额待核'
+    retained = Decimal(plan['retained']).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
+    qualified = '已核最低' if not plan['cash']['complete'] else ''
+    return f"预留定投后{qualified}留存 {retained:,.2f} U"
+
+
+def summary(choice):
+    plan = choice['topup']
+    lines = ['，'.join(action_text(row) for row in actions(plan).values()) + '。',
+             retained_text(plan) + '。' + plan['retention_reason']]
+    for row in plan['groups'].values():
+        lines.append('／'.join(row['weights']) + ' 组，' + (row.get('gap') or row['reason']) + ' ' + row['reconsider_when'])
+    return ' '.join(lines)

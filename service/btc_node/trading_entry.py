@@ -246,7 +246,8 @@ def cash_holding_period(estimates, assumptions):
     return frozen, days
 
 
-def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None, require_positive=True):
+def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None,
+                 require_positive=True, cash_budget=False):
     legs = raw.get('legs') if isinstance(raw, dict) else None
     if not isinstance(legs, dict) or legs.keys() != weights.keys():
         raise ValueError('compare every original-weight constituent with cash over the same holding period')
@@ -277,6 +278,9 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
     if rate is None or abs(cash - Decimal(rate) * days / 365) > Decimal('0.005'):
         raise Conflict('match the horizon return to the rate applicable to this amount')
     costs = number(raw.get('cost_pct'), 'combined trading, FX and funding costs in percent')
+    invested = Decimal(1) - costs / 100 if cash_budget else Decimal(1)
+    if invested <= 0:
+        raise ValueError('the gross cash budget must cover the costs and leave investable principal')
     result = {'horizon': horizon, 'horizon_days': days, 'cash_annual_rate_pct': rate, 'cash_rate_type': rate_type,
               'cash_reference': cash_reference, 'cash_return_pct': dec._amount_text(cash), 'cost_pct': dec._amount_text(costs),
               'cash_basis': dec._text(raw.get('cash_basis'), 'retained shared-cash return and assumptions'),
@@ -301,7 +305,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
                 unit_rate=Decimal(funds['valuation_fx'][currency]['price_usd'])
             else:
                 raise Conflict('bind the settlement conversion before sizing this order leg')
-            if Decimal(offer['quantity'])*Decimal(offer['price']) < amount*Decimal(str(weight))/100*unit_rate:
+            if Decimal(offer['quantity'])*Decimal(offer['price']) < amount*invested*Decimal(str(weight))/100*unit_rate:
                 raise Conflict('the native offer is too small for this tranche at the original weights')
         if asset == trigger.get('asset') and 'price' in trigger and offer != trigger:
             raise Conflict('use the same executable entry quote for the trigger and its basket leg')
@@ -334,7 +338,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
             fair = downside
         gross += Decimal(str(weight)) * (fair / Decimal(offer['price']) - 1)
         result['legs'][asset] = item
-    advantage = gross - cash - costs
+    advantage = gross * invested - cash - costs
     if require_positive and advantage <= 0:
         raise Conflict('the original-weight investment offers no positive advantage over holding the settlement currency')
     return {**result, 'net_advantage_pct': dec._amount_text(advantage)}

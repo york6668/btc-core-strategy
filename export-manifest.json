@@ -62,6 +62,7 @@
     "service/btc_node/trading_report.py",
     "service/btc_node/trading_entry.py",
     "service/btc_node/trading_topup.py",
+    "service/btc_node/trading_proportional.py",
     "service/btc_node/trading_report_inputs.py",
     "service/btc_node/trading_public_report.py",
     "service/btc_node/trading_risk_seed.py",

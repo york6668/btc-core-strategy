@@ -26,7 +26,7 @@ FIELDS = {
     'MONTHLY': {'weights', 'budget', 'currency', 'calendar', 'day_of_month', 'purpose', 'constraints'},
     'OPPORTUNITY': {'asset', 'product', 'budget', 'minimum', 'currency', 'calendar', 'limit', 'purpose', 'constraints'},
     'POSITION': {'position', 'baseline', 'purpose', 'constraints'},
-    'TOPUP': {'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
+    'TOPUP': {'sizing', 'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
 }
 DECLARATION = re.compile(r'^## (\d{4}-\d{2}-\d{2}) (END )?(MONTHLY|POSITION|OPPORTUNITY|TOPUP) ([a-z0-9][a-z0-9-]*)$', re.MULTILINE)
 NUM = r'(?:[0-9]+(?:,[0-9]{3})*)(?:\.[0-9]+)?'
@@ -112,6 +112,9 @@ def _policy(kind, fields):
         if values.get('calendar') is not None:
             view['calendar'] = _calendar(values['calendar'])
         values.update({k: v for k, v in view.items() if k != 'kind'})
+    elif kind == 'TOPUP' and 'sizing' in values:
+        if values['sizing'] != 'AVAILABLE_CASH_PERCENT' or values.keys() & {'reserves', 'first_basket', 'first_amount', 'first_currency'}:
+            raise ValueError('use one sizing policy for the active whole baskets')
     elif kind == 'TOPUP':
         reserves = values.get('reserves')
         from .trading_accounts import STABLECOINS, STABLE_POOL
@@ -221,7 +224,10 @@ def _verify_fields(policy, refs):
         for key in ('purpose', 'constraints', 'effective_from'):
             if not any(inputs[key] in ref['quote'] for ref in refs):
                 raise Conflict('cite the confirmed wording for policy ' + key)
-    if policy['kind'] == 'TOPUP':
+    if policy['kind'] == 'TOPUP' and 'sizing' in inputs:
+        if source.splitlines().count('- 补仓定额 ' + inputs['sizing']) != 1:
+            raise Conflict('bind proportional sizing to the confirmed basket policy')
+    elif policy['kind'] == 'TOPUP':
         rows = [line for line in source.splitlines() if line.startswith('- 初始补仓参数 ')]
         if len(rows) != 1 or json.loads(rows[0].removeprefix('- 初始补仓参数 ')) != {
                 k: inputs[k] for k in ('reserves', 'first_basket', 'first_amount', 'first_currency')}:
@@ -533,6 +539,8 @@ def explicit_mandates(files, at, *, declarations=None):
                 key, _, value = content.partition(' ')
                 if key == '初始补仓参数':
                     terms.update(json.loads(value))
+                elif key == '补仓定额':
+                    terms['sizing'] = value
                 elif key in ('用途', '约束'):
                     terms[{'用途': 'purpose', '约束': 'constraints'}[key]] = value
                 else:

@@ -265,6 +265,11 @@ def check_allocation_amounts(item, text, terms):
     """Check the actual final copy against the amounts known for this allocation."""
     if terms.get('unavailable') or item == POSITION_SUBJECT:
         return
+    if terms.get('kind') == 'TOPUP' and 'groups' in terms:
+        from .trading_proportional import action_text
+        if any(action_text(group) not in text for group in terms['groups'].values()) or terms['retained_text'] not in text:
+            raise Conflict('show each adopted basket action and the retained available cash')
+        return
     if item == 'cash':
         if any(isinstance(v, dict) for v in terms.values()):
             if cash_summary(terms) not in text and cash_summary(terms, legacy=True) not in text:

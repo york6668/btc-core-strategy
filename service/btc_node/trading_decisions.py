@@ -324,7 +324,7 @@ def joint_reason_gap(conclusion, records, *, scenarios=()):
         if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
             return 'explain the joint risk effect of the adopted allocations without reopening the monthly timing decision'
     topups = [r['payload']['result'] for r in records.values() if r['payload']['policy']['kind'] == 'TOPUP']
-    if len(topups) == 1:
+    if len(topups) == 1 and 'groups' not in topups[0].get('topup', {}):
         choice = topups[0]
         for match in re.finditer(r'(?:本轮|本次|这次)(?:建议)?(?:整组)?补(?:仓)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(USDC|USDT)(?![A-Za-z])', conclusion, re.I):
             unit = choice.get('topup', {}).get('currency')
@@ -1797,6 +1797,8 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         raise ValueError('the choice must match its investment purpose')
     applied_policy = {'kind': kind, 'basis': _text(policy.get('basis'), 'applicable policy and facts'),
                       **{key: fields[key] for key in ('purpose', 'constraints', 'effective_from')}}
+    if kind == 'TOPUP' and 'sizing' in fields:
+        applied_policy['sizing'] = fields['sizing']
     if policy.get('source'):
         applied_policy['source'] = policy['source']
     ranked_monthly = kind == 'MONTHLY' and choice != 'UNRESOLVED'

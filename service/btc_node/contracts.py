@@ -176,7 +176,10 @@ PERSONAL_RESULT = {
                    'to account_view when the reconciled funding or exposure independently changes the contribution. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
-                   'TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
+                   'For TOPUP policy sizing=AVAILABLE_CASH_PERCENT read topup_comparison:{} for the common base and eligible groups. '
+                   'Submit topup={groups:{basket_id:{decision,reason,reconsider_when,gap?,watch?,pct?,sizes?,observation?,basket_comparison?}},retention_reason,settlements?}. '
+                   'Use sizes:[{pct,cost_pct,cost_basis,horizon_days?}], watch:{id,entry,cancel_when,valid_through}; the service derives amounts. '
+                   'Legacy TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
                    'entry={source,quote,asset,criterion,measure} plus currency+ceiling for PRODUCT_PRICE or test for ECONOMIC_VALUE. Resolve entry_state as UNOBSERVED, OPEN, INVALIDATED or READY. '
                    'Before choosing, read trading.personal {topup_comparison:{cost_pct,cost_basis,reduced_amount?,basket_comparison?,comparison_amount?}}. For a watch submit topup.size_review {reason,reconsider_when,cash_order,decisive_factor?,reduced_amount?,horizon?,horizon_days?,cost_pct?,cost_basis?,loss_effect?}. Set decisive_factor to NET_RETURN, FUNDING, EXPOSURE, ENTRY or EVIDENCE for the chosen amount. Give the decisive reason only. A confirmed positive entry can be deferred for a fundable smaller size only with risk_tradeoff {source,quote,reason} weighing the frozen holding countercase at that size. Compare waiting, reduced and registered size with the bound cost_account, next contributions and the same-horizon cash alternative. For one common frozen investment period, omit the personal horizon label in size_review and basket_comparison. Use the frozen calendar days, or supply horizon_days when an older public valuation only names the period. BUY needs prior watch, trigger, trigger_reason, observation and basket_comparison, with an optional smaller amount and amount_reason. See the fixed decision-design method for exact original evidence and funding terms. '
                    'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
@@ -209,7 +212,7 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
-                  'topup_comparison': obj({'basket': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
+                  'topup_comparison': obj({'basket': TEXT, 'sizes': OBJECTS, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
                                            'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
                                            'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),

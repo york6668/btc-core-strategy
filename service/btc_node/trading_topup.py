@@ -182,12 +182,14 @@ def held_group_downside(group, estimates, horizon, fx):
 
 
 def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *, comparison=None,
-                  quote_amount=None, settled=Decimal(0)):
+                  quote_amount=None, settled=Decimal(0), amounts=None, risk_adjusted=False):
     from .trading_accounts import COMMON_EXPOSURES, marginal_cash_yield
     full = Decimal(tranche)
-    reduced = decisions._decimal(assumptions.get('reduced_amount', str(full / 2)), 'smaller tranche')
-    if not 0 < reduced < full:
-        raise ValueError('compare the actual reduced size with waiting and the registered tranche')
+    if amounts is None:
+        reduced = decisions._decimal(assumptions.get('reduced_amount', str(full / 2)), 'smaller tranche')
+        if not 0 < reduced < full:
+            raise ValueError('compare the actual reduced size with waiting and the registered tranche')
+        amounts = (Decimal(0), reduced, full)
     account = funds['cost_account']
     positions = account['positions']
     members = set(basket['weights'])
@@ -213,7 +215,10 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
     if cost is not None:
         cost = decisions._decimal(cost, 'combined trading, conversion and funding costs')
         decisions._text(assumptions.get('cost_basis'), 'source of the estimated transaction costs')
-    base = adverse = Decimal(0)
+    invested = Decimal(1) - cost / 100 if risk_adjusted and cost is not None else Decimal(1)
+    if invested <= 0:
+        raise ValueError('the estimated costs consume the entire cash budget')
+    base = adverse = risk_case = Decimal(0)
     gaps = {}
     horizons = set()
     basket_estimates = []
@@ -243,6 +248,13 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         share = Decimal(str(weight)) / 100
         base += share * (Decimal(estimate['base']) / entry - 1)
         adverse += share * (Decimal(estimate['adverse']) / entry - 1)
+        if risk_adjusted:
+            state = (value.get('holding_case') or {}).get('state')
+            if state not in ('OPEN_RISK', 'IMPAIRED', 'INTACT'):
+                gaps[asset] = '该产品的持有依据仍待核实'
+            else:
+                terminal = estimate['base'] if state == 'INTACT' else estimate['adverse']
+                risk_case += share * (Decimal(terminal) / entry - 1)
     comparable = not gaps and len(horizons) == 1
     net_before_cash = None
     if comparison:
@@ -250,12 +262,12 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
     elif comparable and cost is not None:
         _, days = trading_entry.cash_holding_period(basket_estimates, assumptions)
         if days is not None:
-            net_before_cash = base - cost / 100
+            net_before_cash = (risk_case * invested if risk_adjusted else base) - cost / 100
     horizon = next(iter(horizons)) if comparable else None
     estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values() if v.get('holding_estimate')}
     existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}))
     scenarios = []
-    for amount in (Decimal(0), reduced, full):
+    for amount in amounts:
         additional = max(Decimal(0), amount - settled)
         yield_basis = marginal_cash_yield(funds, additional)
         cash_return = None
@@ -268,8 +280,10 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         upper = (yield_basis or {}).get('rate_type') == 'UPPER_BOUND'
         advantage = (additional * (net_before_cash - cash_return / 100)
                      if net_before_cash is not None and cash_return is not None else None)
-        added = {a: decisions._amount_text(additional * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
+        added = {a: decisions._amount_text(additional * invested * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
         stress = None if not comparable or not settlement else additional * adverse * Decimal(settlement)
+        if risk_adjusted and stress is not None:
+            stress = stress * invested - additional * (1 - invested) * Decimal(settlement)
         additional_loss = Decimal(0) if not additional else stress
         combined = existing_downside + additional_loss if existing_downside is not None and additional_loss is not None else None
         eligible = funds['pool']['eligible']
@@ -487,6 +501,9 @@ def basket_valuations(selected, basket):
 
 def comparison_view(db, policy, selected, market, previous, at, request, *, run_ref):
     """Read the three alternatives from the same frozen market, watch and account used at adoption."""
+    if policy['inputs'].get('sizing') == 'AVAILABLE_CASH_PERCENT':
+        from . import trading_proportional
+        return trading_proportional.preview(db, policy, selected, market, previous, at, request, run_ref)
     prior = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
     watch = prior.get('watch') or {}
     group = request.get('basket', watch.get('basket') or policy['inputs']['first_basket'])
@@ -521,6 +538,9 @@ def comparison_view(db, policy, selected, market, previous, at, request, *, run_
 
 
 def assess(db, policy, proposal, judgement, selected, market, previous, at, *, run_ref=None):
+    if policy['inputs'].get('sizing') == 'AVAILABLE_CASH_PERCENT':
+        from . import trading_proportional
+        return trading_proportional.assess(db, policy, proposal, judgement, selected, market, previous, at, run_ref)
     execution_basis = {'market':market, 'run':run_ref} if run_ref else None
     mandate = policy['inputs']
     prior_result = (previous or {}).get('payload', {}).get('result', {})
@@ -694,6 +714,9 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
 
 
 def summary(choice):
+    if 'groups' in choice['topup']:
+        from . import trading_proportional
+        return trading_proportional.summary(choice)
     line = topup_action(choice)
     review = choice.get('size_review')
     if not review:
@@ -726,6 +749,8 @@ def summary(choice):
 
 def topup_action(choice):
     plan = choice['topup']
+    if 'groups' in plan:
+        return summary(choice)
     if choice['decision'] == 'BUY':
         group = '／'.join(plan['weights'])
         unit = plan['currency']

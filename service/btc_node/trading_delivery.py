@@ -390,6 +390,9 @@ def allocation_updates(db, base, portfolio, market):
             continue
         result = member['payload']['result']
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
+        if 'groups' in result.get('topup', {}):
+            from .trading_proportional import actions
+            changed = changed or prior.get('groups') != actions(result['topup'])
         date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
         retired_premise = trading_decisions.account_premise(before, measured=subject in base.get('account_assessed_members', ()))
         prior_ref = previously_shown.get(ref['object_id'])

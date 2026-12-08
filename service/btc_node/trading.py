@@ -17,7 +17,7 @@ from .entities import Entities
 
 MARKET = 'allocation'
 SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
-                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
+                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
@@ -469,8 +469,9 @@ def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_c
             if carried.get('issued'):
                 issued = carried['issued']
                 refs = trading_topup.settlement_refs(funds, issued, carried.get('settlements', {}))
-                cash = trading_topup.reserve_balances(funds, trading_topup.reserve_total(carried['reserves']), issued, refs)
-                pending += cash['outstanding']
+                proportional = policy['inputs'].get('sizing') == 'AVAILABLE_CASH_PERCENT'
+                paid = trading_topup.settled_amounts(funds, issued, refs, cap_at_advice=proportional)
+                pending += sum(Decimal(item['amount']) - paid[key] for key, item in issued.items())
         funds['pool']['outstanding'] = trading_accounts.number(pending)
         for subject, policy in scope.items():
             if policy['kind'] in ('TOPUP', 'MONTHLY'):
@@ -678,8 +679,9 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             return {**state, 'status': 'NEEDS_REVIEW', 'review_basis_for_selected_amount': True}
         if result['decision'] == 'SKIP' and not result.get('month_close_reason'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
-    watch = (result.get('topup') or {}).get('watch')
-    if watch and not frozen_display and millis(watch['valid_through']) <= millis(run['known_at']):
+    topup_plan = result.get('topup') or {}
+    watches = [topup_plan.get('watch'), *(g.get('watch') for g in topup_plan.get('groups', {}).values())]
+    if not frozen_display and any(w and millis(w['valid_through']) <= millis(run['known_at']) for w in watches):
         return {**state, 'status': 'NEEDS_REVIEW', 'expired_basket_entry': True}
     before = payload['market_inputs']
     live_conditions = any(key.startswith('valuation/') and value.get('conditions') for key, value in before.items())
@@ -701,6 +703,10 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         if any(selected[source] != before[source] for source in anchors):
             return {**state, 'status': 'NEEDS_REVIEW', 'reprice_hedge': True}
     if not frozen_display and market_inputs is not None:
+        if policy['kind'] == 'TOPUP' and 'groups' in topup_plan:
+            for basket in policy['baskets'].values():
+                if decisions.basket_valuations(market_inputs, {'inputs': basket}).keys() - before.keys():
+                    return {**state, 'status': 'NEEDS_REVIEW', 'review_basket_entry': True}
         if policy['kind'] == 'MONTHLY':
             new_values = decisions.basket_valuations(market_inputs, policy).keys() - before.keys()
             if new_values:
@@ -840,10 +846,13 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         records[subject] = adopt_personal(db, run, frozen, scope, **proposal)
     for subject, record in records.items():
         if record['payload']['policy']['kind'] == 'TOPUP':
-            watch = record['payload']['result']['topup'].get('watch')
-            if watch and not any(edge['subject'] == subject and edge['depends_on'] == watch['basket']
-                                 for edge in interactions):
-                raise ValueError('link the whole-basket tranche to its selected scheduled basket')
+            plan = record['payload']['result']['topup']
+            linked = {edge['depends_on'] for edge in interactions if edge['subject'] == subject}
+            buying = {key for key, group in plan.get('groups', {}).items() if group['decision'] == 'BUY'}
+            if plan.get('watch'):
+                buying.add(plan['watch']['basket'])
+            if buying - linked:
+                raise ValueError('link each recommended basket to its scheduled allocation')
     # All stablecoin baskets draw on the same dated cash; settlement labels stay on the orders.
     totals = {}
     stable_funds = None
@@ -1231,7 +1240,7 @@ def checked_change(db, target, base, record, change, condition_review=None):
         active = result.get('conditional_actions', {}).get('PRESENT', result)
         sources = [active.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'amount_basis')]
         sources.extend(result.get('direction_comparison', {}).values())
-        if result.get('size_review'):
+        if result.get('size_review') or (result.get('topup') or {}).get('groups'):
             sources.append(trading_decisions.allocation_decision_text(record['payload']))
         if continuation:
             sources = [continuation]
@@ -1261,7 +1270,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
         if record['payload'].get('policy', {}).get('kind') == 'TOPUP' and change is None:
             terms = trading_portfolio._choice(record)
             trigger_ref = trigger_ref or identity((base or {}).get('report_id'), subject,
-                                                  {k: terms.get(k) for k in ('decision', 'basket', 'amount', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')})
+                                                  {k: terms.get(k) for k in ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')})
         if change is not None:
             if condition_review is not None:
                 key = delivery._obligation_id({'subject': subject, 'kind': 'UPDATE', 'trigger_ref': trigger_ref,
@@ -1288,7 +1297,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                                         binance_ledger.position_effect(record['payload']['policy']))
                     compared = ('decision', 'amount', 'currency', 'conditional_actions')
                     if record['payload']['policy']['kind'] == 'TOPUP':
-                        compared = ('decision', 'basket', 'amount', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
+                        compared = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
                     if not position_changed and all(before.get(k) == after.get(k) for k in compared):
                         return 'ASSESSMENT_ONLY'
     elif change is not None:
@@ -1384,10 +1393,15 @@ def report_allocation(records, status, base, edits):
             terms[subject]['report_selected_amount'] = True
         if policy['kind'] == 'TOPUP':
             plan = choice['topup']
-            terms[subject].update(reserves=plan['reserves'], remaining=plan['remaining'])
-            if choice['decision'] == 'BUY':
-                terms[subject].update(currency=plan['currency'], basket=plan['watch']['basket'],
-                                      tranche_id=plan['watch']['id'], weights=plan['weights'])
+            if 'groups' in plan:
+                from . import trading_proportional
+                terms[subject].update(groups=trading_proportional.actions(plan), retained=plan['retained'],
+                                      retained_text=trading_proportional.retained_text(plan))
+            else:
+                terms[subject].update(reserves=plan['reserves'], remaining=plan['remaining'])
+                if choice['decision'] == 'BUY':
+                    terms[subject].update(currency=plan['currency'], basket=plan['watch']['basket'],
+                                          tranche_id=plan['watch']['id'], weights=plan['weights'])
         if policy['kind'] == 'MONTHLY':
             unit = policy['currency']
             if unit in trading_accounts.STABLECOINS:
