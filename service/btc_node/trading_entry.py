@@ -257,6 +257,23 @@ def order_depth(offer, principal, weight, funds, currency):
     return Decimal(offer['quantity']) * Decimal(offer['price']) >= principal * Decimal(str(weight)) / 100 * rate
 
 
+def valuation_conversion(funds, source, target, at):
+    """Translate a unit holding value into the actual book currency using the bound account marks."""
+    if source == target:
+        return Decimal(1), {}
+    marks = {}
+    for currency in (source, target):
+        if currency == 'USD':
+            continue
+        mark = funds.get('valuation_fx', {}).get(currency) or {}
+        if not mark.get('as_of') or millis(mark['as_of']) > millis(at) or Decimal(mark.get('price_usd') or '0') <= 0:
+            raise Conflict('a dated account FX mark is required to compare the holding value with the executable offer')
+        marks[currency] = mark
+    source_usd = Decimal(marks[source]['price_usd']) if source != 'USD' else Decimal(1)
+    target_usd = Decimal(marks[target]['price_usd']) if target != 'USD' else Decimal(1)
+    return source_usd / target_usd, marks
+
+
 def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None,
                  require_positive=True, cash_budget=False):
     legs = raw.get('legs') if isinstance(raw, dict) else None
@@ -314,19 +331,23 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
                 raise Conflict('the native offer is too small for this tranche at the original weights')
         if asset == trigger.get('asset') and 'price' in trigger and offer != trigger:
             raise Conflict('use the same executable entry quote for the trigger and its basket leg')
-        fair = number(leg.get('holding_value'), 'horizon value per unit in the offer currency')
+        fair = number(leg.get('holding_value'), 'horizon value per unit of the frozen product')
         anchor = dec._text(leg.get('value_basis'), 'frozen basis for this holding value')
         estimate = value.get('holding_estimate', {})
-        measured = (estimate.get('asset') == asset and estimate.get('currency') == offer['currency'] and
+        value_unit = estimate.get('currency', offer['currency']) if cash_budget else offer['currency']
+        rate, fx_marks = valuation_conversion(funds, value_unit, offer['currency'], at)
+        measured = (estimate.get('asset') == asset and estimate.get('currency') == value_unit and
                     estimate.get('horizon') == horizon and anchor == estimate.get('premise'))
         if funds.get('cost_account') and not measured:
             raise Conflict('each actionable leg needs its independently supported value over the common horizon')
         if not (measured and fair == Decimal(estimate['base'])) and (
                 anchor not in (value.get('assessment'), value.get('price_implication'), case.get('countercase'), case.get('transmission'))
-                or not value_supported(anchor, fair, offer['currency'])):
+                or not value_supported(anchor, fair, value_unit)):
             raise Conflict('ground each estimated holding value in its original frozen product valuation and quote currency')
-        item = {'valuation': leg['valuation'], 'offer': offer, 'holding_value': dec._amount_text(fair),
+        item = {'valuation': leg['valuation'], 'offer': offer, 'holding_value': dec._amount_text(fair * rate),
                 'value_basis': anchor, 'state': case['state']}
+        if fx_marks:
+            item['valuation_fx'] = {'currency': value_unit, 'holding_value': dec._amount_text(fair), 'marks': fx_marks}
         if case['state'] != 'INTACT':
             counter = leg.get('risk_case') or {}
             if (counter.get('evidence') != case.get('observation') or not case.get('countercase')
@@ -336,12 +357,15 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
             risk_text = dec._text(counter.get('value_basis'), 'frozen adverse valuation')
             supported = (measured and risk_text == estimate['premise'] and downside == Decimal(estimate['adverse']) or
                          risk_text in (value.get('price_implication'), case['countercase'], case['transmission']) and
-                         value_supported(risk_text, downside, offer['currency']))
+                         value_supported(risk_text, downside, value_unit))
             if downside > fair or not supported:
                 raise Conflict('use the value left after the observed holding risk')
-            item['risk_case'] = {**counter, 'reason': dec._text(counter.get('reason'), 'why the compensated risk can be carried')}
+            item['risk_case'] = {**counter, 'value': dec._amount_text(downside * rate),
+                                 'reason': dec._text(counter.get('reason'), 'why the compensated risk can be carried')}
+            if fx_marks:
+                item['valuation_fx']['risk_value'] = dec._amount_text(downside)
             fair = downside
-        gross += Decimal(str(weight)) * (fair / Decimal(offer['price']) - 1)
+        gross += Decimal(str(weight)) * (fair * rate / Decimal(offer['price']) - 1)
         result['legs'][asset] = item
     advantage = gross * invested - cash - costs
     if require_positive and advantage <= 0:

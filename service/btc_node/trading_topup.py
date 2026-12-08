@@ -234,8 +234,10 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             continue
         unit = estimate['currency']
         fx = '1' if unit == 'USD' else (funds.get('valuation_fx', {}).get(unit) or {}).get('price_usd')
-        if leg and leg['offer']['currency'] == unit:
-            entry = Decimal(leg['offer']['price'])
+        if leg and (risk_adjusted or leg['offer']['currency'] == unit):
+            offer = leg['offer']
+            offer_to_value, _ = trading_entry.valuation_conversion(funds, offer['currency'], unit, at)
+            entry = Decimal(offer['price']) * offer_to_value
             times[asset] = leg['offer']['observed_ms']
         elif position.get('price_usd') and fx:
             entry = Decimal(position['price_usd']) / Decimal(fx)
@@ -253,7 +255,9 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             if state not in ('OPEN_RISK', 'IMPAIRED', 'INTACT'):
                 gaps[asset] = '该产品的持有依据仍待核实'
             else:
-                terminal = (leg.get('risk_case') or {}).get('value', estimate['base'] if state == 'INTACT' else estimate['adverse'])
+                terminal = (leg.get('valuation_fx') or {}).get('risk_value') or (leg.get('risk_case') or {}).get('value')
+                if terminal is None:
+                    terminal = estimate['base'] if state == 'INTACT' else estimate['adverse']
                 risk_case += share * (Decimal(terminal) / entry - 1)
     comparable = not gaps and len(horizons) == 1
     net_before_cash = None
