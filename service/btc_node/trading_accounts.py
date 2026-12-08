@@ -392,13 +392,18 @@ def marginal_cash_yield(funds, amount):
             balance_times[unit] = src.get('earn_as_of')
             bounded |= kind == 'UPPER_BOUND'
             remaining -= take
-        if not remaining and not any(r['legs'] == legs for r in routes):
-            routes.append({'legs': legs, 'as_of': rate_times, 'annual_pct': number(interest / amount),
-                           'balance_as_of': balance_times,
-                           'rate_type': 'UPPER_BOUND' if bounded else 'DATED_MARGINAL' if dated else 'MARGINAL'})
+        if not remaining:
+            existing = next((r for r in routes if r['legs'] == legs), None)
+            if existing:
+                existing['first_units'].append(order[0])
+            else:
+                routes.append({'legs': legs, 'first_units': [order[0]], 'as_of': rate_times, 'annual_pct': number(interest / amount),
+                               'balance_as_of': balance_times,
+                               'rate_type': 'UPPER_BOUND' if bounded else 'DATED_MARGINAL' if dated else 'MARGINAL'})
     if not routes:
         return None
-    best = max(routes, key=lambda r: (Decimal(r['annual_pct']), r['rate_type'] == 'MARGINAL'))
+    precision = {'UPPER_BOUND': 0, 'DATED_MARGINAL': 1, 'MARGINAL': 2}
+    best = max(routes, key=lambda r: (Decimal(r['annual_pct']), precision[r['rate_type']]))
     return {**best, 'routes': routes}
 
 

@@ -67,6 +67,23 @@ def observed_books(db, raw, basket, terms, at, market, run_ref):
     return books
 
 
+def route_margins(lower, higher):
+    margins = []
+    if lower.get('horizon_days') != higher.get('horizon_days'):
+        return margins
+    for route in higher.get('cash_routes', ()):
+        for prior in lower.get('cash_routes', ()):
+            starts = set(prior.get('first_units', prior['legs'])) & set(route.get('first_units', route['legs']))
+            shared = prior['legs'].keys() & route['legs'].keys()
+            if not starts or not shared or any(prior['as_of'][u] != route['as_of'][u] for u in shared):
+                continue
+            margins.append({'legs': list(route['legs']), 'smaller_legs': list(prior['legs']), 'first_units': sorted(starts),
+                            'smaller_pct': lower['pct'], 'rate_types': [prior['rate_type'], route['rate_type']],
+                            'advantage': {k: amount_text(Decimal(v) - Decimal(prior['advantage'][k]))
+                                          for k, v in route['advantage'].items() if k in prior['advantage']}})
+    return margins
+
+
 def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct=None, books=None, decision_case=None, fees=None):
     if not isinstance(sizes, list):
         raise ValueError('supply candidate sizes as a list of {pct,cost_pct,cost_basis}')
@@ -120,15 +137,7 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
                       'group_cost_gaps': view['group_cost_gaps'], 'valuation_gaps': view['valuation_gaps']})
     cases.sort(key=lambda row: Decimal(row['pct']))
     for lower, higher in zip(cases, cases[1:]):
-        increments = []
-        for route in higher.get('cash_routes', ()):
-            prior = next((r for r in lower.get('cash_routes', ()) if list(r['legs']) == list(route['legs'])
-                          and r['as_of'] == route['as_of']), None)
-            if prior:
-                increments.append({'legs': list(route['legs']), 'smaller_pct': lower['pct'],
-                                   'advantage': {k: amount_text(Decimal(v) - Decimal(prior['advantage'][k]))
-                                                 for k, v in route['advantage'].items() if k in prior['advantage']}})
-        higher['increment_over_smaller'] = increments
+        higher['increment_over_smaller'] = route_margins(lower, higher)
     return cases
 
 
@@ -302,17 +311,22 @@ def incremental_size(cases, pct):
         lower = selected.get('advantage_vs_dated_cash')
     margins = []
     for case in smaller:
+        if case.get('horizon_days') != selected.get('horizon_days'):
+            raise Conflict('compare the incremental cash over the same holding period')
         upper = case['advantage_vs_cash'] if case['advantage_vs_cash'] is not None else case.get('advantage_ceiling_vs_cash')
-        if upper is None and case.get('advantage_vs_dated_cash') is not None:
-            smaller_route = case['cash_yield_basis']
-            selected_route = selected['cash_yield_basis'] or {}
-            if smaller_route['as_of'] == selected_route.get('as_of') and smaller_route['legs'].keys() == selected_route.get('legs', {}).keys():
-                upper = case['advantage_vs_dated_cash']
-        if (upper is None or lower is None or Decimal(lower) <= Decimal(upper)
-                or case.get('adverse_change_cash') is None or selected.get('adverse_change_cash') is None):
+        comparisons = route_margins(case, selected)
+        decision_case = selected['decision_case']
+        exact = [m for m in comparisons if 'UPPER_BOUND' not in m['rate_types'] and decision_case in m['advantage']]
+        paths = {u for c in (case, selected) for r in c.get('cash_routes', ()) for u in r.get('first_units', r['legs'])}
+        if exact and {u for m in exact for u in m['first_units']} == paths:
+            # Both sizes face the same tariff on each alternative, including an identical dated-rate assumption.
+            gain = min(Decimal(m['advantage'][decision_case]) for m in exact)
+        else:
+            gain = Decimal(lower) - Decimal(upper) if lower is not None and upper is not None else None
+        if (gain is None or gain <= 0 or case.get('adverse_change_cash') is None or selected.get('adverse_change_cash') is None):
             raise Conflict('use the smaller fundable size until the additional net advantage over it can be supported')
         margins.append({'smaller_pct': case['pct'], 'additional_cash': amount_text(Decimal(selected['amount']) - Decimal(case['amount'])),
-                        'additional_advantage_floor': amount_text(Decimal(lower) - Decimal(upper)),
+                        'additional_advantage_floor': amount_text(gain),
                         'additional_adverse_change_cash': amount_text(Decimal(selected['adverse_change_cash']) - Decimal(case['adverse_change_cash']))})
     return margins
 
