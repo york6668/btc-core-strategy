@@ -290,8 +290,10 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                           'advantage_ceiling_vs_cash': decisions._amount_text(additional * (net_before_cash - known_return / 100))}
         added = {a: decisions._amount_text(additional * invested * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
         stress = None if not comparable or not settlement else additional * adverse * Decimal(settlement)
-        if risk_adjusted and stress is not None:
-            stress = stress * invested - additional * (1 - invested) * Decimal(settlement)
+        if risk_adjusted and comparable:
+            adverse_cash = additional * (adverse * invested - (1 - invested))
+            bounds['adverse_change_cash'] = decisions._amount_text(adverse_cash)
+            stress = adverse_cash * Decimal(settlement) if settlement else None
         additional_loss = Decimal(0) if not additional else stress
         combined = existing_downside + additional_loss if existing_downside is not None and additional_loss is not None else None
         eligible = funds['pool']['eligible']

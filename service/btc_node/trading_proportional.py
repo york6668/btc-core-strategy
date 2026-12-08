@@ -178,12 +178,20 @@ def verify_buy(db, basket, terms, funds, market, run_ref, previous_market, at, r
 
 
 def combined_allocation(groups, funds, cash, total, at):
-    chosen = [next(c for c in row['cases'] if c['pct'] == row['planned_pct'])
-              for row in groups.values() if row['decision'] == 'BUY']
+    selected = {key: next(c for c in row['cases'] if c['pct'] == row['planned_pct'])
+                for key, row in groups.items() if row['decision'] == 'BUY'}
+    chosen = list(selected.values())
     shared = {key: sum((Decimal(c['added_exposure'].get(asset, '0')) for c in chosen for asset in assets), Decimal(0))
               for key, assets in COMMON_EXPOSURES.items()}
     combined = {'common_exposures': {key: amount_text(value) for key, value in shared.items() if value},
                 'after_contributions': cash['after_contributions']}
+    growth = {}
+    for key, case in selected.items():
+        for asset, principal in case['added_exposure'].items():
+            if key == 'basket-bstocks' or asset in COMMON_EXPOSURES['NASDAQ_100']:
+                growth[asset] = growth.get(asset, Decimal(0)) + Decimal(principal)
+    if growth:
+        combined['growth_scenario_principal_by_asset'] = {asset: amount_text(value) for asset, value in growth.items()}
     if not chosen:
         return combined
     committed = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
@@ -212,6 +220,24 @@ def combined_allocation(groups, funds, cash, total, at):
     if net <= interest:
         raise Conflict('compare a different combination or retain cash: combined costs and cash yield absorb the advantage')
     return {**combined, 'cash_yield_periods': paths, 'net_gain_less_compared_cash': amount_text(net - interest)}
+
+
+def incremental_size(cases, pct):
+    selected = next(c for c in cases if c['pct'] == pct)
+    smaller = [c for c in cases if Decimal(c['pct']) < Decimal(pct)]
+    if not smaller:
+        return None
+    lower = selected['advantage_vs_cash'] if selected['advantage_vs_cash'] is not None else selected['advantage_floor_vs_cash']
+    margins = []
+    for case in smaller:
+        upper = case['advantage_vs_cash'] if case['advantage_vs_cash'] is not None else case.get('advantage_ceiling_vs_cash')
+        if (upper is None or lower is None or Decimal(lower) <= Decimal(upper)
+                or case.get('adverse_change_cash') is None or selected.get('adverse_change_cash') is None):
+            raise Conflict('use the smaller fundable size until the additional net advantage over it can be supported')
+        margins.append({'smaller_pct': case['pct'], 'additional_cash': amount_text(Decimal(selected['amount']) - Decimal(case['amount'])),
+                        'additional_advantage_floor': amount_text(Decimal(lower) - Decimal(upper)),
+                        'additional_adverse_change_cash': amount_text(Decimal(selected['adverse_change_cash']) - Decimal(case['adverse_change_cash']))})
+    return margins
 
 
 def assess(db, policy, proposal, judgement, selected, market, previous, at, run_ref):
@@ -304,8 +330,13 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             raise Conflict('mark the available cash as unresolved when it has no confirmed lower bound')
         if action == 'WAIT' and entry_met and any(c['cash_order'] == 'AHEAD' and c['depth_covers_size'] for c in cases):
             result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
-        if action == 'BUY' and not any(case['pct'] == amount_text(pct) and case['cash_order'] == 'AHEAD' for case in cases):
+        if action == 'BUY' and not any(case['pct'] == amount_text(pct) and case['cash_order'] == 'AHEAD'
+                                       and case.get('adverse_change_cash') is not None for case in cases):
             raise Conflict('the chosen amount must have a positive measured advantage over available cash')
+        if action == 'BUY':
+            marginal = incremental_size(cases, amount_text(pct))
+            if marginal:
+                result['increment_over_smaller'] = marginal
         if cases:
             result['cases'] = cases
         if pct:

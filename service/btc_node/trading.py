@@ -81,7 +81,7 @@ def reference(record):
     return {key: record[key] for key in ('kind', 'object_id', 'version', 'digest')}
 
 
-def open_run(db, run, release, *, market, bstocks=None, fund_histories=None):
+def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, holding_histories=None):
     identity_key = material_key(run['ref'])
     existing = db.metadata(identity_key)
     if existing:
@@ -148,6 +148,23 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None):
         value['bstocks'] = {'underlyings': underlyings, 'currency': 'USDT', 'quotes': quotes,
                             'unavailable': sorted(underlyings.keys() - quotes.keys())}
         db.metadata(identity_key, value, write=True)
+    if holding_histories is not None:
+        from . import binance_prices
+        inputs = {}
+        sources = binance_prices.holding_sources((bstocks or {}).get('underlyings', {}))
+        for key, spec in sources.items():
+            receipt = holding_histories.get(key)
+            if not receipt:
+                continue
+            try:
+                facts = binance_prices.holding_observations(spec, receipt, market['cutoff'])
+            except binance_prices.ERRORS:
+                continue
+            proof = register_evidence(db, run, source=spec['asset'] + ' ' + spec['series'], url=spec['url'],
+                                      observed_at=receipt['retrieved_at'], retrieved_at=receipt['retrieved_at'], content=receipt['content'])
+            inputs.setdefault(spec['asset'], {})[spec['series']] = {**facts, 'source': proof}
+        value['holding_inputs'] = inputs
+        db.metadata(identity_key, value, write=True)
     trading_archive.capture(db, release=release, as_of=run['known_at'])
     return {'prepared': True, **value}
 
@@ -212,6 +229,7 @@ def public_context(db, run):
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'],
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
+            'holding_inputs': snapshot.get('holding_inputs', {}),
             'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
             'limitations': market['limitations'], 'current_market': current,
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},

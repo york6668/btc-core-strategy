@@ -201,7 +201,8 @@ def request(config, run_id, arguments, stdin):
         market = market_observation.validate_evidence(market_observation.collect())
         sys.path.insert(0, str(release / 'service'))
         from btc_node import binance_prices
-        evidence = {'market': market, 'fund_histories': binance_prices.fund_histories()}
+        evidence = {'market': market, 'fund_histories': binance_prices.fund_histories(),
+                    'holding_histories': binance_prices.holding_histories(config.get('public_bstocks') or {})}
         if config.get('public_bstocks'):
             evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
         prepared = call(method, evidence, 'trading-open:' + key)

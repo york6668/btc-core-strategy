@@ -43,12 +43,12 @@ def fund_histories():
         return {s: result for s, result in pool.map(read, PUBLIC_FUNDS) if result is not None}
 
 
-def fund_observations(symbol, receipt, cutoff):
+def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ETF'):
     """Observed per-share distributions and completed, non-overlapping 90-day returns."""
     row = json.loads(receipt['content'])['chart']['result'][0]
     meta = row['meta']
-    if meta['symbol'] != symbol or meta['currency'] != 'USD' or meta['instrumentType'] != 'ETF':
-        raise ValueError('the fund history must identify the actual USD ETF')
+    if meta['symbol'] != symbol or meta['currency'] != currency or meta['instrumentType'] != instrument:
+        raise ValueError('the price history must identify the listed instrument and its currency')
     zone = ZoneInfo(meta['exchangeTimezoneName'])
     end = min(utc(cutoff), utc(receipt['retrieved_at']))
     day = end.astimezone(zone).date()
@@ -81,16 +81,92 @@ def fund_observations(symbol, receipt, cutoff):
     for event in row.get('events', {}).get('dividends', {}).values():
         ex = datetime.fromtimestamp(event['date'], zone).date()
         if latest[0] - timedelta(days=366) <= ex <= latest[0]:
-            dividends.append({'ex_date': str(ex), 'amount_usd_per_share': event['amount']})
-    return {'last_session': str(latest[0]), 'close_usd': latest[2], 'periods': periods,
+            dividends.append({'ex_date': str(ex), 'amount_' + currency.lower() + '_per_share': event['amount']})
+    return {'last_session': str(latest[0]), 'close_' + currency.lower(): latest[2], 'periods': periods,
             'distributions': sorted(dividends, key=lambda v: v['ex_date'])}
 
 
-def get(url):
+def holding_sources(underlyings):
+    """Listed-share histories, realized cost and fee burn are distinct public valuation inputs."""
+    fee_url = 'https://api.llama.fi/summary/fees/bsc?excludeTotalDataChartBreakdown=true&dataType='
+    sources = {
+        'BTC': {'asset': 'BTC', 'series': 'realized_cost', 'url': 'https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=btc&metrics=PriceUSD,CapMVRVCur,SplyCur&frequency=1d&page_size=110&paging_from=end'},
+        'BNB_fees': {'asset': 'BNB', 'series': 'dailyFees', 'url': fee_url + 'dailyFees'},
+        'BNB_burn': {'asset': 'BNB', 'series': 'dailyRevenue', 'url': fee_url + 'dailyRevenue'},
+    }
+    for asset, listing in underlyings.items():
+        sym = listing['symbol']
+        if listing['market'] == 'HK' and re.fullmatch('[0-9]{1,5}', sym):
+            ticker, currency = f'{int(sym):04d}.HK', 'HKD'
+        elif listing['market'] == 'US' and re.fullmatch('[A-Z][A-Z0-9.-]{0,11}', sym):
+            ticker, currency = sym, 'USD'
+        else:
+            continue
+        sources[asset] = {'asset': asset, 'series': 'underlying', 'symbol': ticker, 'currency': currency, 'url': fund_url(ticker)}
+    return sources
+
+
+def holding_histories(underlyings):
+    def read(item):
+        key, spec = item
+        try:
+            content, receipt = get(spec['url'], dated_history=True)
+            return key, {'content': content, 'url': receipt['url'], 'retrieved_at': receipt['received_at']}
+        except ERRORS:
+            return key, None
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return {k: v for k, v in pool.map(read, holding_sources(underlyings).items()) if v is not None}
+
+
+def holding_observations(spec, receipt, cutoff):
+    if receipt['url'] != spec['url']:
+        raise ValueError('the history must come from the documented product series')
+    if spec['series'] == 'underlying':
+        facts = fund_observations(spec['symbol'], receipt, cutoff, currency=spec['currency'], instrument='EQUITY')
+        return {**facts, 'symbol': spec['symbol'], 'currency': spec['currency']}
+    day = min(utc(cutoff), utc(receipt['retrieved_at'])).date()
+    first = day - timedelta(days=90)
+    raw = json.loads(receipt['content'])
+    if spec['series'] == 'realized_cost':
+        rows = sorted((r for r in raw['data'] if r['asset'] == 'btc' and first.isoformat() <= r['time'][:10] < day.isoformat()
+                       and r.get('CapMVRVCur') and r.get('PriceUSD') and min(Decimal(r['CapMVRVCur']), Decimal(r['PriceUSD'])) > 0),
+                      key=lambda r: r['time'])
+        if not rows:
+            raise ValueError('no completed BTC cost and market observation')
+        recent = rows[-1]
+        ratios = sorted(Decimal(r['CapMVRVCur']) for r in rows)
+        return {'day': recent['time'][:10], 'price_usd': recent['PriceUSD'], 'mvrv': recent['CapMVRVCur'],
+                'implied_realized_price_usd': str(Decimal(recent['PriceUSD']) / Decimal(recent['CapMVRVCur'])),
+                'supply_btc': recent.get('SplyCur'), 'first_day': rows[0]['time'][:10], 'observations': len(rows),
+                'observed_mvrv_range': [str(ratios[0]), str(ratios[-1])]}
+    if raw.get('module') != 'bsc' or raw.get('name') != 'BSC':
+        raise ValueError('the economic flow must identify the BSC chain')
+    values = {}
+    for ts, amount in raw['totalDataChart']:
+        date = datetime.fromtimestamp(ts, timezone.utc).date()
+        if first <= date < day and amount is not None:
+            value = Decimal(str(amount))
+            if not value.is_finite() or value < 0 or (date in values and values[date] != value):
+                raise ValueError('invalid or contradictory BSC daily flow')
+            values[date] = value
+    if not values:
+        raise ValueError('no completed BSC daily observations')
+    last = max(values)
+    definition = raw['methodology']['Fees' if spec['series'] == 'dailyFees' else 'Revenue']
+    result = {'day': last.isoformat(), 'value_usd': str(values[last]), 'definition': definition,
+              'first_day': min(values).isoformat(), 'observations': len(values)}
+    for n in (7, 90):
+        dates = [last - timedelta(days=i) for i in range(n)]
+        if all(d in values for d in dates):
+            result[f'total_{n}d_usd'] = str(sum(values[d] for d in dates))
+    return result
+
+
+def get(url, *, dated_history=False):
     start = stamp()
     request = Request(url, headers={'User-Agent': 'Mozilla/5.0 (public market data)', 'Cache-Control': 'no-cache'})
     with urlopen(request, timeout=6) as response:
-        if response.geturl() != url or int(response.headers.get('Age') or 0) > 60:
+        if response.geturl() != url or (not dated_history and int(response.headers.get('Age') or 0) > 60):
             raise ValueError('public market response was redirected or cached')
         content = response.read(2_000_001).decode()
     if len(content) > 2_000_000:
