@@ -72,6 +72,8 @@
 
    月度三组按原配比评估。另用 trading.portfolio_decision 顶层 spot_discipline={decision:HOLD／REDUCE／UNRESOLVED,reason} 评估存量，逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持给 reductions（原币数量）及 cases[asset]={source,quote,tradeoff}，核对减持前后数量与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。
 
+   公开研究截止与政策采用时点分别保留。市场冻结后登记的有效政策用于当前个人配置；补录后重读 trading.personal，按其当前 policy_basis 与 source.version 继续，历史决定仍沿原政策绑定复评。
+
    对有效 TOPUP，先看 inputs.sizing。AVAILABLE_CASH_PERCENT 使用 `trading.personal {"topup_comparison":{}}` 读取同版 Docker 账本的已核可用 USDC＋USDT、已建议待结算款、两期定投日期和共同可补资金。已确认到账或到期资金按日期计入。只核实部分余额时用已核下限，资金待核时逐组保留未知。全账户敞口、原始成本和既有浮亏用于判断风险。额外补仓与本期定投各自评估。
 
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY 时，按固定方法“整组低点补仓的投资判断”比较现价参与、等待价格和等待证据，给 recovery、原条件和必要的金额测算。读取 outcomes、return_ranges_pct、共同敞口及实际费用。估值可用有据区间，兑现期限按资产机制选择，汇总使用共同估值检查点。候选比例由当前机会决定。缺决定性证据给 UNRESOLVED。原先现金收益比较的字段仅供早前政策记录读取。

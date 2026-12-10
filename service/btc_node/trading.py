@@ -429,8 +429,11 @@ def reconcile_monthly_cash(funds, commitments):
 
 
 def run_policies(db, run, release, *, account_ref=None):
-    cutoff = material(db, run)['public_known_at']
-    return policies(db, release, at=run['known_at'], account_ref=account_ref, policy_cutoff=cutoff)
+    research_cutoff = material(db, run)['public_known_at']
+    scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref)
+    # The mandate is applied after independent research; capture can occur in that personal phase.
+    status['policy_version'].update(research_cutoff=research_cutoff, policy_cutoff=run['known_at'])
+    return scope, status
 
 
 def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None, effective_date=None):

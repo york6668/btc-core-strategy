@@ -410,6 +410,8 @@ def policy_binding(status, records):
     result = {k: binding[k] for k in ('version', 'effective_from')}
     result['members'] = used
     result['research_cutoff'] = binding['research_cutoff']
+    if binding.get('policy_cutoff'):
+        result['policy_cutoff'] = binding['policy_cutoff']
     result['plan_dates'] = {s: r['payload']['result']['planned_date'] for s, r in records.items()
                             if r['payload']['result'].get('planned_date')}
     if status['unavailable']:
