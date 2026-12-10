@@ -26,7 +26,7 @@ FIELDS = {
     'MONTHLY': {'weights', 'budget', 'currency', 'calendar', 'day_of_month', 'purpose', 'constraints'},
     'OPPORTUNITY': {'asset', 'product', 'budget', 'minimum', 'currency', 'calendar', 'limit', 'purpose', 'constraints'},
     'POSITION': {'position', 'baseline', 'purpose', 'constraints'},
-    'TOPUP': {'sizing', 'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
+    'TOPUP': {'sizing', 'opportunity_basis', 'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
 }
 DECLARATION = re.compile(r'^## (\d{4}-\d{2}-\d{2}) (END )?(MONTHLY|POSITION|OPPORTUNITY|TOPUP) ([a-z0-9][a-z0-9-]*)$', re.MULTILINE)
 NUM = r'(?:[0-9]+(?:,[0-9]{3})*)(?:\.[0-9]+)?'
@@ -84,6 +84,9 @@ def _policy(kind, fields):
         for key in ('purpose', 'constraints'):
             values[key] = _text(values.get(key), 'the applicable confirmed ' + key)
     view = {'kind': kind}
+    if 'opportunity_basis' in values and (values['opportunity_basis'] != 'DISCOUNT_RECOVERY'
+                                          or values.get('sizing') != 'AVAILABLE_CASH_PERCENT'):
+        raise ValueError('the discount and recovery mandate uses the shared available-cash percentage')
     if kind == 'MONTHLY':
         weights = values.get('weights')
         if not isinstance(weights, dict) or not weights:
@@ -227,6 +230,8 @@ def _verify_fields(policy, refs):
     if policy['kind'] == 'TOPUP' and 'sizing' in inputs:
         if source.splitlines().count('- 补仓定额 ' + inputs['sizing']) != 1:
             raise Conflict('bind proportional sizing to the confirmed basket policy')
+        if 'opportunity_basis' in inputs and source.splitlines().count('- 机会判断 ' + inputs['opportunity_basis']) != 1:
+            raise Conflict('bind the opportunity comparison to its confirmed policy edition')
     elif policy['kind'] == 'TOPUP':
         rows = [line for line in source.splitlines() if line.startswith('- 初始补仓参数 ')]
         if len(rows) != 1 or json.loads(rows[0].removeprefix('- 初始补仓参数 ')) != {
@@ -541,6 +546,8 @@ def explicit_mandates(files, at, *, declarations=None):
                     terms.update(json.loads(value))
                 elif key == '补仓定额':
                     terms['sizing'] = value
+                elif key == '机会判断':
+                    terms['opportunity_basis'] = value
                 elif key in ('用途', '约束'):
                     terms[{'用途': 'purpose', '约束': 'constraints'}[key]] = value
                 else:

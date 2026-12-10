@@ -294,8 +294,13 @@ def value_supported(passage, amount, unit):
     return False
 
 
-def cash_holding_period(estimates, assumptions):
+def cash_holding_period(estimates, assumptions, *, recovery=False):
     """Use one frozen investment period for the basket and the cash alternative."""
+    if recovery and any(e.get('checkpoint') for e in estimates):
+        checkpoints = {e.get('checkpoint') for e in estimates}
+        if None in checkpoints or len(checkpoints) != 1:
+            return None, None
+        return '检查点 ' + checkpoints.pop(), None
     label, days = assumptions.get('horizon'), assumptions.get('horizon_days')
     if days is not None and (type(days) is not int or days <= 0):
         raise ValueError('give a positive calendar-day count for the cash comparison')
@@ -579,16 +584,7 @@ def quoted_charges(charges, model, fills, amount):
             'trade_debit': dec._amount_text(spent + fee_total), 'settlement_unspent': dec._amount_text(received - spent - fee_total)}
 
 
-def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None,
-                 require_positive=True, cash_budget=False):
-    legs = raw.get('legs') if isinstance(raw, dict) else None
-    if not isinstance(legs, dict) or legs.keys() != weights.keys():
-        raise ValueError('compare every original-weight constituent with cash over the same holding period')
-    estimates = [valuations.get(legs[a].get('valuation'), {}).get('holding_estimate') or {} for a in weights]
-    period, days = cash_holding_period(estimates, raw)
-    horizon = dec._text(period, 'common holding horizon for the basket and cash')
-    if type(days) is not int or days <= 0:
-        raise ValueError('use the same investment period in days to evaluate retaining the settlement currency')
+def _cash_comparison(db, raw, valuations, at, funds, amount, days, cash_budget):
     from .trading_accounts import STABLECOINS, marginal_cash_yield
     alternative = marginal_cash_yield(funds, amount or 0) or {}
     rate = alternative.get('annual_pct')
@@ -613,15 +609,29 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
             else number(raw.get('cash_return_pct'), 'cash total return over the common horizon'))
     if rate is None or abs(cash - Decimal(rate) * days / 365) > Decimal('0.005'):
         raise Conflict('match the horizon return to the rate applicable to this amount')
+    return {'cash_annual_rate_pct': rate, 'cash_rate_type': rate_type, 'cash_reference': cash_reference,
+            'cash_return_pct': dec._amount_text(cash),
+            'cash_basis': dec._text(raw.get('cash_basis'), 'retained shared-cash return and assumptions')}
+
+
+def basket_value(db, raw, weights, valuations, at, after, trigger, funds, currency, amount=None, *, execution_basis=None,
+                 require_positive=True, cash_budget=False, recovery=False):
+    legs = raw.get('legs') if isinstance(raw, dict) else None
+    if not isinstance(legs, dict) or legs.keys() != weights.keys():
+        raise ValueError('compare every original-weight constituent over the same holding period')
+    estimates = [valuations.get(legs[a].get('valuation'), {}).get('holding_estimate') or {} for a in weights]
+    period, days = cash_holding_period(estimates, raw, recovery=recovery)
+    horizon = dec._text(period, 'common valuation checkpoint or holding horizon')
+    if not recovery and (type(days) is not int or days <= 0):
+        raise ValueError('use the same investment period in days to evaluate retaining the settlement currency')
+    cash_fields = {} if recovery else _cash_comparison(db, raw, valuations, at, funds, amount, days, cash_budget)
     model = fee_terms(db, raw.get('fees'), weights, funds, currency, at, execution_basis=execution_basis)
     charges = size_cost(model, amount, weights, funds) if model and amount is not None else None
     costs = Decimal(charges['cost_pct']) if charges else number(raw.get('cost_pct'), 'combined trading, FX and funding costs in percent')
     invested = Decimal(1) - costs / 100 if cash_budget else Decimal(1)
     if invested <= 0:
         raise ValueError('the gross cash budget must cover the costs and leave investable principal')
-    result = {'horizon': horizon, 'horizon_days': days, 'cash_annual_rate_pct': rate, 'cash_rate_type': rate_type,
-              'cash_reference': cash_reference, 'cash_return_pct': dec._amount_text(cash), 'cost_pct': dec._amount_text(costs),
-              'cash_basis': dec._text(raw.get('cash_basis'), 'retained shared-cash return and assumptions'),
+    result = {'horizon': horizon, 'horizon_days': days, **cash_fields, 'cost_pct': dec._amount_text(costs),
               'cost_basis': dec._text(raw.get('cost_basis'), 'fees, spread and conversion assumptions'),
               'common_risk': dec._text(raw.get('common_risk'), 'common risk remaining across the original holdings'), 'legs': {}}
     if model:
@@ -655,7 +665,9 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         value_unit = estimate.get('currency', offer['currency']) if cash_budget else offer['currency']
         rate, fx_marks = valuation_conversion(funds, value_unit, offer['currency'], at)
         measured = (estimate.get('asset') == asset and estimate.get('currency') == value_unit and
-                    (estimate.get('horizon') == horizon or estimate.get('horizon_days') == days) and anchor == estimate.get('premise'))
+                    (estimate.get('horizon') == horizon or
+                     recovery and '检查点 ' + str(estimate.get('checkpoint')) == horizon or
+                     days is not None and estimate.get('horizon_days') == days) and anchor == estimate.get('premise'))
         if funds.get('cost_account') and not measured:
             raise Conflict('each actionable leg needs its independently supported value over the common horizon')
         if not (measured and fair == Decimal(estimate['base'])) and (
@@ -668,6 +680,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
             item['fill'] = fill
         if fx_marks:
             item['valuation_fx'] = {'currency': value_unit, 'holding_value': dec._amount_text(fair), 'marks': fx_marks}
+        fair = Decimal(item['holding_value'])
         if case['state'] != 'INTACT':
             counter = leg.get('risk_case') or {}
             if (counter.get('evidence') != case.get('observation') or not case.get('countercase')
@@ -678,26 +691,30 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
             supported = (measured and risk_text == estimate['premise'] and downside == Decimal(estimate['adverse']) or
                          risk_text in (value.get('price_implication'), case['countercase'], case['transmission']) and
                          value_supported(risk_text, downside, value_unit))
-            if downside > fair or not supported:
+            if downside * rate > fair or not supported:
                 raise Conflict('use the value left after the observed holding risk')
             item['risk_case'] = {**counter, 'value': dec._amount_text(downside * rate),
                                  'reason': dec._text(counter.get('reason'), 'why the compensated risk can be carried')}
             if fx_marks:
                 item['valuation_fx']['risk_value'] = dec._amount_text(downside)
-            fair = downside
+            fair = downside * rate
         entry_price = Decimal(fill['vwap'] if amount is not None else offer['price'])
         spent = Decimal(fill['notional']) if amount is not None else Decimal(1)
         fraction = spent / (spent + Decimal(fill['unspent'])) if amount is not None else Decimal(1)
         central = Decimal(item['holding_value'])
-        terminal = Decimal(estimate['adverse']) * rate if measured else fair * rate
-        for k, value in (('BASE', central), ('ADVERSE', terminal), ('HOLDING_RISK', fair * rate)):
+        terminal = Decimal(estimate['adverse']) * rate if measured else fair
+        for k, value in (('BASE', central), ('ADVERSE', terminal), ('HOLDING_RISK', fair)):
             gross[k] += Decimal(str(weight)) * fraction * (value / entry_price - 1)
         result['legs'][asset] = item
     if charges:
         charges = quoted_charges(charges, model, {a: leg['fill'] for a, leg in result['legs'].items()}, amount)
         result.update(charges=charges, cost_pct=charges['cost_pct'])
         costs = Decimal(charges['cost_pct'])
-    advantages = {k: value * invested - cash - costs for k, value in gross.items()}
+    net = {k: value * invested - costs for k, value in gross.items()}
+    if recovery:
+        return {**result, 'decision_case': selection, 'net_returns_pct': {k: dec._amount_text(v) for k, v in net.items()}}
+    cash = Decimal(cash_fields['cash_return_pct'])
+    advantages = {k: value - cash for k, value in net.items()}
     advantage = advantages[selection]
     if require_positive and advantage <= 0:
         raise Conflict('the original-weight investment offers no positive advantage over holding the settlement currency')

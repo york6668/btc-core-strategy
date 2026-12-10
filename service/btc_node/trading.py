@@ -17,7 +17,7 @@ from .entities import Entities
 
 MARKET = 'allocation'
 SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
-                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
+                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',

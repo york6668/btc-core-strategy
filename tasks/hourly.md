@@ -74,9 +74,9 @@
 
    对有效 TOPUP，先看 inputs.sizing。AVAILABLE_CASH_PERCENT 使用 `trading.personal {"topup_comparison":{}}` 读取同版 Docker 账本的已核可用 USDC＋USDT、已建议待结算款、两期定投日期和共同可补资金。已确认到账或到期资金按日期计入。只核实部分余额时用已核下限，资金待核时逐组保留未知。全账户敞口、原始成本和既有浮亏用于判断风险。额外补仓与本期定投各自评估。
 
-   对 baskets 内每一组单独评额外补仓。向 trading.personal 的 topup_comparison 提交 basket、sizes 和已取得的 books，各档以 pct 表示，给 cost_basis，只有估算费用时才给 cost_pct。已有部分成分报价或估值也提交。每档核对 cash_routes 中同金额同期限留存两种稳定币的收益，DATED_MARGINAL 标明余额日和费率日。看 net_returns_pct 和各路线的 advantage，基础、持有风险和全组压力采用相同的买价、费用和期间。若排序相反，组内给 decision_case 和 scenario_basis={source,quote}，reason 解释采用该情景的现有证据、集中敞口或下行代价。增投比较用 increment_over_smaller。核对难以估值的成分在 standalone_break_even 中持平所需的单位终值，再用财报和估值模型反推隐含经营条件。整组卖盘可核而估值未全时，break_even_invested_return_pct 给出已可买份额相对留存的持平回报。待核组的 reason 用本轮已确认的盘口、权益或经营披露说明仍影响金额的具体缺项。已用同币种购买时，底层换算只用于估值，缺主账户费率只影响净成交成本。
+   当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY 时，按固定方法“整组低点补仓的投资判断”比较现价参与、等待价格和等待证据，给 recovery、原条件和必要的金额测算。读取 outcomes、return_ranges_pct、共同敞口及实际费用。估值可用有据区间，兑现期限按资产机制选择，汇总使用共同估值检查点。候选比例由当前机会决定。缺决定性证据给 UNRESOLVED。原先现金收益比较的字段仅供早前政策记录读取。
 
-   按实际支付路径核各组盘口和费用。股票代币直接以 USDT 结算时，原股汇率与代币权益只进入估值。盘口、规则、费率和未用零头随各档金额重算。适用费率已核时在 basket_comparison 给 fees，其他档沿用同一套条款。买盘、价格或披露已有对应公开条件时，选该估值的 MARKET_CONDITION 及其 origin；trading.review 取得后置证据后，在该轮绑定实际 review_ref，刷新当轮盘口并重算金额。命中后也可选择等或待核。逐组提交 topup.groups、retention_reason 和适用的 settlements。第一句写本轮建议投入的合计以及仍待核的组，各组给金额、决定性理由和下次会改变动作的事实。完整量化比较留在对应成员。字段与实例见固定方法的“整组低点补仓的投资判断”。
+   按实际支付路径核各组盘口、费用与成交深度。股票代币权益和外汇转换进入估值，费用按真实支付路径核算。VALUE 可在本轮独立估值和现价成立时参与，CONFIRMATION 用原登记条件及后置证据。BUY 给 opportunity_id、tranche_id、pct、size_reason 和完整 basket_comparison。后续批次给已改变的 increment_basis。逐组提交 topup.groups、retention_reason 和适用 settlements，第一句写本轮额外投入总额及待核组。接口细节见固定方法。
 
    对冲作者独立读取 `trading.personal {"hedge_only":true}`。policy.account_view.holdings 提供连接器及已核网页账本合并后的主账户底层实际持仓，position_observation 提供另一来源的合约仓位和核对时间。以 holdings 的同一底层资产合计和冻结行情判断保护价值。原生 BTC 与 BTC 理财合并后直接衡量，按 BTC 只列一次。产品行缺报价时仍评估每 BTC 的保护；其他底层资产使用同轮相关性或下跌敏感度证据。月度计划、预算、拟买金额和独立追加不进入对冲输入。主账户合约数量未知时按每 BTC 给条件方向。policy.position_confirmation 绑定币安合约的上次核对结果，报告写明该时点。已确认全平时，保护价值仍按现货和行情评估，原单的回补字段省略。
 
@@ -86,7 +86,7 @@
 
    一次提交 `trading.portfolio_decision {expected_version,market,conclusion,primary,alternatives,interactions,compensation,decisions,reuse,member_reviews}`。版本取 personal.portfolio.version，初次为 0。每个新增成员给 subject、expected_version、policy_basis、market_refs、result、evidence；市场引用选实际依赖的冻结字段，result 提供 risk、opportunity_cost、valid_until 与可观察的 conditions。interactions 中用 {subject,depends_on,reason} 将独立现货机会连到确实影响其取舍的月度组。组合只提交月度组与独立现货机会。compensation 对每项独立现货机会给 {primary,alternatives}，说明追加与等待的组合影响。替代路径顺序与冻结市场一致。保留现金和共同风险各计一次。
 
-   组合作者先区分本轮已核存量、各组政策日新增、额外机会和按币种留存。用 primary 和 alternatives 比较这些选择叠加后的净影响：哪里重复承担同一驱动，哪些成分有独立依据，按本组用途保留资金会放弃什么。按各自币种和月份核算，缺账户或估值覆盖时明确结论适用的资金与敞口。组合的 conclusion 写当前动作及决定金额的经济理由。若两期定投均覆盖、提前投入的各档净补偿都落后持币，直接把整组同期限扣费回报与持币回报放在一起，写明等待。资金充足可一句说明。把稳定币折算口径、钱包核对时刻和各档相差的货币金额保留在本轮账本和各组金额测算。只有资金或覆盖发生决定性变化时才交代它改变了哪一期、哪一组或多少金额。盘中发生实质变化时，可从对应的已采纳判断直接取得首句。首次启用或预算调整可交代额度，等待时写明本轮金额、决定性账户或市场事实和改判条件，到位写组别、金额和剩余额度。系统跟踪的入场价、篮子折算、复核时刻及撤销细则留在 watch 与内部情景。把确立的共同风险、独立补偿、敞口覆盖和愿意承受的代价写在 primary，按对当前安排的影响取舍。金额、计划日和留存归各组及现金段。独立对冲作者决定现有仓位的保护方向。
+   组合作者先区分本轮已核存量、各组政策日新增、额外机会和按币种留存。用 primary 和 alternatives 比较这些选择叠加后的净影响：哪里重复承担同一驱动，哪些成分有独立依据，按本组用途保留资金会放弃什么。按各自币种和月份核算，缺账户或估值覆盖时明确结论适用的资金与敞口。组合的 conclusion 写当前动作及决定金额的经济理由。补仓按现价折价、修复证据及等待代价给出独立取舍。若等待，写明能够改善决定的价格或事实。资金充足可一句说明。把稳定币折算口径、钱包核对时刻和各档相差的货币金额保留在本轮账本和各组金额测算。只有资金或覆盖发生决定性变化时才交代它改变了哪一期、哪一组或多少金额。盘中发生实质变化时，可从对应的已采纳判断直接取得首句。首次启用或预算调整可交代额度，等待时写明本轮金额、决定性账户或市场事实和改判条件，到位写组别、金额和剩余额度。系统跟踪的入场价、篮子折算、复核时刻及撤销细则留在 watch 与内部情景。把确立的共同风险、独立补偿、敞口覆盖和愿意承受的代价写在 primary，按对当前安排的影响取舍。金额、计划日和留存归各组及现金段。独立对冲作者决定现有仓位的保护方向。
 
    成员相同可用 reuse 引用已确认的版本。市场依据改变但建议仍成立，member_reviews[subject] 用 relation:CONTINUE、reason 和服务返回的 review_basis 说明原因。新建议用 NEW，改额或换向用 REVISE，仅适用价格改变用 REPRICE。有 review[subject].public_changes 时，阅读其中按公开来源归并的变化，把其 basis 作为 public_review_basis 放入同一成员复评，以 reason 说明哪些风险延续或为何已失效。首次切换的旧经济问题在这里重评，原有操作条件终止。
 
@@ -94,7 +94,7 @@
 
 ## 报告、投递和下一轮
 
-定投、补仓和报告比较留存现金时，两币按面额共用出资能力。用绑定账本 cash_yield 的实时年利率、当前可赎本金和奖励档位，分别计算减少该笔本金会少收的利息；以已核方案中较有利的持币替代作比较，将资金来源留在同轮账本。三个月的收益按当期档位延续作情景假设。UPPER_BOUND 是展示上限，只有上限时可说明净优势下界，实际利息和相对持币的点估计留待补证。纠正上份实收将最高年利率用于整笔本金的损益数字。
+补仓机会按有效 DISCOUNT_RECOVERY 政策比较现价参与和两种等待。理财实际收益按原账本保留。其他成员需要比较持币时，沿其独立政策与用途计算适用金额的真实档位，明确利率、余额及假设的时点。
 
 账户已收收益从该版历史流水汇总。活期实时收益按 UTC 日累积在理财持仓，阶梯奖励发到现货。引用合计时写清已核区间及缺少折价的原币。原实收漏计已存在的实时收益时随正式更正说明补入的范围。
 

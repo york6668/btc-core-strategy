@@ -1318,8 +1318,11 @@ def _valuation(database, name, terms, condition_ids, evidence):
                 or not re.fullmatch('[A-Z][A-Z0-9]{1,9}', estimate['currency'])
                 or estimate.get('asset') not in item['assets'] or not (item.get('holding_case') or {}).get('observation')):
             raise ValueError('bind the projected holding value to the actual public product, unit and economic evidence')
+        from .trading_recovery import estimate_ranges
+        estimate = estimate_ranges(estimate)
         share_terms = estimate.get('share_terms')
         if share_terms is not None:
+            share_terms = estimate_ranges(share_terms)
             # The issuer's unit and its conversion to token value belong to valuation, not trade expenses.
             share_unit = _text(share_terms.get('currency'), 'underlying reporting currency')
             target_unit = estimate['currency']
@@ -1346,11 +1349,18 @@ def _valuation(database, name, terms, condition_ids, evidence):
             if unit != target_unit:
                 raise ValueError('finish the valuation conversion in the quoted token unit')
             estimate = dict(estimate)
-            for k in ('base', 'adverse'):
+            cases = ['base', 'adverse'] + (['delayed'] if 'delayed' in share_terms else [])
+            for k in cases:
                 value = _decimal(share_terms.get(k), 'terminal per listed share') * factor
                 if k in estimate and _decimal(estimate[k], 'terminal per token') != value:
                     raise ValueError('use the calculated per-token terminal value, or omit it')
                 estimate[k] = _amount_text(value)
+                if k in share_terms.get('ranges', {}):
+                    converted = {side: _amount_text(_decimal(v, 'underlying range') * factor)
+                                 for side, v in share_terms['ranges'][k].items()}
+                    if k in estimate.get('ranges', {}) and estimate['ranges'][k] != converted:
+                        raise ValueError('convert the full range using the same observed token rights and FX')
+                    estimate.setdefault('ranges', {})[k] = converted
             share_terms = {**share_terms, 'underlying': underlying, 'factor': _amount_text(factor)}
         base = _decimal(estimate.get('base'), 'central per-unit holding value including distributions')
         adverse = _decimal(estimate.get('adverse'), 'adverse per-unit holding value')
@@ -1359,6 +1369,14 @@ def _valuation(database, name, terms, condition_ids, evidence):
         item['holding_estimate'] = {'asset': estimate['asset'], 'currency': estimate['currency'], 'base': _amount_text(base),
                                     'adverse': _amount_text(adverse), 'horizon': _text(estimate.get('horizon'), 'estimate horizon'),
                                     'premise': _text(estimate.get('premise'), 'observed drivers and valuation assumptions')}
+        if estimate.get('ranges'):
+            item['holding_estimate']['ranges'] = estimate['ranges']
+        if estimate.get('checkpoint'):
+            item['holding_estimate']['checkpoint'] = utc(estimate['checkpoint']).isoformat()
+        if 'delayed' in estimate:
+            delayed = _decimal(estimate['delayed'], 'unit value if the recovery is delayed at the same checkpoint')
+            item['holding_estimate'].update(delayed=_amount_text(delayed), delay_basis=_text(
+                estimate.get('delay_basis'), 'what delays recovery and how it changes value at that checkpoint'))
         if share_terms is not None:
             item['holding_estimate']['share_terms'] = share_terms
         driver = estimate.get('linear_driver')
@@ -1848,6 +1866,8 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                       **{key: fields[key] for key in ('purpose', 'constraints', 'effective_from')}}
     if kind == 'TOPUP' and 'sizing' in fields:
         applied_policy['sizing'] = fields['sizing']
+        if 'opportunity_basis' in fields:
+            applied_policy['opportunity_basis'] = fields['opportunity_basis']
     if policy.get('source'):
         applied_policy['source'] = policy['source']
     ranked_monthly = kind == 'MONTHLY' and choice != 'UNRESOLVED'
@@ -2135,6 +2155,9 @@ def _review_change(database, record, change, at):
     result = record['payload']['result']
     if record['kind'] == 'PLAN':
         claims = {k: result[k] for k in ('reason', 'risk', 'opportunity_cost') if k in result}
+        for group, row in result.get('topup', {}).get('groups', {}).items():
+            if row.get('reason'):
+                claims['basket/' + group] = row['reason']
         require_economic_reason(change, measured=bool(record['payload'].get('account_basis')))
     else:
         claims = {k: result[k] for k in ('conclusion', 'primary', 'value', 'crosscheck', 'invalidation') if k in result}

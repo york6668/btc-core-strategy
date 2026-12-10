@@ -14,7 +14,7 @@ import re
 PUBLIC_TERMS = {
     'effective_from', 'purpose', 'constraints', 'weights', 'budget', 'currency',
     'calendar', 'day_of_month', 'asset', 'product', 'minimum', 'limit',
-    'reserves', 'first_basket', 'first_amount', 'first_currency', 'sizing',
+    'reserves', 'first_basket', 'first_amount', 'first_currency', 'sizing', 'opportunity_basis',
 }
 
 
