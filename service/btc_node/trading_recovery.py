@@ -37,6 +37,9 @@ def return_ranges(legs, returns, invested, cost):
             if case == 'HOLDING_RISK':
                 name = 'base' if leg['state'] == 'INTACT' else 'adverse'
             terminal = (leg.get('ranges', {}).get(name) or {}).get('high', leg.get(name))
+            if case == 'HOLDING_RISK' and leg.get('holding_risk') != leg.get(name):
+                # An explicitly supported alternative is a point estimate, not the adverse interval.
+                terminal = leg.get('holding_risk', terminal)
             if terminal is None:
                 break
             share = Decimal(leg['weight']) / 100 * Decimal(leg.get('filled_fraction', '1'))

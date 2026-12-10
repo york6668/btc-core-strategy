@@ -311,6 +311,8 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                 terminal = (leg.get('valuation_fx') or {}).get('risk_value') or (leg.get('risk_case') or {}).get('value')
                 if terminal is None:
                     terminal = estimate['base'] if state == 'INTACT' else estimate['adverse']
+                if recovery:
+                    leg_values[asset]['holding_risk'] = decisions._amount_text(Decimal(terminal))
                 risk_case += share * (Decimal(terminal) / entry - 1)
     durations = {e['horizon_days'] for e in basket_estimates if e.get('horizon_days')}
     if risk_adjusted and not recovery and (len(durations) > 1 or days and durations and days not in durations):
