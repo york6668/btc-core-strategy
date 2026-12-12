@@ -597,8 +597,10 @@ def member_view(payload, ref, subject, policy):
             cost = payload.get('cost_account',{}).get('positions',{}).get(a)
             if cost:
                 row['acquisition_cost'] = cost
-        stable['account_quality'] = {a: {k: c.get(k) for k in
-            ('quantity', 'known_quantity', 'unknown_quantity', 'gap', 'priced_cost_quantity', 'open_cost_usd', 'quality')}
+        stable['account_quality'] = {a: {
+            **{k: c.get(k) for k in ('quantity', 'known_quantity', 'unknown_quantity', 'gap', 'priced_cost_quantity', 'open_cost_usd')},
+            'quality': {part: {k: value for k, value in status.items() if k != 'as_of'}
+                        for part, status in c.get('quality', {}).items()}}
             for a, c in payload.get('cost_account', {}).get('positions', {}).items() if a in assets}
         stable['basis_revision'] = BASIS_REVISION
         view['holdings'] = holdings
@@ -620,6 +622,10 @@ def member_view(payload, ref, subject, policy):
                                      'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events', 'cost_account') if k in funds}
         if policy['kind'] == 'TOPUP' and funds.get('spot_fees'):
             stable['planning_funds']['spot_fees'] = funds['spot_fees']
+        if funds.get('pool'):
+            pool = funds['pool']
+            stable['planning_funds']['pool'] = {k: v for k, v in pool.items() if k not in ('eligible_as_of', 'quality')}
+            stable['planning_funds']['pool']['quality'] = {k: v for k, v in pool.get('quality', {}).items() if k != 'as_of'}
         if funds.get('cost_account'):
             cost=funds['cost_account']
             stable['planning_funds']['cost_account']={
