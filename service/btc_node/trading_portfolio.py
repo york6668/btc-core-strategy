@@ -18,8 +18,9 @@ def current(database):
 def holding_scenarios(view, selected):
     from .trading_topup import held_group_change
     positions = view.get('risk_account', {}).get('cost_account', {}).get('positions', {})
-    estimates = {v['holding_estimate']['asset']: v['holding_estimate']
-                 for v in selected.values() if v.get('holding_estimate')}
+    estimates = {valuation['holding_estimate']['asset']: valuation['holding_estimate']
+                 for source, valuation in selected.items()
+                 if source.startswith('valuation/') and valuation.get('holding_estimate')}
     result = {}
     for asset, holding in view.get('holdings', {}).items():
         if asset in trading_accounts.STABLECOINS or not Decimal(holding.get('quantity') or '0'):
