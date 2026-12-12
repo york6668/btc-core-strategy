@@ -580,7 +580,7 @@ def portfolio_holdings(db, account_ref):
     account = trading_accounts.snapshot(db, account_ref)
     view = trading_accounts.member_view(account, account_ref, 'portfolio', {'kind': 'PORTFOLIO', 'inputs': {}})
     risk = trading_accounts.planning_funds(account, {})
-    view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'exposures', 'cost_account')}
+    view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
     return view
 
 
@@ -589,7 +589,7 @@ def holding_risk_basis(view, inputs):
     for members in trading_accounts.COMMON_EXPOSURES.values():
         if held.intersection(members):
             held.update(members)
-    risks = {name: {k: (v.get('holding_case') or {}).get(k) for k in ('state', 'transmission', 'countercase')}
+    risks = {name: {k: v.get(k) for k in ('holding_case', 'holding_estimate', 'assessment')}
              for name,v in inputs.items() if name.startswith('valuation/') and held.intersection(v.get('assets', ()))}
     return fingerprint(encode(risks))
 
@@ -629,6 +629,7 @@ def personal_context(db, run, release):
                for s, r in records.items()}
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref)
+    holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs)
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
     if (active and (discipline.get('basis') != holding_view.get('basis') or
                     discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs)) or

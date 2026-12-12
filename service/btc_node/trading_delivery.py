@@ -215,6 +215,18 @@ def _edition_correction(db, base, portfolio, market):
             continue
         if check_cost:
             old_funds = old.get('account_basis', {}).get('planning_funds', {})
+            account_ref = old.get('account_basis', {}).get('snapshot')
+            old_pool = old_funds.get('pool') or {}
+            if account_ref and old_pool.get('observation_basis') != 'SINGLE_COHORT_COMPONENTS':
+                original = trading_accounts.snapshot(db, account_ref)
+                corrected = trading_accounts.planning_funds(original, {}).get('pool', {})
+                before, after = old_pool.get('eligible'), corrected.get('eligible')
+                if before is not None and after is not None and Decimal(before) > Decimal(after):
+                    return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
+                            'accounting_correction': True,
+                            'reason': '此前资金口径混用了不同时点的余额，不能继续作为可调配下限。按该报告原账户快照重算，'
+                                      '同一观察批次可确认的 USDC+USDT 为 ' + after + '，原列 ' + before +
+                                      '。须撤回原下限，按当前已核资金重新说明预留和追加；历史完整余额仅作对照。'}
             review = now['result'].get('size_review') or {}
             if (old_funds.get('floating_pnl_usd') and 'cost_account' not in old_funds
                     and review.get('account_known_unrealized_usd') is not None):
@@ -360,6 +372,8 @@ def allocation_correction(db, base, portfolio, market):
         return None
     previous = {**document, 'report_id': prior_id, 'decisions': original['decisions']}
     missed = _edition_correction(db, previous, portfolio, market)
+    if missed and missed.get('accounting_correction'):
+        return missed
     if missed and missed.get('unconfirmed_spot'):
         return {**missed, 'reason': '此前实收将计划配置或产品单位表述为已有的 ' + '、'.join(missed['unconfirmed_spot']) +
                 ' 持仓或占比。请向原收件方说明所引快照支持的合计敞口、估值范围和该组计划新增。'}
@@ -376,7 +390,10 @@ def allocation_updates(db, base, portfolio, market):
     changes = []
     spot = portfolio['payload'].get('spot_discipline')
     prior_spot = base.get('allocation_terms', {}).get('spot', {})
-    if spot and prior_spot and displayed.get('spot') and any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions')):
+    impact = lambda item: {name: r.get('report_impact') for name, r in item.get('assessments', {}).items() if r.get('report_impact')}
+    if (spot and prior_spot and displayed.get('spot') and
+            (any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets'))
+             or impact(spot) != impact(prior_spot))):
         changes.append({'member': trading_decisions.binding(portfolio),
                         'change': {'impact': 'PLAN', 'base_report_id': base['report_id'], 'path': 'allocation.spot',
                                    'before': displayed['spot'], 'after': trading_portfolio.spot_action(spot)}})

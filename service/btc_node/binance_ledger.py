@@ -159,7 +159,8 @@ def asset_view(item, previous):
             name = part['wallet']
             if not isinstance(name, str) or not name.strip() or name in parts:
                 raise ValueError('missing or duplicate wallet name')
-            parts[name] = {'quantity': num(dec(part['quantity'])), 'as_of': row_at}
+            parts[name] = {'quantity': num(dec(part['quantity'])), 'as_of': row_at,
+                           'quantity_quantum': str(Decimal(1).scaleb(dec(part['quantity']).as_tuple().exponent))}
             for field in ('available', 'transferable'):
                 if field in part:
                     amount = dec(part[field])
@@ -171,13 +172,16 @@ def asset_view(item, previous):
             parts = {**previous.get('assets', {}).get(key, {}).get('wallets', {}), **parts}
         metrics = {field: num(dec(row[field], signed=field == 'floating_pnl_usd'))
                    for field in ('price_usd', 'cost_price_usd', 'floating_pnl_usd') if field in row}
+        if 'cost_price_usd' in row:
+            metrics['cost_price_quantum_usd'] = str(Decimal(1).scaleb(dec(row['cost_price_usd']).as_tuple().exponent))
         if metrics:
             metric_at = moment(row.get('metrics_as_of', row_at))
             if row.get('metrics_currency', item['currency']) != 'USD' or utc(metric_at) > utc(at):
                 raise ValueError('asset cost, price and floating P&L must match the displayed unit and observation time')
             metrics.update(metrics_currency='USD', metrics_as_of=metric_at)
         assets[key] = {**metrics, 'wallets_complete': detail_complete, 'name': row['name'], 'quantity': num(qty), 'value_usd': num(value),
-                       'wallets': parts, 'as_of': row_at}
+                       'wallets': parts, 'as_of': row_at,
+                       'quantity_quantum': str(Decimal(1).scaleb(qty.as_tuple().exponent))}
     if item['complete'] and len(seen) != item['row_count']:
         raise ValueError('asset overview page coverage mismatch')
     totals = {'total_usd': num(sum(dec(row['value_usd']) for row in rows))} if item['complete'] else {}
@@ -570,7 +574,7 @@ def apply(previous, receipt):
         url = urlsplit(item['url'])
         if name == 'positions':
             pattern = (r'/zh-CN/futures/[A-Za-z0-9_]+(?:USDT|USDC)(?:_\d+)?' if product == 'USD-M' else
-                       r'/zh-CN/delivery/[A-Za-z0-9]+USD(?:_(?:PERP(?:ETUAL)?|(?:NEXT_)?QUARTER|\d+))?')
+                       r'/zh-CN/(?:delivery|cmfutures)/[A-Za-z0-9]+USD(?:_(?:PERP(?:ETUAL)?|(?:NEXT_)?QUARTER|\d+))?')
             path = re.fullmatch(pattern, url.path, re.IGNORECASE)
         elif name == 'flexible':
             path = url.path in (ROUTES['flexible'], ROUTES['flexible'] + '/simple-earn/flexible')
@@ -766,7 +770,10 @@ def portfolio_holding(asset, row, spot):
     original_total = dec(row['quantity'])
     quantity = original_total
     subtotal = sum((dec(part['quantity']) for part in wallets.values()), Decimal(0))
-    reconciled = bool(wallets and row.get('wallets_complete') and subtotal == original_total)
+    precision_known = bool(row.get('quantity_quantum') and all(p.get('quantity_quantum') for p in wallets.values()))
+    tolerance = (Decimal(row['quantity_quantum']) + sum(
+        (Decimal(part['quantity_quantum']) for part in wallets.values()), Decimal(0))) / 2 if precision_known else Decimal(0)
+    reconciled = bool(wallets and row.get('wallets_complete') and abs(subtotal - original_total) <= tolerance)
     changed = False
     if spot.get('view') and millis(spot['as_of']) > millis(row['as_of']):
         current = spot['view']['balances'].get(asset)
@@ -775,8 +782,6 @@ def portfolio_holding(asset, row, spot):
             balance = current or {'free': '0', 'locked': '0'}
             latest = dec(balance['free']) + dec(balance['locked'])
             old = dec(wallets.get('现货账户', {}).get('quantity', '0'))
-            if reconciled:
-                quantity += latest - old
             wallets['现货账户'] = {'quantity': num(latest), 'available': balance['free'], 'as_of': spot['as_of']}
             changed = latest != old
     # LD tokens are one component of Earn. The overview's Earn wallet may also
@@ -784,7 +789,10 @@ def portfolio_holding(asset, row, spot):
     metrics = {k: row[k] for k in ('price_usd', 'metrics_as_of', 'metrics_currency') if k in row}
     return {**metrics, 'status': 'NONZERO' if quantity > 0 else 'ZERO_IN_SCOPE', 'quantity': num(quantity),
             'wallets': wallets, 'as_of': row['as_of'], 'source': 'BINANCE_ACCOUNT_AND_WEB',
-            'quantity_basis': 'UPDATED_SPOT_COMPONENT' if reconciled and changed else 'WEB_AGGREGATE',
+            'quantity_basis': 'WEB_AGGREGATE',
+            'quantity_reconciliation': {'difference': num(subtotal - original_total), 'display_tolerance': num(tolerance) if precision_known else None,
+                                        'status': 'MATCHED_DISPLAY_PRECISION' if reconciled else 'REQUIRES_RECONCILIATION'},
+            'newer_component_change': changed,
             'wallets_reconciled_at_web_capture': reconciled, 'web_quantity': row['quantity'],
             'valuation_as_of': row['as_of'], 'last_web_value_usd': row['value_usd'], 'mixed_times': len(
                 {v['as_of'] for v in wallets.values()} | {row['as_of']}) > 1, 'quantity_changed_since_valuation': changed}

@@ -15,7 +15,7 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 9
+BASIS_REVISION = 10
 STABLECOINS = ('USDC', 'USDT')
 STABLE_POOL = 'USDC+USDT'
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
@@ -327,11 +327,12 @@ def account_statement(cost):
     """Carry the priced and unpriced holdings from the bound ledger into the formal report."""
     fields = ('quantity', 'quantity_as_of', 'last_verified_quantity', 'known_quantity', 'unknown_quantity',
               'priced_cost_quantity', 'open_cost_usd', 'price_usd', 'mark_as_of', 'known_unrealized_usd',
-              'missing_valuation_pair', 'gap', 'missing_history', 'last_reconciled_basis')
+              'missing_valuation_pair', 'gap', 'missing_history', 'last_reconciled_basis', 'cost_through',
+              'quality', 'reconciliation', 'quantity_bridge', 'history_coverage', 'settlements')
     holdings = {a: {k: row[k] for k in fields if k in row}
                 for a, row in cost.get('positions', {}).items()
                 if row.get('quantity') is None or Decimal(row['quantity']) != 0}
-    return {**{k: cost[k] for k in ('as_of', 'status', 'known_unrealized_usd', 'account_unrealized_usd',
+    return {**{k: cost[k] for k in ('accounting_version', 'as_of', 'status', 'known_unrealized_usd', 'account_unrealized_usd',
                                     'known_realized_usd', 'fees', 'booked_cash_results', 'flexible_reward_windows', 'derivatives',
                                     'last_reconciled_valuation') if k in cost},
             'holdings': holdings}
@@ -407,6 +408,42 @@ def marginal_cash_yield(funds, amount):
     return {**best, 'routes': routes}
 
 
+def cash_observation(payload):
+    """Use one observed cohort. A later partial wallet never preserves older cash."""
+    spot = payload.get('scopes', {}).get('main_spot', {})
+    if spot.get('status') != 'CURRENT':
+        spot = spot.get('last_success') or {}
+    flexible = payload.get('web', {}).get('flexible', {})
+    times = [r['as_of'] for u, r in flexible.items() if u in STABLECOINS and r.get('as_of')]
+    if spot.get('view'):
+        times.append(spot['as_of'])
+    if not times:
+        return {}, None
+    at = max(times, key=millis)
+    native = bool(spot.get('view') and millis(spot['as_of']) == millis(at))
+    balances = spot.get('view', {}).get('balances', {})
+    result = {}
+    for unit in STABLECOINS:
+        full = flexible.get(unit, {})
+        if native:
+            free = Decimal(balances.get(unit, {}).get('free', '0'))
+            earn = Decimal(balances.get('LD' + unit, {}).get('free', '0'))
+            result[unit] = {'spot_free': number(free), 'spot_as_of': at,
+                            'redeemable': number(earn), 'earn_as_of': at,
+                            'earn_source': 'OBSERVED_COMPONENT', 'included': number(free + earn),
+                            'transferable_wallets': {}, 'coverage': 'OBSERVED_COMPONENTS'}
+        elif full.get('as_of') and millis(full['as_of']) == millis(at):
+            result[unit] = {'spot_free': None, 'spot_as_of': None,
+                            'redeemable': full['quantity'], 'earn_as_of': at,
+                            'earn_source': 'FULL_PRODUCT', 'included': full['quantity'],
+                            'transferable_wallets': {}, 'coverage': 'FLEXIBLE_ONLY'}
+        else:
+            result[unit] = {'spot_free': None, 'spot_as_of': None, 'redeemable': None,
+                            'earn_as_of': None, 'earn_source': None, 'included': None,
+                            'transferable_wallets': {}, 'coverage': 'UNOBSERVED_IN_COHORT'}
+    return result, at
+
+
 def planning_funds(payload, baskets, schedule=None):
     """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
     latest = payload.get('web', {}).get('overview') or {}
@@ -421,7 +458,7 @@ def planning_funds(payload, baskets, schedule=None):
         scheduled[unit] = scheduled.get(unit, Decimal(0)) + Decimal(basket['budget'])
     balances, eligible, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}
     spot_rows = spot.get('view', {}).get('balances', {})
-    cash_sources = {}
+    cash_sources, cash_at = cash_observation(payload)
     web = payload.get('web', {})
     for unit in dict.fromkeys((*STABLECOINS, *scheduled)):
         row = rows.get(unit, {})
@@ -432,65 +469,10 @@ def planning_funds(payload, baskets, schedule=None):
         balances[unit] = holding.get('quantity', '0' if absent else None)
         if row and Decimal(row['quantity']) > 0:
             unit_usd[unit] = number(Decimal(row['value_usd']) / Decimal(row['quantity']))
-        native = parts.get('现货账户', {})
-        known_spot = native.get('available')
-        if spot.get('view') and (not native or millis(spot['as_of']) >= millis(native['as_of'])):
-            known_spot = spot_rows.get(unit, {}).get('free', '0')
-            spot_at = spot['as_of']
-        else:
-            spot_at = native.get('as_of', row.get('as_of'))
-        earned = web.get('flexible', {}).get(unit)
-        ld = spot_rows.get('LD' + unit)
-        full_flexible = bool(earned)
-        if ld and (not earned or (millis(spot['as_of']) > millis(earned['as_of'])
-                                  and Decimal(ld['free']) > Decimal(earned['quantity']))):
-            # LD is a verified component. If it alone exceeds an older full
-            # product balance, that older figure cannot cap available cash.
-            earned = {'quantity': ld['free'], 'as_of': spot['as_of']}
-            full_flexible = False
-        earn_wallet = parts.get('理财账户', {})
-        earn = Decimal(earned['quantity']) if earned else Decimal(0)
-        if earned and earn_wallet and millis(earn_wallet['as_of']) >= millis(earned['as_of']):
-            if Decimal(earn_wallet['quantity']) < earn:
-                full_flexible = False
-            earn = min(earn, Decimal(earn_wallet['quantity']))
-        zero_spot = absent or row.get('wallets_complete') and Decimal(native.get('quantity', '0')) == 0
-        zero_earn = absent or row.get('wallets_complete') and Decimal(earn_wallet.get('quantity', '0')) == 0
-        other = {k: v for k, v in parts.items() if k not in ('现货账户', '理财账户') and Decimal(v['quantity'])}
-        transferable = {}
-        for wallet, part in other.items():
-            value = part.get('transferable', part.get('available') if wallet == '资金账户' else None)
-            if value is not None:
-                transferable[wallet] = {'amount': value, 'as_of': part['as_of']}
-        extra = sum((Decimal(v['amount']) for v in transferable.values()), Decimal(0))
-        usable = None
-        times = [t for t in (spot_at, (earned or {}).get('as_of'), *(v['as_of'] for v in transferable.values())) if t]
-        if known_spot is not None or earned or transferable or (zero_spot and zero_earn):
-            spot_free = Decimal(known_spot or '0')
-            usable = spot_free + earn + extra
-            if holding and usable > Decimal(holding['quantity']):
-                # The earlier aggregate can prevent double-counting a transfer.
-                # A later directly redeemable balance in one wallet is itself a floor.
-                cap = Decimal(holding['quantity'])
-                at = millis(row['as_of'])
-                if earned and millis(earned['as_of']) > at:
-                    cap = max(cap, earn)
-                if spot_at and millis(spot_at) > at:
-                    cap = max(cap, spot_free)
-                if usable > cap:
-                    times.append(row['as_of'])
-                    usable = cap
-                    full_flexible = False
-        cash_sources[unit] = {'spot_free': known_spot, 'spot_as_of': spot_at, 'transferable_wallets': transferable,
-                              'included': number(usable) if usable is not None else None,
-                              'redeemable': number(earn) if earned else None, 'earn_as_of': (earned or {}).get('as_of'),
-                              'earn_source': 'FULL_PRODUCT' if full_flexible else 'OBSERVED_COMPONENT' if earned else None}
-        if not times and row.get('as_of'):
-            times.append(row['as_of'])
-        observed_at[unit] = min(times, key=millis) if times else None
-        coverage[unit] = bool((row.get('wallets_complete') or absent) and other.keys() <= transferable.keys()
-                              and (known_spot is not None or zero_spot) and (full_flexible or (zero_earn and not earn)))
-        eligible[unit] = number(usable) if usable is not None else None
+        source = cash_sources.get(unit, {})
+        eligible[unit] = source.get('included')
+        observed_at[unit] = cash_at if source.get('included') is not None else None
+        coverage[unit] = False  # Components do not establish full-wallet coverage.
     dates = {}
     for unit in STABLECOINS:
         for day, amount in (schedule or {}).get(unit, {}).items():
@@ -510,6 +492,9 @@ def planning_funds(payload, baskets, schedule=None):
         'scheduled_dates': {day: number(amount) for day, amount in sorted(dates.items())},
         'outstanding': '0',
         'cash_yields': rates,
+        'eligible_as_of': cash_at,
+        'observation_basis': 'SINGLE_COHORT_COMPONENTS',
+        'quality': {'status': 'CONFIRMED_COMPONENTS' if known else 'UNKNOWN', 'as_of': cash_at},
     }
     groups = {a: (a,) for a in rows}
     groups.update(COMMON_EXPOSURES)
@@ -520,7 +505,8 @@ def planning_funds(payload, baskets, schedule=None):
                                              'known_unrealized_usd':None,'account_unrealized_usd':None}
     from .binance_costs import dollar_mark
     marks=payload.get('valuation_marks',{})
-    fx={unit:{'price_usd':number(mark[0]),'as_of':mark[1]} for unit in scheduled if (mark:=dollar_mark(unit,marks))}
+    fx={unit:{'price_usd':number(mark[0]),'as_of':mark[1]} for unit in set(scheduled) | set(STABLECOINS)
+        if (mark:=dollar_mark(unit,marks))}
     return {'ledger': payload.get('web_snapshot'), 'cost_account':cost,'valuation_fx':fx, 'valuation_as_of': overview.get('as_of'),
             'complete': overview.get('total_usd') is not None, 'total_usd': overview.get('total_usd'),
             'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
@@ -605,6 +591,10 @@ def member_view(payload, ref, subject, policy):
             cost = payload.get('cost_account',{}).get('positions',{}).get(a)
             if cost:
                 row['acquisition_cost'] = cost
+        stable['account_quality'] = {a: {k: c.get(k) for k in
+            ('quantity', 'known_quantity', 'unknown_quantity', 'gap', 'priced_cost_quantity', 'open_cost_usd', 'quality')}
+            for a, c in payload.get('cost_account', {}).get('positions', {}).items() if a in assets}
+        stable['basis_revision'] = BASIS_REVISION
         view['holdings'] = holdings
         view['native_spot'] = spot_evidence(scopes, holdings)
     if hedge:

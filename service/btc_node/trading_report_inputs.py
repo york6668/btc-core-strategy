@@ -225,7 +225,7 @@ def add_spot_decision(portfolio, public_sections, order, terms, allocation):
     if not spot:
         return
     order.insert(order.index(POSITION_SUBJECT) if POSITION_SUBJECT in order else len(order), 'spot')
-    terms['spot'] = {'kind': 'SPOT', **_fields(spot, ('decision', 'reductions'))}
+    terms['spot'] = {'kind': 'SPOT', **_fields(spot, ('decision', 'reductions', 'unresolved_assets', 'assessments'))}
     action = spot_action(spot)
     reason = spot['reason']
     public = {line for section in ('market', 'crosschecks')
@@ -237,6 +237,9 @@ def add_spot_decision(portfolio, public_sections, order, terms, allocation):
     if any(line in duplicates for line in original):
         reason = ' '.join(line for line in original if line not in duplicates)
     allocation['spot'] = (action + ' ' + reason).rstrip()
+    impacts = list(dict.fromkeys(r['report_impact'] for r in spot.get('assessments', {}).values() if r.get('report_impact')))
+    if impacts:
+        allocation['spot'] += ' ' + ' '.join(impacts)
 
 
 def intraday_presentation(db, document, base, notices, market, other_subjects, *, reason=None):
@@ -283,7 +286,9 @@ def intraday_presentation(db, document, base, notices, market, other_subjects, *
             parts = sentences(modules['allocation'][subject])
             if len(parts) > 1:
                 cuts[path] = parts[:1]
-        if current.get('kind') == 'SPOT' and current.get('decision') == 'HOLD' and previous_terms.get(subject, {}).get('decision') == 'HOLD':
+        if (current.get('kind') == 'SPOT' and current.get('decision') == 'HOLD'
+                and previous_terms.get(subject, {}) == current
+                and not any(r.get('report_impact') for r in current.get('assessments', {}).values())):
             cuts[path] = sentences(modules['allocation'][subject])[:1]
     findings = market['payload']['result'].get('findings', {})
     for item, finding in findings.get('markets', {}).items():

@@ -266,7 +266,7 @@ TRADING_FIELDS = {
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
-         'spot_discipline': {**OBJECT, 'description': 'Independent existing spot decision {decision:HOLD/REDUCE/UNRESOLVED,reason,reductions?,cases?}. For each cut bind cases[asset]={source,quote,tradeoff} to a frozen holding risk and the actual reduced exposure.'},
+         'spot_discipline': {**OBJECT, 'description': 'Independent existing spot decision {decision:HOLD/REDUCE/UNRESOLVED,reason,assessments:{name:{assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations,source?,quote?,report_impact?}},reductions?,cases?}. Cover each positive non-cash exposure exactly once, individually or by shared exposure; compare HOLD with feasible REDUCE and applicable protection, fees, upside forgone and proceeds use. Bind resolved assessments to a frozen valuation source and its exact assessment quote. UNRESOLVED identifies the dependent scope and requires report_impact. Include material data limitations in report_impact beside the action. Each reduction gives actual instrument quantity and cases[asset]={source,quote,tradeoff}. Historical cost does not determine forward risk or mechanically trigger either action.'},
          'member_reviews': {'type': 'object', 'additionalProperties': obj({
              'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',
                                                     'READY', 'ADDITIONAL']},

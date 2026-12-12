@@ -357,7 +357,51 @@ def settled_redemptions(finance):
             yield order, debits[0], credits[0]
 
 
-def movements(finance):
+def stock_settlements(finance):
+    """Reconcile clipped execution displays with actual original settlement legs."""
+    groups = defaultdict(list)
+    for row in finance.get('stock_orders', {}).get('records', {}).values():
+        groups[row['order_id']].append(row)
+    postings = finance.get('account_activity', {}).get('records', {})
+    used = set()
+    results = []
+    for rows in groups.values():
+        fees = sum((Decimal(r['fee'] or '0') for r in rows), ZERO)
+        matched = []
+        for row in rows:
+            buy = row['side'] == 'BUY'
+            base_op = 'Equity Buy Fill - Credit Base' if buy else 'Equity Sell Fill - Debit Base'
+            quote_op = 'Equity Buy Fill - Debit Quote' if buy else 'Equity Sell Fill - Credit Quote'
+            base = [(k, p) for k, p in postings.items() if k not in used and p['operation'] == base_op
+                    and p['asset'] == 'EQ_' + row['asset']
+                    and abs((utc(p['time']) - utc(row['time'])).total_seconds()) <= 5
+                    and abs(abs(Decimal(p['delta'])) - Decimal(row['quantity'])) < Decimal('0.00000001')]
+            # Statement clips shares to eight decimals; execution prices can also
+            # be clipped. This bound identifies candidates, never supplies cost.
+            precision = Decimal(1).scaleb(Decimal(row['price']).as_tuple().exponent)
+            tolerance = precision * Decimal(row['quantity']) + Decimal('0.01')
+            gross = Decimal(row['amount'])
+            quotes = [(k, p) for k, p in postings.items() if k not in used and len(base) == 1
+                      and p['operation'] == quote_op and p['time'] == base[0][1]['time']
+                      and gross - tolerance - (fees if not buy else ZERO) <= abs(Decimal(p['delta'])) <= gross + tolerance]
+            if len(base) != 1 or len(quotes) != 1:
+                matched = []
+                break
+            matched.append((row, base[0], quotes[0]))
+        keys = [k for _, b, q in matched for k, _ in (b, q)]
+        if len(matched) != len(rows) or len(set(keys)) != len(keys) or any(r['fee'] is None for r in rows):
+            results.extend({**r, 'fee': None, 'settlement_status': 'UNMATCHED_ACTUAL_CASH'} for r in rows)
+            continue
+        used.update(keys)
+        for row, base, quote in matched:
+            results.append({**row, 'unit': quote[1]['asset'], 'amount': num(abs(Decimal(quote[1]['delta']))),
+                            'fee': row['fee'] if row['side'] == 'BUY' else '0', 'fee_asset': quote[1]['asset'],
+                            'settlement_status': 'MATCHED_ACTUAL_CASH', 'settlement_at': quote[1]['time'],
+                            'settlement_refs': [base[0], quote[0]]})
+    return results
+
+
+def movements(finance, *, stock_rows=None):
     """Return economic movements once. Corresponding statement legs are controls."""
     by_asset = defaultdict(list)
     equity = set()
@@ -392,7 +436,8 @@ def movements(finance):
                 controls[(wallet, at, f)] -= charge
 
     for scope in ('spot_trades', 'bot_trades', 'stock_orders'):
-        for r in finance.get(scope, {}).get('records', {}).values():
+        rows = (stock_settlements(finance) if stock_rows is None else stock_rows) if scope == 'stock_orders' else finance.get(scope, {}).get('records', {}).values()
+        for r in rows:
             fill(r, scope)
     # A Convert statement can post the two legs a second apart, or post
     # two recurring purchases in the same second. Match original signed
@@ -567,14 +612,13 @@ def dollar_mark(asset, marks):
         return Decimal(row['price']) * Decimal(fx['price']), min(row['as_of'], fx['as_of'], key=utc)
 
 
-def inventory(terminal, events, start, end, rates):
+def inventory(terminal, events, start, end, rates, tolerance=Decimal('0.00000001')):
     # A closing balance identifies the opening quantity after undoing all covered
     # movements. Opening inventory and external deposits carry unknown acquisition cost.
     ordered = sorted(
         (e for e in events if utc(start) <= utc(e[0]) <= utc(end)), key=lambda e: (utc(e[0]), e[1] < 0)
     )
     opening = terminal - sum((q for _, q, _, _ in ordered), ZERO)
-    tolerance = Decimal('0.00000001')
     if opening < -tolerance:
         return None
     balance = max(opening, ZERO)
@@ -622,6 +666,10 @@ def inventory(terminal, events, start, end, rates):
             for u in native:
                 native[u] *= 1 - fraction
     return {
+        'quantity_bridge': {'opening': num(max(opening, ZERO)), 'opening_basis': 'INFERRED_FROM_COVERED_MOVEMENTS',
+                            'net_movements': num(sum((q for _, q, _, _ in ordered), ZERO)),
+                            'closing': num(terminal), 'rounding_difference': num(min(opening, ZERO)),
+                            'tolerance': num(tolerance)},
         'opening_unknown_quantity': num(max(opening, ZERO)),
         'known_quantity': num(min(terminal, known)),
         'unknown_quantity': num(max(ZERO, terminal - known)),
@@ -774,11 +822,83 @@ def trading_fees(ledger, end, contract):
             **({'rwusd_redemptions': {'count': redeemed, 'fee_usdc': num(redemption_fees)}} if redeemed else {})}
 
 
+def history_coverage(finance, asset, equity, end):
+    """Prove coverage per asset; statement controls may close an inactive tail."""
+    activity = finance.get('account_activity', {})
+    statement = next((w for w in reversed(activity.get('windows', ()))
+                      if utc(w[0]) <= utc(end) <= utc(w[1])), None)
+    rows = list(activity.get('records', {}).values())
+    scopes = ['account_activity', 'stock_orders' if asset in equity else 'spot_trades']
+    if asset not in equity and (any(asset in (r['asset'], r['unit'], r.get('fee_asset'))
+                                   for r in finance.get('bot_trades', {}).get('records', {}).values())
+                               or any(r['asset'] == asset and r['wallet'] == 'Strategy' for r in rows)):
+        scopes.append('bot_trades')
+    coverage, missing = {}, {}
+    for scope in scopes:
+        windows = finance.get(scope, {}).get('windows', ())
+        direct = next((w for w in reversed(windows) if utc(w[0]) <= utc(end) <= utc(w[1])), None)
+        if direct:
+            coverage[scope] = {'start': direct[0], 'through': end, 'basis': 'EXPORTED_WINDOW'}
+            continue
+        previous = max((w for w in windows if utc(w[1]) < utc(end)), default=None, key=lambda w: utc(w[1]))
+        if scope != 'account_activity' and previous and statement and utc(statement[0]) <= utc(previous[1]):
+            def relevant(row):
+                if not utc(previous[1]) < utc(row['time']) <= utc(end):
+                    return False
+                if scope == 'stock_orders':
+                    return row['asset'].removeprefix('EQ_') == asset and row['operation'].startswith('Equity ')
+                wallet = 'Strategy' if scope == 'bot_trades' else 'Spot'
+                return row['asset'] == asset and row['wallet'] == wallet and row['operation'].startswith('Transaction ')
+            if not any(relevant(r) for r in rows):
+                coverage[scope] = {'start': previous[0], 'through': end,
+                                   'basis': 'EXPORTED_WINDOW_AND_STATEMENT_NO_TRADES',
+                                   'export_through': previous[1], 'statement_window': statement}
+                continue
+        missing[scope] = previous[1] if previous else None
+    return coverage, missing
+
+
+def cost_reconciliation(row, entry):
+    """Compare observed bases without replacing actual executions by a UI estimate."""
+    reported = row.get('cost_price_usd')
+    if reported is None:
+        return None
+    local = entry.get('average_entry_price_usd')
+    comparable = (local is not None and not entry.get('gap') and
+                  entry.get('priced_cost_quantity') == entry.get('quantity'))
+    result = {'exchange_average_usd': reported, 'exchange_as_of': row.get('metrics_as_of', row.get('as_of')),
+              'quantity': entry.get('quantity'), 'local_average_usd': local,
+              'local_method': 'MOVING_WEIGHTED_AVERAGE_ACTUAL_EXECUTIONS',
+              'exchange_method': 'WALLET_DISPLAY_REFERENCE', 'status': 'INCOMPLETE_LOCAL_BASIS'}
+    if comparable:
+        difference = Decimal(local) - Decimal(reported)
+        tolerance = Decimal(row['cost_price_quantum_usd']) / 2 if row.get('cost_price_quantum_usd') else None
+        result.update(difference_usd=num(difference), display_tolerance_usd=num(tolerance) if tolerance is not None else None,
+                      status=('DISPLAY_PRECISION_UNRECORDED' if tolerance is None else
+                              'WITHIN_DISPLAY_PRECISION' if abs(difference) <= tolerance else 'REQUIRES_EXPLANATION'))
+        native = entry.get('open_cost') or {}
+        if native and native.keys() <= {'USD', 'USDC', 'USDT'} and Decimal(entry['quantity']):
+            nominal = sum(map(Decimal, native.values()), ZERO) / Decimal(entry['quantity'])
+            result['difference_components'] = {
+                'nominal_stablecoin_average': num(nominal),
+                'acquisition_fx_effect_usd': num(Decimal(local) - nominal),
+                'nominal_basis_vs_exchange_usd': num(nominal - Decimal(reported)),
+                'basis': 'DIAGNOSTIC_1_TO_1_REFERENCE_NOT_AN_EXCHANGE_METHOD_CLAIM'}
+    result['basis_details'] = {k: entry.get(k) for k in
+        ('quantity_as_of', 'cost_through', 'known_quantity', 'unknown_quantity', 'open_cost', 'priced_cost_quantity', 'gap')}
+    result['explanation'] = ('未知取得成本份额或历史覆盖缺口尚未解决，已核份额均价不能与全量网页均价直接比较。' if not comparable else
+        '本地按净成交数量、实际费用及取得时汇率核算；网页均价的调整记录未提供，超出显示精度的差额待核，未覆盖原始成本。')
+    result['review_dimensions'] = ['QUANTITY_AND_SCOPE', 'FEES', 'ACQUISITION_FX', 'EXTERNAL_OR_OPENING_BASIS',
+                                   'EXCHANGE_DISPLAY_METHOD_OR_MANUAL_RESET']
+    return result
+
+
 def account(ledger, marks, connector=None, spot=None, prior=None):
     from .binance_ledger import portfolio_holding
 
     finance = ledger.get('finance', {})
-    moves, equity = movements(finance)
+    settlements = stock_settlements(finance)
+    moves, equity = movements(finance, stock_rows=settlements)
     overview = ledger.get('overview', {})
     assets = overview.get('assets', {})
     subjects = set(assets) | set(moves)
@@ -822,42 +942,29 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
         else:
             result[a] = {'known_quantity': '0', 'unknown_quantity': None, 'gap': 'NO_ACCOUNT_BALANCE_AT_CUTOFF'}
             continue
-        scopes = (
-            ('stock_orders', 'account_activity')
-            if a in equity
-            else ('spot_trades', 'bot_trades', 'account_activity')
-        )
-        covered = [
-            next(
-                (
-                    win
-                    for win in reversed(finance.get(s, {}).get('windows', []))
-                    if utc(win[0]) <= utc(end) <= utc(win[1])
-                ),
-                None,
-            )
-            for s in scopes
-        ]
-        start = max((w[0] for w in covered if w), default=end, key=utc)
-        entry = {'quantity': num(qty), 'quantity_as_of': end}
+        covered, missing = history_coverage(finance, a, equity, end)
+        start = max((w['start'] for w in covered.values()), default=end, key=utc)
+        entry = {'quantity': num(qty), 'quantity_as_of': end, 'history_coverage': covered}
+        if a in equity:
+            entry['settlements'] = [{k: r[k] for k in
+                ('order_id', 'sequence', 'time', 'quantity', 'unit', 'amount', 'fee', 'settlement_status', 'settlement_at', 'settlement_refs') if k in r}
+                for r in settlements if r['asset'] == a and utc(r['time']) <= utc(end)]
         book = (
-            inventory(qty, moves.get(a, ()), start, end, ledger.get('acquisition_fx', {}))
-            if all(covered)
+            inventory(qty, moves.get(a, ()), start, end, ledger.get('acquisition_fx', {}),
+                      Decimal((row or {}).get('quantity_quantum', '0')) / 2)
+            if not missing
             else None
         )
         if book is None:
             entry.update(
                 known_quantity='0',
                 unknown_quantity=num(qty),
-                gap='MISSING_HISTORY_WINDOW' if not all(covered) else 'QUANTITY_MISMATCH',
+                gap='MISSING_HISTORY_WINDOW' if missing else 'QUANTITY_MISMATCH',
             )
-            if not all(covered):
-                entry['missing_history'] = {
-                    scope: max((w[1] for w in finance.get(scope, {}).get('windows', ())
-                                if utc(w[1]) <= utc(end)), default=None, key=utc)
-                    for scope, window in zip(scopes, covered) if not window}
+            if missing:
+                entry['missing_history'] = missing
         else:
-            entry.update(book, start=start)
+            entry.update(book, start=start, cost_through=end)
             priced = Decimal(book['priced_cost_quantity'])
             if priced:
                 entry['average_entry_price_usd'] = num(Decimal(book['open_cost_usd']) / priced)
@@ -883,6 +990,17 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
                 entry.update(native_price=quote['price'], native_price_currency=quote['currency'],
                              native_mark_as_of=quote['as_of'])
             entry['missing_valuation_pair'] = (quote['currency'] if quote else a) + '/USD'
+        if row:
+            reconciliation = cost_reconciliation(row, entry)
+            if reconciliation:
+                entry['reconciliation'] = reconciliation
+        entry['quality'] = {
+            'quantity': {'status': 'OBSERVED', 'as_of': end},
+            'cost': {'status': 'UNKNOWN' if not book else 'COMPLETE' if
+                     book['priced_cost_quantity'] == num(qty) else 'PARTIAL',
+                     'as_of': entry.get('cost_through'), 'gaps': entry.get('missing_history', {})},
+            'valuation': {'status': 'OBSERVED' if m else 'UNKNOWN', 'as_of': entry.get('mark_as_of')},
+        }
         result[a] = entry
     # A later wallet observation cannot establish the cost of trades in an uncovered interval.
     # Keep the independently reconciled lot and its original clocks available for comparison.
@@ -890,12 +1008,17 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
     previous_rows = prior.get('positions', {})
     historical = False
     for asset, entry in result.items():
+        entry.setdefault('quality', {
+            'quantity': {'status': 'UNKNOWN' if entry.get('quantity') is None else 'PARTIAL_SCOPE', 'as_of': entry.get('quantity_as_of')},
+            'cost': {'status': 'UNKNOWN', 'as_of': None, 'gap': entry.get('gap')},
+            'valuation': {'status': 'UNKNOWN', 'as_of': None}})
         if not entry.get('gap') or entry.get('quantity') == '0':
             continue
         old = previous_rows.get(asset, {})
         previous_cost = old.get('last_reconciled_basis')
         if Decimal(old.get('priced_cost_quantity') or '0') > 0:
-            previous_cost = {k: old[k] for k in ('quantity_as_of', 'priced_cost_quantity', 'open_cost_usd',
+            previous_cost = {k: old[k] for k in ('quantity', 'quantity_as_of', 'known_quantity', 'unknown_quantity',
+                              'priced_cost_quantity', 'open_cost', 'open_cost_usd', 'cost_through',
                               'known_unrealized_usd', 'mark_as_of') if k in old}
         if previous_cost:
             entry['last_reconciled_basis'] = previous_cost
@@ -940,6 +1063,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
     realized_total = realized + contract_net + Decimal(rebates.get('known_usd', '0'))
     return {
         'method': 'MOVING_WEIGHTED_AVERAGE',
+        'accounting_version': 2,
         'as_of': overview.get('as_of'),
         'fees': trading_fees(ledger, overview['as_of'], contract) if overview.get('as_of') and finance else None,
         'derivatives': derivatives,

@@ -168,6 +168,43 @@ def cash_forecast(funds, outstanding, amount, at):
     return rows
 
 
+def held_group_change(group, estimates, horizon, fx, days=None, scenario='adverse'):
+    """Forward price exposure is independent of historical acquisition costs."""
+    from .trading_accounts import COMMON_EXPOSURES
+    total, covered, gaps, proxies = Decimal(0), [], [], {}
+    def terminal(asset):
+        estimate = estimates.get(asset, {})
+        unit = estimate.get('currency')
+        rate = '1' if unit == 'USD' else (fx.get(unit) or {}).get('price_usd')
+        matched = (estimate.get('horizon') == horizon or '检查点 ' + str(estimate.get('checkpoint')) == horizon
+                   or days and estimate.get('horizon_days') == days)
+        return Decimal(estimate[scenario]) * Decimal(rate) if horizon and matched and rate and scenario in estimate else None
+    for asset, row in group.items():
+        quantity, mark = row.get('quantity'), row.get('price_usd')
+        if quantity is not None and not Decimal(quantity):
+            continue
+        value = terminal(asset)
+        if value is None and mark:
+            peers = next((p for p in COMMON_EXPOSURES.values() if asset in p), ())
+            for peer in peers:
+                peer_mark = group.get(peer, {}).get('price_usd')
+                peer_value = terminal(peer)
+                if peer_mark and Decimal(peer_mark) > 0 and peer_value is not None:
+                    value = Decimal(mark) * peer_value / Decimal(peer_mark)
+                    proxies[asset] = peer
+                    break
+        if quantity is None or mark is None or value is None:
+            gaps.append(asset)
+            continue
+        total += Decimal(quantity) * (value - Decimal(mark))
+        covered.append(asset)
+    return {'known_change_usd': decisions._amount_text(total) if covered or not gaps else None,
+            'change_usd': decisions._amount_text(total) if not gaps else None,
+            'covered_assets': covered, 'gaps': gaps, 'index_proxies': proxies,
+            'basis': 'CURRENT_QUANTITY_AND_MARK', 'scenario': scenario, 'horizon': horizon,
+            'liquidation_cost_included': False}
+
+
 def held_group_downside(group, estimates, horizon, fx, days=None):
     from .trading_accounts import COMMON_EXPOSURES
     total = Decimal(0)
@@ -340,6 +377,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         net_before_cash = (Decimal(comparison['net_advantage_pct']) + Decimal(comparison['cash_return_pct'])) / 100
     estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values() if v.get('holding_estimate')}
     existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}), days)
+    forward = held_group_change(group, estimates, horizon, funds.get('valuation_fx', {}), days)
     scenarios = []
     for amount in amounts:
         additional = max(Decimal(0), amount - settled)
@@ -413,6 +451,9 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             'known_group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None else None,
             'group_adverse_pnl_usd': decisions._amount_text(combined) if combined is not None and not held_gaps else None,
             'adverse_change_usd': '0' if not additional else None if stress is None else decisions._amount_text(stress),
+            'existing_forward_adverse': forward,
+            'combined_forward_adverse_change_usd': decisions._amount_text(Decimal(forward['change_usd']) + additional_loss)
+                if forward['change_usd'] is not None and additional_loss is not None else None,
             'after_contributions': cash_forecast(funds, outstanding, additional, at), **bounds}
         if recovery:
             scenario['outcomes'] = {name: decisions._amount_text(additional * value) for name, value in returns.items()}
@@ -433,6 +474,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             'decision_case': selection, 'leg_values': leg_values,
             'price_basis': 'MIXED' if price_legs and price_legs.keys() != basket['weights'].keys() else 'OFFER' if comparison or price_legs else 'MARK',
             'existing_group_stress_gaps': held_gaps, 'index_stress_proxies': proxies,
+            'existing_forward_adverse': forward,
             'group_cost_gaps': unknown, 'valuation_gaps': gaps, 'missing_account_marks': unvalued, 'marks_as_of': times,
             'common_horizon': horizon, 'horizon_days': days, 'currency': currency, 'scenarios': scenarios,
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis')}

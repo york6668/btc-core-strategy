@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from decimal import Decimal
-import re
 
 from . import trading_accounts, trading_decisions as decisions
 from .codec import Conflict, identity, millis, stamp
@@ -16,14 +15,81 @@ def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
 
 
+def holding_scenarios(view, selected):
+    from .trading_topup import held_group_change
+    positions = view.get('risk_account', {}).get('cost_account', {}).get('positions', {})
+    estimates = {v['holding_estimate']['asset']: v['holding_estimate']
+                 for v in selected.values() if v.get('holding_estimate')}
+    result = {}
+    for asset, holding in view.get('holdings', {}).items():
+        if asset in trading_accounts.STABLECOINS or not Decimal(holding.get('quantity') or '0'):
+            continue
+        peers = next((p for p in trading_accounts.COMMON_EXPOSURES.values() if asset in p), (asset,))
+        estimate = next((estimates[a] for a in (asset, *peers) if a in estimates), {})
+        horizon = ('检查点 ' + str(estimate['checkpoint'])) if estimate.get('checkpoint') else estimate.get('horizon')
+        group = {a: positions.get(a, {}) for a in peers}
+        group[asset] = {'quantity': holding.get('quantity'), **positions.get(asset, {})}
+        # Peers supply price shocks, but only this asset contributes quantity.
+        group = {a: r if a == asset else {**r, 'quantity': '0'} for a, r in group.items()}
+        fx = view.get('risk_account', {}).get('valuation_fx', {})
+        result[asset] = {name: held_group_change(group, estimates, horizon, fx, estimate.get('horizon_days'), name)
+                         for name in ('base', 'adverse')}
+    return result
+
+
 def holding_discipline(raw, view, selected, scope=None):
     if not isinstance(raw, dict) or raw.get('decision') not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
         raise ValueError('assess the existing spot holdings separately using spot_discipline.decision and reason')
     decision = raw['decision']
     result = {'decision': decision, 'reason': decisions._text(raw.get('reason'), 'holding thesis and measured exposure')}
+    reviews = raw.get('assessments')
+    if not isinstance(reviews, dict):
+        raise ValueError('assess existing exposures in spot_discipline.assessments; compare holding and reduction even for HOLD')
+    required = {a for a,h in view.get('holdings', {}).items() if a not in trading_accounts.STABLECOINS
+                and Decimal(h.get('quantity') or '0') > 0
+                and (h.get('last_web_value_usd') is None or Decimal(h['last_web_value_usd']) > 0)}
+    reviewed, unresolved = set(), set()
+    normalized = {}
+    for name, review in reviews.items():
+        if not isinstance(review, dict) or not isinstance(review.get('assets'), list):
+            raise ValueError('each holding assessment identifies its actual assets')
+        assets = set(review['assets'])
+        if not assets or not assets <= required or assets & reviewed or len(assets) != len(review['assets']):
+            raise ValueError('assess each positive non-cash exposure exactly once')
+        reviewed.update(assets)
+        action = review.get('decision')
+        if action not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
+            raise ValueError('each exposure needs its own holding decision')
+        fields = {k: decisions._text(review.get(k), 'holding assessment ' + k)
+                  for k in ('reason', 'countercase', 'alternative', 'tradeoff', 'reconsider_when', 'limitations')}
+        valuation = selected.get(review.get('source'), {})
+        source = {}
+        if action != 'UNRESOLVED':
+            peers = set(valuation.get('assets', ()))
+            for group in trading_accounts.COMMON_EXPOSURES.values():
+                if peers.intersection(group):
+                    peers.update(group)
+            if (not assets <= peers or not valuation.get('reference')
+                    or review.get('quote') != valuation.get('assessment')):
+                raise Conflict('bind holding and reduction comparisons to the frozen valuation for this exposure')
+            source = {'source': review['source'], 'quote': review['quote']}
+        else:
+            unresolved.update(assets)
+        normalized[name] = {**fields, **source, 'assets': sorted(assets), 'decision': action}
+        if review.get('report_impact'):
+            normalized[name]['report_impact'] = decisions._text(review['report_impact'], 'material limitation and its decision impact')
+        if action == 'UNRESOLVED' and not review.get('report_impact'):
+            raise ValueError('explain the unresolved exposure beside its reported action using report_impact')
+    if reviewed != required:
+        raise Conflict('holding comparison omits exposures: ' + ', '.join(sorted(required - reviewed)))
+    result.update(assessments=normalized, unresolved_assets=sorted(unresolved),
+                  forward_scenarios=holding_scenarios(view, selected))
     cuts = raw.get('reductions', {})
     if not isinstance(cuts, dict) or (decision == 'REDUCE') != bool(cuts):
         raise ValueError('give original-asset quantities only for a spot reduction')
+    reduced = {a for r in normalized.values() if r['decision'] == 'REDUCE' for a in r['assets']}
+    if reduced != cuts.keys() or required and (decision == 'UNRESOLVED') != (unresolved == required):
+        raise ValueError('joint spot action must match the assessed reductions and unresolved scope')
     if decision != 'UNRESOLVED' and not (view.get('accounts', {}).get('web_overview') or
                                          view.get('accounts', {}).get('main_spot', {}).get('status') == 'CURRENT'):
         raise Conflict('bind a spot decision to an observed main-account holding scope')
@@ -41,18 +107,6 @@ def holding_discipline(raw, view, selected, scope=None):
         if (set(peer_assets).isdisjoint(valuation.get('assets', ())) or not valuation.get('reference') or
                 basis.get('quote') != valuation.get('assessment') or not state.get('observation')):
             raise Conflict('tie the reduction to the holding value and the actual shared risk of this asset')
-        if state.get('state') not in ('OPEN_RISK', 'IMPAIRED'):
-            risk = view.get('risk_account', {})
-            group = basis.get('exposure')
-            exposure = risk.get('exposures', {}).get(group, {})
-            cap = decisions._decimal(basis.get('policy_limit_pct'), 'confirmed concentration limit')
-            if not group or asset not in exposure.get('assets', ()) or not risk.get('total_usd'):
-                raise Conflict('use a measured holding exposure and its confirmed concentration limit')
-            rule = re.escape(group) + r'\s*(?:风险上限|敞口上限|exposure limit)\s*' + re.escape(decisions._amount_text(cap)) + r'\s*[%％]'
-            excess = Decimal(exposure['value_usd']) - Decimal(risk['total_usd']) * cap / 100
-            value = Decimal(holding.get('last_web_value_usd', '0')) * amount / Decimal(holding['quantity'])
-            if not any(re.search(rule, p['inputs'].get('constraints', ''), re.I) for p in (scope or {}).values()) or not 0 < value <= excess:
-                raise Conflict('reduce only the measured excess against the confirmed account limit')
         effect = decisions._text(basis.get('tradeoff'), 'risk relieved versus upside forfeited on the quantity reduced')
         result['effects'][asset] = {'before': holding['quantity'], 'after': decisions._amount_text(Decimal(holding['quantity']) - amount),
                                     'source': basis['source'], 'quote': basis['quote'], 'tradeoff': effect}
@@ -107,8 +161,12 @@ def spot_action(discipline):
     action = discipline['decision']
     if action == 'REDUCE':
         quantities = '、'.join(f'{qty} {asset}' for asset, qty in discipline['reductions'].items())
-        return '已有现货减持 ' + quantities + '。'
-    return '已有现货继续持有。' if action == 'HOLD' else '已有现货的持有或减持安排待核。'
+        pending = discipline.get('unresolved_assets') or []
+        return '已有现货减持 ' + quantities + '。' + (' ' + '、'.join(pending) + '的存量安排待核。' if pending else '')
+    if action == 'HOLD':
+        pending = discipline.get('unresolved_assets') or []
+        return ('已完成评估的现货继续持有；' + '、'.join(pending) + '的持有或减持安排待核。') if pending else '已有现货继续持有。'
+    return '已有现货的持有或减持安排待核。'
 
 
 def _choice(record):
