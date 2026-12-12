@@ -1756,6 +1756,8 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
                     snapshot.get('market_review', {}).get('evidence') or [{'type': 'ENTITY', **snapshot['market_binding']}])
         chosen = {'outcome': 'REPORT_REQUIRED', 'reason': plain(reason, 'why this report is due'),
                   'evidence': public_evidence(db, evidence), 'decided_at': run['known_at'], 'recorded_by': 'REPORT_FREEZE'}
+        if earlier.get('unchanged_spot_risk'):
+            chosen['unchanged_spot_risk'] = earlier['unchanged_spot_risk']
     if event:
         chosen['event_ref'] = event
         if purpose == 'CORRECTION' and event.startswith('trading/report/'):
@@ -1878,7 +1880,9 @@ def feedback(db, run, release, action, params):
         before = {**delivery.context(db, destination=target, at=run['known_at']), **edition}
         if not params:
             joint = trading_portfolio.current(db)
-            before['allocation_updates'] = delivery.allocation_updates(db, base, joint, reference(market))
+            spot_review = (edition['feedback_assessment'] or {}).get('unchanged_spot_risk')
+            before['allocation_updates'] = delivery.allocation_updates(
+                db, base, joint, reference(market), unchanged_spot_risk=spot_review)
             missing = delivery.allocation_correction(db, base, joint, reference(market))
             if missing:
                 before['allocation_correction_due' if missing.get('policy_scope') else 'monthly_comparison_due'] = missing
@@ -2159,19 +2163,28 @@ def _require_current_feedback_review(db, run, release, market):
             raise Conflict('check the due decision condition before choosing silence: ' + subject + '/' + due)
 
 
-def assess_feedback(db, run, release, *, outcome, reason, evidence):
+def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_spot_risk=None):
     from . import trading_delivery as delivery
     snapshot = material(db, run)
     if outcome not in ('SILENT', 'EVIDENCE_LIMITED', 'REPORT_REQUIRED'):
         raise ValueError('record the real feedback determination')
+    if unchanged_spot_risk is not None and (outcome == 'EVIDENCE_LIMITED' or not snapshot.get('market_binding')):
+        raise Conflict('review the adopted spot risk against the last display after freezing the market')
     refs = public_evidence(db, evidence, required=outcome != 'EVIDENCE_LIMITED')
     correction = None
     derived_reason = False
     if outcome != 'EVIDENCE_LIMITED' and snapshot.get('market_binding'):
         target = destination(db)
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
+        if unchanged_spot_risk is not None:
+            if (not delivery.matches_spot_risk_review(unchanged_spot_risk, base, joint)
+                    or joint['payload']['market'] != snapshot['market_binding']):
+                raise Conflict('use the current portfolio and last actual display for the spot risk review')
+            unchanged_spot_risk = {**unchanged_spot_risk,
+                'reason': plain(unchanged_spot_risk['reason'], 'why the displayed spot risk still applies')}
         correction = delivery.allocation_correction(db, base, joint, snapshot['market_binding'])
-        outcomes = delivery.allocation_updates(db, base, joint, snapshot['market_binding'])
+        outcomes = delivery.allocation_updates(db, base, joint, snapshot['market_binding'],
+                                              unchanged_spot_risk=unchanged_spot_risk)
         if outcomes:
             if outcome != 'REPORT_REQUIRED':
                 reason = ' '.join(dict.fromkeys(item['change']['after'] for item in outcomes))
@@ -2194,6 +2207,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence):
         outcome, reason = 'REPORT_REQUIRED', correction['reason']
     result = {'outcome': outcome, 'reason': plain(reason, 'actual feedback basis'), 'evidence': refs,
               'decided_at': run['known_at'], 'recorded_by': 'ASSESS_FEEDBACK'}
+    if unchanged_spot_risk is not None:
+        result['unchanged_spot_risk'] = unchanged_spot_risk
     if correction:
         result.update(correction_of=correction['report_id'], obligation_id=obligation['obligation_id'])
     elif derived_reason:

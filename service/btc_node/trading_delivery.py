@@ -394,7 +394,13 @@ def allocation_correction(db, base, portfolio, market):
     return None
 
 
-def allocation_updates(db, base, portfolio, market):
+def matches_spot_risk_review(review, base, portfolio):
+    return bool(review and base and portfolio
+                and review['base_report_id'] == base['report_id']
+                and review['portfolio'] == trading_decisions.binding(portfolio))
+
+
+def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None):
     if (not base or not portfolio or portfolio['payload']['market'] != market
             or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
         return []
@@ -403,13 +409,20 @@ def allocation_updates(db, base, portfolio, market):
     objects = Entities(db)
     changes = []
     spot = portfolio['payload'].get('spot_discipline')
-    prior_spot = base.get('allocation_terms', {}).get('spot', {})
-    impact = lambda item: {name: r.get('report_impact') for name, r in item.get('assessments', {}).items() if r.get('report_impact')}
+    prior_spot = base.get('allocation_terms', {}).get('spot') or {}
+    impact = lambda item: {name: r['report_impact'] for name, r in item.get('assessments', {}).items() if r.get('report_impact')}
     plan_changed = bool(spot and prior_spot and any(
         spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets')))
+    prior_impact, current_impact = impact(prior_spot), impact(spot or {})
+    risk_changed = (current_impact != prior_impact
+                    and not matches_spot_risk_review(unchanged_spot_risk, base, portfolio))
     if (spot and prior_spot and displayed.get('spot') and
-            (plan_changed or impact(spot) != impact(prior_spot))):
-        sources = [trading_portfolio.spot_action(spot), spot['reason'], *impact(spot).values()]
+            (plan_changed or risk_changed)):
+        if plan_changed:
+            sources = [trading_portfolio.spot_action(spot), spot['reason'], *current_impact.values()]
+        else:
+            sources = [text for name, text in current_impact.items() if text != prior_impact.get(name)]
+            sources.append(spot['reason'])
         after = next((line for source in sources for line in trading_report.sentences(source)
                       if line not in displayed['spot']), None)
         if not after:
