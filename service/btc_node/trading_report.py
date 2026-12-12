@@ -236,7 +236,11 @@ def account_statement_text(statement, pool):
         else:
             if known is not None and Decimal(known) < Decimal(qty):
                 line += '，已折算成本的数量 ' + quantity(known)
-            if row.get('unknown_quantity') is not None and Decimal(row['unknown_quantity']) > 0:
+            balance = row.get('balance_reconciliation') or {}
+            if balance.get('status') == 'UNRECONCILED':
+                line += ('，两次余额间有 ' + quantity(balance['unexplained_quantity']) + ' ' + asset
+                         + ' 尚未由期内流水解释，当前成本待核')
+            elif row.get('unknown_quantity') is not None and Decimal(row['unknown_quantity']) > 0:
                 line += '，原始成本待追溯 ' + quantity(row['unknown_quantity'])
             if known is not None and Decimal(known) < Decimal(row.get('known_quantity') or '0'):
                 line += '，部分原币成本待折价'
