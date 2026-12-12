@@ -1238,8 +1238,11 @@ def checked_change(db, target, base, record, change, condition_review=None):
     elif record['object_id'] == trading_portfolio.OBJECT_ID:
         spot = record['payload'].get('spot_discipline')
         shown = trading_report.displayed_modules(base)['allocation'].get('spot', '')
+        sources = ([trading_portfolio.spot_action(spot), spot['reason'],
+                    *(r['report_impact'] for r in spot.get('assessments', {}).values() if r.get('report_impact'))]
+                   if spot else [])
         if (path != 'allocation.spot' or change['impact'] not in {'PLAN', 'RISK'} or not spot or
-                before not in shown or after in shown or after not in (trading_portfolio.spot_action(spot) + ' ' + spot['reason'])):
+                before not in shown or after in shown or not any(after in source for source in sources)):
             raise Conflict('compare the adopted spot action or risk with its actual previous display')
     else:
         subject = record['payload']['subject']

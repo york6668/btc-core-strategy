@@ -405,12 +405,19 @@ def allocation_updates(db, base, portfolio, market):
     spot = portfolio['payload'].get('spot_discipline')
     prior_spot = base.get('allocation_terms', {}).get('spot', {})
     impact = lambda item: {name: r.get('report_impact') for name, r in item.get('assessments', {}).items() if r.get('report_impact')}
+    plan_changed = bool(spot and prior_spot and any(
+        spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets')))
     if (spot and prior_spot and displayed.get('spot') and
-            (any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets'))
-             or impact(spot) != impact(prior_spot))):
+            (plan_changed or impact(spot) != impact(prior_spot))):
+        sources = [trading_portfolio.spot_action(spot), spot['reason'], *impact(spot).values()]
+        after = next((line for source in sources for line in trading_report.sentences(source)
+                      if line not in displayed['spot']), None)
+        if not after:
+            raise Conflict('explain the changed holding action or risk in the adopted holding assessment')
         changes.append({'member': trading_decisions.binding(portfolio),
-                        'change': {'impact': 'PLAN', 'base_report_id': base['report_id'], 'path': 'allocation.spot',
-                                   'before': displayed['spot'], 'after': trading_portfolio.spot_action(spot)}})
+                        'change': {'impact': 'PLAN' if plan_changed else 'RISK',
+                                   'base_report_id': base['report_id'], 'path': 'allocation.spot',
+                                   'before': displayed['spot'], 'after': after}})
     for subject, ref in portfolio['payload']['decisions'].items():
         prior = base.get('allocation_terms', {}).get(subject)
         before = displayed.get(subject)
