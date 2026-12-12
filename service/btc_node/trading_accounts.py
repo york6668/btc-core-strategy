@@ -411,8 +411,10 @@ def marginal_cash_yield(funds, amount):
 def cash_observation(payload):
     """Use one observed cohort. A later partial wallet never preserves older cash."""
     spot = payload.get('scopes', {}).get('main_spot', {})
+    unavailable = spot.get('status') not in (None, 'CURRENT')
+    failed_at = spot.get('requested_at') or spot.get('as_of')
     if spot.get('status') != 'CURRENT':
-        spot = spot.get('last_success') or {}
+        spot = {}
     flexible = payload.get('web', {}).get('flexible', {})
     times = [r['as_of'] for u, r in flexible.items() if u in STABLECOINS and r.get('as_of')]
     if spot.get('view'):
@@ -420,6 +422,10 @@ def cash_observation(payload):
     if not times:
         return {}, None
     at = max(times, key=millis)
+    if unavailable and (not failed_at or millis(at) <= millis(failed_at)):
+        # A failed new observation cannot certify that older cash remains spendable.
+        # Historical totals remain in the account view, outside the current floor.
+        return {}, None
     native = bool(spot.get('view') and millis(spot['as_of']) == millis(at))
     balances = spot.get('view', {}).get('balances', {})
     result = {}
