@@ -763,6 +763,31 @@ def position_effect(policy):
     return policy.get('position_status'), value.get('quantity'), value.get('entry_price'), value.get('source')
 
 
+def component_changes(overview, current, previous):
+    """Persist changed native slices until a later aggregate observation covers them."""
+    changes = {}
+    prior = previous if previous.get('view') else previous.get('last_success') or {}
+    for asset, row in overview.get('assets', {}).items():
+        old_change = previous.get('quantity_changes', {}).get(asset)
+        if old_change and millis(old_change['as_of']) > millis(row['as_of']):
+            changes[asset] = old_change
+        if not current.get('view') or not prior.get('view') or millis(prior['as_of']) <= millis(row['as_of']):
+            continue
+        def amounts(observation):
+            balances = observation['view']['balances']
+            return {field: num(sum((dec(balances.get(symbol, {}).get(field, '0'))
+                                  for symbol in (asset, 'LD' + asset)), Decimal(0)))
+                    for field in ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')}
+        before, after = amounts(prior), amounts(current)
+        # A free/locked reclassification or same-asset spot/Earn transfer changes no quantity.
+        def economic(value):
+            return (dec(value['free']) + dec(value['locked']), *(dec(value[k]) for k in ('freeze', 'withdrawing', 'ipoable')))
+        if economic(before) != economic(after):
+            changes[asset] = {'as_of': current['as_of'], 'previous_as_of': prior['as_of'],
+                              'before': before, 'after': after, 'scope': 'MAIN_SPOT_AND_LD_COMPONENTS'}
+    return changes
+
+
 def portfolio_holding(asset, row, spot):
     # The overview is one total; current connector balances replace matching wallet slices.
     # Never add a reported aggregate to its own constituents.
@@ -774,7 +799,9 @@ def portfolio_holding(asset, row, spot):
     tolerance = (Decimal(row['quantity_quantum']) + sum(
         (Decimal(part['quantity_quantum']) for part in wallets.values()), Decimal(0))) / 2 if precision_known else Decimal(0)
     reconciled = bool(wallets and row.get('wallets_complete') and abs(subtotal - original_total) <= tolerance)
-    changed = False
+    change = spot.get('quantity_changes', {}).get(asset)
+    changed = bool(change and millis(change['as_of']) > millis(row['as_of']))
+    components = {}
     if spot.get('view') and millis(spot['as_of']) > millis(row['as_of']):
         current = spot['view']['balances'].get(asset)
         if (current or '现货账户' in wallets) and not any(
@@ -783,13 +810,24 @@ def portfolio_holding(asset, row, spot):
             latest = dec(balance['free']) + dec(balance['locked'])
             old = dec(wallets.get('现货账户', {}).get('quantity', '0'))
             wallets['现货账户'] = {'quantity': num(latest), 'available': balance['free'], 'as_of': spot['as_of']}
-            changed = latest != old
+            spot_tolerance = Decimal(row['wallets'].get('现货账户', {}).get('quantity_quantum') or '0') / 2
+            changed |= abs(latest - old) > spot_tolerance
+        for symbol in (asset, 'LD' + asset):
+            balance = spot['view']['balances'].get(symbol)
+            if balance:
+                components[symbol] = {'quantity': num(dec(balance['free']) + dec(balance['locked'])),
+                                      'as_of': spot['as_of']}
+        # A component alone can disprove an older aggregate. It cannot establish a new total.
+        minimum = sum((dec(v['quantity']) for v in components.values()), Decimal(0))
+        changed |= minimum > original_total + Decimal(row.get('quantity_quantum') or '0') / 2
     # LD tokens are one component of Earn. The overview's Earn wallet may also
     # contain other products; its entire balance keeps its own observation time.
     metrics = {k: row[k] for k in ('price_usd', 'metrics_as_of', 'metrics_currency') if k in row}
-    return {**metrics, 'status': 'NONZERO' if quantity > 0 else 'ZERO_IN_SCOPE', 'quantity': num(quantity),
+    return {**metrics, 'status': 'NONZERO' if quantity > 0 or components else 'ZERO_IN_SCOPE',
+            'quantity': None if changed else num(quantity), 'last_verified_quantity': num(quantity),
+            'current_components': components, 'component_change': change,
             'wallets': wallets, 'as_of': row['as_of'], 'source': 'BINANCE_ACCOUNT_AND_WEB',
-            'quantity_basis': 'WEB_AGGREGATE',
+            'quantity_basis': 'UNRECONCILED_COMPONENT_CHANGE' if changed else 'WEB_AGGREGATE',
             'quantity_reconciliation': {'difference': num(subtotal - original_total), 'display_tolerance': num(tolerance) if precision_known else None,
                                         'status': 'MATCHED_DISPLAY_PRECISION' if reconciled else 'REQUIRES_RECONCILIATION'},
             'newer_component_change': changed,

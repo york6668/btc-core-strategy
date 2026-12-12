@@ -217,6 +217,20 @@ def _edition_correction(db, base, portfolio, market):
             old_funds = old.get('account_basis', {}).get('planning_funds', {})
             account_ref = old.get('account_basis', {}).get('snapshot')
             old_pool = old_funds.get('pool') or {}
+            if account_ref:
+                original = trading_accounts.snapshot(db, account_ref)
+                from .binance_ledger import portfolio_holding
+                prior_positions = old_funds.get('cost_account', {}).get('positions', {})
+                invalid = [asset for asset, row in original.get('web', {}).get('overview', {}).get('assets', {}).items()
+                           if asset not in trading_accounts.STABLECOINS
+                           and prior_positions.get(asset, {}).get('quantity') is not None
+                           and portfolio_holding(asset, row, original['scopes'].get('main_spot', {}))['quantity'] is None]
+                if invalid:
+                    return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
+                            'accounting_correction': True, 'joint_conclusion': True,
+                            'reason': '上份实收所绑定的账户已有更新组件与旧总量冲突，但仍按旧 '
+                                      + '、'.join(sorted(invalid)) + ' 数量计算持仓及风险。须撤回受影响的数量和情景金额，'
+                                      '按当前已核总量及成交重新比较持有、减持与保护；未对齐部分明确待核，不能把旧数继续当当前持仓。'}
             if account_ref and old_pool.get('observation_basis') != 'SINGLE_COHORT_COMPONENTS':
                 original = trading_accounts.snapshot(db, account_ref)
                 corrected = trading_accounts.planning_funds(original, {}).get('pool', {})

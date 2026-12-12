@@ -236,6 +236,36 @@ async function binanceExport(tab, kind, period, requested, product) {
   throw Error('这个日期区间的原始导出尚未完成');
 }
 
+async function binanceBotHistory(tab) {
+  const url=await tab.url(), page=tab.playwright;
+  if(url!=='https://www.binance.com/zh-CN/my/orders/trading-bots/tradehistory')
+    throw Error('需要主账户现货机器人历史成交');
+  if(!(await page.domSnapshot()).includes('tab "现货交易" [selected]')) throw Error('需要现货范围');
+  const filters=await page.getByRole('combobox').allTextContents({timeoutMs:3000});
+  if(JSON.stringify(filters)!==JSON.stringify(['基础币','报价币','方向'])) throw Error('请选择全部币种和方向');
+  const dates=await page.getByRole('textbox',{name:'YYYY-MM-DD'}).evaluateAll(es=>es.map(e=>e.value));
+  if(dates.length!==2) throw Error('需要原查询日期');
+  const columns=await page.getByRole('columnheader').allTextContents({timeoutMs:3000});
+  if(columns.join('|')!=='时间|交易对|方向|价格|完全成交|手续费|角色|成交额') throw Error('成交列变化');
+  const pages=page.locator('a.bn-pagination-item');
+  if(await pages.count()) await pages.filter({hasText:/^1$/}).click();
+  const rows=[],seen=new Set();
+  for(let i=1;;i++) {
+    const batch=await page.getByRole('table').evaluate(e=>[...e.querySelectorAll('tbody tr')]
+      .map(r=>[...r.querySelectorAll('td')].map(c=>c.innerText.trim())).filter(r=>/^\d{4}-/.test(r[0])));
+    if(!batch.length&&!/暂无记录|无记录/.test(await page.domSnapshot())) throw Error('成交历史未加载');
+    const signature=JSON.stringify(batch);
+    if(seen.has(signature)) throw Error('分页未更新');
+    seen.add(signature); rows.push(...batch);
+    const next=pages.filter({hasText:new RegExp('^'+(i+1)+'$')});
+    if(!await next.count()) break;
+    await next.click();
+  }
+  return {url,as_of:new Date().toISOString(),first_date:dates[0],last_date:dates[1],
+    display_offset_minutes:-new Date().getTimezoneOffset(),product:'SPOT',
+    all_assets:true,all_sides:true,all_pages:true,columns,rows};
+}
+
 async function binanceRecurringOrders(tab) {
   const page = tab.playwright, url = await tab.url();
   if (url !== 'https://www.binance.com/zh-CN/my/orders/convert/recurringorder')

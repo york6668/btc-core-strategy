@@ -22,7 +22,7 @@ EXPORTS = {
     'earn_reward_export': '理财 - 赚币',
     'rwusd_redemptions': '理财 - 赚币',
 }
-SCOPES = {'stock_orders', 'recurring_history', 'earn_rewards', *EXPORTS}
+SCOPES = {'stock_orders', 'recurring_history', 'bot_history', 'earn_rewards', *EXPORTS}
 ZERO = Decimal(0)
 REALTIME_REWARD = 'Simple Earn Real-Time APR'
 TIER_REWARD = 'Simple Earn Flexible Interest'
@@ -231,18 +231,44 @@ def stock_fills(row, zone):
         }
 
 
+def bot_history(item):
+    if not all(item.get(k) for k in ('all_pages', 'all_assets', 'all_sides')) or item.get('product') != 'SPOT':
+        raise ValueError('read the complete main-account spot bot history without asset or side filters')
+    if item.get('columns') != ['时间', '交易对', '方向', '价格', '完全成交', '手续费', '角色', '成交额']:
+        raise ValueError('bot history execution columns changed')
+    zone = timezone(timedelta(minutes=int(item['display_offset_minutes'])))
+    start, last = (datetime.strptime(item[k], '%Y-%m-%d').replace(tzinfo=zone) for k in ('first_date', 'last_date'))
+    end = min(last + timedelta(days=1), utc(item['as_of']))
+    if start >= end or not 0 <= (last - start).days <= 180:
+        raise ValueError('invalid bot history dates')
+    rows = []
+    for time, pair, side, price, quantity, fee, role, amount in item['rows']:
+        p, unit = native_amount(price)
+        if side not in ('买入', '卖出') or native_amount(amount)[1] != unit:
+            raise ValueError('unrecognized bot execution side or quote currency')
+        rows.append(execution({'时间': time, '交易对': pair.replace('/', ''),
+                               '方向': 'BUY' if side == '买入' else 'SELL', '价格': num(p),
+                               '已执行': quantity, '金额': amount, '手续费': fee}, zone))
+    return stamp(start), stamp(end), rows
+
+
 def ingest(state, scope, item):
     path = urlsplit(item['url'])
     exported = scope in EXPORTS
     stock = scope == 'stock_orders'
     recurring_page = scope == 'recurring_history'
     reward_page = scope == 'earn_rewards'
+    bot_page = scope == 'bot_history'
     expected = {'stock_orders': '/zh-CN/my/orders/stocks/orderhistory',
                 'earn_rewards': '/zh-CN/my/earn/history/simple-earn/flexible',
+                'bot_history': '/zh-CN/my/orders/trading-bots/tradehistory',
                 'recurring_history': '/zh-CN/my/orders/convert/recurringorder'}.get(scope, '/zh-CN/my/download-center')
     if path.scheme != 'https' or path.netloc != 'www.binance.com' or path.path != expected:
         raise ValueError('use the original main-account history for this product')
-    if stock:
+    if bot_page:
+        start, end, rows = bot_history(item)
+        scope = 'bot_trades'
+    elif stock:
         start, end, zone = stock_window(item)
         rows = (fill for order in item['rows'] for fill in stock_fills(order, zone))
     elif recurring_page:
@@ -920,10 +946,16 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
                             'quantity': None,
                             'last_verified_quantity': num(qty),
                             'quantity_as_of': end,
+                            'quantity_quantum': row.get('quantity_quantum'),
                             'known_quantity': '0',
                             'unknown_quantity': None,
                             'gap': 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
+                            'current_components': current['current_components'],
+                            'component_change': current['component_change'],
                         }
+                        mark = dollar_mark(a, marks)
+                        if mark:
+                            result[a].update(price_usd=num(mark[0]), mark_as_of=mark[1], mark_source=marks[a]['source'])
                         continue
                     qty = Decimal(current['quantity'])
                     end = spot['as_of']
@@ -944,7 +976,27 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
             continue
         covered, missing = history_coverage(finance, a, equity, end)
         start = max((w['start'] for w in covered.values()), default=end, key=utc)
-        entry = {'quantity': num(qty), 'quantity_as_of': end, 'history_coverage': covered}
+        entry = {'quantity': num(qty), 'quantity_as_of': end, 'history_coverage': covered,
+                 'quantity_quantum': (row or {}).get('quantity_quantum')}
+        previous = (prior or {}).get('positions', {}).get(a, {})
+        anchor = previous.get('balance_reconciliation', {})
+        if anchor.get('status') != 'UNRECONCILED':
+            anchor = {}
+        opening_at = anchor.get('opening_at') or previous.get('quantity_as_of')
+        opening_qty = anchor.get('opening_quantity') or previous.get('quantity') or previous.get('last_verified_quantity')
+        movement_gap = False
+        if opening_at and opening_qty is not None and utc(opening_at) < utc(end):
+            delta = sum((event[1] for event in moves.get(a, ()) if utc(opening_at) < utc(event[0]) <= utc(end)), ZERO)
+            residual = qty - Decimal(opening_qty) - delta
+            precision = (Decimal((row or {}).get('quantity_quantum') or '0') +
+                         Decimal(anchor.get('opening_quantum') or previous.get('quantity_quantum') or '0')) / 2
+            movement_gap = abs(residual) > precision
+            entry['balance_reconciliation'] = {
+                'opening_at': opening_at, 'opening_quantity': opening_qty,
+                'opening_quantum': anchor.get('opening_quantum') or previous.get('quantity_quantum'),
+                'recorded_movement': num(delta), 'closing_at': end, 'closing_quantity': num(qty),
+                'unexplained_quantity': num(residual), 'display_tolerance': num(precision),
+                'status': 'UNRECONCILED' if movement_gap else 'MATCHED_DISPLAY_PRECISION'}
         if a in equity:
             entry['settlements'] = [{k: r[k] for k in
                 ('order_id', 'sequence', 'time', 'quantity', 'unit', 'amount', 'fee', 'settlement_status', 'settlement_at', 'settlement_refs') if k in r}
@@ -952,14 +1004,14 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
         book = (
             inventory(qty, moves.get(a, ()), start, end, ledger.get('acquisition_fx', {}),
                       Decimal((row or {}).get('quantity_quantum', '0')) / 2)
-            if not missing
+            if not missing and not movement_gap
             else None
         )
         if book is None:
             entry.update(
                 known_quantity='0',
                 unknown_quantity=num(qty),
-                gap='MISSING_HISTORY_WINDOW' if missing else 'QUANTITY_MISMATCH',
+                gap='UNRECONCILED_BALANCE_MOVEMENT' if movement_gap else 'MISSING_HISTORY_WINDOW' if missing else 'QUANTITY_MISMATCH',
             )
             if missing:
                 entry['missing_history'] = missing
@@ -998,7 +1050,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
             'quantity': {'status': 'OBSERVED', 'as_of': end},
             'cost': {'status': 'UNKNOWN' if not book else 'COMPLETE' if
                      book['priced_cost_quantity'] == num(qty) else 'PARTIAL',
-                     'as_of': entry.get('cost_through'), 'gaps': entry.get('missing_history', {})},
+                     'as_of': entry.get('cost_through'), 'gaps': entry.get('missing_history', {}), 'gap': entry.get('gap')},
             'valuation': {'status': 'OBSERVED' if m else 'UNKNOWN', 'as_of': entry.get('mark_as_of')},
         }
         result[a] = entry
@@ -1011,7 +1063,8 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
         entry.setdefault('quality', {
             'quantity': {'status': 'UNKNOWN' if entry.get('quantity') is None else 'PARTIAL_SCOPE', 'as_of': entry.get('quantity_as_of')},
             'cost': {'status': 'UNKNOWN', 'as_of': None, 'gap': entry.get('gap')},
-            'valuation': {'status': 'UNKNOWN', 'as_of': None}})
+            'valuation': {'status': 'OBSERVED' if entry.get('price_usd') is not None else 'UNKNOWN',
+                          'as_of': entry.get('mark_as_of')}})
         if not entry.get('gap') or entry.get('quantity') == '0':
             continue
         old = previous_rows.get(asset, {})

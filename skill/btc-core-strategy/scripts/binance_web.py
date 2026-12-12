@@ -120,7 +120,7 @@ FINANCE_FILES = {
     'rwusd_redemptions': ('理财 - 赚币', ('赚币—RWUSD-历史记录',)),
 }
 BROWSER_SCOPES = {'spot_fees', 'overview', 'flexible', 'cash_activity', 'positions', 'history', 'download',
-                  'stock_orders', 'recurring_history', 'earn_rewards', *FINANCE_FILES}
+                  'stock_orders', 'recurring_history', 'bot_history', 'earn_rewards', *FINANCE_FILES}
 
 
 def finance_file(path, scope, meta, owner):

@@ -15,7 +15,7 @@ READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 10
+BASIS_REVISION = 11
 STABLECOINS = ('USDC', 'USDT')
 STABLE_POOL = 'USDC+USDT'
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
@@ -126,13 +126,15 @@ def import_snapshot(db, run, material):
             scopes[name] = item
         elif item['status'] == 'UNAVAILABLE':
             old = prior.get(name, {})
-            last = {k: old[k] for k in ('as_of', 'view')} if old.get('status') == 'CURRENT' else old.get('last_success')
+            last = {k: old[k] for k in ('as_of', 'view', 'quantity_changes') if k in old} if old.get('status') == 'CURRENT' else old.get('last_success')
             scopes[name] = {**item, 'last_success': last}
         else:
             raise ValueError('invalid scope receipt')
     payload = {'connector': 'Binance Account', 'position_owner': 'MAIN', 'scopes': scopes}
     web = objects.get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
     if web:
+        scopes['main_spot']['quantity_changes'] = binance_ledger.component_changes(
+            web['payload'].get('overview', {}), scopes['main_spot'], prior.get('main_spot', {}))
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
         from . import binance_costs
@@ -328,7 +330,8 @@ def account_statement(cost):
     fields = ('quantity', 'quantity_as_of', 'last_verified_quantity', 'known_quantity', 'unknown_quantity',
               'priced_cost_quantity', 'open_cost_usd', 'price_usd', 'mark_as_of', 'known_unrealized_usd',
               'missing_valuation_pair', 'gap', 'missing_history', 'last_reconciled_basis', 'cost_through',
-              'quality', 'reconciliation', 'quantity_bridge', 'history_coverage', 'settlements')
+              'quality', 'reconciliation', 'quantity_bridge', 'balance_reconciliation',
+              'current_components', 'component_change', 'history_coverage', 'settlements')
     holdings = {a: {k: row[k] for k in fields if k in row}
                 for a, row in cost.get('positions', {}).items()
                 if row.get('quantity') is None or Decimal(row['quantity']) != 0}

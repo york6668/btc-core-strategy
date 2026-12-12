@@ -15,6 +15,12 @@ def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
 
 
+def held_exposure(holding):
+    return any(Decimal(holding.get(field) or '0') > 0
+               for field in ('quantity', 'known_quantity', 'last_verified_quantity')) or any(
+        Decimal(row.get('quantity') or '0') > 0 for row in holding.get('current_components', {}).values())
+
+
 def holding_scenarios(view, selected):
     from .trading_topup import held_group_change
     positions = view.get('risk_account', {}).get('cost_account', {}).get('positions', {})
@@ -23,13 +29,13 @@ def holding_scenarios(view, selected):
                  if source.startswith('valuation/') and valuation.get('holding_estimate')}
     result = {}
     for asset, holding in view.get('holdings', {}).items():
-        if asset in trading_accounts.STABLECOINS or not Decimal(holding.get('quantity') or '0'):
+        if asset in trading_accounts.STABLECOINS or not held_exposure(holding):
             continue
         peers = next((p for p in trading_accounts.COMMON_EXPOSURES.values() if asset in p), (asset,))
         estimate = next((estimates[a] for a in (asset, *peers) if a in estimates), {})
         horizon = ('检查点 ' + str(estimate['checkpoint'])) if estimate.get('checkpoint') else estimate.get('horizon')
         group = {a: positions.get(a, {}) for a in peers}
-        group[asset] = {'quantity': holding.get('quantity'), **positions.get(asset, {})}
+        group[asset] = {**positions.get(asset, {}), 'quantity': holding.get('quantity')}
         # Peers supply price shocks, but only this asset contributes quantity.
         group = {a: r if a == asset else {**r, 'quantity': '0'} for a, r in group.items()}
         fx = view.get('risk_account', {}).get('valuation_fx', {})
@@ -47,7 +53,7 @@ def holding_discipline(raw, view, selected, scope=None):
     if not isinstance(reviews, dict):
         raise ValueError('assess existing exposures in spot_discipline.assessments; compare holding and reduction even for HOLD')
     required = {a for a,h in view.get('holdings', {}).items() if a not in trading_accounts.STABLECOINS
-                and Decimal(h.get('quantity') or '0') > 0
+                and held_exposure(h)
                 and (h.get('last_web_value_usd') is None or Decimal(h['last_web_value_usd']) > 0)}
     reviewed, unresolved = set(), set()
     normalized = {}
