@@ -170,6 +170,7 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
             if gaps:
                 limits[asset] = gaps
         case['execution_gaps'] = limits
+    trading_comparison.cash_alternatives(cases, weights)
     trading_comparison.compare_paths(cases, request.get('paths', []))
     research = request.get('research')
     if research is None:
@@ -191,7 +192,8 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
                 Decimal(proposed.get(a, '0')) == Decimal(w) for a, w in weights.items()):
             raise ValueError('compare a distinct allocation of 100 percent of new money')
     for case in cases:
-        trial = case['research_only'] = {'basis': basis}
+        trial = case.setdefault('research_only', {})
+        trial['basis'] = basis
         if keep:
             trial['discounted'] = trading_comparison.leave_cash(case, keep)
         if not proposed:

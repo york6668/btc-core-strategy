@@ -24,8 +24,10 @@ def contributions(case, weights):
     """Attribute original quantities, with no credit for cash left idle or missing estimates."""
     capital = principal(case)
     fees = case.get('charges') or {}
-    detailed = (case['depth_covers_size'] and 'trade_debit' in fees
-                and fees['fees_by_asset'].keys() == weights.keys())
+    quoted = case['depth_covers_size'] and 'trade_debit' in fees
+    reference = case.get('price_basis') == 'MARK' and not case.get('fills')
+    detailed = ((quoted or reference) and fees.get('fees_by_asset', {}).keys() == weights.keys()
+                and fees.get('quote_units_per_settlement', {}).keys() == weights.keys())
     entry = Decimal(case['estimated_cost'])
     legs = case['leg_values']
     result = {'entry_cost': dec._amount_text(entry), 'principal': {a: dec._amount_text(v) for a, v in capital.items()},
@@ -45,6 +47,7 @@ def contributions(case, weights):
                 k: dec._amount_text(100 * (entry - sum(v.values())) / missing)
                 for k, v in gross.items() if v.keys() | set(result['missing']) == weights.keys()}
     if detailed:
+        result['fee_basis'] = 'REFERENCE' if reference else 'QUOTED_SIZE'
         by_asset = {a: Decimal(v) / Decimal(fees['quote_units_per_settlement'][a])
                     for a, v in fees['fees_by_asset'].items()}
         # Illustrate repeating trading fees only. Neither future tariffs nor a reverse FX trade are observed.
@@ -60,15 +63,55 @@ def contributions(case, weights):
 def leave_cash(case, keep):
     """Hold the original other quantities fixed, retaining the original conversion route."""
     view = case['attribution']
-    if 'same_exit_fee' not in view or not set(keep) <= view['principal'].keys():
+    keep = sorted(keep)
+    if not keep or 'same_exit_fee' not in view or not set(keep) <= view['principal'].keys():
         return {'status': 'UNPRICED'}
     fees = case['charges']
     retained = sum(Decimal(view['principal'][a]) + Decimal(fees['fees_by_asset'][a]) /
                    Decimal(fees['quote_units_per_settlement'][a]) for a in view['principal'] if a not in keep)
     net = {k: dec._amount_text(sum(Decimal(v[a]) for a in keep) - Decimal(view['conversion_cost']))
            for k, v in view['by_asset_after_same_fees'].items() if set(keep) <= v.keys()}
-    return {'status': 'SCENARIO' if net else 'UNPRICED', 'assets': sorted(keep),
+    status = 'REFERENCE' if view.get('fee_basis') == 'REFERENCE' else 'SCENARIO'
+    return {'status': status if net else 'UNPRICED', 'assets': keep,
             'additional_cash_held': dec._amount_text(retained), 'after_same_exit_fee': net}
+
+
+def _no_fill_outcomes(row, trial, paired):
+    view = row['attribution']
+    if view['missing']:
+        return trial.get('retain_unvalued', {}).get('after_same_exit_fee', {})
+    return view['after_same_exit_fee'] if paired else row['outcomes']
+
+
+def cash_alternatives(cases, weights):
+    """Preserve the measurable alternatives even before an analyst proposes new weights."""
+    previous = None
+    for case in cases:
+        view = case['attribution']
+        trial = {}
+        # Exclude missing valuations together. Valued does not mean discounted.
+        missing = set(view['missing'])
+        if missing and weights.keys() - missing:
+            trial['retain_unvalued'] = leave_cash(case, weights.keys() - missing)
+        elif not missing and len(weights) > 1 and 'same_exit_fee' in view:
+            trial['leave_out'] = {a: leave_cash(case, weights.keys() - {a}) for a in weights}
+
+        # Compare identical cash budgets if neither waiting trigger ever arrives.
+        # No forecast of a future fee, price or trigger is required for this comparison.
+        if previous and previous['price_basis'] == case['price_basis'] and same_horizon(previous, case):
+            prior = previous['attribution']
+            paired = 'same_exit_fee' in view and 'same_exit_fee' in prior
+            first = _no_fill_outcomes(previous, previous.get('research_only', {}), paired)
+            full = _no_fill_outcomes(case, trial, paired)
+            if missing == set(prior['missing']) and first and first.keys() == full.keys():
+                trial['no_later_fill'] = {
+                    'first_pct': previous['pct'], 'assets': sorted(weights.keys() - missing),
+                    'fees': 'REPEAT_ENTRY' if paired else 'ENTRY_ONLY',
+                    'wait': '0', 'first_only': first, 'now': full,
+                    'now_minus_first': {k: dec._amount_text(Decimal(v) - Decimal(first[k])) for k, v in full.items()}}
+        if trial:
+            case['research_only'] = trial
+        previous = case
 
 
 def compare_paths(cases, paths):
@@ -147,6 +190,13 @@ def protection(raw, price, feasible, choice, scenarios):
                                 if change is not None and payoff is not None else None)}
     if not {'CONTINUATION', 'REBOUND'} <= roles or raw.get('gap'):
         view['gap'] = dec._text(raw.get('gap'), 'unpriced continuation or rebound and its effect on the choice')
+    # A two-outcome sensitivity is not an estimate of the chance of a crash.
+    pair = [s for s in scenarios if s.get('role') in ('CONTINUATION', 'REBOUND')]
+    if len(pair) == 2 and 'gap' not in view and all(s['net_per_btc'] is not None for s in pair):
+        payoffs = {s['role']: Decimal(s['net_per_btc']) for s in pair}
+        gain, loss = payoffs['CONTINUATION'], -payoffs['REBOUND']
+        if gain > 0 and loss > 0:
+            view['two_case_break_even_pct'] = dec._amount_text(100 * loss / (gain + loss))
     return view
 
 

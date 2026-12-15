@@ -120,7 +120,7 @@ def _conditions(values, *, valid_until, personal=False, allow_empty=False):
         condition = {'id': condition_id, 'criterion': _text(value.get('criterion'), 'review criterion'),
                      'review_at': value['review_at']}
         if personal:
-            condition['review_of'] = value['review_of']
+            condition['review_of'] = _text(value.get('review_of'), 'review_of for personal condition ' + condition_id)
             if 'market_condition' in value:
                 condition['market_condition'] = value['market_condition']
         if value.get('observation_end') is not None:
