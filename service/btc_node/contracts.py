@@ -255,6 +255,9 @@ TRADING_FIELDS = {
                  ['source', 'url', 'observed_at', 'retrieved_at', 'content']),
     'market': ({'evidence': OBJECTS, 'result': MARKET_RESULT, 'expected_version': VERSION,
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
+                'condition_reviews': {**OBJECTS, 'description': 'Submit public trading.review entries with a new result. '
+                    'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '
+                    'or next_review_at. Reviews are applied before adoption and share its transaction.'},
                 'forecast_comparisons': {'type': 'object', 'description': 'Per market slug give conclusion, reason, '
                     'same_information and optional probability and evidence. Supply its original forecast reference '
                     'to revise on new evidence without taking a quote.'},

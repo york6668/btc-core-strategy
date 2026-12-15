@@ -2094,6 +2094,9 @@ def _condition_transitions(objects, previous, result, prior, *, at, monthly_risk
             if parent_key is not None and parent_key[0] >= origin['version']:
                 raise ValueError('a predecessor must precede formation of the actual test')
             source = {'target': binding(origin)}
+            if review and review['known_ms'] == millis(at) and review['payload'].get('revision_required'):
+                # A bundled review and the decision consuming it share a knowledge cutoff.
+                source['review_at_adoption'] = binding(review)
             if review and review['object_id'] != _review_id(origin, cid):
                 source['prior_review'] = binding(review)
             carried[cid] = source
@@ -2331,7 +2334,12 @@ def decision_state(database, record, *, at, policy=None):
         check = _condition_detail(objects, record, condition, at=at, versions=versions)
         last = check['review']
         if last and last['revision_required']:
-            requires_revision |= last.get('revision_reviewed_ms', check['review_known_ms']) >= record['known_ms']
+            source = payload.get('condition_sources', {}).get(condition['id'], {})
+            seen = source.get('review_at_adoption')
+            if seen and seen['object_id'] == check['review_ref']['object_id']:
+                requires_revision |= _revised_since(check, seen['version'], record)
+            else:
+                requires_revision |= last.get('revision_reviewed_ms', check['review_known_ms']) >= record['known_ms']
         if 'prior_check' in check:
             seen = check['prior_review_at_adoption'] or {}
             requires_revision |= _revised_since(check['prior_check'], seen.get('version', 0), record)

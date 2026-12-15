@@ -278,8 +278,31 @@ def public_evidence(db, refs, *, required=True):
     return refs
 
 
+def _review_before_market(db, run, current, rows):
+    # The enclosing trading.market write owns one transaction, including the condition histories.
+    if not current or not isinstance(rows, list) or not rows:
+        raise ValueError('compare condition_reviews against an existing public market decision')
+    required = {'target', 'condition_id', 'outcome', 'explanation', 'evidence'}
+    seen = set()
+    accepted = []
+    for row in rows:
+        if (not isinstance(row, dict) or not required <= row.keys()
+                or row.keys() - required - {'impact', 'next_review_at', 'judgement_change'}):
+            raise ValueError('supply original public condition reviews without personal actions')
+        target = trading_decisions._bound_record(Entities(db), row['target'])
+        if (target['kind'] != 'DECISION' or target['scope'] != 'PUBLIC'
+                or target['object_id'] != current['object_id'] or target['version'] > current['version']):
+            raise Conflict('review this market’s earlier public decisions before adopting its replacement')
+        checked = review(db, run, **row)
+        if checked['object_id'] in seen:
+            raise ValueError('assess each original condition once per adoption')
+        seen.add(checked['object_id'])
+        accepted.append(reference(checked))
+    return accepted
+
+
 def market_ready(db, run, *, evidence, market=None, expected_version=None, result=None, reason=None, notification=None,
-                 public_copy=None, thesis_reviews=None, forecast_comparisons=None):
+                 public_copy=None, thesis_reviews=None, forecast_comparisons=None, condition_reviews=None):
     from . import trading_decisions as decisions
     snapshot = material(db, run)
     independent = not snapshot.get('market_binding')
@@ -319,6 +342,12 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         raise Conflict('only the independent public market assessment may adopt or review a cycle thesis')
     if forecast_comparisons is not None and not independent:
         raise Conflict('event comparisons belong to the independent public decision')
+    reviewed = []
+    if condition_reviews is not None:
+        if not independent or result is None:
+            raise Conflict('submit condition_reviews only with a new independent public result, before freezing')
+        reviewed = _review_before_market(db, run, current, condition_reviews)
+        snapshot = material(db, run)
     comparisons, extra_refs = ({}, [])
     if independent:
         comparisons, extra_refs = trading_forecasts.adjudicate(db, run, snapshot, forecast_comparisons or {}, refs)
@@ -328,6 +357,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         record = decisions.adopt_market(db, subject=MARKET, expected_version=expected_version,
                                        result=result, evidence=refs, run=run, theses=updated,
                                        event_comparisons=comparisons)
+        if reviewed and decisions.decision_state(db, record, at=run['known_at'])['status'] != 'CURRENT':
+            raise Conflict('the proposed public result still needs revision after the submitted condition reviews')
     else:
         plain(reason, 'why current market judgment still applies')
         record = current
@@ -356,16 +387,20 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         if result is None and not notification.get('change'):
             raise ValueError('a new decision obligation must reference the adopted change')
         notice['notification_status'] = register_notification(db, record, notification)
-    return {'market': record, 'market_binding': bound, **notice, **({'public_copy_id': copy_id} if copy_id else {})}
+    return {'market': record, 'market_binding': bound, **notice, **({'public_copy_id': copy_id} if copy_id else {}),
+            **({'condition_reviews': reviewed} if reviewed else {})}
 
 
 def frozen_market(db, run):
     from . import trading_decisions as decisions
     bound = material(db, run).get('market_binding')
     current = decisions.current_market(db, MARKET)
-    if (not current or reference(current) != bound
-            or decisions.decision_state(db, current, at=run['known_at'])['status'] != 'CURRENT'):
+    if not current or reference(current) != bound:
         raise Conflict('establish the independent current market result before personal work')
+    status = decisions.decision_state(db, current, at=run['known_at'])['status']
+    if status != 'CURRENT':
+        raise Conflict(f'frozen market v{current["version"]} is {status}. Preserve the public risk and reassess '
+                       'it in the next independent market phase before personal work')
     return current
 
 
