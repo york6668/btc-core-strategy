@@ -312,7 +312,8 @@ TRADING_FIELDS = {
                             'reason and optional comparison. Omit comparison for the same displayed REDUCE or INCREASE '
                             'decision. Explain a new decision with the same direction against the last confirmed display. '
                             'Public items are frozen by trading.market public_copy. Limited reports submit '
-                            'only their public risk note.'},
+                            'only their public risk note. For late tabular facts use risks.conditions={review_ref,quote} '
+                            'with a complete passage from the same run public review citing event_ref.'},
                 'presentation': obj({'lead': LEAD_EXCERPT,
                                      'additional_lead': {'type': 'array', 'items': LEAD_EXCERPT, 'maxItems': 2}}, ['lead']),
                 'pending_review': STRINGS,

@@ -334,9 +334,34 @@ def _extract(sources, value, *, used=None):
     return '\n\n'.join(parts)
 
 
-def risk_text(db, run, target, support, value):
+def reviewed_risk(db, run, event, assessed_at, value):
+    """Use a public fact already reviewed in this run without reopening the frozen market."""
+    ref = value['review_ref']
+    if (set(value) != {'review_ref', 'quote'} or not isinstance(ref, dict)
+            or ref.get('kind') != 'REVIEW' or not isinstance(ref.get('object_id'), str)
+            or not ref['object_id'].startswith(trading_decisions.REVIEW_PREFIX)
+            or type(ref.get('version')) is not int):
+        raise ValueError('identify the exact public condition review and one complete passage')
+    review = Entities(db).get('REVIEW', ref['object_id'], as_of=run['known_at'])
+    digest = event.removeprefix('sha256:')
+    if (not review or review['scope'] != 'PUBLIC' or trading_decisions.binding(review) != ref
+            or review['source_ref'] != run['ref'] or not assessed_at or review['known_ms'] > millis(assessed_at)
+            or review['payload']['outcome'] == 'UNKNOWN'
+            or not any(dep['type'] == 'BLOB' and dep.get('relation') != 'ORIGINAL_JUDGEMENT'
+                       and dep['digest'].removeprefix('sha256:') == digest for dep in review['dependencies'])):
+        raise Conflict('use the current public review backed by this exact event in this run')
+    quote = value['quote']
+    if not trading_report.exact_passage(review['payload']['explanation'], quote):
+        raise Conflict('quote complete sentences from the public review explanation')
+    url = db.value(digest)['url']
+    return quote + ' [原始来源](' + url + ')'
+
+
+def risk_text(db, run, target, support, value, *, assessed_at=None):
     from .trading import MARKET, material, plain
     event = support['event_ref']
+    if isinstance(value, dict) and 'review_ref' in value:
+        return reviewed_risk(db, run, event, assessed_at, value)
     original = trading_delivery.risk_note(db, target, event)
     if original and value == original['text']:
         return value

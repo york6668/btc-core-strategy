@@ -1959,6 +1959,7 @@ def feedback(db, run, release, action, params):
         event = params.get('event_ref')
         displayed_correction = purpose == 'CORRECTION' and isinstance(event, str) and event.startswith(delivery.REPORT)
         support = None
+        risk_source = None
         presentation = params.pop('presentation', None)
         if purpose == 'RISK' and not refs and not complete:
             if presentation is not None:
@@ -1978,7 +1979,9 @@ def feedback(db, run, release, action, params):
             if (not isinstance(edits, dict) or set(edits) != {'risks'} or not isinstance(edits['risks'], dict)
                     or set(edits['risks']) != {'conditions'}):
                 raise ValueError('a verified public risk can only submit its event note')
-            risk_text = trading_public_report.risk_text(db, run, target, support, edits['risks']['conditions'])
+            risk_source = edits['risks']['conditions']
+            risk_text = trading_public_report.risk_text(db, run, target, support, risk_source,
+                                                        assessed_at=params['assessed_at'])
             params['changes'] = {'risks': {'conditions': risk_text}}
             first = next(paragraph.strip() for paragraph in risk_text.split('\n\n') if paragraph.strip())
             presentation = {'lead': {'path': 'risk_updates.' + event, 'quote': first}}
@@ -2018,6 +2021,9 @@ def feedback(db, run, release, action, params):
                                 and expected_copy != document['public_copy_id']):
             raise Conflict('preview the current public copy, then submit its public_copy_id')
         document['purpose'] = purpose
+        if support and isinstance(risk_source, dict) and 'review_ref' in risk_source:
+            note = next(row for row in document['risk_updates'] if row['event_ref'] == event)
+            note['review_ref'] = risk_source['review_ref']
         if support is None and base and purpose != 'RISK':
             due = delivery.allocation_correction(db, base, trading_portfolio.current(db), document['public_market'])
             if due and (not displayed_correction or event != due['report_id']):
