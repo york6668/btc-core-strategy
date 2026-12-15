@@ -770,8 +770,14 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         evidence = [*evidence, *({'type': 'ENTITY', **ref} for ref in theses.values())]
     if valuations:
         condition_ids = {condition['id'] for condition in judgement['conditions']}
-        judgement['valuations'] = {_text(name, 'valuation subject'): _valuation(database, name, terms, condition_ids, evidence)
+        judgement['valuations'] = {_text(name, 'valuation subject'): _valuation(database, name, terms, condition_ids, evidence, theses)
                                    for name, terms in valuations.items()}
+        from . import trading_theses
+        linked = {key for terms in judgement['valuations'].values() for key in terms.get('thesis_keys', ())}
+        for key in linked:
+            row = trading_theses.bound(database, theses[key], run['known_at'])
+            if row['object_id'] != trading_theses.subject_id(key):
+                raise Conflict('the valuation must refer to the named public thesis')
         if not any(v.get('holding_case') for v in judgement['valuations'].values()):
             raise ValueError('form the holding-period investment cases before using the asset valuations for policy; '
                              'record UNESTABLISHED where the original evidence cannot distinguish the explanations')
@@ -1258,8 +1264,9 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
     return timing if with_time else None
 
 
-def _valuation(database, name, terms, condition_ids, evidence):
-    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap'}
+def _valuation(database, name, terms, condition_ids, evidence, theses=None):
+    allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'thesis_keys',
+               'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap'}
     if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
         raise ValueError('identify the factual value comparison for this product, or explicitly record reference=null')
     basis = _text(terms.get('basis'), 'the independent value comparison that supports this price judgement')
@@ -1290,6 +1297,12 @@ def _valuation(database, name, terms, condition_ids, evidence):
     item = {'assessment': _text(terms.get('assessment'), 'price attractiveness over the investment horizon'),
             'basis': basis, 'reference': reference,
             'evidence': sources, 'assets': sorted(set(a.strip() for a in assets))}
+    if 'thesis_keys' in terms:
+        keys = terms['thesis_keys']
+        if (not isinstance(keys, list) or not keys or not theses
+                or any(not isinstance(key, str) or key not in theses for key in keys) or len(keys) != len(set(keys))):
+            raise ValueError('cite distinct stable thesis keys from this frozen market for the product')
+        item['thesis_keys'] = sorted(keys)
     if 'holding_case' in terms:
         case = terms['holding_case']
         if not isinstance(case, dict) or set(case) != {'state', 'horizon', 'observation', 'transmission', 'countercase'}:
@@ -1454,6 +1467,18 @@ def basket_valuations(market_inputs, policy):
     assets = set(policy['inputs']['weights'])
     return {source: value for source, value in market_inputs.items()
             if source.startswith('valuation/') and not assets.isdisjoint(value.get('assets', ()))}
+
+
+def overlay_thesis_valuations(inputs, subject, policy):
+    """A new underlying thesis matters even if the previous advice only cited the contract."""
+    asset = 'BTC' if subject in (POSITION_SUBJECT, 'independent-opportunity') else policy['inputs'].get('asset')
+    return {source: value for source, value in inputs.items() if source.startswith('valuation/')
+            and value.get('thesis_refs') and asset in value['assets']}
+
+
+def valuation_theses(result, terms):
+    # Resolve through this market's frozen bindings. Never look up the latest thesis by name.
+    return {key: result['theses'][key] for key in terms.get('thesis_keys', ())}
 
 
 def monthly_holding_risks(inputs, policy):
@@ -1623,6 +1648,8 @@ def market_inputs(database, record, *, at, state=None):
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids']}
+        if terms.get('thesis_keys'):
+            value['thesis_refs'] = valuation_theses(result, terms)
         inputs['valuation/' + name] = value
         # Previously adopted report items can still cite the old assessment path.
         inputs.setdefault('assessment/' + name, value['assessment'])
@@ -1873,7 +1900,11 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         if 'conditions' not in result:
             result = {**result, 'conditions': []}
     elif kind in ('OPPORTUNITY', 'POSITION'):
+        selected.update(overlay_thesis_valuations(inputs, subject, policy))
         result = {**result, 'conditions': overlay_review_conditions(result, policy, selected, subject)}
+    linked = {key for name, value in selected.items() if name.startswith('valuation/')
+              for key in value.get('thesis_refs', {})}
+    selected.update({'thesis/' + key: inputs['thesis/' + key] for key in sorted(linked)})
     if not standing and not (kind == 'MONTHLY' and result.get('account_constraint')) and kind in {'MONTHLY', 'OPPORTUNITY'} and not covers_spot_policy(
             subject, policy, selected, choice=choice):
         raise ValueError('cover the products and cite a supported price comparison when ranking monthly capital or adding exposure')

@@ -121,7 +121,8 @@ def public_inputs(market):
     if 'invalidation' in result:
         from .trading_report import MARKET_LABELS
         public['assessments'] = _fields(result['assessments'], MARKET_LABELS)
-        valuations = {name: _fields(terms, ('assets', 'assessment', 'value_zone')) for name, terms in valuations.items()}
+        valuations = {name: _fields(terms, ('assets', 'assessment', 'value_zone', 'thesis_keys'))
+                      for name, terms in valuations.items()}
     else:
         public['conditions'] = _conditions(result)
     if 'findings' in result:

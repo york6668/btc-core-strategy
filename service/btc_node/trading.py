@@ -202,6 +202,11 @@ def public_context(db, run):
             review['cross_market_to_assess'] = True
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             review['holding_cases_to_assess'] = list(valuations)
+        if not binding and valuations and trading_theses.bindings(current) and not any(
+                v.get('thesis_keys') for v in valuations.values()):
+            review['valuation_theses_to_check'] = {
+                'valuations': sorted(valuations), 'theses': sorted(trading_theses.bindings(current)),
+                'question': 'Which frozen theses affect the product value or risk? Cite only those in thesis_keys.'}
         nav_review = [name for name, value in valuations.items() if decisions.needs_nav_review(name, value)]
         missing = [name for name, value in valuations.items()
                    if 'reference' not in value or not value.get('price_implication') or name in nav_review]
@@ -620,12 +625,17 @@ def portfolio_holdings(db, account_ref):
 
 
 def holding_risk_basis(view, inputs):
-    held = {a for a,h in view.get('holdings', {}).items() if h.get('status') == 'NONZERO'}
+    held = {a for a, h in view.get('holdings', {}).items()
+            if h.get('status') == 'NONZERO' or trading_portfolio.held_exposure(h)}
     for members in trading_accounts.COMMON_EXPOSURES.values():
         if held.intersection(members):
             held.update(members)
-    risks = {name: {k: v.get(k) for k in ('holding_case', 'holding_estimate', 'assessment')}
-             for name,v in inputs.items() if name.startswith('valuation/') and held.intersection(v.get('assets', ()))}
+    risks = {}
+    for name, value in inputs.items():
+        if name.startswith('valuation/') and held.intersection(value.get('assets', ())):
+            risks[name] = {k: value.get(k) for k in ('holding_case', 'holding_estimate', 'assessment')}
+            if value.get('thesis_refs'):
+                risks[name]['thesis_refs'] = value['thesis_refs']
     return fingerprint(encode(risks))
 
 
@@ -678,7 +688,7 @@ def personal_context(db, run, release):
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
                                  if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
-            'scenario_review': trading_portfolio.scenario_review(db, usable_plan, market),
+            'scenario_review': trading_portfolio.scenario_review(db, active, market),
             'review': review, 'review_targets': [{'subject': s, **c} for s, state in review.items()
                                                  for c in state['conditions']]}
 
@@ -776,6 +786,15 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     missing = before.keys() - selected.keys()
     if missing:
         return {**state, 'status': 'NEEDS_REVIEW', 'missing_market_inputs': sorted(missing)}
+    if not frozen_display and market_inputs is not None:
+        changed = {key for key, value in selected.items() if key.startswith('valuation/')
+                   and value.get('thesis_refs') != before[key].get('thesis_refs')}
+        if policy['kind'] in ('OPPORTUNITY', 'POSITION'):
+            changed.update(decisions.overlay_thesis_valuations(market_inputs, subject, policy).keys() - before.keys())
+        if changed:
+            # A different economic case needs a fresh choice, even at the same quote.
+            return {**state, 'status': 'NEEDS_REVIEW', 'changed_valuation_theses': sorted(changed),
+                    **({'reprice_hedge': True} if subject == trading_policy.POSITION_SUBJECT else {})}
     if not frozen_display and subject == trading_policy.POSITION_SUBJECT and choice in decisions.SHORT_DIRECTIONS:
         unit = result['unit_assessment']
         anchors = {unit[field]['source'] for field in ('basis', 'cycle_basis')}

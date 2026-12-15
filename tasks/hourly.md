@@ -43,7 +43,11 @@
 
    在 trading.public 读取 review.holding_values_to_assess 和 holding_inputs。用 BTC 的链上成本及历史 MVRV 范围检验需求情景。用 BNB 的 holding_inputs.BNB.fee_burn 核已完成 7 天和 90 天的付费、销毁和占比，另核季度销毁与供给，再判断未来用量与供给如何影响每枚价值。已有估值缺项时逐项核对本轮新资料，分清已知成本与未来盈利、需求及风险。股票代币逐项读取其底层上市证券的原币收盘、已公告分配及已完成的 90 天历史情景，再查发行人财报、港交所披露或 SEC 的 EDGAR。分开写已披露的经营现金、资本开支、每股分配，以及仍待估算的收入增速、现金转换、融资稀释和终值倍数。盈利企业可以反推现价要求的利润或自由现金流；经营现金净流出的企业结合消耗、现金跑道和稀释情景。证据支持区间时把假设换算到每枚代币。历史波动用于检验估值假设的幅度。原持有期到期后对照原价、分配与费用，用实际结果复核基础和不利情景。重要估值假设在已有研究论点或原条件登记其观察期，保留起算时点和冻结依据。BTC 与 BNB 分别估算同期限基础、不利两种单位持有价值，列清供需、使用量、供给或估值倍数与区间的数量关系。五只 bStocks 各自用原股价格、实际权益换算率、同期汇率和估值假设换成每枚代币的 USDT 持有价值，核对当地交易时段与代币盘口的时差。公开证据能支持估计时提交 holding_estimate；若决定性输入无法取得，holding_value_gap 写明产品、原始缺项和下次可观测事实。未来价格与下一份财报可用来复核预测，当前估计使用当时可知的事实。
 
-   原行情和宏观观察无法建立价格比较时，先查发行方、指数方或原始网络资料。确实仍缺直接对照，给 reference:null，用 basis 和 evidence 保存已查来源及估值限制，由组合给出当前资金安排。单项直接用产品代码；沿用原名或合并研究时用 assets 指明覆盖的产品。有依据时附 value_zone 和 condition_ids。组合选择覆盖本组全部成分的 valuation/<名称>，周期论点按需另引。
+   原行情和宏观观察无法建立价格比较时，先查发行方、指数方或原始网络资料。确实仍缺直接对照，给 reference:null，用 basis 和 evidence 保存已查来源及估值限制，由组合给出当前资金安排。单项直接用产品代码；沿用原名或合并研究时用 assets 指明覆盖的产品。有依据时附 value_zone 和 condition_ids。组合选择覆盖本组全部成分的 valuation/<名称>。
+
+   冻结前按[上涨、回撤与修复](../skill/btc-core-strategy/references/decision-design.md#上涨回撤与修复)和[货币与资产价格](../project-methods/价值因子.md#货币与资产价格)研判。上涨就核现价隐含要求，回撤用旧值、新值和含费报价分开核溢价消退、资金成本与经营或需求受损，按实际续作、被迫出售和缩贷证据定外溢范围。修复先撤销已失效的假设。把主因、反例、影响范围、剩余补偿与关键改判条件写入原 findings、情景和产品估值。
+
+   检查 review.valuation_theses_to_check 和原有联系。在受影响的 result.valuations[名称].thesis_keys 列出支持该项价值或风险的本轮公开论点键，含仍适用的旧键。直接列键，不带 thesis/ 前缀或版本。无依赖时省去该字段。一个共同驱动只登记一次，各受影响产品引用同一键。改变经济解释时复核原论点并更新版本，单纯价格变化只重算补偿。不得用资产名猜测依赖或把旧版倒填成已引用。
 
    在 `result.theses` 按市场与具体投资问题使用连续的键。能判断主导机制时，以 ESTABLISHED 登记 `claim,driver,expected_response,alternative,priced_in,invalidation,reason`，写明核心判断、驱动、预期、竞争解释、已计价程度、失效依据和取舍。主导机制仍不明时，用 UNRESOLVED 写明当前能确认的判断、原因和仍可辨识的要素。仅报价、现价补偿或其他资产变化时沿用原论点。已有论点收到新事实时，在同次 `trading.market` 的 `thesis_reviews[键]` 引用检查前的确切 `target`，给出 `outcome,observed_response,reason`。仍有意义的新增反证交 `counterevidence:[{id,finding,evidence}]`，已解释的旧项交 `resolved:{旧id:消解理由}`。新主导解释接替或旧解释失效而主线未明，复核旧论点并写入当前论证。这一轮本身冻结的交易所数据可直接定位原行。沿用 market_evidence 的 BLOB 引用并追加 `sample:{dataset,time}`，其中 time 是该行在数据集中的原始时点。引用相同观察时沿用原来源和事件身份。跨版本查询用 `trading.public {thesis_history:{key,version,stream,as_of,after,limit}}`。按需给出版本和知识时间，选择 THESES、REVIEWS 或 RECAPS，用返回的 next 续读。若同一市场问题在本轮开启后已有更新，先在公开阶段按实际可知时点读回最新 market 与 latest_review，重新裁决后以 prior_review 绑定所读复核。
 
@@ -95,6 +99,8 @@
    成员相同可用 reuse 引用已确认的版本。市场依据改变但建议仍成立，member_reviews[subject] 用 relation:CONTINUE、reason 和服务返回的 review_basis 说明原因。新建议用 NEW，改额或换向用 REVISE，仅适用价格改变用 REPRICE。有 review[subject].public_changes 时，阅读其中按公开来源归并的变化，把其 basis 作为 public_review_basis 放入同一成员复评，以 reason 说明哪些风险延续或为何已失效。首次切换的旧经济问题在这里重评，原有操作条件终止。
 
    个人条件复核用 `trading.review` 对照原事前条件和后来可知的公开证据。公开条件按前述顺序在冻结前处理。outcome 记录条件实际走到哪一步。补到同一窗口的成交、未平仓量、修订数值，或进一步印证已采用的解释，用 impact:KEEP 登记结果与证据。原投资判断确有变化时，提交 impact:REVISE 和 judgement_change {source,after}。source 选原决定的 conclusion、primary、alternative/<编号>、value、valuation/<标的>、valuation/<标的>/price_implication 或 thesis/<键>/<字段>；公开交叉裁决与失效判断可选 crosscheck、invalidation。个人决定可选 reason、risk、opportunity_cost。after 写出在相应期限上需要取代原判断的新结论，explanation 解释实际观察怎样导致这一变化。系统从确切决定取得原经济判断，并将改判交回原研判职责。对经济含义发生变化的部分，用 PLAN、RISK 或 VALUE 与同一目的地上次实际展示的条目比较。到原期限沿同一复评的 benchmark_comparison 核对 TOPUP 等待错失或避免的损益及分批、SPOT 减持与 HEDGE 保护净贡献，终点证据和实际成交分开。金额差异、成本和组合回撤只按可核同期数据比较。月度偏离达到可比较观察期时，可在原复评附 benchmark_comparison {start_at,end_at,returns_pct,cash_pct,basis}，引用之后的公开数据和各资产同期总回报，比较原建议相对定投基准的假设收益。金额相同但风险发生实质变化时同样反馈。操作记录只在用户明确查询具体历史事实时单独读取。
+
+   在 trading.personal 逐项核 review 的 changed_valuation_theses、scenario_review.changed_findings、spot_holdings 及独立 hedge_advice.review。服务把相关 valuation 的 thesis_refs 与 thesis/<键> 一并冻结进决定。论点改版、增删依赖时按受影响成员重作选择，不能用旧决定加一条沿用说明代替。按原条件分别重比定投、额外补仓、存量与保护。即使价格或方向不变，也要处理旧等待、减额、保护失效与新依据，只有实质影响读者选择时更新原报告相应句子。
 
 ## 报告、投递和下一轮
 

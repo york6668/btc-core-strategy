@@ -129,6 +129,9 @@ def _public_findings(result):
         arguments['cross_market'] = result['cross_market']
     if result.get('conclusion'):
         arguments['conclusion'] = result['conclusion']
+    for name, terms in decisions.product_valuations(result).items():
+        if terms.get('thesis_keys'):
+            arguments['valuation/' + name] = decisions.valuation_theses(result, terms)
     return arguments
 
 
