@@ -47,7 +47,7 @@
 
    冻结前按[上涨、回撤与修复](../skill/btc-core-strategy/references/decision-design.md#上涨回撤与修复)和[货币与资产价格](../project-methods/价值因子.md#货币与资产价格)研判。上涨就核现价隐含要求，回撤用旧值、新值和含费报价分开核溢价消退、资金成本与经营或需求受损，按实际续作、被迫出售和缩贷证据定外溢范围。修复先撤销已失效的假设。把主因、反例、影响范围、剩余补偿与关键改判条件写入原 findings、情景和产品估值。
 
-   检查 review.valuation_theses_to_check 和原有联系。在受影响的 result.valuations[名称].thesis_keys 列出支持该项价值或风险的本轮公开论点键，含仍适用的旧键。直接列键，不带 thesis/ 前缀或版本。无依赖时省去该字段。一个共同驱动只登记一次，各受影响产品引用同一键。改变经济解释时复核原论点并更新版本，单纯价格变化只重算补偿。不得用资产名猜测依赖或把旧版倒填成已引用。
+   冻结前处理 review.valuation_theses_to_check，沿用上轮原文也要补齐尚未判断的关联。逐项读本轮论点的实际传导。现货承接若影响 BTC 的需求折让，成长股回款若影响 QQQ 的估值，盈利广度若支撑 VOO 的盈利路径，各在对应 result.valuations[名称].thesis_keys 列出本轮论点键，含仍适用的旧键。直接列键，不带 thesis/ 前缀或版本。一个共同驱动只登记一次，各受影响产品引用同一键。没有依赖的产品省去该字段。某论点确实不影响任何产品的价值或风险时，以 result.unlinked_theses[键] 说明经济原因。改为有关时去掉该说明。不能以本轮价格、方向或原判断未变化代替关联判断。改变经济解释时复核原论点并更新版本，单纯价格变化只重算补偿。不得用资产名猜测依赖或把旧版倒填成已引用。
 
    在 `result.theses` 按市场与具体投资问题使用连续的键。能判断主导机制时，以 ESTABLISHED 登记 `claim,driver,expected_response,alternative,priced_in,invalidation,reason`，写明核心判断、驱动、预期、竞争解释、已计价程度、失效依据和取舍。主导机制仍不明时，用 UNRESOLVED 写明当前能确认的判断、原因和仍可辨识的要素。仅报价、现价补偿或其他资产变化时沿用原论点。已有论点收到新事实时，在同次 `trading.market` 的 `thesis_reviews[键]` 引用检查前的确切 `target`，给出 `outcome,observed_response,reason`。仍有意义的新增反证交 `counterevidence:[{id,finding,evidence}]`，已解释的旧项交 `resolved:{旧id:消解理由}`。新主导解释接替或旧解释失效而主线未明，复核旧论点并写入当前论证。这一轮本身冻结的交易所数据可直接定位原行。沿用 market_evidence 的 BLOB 引用并追加 `sample:{dataset,time}`，其中 time 是该行在数据集中的原始时点。引用相同观察时沿用原来源和事件身份。跨版本查询用 `trading.public {thesis_history:{key,version,stream,as_of,after,limit}}`。按需给出版本和知识时间，选择 THESES、REVIEWS 或 RECAPS，用返回的 next 续读。若同一市场问题在本轮开启后已有更新，先在公开阶段按实际可知时点读回最新 market 与 latest_review，重新裁决后以 prior_review 绑定所读复核。
 

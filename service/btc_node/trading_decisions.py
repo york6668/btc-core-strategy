@@ -730,6 +730,22 @@ def public_findings(result, assessments, scenarios, conditions):
     return findings
 
 
+def unscoped_theses(result):
+    """Distinguish an unexamined dependency from an explicitly unrelated market thesis."""
+    if not result.get('valuations'):
+        return []
+    linked = {key for terms in result['valuations'].values() for key in terms.get('thesis_keys', ())}
+    return sorted(set(result.get('theses', ())) - linked - set(result.get('unlinked_theses', ())))
+
+
+def require_thesis_scope(result):
+    missing = unscoped_theses(result)
+    if missing:
+        raise Conflict('In a new trading.market result, link each relevant thesis in valuations[product].thesis_keys '
+                       '(plain keys, shared across affected products). For a thesis affecting no valuation, '
+                       'give its economic reason in result.unlinked_theses[key]. Unassessed: ' + ', '.join(missing))
+
+
 def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None):
     scenario_sources = {}
     alternatives = result.get('alternatives')
@@ -773,9 +789,15 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         judgement['valuations'] = {_text(name, 'valuation subject'): _valuation(database, name, terms, condition_ids, evidence, theses)
                                    for name, terms in valuations.items()}
         from . import trading_theses
-        linked = {key for terms in judgement['valuations'].values() for key in terms.get('thesis_keys', ())}
-        for key in linked:
-            row = trading_theses.bound(database, theses[key], run['known_at'])
+        unrelated = result.get('unlinked_theses', {})
+        if not isinstance(unrelated, dict) or unrelated.keys() - set(unscoped_theses(judgement)):
+            raise ValueError('only a current thesis not cited by any product may be listed in unlinked_theses')
+        if unrelated:
+            judgement['unlinked_theses'] = {key: _text(why, 'why this thesis affects no product valuation')
+                                            for key, why in unrelated.items()}
+        require_thesis_scope(judgement)
+        for key, ref in judgement.get('theses', {}).items():
+            row = trading_theses.bound(database, ref, run['known_at'])
             if row['object_id'] != trading_theses.subject_id(key):
                 raise Conflict('the valuation must refer to the named public thesis')
         if not any(v.get('holding_case') for v in judgement['valuations'].values()):

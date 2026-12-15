@@ -202,11 +202,12 @@ def public_context(db, run):
             review['cross_market_to_assess'] = True
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             review['holding_cases_to_assess'] = list(valuations)
-        if not binding and valuations and trading_theses.bindings(current) and not any(
-                v.get('thesis_keys') for v in valuations.values()):
+        pending_scope = decisions.unscoped_theses(current['payload']['result'])
+        if not binding and pending_scope:
             review['valuation_theses_to_check'] = {
-                'valuations': sorted(valuations), 'theses': sorted(trading_theses.bindings(current)),
-                'question': 'Which frozen theses affect the product value or risk? Cite only those in thesis_keys.'}
+                'valuations': sorted(valuations), 'theses': pending_scope,
+                'question': 'Link each applicable thesis to the affected valuations via thesis_keys. '
+                            'Explain only genuinely unrelated theses in result.unlinked_theses[key].'}
         nav_review = [name for name, value in valuations.items() if decisions.needs_nav_review(name, value)]
         missing = [name for name, value in valuations.items()
                    if 'reference' not in value or not value.get('price_implication') or name in nav_review]
@@ -326,6 +327,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent and result is None and original and not current['payload']['result'].get('scenario_sources'):
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
     if independent and result is None and current:
+        decisions.require_thesis_scope(current['payload']['result'])
         prior_risks = (current['payload']['result'].get('findings') or {}).get('risks', [])
         if decisions.needs_risk_selection(prior_risks):
             raise Conflict('the earlier market did not select its decisive invalidations. Mark the relevant findings.risks with report:true at market adoption before reuse')
