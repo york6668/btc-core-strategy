@@ -17,7 +17,7 @@ from .entities import Entities
 
 MARKET = 'allocation'
 SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
-                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
+                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
@@ -698,6 +698,8 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             return {**state, 'status': 'NEEDS_REVIEW', 'review_current_price_direction': True}
         if result['decision'] not in {'NO_POSITION', 'UNRESOLVED'} and 'current_price' not in (result.get('unit_assessment') or {}):
             return {**state, 'status': 'NEEDS_REVIEW', 'unit_contract_assessment_required': True}
+        if result['decision'] in decisions.SHORT_DIRECTIONS | {'EXIT'} and 'protection' not in result['unit_assessment']:
+            return {**state, 'status': 'NEEDS_REVIEW', 'compare_remaining_protection': True}
     if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
         required = {'runner_up_amount', 'comparison_at_price'}
         if not result.get('account_constraint'):
@@ -711,6 +713,13 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         if result['decision'] == 'SKIP' and not result.get('month_close_reason'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
     topup_plan = result.get('topup') or {}
+    if not frozen_display and payload['policy'].get('opportunity_basis') == 'DISCOUNT_RECOVERY':
+        for group in topup_plan.get('groups', {}).values():
+            recovery = group.get('recovery', {})
+            if (group.get('decision') in ('BUY', 'WAIT') and 'comparison' not in recovery
+                    and (group.get('cases') or (recovery.get('stance') in ('WAIT_PRICE', 'WAIT_EVIDENCE')
+                         and Decimal(topup_plan.get('cash', {}).get('base') or '0') > 0))):
+                return {**state, 'status': 'NEEDS_REVIEW', 'compare_entry_choices': True}
     if not frozen_display and topup_plan.get('groups') and any(
             'net_returns_pct' not in case
             for group in topup_plan['groups'].values() for case in group.get('cases', ())):

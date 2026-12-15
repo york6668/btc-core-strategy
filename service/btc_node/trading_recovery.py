@@ -50,7 +50,36 @@ def return_ranges(legs, returns, invested, cost):
     return result
 
 
-def assessment(db, raw, terms, conditions, previous, at, action):
+def reviewed_wait(db, record, prior, at):
+    """Resolve the previous group's own tests, including carried origins, before ranking it again."""
+    if not record or prior.get('stance') not in ('WAIT_PRICE', 'WAIT_EVIDENCE'):
+        return []
+    objects, versions, checks = Entities(db), {}, []
+    for condition in record['payload']['result']['conditions']:
+        if condition['id'] not in prior['condition_ids']:
+            continue
+        check = decisions._condition_check(objects, record, condition, at=at, versions=versions)
+        review = check.get('review') or {}
+        if (check['reviewed_ms'] is not None and check['reviewed_ms'] >= record['recorded_ms']
+                and (review['outcome'] in ('SUPPORTED', 'REFUTED') or review['impact'] == 'REVISE')):
+            checks.append({k: check[k] for k in ('id', 'origin', 'review_at', 'review_ref')})
+        # Public evidence can settle a product question before the personal review is written.
+        source = record['payload']['market_inputs'].get(condition.get('review_of'), {})
+        cid = condition.get('market_condition')
+        linked = source.get('conditions', {}).get(cid) if isinstance(source, dict) else None
+        if not linked or not linked.get('origin'):
+            continue
+        origin = linked['origin']
+        public = objects.get('REVIEW', decisions._review_id(origin, cid), as_of=at)
+        if (public and public['scope'] == 'PUBLIC' and public['payload']['subject'] == origin
+                and public['recorded_ms'] >= record['recorded_ms'] and decisions.binding(public) != linked.get('review_ref')
+                and (public['payload']['outcome'] in ('SUPPORTED', 'REFUTED') or public['payload']['impact'] == 'REVISE')):
+            checks.append({'id': cid, 'origin': origin, 'review_at': linked.get('next_review_at'),
+                           'review_ref': decisions.binding(public)})
+    return checks
+
+
+def assessment(db, raw, terms, conditions, previous, at, action, record=None):
     if not isinstance(raw, dict):
         raise ValueError('compare participating now, waiting for price and waiting for evidence in recovery')
     stance = raw.get('stance')
@@ -71,9 +100,29 @@ def assessment(db, raw, terms, conditions, previous, at, action):
     prior = (previous or {}).get('recovery') or {}
     if prior.get('change_ref'):
         result['change_ref'] = prior['change_ref']
+    checks = reviewed_wait(db, record, prior, at)
+    if checks:
+        result['resolved_tests'] = checks
+        result['original_decision'] = decisions.binding(record)
+        result['reassessment'] = decisions._text(raw.get('reassessment'), 'reprice the previous reason after its review')
+        if stance in ('WAIT_PRICE', 'WAIT_EVIDENCE'):
+            old = prior.get('basis') or {}
+            if result['basis']['source'] == old.get('source'):
+                before = record['payload']['market_inputs'].get(old['source'], {})
+                if any(isinstance(before.get(k), str) and result['basis']['quote'] in before[k]
+                       for k in ('assessment', 'basis', 'price_implication')):
+                    raise Conflict('justify continued waiting from independent current evidence after the old test resolves')
+            result['remaining_risk'] = decisions._text(raw.get('remaining_risk'), 'why residual risk still outweighs a small entry')
     ref = raw.get('review_ref')
     if ref:
-        review = decisions._bound_record(Entities(db), ref)
+        if (not isinstance(ref, dict) or ref.get('kind') != 'REVIEW'
+                or not isinstance(ref.get('object_id'), str) or not ref['object_id'].startswith(decisions.REVIEW_PREFIX)
+                or type(ref.get('version')) is not int):
+            raise ValueError('give an exact trading REVIEW reference')
+        objects = Entities(db)
+        review = objects.get('REVIEW', ref['object_id'], version=ref['version'])
+        if not review or decisions.binding(review) != ref:
+            raise Conflict('the revision must match the saved review version and digest')
         change = review['payload'].get('judgement_change') or {}
         if (review['kind'] != 'REVIEW' or review['known_ms'] > millis(at)
                 or review['payload'].get('impact') != 'REVISE' or not change):
@@ -83,6 +132,14 @@ def assessment(db, raw, terms, conditions, previous, at, action):
             source = change.get('source', '').removesuffix('/price_implication')
             if source not in terms:
                 raise Conflict('the revision must address this basket’s own valuation or prior decision')
+        target = decisions._bound_record(objects, change['target'])
+        if change['source'].startswith('basket/'):
+            if (not record or target['object_id'] != record['object_id'] or target['version'] > record['version']
+                    or review['payload']['condition_id'] not in target['payload']['result']['topup']['groups'][
+                        raw['basket']].get('recovery', {}).get('condition_ids', [])):
+                raise Conflict('bind the revision to a prior condition of this basket')
+        elif target['kind'] != 'DECISION' or target['scope'] != 'PUBLIC':
+            raise Conflict('a revised valuation requires its original public judgement')
         result['change_ref'] = ref
     return result
 
@@ -140,8 +197,36 @@ def incremental_outcomes(lower, higher):
 
 def validate_sizes(db, row, result, terms, cases, pct, base, at):
     action = result['decision']
-    if action == 'WAIT' and result['valuation_gaps']:
-        result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
+    raw = row['recovery']
+    if 'conditional_pct' in raw:
+        trial = decisions._decimal(raw['conditional_pct'], 'economically preferred size awaiting execution evidence')
+        candidate = next((c for c in cases if Decimal(c['pct']) == trial), None)
+        if (action != 'UNRESOLVED' or not candidate or not candidate['outcomes']
+                or not candidate['execution_gaps'] or not result['recovery'].get('basis')):
+            raise Conflict('conditional sizing requires valued but execution-limited evidence on an unresolved group')
+        result['recovery']['conditional'] = {'pct': candidate['pct'], 'amount': candidate['amount'],
+                                              'execution_gaps': candidate['execution_gaps']}
+    if action == 'WAIT' and base:
+        if not cases and result['recovery']['stance'] in ('WAIT_PRICE', 'WAIT_EVIDENCE'):
+            raise Conflict('measure a small alternative before waiting, or identify the unresolved comparison')
+        incomplete = result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases))
+        if incomplete:
+            result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
+            result['recovery']['gap_effect'] = decisions._text(
+                raw.get('gap_effect'), 'bound the missing contribution or show why it cannot change this choice')
+    if action in ('BUY', 'WAIT') and cases:
+        alternative = decisions._decimal(raw.get('alternative_pct'), 'next-best measured percentage, or zero for cash')
+        other = next((c for c in cases if Decimal(c['pct']) == alternative), None)
+        if (alternative and not other) or alternative == (pct if action == 'BUY' else 0):
+            raise ValueError('compare the selected action to a different measured size or retaining cash')
+        amount = Decimal(other['amount']) if other else Decimal(0)
+        comparison = {'alternative_pct': decisions._amount_text(alternative),
+                      'alternative_amount': decisions._amount_text(amount),
+                      'selected_minus_alternative': decisions._amount_text(Decimal(result['amount']) - amount),
+                      'tradeoff': decisions._text(raw.get('tradeoff'), 'risk capacity and value of the next-best size'),
+                      'staged': decisions._text(raw.get('staged'), 'compare staged participation and the cost of missing a recovery'),
+                      'report_tradeoff': raw.get('report_tradeoff') is True}
+        result['recovery']['comparison'] = comparison
     if action == 'BUY':
         selected = next((c for c in cases if Decimal(c['pct']) == pct), None)
         if (selected is None or not selected['net_returns_pct'] or selected['adverse_change_cash'] is None

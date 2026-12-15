@@ -1679,7 +1679,9 @@ def hedge_scenarios(current_price, scenarios):
         raise ValueError('provide the priced scenarios or omit scenarios when no price is established')
     result = []
     for scenario in scenarios:
-        if not isinstance(scenario, dict) or set(scenario) != {'case', 'exit_price', 'funding', 'fees_slippage'}:
+        required = {'case', 'exit_price', 'funding', 'fees_slippage'}
+        if (not isinstance(scenario, dict) or not required <= scenario.keys()
+                or scenario.keys() - required - {'role', 'spot_change', 'spot_sale_cost'}):
             raise ValueError('identify the scenario, exit price, signed net funding and incremental costs per BTC')
         exit_price = _decimal(scenario['exit_price'], 'scenario exit price')
         funding = _decimal(scenario['funding'], 'signed funding', signed=True) if scenario['funding'] is not None else None
@@ -1692,6 +1694,13 @@ def hedge_scenarios(current_price, scenarios):
                        'funding': _amount_text(funding) if funding is not None else None,
                        'fees_slippage': _amount_text(costs) if costs is not None else None,
                        'gross_per_btc': _amount_text(gross), 'net_per_btc': _amount_text(net) if net is not None else None})
+        if 'role' in scenario:
+            result[-1]['role'] = _text(scenario['role'], 'same-window stress role')
+            for key in ('spot_change', 'spot_sale_cost'):
+                value = scenario.get(key)
+                result[-1][key] = None if value is None else _amount_text(_decimal(value, key, signed=key == 'spot_change'))
+        elif 'spot_change' in scenario or 'spot_sale_cost' in scenario:
+            raise ValueError('name the same-window scenario role for the spot comparison')
     return result
 
 
@@ -1766,7 +1775,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     if original and choice in feasible:
         unit = result.get('unit_assessment')
         if (not isinstance(unit, dict) or not {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
-                or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs', 'scenarios'}):
+                or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs', 'scenarios', 'protection'}):
             raise ValueError('supply basis, current_price, horizon, cycle_basis, costs and reassess_when for the scoped hedge')
         contract = policy['inputs']['position']
         instrument = contract.get('instrument') or 'BTCUSDT'
@@ -1793,6 +1802,14 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                                         'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
         if 'scenarios' in unit:
             judgement['unit_assessment']['scenarios'] = hedge_scenarios(price, unit['scenarios'])
+        from .trading_comparison import protection
+        measured = judgement['unit_assessment']
+        measured['protection'] = protection(unit.get('protection'), price, feasible, choice, measured.get('scenarios', []))
+        until = unit['protection'].get('until')
+        if until is not None:
+            if _time(until, 'end of the original hedge comparison') <= millis(at):
+                raise ValueError('compare future hedge outcomes over a prospective window')
+            measured['protection']['until'] = until
         if can_cover:
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         judgement['reason'] = _text(result.get('reason'), 'why this hedge direction fits now and what would change it')
@@ -2230,9 +2247,15 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
     if benchmark_comparison is not None:
         if outcome == 'UNKNOWN' or not references:
             raise ValueError('a hypothetical benchmark comparison needs subsequent public evidence')
+        if not isinstance(benchmark_comparison, dict) or not benchmark_comparison.get('end_at'):
+            raise ValueError('give the comparison end time')
         if not _later_evidence(database, objects, references, original=millis(benchmark_comparison['end_at']) - 1, cutoff=known):
             raise ValueError('cite public return data observed at or after the benchmark closing time')
-        meaning['benchmark_comparison'] = _realized_comparison(selected, benchmark_comparison, known)
+        if benchmark_comparison.get('kind') in ('TOPUP', 'HEDGE', 'SPOT'):
+            from . import trading_comparison
+            meaning['benchmark_comparison'] = trading_comparison.review(objects, selected, condition, benchmark_comparison, known)
+        else:
+            meaning['benchmark_comparison'] = _realized_comparison(selected, benchmark_comparison, known)
     if impact == 'REVISE':
         meaning['revision_review_version'] = (previous['version'] if previous else 0) + 1
         if change:

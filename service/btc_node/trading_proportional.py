@@ -1,7 +1,7 @@
 """Size whole-basket additions against one dated, reconciled stablecoin balance."""
 from decimal import Decimal, ROUND_DOWN
 
-from . import trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
+from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
 from .codec import Conflict, encode, fingerprint, millis
 from .trading_accounts import COMMON_EXPOSURES, STABLE_POOL, marginal_cash_yield
 
@@ -144,6 +144,80 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     return cases
 
 
+def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer):
+    """Explore different uses of the same capital. No candidate enters the allocation or issued ledger."""
+    weights = basket['weights']
+    model = fees or (offer or {}).get('fee_terms')
+    quotes = {**books, **(offer or {}).get('legs', {})}
+    for case in cases:
+        case['attribution'] = trading_comparison.contributions(case, weights)
+        # A priced economic alternative is useful even if its order cannot yet be verified.
+        limits = {}
+        for asset in weights:
+            leg = quotes.get(asset, {}).get('offer', {})
+            fee = (model or {}).get('legs', {}).get(asset, {})
+            gaps = []
+            if not leg:
+                gaps.append('BOOK')
+            elif not case['fills'][asset]['covered']:
+                gaps.append('DEPTH_OR_LOT')
+            if leg and not leg.get('filters', {}).get('LOT_SIZE'):
+                gaps.append('ORDER_RULES')
+            if leg.get('currency') == 'USD' and not leg.get('session_verified'):
+                gaps.append('SESSION')
+            if fee.get('scope') not in ('MAIN', 'PUBLISHED_CEILING'):
+                gaps.append('FEE')
+            if gaps:
+                limits[asset] = gaps
+        case['execution_gaps'] = limits
+    trading_comparison.compare_paths(cases, request.get('paths', []))
+    research = request.get('research')
+    if research is None:
+        return
+    if (not cases or not isinstance(research, dict) or research.keys() - {'discounted_assets', 'new_weights', 'basis'}
+            or not (research.get('discounted_assets') or research.get('new_weights'))):
+        raise ValueError('compare research allocations against a measured policy size')
+    basis = decisions._text(research.get('basis'), 'relative value and existing exposure behind the research choice')
+    keep = research.get('discounted_assets')
+    if keep is not None and (not isinstance(keep, list) or not keep or not all(isinstance(a, str) for a in keep)
+                             or len(keep) != len(set(keep)) or not set(keep) < weights.keys()):
+        raise ValueError('identify the discounted subset of this basket once per asset')
+    proposed = research.get('new_weights')
+    if proposed is not None:
+        if not isinstance(proposed, dict) or not proposed or not proposed.keys() <= weights.keys():
+            raise ValueError('research weights apply to current basket members only')
+        proposed = {a: amount_text(percent(w)) for a, w in proposed.items()}
+        if sum(Decimal(w) for w in proposed.values()) != 100 or all(
+                Decimal(proposed.get(a, '0')) == Decimal(w) for a, w in weights.items()):
+            raise ValueError('compare a distinct allocation of 100 percent of new money')
+    for case in cases:
+        trial = case['research_only'] = {'basis': basis}
+        if keep:
+            trial['discounted'] = trading_comparison.leave_cash(case, keep)
+        if not proposed:
+            continue
+        trial['reweighted'] = alternative = {'weights': proposed, 'status': 'UNPRICED'}
+        if not model or not proposed.keys() <= quotes.keys():
+            continue
+        # Re-quote every proposed order including lot sizes, minimum fees, FX and depth.
+        try:
+            candidate, = size_cases(funds, {**basket, 'weights': proposed}, terms, cash, at,
+                                    [{'pct': case['pct'], 'cost_basis': case['cost_basis']}],
+                                    books={a: quotes[a] for a in proposed}, decision_case=case['decision_case'],
+                                    fees={**model, 'legs': {a: model['legs'][a] for a in proposed}}, recovery=True)
+        except Conflict as exc:
+            alternative['gap'] = str(exc)
+            continue
+        if not trading_comparison.same_horizon(case, candidate):
+            alternative['gap'] = 'No common valuation checkpoint'
+            continue
+        alternative.update(attribution=trading_comparison.contributions(candidate, proposed),
+                           outcomes=candidate['outcomes'], fills=candidate['fills'], charges=candidate['charges'],
+                           depth_covers_size=candidate['depth_covers_size'], valuation_gaps=candidate['valuation_gaps'])
+        if candidate['depth_covers_size'] and candidate['outcomes']:
+            alternative['status'] = 'SCENARIO'
+
+
 def preview(db, policy, selected, market, previous, at, request, run_ref):
     prior = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
     funds = policy.get('planning_funds', {})
@@ -154,8 +228,11 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
               'baskets': {key: {**basket, 'valuation_gaps': value_gaps(topup.basket_valuations(selected, basket), basket)}
                           for key, basket in baskets.items()}}
     if recovery:
-        result.update(opportunity_basis='DISCOUNT_RECOVERY', previous_groups=prior.get('groups', {}))
-    if not request.keys() <= {'basket', 'sizes', 'pct', 'basket_comparison', 'books', 'fees', 'decision_case', 'settlements'}:
+        result.update(opportunity_basis='DISCOUNT_RECOVERY', previous_groups=prior.get('groups', {}),
+                      resolved_tests={k: trading_recovery.reviewed_wait(db, previous, g.get('recovery', {}), at)
+                                      for k, g in prior.get('groups', {}).items()})
+    fields = {'basket', 'sizes', 'pct', 'basket_comparison', 'books', 'fees', 'decision_case', 'settlements'}
+    if not request.keys() <= (fields | {'research', 'paths'} if recovery else fields):
         raise ValueError('use basket and percentage sizes under the proportional policy')
     if not request.get('basket'):
         if request.keys() - {'settlements'}:
@@ -180,6 +257,10 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
                                    execution_basis={'market': market, 'run': run_ref})
     cases = size_cases(funds, basket, terms, cash, at, request.get('sizes', []), offer=offer, offered_pct=offered_pct,
                        books=books, decision_case=request.get('decision_case'), fees=fees, recovery=recovery)
+    if recovery:
+        if offer and fees and offer.get('fee_terms') != fees:
+            raise Conflict('use the same fees for preview and adoption')
+        compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer)
     if offered_pct and not any(Decimal(c['pct']) == offered_pct for c in cases):
         raise ValueError('include the quoted percentage in the size comparison')
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
@@ -378,7 +459,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         if recovery:
             result['recovery'] = trading_recovery.assessment(
                 db, {**(row.get('recovery') or {}), 'basket': group}, terms, judgement['conditions'],
-                prior.get('groups', {}).get(group), at, action)
+                prior.get('groups', {}).get(group), at, action, previous)
         if action == 'UNRESOLVED':
             result['gap'] = decisions._text(row.get('gap'), 'missing evidence that could change this group')
         if row.get('watch'):
@@ -444,6 +525,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         if offer and not any(Decimal(c['pct']) == offer_pct for c in cases):
             raise ValueError('include the amount covered by the executable offers in the size comparison')
         if recovery:
+            compare_entries(row, cases, funds, basket, terms, cash, at, books, fees, offer)
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, base, at)
         else:
             opposed = any(min(Decimal(v) for v in r['advantage'].values()) < 0 < max(Decimal(v) for v in r['advantage'].values())
@@ -514,6 +596,8 @@ def actions(plan):
             selected['opportunity_basis'] = 'DISCOUNT_RECOVERY'
             selected['stance'] = row['recovery']['stance']
             selected['change_ref'] = row['recovery'].get('change_ref')
+            if row['recovery'].get('conditional'):
+                selected['conditional_pct'] = row['recovery']['conditional']['pct']
         result[key] = selected
     return result
 
@@ -537,7 +621,14 @@ def retained_text(plan):
 
 def scenario_text(group):
     if group.get('recovery'):
-        return ''
+        conditional = group['recovery'].get('conditional')
+        if conditional:
+            return f"若补齐执行依据，优先复核 {conditional['amount']} {group['currency']} 的参与方案。"
+        comparison = group['recovery'].get('comparison')
+        if not comparison or not comparison.get('report_tradeoff'):
+            return ''
+        return '与' + ('暂留资金' if comparison['alternative_amount'] == '0' else
+                       f"另投 {comparison['alternative_amount']} {group['currency']}") + '相比，' + comparison['tradeoff']
     cases = group.get('cases') or []
     if not cases:
         return ''
@@ -565,11 +656,13 @@ def summary(choice):
     plan = choice['topup']
     group_actions = actions(plan)
     lines = []
-    if 'recommended_total' in plan:
+    if all(r['decision'] == 'UNRESOLVED' for r in plan['groups'].values()):
+        lines.append('本轮额外补仓金额待核。')
+    elif 'recommended_total' in plan:
         pending = [group_actions[k]['label'] for k, r in plan['groups'].items() if r['decision'] == 'UNRESOLVED']
         lines.append('本轮建议额外补仓 ' + plan['recommended_total'] + ' U' +
                      ('，' + '、'.join(pending) + '的金额待核。' if pending else '。'))
     for key, row in plan['groups'].items():
-        lines.append(action_text(group_actions[key]) + '。' + (row.get('reason') or row['gap']) +
+        lines.append(action_text(group_actions[key]) + '。' + (row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']) +
                      scenario_text(row) + ' ' + row['reconsider_when'])
     return ' '.join([*lines, retained_text(plan) + '。' + plan['retention_reason']])

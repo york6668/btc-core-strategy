@@ -188,7 +188,12 @@ PERSONAL_RESULT = {
                    'Bind condition_ids to this personal result. BUY includes opportunity_id,tranche_id,size_reason,pct and executable basket_comparison with fees. '
                    'VALUE can be first assessed now. CONFIRMATION needs the registered watch and its later observation. A subsequent tranche gives changed increment_basis:{source,quote} and refreshed quotes. '
                    'Review material changes with trading.review, judgement_change.source=basket/<basket_id> or the public valuation, then attach recovery.review_ref. '
-                   'Read outcomes, return_ranges_pct and combined exposure. Judge current participation versus waiting for price and waiting for evidence. '
+                   'For measured BUY and WAIT include recovery.alternative_pct (0 for retaining cash or a different measured pct), tradeoff and staged. '
+                   'Funded WAIT_PRICE or WAIT_EVIDENCE needs a measured size. With missing values, WAIT needs exclusion_basis and recovery.gap_effect. '
+                   'When only execution_gaps prevent a valued entry, UNRESOLVED can cite basis and recovery.conditional_pct without reserving cash. '
+                   'For resolved_tests give recovery.reassessment, and for continued waiting a new basis and remaining_risk. '
+                   'Optional group paths and research:{discounted_assets?,new_weights?,basis} work in preview and adoption only as counterfactuals. '
+                   'Read attribution, entry_paths, research_only, outcomes, return_ranges_pct and combined exposure. Judge current participation versus waiting for price and waiting for evidence. '
                    'Choose meaningful candidate sizes. Cash yields are outside this mandate’s entry and size ranking. Unknown decisive value or funding is UNRESOLVED. '
                    'Use sizes:[{pct,cost_pct?,cost_basis,horizon_days?}], books, fees and watch:{id,entry,cancel_when,valid_through}. Under earlier policies compare cash_routes, net_returns_pct, fills and marginal size. When scenarios disagree give decision_case and scenario_basis:{source,quote}. MARKET_CONDITION binds the adopted product condition_id, criterion and origin; observe its review_ref. '
                    'For each proportional basket quote, give holding_value and risk_case.value in the frozen estimate currency. The bound dated FX marks translate those values to the executable quote currency. '
@@ -200,7 +205,10 @@ PERSONAL_RESULT = {
                    'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
                    'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
                    'For trading.hedge_advice cite only the current main_spot snapshot and frozen market. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
-                   'direction_comparison {INCREASE,KEEP,REDUCE}, and unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when}. '
+                   'direction_comparison by feasible action (flat KEEP/INCREASE, held also REDUCE/EXIT, unknown omit EXIT), '
+                   'and unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when,protection}. '
+                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until?,gap?}. For the same window compare CONTINUATION below the low '
+                   'and REBOUND or explain missing estimates in gap. Use role, spot_change and spot_sale_cost on these scenarios. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
                    'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage} per BTC; unknown costs are null. '
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',
@@ -225,7 +233,7 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
-                  'topup_comparison': obj({'basket': TEXT, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
+                  'topup_comparison': obj({'basket': TEXT, 'research': OBJECT, 'paths': OBJECTS, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
                                            'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
                                            'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
@@ -284,7 +292,10 @@ TRADING_FIELDS = {
                 'impact': {'type': 'string', 'enum': ['KEEP', 'REVISE'],
                            'description': 'KEEP records an observation or confirmation. REVISE changes an investment claim on the target.'},
                 'judgement_change': obj({'source': TEXT, 'after': TEXT}, ['source', 'after']),
-                'next_review_at': TIME, 'notification': OBJECT, 'benchmark_comparison': OBJECT},
+                'next_review_at': TIME, 'notification': OBJECT,
+                'benchmark_comparison': {**OBJECT, 'description': 'Monthly benchmark or kind TOPUP, HEDGE or SPOT. '
+                     'Use original start_at, end_at, basis and later evidence. Preserve the original assessment horizon. '
+                     'See decision-design for price, cost and counterfactual return fields.'}},
                ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
     'research': ({'scope': SCOPE, 'subject': TEXT, 'question': TEXT, 'evidence': OBJECTS,
                   'expected_version': VERSION, 'outcome': OBJECT},
