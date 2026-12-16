@@ -21,12 +21,14 @@ def held_exposure(holding):
         Decimal(row.get('quantity') or '0') > 0 for row in holding.get('current_components', {}).values())
 
 
-def holding_scenarios(view, selected):
+def holding_scenarios(view, selected, at):
+    from .trading_entry import expired_value
     from .trading_topup import held_group_change
     positions = view.get('risk_account', {}).get('cost_account', {}).get('positions', {})
     estimates = {valuation['holding_estimate']['asset']: valuation['holding_estimate']
                  for source, valuation in selected.items()
-                 if source.startswith('valuation/') and valuation.get('holding_estimate')}
+                 if source.startswith('valuation/') and valuation.get('holding_estimate')
+                 and not expired_value(valuation['holding_estimate'], at)}
     result = {}
     for asset, holding in view.get('holdings', {}).items():
         if asset in trading_accounts.STABLECOINS or not held_exposure(holding):
@@ -44,7 +46,7 @@ def holding_scenarios(view, selected):
     return result
 
 
-def holding_discipline(raw, view, selected, scope=None):
+def holding_discipline(raw, view, selected, scope=None, *, at):
     if not isinstance(raw, dict) or raw.get('decision') not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
         raise ValueError('assess the existing spot holdings separately using spot_discipline.decision and reason')
     decision = raw['decision']
@@ -57,6 +59,9 @@ def holding_discipline(raw, view, selected, scope=None):
                 and (h.get('last_web_value_usd') is None or Decimal(h['last_web_value_usd']) > 0)}
     reviewed, unresolved = set(), set()
     normalized = {}
+    impaired = {asset for key, v in selected.items() if key.startswith('valuation/')
+                and (v.get('holding_case') or {}).get('state') == 'IMPAIRED'
+                for asset in v.get('assets', ())}
     for name, review in reviews.items():
         if not isinstance(review, dict) or not isinstance(review.get('assets'), list):
             raise ValueError('each holding assessment identifies its actual assets')
@@ -70,6 +75,11 @@ def holding_discipline(raw, view, selected, scope=None):
         fields = {k: decisions._text(review.get(k), 'holding assessment ' + k)
                   for k in ('reason', 'countercase', 'alternative', 'tradeoff', 'reconsider_when', 'limitations')}
         valuation = selected.get(review.get('source'), {})
+        if impaired.intersection(assets):
+            if not review.get('report_impact'):
+                raise ValueError('explain how impaired value changes the case for retaining or reducing the existing exposure')
+            if action != 'UNRESOLVED' and (valuation.get('holding_case') or {}).get('state') != 'IMPAIRED':
+                raise Conflict('assess the impaired position using the actual impairment evidence')
         source = {}
         if action != 'UNRESOLVED':
             peers = set(valuation.get('assets', ()))
@@ -90,7 +100,7 @@ def holding_discipline(raw, view, selected, scope=None):
     if reviewed != required:
         raise Conflict('holding comparison omits exposures: ' + ', '.join(sorted(required - reviewed)))
     result.update(assessments=normalized, unresolved_assets=sorted(unresolved),
-                  forward_scenarios=holding_scenarios(view, selected))
+                  forward_scenarios=holding_scenarios(view, selected, at))
     cuts = raw.get('reductions', {})
     if not isinstance(cuts, dict) or (decision == 'REDUCE') != bool(cuts):
         raise ValueError('give original-asset quantities only for a spot reduction')

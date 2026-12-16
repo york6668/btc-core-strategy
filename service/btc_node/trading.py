@@ -18,7 +18,8 @@ from .entities import Entities
 MARKET = 'allocation'
 SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
-                   'trading_report.py', 'trading_report_inputs.py', 'trading_public_report.py', 'trading_risk_seed.py',
+                   'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
+                   'trading_public_report.py', 'trading_risk_seed.py',
                    'market_events.py', 'trading_forecasts.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_archive', 'trading.research_result', 'trading.preview_report'}
@@ -472,13 +473,14 @@ def reconcile_monthly_cash(funds, commitments):
 
 def run_policies(db, run, release, *, account_ref=None):
     research_cutoff = material(db, run)['public_known_at']
-    scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref)
+    scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref, opened_at=research_cutoff)
     # The mandate is applied after independent research; capture can occur in that personal phase.
     status['policy_version'].update(research_cutoff=research_cutoff, policy_cutoff=run['known_at'])
     return scope, status
 
 
-def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None, effective_date=None):
+def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None, effective_date=None,
+             opened_at=None):
     cutoff = policy_cutoff or at
     scope, status = trading_policy.inputs(db, release, at=cutoff, plan_date=plan_date, effective_date=effective_date)
     status['policy_version'] = trading_policy.version(scope, status)
@@ -548,7 +550,7 @@ def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_c
         for subject, policy in scope.items():
             if policy['kind'] in ('TOPUP', 'MONTHLY'):
                 policy['planning_funds'] = funds
-            view = trading_accounts.member_view(payload, account_ref, subject, policy)
+            view = trading_accounts.member_view(payload, account_ref, subject, policy, opened_at=opened_at, at=at)
             if view:
                 policy['account_view'] = view
                 observation = view.get('position_observation')
@@ -626,7 +628,8 @@ def portfolio_holdings(db, account_ref):
     return view
 
 
-def holding_risk_basis(view, inputs):
+def holding_risk_basis(view, inputs, at):
+    from .trading_entry import expired_value
     held = {a for a, h in view.get('holdings', {}).items()
             if h.get('status') == 'NONZERO' or trading_portfolio.held_exposure(h)}
     for members in trading_accounts.COMMON_EXPOSURES.values():
@@ -636,6 +639,8 @@ def holding_risk_basis(view, inputs):
     for name, value in inputs.items():
         if name.startswith('valuation/') and held.intersection(value.get('assets', ())):
             risks[name] = {k: value.get(k) for k in ('holding_case', 'holding_estimate', 'assessment')}
+            if expired_value(value.get('holding_estimate') or {}, at):
+                risks[name]['expired'] = True
             if value.get('thesis_refs'):
                 risks[name]['thesis_refs'] = value['thesis_refs']
     return fingerprint(encode(risks))
@@ -676,10 +681,10 @@ def personal_context(db, run, release):
                for s, r in records.items()}
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref)
-    holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs)
+    holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
     if (active and (discipline.get('basis') != holding_view.get('basis') or
-                    discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs)) or
+                    discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs, run['known_at'])) or
             any(r and visible[s] != r for s, r in records.items()) or
             active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r},
                                                  scenarios=trading_portfolio.scenario_effects(active['payload']))):
@@ -741,21 +746,27 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     payload = record['payload']
     result = payload['result']
     if not frozen_display and payload['subject'] == trading_policy.POSITION_SUBJECT:
-        if 'conditional_actions' in result or (result['decision'] == 'NO_POSITION' and (view or {}).get('status') != 'ABSENT'):
+        unknown = (view or {}).get('status', 'UNKNOWN') == 'UNKNOWN'
+        if (result['decision'] == 'NO_POSITION' or result['decision'] != 'UNRESOLVED'
+                and bool(result.get('conditional_actions')) != unknown):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_current_price_direction': True}
-        if result['decision'] not in {'NO_POSITION', 'UNRESOLVED'} and 'current_price' not in (result.get('unit_assessment') or {}):
+        unit = result.get('unit_assessment') or {}
+        if (result['decision'] != 'UNRESOLVED' and ('research_price' not in unit
+                or record['source_ref'] != run['ref'] or not unit.get('protection', {}).get('until')
+                or millis(unit['protection']['until']) <= millis(run['known_at']))):
             return {**state, 'status': 'NEEDS_REVIEW', 'unit_contract_assessment_required': True}
         if result['decision'] in decisions.SHORT_DIRECTIONS | {'EXIT'} and 'protection' not in result['unit_assessment']:
             return {**state, 'status': 'NEEDS_REVIEW', 'compare_remaining_protection': True}
-    if not frozen_display and result.get('material_risk') and result['decision'] != 'UNRESOLVED':
+    if (not frozen_display and (result.get('material_risk') or result.get('risk_acceptance'))
+            and result['decision'] != 'UNRESOLVED'):
         required = {'runner_up_amount', 'comparison_at_price'}
-        if not result.get('account_constraint'):
+        if not result.get('account_constraint') and not (result.get('comparison_at_price') or {}).get('gap'):
             required.add('price_basis')
         if not required <= result.keys():
             return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
-        if 'holding_period' not in (result['comparison_at_price'] or {}):
+        if not {'holding_period', 'paths'} <= (result['comparison_at_price'] or {}).keys():
             return {**state, 'status': 'NEEDS_REVIEW', 'review_investment_holding_period': True}
-        if 'ranking_basis' not in result['comparison_at_price']:
+        if 'ranking_basis' not in result['comparison_at_price'] and not result['comparison_at_price'].get('gap'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_basis_for_selected_amount': True}
         if result['decision'] == 'SKIP' and not result.get('month_close_reason'):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
@@ -763,7 +774,10 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if not frozen_display and payload['policy'].get('opportunity_basis') == 'DISCOUNT_RECOVERY':
         for group in topup_plan.get('groups', {}).values():
             recovery = group.get('recovery', {})
-            if (group.get('decision') in ('BUY', 'WAIT') and 'comparison' not in recovery
+            if 'assessment' not in recovery:
+                return {**state, 'status': 'NEEDS_REVIEW', 'distinguish_missing_value_from_waiting': True}
+            if (group.get('decision') in ('BUY', 'WAIT') and recovery['assessment'] != 'IMPAIRED'
+                    and 'comparison' not in recovery
                     and (group.get('cases') or (recovery.get('stance') in ('WAIT_PRICE', 'WAIT_EVIDENCE')
                          and Decimal(topup_plan.get('cash', {}).get('base') or '0') > 0))):
                 return {**state, 'status': 'NEEDS_REVIEW', 'compare_entry_choices': True}
@@ -775,6 +789,13 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if not frozen_display and any(w and millis(w['valid_through']) <= millis(run['known_at']) for w in watches):
         return {**state, 'status': 'NEEDS_REVIEW', 'expired_basket_entry': True}
     before = payload['market_inputs']
+    if not frozen_display and policy['kind'] in ('TOPUP', 'MONTHLY', 'OPPORTUNITY'):
+        expired = sorted(name for name, v in before.items() if name.startswith('valuation/') and any(
+            record['known_ms'] < millis(t) <= millis(run['known_at'])
+            for k in ('holding_estimate', 'holding_bounds') for field in ('valid_until', 'checkpoint')
+            if (t := (v.get(k) or {}).get(field))))
+        if expired:
+            return {**state, 'status': 'NEEDS_REVIEW', 'expired_holding_values': expired}
     live_conditions = any(key.startswith('valuation/') and value.get('conditions') for key, value in before.items())
     spot = policy['kind'] in {'MONTHLY', 'OPPORTUNITY'}
     choice = payload['result']['decision']
@@ -797,7 +818,7 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
             # A different economic case needs a fresh choice, even at the same quote.
             return {**state, 'status': 'NEEDS_REVIEW', 'changed_valuation_theses': sorted(changed),
                     **({'reprice_hedge': True} if subject == trading_policy.POSITION_SUBJECT else {})}
-    if not frozen_display and subject == trading_policy.POSITION_SUBJECT and choice in decisions.SHORT_DIRECTIONS:
+    if not frozen_display and subject == trading_policy.POSITION_SUBJECT and choice in decisions.SHORT_DIRECTIONS | {'EXIT'}:
         unit = result['unit_assessment']
         anchors = {unit[field]['source'] for field in ('basis', 'cycle_basis')}
         if any(selected[source] != before[source] for source in anchors):
@@ -837,7 +858,9 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if (not frozen_display and policy['kind'] == 'MONTHLY' and rate and 'rate_expectation' not in before
             and set(policy.get('inputs', {}).get('weights', ())).intersection(rate['assets'])):
         return {**state, 'status': 'NEEDS_REVIEW', 'new_market_input': 'rate_expectation'}
-    if not frozen_display and result.get('material_risk') and not result.get('account_constraint') and result['decision'] != 'UNRESOLVED':
+    if (not frozen_display and (result.get('material_risk') or result.get('risk_acceptance'))
+            and not result.get('account_constraint') and result['decision'] != 'UNRESOLVED'
+            and (result.get('price_basis') or not (result.get('comparison_at_price') or {}).get('gap'))):
         try:
             decisions.monthly_price_bases(selected, payload['result'])
         except ValueError as error:
@@ -918,9 +941,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     holdings = portfolio_holdings(db, account_ref)
     if holdings.get('risk_account'):
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
-    discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope)
+    discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope, at=run['known_at'])
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
-                                  'risk_basis': holding_risk_basis(holdings, market_inputs)}
+                                  'risk_basis': holding_risk_basis(holdings, market_inputs, run['known_at'])}
     for subject, ref in reuse.items():
         record = trading_decisions.current_decision(db, subject)
         if not record or reference(record) != ref or former.get(subject) != ref:
@@ -1097,12 +1120,13 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
     record = decisions._bound_record(Entities(db), target)
     if record['scope'] == 'PERSONAL':
         frozen_market(db, run)
-        if not decisions.assessment_gap(record['payload']):
+        if outcome != 'MEASURED' and not decisions.assessment_gap(record['payload']):
             decisions.require_economic_reason(explanation, measured=bool(record['payload'].get('account_basis')))
     if notification is not None:
         change = notification.get('change') if isinstance(notification, dict) else None
         if (record['scope'] != 'PERSONAL' or decisions.assessment_gap(record['payload'])
-                or outcome == 'UNKNOWN' or not isinstance(change, dict) or change.get('impact') not in {'PLAN', 'RISK', 'VALUE'}):
+                or outcome in ('UNKNOWN', 'MEASURED') or not isinstance(change, dict)
+                or change.get('impact') not in {'PLAN', 'RISK', 'VALUE'}):
             raise ValueError('notify a verified economic change on a current policy recommendation')
     checked = decisions.record_review(db, target=target, condition_id=condition_id, outcome=outcome,
                                      explanation=explanation, evidence=public_evidence(db, evidence, required=outcome != 'UNKNOWN'),
@@ -1177,33 +1201,47 @@ def invoke(db, method, params):
         db.metadata(material_key(run['ref']), {**snapshot, 'thesis_recap_at': run['known_at']}, write=True)
         return result
     if action == 'book_quote':
-        from .binance_prices import spot_book, equity_book
+        from .binance_prices import spot_book, equity_book, perpetual_book
+        from .trading_hedge import book
         bound = material(db, run).get('market_binding')
         pair = params['symbol']
+        perpetual = pair == 'BTCUSDT-PERP'
+        if 'comparison' in params:
+            if not perpetual or not bound or params.keys() != {'symbol', 'comparison'}:
+                raise Conflict('request the historical BTCUSDT-PERP comparison separately in the personal phase')
+            from .trading_outcomes import hedge_history
+            frozen_market(db, run)
+            return hedge_history(db, run, params['comparison'])
+        if perpetual and (not bound or params.keys() - {'symbol'}):
+            raise Conflict('use BTCUSDT-PERP alone after freezing the BTC market')
         equity = params.get('currency') == 'USD'
         execution_basis = None
         if bound:
             # An execution quote may be refreshed without rewriting the independent value judgement.
             valuations = frozen_market(db, run)['payload']['result']['valuations']
             assets = {asset for name, value in valuations.items() for asset in value.get('assets', [name])}
-            if equity:
+            if perpetual:
+                covered = 'BTC' in assets
+            elif equity:
                 covered = pair in assets
             else:
                 covered = pair in ('USDCUSDT', 'USDTUSDC') or any(pair == asset + unit for asset in assets for unit in ('USDC', 'USDT'))
             if not covered:
                 raise Conflict('refresh only a product assessed in this frozen market')
             execution_basis = {'market': bound, 'run': run['ref']}
-        content, receipt = equity_book(pair) if equity else spot_book(pair, params.get('levels', 20))
+        content, receipt = (perpetual_book() if perpetual else equity_book(pair) if equity
+                            else spot_book(pair, params.get('levels', 20)))
+        contract = book(content, receipt) if perpetual else None
         end = receipt['received_at']
         evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',
-                                     url=receipt['url'], observed_at=receipt['requested_at'], retrieved_at=end,
+                                     url=receipt['url'], observed_at=contract['observed_at'] if contract else receipt['requested_at'], retrieved_at=end,
                                      content=content)
         key = 'trading.public.' + evidence['digest']
         meta = {**db.metadata(key), 'direct_book_receipt': receipt}
         if execution_basis:
             meta['execution_basis'] = execution_basis
         db.metadata(key, meta, write=True)
-        return {'source':evidence,'quote':content,'receipt':receipt}
+        return {'source': evidence, 'quote': content, 'receipt': receipt, **({'contract': contract} if contract else {})}
     if action == 'source':
         material(db, run)
         digest = params['digest'].removeprefix('sha256:')
@@ -1227,6 +1265,12 @@ def invoke(db, method, params):
             raise ValueError('the independent research has no confirmed result yet')
         return {**outcome, 'body': db.blobs.get(outcome['artifact_digest']).decode()}
     if action == 'personal':
+        if 'performance' in params:
+            if len(params) != 1:
+                raise ValueError('read the outcome summary on its own')
+            from . import trading_outcomes
+            frozen_market(db, run)
+            return trading_outcomes.performance(db, run['known_at'], **params['performance'])
         if 'topup_comparison' in params:
             if len(params) != 1:
                 raise ValueError('request the basket comparison on its own')
@@ -1340,8 +1384,10 @@ def checked_change(db, target, base, record, change, condition_review=None):
                         raise Conflict('this valuation review was already covered by the displayed portfolio')
                 continuation = review['reason']
         result = record['payload']['result']
-        active = result.get('conditional_actions', {}).get('PRESENT', result)
+        active = trading_decisions.position_choice(result)
         sources = [active.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'amount_basis')]
+        sources.append(result.get('reason', ''))
+        sources.extend(branch['reason'] for branch in result.get('conditional_actions', {}).values() if 'reason' in branch)
         sources.extend(result.get('direction_comparison', {}).values())
         if result.get('size_review') or (result.get('topup') or {}).get('groups'):
             sources.append(trading_decisions.allocation_decision_text(record['payload']))
@@ -1399,6 +1445,14 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                                         binance_ledger.position_effect(prior['payload']['policy']) !=
                                         binance_ledger.position_effect(record['payload']['policy']))
                     compared = ('decision', 'amount', 'currency', 'conditional_actions')
+                    if subject == trading_policy.POSITION_SUBJECT:
+                        from .trading_hedge import sensitivities
+                        compared += ('cover_timing', 'value_zone')
+                        old_unit = prior['payload']['result'].get('unit_assessment') or {}
+                        new_unit = record['payload']['result'].get('unit_assessment') or {}
+                        position_changed |= (bool(old_unit.get('quote_gap')) != bool(new_unit.get('quote_gap'))
+                                             or sensitivities(old_unit.get('scenarios', [])) !=
+                                             sensitivities(new_unit.get('scenarios', [])))
                     if record['payload']['policy']['kind'] == 'TOPUP':
                         compared = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
                     if not position_changed and all(before.get(k) == after.get(k) for k in compared):
@@ -2151,14 +2205,18 @@ def feedback(db, run, release, action, params):
             if seed_sources:
                 trading_risk_seed.check_sources(db, run, release, seed_sources)
         else:
-            market, *_ = validate_report_decisions(db, run, release, existing['decisions'], complete=existing['complete'],
-                                                   whole_layout='document' in existing, frozen_display=True)
+            market, records, *_ = validate_report_decisions(db, run, release, existing['decisions'], complete=existing['complete'],
+                                                           whole_layout='document' in existing, frozen_display=True)
             document = existing.get('document', {})
             if document.get('public_copy_id'):
                 base = delivery.report_base(db, target, stored=not document.get('used_displayed_base'))
                 staged = trading_public_report.for_report(db, run, target, market, base)
                 if staged['copy_id'] != document['public_copy_id']:
                     raise Conflict('the public wording changed after review; recompose before first dispatch')
+            position = records.get(trading_policy.POSITION_SUBJECT)
+            if position:
+                from .trading_hedge import dispatch_check
+                params = {**params, 'hedge_check': dispatch_check(position)}
         return delivery.begin(db, destination=target, run_ref=run['ref'], **params)
     raise ValueError('unsupported trading operation')
 
@@ -2201,7 +2259,7 @@ def _require_current_feedback_review(db, run, release, market):
         holdings = portfolio_holdings(db, trading_accounts.run_reference(db, run))
         discipline = saved.get('spot_discipline', {})
         inputs = decisions.market_inputs(db, market, at=run['known_at'])
-        if discipline.get('basis') != holdings.get('basis') or discipline.get('risk_basis') != holding_risk_basis(holdings, inputs):
+        if discipline.get('basis') != holdings.get('basis') or discipline.get('risk_basis') != holding_risk_basis(holdings, inputs, run['known_at']):
             raise Conflict('review the actual holdings and their current holding risk before choosing silence')
     if trading_policy.POSITION_SUBJECT in saved.get('decisions', {}):
         raise Conflict('adopt the allocation portfolio independently of the hedge advisory')

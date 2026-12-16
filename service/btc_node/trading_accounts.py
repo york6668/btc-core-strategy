@@ -529,7 +529,32 @@ def planning_funds(payload, baskets, schedule=None):
                                                 Decimal(0))) for s, b in baskets.items()}}
 
 
-def member_view(payload, ref, subject, policy):
+def position_evidence(web, opened_at, at):
+    """The reconciled main-wallet snapshot and any gap-free extension have their own clock."""
+    observation = web.get('short') or {}
+    last = observation.get('last_verified') if observation.get('status') == 'UNKNOWN' else observation
+    historical = {'last_verified_position': last} if last and last.get('source') == 'BINANCE_WEB' else {}
+    if not observation or observation.get('source') != 'BINANCE_WEB' or not observation.get('as_of'):
+        return historical
+    when = millis(observation['as_of'])
+    if not opened_at or not at or not millis(opened_at) <= when <= millis(at):
+        return {**historical, 'coverage': 'HISTORICAL_ONLY'}
+    if observation.get('status') not in ('PRESENT', 'ABSENT'):
+        return {**historical, 'coverage': 'INCOMPLETE'}
+    positions = web.get('positions') or {}
+    complete = positions.get('last_complete_at')
+    row = positions.get('rows', {}).get('BTCUSDT:SHORT') or {}
+    direct = (row.get('as_of') == observation['as_of'] if observation['status'] == 'PRESENT'
+              else not row and complete == observation['as_of'])
+    continuous = bool(complete and any(millis(a) <= millis(complete) <= when <= millis(b)
+                                       for a, b in web.get('trade_windows', ())))
+    if not direct and not continuous:
+        return {**historical, 'coverage': 'INCOMPLETE'}
+    return {'status': observation['status'], 'as_of': observation['as_of'], 'position_observation': observation,
+            'coverage': 'MAIN_WEB_AS_OF' if direct else 'MAIN_WEB_CONTINUOUS'}
+
+
+def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
     kind, fields, scopes = policy['kind'], policy['inputs'], payload['scopes']
     hedge = kind == 'POSITION' and subject == 'existing-position'
     item = scopes.get('main_spot', {})
@@ -612,11 +637,10 @@ def member_view(payload, ref, subject, policy):
         # Separate the observed spot exposure from the unobserved futures position.
         view.update(account='MAIN', wallet='USDⓈ-M', instrument='BTCUSDT',
                     status='UNKNOWN', coverage='MAIN_SPOT_ONLY')
-        observation = web.get('short')
-        if observation:
-            view.update(status=observation['status'], as_of=observation['as_of'],
-                        position_observation=observation, coverage='MAIN_WEB_AS_OF')
-        stable['position_observation'] = observation
+        view.update(position_evidence(web, opened_at, at))
+        stable['position_observation'] = view.get('position_observation')
+        stable['last_verified_position'] = view.get('last_verified_position')
+        stable['position_coverage'] = view['coverage']
     funds = policy.get('planning_funds')
     if funds is not None:
         view['planning_funds'] = funds

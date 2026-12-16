@@ -933,27 +933,42 @@ def _return_percent(value):
 
 
 def _basket_comparison(raw, policy, judgement):
+    from .trading_comparison import monthly_outcomes, monthly_paths
     if not isinstance(raw, dict):
         raise ValueError('supply the investment holding period, what would reverse the choice and any comparable cases')
     holding = _text(raw.get('holding_period'), 'holding_period for the investment purpose (next review belongs in conditions)')
     comparison = {'holding_period': holding,
                   'horizon': _text(raw.get('horizon', holding), 'common time horizon of the scenario returns'),
                   'switch_when': _text(raw.get('switch_when'), 'observable change that would reverse the choice')}
+    if raw.get('checkpoint'):
+        point = utc(raw['checkpoint'])
+        if point.astimezone(ZoneInfo(policy['calendar'])).date().isoformat() <= judgement['planned_date']:
+            raise ValueError('set the original return checkpoint after the scheduled contribution date')
+        comparison['checkpoint'] = point.isoformat()
+    elif not raw.get('gap'):
+        raise ValueError('set checkpoint after the planned date for the return test, or explain the evidence gap')
     cases = raw.get('cases', [])
     if not isinstance(cases, list):
         raise ValueError('cases must be a list of comparable scenarios')
     weights = policy['inputs']['weights']
-    extra = abs(Decimal(judgement['amount']) - Decimal(judgement['runner_up_amount']))
+    selected, runner = (_amount_text(Decimal(judgement[k])) for k in ('amount', 'runner_up_amount'))
+    paths = monthly_paths(weights, policy['budget'], judgement, raw.get('research_amounts'))
+    comparison['paths'] = paths
+    if 'research' in paths:
+        comparison['research_reason'] = _text(raw.get('research_reason'), 'why this changed mix merits research only')
+    if raw.get('gap'):
+        comparison['gap'] = _text(raw['gap'], 'missing comparison evidence and what would close it')
+    if len(cases) < 2 and not comparison.get('gap'):
+        raise ValueError('test the cost of waiting and the risk of investing or identify the missing comparison evidence in gap')
     for case in cases:
-        if not isinstance(case, dict) or not isinstance(case.get('returns_pct'), dict) or case['returns_pct'].keys() != weights.keys():
-            raise ValueError('each measured scenario needs total returns for the confirmed constituents, including assumed flat legs')
+        if not isinstance(case, dict):
+            raise ValueError('each measured scenario needs an assumption and comparable net returns')
         assumption = _text(case.get('assumption'), 'basis and assumptions of the scenario')
-        rates = {k: _return_percent(v) for k, v in case['returns_pct'].items()}
-        cash = _return_percent(case.get('cash_pct'))
-        basket = sum(Decimal(str(w)) * rates[k] for k, w in weights.items()) / 100
-        comparison.setdefault('cases', []).append({
-            'assumption': assumption, 'returns_pct': {k: _amount_text(v) for k, v in rates.items()},
-            'cash_pct': _amount_text(cash), 'more_invested_advantage': _amount_text(extra * (basket - cash) / 100)})
+        measured = monthly_outcomes(paths, selected, case)
+        difference = Decimal(measured['selected_minus'][runner]['net'])
+        advantage = difference if Decimal(selected) > Decimal(runner) else -difference
+        comparison.setdefault('cases', []).append(dict(measured, assumption=assumption,
+                                                        more_invested_advantage=_amount_text(advantage)))
     return comparison
 
 
@@ -975,7 +990,12 @@ def allocation_decision_text(payload):
 
 def monthly_decision_text(choice):
     if 'planned_date' in choice:
-        return choice['reason']
+        comparison = choice.get('comparison_at_price') or {}
+        research = comparison.get('paths', {}).get('research')
+        if not research:
+            return choice['reason']
+        amount = _amount_text(sum(Decimal(x) for x in research['assets'].values()))
+        return (choice['reason'] + ' 仅作对照，改配后合计 ' + amount + '，' + comparison['research_reason'])
     comparison = choice.get('comparison_at_price')
     if not comparison:
         return None
@@ -1126,7 +1146,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         raise Conflict('assess the contribution for the policy date ' + target)
     choice = judgement['decision']
     group = '／'.join(policy['inputs']['weights'])
-    budget, unit = policy['budget'], policy['currency']
+    budget, unit = _amount_text(Decimal(policy['budget'])), policy['currency']
     judgement.update(planned_date=target, month=target[:7])
     if utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() == target:
         judgement['assessed_on_policy_date'] = True
@@ -1155,7 +1175,8 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         return
     amount = _decimal(result.get('amount'), 'recommended contribution')
     if choice == 'CONTINUE' and amount == Decimal(budget):
-        if monthly_holding_risks(selected, policy):
+        risks = monthly_holding_risks(selected, policy)
+        if risks:
             acceptance = result.get('risk_acceptance')
             if not isinstance(acceptance, dict):
                 raise ValueError('explain why the dated basket can bear its material holding risk and what would change its amount')
@@ -1166,6 +1187,31 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         else:
             reason = _text(result.get('reason'), 'why the scheduled contribution remains appropriate')
         judgement.update(amount=budget, reason=f"{target} {group} 组按定投基准安排 {budget} {unit}。" + reason)
+        if risks or result.get('material_risk') or 'comparisons' in result or 'comparison_at_price' in result:
+            _monthly(result, judgement, Decimal(budget))
+            comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
+            if len(judgement['comparisons']) < 3 and not comparison.get('gap'):
+                raise ValueError('compare a defensible smaller tranche as well as waiting, or explain why it cannot be sized')
+            if result.get('price_basis') or not comparison.get('gap'):
+                primary, *supporting = monthly_price_bases(selected, result)
+                judgement['price_basis'] = primary
+                if supporting:
+                    judgement['supporting_price_bases'] = supporting
+            if result.get('material_risk'):
+                judgement['material_risk'] = _text(result['material_risk'], 'material holding risk accepted')
+            anchor = result['comparison_at_price'].get('ranking_basis')
+            if anchor:
+                comparison['ranking_basis'] = _ranking_basis(database, selected, anchor, run['known_at'])
+            elif judgement.get('case_basis'):
+                comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
+            elif judgement.get('price_basis'):
+                price = judgement['price_basis']
+                comparison['ranking_basis'] = {'source': price['valuation'], 'quote': price['quote']}
+            elif constraint:
+                comparison['ranking_basis'] = {'source': 'account', 'quote': constraint['reason']}
+            elif not comparison.get('gap'):
+                raise ValueError('identify the frozen premise used to accept the full policy amount')
+            judgement.update(comparison_at_price=comparison, report_selected_amount=True)
         return
     risk = _text(result.get('material_risk'), 'identify the material risk left uncompensated at the current price')
     judgement['material_risk'] = risk
@@ -1288,7 +1334,7 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
 
 def _valuation(database, name, terms, condition_ids, evidence, theses=None):
     allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'thesis_keys',
-               'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap'}
+               'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap', 'holding_bounds'}
     if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
         raise ValueError('identify the factual value comparison for this product, or explicitly record reference=null')
     basis = _text(terms.get('basis'), 'the independent value comparison that supports this price judgement')
@@ -1408,6 +1454,20 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
             item['holding_estimate']['ranges'] = estimate['ranges']
         if estimate.get('checkpoint'):
             item['holding_estimate']['checkpoint'] = utc(estimate['checkpoint']).isoformat()
+        if estimate.get('valid_until'):
+            item['holding_estimate']['valid_until'] = utc(estimate['valid_until']).isoformat()
+        if estimate.get('discount_ceiling') is not None:
+            ceiling = _decimal(estimate['discount_ceiling'], 'entry price compensating for valuation uncertainty')
+            if not 0 < ceiling < base or not estimate.get('valid_until'):
+                raise ValueError('supply an expiring, positive price below conservative holding value')
+            item['holding_estimate'].update(discount_ceiling=_amount_text(ceiling), discount_basis=_text(
+                estimate.get('discount_basis'), 'why the discount covers the remaining uncertainty'))
+        if estimate.get('risk_value') is not None:
+            residual = _decimal(estimate['risk_value'], 'remaining value conditional on the open risk')
+            if item['holding_case']['state'] != 'OPEN_RISK' or not adverse <= residual <= base:
+                raise ValueError('price an open risk explicitly inside the adverse-to-base range')
+            item['holding_estimate'].update(risk_value=_amount_text(residual), risk_basis=_text(
+                estimate.get('risk_basis'), 'economic basis for residual value, distinct from stress'))
         if 'delayed' in estimate:
             delayed = _decimal(estimate['delayed'], 'unit value if the recovery is delayed at the same checkpoint')
             item['holding_estimate'].update(delayed=_amount_text(delayed), delay_basis=_text(
@@ -1437,7 +1497,24 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
     if terms.get('holding_value_gap'):
         if item.get('holding_estimate'):
             raise ValueError('use the supported estimate or identify the missing economic input')
-        item['holding_value_gap']=_text(terms['holding_value_gap'],'which original economic evidence is missing for the horizon value')
+        item['holding_value_gap'] = _text(terms['holding_value_gap'], 'missing original evidence for the horizon value')
+    if terms.get('holding_bounds') is not None:
+        bounds = terms['holding_bounds']
+        if (not isinstance(bounds, dict) or not item.get('holding_value_gap')
+                or not (item.get('holding_case') or {}).get('observation') or bounds.get('asset') not in item['assets']
+                or not re.fullmatch('[A-Z][A-Z0-9]{1,9}', _text(bounds.get('currency'), 'bound currency'))):
+            raise ValueError('bind partial value bounds to the product, observation and unresolved economic input')
+        low, high = (_decimal(bounds.get(k), 'supported partial valuation bound') for k in ('low', 'high'))
+        days = bounds.get('horizon_days')
+        checkpoint = bounds.get('checkpoint')
+        if low > high or (not checkpoint and (type(days) is not int or days < 1)) or (checkpoint and days is not None):
+            raise ValueError('order the unit bounds and give one common calendar horizon or checkpoint')
+        item['holding_bounds'] = {'low': _amount_text(low), 'high': _amount_text(high), 'asset': bounds['asset'],
+                                  'currency': bounds['currency'], 'horizon_days': days,
+                                  'premise': _text(bounds.get('premise'), 'why the evidence limits both tails'),
+                                  'valid_until': utc(_text(bounds.get('valid_until'), 'expiry of the bounds')).isoformat()}
+        if checkpoint:
+            item['holding_bounds']['checkpoint'] = utc(checkpoint).isoformat()
     if 'price_implication' in terms:
         item['price_implication'] = _text(terms['price_implication'], 'what this price requires and what remains at risk')
     if 'nav_comparison' in terms:
@@ -1666,7 +1743,8 @@ def market_inputs(database, record, *, at, state=None):
                 checks[condition['id']] = (check, condition.get('review_ref'))
     for name, terms in valuations.items():
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
-                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap') if key in terms}
+                                             'value_zone', 'price_implication', 'nav_comparison', 'holding_case',
+                                             'holding_estimate', 'holding_value_gap', 'holding_bounds') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids']}
@@ -1680,7 +1758,8 @@ def market_inputs(database, record, *, at, state=None):
 
 def position_choice(result):
     """Direction and rationale for the contract under evaluation."""
-    return result.get('conditional_actions', {}).get('PRESENT', result)
+    held = result.get('conditional_actions', {}).get('PRESENT')
+    return {**result, **held} if held else result
 
 
 def _contract_basis(database, selected, citation, at, instrument):
@@ -1730,7 +1809,7 @@ def hedge_scenarios(current_price, scenarios):
     for scenario in scenarios:
         required = {'case', 'exit_price', 'funding', 'fees_slippage'}
         if (not isinstance(scenario, dict) or not required <= scenario.keys()
-                or scenario.keys() - required - {'role', 'spot_change', 'spot_sale_cost'}):
+                or scenario.keys() - required - {'role', 'spot_change', 'spot_sale_cost', 'hold_cost_difference'}):
             raise ValueError('identify the scenario, exit price, signed net funding and incremental costs per BTC')
         exit_price = _decimal(scenario['exit_price'], 'scenario exit price')
         funding = _decimal(scenario['funding'], 'signed funding', signed=True) if scenario['funding'] is not None else None
@@ -1743,6 +1822,9 @@ def hedge_scenarios(current_price, scenarios):
                        'funding': _amount_text(funding) if funding is not None else None,
                        'fees_slippage': _amount_text(costs) if costs is not None else None,
                        'gross_per_btc': _amount_text(gross), 'net_per_btc': _amount_text(net) if net is not None else None})
+        if scenario.get('hold_cost_difference') is not None:
+            result[-1]['hold_cost_difference'] = _amount_text(_decimal(
+                scenario['hold_cost_difference'], 'future cover costs less immediate cover costs', signed=True))
         if 'role' in scenario:
             result[-1]['role'] = _text(scenario['role'], 'same-window stress role')
             for key in ('spot_change', 'spot_sale_cost'):
@@ -1771,7 +1853,9 @@ def _flat_hedge_focus(result, judgement):
     return dict(focus)
 
 
-def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at):
+def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at,
+              market=None, run_ref=None):
+    from . import trading_hedge
     choice = judgement['decision']
     view = policy.get('account_view', {})
     original = subject == POSITION_SUBJECT
@@ -1781,10 +1865,13 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     main_contract = (view.get('account'), view.get('wallet'), view.get('instrument')) == ('MAIN', 'USDⓈ-M', 'BTCUSDT')
     absent = view.get('status') == 'ABSENT' and (not original or main_contract)
     observed = bool(confirmation and confirmation.get('source') == 'BINANCE_WEB' and view.get('status') in ('PRESENT', 'ABSENT'))
-    feasible = ({'KEEP', 'INCREASE'} if absent else SHORT_DIRECTIONS | {'EXIT'}) if observed else SHORT_DIRECTIONS
-    if ((choice == 'NO_POSITION' and not absent) or (absent and not observed and choice != 'NO_POSITION')
-            or result.get('conditional_actions') is not None):
-        raise ValueError('assess the contract from its current price and policy purpose')
+    feasible = {'KEEP', 'INCREASE'} if absent else SHORT_DIRECTIONS | {'EXIT'}
+    if original and (choice == 'NO_POSITION' or absent and not observed):
+        raise ValueError('compare opening and staying flat from direct, current main-wallet evidence')
+    if original and not observed and choice in feasible:
+        judgement['conditional_actions'] = trading_hedge.conditional_actions(result.get('conditional_actions'), choice)
+    elif result.get('conditional_actions') is not None:
+        raise ValueError('conditional branches are only for an unconfirmed main-account short')
     if original and not can_cover and (result.get('value_zone') is not None or result.get('cover_timing') is not None):
         raise ValueError('first cover terms require an adopted reduction and a short that may still be open')
     if original:
@@ -1793,7 +1880,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         if choice in feasible:
             assets = result.get('hedged_assets')
             if (not isinstance(assets, list) or not all(isinstance(a, str) for a in assets)
-                    or len(set(assets)) != len(assets) or (choice == 'INCREASE' or choice == 'KEEP' and not absent) and not assets
+                    or len(set(assets)) != len(assets) or (choice == 'INCREASE' or choice == 'KEEP' and not absent
+                       or judgement.get('conditional_actions', {}).get('ABSENT', {}).get('decision') == 'INCREASE') and not assets
                     or any(view['holdings'].get(a, {}).get('status') != 'NONZERO' for a in assets)):
                 raise ValueError('identify observed nonzero underlying assets in account_view.holdings, once per asset')
             accounts = view.get('accounts', {})
@@ -1824,7 +1912,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     if original and choice in feasible:
         unit = result.get('unit_assessment')
         if (not isinstance(unit, dict) or not {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
-                or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs', 'scenarios', 'protection'}):
+                or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs',
+                                  'scenarios', 'protection', 'decision_quote', 'quote_gap', 'switch_prices'}):
             raise ValueError('supply basis, current_price, horizon, cycle_basis, costs and reassess_when for the scoped hedge')
         contract = policy['inputs']['position']
         instrument = contract.get('instrument') or 'BTCUSDT'
@@ -1845,20 +1934,38 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             raise ValueError('use a cycle observation applicable to BTC')
         horizon = _text(unit['horizon'], 'how long or under what market conditions the observed spot exposure needs protection')
         trigger = _text(unit['reassess_when'], 'next observation that calls for reassessing protection')
-        judgement['unit_assessment'] = {'basis': basis, 'current_price': _amount_text(price),
+        measured = judgement['unit_assessment'] = {'basis': basis, 'research_price': _amount_text(price),
                                         'horizon': horizon,
                                         'cycle_basis': cycle, 'reassess_when': trigger,
                                         'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
+        if bool(unit.get('decision_quote')) == bool(unit.get('quote_gap')):
+            raise ValueError('supply decision_quote from this run’s BTCUSDT-PERP book or a concrete quote_gap')
+        if unit.get('decision_quote'):
+            quote = trading_hedge.decision_quote(database, unit['decision_quote'], market, run_ref, at)
+            measured['decision_quote'] = quote
+            price = Decimal(quote['bidPrice'])
+        else:
+            measured['quote_gap'] = _text(unit['quote_gap'], 'missing decision book and condition for acting')
+            if result.get('cover_timing') == 'NOW':
+                raise Conflict('do not use a research quote to recommend covering now')
+        measured['current_price'] = _amount_text(price)
+        switches = unit.get('switch_prices', [])
+        if not isinstance(switches, list) or any(_decimal(v, 'hedge switch price') <= 0 for v in switches):
+            raise ValueError('give positive prices that would reverse this decision')
+        measured['switch_prices'] = [_amount_text(Decimal(str(v))) for v in switches]
         if 'scenarios' in unit:
-            judgement['unit_assessment']['scenarios'] = hedge_scenarios(price, unit['scenarios'])
+            measured['scenarios'] = hedge_scenarios(price, unit['scenarios'])
         from .trading_comparison import protection
-        measured = judgement['unit_assessment']
         measured['protection'] = protection(unit.get('protection'), price, feasible, choice, measured.get('scenarios', []))
         until = unit['protection'].get('until')
-        if until is not None:
-            if _time(until, 'end of the original hedge comparison') <= millis(at):
-                raise ValueError('compare future hedge outcomes over a prospective window')
-            measured['protection']['until'] = until
+        if _time(until, 'end of the original hedge comparison') <= millis(at):
+            raise ValueError('compare future hedge outcomes over a prospective window')
+        measured['protection']['until'] = until
+        if 'decision_quote' in measured:
+            trading_hedge.hedge_effects(measured.get('scenarios', []), measured['decision_quote'])
+            if any(s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])
+                   for s in measured.get('scenarios', [])):
+                raise Conflict('price the rebound above the current ask')
         if can_cover:
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         judgement['reason'] = _text(result.get('reason'), 'why this hedge direction fits now and what would change it')
@@ -1871,6 +1978,9 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                               review_focus=SHORT_REVIEW)
         if confirmation:
             applied_policy.update(position_confirmation=confirmation, position_status=confirmation['status'])
+        if view.get('last_verified_position'):
+            applied_policy['last_verified_position'] = view['last_verified_position']
+        applied_policy['position_coverage'] = view.get('coverage', 'UNKNOWN')
     elif view:
         applied_policy.update(position_status=view['status'], position_account=view['account'])
     if entry:
@@ -1991,7 +2101,11 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         trading_topup.assess(database, policy, result, judgement, selected, binding(public),
                              current_decision(database, subject), run['known_at'], run_ref=run['ref'])
     if kind == 'POSITION':
-        _position(database, judgement, applied_policy, policy, result, subject=subject, market_inputs=selected, at=run['known_at'])
+        _position(database, judgement, applied_policy, policy, result, subject=subject, market_inputs=selected,
+                  at=run['known_at'], market=binding(public), run_ref=run['ref'])
+        source = judgement.get('unit_assessment', {}).get('decision_quote', {}).get('source')
+        if source and source not in evidence:
+            evidence = [*evidence, source]
         if subject != POSITION_SUBJECT and result.get('value_zone') is not None:
             held_action = judgement.get('conditional_actions', {}).get('PRESENT', judgement)
             if held_action['decision'] != 'REDUCE':
@@ -2209,14 +2323,17 @@ def _realized_comparison(record, observed, known):
     if (millis(start) < record['known_ms'] or not millis(start) < millis(end) <= known
             or start.astimezone(ZoneInfo(policy['calendar'])).date().isoformat() < result['planned_date']):
         raise ValueError('use comparable prices after the recommendation and scheduled date, within the known window')
-    returns = observed['returns_pct']
-    if not isinstance(returns, dict) or returns.keys() != policy['weights'].keys():
-        raise ValueError('include the observed total return of each basket constituent')
-    basket = sum(Decimal(w) * _return_percent(returns[k]) for k, w in policy['weights'].items()) / 100
-    cash = _return_percent(observed['cash_pct'])
-    excess = (Decimal(result['amount']) - Decimal(policy['budget'])) * (basket - cash) / 100
-    return {'start_at': observed['start_at'], 'end_at': observed['end_at'], 'returns_pct': returns,
-            'cash_pct': _amount_text(cash), 'currency': policy['currency'], 'hypothetical_excess': _amount_text(excess),
+    from .trading_comparison import monthly_outcomes, monthly_paths
+    paths = (result.get('comparison_at_price') or {}).get('paths')
+    if not paths:
+        paths = monthly_paths(policy['weights'], policy['budget'], result)
+    selected = _amount_text(Decimal(result['amount']))
+    measured = monthly_outcomes(paths, selected, observed)
+    baseline = _amount_text(Decimal(policy['budget']))
+    excess = measured['selected_minus'][baseline]['net'] if selected != baseline else '0'
+    return {**measured, 'kind': 'MONTHLY', 'target': binding(record), 'planned_date': result['planned_date'],
+            'start_at': observed['start_at'], 'end_at': observed['end_at'], 'hypothetical': True,
+            'currency': policy['currency'], 'hypothetical_excess': excess,
             'basis': _text(observed.get('basis'), 'source and timing of the public total returns')}
 
 
@@ -2261,6 +2378,28 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
     objects = Entities(database)
     selected = _bound_record(objects, target)
     condition = next((item for item in selected['payload']['result']['conditions'] if item['id'] == condition_id), None)
+    if outcome == 'MEASURED':
+        # A return observation is not evidence that a business condition resolved. In particular,
+        # its horizon can be much longer than the next scheduled check on that condition.
+        if (not condition or selected['scope'] != 'PERSONAL' or selected['kind'] != 'PLAN'
+                or impact != 'KEEP' or judgement_change is not None or next_review_at is not None
+                or not isinstance(benchmark_comparison, dict)):
+            raise ValueError('measure only a personal plan, separately from its condition and any revision')
+        from . import trading_comparison
+        known = _time(run.get('known_at'), 'measurement cutoff')
+        refs = _evidence(evidence, required=True)
+        comparison = trading_comparison.review(objects, selected, condition, benchmark_comparison, known,
+                                               evidence=refs)
+        key = identity(selected['digest'], condition_id, comparison['kind'], comparison['clock'],
+                       comparison.get('report_id', ''), comparison.get('basket', ''), comparison.get('pct', ''),
+                       comparison.get('asset', ''), comparison['end_at'])
+        object_id = REVIEW_PREFIX + 'measurement/' + key
+        previous = objects.get('REVIEW', object_id)
+        payload = {'subject': target, 'condition_id': condition_id, 'outcome': outcome,
+                   'benchmark_comparison': comparison, 'explanation': _text(explanation, 'measurement explanation')}
+        return _save(objects, kind='REVIEW', object_id=object_id, scope='PERSONAL', payload=payload,
+                     evidence=_benchmark_refs(selected, comparison, refs), run=run, reason=payload['explanation'],
+                     expected_version=previous['version'] if previous else 0)
     if condition is None or outcome not in OUTCOMES or impact not in {'KEEP', 'REVISE'}:
         raise ValueError('review must address an original condition and its effect')
     if outcome == 'UNKNOWN' and impact != 'KEEP':
@@ -2305,13 +2444,10 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
             raise ValueError('a hypothetical benchmark comparison needs subsequent public evidence')
         if not isinstance(benchmark_comparison, dict) or not benchmark_comparison.get('end_at'):
             raise ValueError('give the comparison end time')
-        if not _later_evidence(database, objects, references, original=millis(benchmark_comparison['end_at']) - 1, cutoff=known):
-            raise ValueError('cite public return data observed at or after the benchmark closing time')
-        if benchmark_comparison.get('kind') in ('TOPUP', 'HEDGE', 'SPOT'):
-            from . import trading_comparison
-            meaning['benchmark_comparison'] = trading_comparison.review(objects, selected, condition, benchmark_comparison, known)
-        else:
-            meaning['benchmark_comparison'] = _realized_comparison(selected, benchmark_comparison, known)
+        from . import trading_comparison
+        meaning['benchmark_comparison'] = trading_comparison.review(
+            objects, selected, condition, benchmark_comparison, known, evidence=references)
+        references = _benchmark_refs(selected, meaning['benchmark_comparison'], references)
     if impact == 'REVISE':
         meaning['revision_review_version'] = (previous['version'] if previous else 0) + 1
         if change:
@@ -2321,6 +2457,13 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
     return _save(objects, kind='REVIEW', object_id=object_id, scope=original['scope'], payload=meaning,
                  evidence=[{'type': 'BLOB', 'digest': original['digest'], 'relation': 'ORIGINAL_JUDGEMENT'}, *references],
                  run=run, expected_version=previous['version'] if previous else 0, reason=meaning['explanation'])
+
+
+def _benchmark_refs(record, comparison, references):
+    refs = [*references, {'type': 'BLOB', 'digest': record['digest'], 'relation': 'BENCHMARK_TARGET'}]
+    if comparison.get('sample_digest'):
+        refs.append({'type': 'BLOB', 'digest': comparison['sample_digest'], 'relation': 'BENCHMARK_SAMPLE'})
+    return refs
 
 
 def _condition_check(objects, record, condition, *, at, versions):

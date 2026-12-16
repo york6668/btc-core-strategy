@@ -1,0 +1,401 @@
+"""Price the original opportunity without inferring account activity or rolling its deadline."""
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import re
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+
+from . import binance_prices, trading_decisions as dec, trading_delivery as delivery
+from .codec import Conflict, encode, millis, stamp, utc
+from .entities import Entities
+
+
+def timestamp(ms):
+    return stamp(datetime.fromtimestamp(ms / 1000, timezone.utc))
+
+
+def _receipt_time(db, report, known):
+    """A queued, accepted or subsequently edited decision does not establish a display."""
+    from .trading import destination
+    receipt = report.get('receipt') or {}
+    assistant = receipt.get('assistant') or {}
+    if (report.get('status') != 'DELIVERED'
+            or delivery._channel(report['destination']) != delivery._channel(destination(db))
+            or not assistant.get('completed_at') or millis(receipt['checked_at']) > known
+            or delivery._confirmed_display(db, report, receipt) == 'MISMATCH'):
+        raise Conflict('use the confirmed delivery of this exact decision known by the review cutoff')
+    # Exchange history has millisecond resolution. Never include a trade before the actual receipt.
+    at = utc(assistant['completed_at'])
+    return millis(at) + int(at.microsecond % 1000 != 0)
+
+
+def _member_shown(db, report, ref, subject):
+    doc = report.get('document') or {}
+    if ref not in report.get('decisions', ()) or 'allocation.' + subject in doc.get('pending_review', {}):
+        return False
+    seen = delivery._displayed_member(db, report, ref['object_id'])
+    if not seen or seen.get('decision') != ref:
+        return False
+    if subject == dec.POSITION_SUBJECT:
+        return True
+    if not doc.get('modules'):
+        return False
+    line = delivery.trading_report.displayed_modules(doc).get('allocation', {}).get(subject)
+    return bool(line and line in delivery._restore_links(report['receipt']['assistant']['body']))
+
+
+def delivered_at(db, report, record, known):
+    shown = _receipt_time(db, report, known)
+    if not _member_shown(db, report, dec.binding(record), record['payload']['subject']):
+        raise Conflict('the adopted recommendation was not displayed as current in this edition')
+    return shown
+
+
+def _eligible(record, shown, kind):
+    policy = record['payload']['policy']
+    if policy['kind'] == 'MONTHLY' and kind != 'SPOT':
+        day = datetime.fromisoformat(record['payload']['result']['planned_date']).replace(tzinfo=ZoneInfo(policy['calendar']))
+        return max(shown, millis(day))
+    return shown
+
+
+def evaluation_start(objects, record, data, known):
+    clock = data.get('clock')
+    earliest = max(record['known_ms'], record['recorded_ms'])
+    ref = {'clock': clock, 'decision_ms': earliest}
+    if clock == 'DELIVERED':
+        name = dec._text(data.get('report_id'), 'report_id for the delivered comparison')
+        report = objects.get('DELIVERY', name)
+        if not report or not name.startswith(delivery.REPORT):
+            raise Conflict('the report being evaluated was not found')
+        shown = delivered_at(objects.db, report['payload'], record, known)
+        if data.get('kind') == 'SPOT':
+            displayed = report['payload']
+            doc = displayed.get('document') or {}
+            line = (delivery.trading_report.displayed_modules(doc).get('allocation', {}).get('spot')
+                    if doc.get('modules') else None)
+            if (data.get('portfolio') not in displayed.get('decisions', ()) or not line
+                    or 'allocation.spot' in doc.get('pending_review', {})
+                    or line not in delivery._restore_links(displayed['receipt']['assistant']['body'])):
+                raise Conflict('bind the actual displayed holding decision of this same portfolio')
+        if shown < earliest:
+            raise Conflict('delivery predates the decision')
+        earliest = shown
+        ref.update(report_id=name, completed_at=report['payload']['receipt']['assistant']['completed_at'])
+    elif clock != 'DECISION' or data.get('report_id'):
+        raise ValueError('use clock=DECISION or DELIVERED with its report_id; a frozen quote is a research reference')
+    return {**ref, 'eligible_ms': _eligible(record, earliest, data.get('kind'))}
+
+
+def dated_returns(db, data, assets, evidence, known, start, end):
+    """Rebuild total returns from cited unit prices. Each product keeps its own session clock."""
+    paths = data.get('price_paths')
+    if not isinstance(paths, dict) or paths.keys() != set(assets):
+        raise ValueError('price_paths needs entry and exit observations for each exact product')
+    rates, first, last = {}, [], []
+    for asset, path in paths.items():
+        if not isinstance(path, dict):
+            raise ValueError('give the public observation for each price')
+        dec._text(path.get('unit'), 'common adjusted unit, FX and rights basis for ' + asset)
+        prices = {}
+        for side, times in (('entry', first), ('exit', last)):
+            mark = path.get(side)
+            if not isinstance(mark, dict) or mark.get('source') not in evidence:
+                raise Conflict('the benchmark price must cite this review’s public evidence')
+            quote = dec._text(mark.get('quote'), 'original price passage')
+            # A number elsewhere in a multi-product source cannot establish the identity of a leg.
+            product = mark['source']['product'] if mark['source']['type'] == 'OBSERVATION' else ''
+            if not re.search(r'(?<![A-Z0-9])' + re.escape(asset) + r'(?:(?:USDT|USDC|USD))?(?![A-Z0-9])',
+                             quote + ' ' + product, re.I):
+                raise Conflict('identify ' + asset + ' in its dated price passage or product observation')
+            price = dec._decimal(mark.get('price'), 'observed adjusted price')
+            if price <= 0 or price not in [Decimal(n.replace(',', '')) for n in re.findall(
+                    r'(?<![\d.\-])\d+(?:,\d{3})*(?:\.\d+)?(?![\d.%])', quote)]:
+                raise ValueError('cite the actual numeric price in its original unit')
+            timing = dec._quoted_observation(db, mark['source'], quote, with_time=True)
+            if (not timing or not start <= timing['observed_ms'] <= end
+                    or not timing['observed_ms'] <= timing.get('known_ms', known) <= known):
+                raise Conflict('use prices observed inside the actionable window and known by review time')
+            times.append(timing['observed_ms'])
+            prices[side] = price
+        if first[-1] >= last[-1]:
+            raise Conflict('compare distinct dated prices for ' + asset)
+        distribution = dec._decimal(path.get('distribution', '0'), 'net distribution per unit', signed=True)
+        if distribution:
+            dec._text(path.get('distribution_basis'), 'distribution and entitlement evidence')
+        rates[asset] = dec._amount_text((prices['exit'] + distribution - prices['entry']) * 100 / prices['entry'])
+    if not first or min(first) != start or max(last) != end:
+        raise Conflict('start_at and end_at must coincide with the actual price observations')
+    return rates
+
+
+def hedge_end(result, condition):
+    end = result['unit_assessment'].get('protection', {}).get('until')
+    end = end or condition.get('observation_end') or condition.get('review_at')
+    if not end:
+        raise Conflict('no original hedge horizon is available')
+    return millis(end)
+
+
+def _history(path, start, end):
+    url = 'https://fapi.binance.com/fapi/v1/' + path + '?' + urlencode(
+        {'symbol': 'BTCUSDT', 'startTime': start, 'endTime': end, 'limit': 1000})
+    content, receipt = binance_prices.get(url, dated_history=True)
+    rows = json.loads(content)
+    if not isinstance(rows, list):
+        raise ValueError('the public contract history is unavailable')
+    return rows, content, receipt
+
+
+def trade_sample(start, end, *, first):
+    """Use a bounded, complete exchange slice; reject an ambiguous tail, never use a later close."""
+    for width in (1000, 10_000, 60_000):
+        a, b = (start, min(end, start + width)) if first else (max(start, end - width), end)
+        rows, content, receipt = _history('aggTrades', a, b)
+        if not rows:
+            if a == start and b == end:
+                break
+            continue
+        if (not first and len(rows) >= 1000 or any(not a <= row['T'] <= b for row in rows)
+                or any((i['T'], i['a']) >= (j['T'], j['a']) for i, j in zip(rows, rows[1:]))):
+            raise Conflict('the aggregate trade window is truncated or unordered')
+        sample = rows[0 if first else -1]
+        price = dec._decimal(sample.get('p'), 'aggregate trade price')
+        if price <= 0:
+            raise ValueError('use a positive BTCUSDT perpetual trade price')
+        return {'at': timestamp(sample['T']), 'price': dec._amount_text(price),
+                'trade_id': sample['a'], 'quantity': sample['q']}, content, receipt
+    raise Conflict('no nearby contract trade inside the original window; retain the price gap')
+
+
+def hedge_history(db, run, request):
+    """Read-only public market observations, anchored locally after the independent market freeze."""
+    from .trading import register_evidence
+    objects = Entities(db)
+    record = dec._bound_record(objects, request['target'])
+    if record['kind'] != 'PLAN' or record['payload'].get('subject') != dec.POSITION_SUBJECT:
+        raise ValueError('select the original BTC hedge advice')
+    result = record['payload']['result']
+    condition = next((c for c in result['conditions'] if c['id'] == request.get('condition_id')), None)
+    if not condition or not result.get('unit_assessment'):
+        raise Conflict('select a condition of the original priced contract assessment')
+    known = millis(run['known_at'])
+    anchor = evaluation_start(objects, record, request, known)
+    start, end = anchor['eligible_ms'], hedge_end(result, condition)
+    if not start < end <= known:
+        raise Conflict('no matured actionable interval before the original deadline')
+    samples = {}
+    refs = []
+    for key in ('entry', 'exit'):
+        point, content, receipt = trade_sample(start, end, first=key == 'entry')
+        samples[key] = point
+        refs.append(register_evidence(db, {**run, 'known_at': receipt['received_at']}, source='Binance BTCUSDT perpetual aggTrades',
+                                      url=receipt['url'], observed_at=point['at'], retrieved_at=receipt['received_at'], content=content))
+    entered = millis(samples['entry']['at'])
+    if entered >= millis(samples['exit']['at']):
+        raise Conflict('no distinct opening and closing observations in the original window')
+    funding = None
+    try:
+        rows, content, receipt = _history('fundingRate', entered, end)
+        if len(rows) < 1000 and all(r['symbol'] == 'BTCUSDT' and entered < r['fundingTime'] <= end
+                                    and r.get('markPrice') and Decimal(r['markPrice']) > 0 for r in rows):
+            funding = dec._amount_text(sum((Decimal(r['markPrice']) * Decimal(r['fundingRate']) for r in rows), Decimal(0)))
+            refs.append(register_evidence(db, {**run, 'known_at': receipt['received_at']},
+                source='Binance BTCUSDT funding history through original cutoff', url=receipt['url'],
+                observed_at=timestamp(end), retrieved_at=receipt['received_at'], content=content))
+    except binance_prices.ERRORS:
+        # Funding unavailable is distinct from an observed empty interval.
+        pass
+    proof = {'target': dec.binding(record), 'condition_id': condition['id'], 'anchor': anchor, 'end_ms': end,
+             'samples': samples, 'funding': funding, 'evidence': refs}
+    digest = db.put_blob(encode(proof))
+    db.metadata('trading.hedge_sample.' + digest, {'known_ms': millis()}, write=True)
+    return {'evidence': refs, 'samples': samples, 'anchor': anchor,
+            'benchmark_comparison': {'kind': 'HEDGE', 'clock': anchor['clock'],
+                **({'report_id': anchor['report_id']} if 'report_id' in anchor else {}),
+                'sample_digest': digest, 'start_at': samples['entry']['at'], 'end_at': timestamp(end),
+                'exit_price': samples['exit']['price'], 'funding': funding, 'fees_slippage': None,
+                'basis': 'BTCUSDT 永续公开聚合成交代理，未推定个人成交。'}}
+
+
+def hedge_sample(db, record, data, anchor, due, condition_id, known, evidence):
+    digest = dec._text(data.get('sample_digest'), 'sample_digest returned by trading.book_quote comparison')
+    tag = db.metadata('trading.hedge_sample.' + digest)
+    if not tag or tag['known_ms'] > known:
+        raise Conflict('obtain the observed market sample before submitting the review')
+    proof = db.value(digest)
+    samples = proof['samples']
+    if (proof['target'] != dec.binding(record) or proof['condition_id'] != condition_id or proof['anchor'] != anchor
+            or proof['end_ms'] != due or millis(data['end_at']) != due or not all(r in evidence for r in proof['evidence'])
+            or samples['entry']['at'] != data['start_at'] or data['exit_price'] != samples['exit']['price']
+            or data.get('funding') != proof['funding']):
+        raise Conflict('use the unmodified prices, window and evidence of this exact target')
+    return samples
+
+
+def topup_end(record, case):
+    horizon = case.get('horizon') or ''
+    if horizon.startswith('检查点 '):
+        return millis(horizon.removeprefix('检查点 '))
+    if case.get('horizon_days'):
+        return record['known_ms'] + case['horizon_days'] * 86400000
+    return None
+
+
+def _questions(record):
+    """Use the original preferred alternative, never select the best performer after the fact."""
+    payload = record['payload']
+    result = payload['result']
+    policy = payload['policy']
+    conditions = result.get('conditions') or []
+    first = conditions[0] if conditions else {}
+    base = {'decision': result.get('decision'), 'condition_id': first.get('id'), 'subject': payload['subject']}
+    if policy.get('kind') == 'POSITION' and payload['subject'] == dec.POSITION_SUBJECT:
+        unit = result.get('unit_assessment') or {}
+        horizon = (unit.get('protection') or {}).get('until')
+        deadline = horizon or first.get('observation_end') or first.get('review_at')
+        yield {**base, 'kind': 'HEDGE', 'position_status': policy.get('position_status'),
+               'branches': {name: b['decision'] for name, b in result.get('conditional_actions', {}).items()},
+               'cover_timing': result.get('cover_timing'), 'quote_gap': bool(unit.get('quote_gap')),
+               'timing': 'PROTECTION' if horizon else 'REVIEW_PROXY',
+               'due_ms': millis(deadline) if deadline and unit else None}
+    elif policy.get('kind') == 'MONTHLY' and result.get('planned_date'):
+        checkpoint = (result.get('comparison_at_price') or {}).get('checkpoint')
+        yield {**base, 'kind': 'MONTHLY', 'date': result['planned_date'], 'amount': result.get('amount'),
+               'due_ms': millis(checkpoint) if checkpoint else None}
+    elif policy.get('kind') == 'TOPUP':
+        for basket, group in result.get('topup', {}).get('groups', {}).items():
+            recovery = group.get('recovery') or {}
+            ids = recovery.get('condition_ids') or ()
+            pct = (group.get('planned_pct') if group.get('decision') == 'BUY' else
+                   recovery.get('conditional', {}).get('pct') or recovery.get('comparison', {}).get('alternative_pct')
+                   or group.get('planned_pct'))
+            cases = group.get('cases') or []
+            case = next((c for c in cases if c['pct'] == pct), None) if pct else (cases[0] if cases else None)
+            complete = case and case.get('leg_values', {}).keys() == group['weights'].keys()
+            yield {**base, 'kind': 'TOPUP', 'basket': basket, 'decision': group.get('decision'),
+                   'condition_id': ids[0] if ids else None, 'pct': case and case['pct'],
+                   'amount': group.get('amount'), 'alternative': case and case['amount'],
+                   'assessment': recovery.get('assessment', recovery.get('stance')),
+                   'due_ms': topup_end(record, case) if complete else None}
+
+
+def _observations(db, targets, known):
+    # The dependency index resolves all versions of a review, including an assessment of a
+    # decision that has since been superseded. Never infer a result from the current plan.
+    result = {}
+    for offset in range(0, len(targets), 100):
+        chunk = targets[offset:offset + 100]
+        rows = db.rows('SELECT v.digest FROM dependencies d JOIN entity_versions v '
+                       'ON d.source_key=v.entity_key AND d.source_version=v.version '
+                       "WHERE d.target_type='BLOB' AND d.relation='BENCHMARK_TARGET' AND d.target_key IN ("
+                       + ','.join(['%s'] * len(chunk)) + ') AND v.recorded_ms<=%s AND v.known_ms<=%s '
+                       'ORDER BY v.recorded_ms,v.version', (*chunk, known, known))
+        for row in rows:
+            view = db.value(row['digest'])['payload'].get('benchmark_comparison', {})
+            if view.get('clock') != 'DELIVERED' or view.get('interim') is not False:
+                continue
+            result[_key(view)] = view
+    return result
+
+
+def _key(item):
+    return (item['target']['digest'], item['target']['version'], item['report_id'], item['kind'],
+            item.get('basket'), item.get('pct'), item['eligible_ms'], item['due_ms'])
+
+
+def _status(item, view, known):
+    if not item['condition_id'] or not item['due_ms']:
+        return 'NO_FIXED_WINDOW'
+    if item['eligible_ms'] >= item['due_ms']:
+        return 'NO_ACTIONABLE_WINDOW'
+    if item['due_ms'] > known:
+        return 'NOT_DUE'
+    if not view:
+        return 'DUE_UNASSESSED'
+    item['observed'] = {k: view[k] for k in (
+        'start_at', 'end_at', 'currency', 'price_basis', 'entry', 'exit_price', 'net_per_btc', 'hold_minus_cover',
+        'with_short_per_btc', 'selected_minus', 'waiting_missed_gain', 'waiting_avoided_loss', 'later_minus_now',
+        'observed_drawdown_pct', 'hypothetical_excess') if k in view}
+    if item['kind'] == 'HEDGE':
+        item['scope'] = 'UNIT_SENSITIVITY'
+        if item['cover_timing'] in ('AT_ZONE', 'ON_SIGNAL'):
+            item['trigger'] = 'NOT_VERIFIED'
+        if (view.get('net_per_btc') is None
+                or (item['position_status'] != 'ABSENT' and view.get('hold_minus_cover') is None)):
+            return 'INCOMPLETE_COSTS'
+    return 'MEASURED'
+
+
+def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
+    """Coverage by delivered recommendation. Non-overlapping windows are not independent trials."""
+    from .trading import destination
+    since, until, known = millis(from_at), millis(to_at or at), millis(at)
+    if not since < until <= known or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError('use a past receipt interval, and limit between 1 and 100')
+    if kind not in (None, 'HEDGE', 'MONTHLY', 'TOPUP'):
+        raise ValueError('select a measurable recommendation type')
+    rows = db.rows('SELECT e.object_id,v.digest FROM entities e JOIN entity_versions v '
+                   'ON e.entity_key=v.entity_key AND v.version=e.current_version '
+                   "WHERE e.kind='DELIVERY' AND e.scope='PERSONAL' AND e.active=0 AND e.product=%s "
+                   'AND e.object_id LIKE %s AND v.recorded_ms>=%s AND v.recorded_ms<=%s ORDER BY v.recorded_ms',
+                   (delivery._channel(destination(db)), delivery.REPORT + '%', since, known))
+    objects, receipts, excluded = Entities(db), [], Counter()
+    for row in rows:
+        report = db.value(row['digest'])['payload']
+        if report.get('status') != 'DELIVERED':
+            continue
+        try:
+            shown = _receipt_time(db, report, known)
+        except (ValueError, KeyError, TypeError):
+            excluded['unverified_receipts'] += 1
+            continue
+        if since <= shown < until:
+            receipts.append((shown, row['object_id'], report))
+    items, seen = [], set()
+    for shown, report_id, report in sorted(receipts):
+        for ref in report.get('decisions', ()):
+            if ref['kind'] != 'PLAN' or not ref['object_id'].startswith(dec.PERSONAL_PREFIX):
+                continue
+            subject = ref['object_id'].removeprefix(dec.PERSONAL_PREFIX)
+            if kind and kind != ('HEDGE' if subject == dec.POSITION_SUBJECT else
+                                 'TOPUP' if subject == 'basket-topup' else 'MONTHLY'):
+                continue
+            key = (ref['object_id'], ref['version'], ref['digest'])
+            if key in seen:
+                excluded['repeated_decisions'] += 1
+                continue
+            if not _member_shown(db, report, ref, subject):
+                excluded['not_shown_as_current'] += 1
+                continue
+            record = dec._bound_record(objects, ref)
+            if shown < max(record['known_ms'], record['recorded_ms']):
+                excluded['inconsistent_clock'] += 1
+                continue
+            seen.add(key)
+            for question in _questions(record):
+                if not kind or kind == question['kind']:
+                    items.append({**question, 'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
+                                  'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])})
+    results = _observations(db, sorted({item['target']['digest'] for item in items}), known)
+    counts = defaultdict(Counter)
+    occupied = {}
+    for item in items:
+        item['status'] = _status(item, results.get(_key(item)), known)
+        totals = counts[item['kind']]
+        totals[item['status']] += 1
+        if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS'):
+            series = (item['kind'], item.get('basket', item['subject']))
+            item['overlaps'] = occupied.get(series, 0) > item['eligible_ms']
+            if not item['overlaps']:
+                totals['nonoverlapping_due'] += 1
+                occupied[series] = item['due_ms']
+            if item.get('timing') == 'REVIEW_PROXY':
+                totals['review_proxy_due'] += 1
+    priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'MEASURED': 2, 'NOT_DUE': 3}
+    items.sort(key=lambda item: (priority.get(item['status'], 4), -(item['due_ms'] or 0)))
+    return {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
+            'excluded': dict(excluded), 'counts': {k: dict(v) for k, v in counts.items()},
+            'total': len(items), 'items': items[:limit], 'hypothetical': True}

@@ -56,6 +56,8 @@
     "service/btc_node/trading_archive.py",
     "service/btc_node/trading_decisions.py",
     "service/btc_node/trading_comparison.py",
+    "service/btc_node/trading_hedge.py",
+    "service/btc_node/trading_outcomes.py",
     "service/btc_node/trading_forecasts.py",
     "service/btc_node/trading_delivery.py",
     "service/btc_node/trading_policy.py",

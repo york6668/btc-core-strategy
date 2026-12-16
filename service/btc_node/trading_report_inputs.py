@@ -176,6 +176,8 @@ def position_explanation(record, previous, edit=None, *, material_quotes=()):
     payload = record['payload']
     choice = position_choice(payload['result'])
     reason = choice['reason']
+    if payload['result'].get('conditional_actions') and 'research_price' in choice.get('unit_assessment', {}):
+        reason = ' '.join(dict.fromkeys([reason, payload['result']['reason'], choice['unit_assessment']['reassess_when']]))
     selected = choice.get('direction_comparison', {}).get('KEEP')
     reassess = choice.get('unit_assessment', {}).get('reassess_when')
     if payload['policy'].get('position_status') == 'ABSENT' and choice.get('decision') == 'KEEP' and selected and reassess:
@@ -355,9 +357,10 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             'source': binding(hedge), 'market': payload['market'], 'direction': position_line,
             'display_reason': position_explanation(hedge, previous_position)['reason'],
             'account': payload.get('account_basis'), 'previous_display': previous_position,
-            **_fields(payload['policy'], ('position_status', 'position_confirmation', 'entry_reference')),
+            **_fields(payload['policy'], ('position_status', 'position_confirmation', 'last_verified_position',
+                                          'position_coverage', 'entry_reference')),
             **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison', 'report_focus',
-                               'unit_assessment', 'cover_timing', 'value_zone', 'valid_until'))}
+                               'unit_assessment', 'conditional_actions', 'cover_timing', 'value_zone', 'valid_until'))}
     if portfolio is None or portfolio['payload']['market'] != public['decision']:
         allocation['status'] = 'NEEDS_ADOPTION'
         return inputs
@@ -395,9 +398,9 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         comparison = choice.get('comparison_at_price') or {}
         if 'holding_period' in comparison:
             member['holding_period'] = comparison['holding_period']
-        else:
+        if 'holding_period' not in comparison or 'paths' in comparison:
             member.update(_fields(choice, ('opportunity_cost', 'comparisons', 'price_basis', 'supporting_price_bases',
-                                           'comparison_at_price', 'amount_basis', 'month_close_reason')))
+                                           'comparison_at_price', 'amount_basis', 'month_close_reason', 'risk_acceptance')))
         paragraph = allocation_decision_text(payload)
         if paragraph is not None:
             member['decision_paragraph'] = paragraph

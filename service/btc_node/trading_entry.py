@@ -294,6 +294,10 @@ def value_supported(passage, amount, unit):
     return False
 
 
+def expired_value(estimate, at):
+    return any(estimate.get(k) and millis(estimate[k]) <= millis(at) for k in ('valid_until', 'checkpoint'))
+
+
 def cash_holding_period(estimates, assumptions, *, recovery=False):
     """Use one frozen investment period for the basket and the cash alternative."""
     if recovery and any(e.get('checkpoint') for e in estimates):
@@ -662,6 +666,8 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         fair = number(leg.get('holding_value'), 'horizon value per unit of the frozen product')
         anchor = dec._text(leg.get('value_basis'), 'frozen basis for this holding value')
         estimate = value.get('holding_estimate', {})
+        if recovery and expired_value(estimate, at):
+            raise Conflict('renew the expired valuation before using its entry terms')
         value_unit = estimate.get('currency', offer['currency']) if cash_budget else offer['currency']
         rate, fx_marks = valuation_conversion(funds, value_unit, offer['currency'], at)
         measured = (estimate.get('asset') == asset and estimate.get('currency') == value_unit and
@@ -688,7 +694,9 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
                 raise Conflict('price the remaining impairment using its actual frozen evidence and countercase')
             downside = number(counter.get('value'), 'holding value after this adverse case')
             risk_text = dec._text(counter.get('value_basis'), 'frozen adverse valuation')
-            supported = (measured and risk_text == estimate['premise'] and downside == Decimal(estimate['adverse']) or
+            supported = (measured and recovery and estimate.get('risk_value') is not None
+                         and risk_text == estimate.get('risk_basis') and downside == Decimal(estimate['risk_value']) or
+                         measured and risk_text == estimate['premise'] and downside == Decimal(estimate['adverse']) or
                          risk_text in (value.get('price_implication'), case['countercase'], case['transmission']) and
                          value_supported(risk_text, downside, value_unit))
             if downside * rate > fair or not supported:

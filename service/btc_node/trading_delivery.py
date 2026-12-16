@@ -400,6 +400,15 @@ def matches_spot_risk_review(review, base, portfolio):
                 and review['portfolio'] == trading_decisions.binding(portfolio))
 
 
+def _monthly_premise(result):
+    # Ignore a fresh quotation or a rewording of the very same premise.
+    case = result.get('case_basis') or {}
+    priced = result.get('comparison_at_price') or {}
+    mix = priced.get('paths', {}).get('research', {}).get('assets', {})
+    return (case.get('source'), case.get('state'), (result.get('account_constraint') or {}).get('kind'),
+            bool(priced.get('gap')), result.get('runner_up_amount'), mix)
+
+
 def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None):
     if (not base or not portfolio or portfolio['payload']['market'] != market
             or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
@@ -453,6 +462,8 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         risk_explained = bool(previous and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and
                               any(result.get(k) and not previous.get(k) for k in ('risk_acceptance', 'case_basis', 'unit_assessment')))
         value_changed = entry_changed = False
+        if previous and member['payload']['policy']['kind'] == 'MONTHLY':
+            value_changed = _monthly_premise(previous) != _monthly_premise(result)
         if prior_size and size:
             from .trading_topup import cash_order, funding_paths
             value_changed = list(cash_order(prior_size['scenarios']).values()) != list(cash_order(size['scenarios']).values())
@@ -585,9 +596,65 @@ def position_transition(record, previous):
     return '上次建议' + labels[before] if before in labels else None
 
 
+def _hedge_tradeoff(unit, status):
+    if not unit.get('decision_quote'):
+        return ''
+    roles = {s.get('role'): s for s in unit.get('scenarios', [])}
+    pair = (roles.get('CONTINUATION', {}), roles.get('REBOUND', {}))
+    effects = []
+    for state, label, field in (('ABSENT', '新开', 'net_per_btc'),
+                                ('PRESENT', '续持相对现在回补', 'hold_minus_cover_per_btc')):
+        if status not in ('UNKNOWN', state):
+            continue
+        if all(s.get(field) is not None for s in pair):
+            effects.append(label + ' ' + '／'.join(f"{Decimal(s[field]):+.2f}" for s in pair))
+        else:
+            effects.append(label + '的净额待核')
+    if not all(pair):
+        return '保护净额待核。'
+    return ('按跌至 ' + pair[0]['exit_price'] + '／反弹至 ' + pair[1]['exit_price']
+            + ' 估算，每 BTC ' + '，'.join(effects) + '（USDT）。')
+
+
 def _main_hedge_line(payload, choice, transition):
     status = payload['policy']['position_status']
     if payload['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW:
+        result = payload['result']
+        unit = result.get('unit_assessment') or {}
+        branches = result.get('conditional_actions')
+        if 'research_price' in unit:
+            quote = unit.get('decision_quote')
+            if quote:
+                when = utc(quote['observed_at']).astimezone(DAY).strftime('%H:%M JST')
+                price = f"BTCUSDT 永续 {when} 买一／卖一 {quote['bidPrice']}／{quote['askPrice']} USDT。"
+            else:
+                price = f"永续研究价 {unit['research_price']} USDT 仅供参考，以下为条件判断。{unit['quote_gap']}"
+            prefix = ''
+            if branches:
+                last = payload['policy'].get('last_verified_position')
+                if last:
+                    when = utc(last['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
+                    state = '空仓' if last['status'] == 'ABSENT' else '有空单'
+                    prefix = f'主账户 {when} 核为{state}，当前仓位待核。'
+                else:
+                    prefix = '主账户当前仓位待核。'
+                flat = branches['ABSENT']
+                opening = '考虑新开保护' if flat['decision'] == 'INCREASE' else '暂不开保护'
+                prefix += f"若空仓，{opening}。{flat['reason']} "
+            elif status in ('ABSENT', 'PRESENT'):
+                confirmation = payload['policy']['position_confirmation']
+                when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
+                prefix = f"主账户 {when} 核为" + ('空仓。' if status == 'ABSENT' else '有空单。')
+            if status == 'ABSENT':
+                action = '考虑新开保护' if choice == 'INCREASE' else '暂不开保护'
+            else:
+                action = ('若已有空单，' if branches else '') + {
+                    'KEEP': '保留现有保护', 'INCREASE': '考虑加强保护', 'REDUCE': '考虑减弱保护', 'EXIT': '考虑解除保护'}[choice]
+                if choice == 'REDUCE':
+                    zone = result.get('value_zone', {})
+                    action += {'NOW': '，现价先回补部分', 'ON_SIGNAL': '，首次回补等下述信号',
+                               'AT_ZONE': f"，首次回补看 {zone.get('lower')}–{zone.get('upper')} USDT"}[result['cover_timing']]
+            return prefix + action + '。' + price + _hedge_tradeoff(unit, status) + (transition + '。' if transition else '')
         protection = (payload['result'].get('unit_assessment') or {}).get('protection')
         confirmation = payload['policy'].get('position_confirmation') or {}
         closed = confirmation.get('status') == 'ABSENT'
@@ -1345,7 +1412,7 @@ def _check_inflight_editions(db, destination, report):
                            + other['report_id'])
 
 
-def begin(db, *, destination, report_id, anchor_ref, run_ref):
+def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None):
     row = _by_id(db, report_id, REPORT)
     value = row['payload']
     if _channel(value['destination']) != _channel(destination):
@@ -1384,6 +1451,8 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref):
     attempt_id = 'sha256:' + identity(report_id, number)
     attempt = {'attempt_id': attempt_id, 'destination': value['destination'], 'anchor_ref': anchor_ref,
                'run_ref': run_ref, 'started_at': stamp()}
+    if hedge_check:
+        attempt['hedge_check'] = hedge_check
     value = {**value, 'attempt': attempt, 'attempt_count': number, 'status': 'SENDING'}
     _put(db, report_id, row, value, 'Reserve one native send attempt', dependencies=_body_dependency(value))
     return {'report_id': report_id, 'attempt_id': attempt_id, 'ready_to_send': True, 'status': 'SENDING',

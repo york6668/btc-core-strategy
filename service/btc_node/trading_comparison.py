@@ -5,6 +5,55 @@ from . import trading_decisions as dec
 from .codec import Conflict, millis
 
 
+def monthly_paths(weights, budget, judgement, research=None):
+    """Keep the policy amounts and an off-policy constituent mix in separate namespaces."""
+    amounts = {Decimal(0), Decimal(budget), Decimal(judgement['amount'])}
+    amounts.update(Decimal(item['amount']) for item in judgement.get('comparisons', []))
+    capital = {dec._amount_text(amount): {a: amount * Decimal(str(w)) / 100 for a, w in weights.items()}
+               for amount in sorted(amounts)}
+    if research is not None:
+        if not isinstance(research, dict) or research.keys() != weights.keys():
+            raise ValueError('research_amounts needs exactly the policy assets, including explicit zero amounts')
+        legs = {a: dec._decimal(value, 'research allocation') for a, value in research.items()}
+        total = sum(legs.values())
+        if not 0 < total <= Decimal(budget) or legs == {a: total * Decimal(str(w)) / 100 for a, w in weights.items()}:
+            raise ValueError('a research mix must differ from proportional investment and fit the same budget')
+        if dec._amount_text(total) not in capital:
+            raise ValueError('also compare a proportional contribution of the same total as the research mix')
+        capital['research'] = legs
+    return {key: {'assets': {a: dec._amount_text(v) for a, v in legs.items()},
+                  'cash': dec._amount_text(Decimal(budget) - sum(legs.values()))}
+            for key, legs in capital.items()}
+
+
+def monthly_outcomes(paths, selected, data):
+    """Paired, terminal money differences. Common legs cancel, even with different weights."""
+    rates = data.get('returns_pct')
+    if not isinstance(rates, dict) or rates.keys() != paths[selected]['assets'].keys():
+        raise ValueError('use common per-asset total returns, including any assumed flat legs')
+    rates = {a: dec._return_percent(r) for a, r in rates.items()}
+    cash = dec._return_percent(data.get('cash_pct'))
+    basis = dec._text(data.get('cost_basis'), 'specify net returns or costs per path without double counting')
+    fees = data.get('costs')
+    if fees is None and data.get('net_returns') is True:
+        fees = dict.fromkeys(paths, '0')
+    elif not isinstance(fees, dict) or fees.keys() != paths.keys() or data.get('net_returns'):
+        raise ValueError('use net_returns=true or give costs for each compared amount and research path')
+    fees = {k: dec._decimal(fee, 'incremental cost in settlement currency') for k, fee in fees.items()}
+    deltas = {}
+    for key, path in paths.items():
+        if key == selected:
+            continue
+        legs = {a: Decimal(paths[selected]['assets'][a]) - Decimal(v) for a, v in path['assets'].items()}
+        gain = {a: amount * (rates[a] - cash) / 100 for a, amount in legs.items() if amount}
+        cost = fees[selected] - fees[key]
+        deltas[key] = {'assets_vs_cash': {a: dec._amount_text(v) for a, v in gain.items()},
+                       'extra_cost': dec._amount_text(cost), 'net': dec._amount_text(sum(gain.values()) - cost)}
+    return {'returns_pct': {a: dec._amount_text(v) for a, v in rates.items()}, 'cash_pct': dec._amount_text(cash),
+            'cost_basis': basis, 'net_returns': data.get('net_returns') is True,
+            'costs': {k: dec._amount_text(v) for k, v in fees.items()}, 'selected_minus': deltas}
+
+
 def same_horizon(a, b):
     days = a.get('horizon_days')
     if days or b.get('horizon_days'):
@@ -46,6 +95,26 @@ def contributions(case, weights):
             result['missing_break_even_pct'] = {
                 k: dec._amount_text(100 * (entry - sum(v.values())) / missing)
                 for k, v in gross.items() if v.keys() | set(result['missing']) == weights.keys()}
+        # The break-even residual is a sensitivity, not a forecast for the unvalued legs.
+        # Only independent public bounds at the same date can settle the sign despite a gap.
+        def aligned(bound):
+            if bound.get('checkpoint'):
+                return case['horizon'] == '检查点 ' + bound['checkpoint']
+            return bool(bound.get('horizon_days')) and bound['horizon_days'] == case.get('horizon_days')
+        if all(aligned(legs[a].get('bounds', {})) for a in result['missing']):
+            bounds = {}
+            for side in ('low', 'high'):
+                total = -entry
+                for a, leg in legs.items():
+                    value = (leg['bounds'][side] if a in result['missing']
+                             else leg.get('ranges', {}).get('base', {}).get(side, leg.get('base')))
+                    if value is None:
+                        break
+                    total += capital[a] * (Decimal(value) / Decimal(leg['entry']) - 1)
+                else:
+                    bounds[side] = dec._amount_text(total)
+            if len(bounds) == 2:
+                result['bounded_base_change'] = bounds
     if detailed:
         result['fee_basis'] = 'REFERENCE' if reference else 'QUOTED_SIZE'
         by_asset = {a: Decimal(v) / Decimal(fees['quote_units_per_settlement'][a])
@@ -64,15 +133,36 @@ def leave_cash(case, keep):
     """Hold the original other quantities fixed, retaining the original conversion route."""
     view = case['attribution']
     keep = sorted(keep)
-    if not keep or 'same_exit_fee' not in view or not set(keep) <= view['principal'].keys():
-        return {'status': 'UNPRICED'}
+    if not keep or not set(keep) <= view['principal'].keys() or set(keep) & set(view['missing']):
+        return {'status': 'UNPRICED', 'assets': keep}
+    principal_kept = {a: view['principal'][a] for a in keep}
+    result = {'status': 'UNPRICED', 'assets': keep, 'principal_by_asset': principal_kept,
+              'principal': dec._amount_text(sum(Decimal(v) for v in principal_kept.values()))}
+    if 'same_exit_fee' not in view:
+        # Retain a reproducible sensitivity even when the subset's actual tariff is unknown.
+        result['whole_entry_reserve'] = view['entry_cost']
+        result['retained_before_exit'] = dec._amount_text(
+            Decimal(case['amount']) - Decimal(result['principal']) - Decimal(view['entry_cost']))
+        legs = case['leg_values']
+        if case.get('horizon'):
+            result['gross_before_costs'] = {
+                role.upper(): dec._amount_text(sum(Decimal(principal_kept[a]) *
+                    (Decimal(legs[a][role]) / Decimal(legs[a]['entry']) - 1) for a in keep))
+                for role in ('base', 'adverse', 'holding_risk', 'delayed') if all(role in legs[a] for a in keep)}
+        return result
     fees = case['charges']
     retained = sum(Decimal(view['principal'][a]) + Decimal(fees['fees_by_asset'][a]) /
                    Decimal(fees['quote_units_per_settlement'][a]) for a in view['principal'] if a not in keep)
     net = {k: dec._amount_text(sum(Decimal(v[a]) for a in keep) - Decimal(view['conversion_cost']))
            for k, v in view['by_asset_after_same_fees'].items() if set(keep) <= v.keys()}
     status = 'REFERENCE' if view.get('fee_basis') == 'REFERENCE' else 'SCENARIO'
-    return {'status': status if net else 'UNPRICED', 'assets': keep,
+    charges = {a: Decimal(fees['fees_by_asset'][a]) / Decimal(fees['quote_units_per_settlement'][a]) for a in keep}
+    spend = {a: Decimal(principal_kept[a]) + charges[a] for a in keep}
+    debit = sum(spend.values()) + Decimal(view['conversion_cost'])
+    return {**result, 'status': status if net else 'UNPRICED',
+            'debit_by_asset': {a: dec._amount_text(v) for a, v in spend.items()},
+            'conversion_cost': view['conversion_cost'], 'entry_fee': dec._amount_text(sum(charges.values())),
+            'amount': dec._amount_text(debit), 'cash_held': dec._amount_text(Decimal(case['amount']) - debit),
             'additional_cash_held': dec._amount_text(retained), 'after_same_exit_fee': net}
 
 
@@ -103,7 +193,7 @@ def cash_alternatives(cases, weights):
             paired = 'same_exit_fee' in view and 'same_exit_fee' in prior
             first = _no_fill_outcomes(previous, previous.get('research_only', {}), paired)
             full = _no_fill_outcomes(case, trial, paired)
-            if missing == set(prior['missing']) and first and first.keys() == full.keys():
+            if missing == set(prior['missing']) and first and full and first.keys() == full.keys():
                 trial['no_later_fill'] = {
                     'first_pct': previous['pct'], 'assets': sorted(weights.keys() - missing),
                     'fees': 'REPEAT_ENTRY' if paired else 'ENTRY_ONLY',
@@ -114,8 +204,53 @@ def cash_alternatives(cases, weights):
         previous = case
 
 
+def _delayed_entry(full, first, scenario, assumption):
+    """At one checkpoint, a revision changes the terminal value of *all* purchases, including the first."""
+    required = {'move_pct', 'cost', 'second_cost'}
+    if (not isinstance(assumption, dict) or not required <= assumption.keys()
+            or assumption.keys() - required - {'revised_values', 'revision_basis'}):
+        raise ValueError('use null for no fill, or move_pct, cost and second_cost, with optional revised_values')
+    revised = assumption.get('revised_values', {})
+    legs = full['leg_values']
+    if not isinstance(revised, dict) or revised.keys() - legs.keys() or legs.keys() != first['leg_values'].keys():
+        raise ValueError('reprice only original constituents at the common horizon')
+    if revised:
+        dec._text(assumption.get('revision_basis'), 'the new evidence behind terminal values at the same checkpoint')
+    moves = assumption['move_pct']
+    if not isinstance(moves, dict):
+        moves = dict.fromkeys(legs, moves)
+    if moves.keys() != legs.keys():
+        raise ValueError('specify a common price move or one move for every asset')
+    prices = {}
+    for a in legs:
+        move = dec._decimal(moves[a], 'assumed later price change', signed=True)
+        if move <= -100:
+            raise ValueError('the hypothetical price must remain positive')
+        prices[a] = Decimal(legs[a]['entry']) * (1 + move / 100)
+    name = scenario.lower()
+    terminal = {a: dec._decimal(revised[a], 'revised unit value') if a in revised else Decimal(leg[name])
+                for a, leg in legs.items()}
+    def immediate(row):
+        return sum(v * (terminal[a] / Decimal(row['leg_values'][a]['entry']) - 1)
+                   for a, v in principal(row).items()) - Decimal(row['estimated_cost'])
+    now, early = immediate(full), immediate(first)
+    multiple = sum(Decimal(legs[a]['weight']) / 100 * terminal[a] / prices[a] for a in legs)
+    amount = Decimal(full['amount'])
+    values = {'triggered': True, 'assumptions': assumption, 'now': dec._amount_text(now),
+              'first_only': dec._amount_text(early), 'later_prices': {a: dec._amount_text(p) for a, p in prices.items()}}
+    for route, fee, size, initial in (('wait', 'cost', amount, Decimal(0)),
+                                      ('staged', 'second_cost', amount - Decimal(first['amount']), early)):
+        cost = dec._decimal(assumption[fee], 'assumed later entry cost')
+        if cost >= size:
+            raise ValueError('price the actual remaining order including its costs')
+        outcome = initial + (size - cost) * multiple - size
+        values[route] = dec._amount_text(outcome)
+        values[route + '_minus_now'] = dec._amount_text(outcome - now)
+    return values
+
+
 def compare_paths(cases, paths):
-    """Stress a common basket entry price at a later date, preserving the original terminal value."""
+    """Price only, evidence only, joint revision or an untriggered order, with the same starting budget."""
     if not isinstance(paths, list):
         raise ValueError('paths must be a list of same-horizon price and evidence assumptions')
     by_pct = {Decimal(c['pct']): c for c in cases}
@@ -130,11 +265,6 @@ def compare_paths(cases, paths):
                 or not same_horizon(full, first)):
             raise Conflict('compare a measured smaller size and a larger size at the same valued horizon')
         now = Decimal(full['outcomes'][name])
-        amount = Decimal(full['amount'])
-        invested = sum(principal(full).values())
-        terminal = invested + now + Decimal(full['estimated_cost'])
-        if not invested:
-            raise Conflict('a delayed entry needs a priced basket')
         result = {'scenario': name, 'first_pct': first['pct'], 'basis': dec._text(path['basis'], 'path assumptions'),
                   'now': dec._amount_text(now), 'first_only': first['outcomes'][name]}
         for key in ('wait_price', 'wait_evidence'):
@@ -142,21 +272,7 @@ def compare_paths(cases, paths):
             if assumption is None:  # no entry during this window
                 result[key] = {'triggered': False, 'wait': '0', 'staged': first['outcomes'][name]}
                 continue
-            if not isinstance(assumption, dict) or set(assumption) != {'move_pct', 'cost', 'second_cost'}:
-                raise ValueError('model a missed entry with null, or give move_pct and entry costs for full and second orders')
-            move = dec._decimal(assumption['move_pct'], 'assumed later basket price change', signed=True)
-            if move <= -100:
-                raise ValueError('the hypothetical basket price must remain positive')
-            multiple = terminal / invested / (1 + move / 100)
-            values = {'triggered': True, 'assumptions': assumption}
-            for route, fee, size, initial in (('wait', 'cost', amount, Decimal(0)),
-                                              ('staged', 'second_cost', amount - Decimal(first['amount']),
-                                               Decimal(first['outcomes'][name]))):
-                cost = dec._decimal(assumption[fee], 'assumed later entry cost')
-                if cost >= size:
-                    raise ValueError('price the actual remaining order including its costs')
-                values[route] = dec._amount_text(initial + (size - cost) * multiple - size)
-            result[key] = values
+            result[key] = _delayed_entry(full, first, name, assumption)
         full.setdefault('entry_paths', []).append(result)
 
 
@@ -181,6 +297,8 @@ def protection(raw, price, feasible, choice, scenarios):
                 role == 'CONTINUATION' and (low is None or close >= min(low, price)) or
                 role == 'REBOUND' and close <= price or role == 'RETEST' and close != low):
             raise ValueError('compare a break below both the contract price and the low, and a rebound above the contract price')
+        if role in roles:
+            raise ValueError('compare each named protection route once on the same window')
         roles.add(role)
         change, cost = scenario.get('spot_change'), scenario.get('spot_sale_cost')
         payoff = scenario['net_per_btc']
@@ -218,19 +336,22 @@ def _topup_review(group, data, start, end):
     cash = dec._return_percent(data.get('cash_pct')) / 100
     exit_cost = dec._decimal(data.get('exit_cost'), 'exit costs in the basket funding unit')
 
-    def participate(row):
+    def participate(row, rates, entry_cost):
         spent = principal(row)
-        fee = Decimal(row['estimated_cost'])
+        fee = dec._decimal(entry_cost, 'entry costs at the evaluated size')
         remainder = Decimal(row['amount']) - fee - sum(spent.values())
-        return (sum(v * dec._return_percent(returns[k]) / 100 for k, v in spent.items())
+        if remainder < Decimal('-0.00000001'):
+            raise Conflict('the repriced hypothetical order exceeds the original cash budget')
+        return (sum(v * dec._return_percent(rates[k]) / 100 for k, v in spent.items())
                 - fee + remainder * cash)
 
-    now = participate(case) - exit_cost
+    entry_cost = data.get('entry_cost', case['estimated_cost'])
+    now = participate(case, returns, entry_cost) - exit_cost
     wait = budget * cash
     diff = now - wait
     view = {'decision': group['decision'], 'selected_amount': group['amount'], 'compared_amount': case['amount'],
             'currency': group['currency'], 'price_basis': case['price_basis'], 'returns_pct': returns,
-            'cash_pct': data['cash_pct'], 'entry_cost': case['estimated_cost'], 'exit_cost': data['exit_cost'],
+            'cash_pct': data['cash_pct'], 'entry_cost': entry_cost, 'exit_cost': data['exit_cost'],
             'participate': dec._amount_text(now), 'retain': dec._amount_text(wait),
             'waiting_missed_gain': dec._amount_text(max(Decimal(0), diff)),
             'waiting_avoided_loss': dec._amount_text(max(Decimal(0), -diff))}
@@ -248,7 +369,15 @@ def _topup_review(group, data, start, end):
         if not isinstance(total, dict) or total.keys() != capital.keys() or cost >= available:
             raise ValueError('give every later component return and a fundable entry cost')
         gain = sum(Decimal(w) * dec._return_percent(total[a]) for a, w in group['weights'].items()) / 10000
-        outcome = ((participate(first) if first else Decimal(0)) + (available - cost) * (1 + gain)
+        first_gain = Decimal(0)
+        if first:
+            rates = later.get('first_returns_pct')
+            if rates is None and all(first['leg_values'][a]['entry'] == case['leg_values'][a]['entry'] for a in capital):
+                rates = returns
+            if not isinstance(rates, dict) or rates.keys() != capital.keys():
+                raise Conflict('use the returns from the actual smaller first-order prices')
+            first_gain = participate(first, rates, later.get('first_cost', first['estimated_cost']))
+        outcome = (first_gain + (available - cost) * (1 + gain)
                    - (budget - (Decimal(first['amount']) if first else 0))
                    - dec._decimal(later.get('exit_cost'), 'combined exit costs for the staged route'))
         view.update(later=later, later_net=dec._amount_text(outcome), later_minus_now=dec._amount_text(outcome - now))
@@ -283,7 +412,7 @@ def _spot_review(objects, selected, data):
             'reduction': discipline.get('reductions', {}).get(asset),
             **{k: data[k] for k in ('price', 'sale_cost', 'return_pct', 'cash_pct')},
             'hold_per_unit': dec._amount_text(hold), 'reduce_per_unit': dec._amount_text(cut),
-            'reduce_minus_hold_per_unit': dec._amount_text(cut - hold)}, portfolio['known_ms']
+            'reduce_minus_hold_per_unit': dec._amount_text(cut - hold)}, max(portfolio['known_ms'], portfolio['recorded_ms'])
 
 
 def drawdown(series, start, end):
@@ -307,44 +436,84 @@ def drawdown(series, start, end):
     return dec._amount_text(100 * worst)
 
 
-def review(objects, record, condition, data, known):
+def review(objects, record, condition, data, known, *, evidence=()):
     """Score the original recommendation, never infer the investor's execution from a later price."""
     if record['kind'] != 'PLAN' or not data.get('start_at') or not data.get('end_at'):
         raise ValueError('bind an original personal plan and its comparison window')
     payload = record['payload']
     result = payload['result']
     start, end = millis(data['start_at']), millis(data['end_at'])
-    origin = record['known_ms']
-    deadline = condition.get('observation_end') or condition['review_at']
+    from . import trading_outcomes as outcomes
+    anchor = outcomes.evaluation_start(objects, record, data, known)
+    origin = anchor['eligible_ms']
+    deadline = condition.get('observation_end') or condition.get('review_at')
     due = millis(deadline) if deadline else None
-    kind = data.get('kind')
+    kind = data.get('kind', 'MONTHLY')
+    if kind != 'HEDGE':
+        if kind == 'TOPUP':
+            assets = result.get('topup', {}).get('groups', {}).get(data.get('basket'), {}).get('weights', {})
+        elif kind == 'SPOT':
+            assets = [dec._text(data.get('asset'), 'original underlying exposure')]
+        else:
+            assets = payload['policy'].get('weights', {})
+        rates = outcomes.dated_returns(objects.db, data, assets, evidence, known, start, end)
+        data = {**data, 'returns_pct': rates}
     if kind == 'TOPUP':
         group = result.get('topup', {}).get('groups', {}).get(data.get('basket'))
         if not group or condition['id'] not in group.get('recovery', {}).get('condition_ids', ()):
             raise Conflict('review the original condition of the selected basket')
+        later = data.get('later')
+        if later is not None:
+            later = dict(later)
+            later['returns_pct'] = outcomes.dated_returns(objects.db, later, assets, evidence, known, millis(later['at']), end)
+            if later.get('first_price_paths'):
+                later['first_returns_pct'] = outcomes.dated_returns(objects.db, {'price_paths': later['first_price_paths']},
+                                                                   assets, evidence, known, start, end)
+            elif 'first_returns_pct' in later:
+                raise ValueError('bind different first-order returns to first_price_paths')
+            data['later'] = later
         view, days = _topup_review(group, data, start, end)
-        view.update(basket=data['basket'], pct=data['pct'], horizon_days=days)
-        if days:
-            due = origin + days * 86400000
+        case = _case(group, data['pct'])
+        view.update(basket=data['basket'], pct=case['pct'], horizon_days=days)
+        due = outcomes.topup_end(record, case)
     elif (kind == 'HEDGE' and payload['subject'] == dec.POSITION_SUBJECT
           and payload['policy'].get('kind') == 'POSITION' and result.get('unit_assessment')):
         unit = result['unit_assessment']
-        if unit.get('protection', {}).get('until'):
-            due = millis(unit['protection']['until'])
-        values = {k: data.get(k) for k in ('exit_price', 'fees_slippage', 'funding')}
-        outcome, = dec.hedge_scenarios(Decimal(unit['current_price']), [{'case': 'OBSERVED', **values}])
+        due = outcomes.hedge_end(result, condition)
+        samples = outcomes.hedge_sample(objects.db, record, data, anchor, due, condition['id'], known, evidence)
+        values = {k: data.get(k) for k in ('exit_price', 'fees_slippage', 'funding', 'hold_cost_difference')}
+        entry = samples['entry']['price']
+        outcome, = dec.hedge_scenarios(Decimal(entry), [{'case': 'OBSERVED', **values}])
         view = {'decision': result['decision'], 'position_status': payload['policy']['position_status'],
-                'horizon': unit['horizon'], 'entry': unit['current_price'], 'currency': 'USDT', **outcome}
+                'horizon': unit['horizon'], 'entry': entry, 'currency': 'USDT', **outcome,
+                'research_reference': unit.get('research_price', unit['current_price']),
+                'decision_quote': unit.get('decision_quote'), 'sample_digest': data['sample_digest'],
+                'samples': samples, 'price_basis': 'PUBLIC_TRADE_PROXY'}
+        view['entry_minus_research'] = dec._amount_text(Decimal(entry) - Decimal(view['research_reference']))
+        if data.get('hold_cost_difference') is not None and data.get('funding') is not None:
+            view['hold_minus_cover'] = dec._amount_text(
+                Decimal(outcome['gross_per_btc']) + Decimal(outcome['funding']) - Decimal(outcome['hold_cost_difference']))
         if data.get('spot_change') is not None:
             spot = dec._decimal(data['spot_change'], 'spot change per BTC', signed=True)
             view.update(spot_change=dec._amount_text(spot), with_short_per_btc=(
                 dec._amount_text(spot + Decimal(outcome['net_per_btc'])) if outcome['net_per_btc'] is not None else None))
     elif kind == 'SPOT':
-        view, origin = _spot_review(objects, record, data)
+        asset = data['asset']
+        data.update(return_pct=rates[asset], price=data['price_paths'][asset]['entry']['price'])
+        view, adopted = _spot_review(objects, record, data)
+        origin = max(origin, adopted)
+    elif kind == 'MONTHLY':
+        checkpoint = (result.get('comparison_at_price') or {}).get('checkpoint')
+        if not checkpoint:
+            raise Conflict('no original monthly investment checkpoint; the plan-date review is not a return horizon')
+        due = millis(checkpoint)
+        view = dec._realized_comparison(record, data, known)
     else:
-        raise ValueError('select TOPUP, HEDGE or SPOT for a matching personal plan')
-    if start != origin or not start < end <= known or not due or end > due:
-        raise Conflict('retain the original decision time and horizon, without look-ahead or extending the window')
+        raise ValueError('select MONTHLY, TOPUP, HEDGE or SPOT for a matching personal plan')
+    if start < origin or not start < end <= known or not due or end > due:
+        raise Conflict('use a price after formation or delivery without extending the original horizon')
+    if kind != 'HEDGE':
+        view['price_paths'] = data['price_paths']
     if 'portfolio_indices' in data:
         series = data['portfolio_indices']
         if not isinstance(series, dict) or not series:
@@ -358,7 +527,7 @@ def review(objects, record, condition, data, known):
                 raise ValueError('compare drawdowns on the same observation grid')
             dates = times
         view['portfolio_indices'] = series
-    return {**view, 'kind': kind, 'target': dec.binding(record), 'condition_id': condition['id'],
+    return {**view, **anchor, 'kind': kind, 'target': dec.binding(record), 'condition_id': condition['id'],
             'start_at': data['start_at'], 'end_at': data['end_at'], 'original_review_at': condition['review_at'],
             'due_ms': due, 'interim': end < due, 'hypothetical': True,
             'basis': dec._text(data.get('basis'), 'observed prices, timing, return and cost assumptions')}

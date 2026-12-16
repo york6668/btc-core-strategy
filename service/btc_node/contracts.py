@@ -159,7 +159,7 @@ MARKET_RESULT = {
                    'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
                    'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
-                   'Use public holding_inputs and the issuer or network disclosures to estimate the holding values of crypto and the tokenized equity underlyings. For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,horizon_days?,base,adverse,premise} in the public valuation. Give horizon_days for a measured calendar-day horizon, with estimated per-unit total values over the stated horizon and actual observed holding evidence. If no defensible estimate exists give holding_value_gap with the missing economic input. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
+                   'Use public holding_inputs and the issuer or network disclosures to estimate the holding values of crypto and the tokenized equity underlyings. For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,horizon_days?,base,adverse,premise} in the public valuation. Give horizon_days for a measured calendar-day horizon, with estimated per-unit total values over the stated horizon and actual observed holding evidence. State residual OPEN_RISK value with risk_value and risk_basis, distinct from adverse. For a justified discount threshold give discount_ceiling, discount_basis and valid_until. Without a valuation give holding_value_gap and, only with independent bounds, holding_bounds={asset,currency,horizon_days,low,high,premise,valid_until}. For a common dated checkpoint replace horizon_days with checkpoint. VALUE must respect each declared discount_ceiling. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
                    'holding_estimate may supply ranges:{base:{low,high},adverse:{low,high},delayed?:{low,high}}. '
@@ -174,9 +174,9 @@ PERSONAL_RESULT = {
     **DECISION_RESULT,
     'description': 'MONTHLY supplies planned_date from policies, decision, amount, reason, risk and opportunity_cost. '
                    'Use conditions [{id,review_of,review_at,market_condition?}], omit criterion. For MONTHLY use [] or review_of=policy_date on its date or a frozen impaired/open valuation key. '
-                   'Evaluate the amount on its scheduled date. At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for that amount. A lower amount requires material_risk, '
-                   'comparisons including zero and the baseline, runner_up_amount, price_basis and comparison_at_price '
-                   '{holding_period,ranking_basis:{source,quote},switch_when,horizon?,cases?}. For an exception cite an IMPAIRED holding_case '
+                   'Evaluate the amount on its scheduled date. At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for that amount. Lower amounts also require material_risk. In either case give '
+                   'comparisons including zero, smaller and full, runner_up_amount, price_basis and comparison_at_price '
+                   '{holding_period,horizon,checkpoint,ranking_basis:{source,quote},switch_when,cases,gap?,research_amounts?,research_reason?}. Each case gives assumption, returns_pct, cash_pct, cost_basis and net_returns=true or costs by path. For an exception cite an IMPAIRED holding_case '
                    'via source=valuation/<name>, quote=its full assessment, or bind account_constraint={kind:FUNDING or CONCENTRATION,basis,reason} '
                    'to account_view when the reconciled funding or exposure independently changes the contribution. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
@@ -189,10 +189,10 @@ PERSONAL_RESULT = {
                    'VALUE can be first assessed now. CONFIRMATION needs the registered watch and its later observation. A subsequent tranche gives changed increment_basis:{source,quote} and refreshed quotes. '
                    'Review material changes with trading.review, judgement_change.source=basket/<basket_id> or the public valuation, then attach recovery.review_ref. '
                    'For measured BUY and WAIT include recovery.alternative_pct (0 for retaining cash or a different measured pct), tradeoff and staged. '
-                   'Funded WAIT_PRICE or WAIT_EVIDENCE needs a measured size. With missing values, WAIT needs exclusion_basis and recovery.gap_effect. '
-                   'When only execution_gaps prevent a valued entry, UNRESOLVED can cite basis and recovery.conditional_pct without reserving cash. '
+                   'Give paths or recovery.path_gap when comparing a purchase with waiting. Use capacity for existing and combined stress plus next tranche. An alternate recovery.next_pct requires next_size_reason. For incomplete values wait only if independent upper bounds rule out entry, with exclusion_basis and recovery.gap_effect. Pause impaired assets and reassess existing holdings. '
+                   'When execution or exposure evidence is missing, UNRESOLVED can give size_reason, recovery.basis and recovery.conditional_pct without reserving cash. '
                    'For resolved_tests give recovery.reassessment, and for continued waiting a new basis and remaining_risk. '
-                   'TOPUP conditions include criterion and review_of. Use group paths and research:{discounted_assets?,new_weights?,basis} for supported alternatives in preview and adoption. '
+                   'TOPUP conditions include criterion and review_of. For a discounted subset with unpriced members compare research:{discounted_assets,pct,basis,tradeoff,rule_review:KEEP|RECONSIDER|UNRESOLVED,new_weights?} in preview and adoption. '
                    'Read research_only.retain_unvalued, leave_out and no_later_fill. REFERENCE is indicative only. The service never allocates research cash. '
                    'Read attribution, entry_paths, research_only, outcomes, return_ranges_pct and combined exposure. Judge current participation versus waiting for price and waiting for evidence. '
                    'Choose meaningful candidate sizes. Cash yields are outside this mandate’s entry and size ranking. Unknown decisive value or funding is UNRESOLVED. '
@@ -205,13 +205,13 @@ PERSONAL_RESULT = {
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
                    'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
                    'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
-                   'For trading.hedge_advice cite only the current main_spot snapshot and frozen market. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
-                   'direction_comparison by feasible action (flat KEEP/INCREASE, held also REDUCE/EXIT, unknown omit EXIT), '
-                   'and unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when,protection}. '
-                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until?,gap?}. For the same window compare CONTINUATION below the low '
+                   'For trading.hedge_advice use main holdings once, frozen research and the current BTCUSDT-PERP decision book. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
+                   'direction_comparison by feasible action (flat KEEP/INCREASE, held or unknown also REDUCE/EXIT). Unknown needs conditional_actions keyed ABSENT and PRESENT with decision and reason. '
+                   'Use unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when,protection,decision_quote,switch_prices?}. Keep current_price frozen. Supply trading.book_quote source as decision_quote, or explain quote_gap instead and omit NOW. '
+                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?}. For the same window compare CONTINUATION below the low '
                    'and REBOUND or explain missing estimates in gap. Use role, spot_change and spot_sale_cost on these scenarios. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
-                   'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage} per BTC; unknown costs are null. '
+                   'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs. '
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',
 }
 PERSONAL_DECISION_FIELDS = (
@@ -223,7 +223,8 @@ PERSONAL_DECISION_FIELDS = (
     ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
 )
 TRADING_FIELDS = {
-    'book_quote': ({'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000}, 'currency': {'type':'string','enum':['USD']}}, ['symbol']),
+    'book_quote': ({'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
+                    'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, ['symbol']),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'thesis_history': obj(
@@ -234,6 +235,9 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'performance': obj({'from_at': TIME, 'to_at': TIME, 'kind': {'type': 'string',
+                      'enum': ['MONTHLY', 'TOPUP', 'HEDGE']}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
+                      ['from_at']),
                   'topup_comparison': obj({'basket': TEXT, 'research': OBJECT, 'paths': OBJECTS, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
                                            'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
                                            'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
@@ -298,7 +302,8 @@ TRADING_FIELDS = {
                 'judgement_change': obj({'source': TEXT, 'after': TEXT}, ['source', 'after']),
                 'next_review_at': TIME, 'notification': OBJECT,
                 'benchmark_comparison': {**OBJECT, 'description': 'Monthly benchmark or kind TOPUP, HEDGE or SPOT. '
-                     'Use original start_at, end_at, basis and later evidence. Preserve the original assessment horizon. '
+                     'Use outcome=MEASURED for returns alone. Use clock=DELIVERED with report_id or DECISION, '
+                     'start_at, end_at, basis and later evidence. Preserve the original assessment horizon. '
                      'See decision-design for price, cost and counterfactual return fields.'}},
                ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
     'research': ({'scope': SCOPE, 'subject': TEXT, 'question': TEXT, 'evidence': OBJECTS,

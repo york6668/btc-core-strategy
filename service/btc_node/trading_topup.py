@@ -283,7 +283,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
     if invested <= 0:
         raise ValueError('the estimated costs consume the entire cash budget')
     base = adverse = risk_case = delayed = Decimal(0)
-    missing_delay = []
+    missing_delay, missing_risk = [], []
     gaps = {}
     leg_values = {}
     basket_estimates = []
@@ -295,7 +295,10 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         position = positions.get(asset, {})
         leg = (price_legs or (comparison or {}).get('legs', {})).get(asset, {})
         measured = estimate.get('asset') == asset
-        unit = estimate['currency'] if measured else (leg.get('offer') or {}).get('currency', 'USD')
+        bound = value.get('holding_bounds') or {}
+        if bound.get('asset') != asset or trading_entry.expired_value(bound, at):
+            bound = {}
+        unit = estimate['currency'] if measured else bound.get('currency') or (leg.get('offer') or {}).get('currency', 'USD')
         fx = '1' if unit == 'USD' else (funds.get('valuation_fx', {}).get(unit) or {}).get('price_usd')
         if leg and leg.get('fill') and not leg['fill']['covered']:
             gaps[asset] = leg['fill']['gap']
@@ -320,7 +323,12 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             fraction = spent / (spent + Decimal(fill['unspent']))
             leg_values[asset]['filled_fraction'] = decisions._amount_text(fraction)
             share *= fraction
+        if recovery and measured and trading_entry.expired_value(estimate, at):
+            gaps[asset] = '估值依据或检查点已过期，需重新估值'
+            continue
         if not measured:
+            if bound and recovery:
+                leg_values[asset]['bounds'] = bound
             gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'
             continue
         basket_estimates.append(estimate)
@@ -330,6 +338,8 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             leg_values[asset]['ranges'] = estimate.get('ranges', {})
             leg_values[asset]['checkpoint'] = estimate.get('checkpoint')
             leg_values[asset]['state'] = (value.get('holding_case') or {}).get('state')
+            if estimate.get('discount_ceiling'):
+                leg_values[asset]['discount_ceiling'] = estimate['discount_ceiling']
         if estimate.get('linear_driver'):
             leg_values[asset]['linear_driver'] = estimate['linear_driver']
         if recovery:
@@ -346,6 +356,11 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                 gaps[asset] = '该产品的持有依据仍待核实'
             else:
                 terminal = (leg.get('valuation_fx') or {}).get('risk_value') or (leg.get('risk_case') or {}).get('value')
+                if terminal is None and recovery and state == 'OPEN_RISK':
+                    terminal = estimate.get('risk_value')
+                    if terminal is None:
+                        missing_risk.append(asset)
+                        continue
                 if terminal is None:
                     terminal = estimate['base'] if state == 'INTACT' else estimate['adverse']
                 if recovery:
@@ -362,12 +377,12 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
     comparable = bool(basket_estimates) and not gaps and horizon is not None
     net_before_cash = None
     returns = {}
-    selection = decision_case or ('HOLDING_RISK' if risk_adjusted else 'BASE')
+    selection = decision_case or ('HOLDING_RISK' if risk_adjusted and not missing_risk else 'BASE')
     if selection not in ('BASE', 'HOLDING_RISK', 'ADVERSE'):
         raise ValueError('choose BASE, HOLDING_RISK or ADVERSE for the allocation judgement')
     if comparable and cost is not None and (recovery or days is not None):
         gross_cases = {'BASE': base, 'ADVERSE': adverse}
-        if risk_adjusted:
+        if risk_adjusted and not missing_risk:
             gross_cases['HOLDING_RISK'] = risk_case
         if recovery and not missing_delay:
             gross_cases['DELAYED'] = delayed
@@ -375,7 +390,8 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         net_before_cash = returns.get(selection)
     if comparison and not risk_adjusted:
         net_before_cash = (Decimal(comparison['net_advantage_pct']) + Decimal(comparison['cash_return_pct'])) / 100
-    estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values() if v.get('holding_estimate')}
+    estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values()
+                 if v.get('holding_estimate') and not (recovery and trading_entry.expired_value(v['holding_estimate'], at))}
     existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}), days)
     forward = held_group_change(group, estimates, horizon, funds.get('valuation_fx', {}), days)
     scenarios = []
@@ -480,7 +496,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis')}
     if recovery:
         from .trading_recovery import return_ranges
-        return {**result, 'delay_value_gaps': missing_delay,
+        return {**result, 'delay_value_gaps': missing_delay, 'risk_value_gaps': missing_risk,
                 'return_ranges_pct': return_ranges(leg_values, returns, invested, cost)}
     return {**result, 'cash_return_pct': full_case['cash_return_pct'], 'cash_return_upper_pct': full_case['cash_return_upper_pct'],
             'cash_comparison_gap': None if full_case['advantage_vs_cash'] is not None else

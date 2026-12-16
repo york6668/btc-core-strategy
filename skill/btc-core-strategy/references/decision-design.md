@@ -86,7 +86,7 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 
 公开研判冻结后，个人报告使用当时已知、对目标计划日生效的政策和带时点的账户账本。已有现货、定投、整组补仓和合约保护分别给出首选、决定性理由、同额同期限备选的代价和改判条件。把扣费回报差换为该笔资金的金额，说明与下行风险合并衡量后为什么选择它，能估算时给出备选打平的可成交买价、风险补偿和核价时点。数量未明可给每 BTC 的保护、费用与反弹损失。核实空仓时判断新开和空仓。实际成交单独按账本核算。
 
-五项原云端报告显式通过 GitHub 读固定分支和文件，记录当次策略版本及文件哈希。小时复盘沿用上游实收稿的版本，主线日报保留市场和个人决定各自依据。到事前期限比较原选择与可投资备选，再将真实结果带入原任务复评。
+云端周研、预警和收盘简报各自核对公开政策与引用，保留独立结论和后续修订。助手小时复盘以实收为起点，按同一标的、用途、计划日、期限、边际资金和证据可知时间解决分歧。主线日报沿最新复盘核后续变化，先给一条有依据的首选、金额或条件、最重要代价和改判条件。新证据推翻关键理由时可以不同于本地实收，标明正式系统是否已重评。相同来源的重复引用只算一次，不按票数或日期排序选结论。助手不代改正式策略、仓位或占用。
 
 按生效政策的用途和适用期间确定每项决定及其后继。政策日复核当期预计投入，独立机会复核在原定投之外追加的净值与集中风险，原空单复核实际币安现货需要多少保护。月度计划日前，日内波动只在足以改变持有期风险时影响该期金额。风险已经受损而仍足额时，说明按组内原权重为何仍可承受，以及哪些新证据会改变金额。到下一轮时核这项经济问题是否仍有适用依据，已明确的延期保留原截止。
 
@@ -94,11 +94,17 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 
 对会改变估值的事件，区分市场已经计入的路径和增量冲击。以政策为例，对时事件赔率和利率期货结算，用实际有效利率及生效前后天数换算会后隐含变动。该变动只进入一次贴现基准。利率持续更久和盈利低于共识分别估值。赔率反映政策预期，资产吸收程度用自身买价反推。下一次行情、迟报和结算只从各自可知时点起参与复评。
 
+### 定投金额怎么比
+
 当已识别的持有期重大风险足以改变政策日金额，而组内成分信号相反时，把每项的情景涨跌乘本组权重，比较同一时点投入的增量资金与保留这笔钱的净得失。以成长倍数收缩为例，先算分批中成长份额的损失，再反推宽基、黄金或股息份额需上涨多少才能抵消。历史均值所示估值折价不能直接当作下一窗口的涨幅。黄金两次定价时点不同造成的差值不能作为可成交溢价。按这笔资本的原用途写出 comparison_at_price.holding_period，把有依据的主情景和最强竞争情景放在同一持有期限，说明哪边更可能或买价给了多少余量。临界值可算时用一个区间；确实无法量化时才用可观察且足以改变整组排序的条件。
 
 公开估值先裁决持有期的主导力量。把已经观察到的变化、传导、最强反例和现价补偿放在同一个投资问题下，登记哪个解释占优。假设目标价测得的盈亏用于比较方案对既定假设的敏感性，路径可信度来自实际发生的经济事实。按当前价格改变选择时，先指出哪种可兑现价值或风险承担发生变化。组合先分清已确认持仓、按政策日新增的各组资金、额外现货和两币合计留存，再比较它们在两条路径上的合计影响。写清主导的共同风险、承受或降低它的理由、独立收益来源，以及会使整套安排改判的证据。对同一风险敞口只计一次，资金按用途和原币核算。存量覆盖不全时，把结论限定在已核敞口和已知资金安排。复评时分别判断观察条件的事实结果与投资含义。新结果仍支持既有解释时登记佐证；新事实使原期限的价格判断、风险或配置取舍改变时，绑定原结论和需要替代它的新判断。
 
 定投基准由政策的日期、预算、组内比例和用途确定。政策日前说明预期，当日明确建议，到期以后承接下一期或已声明期限的暂缓。既有同组正式月内暂缓可继续到原期限，复评金额仍从本组政策预算和当前市场证据推导。各组按自己的计划日和到期时间归期。周末和假期对各标的报价时效分别处理。跨月积累承担正常波动。偏离时判断基本面、流动性或风险分布的变化能否持续到投资期限，现价是否已充分反映。发生这类风险时，在政策日比较足额、减额与保留预算对同一笔资金和同一期限的净影响。量化只采用有来源的情景，实例中的价格、权重和市场现象不能充当普适阈值。
+
+同组仍有 OPEN_RISK 或 IMPAIRED，即使选足额也给 case_basis、risk_acceptance、comparisons（每项 amount、reason）、runner_up_amount、price_basis 和 comparison_at_price。按真实权重选至少一档有理由的部分金额，比较零、部分、足额。comparison_at_price 含 holding_period、horizon、checkpoint（计划日之后的确定时刻）、switch_when、cases。少于两种有据情景、无法定额或无法确定期限时给具体 gap。第一次复核政策日与投资回报终点分设。偏离计划仍须正式的受损或资金、集中依据。重大风险的后续修订应沿原判断复评，即使同额也纠正已失效的理由。
+
+每个 case 给 assumption、按全组成分列的 returns_pct、cash_pct、cost_basis。已是全成本净回报给 net_returns=true，否则用 costs 按各档规范金额字符串和适用的 research 给结算币金额，各路径扣费一次。非同比例提议在 comparison_at_price.research_amounts 按全组列明实际金额（未投写 0），另给同额原比例档，research_reason 写明针对哪几项、风险代价和是否值得改规则。selected_minus 只比较有变化的成分相对留存的净差额。定投金额只从原比例选择，改配只作比较。每次复盘按新证据重算，避免把另一个配比的计算移植到正式安排。
 
 定投基准确定后，用同一组经济路径比较额外现货与等待的增量收益和共同风险。现货折价可以改善，同时下行保护的剩余价值可以下降。零追加是有效的经济选择。组合与对冲统一按每种底层资产的总敞口比较。币安主账户现货账本上以 BTC 计量的理财（LDBTC）与原生 BTC 按面额合并，同笔资产只计一次。普通活期以申购币种记账，有独立兑换率的份额按实际兑换率折算；产品形态仅在影响换算、赎回可用性或成本时说明。产品行缺 USDT 报价时仍有底层数量，可用同轮对应现货报价说明估值。BTCUSDT 对冲建议使用同轮读到的主账户合计敞口及独立市场证据。先判断这轮下行风险走到现价还剩多少、会持续到哪项驱动消退或哪个有依据的期限，再用同一现货敞口比较三种方向的剩余保护、反弹回吐和可核成本。把这段经济期限与下次取得新证据重算的时点分别交付。较远期限的证据不足时，保留已成立的短期方向，明确缺哪项观察会影响之后的选择。即使价格仍在下降，保护已不足以抵偿成本与回吐时可现价先减；卖压与敞口仍足以支持保护时可维持或加强。建议减弱时给现价、同合约回补价带或观察信号。实际期货数量未知时以每 BTC 表达。
 
@@ -147,14 +153,14 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 当前 opportunity_basis=DISCOUNT_RECOVERY 的预览与采纳按以下接口承接。
 
 - trading.personal 的 topup_comparison={} 返回共享资金、三组和 previous_groups。主账户已核可调配 USDC、USDT 按面额 1:1 合计，按日期优先覆盖后续两期定投及已建议待结算款。各组和并发投入共用同一分母，订单按原权重和真实结算币处理。
-- 公开 holding_estimate 可给 ranges={base:{low,high},adverse:{low,high},delayed?:{low,high}}。供既有消费者读取的同名标量采用该区间下界，作者可省略标量，由入口计算。延迟估值给 delay_basis。股票代币的 share_terms 可用同样的 ranges，按已有权益与汇率换算完整区间。checkpoint 可标明统一估值检查点，holding_case.horizon 继续解释各成分自身的经济兑现期限。检查点价值说明尚未兑现的价值和假设，区间上下界完整留在记录，避免把下界当作精确预测。沿用点估值时按原期限比较。
-- 每组在 topup.groups 给 decision、reason、reconsider_when，并给 recovery={stance,basis,now,wait_price,wait_evidence,condition_ids,review_ref?}。basis={source,quote} 引本组冻结估值，condition_ids 引本次个人决定中按原公开问题登记的条件。now、wait_price、wait_evidence 分别解释当前参与和两种等待的实际取舍。BUY 的 stance 为 VALUE 或 CONFIRMATION，WAIT 为 WAIT_PRICE、WAIT_EVIDENCE、PAUSED 或 REVALUE，待核为 UNRESOLVED。UNRESOLVED 给 gap，basis 可随已取得的依据提供。资金可用且估值不完整仍选 WAIT 时，给本组冻结依据 exclusion_basis 及 recovery.gap_effect。用缺失成分推翻排序所需的收益或独立证据说明为何能排除小额参与。单一成分的风险须落实到组合贡献。做不到就给受影响组 UNRESOLVED，已知部分继续比较。
-- 数量预览用 sizes、books 和费用来源。按本组风险选择有意义的候选比例，查看 outcomes、return_ranges_pct、追加本金及共同下行。报告只选改变决定的数字。波动、相关性和压力情景供判断风险承受能力，金额由配置作者解释。有可用资金的 WAIT_PRICE、WAIT_EVIDENCE 至少测一档小额。给 sizes 的 BUY、WAIT 同时给 recovery.alternative_pct、tradeoff、staged。前者选已测不同档位或相对买入的留存 0，后两项写明为何优于该金额及分批节奏与错失代价。report_tradeoff=true 仅用于取舍影响正文时，tradeoff 接在“与…相比，”之后。无资金或独立受损暂停时，允许说明实际约束。
+- 公开 holding_estimate 可给 ranges={base:{low,high},adverse:{low,high},delayed?:{low,high}}。供既有消费者读取的同名标量采用该区间下界，作者可省略标量，由入口计算。延迟估值给 delay_basis。股票代币的 share_terms 可用同样的 ranges，按已有权益与汇率换算完整区间。checkpoint 可标明统一估值检查点，holding_case.horizon 继续解释各成分自身的经济兑现期限。检查点价值说明尚未兑现的价值和假设，区间上下界完整留在记录，避免把下界当作精确预测。沿用点估值时按原期限比较。 估值有适用期限时给 valid_until。剩余风险价值有独立依据时给 risk_value、risk_basis，取值在 adverse 与 base 间。缺值时保留 risk_value_gaps，不能把压力直接当最可能结果。足以覆盖不确定性的折价给小于保守价值的 discount_ceiling、discount_basis 与有效期。VALUE 入场按实际买入均价逐项核对已声明的上限，超出时重估或等待。无单独终值但能独立约束区间时，在 holding_value_gap 之外给 holding_bounds={asset,currency,horizon_days,low,high,premise,valid_until}，按统一检查点估值时以 checkpoint 代替 horizon_days，引真实经济观察。
+- 每组在 topup.groups 给 decision、reason、reconsider_when，并给 recovery={stance,basis,now,wait_price,wait_evidence,condition_ids,review_ref?}。basis={source,quote} 引本组冻结估值，condition_ids 引本次个人决定中按原公开问题登记的条件。now、wait_price、wait_evidence 分别解释当前参与和两种等待的实际取舍。BUY 的 stance 为 VALUE 或 CONFIRMATION，WAIT 为 WAIT_PRICE、WAIT_EVIDENCE、PAUSED 或 REVALUE，待核为 UNRESOLVED。UNRESOLVED 给 gap，basis 可随已取得的依据提供。资金可用且估值不完整仍选 WAIT 时，给本组冻结依据 exclusion_basis 及 recovery.gap_effect。仅当各档同期限独立估值区间的上界也不能支持参与，才可以凭有缺口的估值主动等待。missing_break_even_pct 只用于敏感性分析。IMPAIRED 时暂停受影响组并在 spot_discipline 重评相应存量，不能以 REVALUE 隐去缺项。单一成分的风险须落实到组合贡献。做不到就给受影响组 UNRESOLVED，已知部分继续比较。
+- 数量预览用 sizes、books 和费用来源。按本组风险选择有意义的候选比例，查看 outcomes、return_ranges_pct、追加本金及共同下行。报告只选改变决定的数字。波动、相关性和压力情景供判断风险承受能力，金额由配置作者解释。有可用资金的 WAIT_PRICE、WAIT_EVIDENCE 至少测一档小额。给 sizes 的 BUY、WAIT 同时给 recovery.alternative_pct、tradeoff、staged。前者选已测不同档位或相对买入的留存 0，后两项写明为何优于该金额及分批节奏与错失代价。report_tradeoff=true 仅用于取舍影响正文时，tradeoff 接在“与…相比，”之后。无资金或独立受损暂停时，允许说明实际约束。 BUY 至少比较两档和现金。对拟买和有依据的条件金额，核对 capacity 中原敞口、追加、共同下行损失、当期支付币种与未来两期预留后的余力。选择能在进一步下跌后仍保留合理下一批的金额。默认试算再来同一档，采用另一可负担档位用 recovery.next_pct 和 next_size_reason 解释。试算不预先分配下一批。组合汇总后按结算币核实际占用并列下一批可能的换币需要。新价格跨过含费折价或经济证据改变就重算。首笔与后续金额都由风险和价格决定，不预设比例、天数或单次亏损限额。
 - BUY 给 opportunity_id、唯一 tranche_id、pct、size_reason、覆盖该比例的 sizes 和 basket_comparison。每腿绑定当轮可成交卖盘及冻结估值，fees 绑定主账户费率或适用公开费率。VALUE 支持本轮首次形成的独立判断。CONFIRMATION 给原 watch 和其登记后的 observation，已有 MARKET_CONDITION 沿原 origin、condition_id 和 review_ref 核后置事实。后续新增批次给 increment_basis={source,quote}，说明相对前次建议实质改变的价格价值或经济判断，并取得前次建议之后的新报价。重复批次沿原占用核算，已确认扣款和部分结算沿真实回执核销。金额跟随当前现金、已有敞口、共同下行与成本。
-- 预览 topup_comparison 和采纳时的同组字段一致。attribution 按本档已预留成本和成交步长拆分本金。outcomes 仅扣入场费用。after_same_exit_fee 假设退出再次承担各腿同额交易费，未另计未来换汇。missing_break_even_pct 给缺估值部分合计需要的持有收益率，使整组在相应情景扣入场成本后与面额留存打平。它是检验边界，不作收益预测或理财门槛。MARK、MIXED 保留为参考。execution_gaps 按成分列出缺盘口、数量与步长限制、时段或费用证明。若估值明确支持参与，仅执行依据不足，给 UNRESOLVED、gap 和有冻结 basis 的 recovery.conditional_pct，引用已测档位。该档只表达待复核的参与倾向，正式金额仍待核，不占款。缺交易深度或缺成本的备选不能算作可成交。
-- 证据足够时给 paths 数组，每项 {pct,first_pct,scenario,wait_price,wait_evidence,basis}。前两项取已测的大、小两档，scenario 取共同终值情景。两种等待各给 {move_pct,cost,second_cost}，分别为相对同一篮子当前买价的变动百分数、延后整笔及只加第二笔的入场费金额。未等到用 null。entry_paths 在固定期末价值下比较整笔、首笔、等待和分批，假设后续能按该价格与比例足量买到，闲置按面额留存。用 basis 说明反弹、续跌、未触发和假设依据。无法量化的影响保留在 staged。
+- 预览 topup_comparison 和采纳时的同组字段一致。attribution 按本档已预留成本和成交步长拆分本金。outcomes 仅扣入场费用。after_same_exit_fee 假设退出再次承担各腿同额交易费，未另计未来换汇。missing_break_even_pct 给缺估值部分合计需要的持有收益率，使整组在相应情景扣入场成本后与面额留存打平。它是检验边界，不作收益预测或理财门槛。MARK、MIXED 保留为参考。execution_gaps 按成分列出缺盘口、数量与步长限制、时段或费用证明。若估值明确支持参与，执行或存量敞口不足以核实，给 UNRESOLVED、gap 和有冻结 basis 的 recovery.conditional_pct，用 size_reason 解释已测档位、共同损失与下一笔余力。该档只表达待复核的参与倾向，正式金额仍待核，不占款。缺交易深度或缺成本的备选不能算作可成交。
+- 证据足够时给 paths 数组，每项 {pct,first_pct,scenario,wait_price,wait_evidence,basis}。前两项取已测的大、小两档，scenario 取共同终值情景。两种等待各给 {move_pct,cost,second_cost}，分别为相对同一篮子当前买价的变动百分数、延后整笔及只加第二笔的入场费金额。未等到用 null。move_pct 可给全组同一个变动或各成分映射。证据变化时给 revised_values（变动的各成分在同一检查点的新单位终值）和 revision_basis。新终值同时重算整笔、首批和后买，分别检验只改价、只改证据、价格与价值同降。entry_paths 在同一检查点比较整笔、首笔、等待和分批，假设后续能按该价格与比例足量买到，闲置按面额留存。用 basis 说明反弹、续跌、未触发和假设依据。对原本可比较但缺后续价格或触发条件的情形给 recovery.path_gap，写明缺口和会影响首批的阈值。
 - 用同一套报价预览并采纳各组测算。research_only.retain_unvalued 测算暂留缺值部分、其余维持原数量，估值完整时 leave_out 逐一留存成分。已能估值并不说明有折价。REFERENCE 仅按参考价和费表测算，SCENARIO 沿用原数量和费用假设，UNPRICED 保留缺口。no_later_fill 在两档共同期限、价格口径和成分一致时比较整笔、只买首笔和始终未等到入场的损益，闲置按面额计，REPEAT_ENTRY 假设退出交易费与入场相同，ENTRY_ONLY 仅含入场费。结合每组独立的折价、修复路径和敞口说明何时加下一笔。
-- 折价分化、缺值或集中风险影响金额时，按相对折价及现有敞口另给 research={discounted_assets?,new_weights?,basis}。前者为保持原数量的折价成分子集，其余留存。后者为当前组内新增款的正权重映射，合计 100，未分配标的省略。按同一笔钱单独复算费用、盘口和下行。research_only 仅作研究，不进入正式金额、已建议批次、存量或资金占用。正式改变配比、拆组、保护工具和预算须另行确认。
+- 部分标的独立估值已到有依据的折价、其余缺值时，必须给 research={discounted_assets,pct,basis,tradeoff,rule_review}。pct 取已测额度，保留被选标的原数量，列出各腿本金、总支出、留存、费用或缺口、基础和压力代价，以及集中度或错失风险。rule_review 选 KEEP、RECONSIDER 或 UNRESOLVED，tradeoff 说明原因。缺单独费率列毛额及成本临界值，避免宣称净收益或明确建议改配。另比重分配可给 new_weights（同组成分，合计 100），重新核费用、盘口和下行。research_only 不进入正式金额、已建议批次、存量或资金占用。正式改变配比、拆组、保护工具和预算须另行确认。
 - topup_comparison={} 的 resolved_tests 列上次等待已得到支持、反证或改判的复评。按原问题、原期限在 recovery.reassessment 说明重新定价结果。仍选等待须给新的冻结 basis 及 remaining_risk，说明即使小额也不合算的独立依据。新问题登记在本次条件，承接原问题用 predecessor。不能只滚动核验日期或换一个理由。
 - 重要改判用 trading.review 复评原条件，judgement_change.source 可指向原个人 basket/<组ID> 或公开 valuation/<名称>，after 写改变后的经济判断。本组 recovery.review_ref 引该次真实复评。即使金额为零，转为价值受损或暂停的原因也进入反馈。每个机会持续保留原问题，阶段性加仓有各自批次。
 - 组合汇总各组后再核全部资金占用、结算币、成长等共同风险与各定投日余额。报告先给本轮补仓总额，再给各组金额、决定性理由和改判条件。跨轮沿最近实收更新，兑现事实、判断变化与实际操作各依原证据。
@@ -165,13 +171,18 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 
 按同一风险窗口看承受回撤、减少现货和保护后的组合净效果。保护用于重大损失风险，依据持续性、剩余敞口及保护净值裁决，风险消退或成本超过剩余价值时减弱或退出。空仓比较维持零与新开，有仓比较加强、保留、减弱和退出，仓位未知给每 BTC 条件方向并说明核实范围。核实时间只证明当次状态。
 
-可行方向给 unit_assessment.protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until?,gap?}。alternative 为另一可行方向，后三种取舍写同一期限的风险和净效果，scale 说明保护范围及规模依据，release 说明减保或退出条件。scenarios 的同期限比较增加 role、spot_change、spot_sale_cost。CONTINUATION 跌破同合约 recent_low 且低于现价，REBOUND 回到现价以上，RETEST 仅重试前低。更远期情景不填 role。各值均为每 BTC 的 USDT，spot_change 是保留现货的有符号变动，spot_sale_cost 是立即卖出单位成本。资金费有符号，未知成本或现货变动给 null。合约毛额与净额分开，有依据才计算一单位现货配一单位空单的情景净值。缺同期限破位或反弹估计时用 gap 解释影响并给能改判的观察。续跌幅度参照同窗波动、订单深度或历史相似破位，轻微跌破不能代替重大损失估算。给定一条净盈利的延续路径和一条净亏损的反弹路径时，two_case_break_even_pct 表示只在这两个结果中保护净值持平所需的延续概率。实际概率及更深风险另核。
+主账户 BTCUSDT 合约以本轮完整或连续的直接证据为准。last_verified_position 仅作历史。status=UNKNOWN 时，在 result.conditional_actions.ABSENT 和 PRESENT 各填 {decision,reason}。前者限 KEEP 或 INCREASE，后者按四方向选一并与 result.decision 一致，direction_comparison 给四项。空仓有据才只给两项。按当时实际现货论证覆盖和代价，未核实数量不推断名义规模或用户成交。上涨透支且重大损失风险扩大时即比较保护，跌后重新计算剩余跌幅与回吐。现货低价增持和减弱保护可以同时成立。
 
-沿 trading.review 的原 target、condition_id 和后置公开 evidence 记录 benchmark_comparison。月度沿用原字段。其余给 kind、start_at、end_at、basis，起点取该版本 known_ms 对应的 ISO 时间，终点在原期限内，未满期结果仅作阶段比较。明确收盘时点、含分配的回报、报价与费用假设。任何假设均不推断个人成交。已结条件保留原结果，收益更新不改变原预测期限，按原版本和经济机会去重。
+公开冻结后取 trading.book_quote 的 symbol=BTCUSDT-PERP。unit_assessment.basis、current_price 保留冻结合约研究价，decision_quote 传本轮返回的 source。按买一比较新开、卖一比较现有空单继续相对现在回补。scenarios 每项用 exit_price、fees_slippage、funding 和有符号的 hold_cost_difference（未来回补成本减现在回补成本），未知为 null。拿不到盘口时用 quote_gap 替代 decision_quote，给条件方向、不报 NOW。会反转理由的价格填 switch_prices。发出前服务重核最新盘口，跨过价带、判断界线、盈亏符号或已过期时，按本轮原市场重新报价、重评及替换尚未送出的版本。已发或 UNKNOWN 沿原投递核实。
 
-- TOPUP 给 basket、原备选 pct、以原入场价为起点的各腿 returns_pct、cash_pct 和整组退出费金额 exit_cost。按冻结天数复核，记录等待错失上涨或避免下跌。另有中间时点证据时给 later={at,first_pct?,cash_before_pct,entry_cost,returns_pct,exit_cost}，first_pct 取原小档，省略表示整笔延后。同步核对入场前现金收益、后一次入场费、后段各腿含分配回报和合计退出费。
-- HEDGE 给同合约 exit_price、funding、fees_slippage、可核时的 spot_change。有独立定期保护窗口时事前在 protection.until 写明到期时间，未给时仅比较到原核验节点。区分每 BTC 的保护净贡献与真实账户盈利。未知成本给 null。
-- SPOT 在原个人成员的复评中引用包含该成员的准确 portfolio，起点取该组合 known_ms，给 asset、price、currency、return_pct、cash_pct 和每单位 sale_cost，比持有与减持。结合原组合的共同敞口及可核同期净值路径复查回撤，缺现金流调整或连续净值时不从端点推算最大回撤。各类扩展复评可给 portfolio_indices={方案名:[{at,index},…]}，同一时点序列含起止与中间点，index 为剔除出入金后的净值指数。服务计算采样点最大回撤百分数，注明采样频率及期间费用。
+可行方向给 unit_assessment.protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?}。until 取保护的经济终点，与定时复核分开。alternative 为另一可行方向，后三种取舍写同一期限的风险和净效果，scale 说明保护范围及规模依据，release 说明减保或退出条件。scenarios 的同期限比较增加 role、spot_change、spot_sale_cost。CONTINUATION 跌破同合约 recent_low 且低于现价，REBOUND 回到现价以上，RETEST 仅重试前低。更远期情景不填 role。各值均为每 BTC 的 USDT，spot_change 是保留现货的有符号变动，spot_sale_cost 是立即卖出单位成本。资金费有符号，未知成本或现货变动给 null。合约毛额与净额分开，有依据才计算一单位现货配一单位空单的情景净值。缺同期限破位或反弹估计时用 gap 解释影响并给能改判的观察。续跌幅度参照同窗波动、订单深度或历史相似破位，轻微跌破不能代替重大损失估算。给定一条净盈利的延续路径和一条净亏损的反弹路径时，two_case_break_even_pct 表示只在这两个结果中保护净值持平所需的延续概率。实际概率及更深风险另核。
+
+个人阶段用 `trading.personal {performance:{from_at,to_at?,kind?,limit?}}`，按实收区间核原件、重复、明确期限和到期缺口。到期按原 target、condition_id、evidence、explanation 和 benchmark_comparison 提交 `trading.review`。仅核收益时用 outcome=MEASURED，原经济条件保持独立。比较给 kind、clock、start_at、end_at、basis。DELIVERED 另给 report_id，按确切实收后首个可比价衡量。DECISION 按形成后算，只用于分析延迟。原研究价作参照。终点不得延长，未满期、未触发、缺成本、未送达和仅有复核时点的代理样本分列。重叠窗口、同一市场观察和同一计划日的多次复评不能当独立胜率。实收后若原触发价从未出现，保留未触发，仅作机会成本对照。均不推断个人成交。
+
+- MONTHLY、TOPUP、SPOT 用 price_paths，按原资产列 {unit,entry,exit,distribution?,distribution_basis?}。entry 与 exit 各用 {source,quote,price}，引用本次 evidence 的原行情及标时，核实同一资产、权利、复权、汇率和成交方向。若分配另计要注明依据，避免重复。服务据此复算收益。MONTHLY 起点不早于政策日，另给 cash_pct 与各比较档的 costs、cost_basis，或有依据的 net_returns=true。原 checkpoint 缺失不事后补造。
+- TOPUP 给 basket、原 pct、cash_pct、entry_cost、exit_cost。按共同检查点复核等待错失或避免的损益。能观察分批时给 later={at,price_paths,entry_cost,exit_cost,cash_before_pct,first_pct?,first_cost?,first_price_paths?}，引用实际后置价格和成本，首批价格不同时单独取样。缺触发依据保留留存路线。
+- HEDGE 用 `trading.book_quote {symbol:"BTCUSDT-PERP",comparison:{target,condition_id,clock,report_id?}}` 取原窗口的交易所公开聚合成交和资金费。返回 evidence、samples、benchmark_comparison。传回原取样字段，补有依据的 fees_slippage、hold_cost_difference 和 basis，缺费用填 null，现货同步可核才给 spot_change。区分每 BTC 新开净额和续持相对回补净额。成交代理不代表个人成交价、当时可成交深度或实际盈亏。
+- SPOT 在原个人成员的复评中引用包含该成员的准确 portfolio，起点不早于该组合采用时间，给 asset、currency、cash_pct 和每单位 sale_cost，比持有与减持。结合原组合的共同敞口及可核同期净值路径复查回撤，缺现金流调整或连续净值时不从端点推算最大回撤。各类扩展复评可给 portfolio_indices={方案名:[{at,index},…]}，同一时点序列含起止与中间点，index 为剔除出入金后的净值指数。服务计算采样点最大回撤百分数，注明采样频率及期间费用。
 
 ## 存量、历史损益与账户更正
 

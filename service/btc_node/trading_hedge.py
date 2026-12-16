@@ -1,0 +1,132 @@
+"""Main BTC hedge. Independent market, marginal order, dispatch and outcome clocks."""
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+
+from . import binance_prices, trading_decisions as dec
+from .codec import Conflict, millis, stamp
+
+
+def book(content, receipt):
+    data = json.loads(content)
+    if (receipt.get('url') != binance_prices.BTC_PERPETUAL_BOOK or receipt.get('instrument') != 'BTCUSDT-PERP'
+            or not isinstance(data, dict) or data.get('symbol') != 'BTCUSDT' or type(data.get('time')) is not int
+            or type(data.get('lastUpdateId')) is not int):
+        raise ValueError('use the native timestamped BTCUSDT perpetual book')
+    when = data['time']
+    received = millis(receipt['received_at'])
+    if not 0 <= received - millis(receipt['requested_at']) <= 60_000 or not 0 <= received - when <= 60_000:
+        raise ValueError('the contract quote is stale or its clock is inconsistent')
+    values = {key: dec._decimal(data.get(key), key) for key in ('bidPrice', 'askPrice', 'bidQty', 'askQty')}
+    if min(values.values()) <= 0 or values['bidPrice'] > values['askPrice']:
+        raise ValueError('use positive, uncrossed bid and ask prices and sizes')
+    return {'instrument': 'BTCUSDT-PERP', 'observed_at': stamp(datetime.fromtimestamp(when / 1000, timezone.utc)),
+            'received_at': receipt['received_at'], 'update_id': data['lastUpdateId'],
+            **{k: dec._amount_text(v) for k, v in values.items()}}
+
+
+def decision_quote(db, source, market, run_ref, at):
+    if not isinstance(source, dict) or source.get('type') != 'BLOB' or not isinstance(source.get('digest'), str):
+        raise ValueError('use decision_quote=source from trading.book_quote for BTCUSDT-PERP')
+    digest = source['digest'].removeprefix('sha256:')
+    meta = db.metadata('trading.public.' + digest) or {}
+    if (not market or not run_ref or meta.get('execution_basis') != {'market': market, 'run': run_ref}
+            or not meta.get('direct_book_receipt') or meta.get('digest') != digest):
+        raise Conflict('re-quote the contract in this run after freezing the independent market')
+    evidence = db.value(digest)
+    quote = book(evidence['content'], meta['direct_book_receipt'])
+    if (evidence['url'] != binance_prices.BTC_PERPETUAL_BOOK or millis(quote['received_at']) > millis(at)
+            or millis(at) - millis(quote['observed_at']) > 15 * 60_000):
+        raise Conflict('refresh the decision book in the current personal phase')
+    return {**quote, 'source': {'type': 'BLOB', 'digest': digest}}
+
+
+def conditional_actions(raw, choice):
+    if not isinstance(raw, dict) or raw.keys() != {'ABSENT', 'PRESENT'}:
+        raise ValueError('current short unknown: supply conditional_actions.ABSENT and PRESENT with decision and reason')
+    result = {}
+    for key, branch in raw.items():
+        actions = {'INCREASE', 'KEEP'} if key == 'ABSENT' else dec.SHORT_DIRECTIONS | {'EXIT'}
+        if not isinstance(branch, dict) or branch.get('decision') not in actions:
+            raise ValueError('compare opening vs staying flat, and separately evaluate an existing short')
+        if key == 'PRESENT' and branch['decision'] != choice:
+            raise ValueError('use the conditional PRESENT decision for the held-position comparison')
+        result[key] = {'decision': branch['decision'], 'reason': dec._text(branch.get('reason'), key + ' hedge rationale')}
+    return result
+
+
+def hedge_effects(scenarios, quote):
+    """Opening crosses the bid. Keeping a short forgoes covering at today's ask."""
+    for s in scenarios:
+        gross = Decimal(quote['askPrice']) - Decimal(s['exit_price'])
+        cost = s.get('hold_cost_difference')
+        net = (gross + Decimal(s['funding']) - Decimal(cost)
+               if cost is not None and s.get('funding') is not None else None)
+        s['hold_minus_cover_per_btc'] = dec._amount_text(net) if net is not None else None
+        if s.get('spot_change') is not None:
+            change = Decimal(s['spot_change'])
+            s['basis_change'] = dec._amount_text(Decimal(s['exit_price']) - Decimal(quote['bidPrice']) - change)
+            if 'per_btc' in s:
+                s['per_btc']['keep_existing'] = dec._amount_text(change + net) if net is not None else None
+
+
+def _sign(x):
+    return None if x is None else (1 if Decimal(x) > 0 else -1 if Decimal(x) < 0 else 0)
+
+
+def sensitivities(rows):
+    """A scale-free change test, never a probability or an instruction to trade."""
+    result = []
+    for field in ('net_per_btc', 'hold_minus_cover_per_btc'):
+        pair = [s.get(field) for role in ('CONTINUATION', 'REBOUND') for s in rows if s.get('role') == role]
+        result.append([_sign(n) for n in pair])
+        result.append(_sign(sum(map(Decimal, pair))) if len(pair) == 2 and None not in pair else None)
+    return result
+
+
+def check_price(result, quote, at):
+    """Reprice original exits at dispatch. Never mutate the signed advice or reuse a stale side."""
+    unit = result['unit_assessment']
+    prior = unit['decision_quote']
+    if (millis(at) >= min(millis(unit['protection']['until']), millis(result['valid_until']))
+            or millis(quote['observed_at']) < millis(prior['observed_at'])
+            or not millis(quote['received_at']) <= millis(at) <= millis(quote['observed_at']) + 60_000):
+        raise Conflict('the contract evaluation window or dispatch quote expired; reassess before dispatch')
+    scenarios = unit.get('scenarios', [])
+    keys = {'case', 'role', 'exit_price', 'funding', 'fees_slippage', 'spot_change', 'spot_sale_cost', 'hold_cost_difference'}
+    raw = [{k: v for k, v in row.items() if k in keys} for row in scenarios]
+    revised = dec.hedge_scenarios(Decimal(quote['bidPrice']), raw) if raw else []
+    hedge_effects(revised, quote)
+    changed = sensitivities(scenarios) != sensitivities(revised)
+    for s in revised:
+        if (s.get('role') == 'CONTINUATION' and Decimal(s['exit_price']) >= Decimal(quote['bidPrice'])
+                or s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])):
+            changed = True
+    limits = list(unit.get('switch_prices', ()))
+    zone = result.get('value_zone', {})
+    limits.extend(zone[k] for k in ('lower', 'upper') if k in zone)
+    low = unit['protection'].get('recent_low')
+    if low:
+        limits.append(low)
+    for limit in limits:
+        for side in ('bidPrice', 'askPrice'):
+            if _sign(Decimal(prior[side]) - Decimal(limit)) != _sign(Decimal(quote[side]) - Decimal(limit)):
+                changed = True
+    if changed:
+        raise Conflict('the dispatch book crossed a decision boundary; refresh BTCUSDT-PERP, reassess and supersede the unsent report')
+    return {'quote': quote, 'checked_at': at, 'constant_cost_sensitivity': revised}
+
+
+def dispatch_check(record):
+    result = record['payload']['result']
+    unit = result.get('unit_assessment') or {}
+    if 'research_price' in unit and millis() >= min(millis(unit['protection']['until']), millis(result['valid_until'])):
+        raise Conflict('the original protection assessment expired before dispatch')
+    if not unit.get('decision_quote'):
+        return None
+    try:
+        content, receipt = binance_prices.perpetual_book()
+        quote = book(content, receipt)
+    except binance_prices.ERRORS as error:
+        raise Conflict('no current dispatch book; reassess conditionally with quote_gap before sending') from error
+    return {**check_price(result, quote, stamp()), 'receipt': receipt, 'decision': dec.binding(record)}

@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from .codec import utc, stamp
 
 SPOT = 'https://api.binance.com/api/v3/'
+BTC_PERPETUAL_BOOK = 'https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=BTCUSDT'
 COINBASE = 'https://api.exchange.coinbase.com/products/USDT-USD/'
 RWUSD_TERMS = 'https://www.binance.com/en/support/announcement/detail/b7b32965fc1e4c94a8bd290e5db56a82'
 RWUSD_LAUNCH = int(utc('2025-07-28T09:00:00Z').timestamp())
@@ -196,6 +197,11 @@ def ticker(pair):
     if data.get('symbol') != pair or min(Decimal(data[k]) for k in ('bidPrice', 'askPrice', 'askQty')) <= 0:
         raise ValueError('no executable native book')
     return content, receipt
+
+
+def perpetual_book():
+    content, receipt = get(BTC_PERPETUAL_BOOK)
+    return content, {**receipt, 'instrument': 'BTCUSDT-PERP'}
 
 
 def spot_book(pair, limit=20):
