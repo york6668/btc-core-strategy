@@ -640,7 +640,7 @@ def _main_hedge_line(payload, choice, transition):
                     prefix = '主账户当前仓位待核。'
                 flat = branches['ABSENT']
                 opening = '考虑新开保护' if flat['decision'] == 'INCREASE' else '暂不开保护'
-                prefix += f"若空仓，{opening}。{flat['reason']} "
+                prefix += f"空仓时，{opening}。{flat['reason']} "
             elif status in ('ABSENT', 'PRESENT'):
                 confirmation = payload['policy']['position_confirmation']
                 when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
@@ -648,7 +648,7 @@ def _main_hedge_line(payload, choice, transition):
             if status == 'ABSENT':
                 action = '考虑新开保护' if choice == 'INCREASE' else '暂不开保护'
             else:
-                action = ('若已有空单，' if branches else '') + {
+                action = ('有空单时，' if branches else '') + {
                     'KEEP': '保留现有保护', 'INCREASE': '考虑加强保护', 'REDUCE': '考虑减弱保护', 'EXIT': '考虑解除保护'}[choice]
                 if choice == 'REDUCE':
                     zone = result.get('value_zone', {})
