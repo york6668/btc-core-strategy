@@ -255,6 +255,25 @@ def research_choice(row, cases):
             'tradeoff': decisions._text(raw.get('tradeoff'), 'cost, concentration and case for retaining or reviewing the rule')}
 
 
+def _retain_partial_comparison(group, cases):
+    """Expose an existing sensitivity to the reviewer, without declaring a discount or changing the action."""
+    review = group['recovery']
+    if (not cases or group['decision'] != 'UNRESOLVED' or review.get('assessment') != 'VALUATION_UNKNOWN'
+            or review.get('conditional') or group.get('research_only')):
+        return
+    case = min(cases, key=lambda c: Decimal(c['amount']))
+    trial = case.get('research_only', {}).get('retain_unvalued', {})
+    effects = trial.get('after_same_exit_fee') or trial.get('gross_before_costs', {})
+    remaining = trial.get('cash_held', trial.get('retained_before_exit'))
+    if (not trial.get('principal_by_asset') or not {'BASE', 'ADVERSE'} <= effects.keys()
+            or Decimal(effects['BASE']) <= 0 or case.get('depth_covers_size') is False
+            or remaining is None or Decimal(remaining) < 0 or any(Decimal(v) <= 0 for v in trial['principal_by_asset'].values())
+            or any(case['leg_values'][a].get('state') not in ('OPEN_RISK', 'INTACT') for a in trial['assets'])):
+        return
+    # Freeze only the reference to the smallest measured size. The figures already belong to this case.
+    review['partial_comparison_pct'] = case['pct']
+
+
 def preview(db, policy, selected, market, previous, at, request, run_ref):
     prior = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
     funds = policy.get('planning_funds', {})
@@ -594,6 +613,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             if candidate:
                 result['research_only'] = candidate
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, base, at)
+            _retain_partial_comparison(result, cases)
         else:
             opposed = any(min(Decimal(v) for v in r['advantage'].values()) < 0 < max(Decimal(v) for v in r['advantage'].values())
                           for c in cases for r in c.get('cash_routes', ()) if r.get('advantage'))
@@ -695,6 +715,30 @@ def retained_text(plan):
     return f"预留定投后{qualified}留存 {retained:,.2f} U"
 
 
+def _partial_comparison_text(group, pct):
+    case = next(c for c in group['cases'] if c['pct'] == pct)
+    trial = case['research_only']['retain_unvalued']
+    legs = '、'.join(f"{a} {Decimal(v):.2f}" for a, v in trial['principal_by_asset'].items())
+    total = f"（共 {Decimal(trial['principal']):.2f}）" if len(trial['assets']) > 1 else ''
+    marks = '参考价' if case['price_basis'] != 'OFFER' or trial['status'] == 'REFERENCE' else ''
+    omitted = '、'.join(f"{a} {Decimal(v):.2f}" for a, v in case['attribution']['principal'].items()
+                       if a not in trial['assets'])
+    if trial.get('after_same_exit_fee'):
+        effects = trial['after_same_exit_fee']
+        cost = Decimal(trial['amount']) - Decimal(trial['principal'])
+        remaining = f"入场成本约 {cost:.2f}，余 {Decimal(trial['cash_held']):.2f}"
+        basis = '假设退出交易费相同'
+    else:
+        effects = trial['gross_before_costs']
+        remaining = (f"若按整组估费 {Decimal(trial['whole_entry_reserve']):.2f}，余约 "
+                     f"{Decimal(trial['retained_before_exit']):.2f}，局部费用待核")
+        basis = '扣费前'
+    excluded = f"，未计入 {omitted}" if omitted else ''
+    return (f"仅作{marks}对照，按 {case['amount']} {group['currency']} 档原数量，已估部分本金为 {legs}{total}{excluded}。"
+            f"{remaining}。{basis}，基础／压力情景约 {Decimal(effects['BASE']):+.2f}／"
+            f"{Decimal(effects['ADVERSE']):+.2f} {group['currency']}。")
+
+
 def scenario_text(group):
     if group.get('recovery'):
         lines = []
@@ -737,6 +781,8 @@ def scenario_text(group):
                           f"{Decimal(gross['ADVERSE']):+.2f} {unit}")
             lines.append(f"仅作研究，按 {study['comparison_budget']} {unit} 试算 {parts}，{amounts}{effect}。"
                          + rule[study['rule_review']] + '。' + study['tradeoff'])
+        elif group['recovery'].get('partial_comparison_pct'):
+            lines.append(_partial_comparison_text(group, group['recovery']['partial_comparison_pct']))
         return ' '.join(lines)
     cases = group.get('cases') or []
     if not cases:
