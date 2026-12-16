@@ -1535,6 +1535,9 @@ def _confirmed_display(db, value, receipt, *, body=None):
         raise Conflict('native display does not identify the actual sent request')
     assistant = receipt['assistant']
     _exact(assistant, 'record_ref parent_request_ref role body completed tool_calls completed_at', 'actual assistant message')
+    if not isinstance(assistant['tool_calls'], list):
+        raise ValueError('assistant.tool_calls must be the actual list, not a count. Re-read the same completed turn '
+                         'and confirm this request again, using [] only if no tools were called. Do not send again.')
     if (assistant['role'] != 'assistant' or assistant['completed'] is not True
             or assistant['record_ref'] not in refs or assistant['record_ref'] == receipt['request_ref']
             or assistant['parent_request_ref'] != receipt['request_ref']

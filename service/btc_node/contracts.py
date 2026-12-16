@@ -133,6 +133,8 @@ MARKET_RESULT = {
                    'Identify a mechanism or valuation change before carrying an intraday observation into that horizon. '
                    'For an established cycle path supply primary or an alternative as {source,quote,implication}. '
                    'Use source=thesis/<key>/<field> for its economic premise. Explain what it means at this price. '
+                   'Reconcile factual claims in the implication with the dated assessments and crosscheck. '
+                   'Separate BTC spot demand from reported US fund subscriptions and redemptions in BTC_ETF. '
                    'With active cycle theses bind each path to its premise; without a thesis use economic prose. Put confirmation levels and observation times in conditions. '
                    'Submit findings={markets:{BTC,SPX,NDX},opportunities,crosscheck,risks}. Each market and crosscheck '
                    'is {conclusion,reason}, opportunities is {conclusion,tradeoff}, risks is a list of '
@@ -341,7 +343,10 @@ TRADING_FIELDS = {
                ['purpose', 'base_report_id', 'assessed_at', 'changes', 'decisions', 'reason']),
     'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT},
                        ['report_id', 'anchor_ref', 'expected_destination']),
-    'record_delivery': ({'report_id': TEXT, 'action': TEXT, 'receipt': OBJECT}, ['report_id', 'action', 'receipt']),
+    'record_delivery': ({'report_id': TEXT, 'action': TEXT, 'receipt': {**OBJECT, 'description':
+                         'For CONFIRM and CONFIRM_ARCHIVED use the original assistant.tool_calls list, [] if '
+                         'verified empty. A count is not a valid readback. Recheck the same turn without resending.'}},
+                        ['report_id', 'action', 'receipt']),
 }
 TRADING_FIELDS['preview_report'] = TRADING_FIELDS['report']
 PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_ref', *required])

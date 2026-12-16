@@ -586,6 +586,50 @@ def _product(text, default=None):
     return {'BTCUSDT': 'BTC', '比特币': 'BTC'}.get(names[-1].upper(), names[-1].upper()) if names else default
 
 
+_FUND_TREND = re.compile(
+    r'(?<![A-Za-z])(?:(?:北美|美国)(?:BTC|比特币)?(?:现货)?|(?:BTC|比特币)(?:现货)?|现货|^|(?<=[，、和与]))'
+    r'(?:基金|ETF)(?:整体|合计|已|仍)?'
+    r'(?:连续|持续|继续)(?:[一二三四五六七八九十两\d]+个?(?:交易)?日)?'
+    r'(承接|净申购|净流入|净赎回|净流出|赎回)', re.I)
+_QUALIFIED_FLOW = re.compile(
+    r'若|如果|能否|是否|假设|需要|需等|待核|未|并非|不代表|可能|预计|将|此前|上月|部分|个别|黄金|单只|'
+    r'尚待|不能|撤回|更正|不再|一旦|前提|条件|有望|明日|下周|否定|并无|缺乏|仍待|有待|不成立|反转|结束|'
+    r'概率|预期|可能性|尚无|假如|有赖|取决于|不等于|期待|一只|疑问')
+_FLOW_DATE = re.compile(r'\d+(?:/|月|-)\d+')
+
+
+def require_consistent_fund_flows(result):
+    """Reconcile an unqualified BTC fund trend with a one-sided flow record, never infer a trading direction."""
+    evidence = re.sub(r'[ \t]', '', result.get('assessments', {}).get('BTC_ETF', ''))
+    # Count only signed, reported aggregate amounts. A single fund, hypothesis or missing row is not a total.
+    signs = set()
+    for clause in re.split(r'[，,。；;\n]', evidence):
+        if (_QUALIFIED_FLOW.search(clause) or not re.search(r'总计|合计|现货基金|现货ETF|[一二三四五六七八九十两\d]+项已报', clause)
+                or not _FLOW_DATE.search(clause)):
+            continue
+        for flow in re.finditer(r'(净流入|净申购|净流出|净赎回)(?:分别|约)?(\d+(?:\.\d+)?)', clause):
+            if Decimal(flow[2]):
+                signs.add(flow[1] in ('净流入', '净申购'))
+    if len(signs) != 1:
+        return
+    findings = result.get('findings', {})
+    btc = findings.get('markets', {}).get('BTC', {})
+    claims = {'primary': investment_text(result, 'primary'), 'conclusion': result.get('conclusion', ''),
+              'markets.BTC': finding_text(btc) if btc else '',
+              'crosscheck': result.get('crosscheck') or findings.get('crosscheck', {}).get('conclusion', '')}
+    for path, text in claims.items():
+        for sentence in re.split(r'[。；！？\n]', re.sub(r'[ \t]', '', text)):
+            if _QUALIFIED_FLOW.search(sentence) or _FLOW_DATE.search(sentence):
+                continue
+            for match in _FUND_TREND.finditer(sentence):
+                if _product(sentence[:match.end()], 'BTC' if path == 'markets.BTC' else None) != 'BTC':
+                    continue
+                if (match[1] in ('承接', '净申购', '净流入')) not in signs:
+                    raise Conflict(f'{path}: {match[0]} conflicts with assessments.BTC_ETF. Reconcile the same '
+                                   'fund universe and reported dates, separate spot buying from fund flows, '
+                                   'and reassess the premise before freezing the market.')
+
+
 def _price_levels(text, product, *, registered=False):
     levels = set()
     units = set()
@@ -777,6 +821,7 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                  'assessments': assessments, **horizon}
     if scenario_sources:
         judgement['scenario_sources'] = scenario_sources
+    require_consistent_fund_flows(judgement)
     if event_comparisons:
         judgement['event_comparisons'] = event_comparisons
     if result.get('rate_expectation') is not None:

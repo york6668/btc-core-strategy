@@ -329,6 +329,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         raise Conflict('bind the economic paths to their current public cycle theses before reusing this market')
     if independent and result is None and current:
         decisions.require_thesis_scope(current['payload']['result'])
+        decisions.require_consistent_fund_flows(current['payload']['result'])
         prior_risks = (current['payload']['result'].get('findings') or {}).get('risks', [])
         if decisions.needs_risk_selection(prior_risks):
             raise Conflict('the earlier market did not select its decisive invalidations. Mark the relevant findings.risks with report:true at market adoption before reuse')
