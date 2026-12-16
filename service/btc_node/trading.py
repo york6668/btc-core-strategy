@@ -1116,6 +1116,8 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
 
 def review(db, run, *, target, condition_id, outcome, explanation, evidence, notification=None, **updates):
     from . import trading_decisions as decisions
+    if notification is not None and updates.get('also_due') is not None:
+        raise ValueError('keep economic notifications separate from repeated monthly reminders')
     snapshot = material(db, run)
     record = decisions._bound_record(Entities(db), target)
     if record['scope'] == 'PERSONAL':

@@ -297,6 +297,9 @@ TRADING_FIELDS = {
         ['expected_version', 'market', 'conclusion', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse', 'spot_discipline'],
     ),
     'review': ({'target': OBJECT, 'condition_id': TEXT, 'outcome': TEXT, 'explanation': TEXT, 'evidence': OBJECTS,
+                'also_due': {**OBJECTS, 'description': 'Optional exact monthly targets from the same check’s also_due. '
+                             'Only for one later observation with an identical KEEP assessment. Each origin retains '
+                             'its own review. For an open assessment supply a common next_review_at.'},
                 'impact': {'type': 'string', 'enum': ['KEEP', 'REVISE'],
                            'description': 'KEEP records an observation or confirmation. REVISE changes an investment claim on the target.'},
                 'judgement_change': obj({'source': TEXT, 'after': TEXT}, ['source', 'after']),

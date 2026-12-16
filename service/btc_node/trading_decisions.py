@@ -419,7 +419,7 @@ def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_v
         if kind == 'PLAN' and payload['policy']['kind'] == 'MONTHLY':
             monthly_risks = monthly_holding_risks(payload['market_inputs'], {'inputs': payload['policy']})
         transitions = _condition_transitions(objects, previous, payload['result'], prior_conditions,
-                                             at=run['known_at'], monthly_risks=monthly_risks)
+                                             at=run['known_at'], monthly_risks=monthly_risks, proposal=payload)
         payload = {**payload, **transitions}
     # The business horizon belongs to the decision itself. Generic expiry
     # handling must not require closing an unrelated or unverified forecast.
@@ -1593,6 +1593,31 @@ def applies_to_monthly_risk(condition, risks):
                                or condition['market_condition'] in valuation.get('conditions', {})))
 
 
+def _monthly_reminder(payload, condition):
+    """Identify the service-derived recheck of one open public test, never an independent deadline."""
+    policy, result = payload.get('policy', {}), payload['result']
+    source = condition.get('review_of', '')
+    cid = condition.get('market_condition')
+    if (policy.get('kind') != 'MONTHLY' or not cid or not source.startswith('valuation/')
+            or condition['id'] != source + '/' + cid or not result.get('planned_date')
+            or condition.get('observation_end') or condition.get('predecessor')):
+        return None
+    terms = payload.get('market_inputs', {}).get(source, {})
+    public = terms.get('conditions', {}).get(cid, {})
+    origin = public.get('origin')
+    if (not origin or origin.get('kind') != 'DECISION' or public.get('observation_end') or not public.get('pending')
+            or payload.get('allocation_method') != ALLOCATION_METHOD or not policy.get('basis')
+            or result.get('amount') is None or not policy.get('currency')
+            or terms.get('holding_case', {}).get('state') not in ('OPEN_RISK', 'IMPAIRED')
+            or (condition['id'] not in payload.get('condition_sources', {})
+                and public.get('next_review_at') != condition['review_at'])
+            or condition['criterion'] != f"{public['criterion']} 据此复核 {result['planned_date']} 本组定投金额。"):
+        return None
+    return (payload['allocation_method'], policy['basis'], result['planned_date'], policy['currency'],
+            result['decision'], result.get('amount'), condition['id'], condition['criterion'],
+            terms.get('holding_case', {}).get('state'), origin['object_id'], origin['version'], origin['digest'])
+
+
 def monthly_review_conditions(result, policy, risks, target, at):
     """A monthly review can reconsider only this dated contribution, from its date or its frozen holding risks."""
     values = result.get('conditions')
@@ -2177,15 +2202,81 @@ def _condition_basis(condition):
     return {key: value for key, value in condition.items() if key not in {'original_review', 'predecessor'}}
 
 
+def _condition_period(record, versions):
+    key = ('period', record['digest'])
+    if key not in versions:
+        versions[key] = _plan_period(record['payload'])
+    return versions[key]
+
+
+def _condition_version(objects, owner, version, versions, *, target=None):
+    """Share immutable versions only within one history read. Reviews still use their own cutoff."""
+    if type(version) is not int:
+        raise ValueError('a condition needs the exact decision version')
+    key = (owner['kind'], owner['object_id'], version)
+    if key not in versions:
+        record = objects.get(*key[:2], version=version)
+        if record:
+            # Historical plans include entire books, accounts and previous carry lists. Do not
+            # retain those per version or recompute their policy period for every public trigger.
+            if record['kind'] == 'PLAN':
+                _condition_period(record, versions)
+            payload = record['payload']
+            scope = {k: payload[k] for k in ('condition_sources', 'original') if k in payload}
+            scope['result'] = {'conditions': payload['result']['conditions']}
+            if payload.get('policy', {}).get('kind') == 'MONTHLY':
+                scope['reminders'] = {c['id']: _monthly_reminder(payload, c) for c in scope['result']['conditions']}
+            record = {**binding(record), 'scope': record['scope'],
+                      'known_ms': record['known_ms'], 'recorded_ms': record['recorded_ms'],
+                      'payload': scope}
+        versions[key] = record
+    record = versions[key]
+    if target is not None and (not record or target != binding(record)):
+        raise Conflict('the condition reference must match its original decision and scope')
+    return record
+
+
+def _original_reminder(objects, owner, check, versions):
+    def key(ref):
+        if ref == binding(owner):
+            return _monthly_reminder(owner['payload'], check)
+        record = _condition_version(objects, owner, ref['version'], versions, target=ref)
+        return record['payload'].get('reminders', {}).get(check['id'])
+
+    original = key(check['origin'])
+    if check['target'] != check['origin'] and key(check['target']) != original:
+        return None
+    return original
+
+
+def _reminder_key(objects, owner, check, versions):
+    if (not check['due'] or check.get('predecessor') or check.get('observation_end')
+            or (check.get('review') or {}).get('revision_required')
+            or (check.get('review_known_ms') or 0) >= millis(check['next_review_at'])):
+        return None
+    return _original_reminder(objects, owner, check, versions)
+
+
+def _group_reminders(objects, owner, checks, versions):
+    """Offer exact optional co-reviews. All due rows remain visible until actually reviewed."""
+    groups = {}
+    for check in checks:
+        key = _reminder_key(objects, owner, check, versions)
+        if key:
+            groups.setdefault(key, []).append(check)
+    for group in groups.values():
+        if len(group) > 1:
+            first, *earlier = sorted(group, key=lambda c: c['origin']['version'], reverse=True)
+            first['also_due'] = [c['target'] for c in earlier]
+
+
 def _condition_lineage(objects, record, condition, versions):
     lineage = [record]
     basis = _condition_basis(condition)
     for previous_version in range(record['version'] - 1, 0, -1):
-        if previous_version not in versions:
-            versions[previous_version] = objects.get(record['kind'], record['object_id'], version=previous_version)
-        previous = versions[previous_version]
+        previous = _condition_version(objects, record, previous_version, versions)
         if (previous and record['kind'] == 'PLAN'
-                and _plan_period(previous['payload']) != _plan_period(record['payload'])):
+                and _condition_period(previous, versions) != _condition_period(record, versions)):
             break
         if not previous or not any(_condition_basis(item) == basis for item in previous['payload']['result']['conditions']):
             break
@@ -2197,7 +2288,7 @@ def _condition_history(objects, record, condition, *, at, versions):
     condition_id = condition['id']
     source = record['payload'].get('condition_sources', {}).get(condition_id)
     if source:
-        origin = _bound_record(objects, source['target'])
+        origin = _condition_version(objects, record, source['target']['version'], versions, target=source['target'])
         if (origin['kind'] != record['kind'] or origin['object_id'] != record['object_id']
                 or origin['version'] >= record['version']):
             raise Conflict('a carried condition must refer to the original scope')
@@ -2218,10 +2309,11 @@ def _condition_history(objects, record, condition, *, at, versions):
     return origin, latest
 
 
-def _linked_condition(objects, ref, *, owner, max_version):
-    record = _bound_record(objects, ref['target'])
-    if (owner is None or record['kind'] != owner['kind'] or record['object_id'] != owner['object_id']
-            or record['version'] > max_version):
+def _linked_condition(objects, ref, *, owner, max_version, versions):
+    if owner is None:
+        raise ValueError('a condition transition needs a previous decision')
+    record = _condition_version(objects, owner, ref['target']['version'], versions, target=ref['target'])
+    if record['version'] > max_version:
         raise ValueError('condition transitions must refer to an earlier version of the same decision')
     condition = next((c for c in record['payload']['result']['conditions'] if c['id'] == ref['condition_id']), None)
     if condition is None:
@@ -2229,14 +2321,16 @@ def _linked_condition(objects, ref, *, owner, max_version):
     return record, condition
 
 
-def _condition_transitions(objects, previous, result, prior, *, at, monthly_risks=None):
+def _condition_transitions(objects, previous, result, prior, *, at, monthly_risks=None, proposal=None):
     """Keep still-open, displaced tests visible at their original version and clock."""
     version = previous['version'] if previous else 0
     carried, versions, handled, retired = {}, {}, set(), set()
     predecessor_reviews = {}
+    existing = decision_state(objects.db, previous, at=at)['conditions'] if previous else []
+    active = {c['id']: c for c in existing if not c.get('from_prior_version')}
 
     def prior_result(ref):
-        record, criterion = _linked_condition(objects, ref, owner=previous, max_version=version)
+        record, criterion = _linked_condition(objects, ref, owner=previous, max_version=version, versions=versions)
         origin, review = _condition_history(objects, record, criterion, at=at, versions=versions)
         return (origin['version'], criterion['id']), binding(review) if review else None
 
@@ -2248,6 +2342,15 @@ def _condition_transitions(objects, previous, result, prior, *, at, monthly_risk
     for condition in result['conditions']:
         cid = condition['id']
         original = prior.get(cid)
+        if (monthly_risks and original and proposal and original['review_at'] != condition['review_at']
+                and not original.get('predecessor') and active[cid]['pending']
+                and millis(original['review_at']) <= millis(condition['review_at'])
+                and millis(active[cid]['next_review_at']) <= millis(condition['review_at'])):
+            # A later public check cannot extend a personal deadline or create a second
+            # obligation for the same public observation. Only a real review can reschedule it.
+            reminder = _monthly_reminder(proposal, condition)
+            if reminder and reminder == _original_reminder(objects, previous, active[cid], versions):
+                condition['review_at'] = original['review_at']
         same_test = original is not None and _condition_basis(condition) == _condition_basis(original)
         parent_key = None
         if (same_test and 'predecessor' in original and original['predecessor'] != condition['predecessor']
@@ -2278,9 +2381,19 @@ def _condition_transitions(objects, previous, result, prior, *, at, monthly_risk
         derived['predecessor_reviews'] = predecessor_reviews
     if previous:
         open_refs = []
-        for check in decision_state(objects.db, previous, at=at)['conditions']:
+        continuing = {(check['review_ref']['object_id'], check['review_ref']['version'], check['review_ref']['digest'])
+                      for check in existing
+                      if check.get('review_ref') and check['pending']
+                      and (monthly_risks is None or applies_to_monthly_risk(check, monthly_risks))
+                      and (check['origin']['version'], check['id']) not in retired}
+        for check in existing:
             key = check['origin']['version'], check['id']
             if monthly_risks is not None and not applies_to_monthly_risk(check, monthly_risks):
+                continue
+            # Each original clock has its own assessment. Only the identical follow-up,
+            # explicitly shared in that same transaction, belongs to the lead assessment.
+            follow = (check.get('review') or {}).get('shared_followup')
+            if follow and (follow['object_id'], follow['version'], follow['digest']) in continuing:
                 continue
             if check['pending'] and key not in handled and key not in retired:
                 open_refs.append({'target': check['target'], 'condition_id': check['id'],
@@ -2373,11 +2486,48 @@ def _review_change(database, record, change, at):
     return {'target': binding(record), 'source': name, 'before': before, 'after': after}
 
 
+def _also_due(objects, current, selected, condition, others, run, evidence):
+    """Validate every recipient of an explicitly shared finding against its own original test."""
+    cid = condition['id']
+    if (not current or current['kind'] != 'PLAN' or current['payload']['policy']['kind'] != 'MONTHLY'
+            or not isinstance(others, list) or not others):
+        raise ValueError('also_due needs the other exact versions of a monthly risk check')
+    live = {(r['target']['version'], r['condition_id']) for r in current['payload'].get('open_prior_conditions', ())}
+    live.update((current['version'], c['id']) for c in current['payload']['result']['conditions'])
+    versions, originals = {}, []
+    primary = None
+    after = 0
+    for target in (binding(selected), *others):
+        if (not isinstance(target, dict) or type(target.get('version')) is not int
+                or (target['version'], cid) not in live):
+            raise Conflict('review only the pending monthly reminders listed on this decision')
+        live.remove((target['version'], cid))
+        record, test = _linked_condition(objects, {'target': target, 'condition_id': cid},
+                                         owner=current, max_version=current['version'], versions=versions)
+        check = _condition_check(objects, record, test, at=run['known_at'], versions=versions)
+        key = _reminder_key(objects, current, check, versions)
+        if not key or (primary is not None and (key != primary or
+                check['origin']['version'] >= originals[0]['version'] or record['version'] == current['version'])):
+            raise Conflict('review changed questions, deadlines, revisions or scopes separately')
+        primary = key
+        original = _condition_version(objects, current, check['origin']['version'], versions, target=check['origin'])
+        originals.append(original)
+        after = max(after, original['known_ms'], original['recorded_ms'], check.get('review_known_ms') or 0)
+    if (len({r['version'] for r in originals}) != len(originals)
+            or not _later_evidence(objects.db, objects, evidence, original=after,
+                                   cutoff=millis(run['known_at']), observation_end=None)):
+        raise Conflict('each distinct reminder requires a common subsequent observation')
+    return originals[1:]
+
+
 def record_review(database, *, target, condition_id, outcome, explanation, evidence, run,
-                  impact='KEEP', next_review_at=None, benchmark_comparison=None, judgement_change=None):
+                  impact='KEEP', next_review_at=None, benchmark_comparison=None, judgement_change=None, also_due=None):
     objects = Entities(database)
     selected = _bound_record(objects, target)
     condition = next((item for item in selected['payload']['result']['conditions'] if item['id'] == condition_id), None)
+    if also_due is not None and (impact != 'KEEP' or outcome in ('UNKNOWN', 'MEASURED') or benchmark_comparison is not None
+                                 or (outcome == 'PARTIAL' and next_review_at is None)):
+        raise ValueError('share only an evidenced monthly review, with a common next check for an open issue')
     if outcome == 'MEASURED':
         # A return observation is not evidence that a business condition resolved. In particular,
         # its horizon can be much longer than the next scheduled check on that condition.
@@ -2454,9 +2604,26 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
             meaning['judgement_change'] = change
     elif last and 'revision_review_version' in last['payload']:
         meaning['revision_review_version'] = last['payload']['revision_review_version']
-    return _save(objects, kind='REVIEW', object_id=object_id, scope=original['scope'], payload=meaning,
-                 evidence=[{'type': 'BLOB', 'digest': original['digest'], 'relation': 'ORIGINAL_JUDGEMENT'}, *references],
-                 run=run, expected_version=previous['version'] if previous else 0, reason=meaning['explanation'])
+    related = (_also_due(objects, current, selected, condition, also_due, run, references)
+               if also_due is not None else [])
+
+    def save(origin, old, payload):
+        refs = [{'type': 'BLOB', 'digest': origin['digest'], 'relation': 'ORIGINAL_JUDGEMENT'}, *references]
+        if payload.get('shared_followup'):
+            refs.append({'type': 'BLOB', 'digest': payload['shared_followup']['digest'], 'relation': 'MONTHLY_FOLLOWUP'})
+        return _save(objects, kind='REVIEW', object_id=_review_id(origin, condition_id), scope=origin['scope'],
+                     payload=payload, evidence=refs,
+                     run=run, expected_version=old['version'] if old else 0, reason=payload['explanation'])
+
+    primary = save(original, previous, meaning)
+    checked = []
+    for other in related:
+        earlier = objects.get('REVIEW', _review_id(other, condition_id))
+        linked = {**meaning, 'subject': binding(other)}
+        if next_review_at:
+            linked['shared_followup'] = binding(primary)
+        checked.append(binding(save(other, earlier, linked)))
+    return {**primary, 'also_reviewed': checked} if checked else primary
 
 
 def _benchmark_refs(record, comparison, references):
@@ -2488,7 +2655,7 @@ def _condition_detail(objects, record, condition, *, at, versions):
     check = _condition_check(objects, record, condition, at=at, versions=versions)
     if 'predecessor' in condition:
         prior, original = _linked_condition(objects, condition['predecessor'], owner=record,
-                                            max_version=record['version'] - 1)
+                                             max_version=record['version'] - 1, versions=versions)
         check['prior_check'] = _condition_check(objects, prior, original, at=at, versions=versions)
         check['prior_review_at_adoption'] = record['payload'].get('predecessor_reviews', {}).get(condition['id'])
     return check
@@ -2541,7 +2708,7 @@ def decision_state(database, record, *, at, policy=None):
             requires_revision |= _revised_since(check['prior_check'], seen.get('version', 0), record)
         checks.append(check)
     for ref in payload.get('open_prior_conditions', []):
-        prior, original = _linked_condition(objects, ref, owner=record, max_version=record['version'] - 1)
+        prior, original = _linked_condition(objects, ref, owner=record, max_version=record['version'] - 1, versions=versions)
         check = _condition_check(objects, prior, original, at=at, versions=versions)
         changed = _revised_since(check, ref.get('review_version', 0), record)
         requires_revision |= changed
@@ -2570,6 +2737,8 @@ def decision_state(database, record, *, at, policy=None):
         status = 'UNRESOLVED'
     else:
         status = 'CURRENT'
+    if applied_policy.get('kind') == 'MONTHLY':
+        _group_reminders(objects, record, checks, versions)
     state = {'status': status, 'conditions': checks}
     if payload.get('market'):
         source = payload['market']
