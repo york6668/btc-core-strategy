@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import re
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import binance_prices, trading_decisions as dec, trading_delivery as delivery
@@ -124,6 +124,119 @@ def dated_returns(db, data, assets, evidence, known, start, end):
     return rates
 
 
+def _public_history(db, ref, evidence, known):
+    if (not isinstance(ref, dict) or ref.get('type') != 'BLOB' or not isinstance(ref.get('digest'), str)
+            or set(ref) != {'type', 'digest'} or ref not in evidence):
+        raise Conflict('bind each price history to its original public evidence')
+    digest = ref['digest'].removeprefix('sha256:')
+    meta = db.metadata('trading.public.' + digest)
+    if not meta or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest:
+        raise Conflict('use a registered public price history')
+    source = db.value(digest)
+    received = millis(source['known_at'])
+    if (meta['known_at'] != source['known_at'] or meta['observed_at'] != source['observed_at']
+            or not millis(source['observed_at']) <= received <= known):
+        raise Conflict('the historical prices were not available by the review cutoff')
+    return source['url'], json.loads(source['content'], parse_float=Decimal), received
+
+
+def _fund_window(db, asset, ref, evidence, known, start, end):
+    """Use complete regular sessions, never timestamp a daily close at the bar's open."""
+    url, content, received = _public_history(db, ref, evidence, known)
+    if asset not in binance_prices.PUBLIC_FUNDS or url != binance_prices.fund_url(asset):
+        raise Conflict('use this fund’s registered daily distribution and price history')
+    row, = content['chart']['result']
+    meta, times = row['meta'], row['timestamp']
+    if (meta['symbol'] != asset or meta['instrumentType'] != 'ETF' or meta['currency'] != 'USD'
+            or meta['dataGranularity'] != '1d' or meta['exchangeTimezoneName'] != 'America/New_York'):
+        raise Conflict('fund, currency or regular-session calendar differs from the original instrument')
+    zone = ZoneInfo(meta['exchangeTimezoneName'])
+    sessions = [datetime.fromtimestamp(t, zone) for t in times]
+    # A later session confirms coverage only. Never read its price as the exit.
+    if (not sessions or not millis(sessions[0]) <= start < end < millis(sessions[-1]) <= received
+            or any(a >= b for a, b in zip(sessions, sessions[1:]))):
+        raise Conflict('wait for a daily series bracketing the complete original window')
+    bars = row['indicators']['quote'][0]
+    adjusted = row['indicators']['adjclose'][0]['adjclose']
+    if any(len(values) != len(times) for values in (bars['open'], bars['close'], adjusted)):
+        raise Conflict('missing daily observations in the original price history')
+    # 16:00 ET is a conservative upper bound, not a claimed trade time on short sessions.
+    dates = [(i, s) for i, s in enumerate(sessions)
+             if millis(s) >= start and millis(s.replace(hour=16, minute=0, second=0)) <= end]
+    if (not dates or any((s.hour, s.minute, s.second) != (9, 30, 0) for _, s in dates)
+            or len({s.date() for _, s in dates}) != len(dates)):
+        raise Conflict('need a complete comparable regular session inside the original window')
+    (first, opened), (last, closed) = dates[0], dates[-1]
+    if millis(opened) - start > 7 * 86400000 or end - millis(closed) > 7 * 86400000:
+        raise Conflict('the fund history leaves an unresolved gap at a boundary')
+    # Align the opening unit with the adjusted closing series. Do not add distributions twice.
+    values = [bars['open'][first], bars['close'][first], adjusted[first], adjusted[last], bars['close'][last]]
+    if any(type(v) not in (int, Decimal) or not Decimal(v).is_finite() or v <= 0 for v in values):
+        raise Conflict('missing fund boundary price or adjustment factor')
+    entry = Decimal(values[0]) * Decimal(values[2]) / Decimal(values[1])
+    return {'fund_history': ref, 'unit': 'USD_ADJUSTED', 'entry': {'at': stamp(opened),
+            'raw_open': str(values[0]), 'price': dec._amount_text(entry)},
+            'exit': {'session_date': str(closed.date()), 'raw_close': str(values[4]),
+                     'price': dec._amount_text(Decimal(values[3]))}}
+
+
+def _spot_point(db, symbol, ref, evidence, known, start, end, *, first):
+    url, rows, received = _public_history(db, ref, evidence, known)
+    parts = urlsplit(url)
+    pairs = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True)
+    args = dict(pairs)
+    if (url.split('?')[0] != binance_prices.SPOT + 'aggTrades' or parts.fragment
+            or len(pairs) != 4 or set(args) != {'symbol', 'startTime', 'endTime', 'limit'}
+            or args['symbol'] != symbol or args['limit'] != '1000'):
+        raise Conflict('use the original settlement pair and a complete spot aggregate-trade slice')
+    left, right = int(args['startTime']), int(args['endTime'])
+    if (not start <= left <= right <= min(end, received) or right - left >= 3600000
+            or (left != start if first else right != end)):
+        raise Conflict('anchor the trade search to the original edge and keep it inside one hour')
+    sample = _trade_point(rows, left, right, first=first)
+    return {**sample, 'source': ref, 'distance_ms': abs(millis(sample['at']) - (start if first else end))}
+
+
+def sampled_returns(db, paths, assets, evidence, known, start, end, currency):
+    """Compute the proxy from source bytes. The policy clock and actual sample times stay distinct."""
+    if not paths or not isinstance(paths, dict) or paths.keys() != set(assets) or not start < end <= known:
+        raise Conflict('cover every leg of the original window with one sampling method')
+    funds = set(assets) <= set(binance_prices.PUBLIC_FUNDS)
+    mode = 'FUND_SESSION' if funds else 'SPOT_TRADES'
+    samples, rates, sessions = {}, {}, set()
+    for asset, value in paths.items():
+        if not isinstance(value, dict):
+            raise ValueError('give the original sample sources for each asset')
+        distribution = Decimal(0)
+        if funds:
+            if set(value) != {'fund_history'}:
+                raise Conflict('cite the fund history alone, without a second distribution or chosen price')
+            try:
+                sample = _fund_window(db, asset, value['fund_history'], evidence, known, start, end)
+            except (TypeError, KeyError, IndexError, OverflowError, OSError, ArithmeticError) as exc:
+                raise Conflict('the original fund series lacks valid daily price data') from exc
+            sessions.add((sample['entry']['at'], sample['exit']['session_date']))
+        else:
+            if (set(value) != {'trades', 'distribution', 'distribution_basis'} or currency not in ('USDC', 'USDT')
+                    or not isinstance(value['trades'], dict) or set(value['trades']) != {'entry', 'exit'}):
+                raise ValueError('give both native trade slices and the distributions per original unit')
+            symbol = asset + currency
+            sample = {'unit': currency, 'symbol': symbol,
+                      **{k: _spot_point(db, symbol, ref, evidence, known, start, end, first=k == 'entry')
+                         for k, ref in value['trades'].items()}}
+            if millis(sample['entry']['at']) >= millis(sample['exit']['at']):
+                raise Conflict('need distinct trades inside the original comparison window')
+            distribution = dec._decimal(value['distribution'], 'net per-unit distribution', signed=True)
+            sample.update(distribution=dec._amount_text(distribution),
+                          distribution_basis=dec._text(value['distribution_basis'], 'unit and entitlement evidence'))
+        entry, exit_price = (Decimal(sample[key]['price']) for key in ('entry', 'exit'))
+        rates[asset] = dec._amount_text((exit_price + distribution - entry) * 100 / entry)
+        samples[asset] = sample
+    if len(sessions) > 1:
+        raise Conflict('fund legs disagree about the first or last eligible trading session')
+    return mode, samples, rates
+
+
 def hedge_end(result, condition):
     end = result['unit_assessment'].get('protection', {}).get('until')
     end = end or condition.get('observation_end') or condition.get('review_at')
@@ -151,16 +264,22 @@ def trade_sample(start, end, *, first):
             if a == start and b == end:
                 break
             continue
-        if (not first and len(rows) >= 1000 or any(not a <= row['T'] <= b for row in rows)
-                or any((i['T'], i['a']) >= (j['T'], j['a']) for i, j in zip(rows, rows[1:]))):
-            raise Conflict('the aggregate trade window is truncated or unordered')
-        sample = rows[0 if first else -1]
-        price = dec._decimal(sample.get('p'), 'aggregate trade price')
-        if price <= 0:
-            raise ValueError('use a positive BTCUSDT perpetual trade price')
-        return {'at': timestamp(sample['T']), 'price': dec._amount_text(price),
-                'trade_id': sample['a'], 'quantity': sample['q']}, content, receipt
+        return _trade_point(rows, a, b, first=first), content, receipt
     raise Conflict('no nearby contract trade inside the original window; retain the price gap')
+
+
+def _trade_point(rows, a, b, *, first):
+    if (not isinstance(rows, list) or not rows or len(rows) > 1000 or not first and len(rows) >= 1000
+            or any(not isinstance(r, dict) or type(r.get('T')) is not int or type(r.get('a')) is not int
+                   or not a <= r['T'] <= b for r in rows)
+            or any(i['T'] > j['T'] or i['a'] >= j['a'] for i, j in zip(rows, rows[1:]))):
+        raise Conflict('the aggregate trade window is missing, truncated or unordered')
+    sample = rows[0 if first else -1]
+    price = dec._decimal(sample.get('p'), 'aggregate trade price')
+    if price <= 0 or dec._decimal(sample.get('q'), 'aggregate trade quantity') <= 0:
+        raise ValueError('use a positive trade price and quantity')
+    return {'at': timestamp(sample['T']), 'price': dec._amount_text(price),
+            'trade_id': sample['a'], 'quantity': sample['q']}
 
 
 def hedge_history(db, run, request):
@@ -290,7 +409,10 @@ def _observations(db, targets, known):
             view = db.value(row['digest'])['payload'].get('benchmark_comparison', {})
             if view.get('clock') != 'DELIVERED' or view.get('interim') is not False:
                 continue
-            result[_key(view)] = view
+            key = _key(view)
+            if view.get('sampling') and key in result and not result[key].get('sampling'):
+                continue
+            result[key] = view
     return result
 
 
@@ -312,6 +434,11 @@ def _status(item, view, known):
         'start_at', 'end_at', 'currency', 'price_basis', 'entry', 'exit_price', 'net_per_btc', 'hold_minus_cover',
         'with_short_per_btc', 'selected_minus', 'waiting_missed_gain', 'waiting_avoided_loss', 'later_minus_now',
         'observed_drawdown_pct', 'hypothetical_excess') if k in view}
+    if view.get('sampling'):
+        item['observed'].update(sampling=view['sampling'], cost_basis=view['cost_basis'],
+                                sample_times={a: {k: leg[k].get('at') or leg[k]['session_date'] for k in ('entry', 'exit')}
+                                              for a, leg in view['price_paths'].items()})
+        return 'PRICE_PROXY'
     if item['kind'] == 'HEDGE':
         item['scope'] = 'UNIT_SENSITIVITY'
         if item['cover_timing'] in ('AT_ZONE', 'ON_SIGNAL'):
@@ -379,7 +506,7 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
         item['status'] = _status(item, results.get(_key(item)), known)
         totals = counts[item['kind']]
         totals[item['status']] += 1
-        if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS'):
+        if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS', 'PRICE_PROXY'):
             series = (item['kind'], item.get('basket', item['subject']))
             item['overlaps'] = occupied.get(series, 0) > item['eligible_ms']
             if not item['overlaps']:
@@ -387,7 +514,7 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
                 occupied[series] = item['due_ms']
             if item.get('timing') == 'REVIEW_PROXY':
                 totals['review_proxy_due'] += 1
-    priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'MEASURED': 2, 'NOT_DUE': 3}
+    priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'PRICE_PROXY': 2, 'MEASURED': 3, 'NOT_DUE': 4}
     items.sort(key=lambda item: (priority.get(item['status'], 4), -(item['due_ms'] or 0)))
     return {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
             'excluded': dict(excluded), 'counts': {k: dict(v) for k, v in counts.items()},

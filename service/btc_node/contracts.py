@@ -307,7 +307,10 @@ TRADING_FIELDS = {
                 'benchmark_comparison': {**OBJECT, 'description': 'Monthly benchmark or kind TOPUP, HEDGE or SPOT. '
                      'Use outcome=MEASURED for returns alone. Use clock=DELIVERED with report_id or DECISION, '
                      'start_at, end_at, basis and later evidence. Preserve the original assessment horizon. '
-                     'See decision-design for price, cost and counterfactual return fields.'}},
+                     'For the full original MONTHLY or TOPUP window, sampling=FUND_SESSION uses each '
+                     'price_paths asset’s fund_history source. SPOT_TRADES uses trades {entry,exit}, distribution '
+                     'and distribution_basis per asset. Use original eligible_ms through due_ms as UTC times and '
+                     'state costs separately. These are PRICE_PROXY only. See decision-design.'}},
                ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
     'research': ({'scope': SCOPE, 'subject': TEXT, 'question': TEXT, 'evidence': OBJECTS,
                   'expected_version': VERSION, 'outcome': OBJECT},

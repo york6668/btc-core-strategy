@@ -449,14 +449,26 @@ def review(objects, record, condition, data, known, *, evidence=()):
     deadline = condition.get('observation_end') or condition.get('review_at')
     due = millis(deadline) if deadline else None
     kind = data.get('kind', 'MONTHLY')
+    sampling = data.get('sampling')
+    if sampling is not None and (kind not in ('MONTHLY', 'TOPUP') or sampling not in ('FUND_SESSION', 'SPOT_TRADES')
+                                 or start != origin or data.get('net_returns') or 'portfolio_indices' in data):
+        raise Conflict('a sampled benchmark starts at original eligibility and excludes assumed net prices and drawdowns')
     if kind != 'HEDGE':
         if kind == 'TOPUP':
-            assets = result.get('topup', {}).get('groups', {}).get(data.get('basket'), {}).get('weights', {})
+            mandate = result.get('topup', {}).get('groups', {}).get(data.get('basket'), {})
         elif kind == 'SPOT':
-            assets = [dec._text(data.get('asset'), 'original underlying exposure')]
+            mandate = {'weights': [dec._text(data.get('asset'), 'original underlying exposure')]}
         else:
-            assets = payload['policy'].get('weights', {})
-        rates = outcomes.dated_returns(objects.db, data, assets, evidence, known, start, end)
+            mandate = payload['policy']
+        assets = mandate.get('weights', {})
+        if sampling:
+            mode, paths, rates = outcomes.sampled_returns(objects.db, data.get('price_paths'), assets, evidence,
+                                                           known, start, end, mandate.get('currency'))
+            if mode != sampling or (kind == 'TOPUP' and 'entry_cost' not in data):
+                raise Conflict('use the sampling method of this basket and state the assumed entry costs')
+            data = {**data, 'price_paths': paths}
+        else:
+            rates = outcomes.dated_returns(objects.db, data, assets, evidence, known, start, end)
         data = {**data, 'returns_pct': rates}
     if kind == 'TOPUP':
         group = result.get('topup', {}).get('groups', {}).get(data.get('basket'))
@@ -465,12 +477,24 @@ def review(objects, record, condition, data, known, *, evidence=()):
         later = data.get('later')
         if later is not None:
             later = dict(later)
-            later['returns_pct'] = outcomes.dated_returns(objects.db, later, assets, evidence, known, millis(later['at']), end)
-            if later.get('first_price_paths'):
-                later['first_returns_pct'] = outcomes.dated_returns(objects.db, {'price_paths': later['first_price_paths']},
-                                                                   assets, evidence, known, start, end)
-            elif 'first_returns_pct' in later:
-                raise ValueError('bind different first-order returns to first_price_paths')
+            if sampling:
+                if 'first_price_paths' in later or 'first_returns_pct' in later:
+                    raise Conflict('use the same original samples for the first tranche')
+                mode, paths, delayed = outcomes.sampled_returns(objects.db, later.get('price_paths'), assets, evidence,
+                                                                 known, millis(later['at']), end, group['currency'])
+                if mode != sampling or any(paths[a]['exit'] != data['price_paths'][a]['exit'] or
+                        paths[a].get('fund_history') != data['price_paths'][a].get('fund_history') for a in assets):
+                    raise Conflict('compare both routes against identical terminal samples')
+                later.update(price_paths=paths, returns_pct=delayed)
+                if later.get('first_pct') is not None:
+                    later['first_returns_pct'] = rates
+            else:
+                later['returns_pct'] = outcomes.dated_returns(objects.db, later, assets, evidence, known, millis(later['at']), end)
+                if later.get('first_price_paths'):
+                    later['first_returns_pct'] = outcomes.dated_returns(objects.db, {'price_paths': later['first_price_paths']},
+                                                                       assets, evidence, known, start, end)
+                elif 'first_returns_pct' in later:
+                    raise ValueError('bind different first-order returns to first_price_paths')
             data['later'] = later
         view, days = _topup_review(group, data, start, end)
         case = _case(group, data['pct'])
@@ -512,6 +536,14 @@ def review(objects, record, condition, data, known, *, evidence=()):
         raise ValueError('select MONTHLY, TOPUP, HEDGE or SPOT for a matching personal plan')
     if start < origin or not start < end <= known or not due or end > due:
         raise Conflict('use a price after formation or delivery without extending the original horizon')
+    if sampling:
+        if end != due:
+            raise Conflict('sample the whole original window without moving the deadline to a trading day')
+        if 'price_basis' in view:
+            view['decision_price_basis'] = view['price_basis']
+        view['price_basis'] = sampling + '_PROXY'
+        view['sampling'] = sampling
+        view['cost_basis'] = dec._text(data.get('cost_basis'), 'state costs, rights and currency limitations of this proxy')
     if kind != 'HEDGE':
         view['price_paths'] = data['price_paths']
     if 'portfolio_indices' in data:
