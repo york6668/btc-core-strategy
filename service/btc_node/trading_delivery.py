@@ -600,20 +600,31 @@ def _hedge_tradeoff(unit, status):
     if not unit.get('decision_quote'):
         return ''
     roles = {s.get('role'): s for s in unit.get('scenarios', [])}
-    pair = (roles.get('CONTINUATION', {}), roles.get('REBOUND', {}))
+    if not {'CONTINUATION', 'REBOUND'} <= roles.keys():
+        return '保护净额待核。'
+    paths = [('跌至', roles['CONTINUATION']), ('反弹至', roles['REBOUND'])]
+    legs = [('ABSENT', '新开', 'net_per_btc', 'open_before_funding_per_btc'),
+            ('PRESENT', '续持相对现在回补', 'hold_minus_cover_per_btc', 'hold_before_funding_per_btc')]
+    active = [(label, net, subtotal) for state, label, net, subtotal in legs if status in ('UNKNOWN', state)]
+    if not active:
+        return '保护净额待核。'
+    if 'RETEST' in roles and any(roles['RETEST'].get(subtotal) is not None for _, _, subtotal in active):
+        paths.insert(0, ('复测', roles['RETEST']))
+    prices = '／'.join(label + ' ' + s['exit_price'] for label, s in paths)
     effects = []
-    for state, label, field in (('ABSENT', '新开', 'net_per_btc'),
-                                ('PRESENT', '续持相对现在回补', 'hold_minus_cover_per_btc')):
-        if status not in ('UNKNOWN', state):
-            continue
-        if all(s.get(field) is not None for s in pair):
-            effects.append(label + ' ' + '／'.join(f"{Decimal(s[field]):+.2f}" for s in pair))
+    before_funding = all(s.get(subtotal) is not None for _, _, subtotal in active for _, s in paths)
+    for label, net, subtotal in active:
+        if before_funding:
+            effects.append(label + ' ' + '／'.join(f"{Decimal(s[subtotal]):+.2f}" for _, s in paths))
+        elif all(s.get(net) is not None for _, s in paths) or any(s.get(subtotal) is not None for _, s in paths):
+            values = [f"{Decimal(s[net]):+.2f}" if s.get(net) is not None else
+                      f"{Decimal(s[subtotal]):+.2f}（未计资金费）" if s.get(subtotal) is not None else '待核'
+                      for _, s in paths]
+            effects.append(label + ' ' + '／'.join(values))
         else:
             effects.append(label + '的净额待核')
-    if not all(pair):
-        return '保护净额待核。'
-    return ('按跌至 ' + pair[0]['exit_price'] + '／反弹至 ' + pair[1]['exit_price']
-            + ' 估算，每 BTC ' + '，'.join(effects) + '（USDT）。')
+    qualifier = '已计情景交易成本，未计待核的资金费，' if before_funding else ''
+    return f'按{prices} 估算，{qualifier}每 BTC ' + '，'.join(effects) + '（USDT）。'
 
 
 def _main_hedge_line(payload, choice, transition):

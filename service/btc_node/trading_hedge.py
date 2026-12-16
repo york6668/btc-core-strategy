@@ -63,6 +63,13 @@ def hedge_effects(scenarios, quote):
         net = (gross + Decimal(s['funding']) - Decimal(cost)
                if cost is not None and s.get('funding') is not None else None)
         s['hold_minus_cover_per_btc'] = dec._amount_text(net) if net is not None else None
+        # Keep an unsettled transfer out of both net amounts. Only compare costs we can price.
+        if s.get('funding') is None:
+            if s.get('fees_slippage') is not None:
+                s['open_before_funding_per_btc'] = dec._amount_text(
+                    Decimal(s['gross_per_btc']) - Decimal(s['fees_slippage']))
+            if cost is not None:
+                s['hold_before_funding_per_btc'] = dec._amount_text(gross - Decimal(cost))
         if s.get('spot_change') is not None:
             change = Decimal(s['spot_change'])
             s['basis_change'] = dec._amount_text(Decimal(s['exit_price']) - Decimal(quote['bidPrice']) - change)
@@ -74,13 +81,17 @@ def _sign(x):
     return None if x is None else (1 if Decimal(x) > 0 else -1 if Decimal(x) < 0 else 0)
 
 
-def sensitivities(rows):
+def sensitivities(rows, *, dispatch=False):
     """A scale-free change test, never a probability or an instruction to trade."""
     result = []
-    for field in ('net_per_btc', 'hold_minus_cover_per_btc'):
-        pair = [s.get(field) for role in ('CONTINUATION', 'REBOUND') for s in rows if s.get('role') == role]
+    roles = {s.get('role'): s for s in rows}
+    for field in ('net_per_btc', 'hold_minus_cover_per_btc', 'open_before_funding_per_btc',
+                  'hold_before_funding_per_btc'):
+        pair = [roles.get(role, {}).get(field) for role in ('CONTINUATION', 'REBOUND')]
         result.append([_sign(n) for n in pair])
-        result.append(_sign(sum(map(Decimal, pair))) if len(pair) == 2 and None not in pair else None)
+        result.append(_sign(sum(map(Decimal, pair))) if None not in pair else None)
+        if dispatch:
+            result.append(_sign(roles.get('RETEST', {}).get(field)))
     return result
 
 
@@ -97,7 +108,7 @@ def check_price(result, quote, at):
     raw = [{k: v for k, v in row.items() if k in keys} for row in scenarios]
     revised = dec.hedge_scenarios(Decimal(quote['bidPrice']), raw) if raw else []
     hedge_effects(revised, quote)
-    changed = sensitivities(scenarios) != sensitivities(revised)
+    changed = sensitivities(scenarios, dispatch=True) != sensitivities(revised, dispatch=True)
     for s in revised:
         if (s.get('role') == 'CONTINUATION' and Decimal(s['exit_price']) >= Decimal(quote['bidPrice'])
                 or s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])):
