@@ -166,6 +166,8 @@ def build(db, run, release, assessed_at, public_seed, previous):
     known_kinds = {s: {'kind': scope[s]['kind']} for s in missing if s in scope}
     order, terms = report_allocation(records, {'unavailable': missing}, {'allocation_terms': known_kinds}, {})
     times = report_judgement_times(market, records, portfolio)
+    if any(millis(at) > millis(assessed_at) for at in times.values()):
+        raise SeedPending('REASSESS_RISK_WITH_AVAILABLE_DECISIONS')
     market_end = market['payload']['result']['valid_until']
     expiries = {name + '.' + item: market_end for name, (_, items) in trading_report.SECTIONS.items() for item in items}
     for subject, record in records.items():

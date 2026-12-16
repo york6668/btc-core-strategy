@@ -1655,15 +1655,18 @@ def report_basis(db, run, market, records, selected, portfolio=None, *, public_s
 
 def report_judgement_times(market, records, portfolio):
     """Resolve the adoption times of the exact decisions supporting each report entry."""
-    market_at = stamp(datetime.fromtimestamp(market['known_ms'] / 1000, timezone.utc))
+    def adopted(record, reviewed_at=None):
+        at = max(record['known_ms'], record['recorded_ms'], millis(reviewed_at) if reviewed_at else 0)
+        return stamp(datetime.fromtimestamp(at / 1000, timezone.utc))
+
+    market_at = adopted(market)
     times = {section + '.' + item: market_at for section, (_, items) in trading_report.SECTIONS.items()
              for item in items}
     for subject, record in records.items():
         review = (portfolio or {}).get('payload', {}).get('member_reviews', {}).get(subject, {}).get('input_review', {})
-        known = max(record['known_ms'], millis(review['reviewed_at']) if review.get('reviewed_at') else 0)
-        times['allocation.' + subject] = stamp(datetime.fromtimestamp(known / 1000, timezone.utc))
+        times['allocation.' + subject] = adopted(record, review.get('reviewed_at'))
     if portfolio:
-        times['allocation.cash'] = stamp(datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc))
+        times['allocation.cash'] = adopted(portfolio)
         if portfolio['payload'].get('spot_discipline'):
             times['allocation.spot'] = times['allocation.cash']
     return times
@@ -1734,6 +1737,11 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
             name, item = path.split('.', 1)
             changes.setdefault(name, {})[item] = public_copy['sections'][name][item]
         source_times = report_judgement_times(market, records, portfolio)
+        # A fresh hedge or portfolio revision may postdate the initial assessment.
+        # Keep preview and freeze on the same inputs, without rolling any expiry.
+        assessed_at = max(assessed_at, *source_times.values(), key=utc)
+        if utc(assessed_at) > utc(run['known_at']):
+            raise Conflict('refresh the report after the adopted decisions are available')
         allocation_edits = changes.get('allocation', {})
         if not isinstance(allocation_edits, dict):
             raise ValueError('allocation changes must be keyed by subject')
@@ -2152,7 +2160,8 @@ def feedback(db, run, release, action, params):
                 return {'base_report_id': document['base_report_id'], 'assessed_at': document['assessed_at'],
                         'risk_update': next(entry['text'] for entry in document['risk_updates']
                                             if entry['event_ref'] == support['event_ref'])}
-            return {'body': body, 'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],
+            return {'body': body, 'assessed_at': document['assessed_at'],
+                    'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],
                     **trading_public_report.shared_sentence_context(trading_report.displayed_modules(document))}
         if purpose == 'DAILY' or daily_update:
             context = delivery.context(db, destination=target, at=run['known_at'])

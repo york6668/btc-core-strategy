@@ -769,8 +769,11 @@ def summary(choice):
         lines.append('本轮额外补仓金额待核。')
     elif 'recommended_total' in plan:
         pending = [group_actions[k]['label'] for k, r in plan['groups'].items() if r['decision'] == 'UNRESOLVED']
-        lines.append('本轮建议额外补仓 ' + plan['recommended_total'] + ' U' +
-                     ('，' + '、'.join(pending) + '的金额待核。' if pending else '。'))
+        if pending:
+            lines.append('本轮已确定的额外补仓合计 ' + plan['recommended_total'] + ' U。'
+                         + '、'.join(pending) + '金额待核，未计入合计。')
+        else:
+            lines.append('本轮建议额外补仓 ' + plan['recommended_total'] + ' U。')
     for key, row in plan['groups'].items():
         lines.append(action_text(group_actions[key]) + '。' + (row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']) +
                      scenario_text(row) + ' ' + row['reconsider_when'])

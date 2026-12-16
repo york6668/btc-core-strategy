@@ -38,12 +38,7 @@ def _member_shown(db, report, ref, subject):
     seen = delivery._displayed_member(db, report, ref['object_id'])
     if not seen or seen.get('decision') != ref:
         return False
-    if subject == dec.POSITION_SUBJECT:
-        return True
-    if not doc.get('modules'):
-        return False
-    line = delivery.trading_report.displayed_modules(doc).get('allocation', {}).get(subject)
-    return bool(line and line in delivery._restore_links(report['receipt']['assistant']['body']))
+    return subject == dec.POSITION_SUBJECT or delivery.allocation_shown(report, subject)
 
 
 def delivered_at(db, report, record, known):
@@ -74,11 +69,9 @@ def evaluation_start(objects, record, data, known):
         if data.get('kind') == 'SPOT':
             displayed = report['payload']
             doc = displayed.get('document') or {}
-            line = (delivery.trading_report.displayed_modules(doc).get('allocation', {}).get('spot')
-                    if doc.get('modules') else None)
-            if (data.get('portfolio') not in displayed.get('decisions', ()) or not line
+            if (data.get('portfolio') not in displayed.get('decisions', ())
                     or 'allocation.spot' in doc.get('pending_review', {})
-                    or line not in delivery._restore_links(displayed['receipt']['assistant']['body'])):
+                    or not delivery.allocation_shown(displayed, 'spot')):
                 raise Conflict('bind the actual displayed holding decision of this same portfolio')
         if shown < earliest:
             raise Conflict('delivery predates the decision')

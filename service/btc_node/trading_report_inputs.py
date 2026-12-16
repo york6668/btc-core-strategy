@@ -256,7 +256,10 @@ def intraday_presentation(db, document, base, notices, market, other_subjects, *
     modules = document['modules']
     terms = document['allocation_terms']
     previous_terms = base.get('allocation_terms', {})
+    # A constant budget can hide a different trade-off. A ranked contribution needs
+    # its adopted rationale, limitations and reversal conditions even in an update.
     steady_monthly = {s for s, current in terms.items() if current.get('kind') == 'MONTHLY' and
+                      current.get('runner_up_amount') is None and
                       current.get('decision') == 'CONTINUE' and current.get('planned_date') and
                       current.get('amount') == current.get('budget') and
                       all(previous_terms.get(s, {}).get(k) == current.get(k)

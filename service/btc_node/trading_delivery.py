@@ -894,6 +894,31 @@ def _report_position_line(report):
     return report.get('position_line')
 
 
+def allocation_shown(report, subject):
+    """Verify the actual item, including a passage split between the lead and its own module."""
+    document = report.get('document') or {}
+    if subject == trading_policy.POSITION_SUBJECT:
+        line = _report_position_line(report)
+    elif document.get('modules'):
+        line = trading_report.displayed_modules(document).get('allocation', {}).get(subject)
+    else:
+        return False
+    if not line:
+        return False
+    body = _restore_links(report['receipt']['assistant']['body'])
+    if f'\n\n{line}\n\n' in f'\n\n{body}\n\n':
+        return True
+    # A matching sentence elsewhere (or a stored full copy) is insufficient.
+    # Reconstruct only a specifically bound excerpt and verify the entire edition.
+    leads = [*document.get('change_leads', ()), document.get('arrangement_lead') or {},
+             *trading_report.lead_excerpts(document.get('presentation', {}))]
+    if subject not in document.get('member_order', ()) or not any(
+            lead.get('path') == 'allocation.' + subject and lead.get('quote')
+            and lead['quote'] in line and lead['quote'] in body for lead in leads):
+        return False
+    return _message_text(trading_report.render(document)) == _message_text(body)
+
+
 def _displayed_member(db, report, decision_id):
     ref = next((r for r in report['decisions'] if r['object_id'] == decision_id), None)
     if decision_id != trading_decisions.PERSONAL_PREFIX + trading_policy.POSITION_SUBJECT:
@@ -902,8 +927,7 @@ def _displayed_member(db, report, decision_id):
     line = _report_position_line(report)
     if not line and ref is None:
         return None
-    body = _restore_links(report['receipt']['assistant']['body']).strip('\n')
-    if not line or f'\n\n{line}\n\n' not in f'\n\n{body}\n\n':
+    if not allocation_shown(report, trading_policy.POSITION_SUBJECT):
         return {'decision': None}
     document = report.get('document') or {}
     explanation = document.get('position_explanation') or {}
