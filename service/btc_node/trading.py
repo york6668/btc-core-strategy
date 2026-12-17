@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import deep_gate, fact_views, trading_archive, trading_decisions, trading_policy, trading_portfolio, trading_public_report, trading_report, trading_theses
-from . import binance_ledger, trading_accounts, trading_forecasts
+from . import binance_ledger, trading_accounts, trading_forecasts, trading_fund_flows
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
@@ -21,7 +21,7 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
                    'trading_public_report.py', 'trading_risk_seed.py',
-                   'market_events.py', 'trading_forecasts.py')
+                   'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_archive', 'trading.research_result', 'trading.preview_report'}
 WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.market', 'trading.portfolio_decision',
@@ -200,6 +200,11 @@ def public_context(db, run):
     targets = archive.pop('review_targets', [])
     if current:
         valuations = current['payload']['result'].get('valuations', {})
+        if not binding:
+            try:
+                decisions.check_fund_periods(current['payload']['result'])
+            except Conflict as issue:
+                review['fund_period_to_reassess'] = str(issue)
         if not current['payload']['result'].get('cross_market'):
             review['cross_market_to_assess'] = True
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
@@ -2171,6 +2176,8 @@ def feedback(db, run, release, action, params):
                     continue
                 coverage = (params.get('decision_coverage') or {}).get(notice['obligation_id'])
                 delivery._check_decision_coverage(db, notice, refs, body, coverage, position_line, document)
+        if not support:
+            trading_fund_flows.check_report(db, document['public_market'], body)
         if action == 'preview_report':
             if support:
                 return {'base_report_id': document['base_report_id'], 'assessed_at': document['assessed_at'],
@@ -2361,6 +2368,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         outcome, reason = 'REPORT_REQUIRED', correction['reason']
     result = {'outcome': outcome, 'reason': plain(reason, 'actual feedback basis'), 'evidence': refs,
               'decided_at': run['known_at'], 'recorded_by': 'ASSESS_FEEDBACK'}
+    if snapshot.get('market_binding') and outcome == 'REPORT_REQUIRED':
+        trading_fund_flows.check_report(db, snapshot['market_binding'], result['reason'])
     if unchanged_spot_risk is not None:
         result['unchanged_spot_risk'] = unchanged_spot_risk
     if correction:

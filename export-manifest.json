@@ -62,6 +62,7 @@
     "service/btc_node/trading_hedge.py",
     "service/btc_node/trading_outcomes.py",
     "service/btc_node/trading_forecasts.py",
+    "service/btc_node/trading_fund_flows.py",
     "service/btc_node/trading_delivery.py",
     "service/btc_node/trading_policy.py",
     "service/btc_node/trading_portfolio.py",

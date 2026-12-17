@@ -12,6 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import trading_fund_flows
 from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .entities import Entities
 from .trading_accounts import MAIN_POSITION_SOURCES, STABLECOINS
@@ -598,8 +599,18 @@ _QUALIFIED_FLOW = re.compile(
 _FLOW_DATE = re.compile(r'\d+(?:/|月|-)\d+')
 
 
+def check_fund_periods(result):
+    findings = result.get('findings', {})
+    for text in (result.get('conclusion'), result.get('primary'), result.get('crosscheck'),
+                 result.get('assessments', {}).get('BTC_ETF'),
+                 *findings.get('markets', {}).get('BTC', {}).values(), *findings.get('crosscheck', {}).values()):
+        if isinstance(text, str):
+            trading_fund_flows.require_window(text, result.get('fund_flow_window'))
+
+
 def require_consistent_fund_flows(result):
     """Reconcile an unqualified BTC fund trend with a one-sided flow record, never infer a trading direction."""
+    check_fund_periods(result)
     evidence = re.sub(r'[ \t]', '', result.get('assessments', {}).get('BTC_ETF', ''))
     # Count only signed, reported aggregate amounts. A single fund, hypothesis or missing row is not a total.
     signs = set()
@@ -821,6 +832,9 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                  'assessments': assessments, **horizon}
     if scenario_sources:
         judgement['scenario_sources'] = scenario_sources
+    if result.get('fund_flow_window') is not None:
+        judgement['fund_flow_window'] = trading_fund_flows.derive(
+            database, result['fund_flow_window'], evidence, run['known_at'])
     require_consistent_fund_flows(judgement)
     if event_comparisons:
         judgement['event_comparisons'] = event_comparisons

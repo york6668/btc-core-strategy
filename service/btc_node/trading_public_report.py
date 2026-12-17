@@ -1,7 +1,7 @@
 """The public author owns the five public sections. A portfolio report only consumes their frozen wording."""
 from __future__ import annotations
 
-from . import trading_decisions, trading_delivery, trading_report, trading_theses
+from . import trading_decisions, trading_delivery, trading_fund_flows, trading_report, trading_theses
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp
 from .entities import Entities
 from .trading_report_inputs import evidence_refs, previous_display, public_inputs
@@ -539,6 +539,10 @@ def freeze(db, run, target, market, draft, *, independent):
     if not isinstance(draft, dict) or draft.get('previous_copy_id') != (previous or {}).get('copy_id'):
         raise Conflict('read the current public copy and apply these edits to its exact previous_copy_id')
     copy = prepare(db, run, target, market, base, draft, independent=independent, previous=previous)
+    for path in copy['edited']:
+        section, key = path.split('.', 1)
+        trading_fund_flows.require_window(copy['sections'][section][key] or '',
+                                          market['payload']['result'].get('fund_flow_window'))
     db.metadata(_edition_key(target, copy['market'], copy['base_report_id']), copy, write=True)
     return copy['copy_id']
 
