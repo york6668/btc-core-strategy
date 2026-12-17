@@ -393,7 +393,7 @@ def marginal_cash_yield(funds, amount):
                 if src.get('earn_source') == 'FULL_PRODUCT':
                     balance = floor
                     dated |= different_dates
-                elif different_dates or src.get('earn_source') == 'OBSERVED_COMPONENT':
+                elif different_dates or src.get('earn_source') in ('OBSERVED_COMPONENT', 'FLEXIBLE_AVAILABLE'):
                     last_tier = max(Decimal(b['to']) for b in rate['bonus_tiers'])
                     if floor - take >= last_tier:
                         # Every feasible balance leaves this entire withdrawal above the last bonus band.
@@ -438,7 +438,10 @@ def cash_observation(payload):
     if spot.get('status') != 'CURRENT':
         spot = {}
     flexible = payload.get('web', {}).get('flexible', {})
+    limits = payload.get('web', {}).get('flexible_available') or {}
     times = [r['as_of'] for u, r in flexible.items() if u in STABLECOINS and r.get('as_of')]
+    if limits:
+        times.append(limits['as_of'])
     if spot.get('view'):
         times.append(spot['as_of'])
     if not times:
@@ -452,23 +455,32 @@ def cash_observation(payload):
     balances = spot.get('view', {}).get('balances', {})
     result = {}
     for unit in STABLECOINS:
-        full = flexible.get(unit, {})
-        if native:
+        detail = limits.get('balances', {}).get(unit)
+        # A product's total and an enabled button do not prove the amount available.
+        # Keep both observation times if another source changed during this check.
+        observations = (spot.get('as_of'), failed_at, flexible.get(unit, {}).get('as_of'))
+        current = (detail and millis(limits['as_of']) == millis(at)
+                   and all(millis(x) <= millis(detail['as_of']) for x in observations if x))
+        if current:
+            earn = min(Decimal(detail['available']), Decimal(detail['daily_limit']))
+            free = Decimal(balances.get(unit, {}).get('free', '0')) if native else None
+            result[unit] = {'spot_free': number(free) if native else None, 'spot_as_of': at if native else None,
+                            'redeemable': number(earn), 'earn_as_of': detail['as_of'],
+                            'earn_source': 'FLEXIBLE_AVAILABLE', 'included': number(earn + (free or 0)),
+                            'transferable_wallets': {}, 'coverage': 'OBSERVED_COMPONENTS' if native else 'FLEXIBLE_ONLY'}
+        elif native:
             free = Decimal(balances.get(unit, {}).get('free', '0'))
             earn = Decimal(balances.get('LD' + unit, {}).get('free', '0'))
             result[unit] = {'spot_free': number(free), 'spot_as_of': at,
                             'redeemable': number(earn), 'earn_as_of': at,
                             'earn_source': 'OBSERVED_COMPONENT', 'included': number(free + earn),
                             'transferable_wallets': {}, 'coverage': 'OBSERVED_COMPONENTS'}
-        elif full.get('as_of') and millis(full['as_of']) == millis(at):
-            result[unit] = {'spot_free': None, 'spot_as_of': None,
-                            'redeemable': full['quantity'], 'earn_as_of': at,
-                            'earn_source': 'FULL_PRODUCT', 'included': full['quantity'],
-                            'transferable_wallets': {}, 'coverage': 'FLEXIBLE_ONLY'}
         else:
             result[unit] = {'spot_free': None, 'spot_as_of': None, 'redeemable': None,
                             'earn_as_of': None, 'earn_source': None, 'included': None,
                             'transferable_wallets': {}, 'coverage': 'UNOBSERVED_IN_COHORT'}
+        if detail:
+            result[unit]['last_flexible_check'] = {**detail, 'used': bool(current)}
     return result, at
 
 
@@ -499,7 +511,7 @@ def planning_funds(payload, baskets, schedule=None):
             unit_usd[unit] = number(Decimal(row['value_usd']) / Decimal(row['quantity']))
         source = cash_sources.get(unit, {})
         eligible[unit] = source.get('included')
-        observed_at[unit] = cash_at if source.get('included') is not None else None
+        observed_at[unit] = source.get('spot_as_of') or source.get('earn_as_of')
         coverage[unit] = False  # Components do not establish full-wallet coverage.
     dates = {}
     for unit in STABLECOINS:

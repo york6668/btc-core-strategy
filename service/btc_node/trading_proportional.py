@@ -288,6 +288,8 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     if funds.get('spot_fees'):
         result['spot_fees'] = {pair: rate for pair, rate in funds['spot_fees'].items()
                                if rate.get('scope') == 'MAIN' and millis(rate['as_of']) <= millis(at)}
+    if any(src.get('last_flexible_check') for src in funds.get('cash_sources', {}).values()):
+        result['cash_sources'] = funds['cash_sources']
     if recovery:
         result.update(opportunity_basis='DISCOUNT_RECOVERY', previous_groups=prior.get('groups', {}),
                       resolved_tests={k: trading_recovery.reviewed_wait(db, previous, g.get('recovery', {}), at)

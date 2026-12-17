@@ -175,6 +175,22 @@ async function binanceFlexible(tab) {
   return {url,as_of:new Date().toISOString(),rows};
 }
 
+// Only inspect an already visible amount preview. Never enter an amount or act on the form.
+async function binanceFlexibleAvailable(tab) {
+  const url = await tab.url(), page = tab.playwright;
+  const dialog = page.getByRole('dialog',{name:'modal',exact:true});
+  const confirm = dialog.getByRole('button',{name:'确认',exact:true});
+  if (!['https://www.binance.com/zh-CN/my/wallet/account/earn',
+        'https://www.binance.com/zh-CN/my/wallet/account/earn/simple-earn/flexible'].includes(url) ||
+      await dialog.count() !== 1 || !await dialog.isVisible() ||
+      await dialog.getByRole('textbox',{name:'赎回数量',exact:true}).count() !== 1 ||
+      await confirm.count() !== 1 || await confirm.isEnabled()) throw Error('只读未填写的活期额度预览');
+  const original = await dialog.innerText({timeoutMs:3000});
+  if (!/^赎回 USD[CT]\n/.test(original) || !original.includes('赎回至 现货账户') ||
+      !original.includes('每日最高赎回额度')) throw Error('缺少稳定币可用量或额度');
+  return {url,as_of:new Date().toISOString(),original};
+}
+
 // Use a specific transaction detail on the authenticated page, with its displayed cash leg and full reference.
 async function binanceCashDetail(tab, detail, fields) {
   const url = await tab.url();

@@ -609,6 +609,35 @@ def since_snapshot(ledger):
     return {'events': timeline, 'pending': pending, 'latest': latest}
 
 
+def flexible_available(item):
+    """Use only the displayed amount available to the spot wallet, separate from product units."""
+    rows = item.get('rows')
+    if not isinstance(rows, list) or not rows or len(rows) > 2:
+        raise ValueError('expected stablecoin availability details from one account check')
+    balances = {}
+    for row in rows:
+        if (not isinstance(row, dict) or row.get('url') != item.get('url')
+                or not isinstance(row.get('original'), str)):
+            raise ValueError('read the original availability detail for each product')
+        lines = [s.strip() for s in row['original'].splitlines() if s.strip()]
+        if (len(lines) != 9 or lines[1] != '赎回数量' or lines[3] != '最高'
+                or lines[5] != '赎回至 现货账户' or lines[7:] != ['产生收益的持仓将优先赎回。', '确认']):
+            raise ValueError('verify the redemption destination, restrictions and availability')
+        unit = lines[2]
+        if unit not in ('USDC', 'USDT') or unit in balances or lines[0] != '赎回 ' + unit:
+            raise ValueError('read each stablecoin availability once')
+        available = re.fullmatch(r'可用 ([\d,.]+) ' + unit, lines[4])
+        limit = re.fullmatch(r'每日最高赎回额度：([\d,.]+) ' + unit + r'。赎回金额当日到账。', lines[6])
+        if not available or not limit:
+            raise ValueError('verify the available amount and daily redemption limit')
+        balances[unit] = {'available': num(dec(available[1])), 'daily_limit': num(dec(limit[1])),
+                          'as_of': moment(row['as_of'])}
+    at = max((r['as_of'] for r in balances.values()), key=utc)
+    if moment(item['as_of']) != at:
+        raise ValueError('availability time differs from the last observed product')
+    return {'as_of': at, 'balances': balances}
+
+
 def spot_fees(item):
     """Bind each authenticated quote to its own pair, taker side and observation time."""
     rows = item.get('rows', [item])
@@ -688,7 +717,7 @@ def apply(previous, receipt):
                     state['acquisition_fx'][key] = rate
             continue
         product = item.get('product', 'USD-M')
-        if product not in ('USD-M', 'COIN-M') or (name in ('overview', 'flexible', 'cash_activity') and product != 'USD-M'):
+        if product not in ('USD-M', 'COIN-M') or (name in ('overview', 'flexible', 'flexible_available', 'cash_activity') and product != 'USD-M'):
             raise ValueError('unknown Binance product scope')
         ledger = state if product == 'USD-M' else state.setdefault('coin_futures', {'product': product})
         changed[product].add(name)
@@ -697,7 +726,7 @@ def apply(previous, receipt):
             pattern = (r'/zh-CN/futures/[A-Za-z0-9_]+(?:USDT|USDC)(?:_\d+)?' if product == 'USD-M' else
                        r'/zh-CN/(?:delivery|cmfutures)/[A-Za-z0-9]+USD(?:_(?:PERP(?:ETUAL)?|(?:NEXT_)?QUARTER|\d+))?')
             path = re.fullmatch(pattern, url.path, re.IGNORECASE)
-        elif name == 'flexible':
+        elif name in ('flexible', 'flexible_available'):
             path = url.path in (ROUTES['flexible'], ROUTES['flexible'] + '/simple-earn/flexible')
         elif name == 'cash_activity':
             path = url.path in ('/zh-CN/my/wallet/history/overview', '/zh-CN/my/orders/convert/history',
@@ -718,6 +747,13 @@ def apply(previous, receipt):
                     raise Conflict('conflicting Binance cash event for the same transaction')
                 if not old or utc(at) >= utc(old['as_of']):
                     events[key] = event
+        elif name == 'flexible_available':
+            sample = flexible_available(item)
+            previous_sample = state.get(name)
+            if previous_sample and utc(at) == utc(previous_sample['as_of']) and sample != previous_sample:
+                raise Conflict('conflicting flexible availability at the same time')
+            if not previous_sample or utc(at) > utc(previous_sample['as_of']):
+                state[name] = sample
         elif name == 'flexible':
             amounts = state.setdefault('flexible', {})
             seen = set()
@@ -896,7 +932,7 @@ def personal_view(ledger):
             'trade_windows': ledger.get('windows', []), 'spot_fees': ledger.get('spot_fees', {}), 'flexible': ledger.get('flexible', {}),
             'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
                             for k, event in ledger.get('cash_events', {}).items()}}
-    view.update({k: ledger[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows') if k in ledger})
+    view.update({k: ledger[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows', 'flexible_available') if k in ledger})
     binance_portfolio.reconcile(view, ledger, 'USD-M')
     if 'coin_futures' in ledger:
         coin = ledger['coin_futures']
