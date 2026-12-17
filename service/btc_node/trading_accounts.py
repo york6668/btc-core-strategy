@@ -12,6 +12,16 @@ from .entities import Entities
 
 # The agent account is the credential for this explicitly main-account read.
 READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'})}
+# These are outcomes of an attempted read, never substitutes for a position or a fill.
+WEB_GAPS = {
+    'VERIFICATION_REQUIRED': '币安网页要求本人安全验证',
+    'LOGIN_REQUIRED': '币安主账户网页需要重新登录',
+    'IDENTITY_UNAVAILABLE': '网页未能核对主账户身份',
+    'ACCOUNT_MISMATCH': '网页账户与原主账户不符',
+    'BROWSER_UNAVAILABLE': '本轮无法使用已登录的桌面浏览器',
+    'POSITIONS_INCOMPLETE': '网页未能完整读取合约仓位',
+    'IMPORT_FAILED': '本机未确认收到新仓位',
+}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
@@ -131,6 +141,10 @@ def import_snapshot(db, run, material):
         else:
             raise ValueError('invalid scope receipt')
     payload = {'connector': 'Binance Account', 'position_owner': 'MAIN', 'scopes': scopes}
+    if 'futures_check' in receipt:
+        if receipt['futures_check'] not in WEB_GAPS:
+            raise ValueError('invalid outcome of main account browser check')
+        payload['futures_check'] = receipt['futures_check']
     web = objects.get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
     if web:
         scopes['main_spot']['quantity_changes'] = binance_ledger.component_changes(
@@ -554,6 +568,32 @@ def position_evidence(web, opened_at, at):
             'coverage': 'MAIN_WEB_AS_OF' if direct else 'MAIN_WEB_CONTINUOUS'}
 
 
+def futures_refresh(web, opened_at, at, *, pinned=False, gap=None):
+    """Assess the live read before pinning and describe exactly what the pinned ledger can support."""
+    evidence = position_evidence(web, opened_at, at)
+    observed = evidence.get('position_observation')
+    last = observed or evidence.get('last_verified_position') or {}
+    result = {'next': 'PINNED' if pinned else 'READY' if observed else 'CHECK_MAIN_WEB',
+              'product': 'USD-M', 'instrument': 'BTCUSDT', 'leg': 'SHORT',
+              'confirmed_as_of': last.get('as_of'), 'confirmed_status': last.get('status'),
+              'coverage': evidence.get('coverage', 'NO_OBSERVATION')}
+    for name, source in (('trades', 'trade_windows'), ('orders', 'order_windows'), ('history', 'cycle_windows')):
+        intervals = web.get(source) or []
+        result[name + '_through'] = intervals[-1][1] if intervals else None
+    if 'open_order_tab' in web:
+        result['open_order_tab'] = web['open_order_tab']
+    if not observed:
+        if gap:
+            result['gap'] = gap
+        elif (web.get('short') or {}).get('status') == 'UNKNOWN':
+            result['gap'] = 'UNRESOLVED_FILLS'
+        elif evidence.get('coverage') == 'INCOMPLETE':
+            result['gap'] = 'POSITIONS_INCOMPLETE'
+        elif pinned:
+            result['gap'] = 'NOT_RECORDED'
+    return result
+
+
 def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
     kind, fields, scopes = policy['kind'], policy['inputs'], payload['scopes']
     hedge = kind == 'POSITION' and subject == 'existing-position'
@@ -638,9 +678,11 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         view.update(account='MAIN', wallet='USDⓈ-M', instrument='BTCUSDT',
                     status='UNKNOWN', coverage='MAIN_SPOT_ONLY')
         view.update(position_evidence(web, opened_at, at))
+        view['futures_refresh'] = futures_refresh(web, opened_at, at, pinned=True, gap=payload.get('futures_check'))
         stable['position_observation'] = view.get('position_observation')
         stable['last_verified_position'] = view.get('last_verified_position')
         stable['position_coverage'] = view['coverage']
+        stable['futures_refresh'] = view['futures_refresh']
     funds = policy.get('planning_funds')
     if funds is not None:
         view['planning_funds'] = funds

@@ -237,6 +237,10 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'futures_check': {'type': 'string', 'enum': ['VERIFICATION_REQUIRED', 'LOGIN_REQUIRED',
+                      'IDENTITY_UNAVAILABLE', 'ACCOUNT_MISMATCH', 'BROWSER_UNAVAILABLE', 'POSITIONS_INCOMPLETE',
+                      'IMPORT_FAILED'], 'description': 'Only a failed main-account read before the first snapshot. '
+                          'Use personal_ready first. Successful positions come exclusively from web-sync.'},
                   'performance': obj({'from_at': TIME, 'to_at': TIME, 'kind': {'type': 'string',
                       'enum': ['MONTHLY', 'TOPUP', 'HEDGE']}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
                       ['from_at']),

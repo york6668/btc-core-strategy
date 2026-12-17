@@ -627,6 +627,31 @@ def _hedge_tradeoff(unit, status):
     return f'按{prices} 估算，{qualifier}每 BTC ' + '，'.join(effects) + '（USDT）。'
 
 
+def _futures_observation(policy):
+    check = policy['futures_refresh']
+    current = policy.get('position_confirmation') if policy['position_status'] in ('ABSENT', 'PRESENT') else None
+    observation = current or policy.get('last_verified_position')
+    text = ''
+    if observation:
+        when = utc(observation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
+        state = '无 BTCUSDT 空单'
+        if observation['status'] == 'PRESENT':
+            state = f"持 BTCUSDT 空单 {observation['quantity']} BTC，均价 {observation['entry_price']} USDT"
+        text = f'币安主账户 {when} {state}。'
+    if current:
+        pending = check.get('open_order_tab') or {}
+        if pending.get('count') and pending.get('as_of') == observation['as_of']:
+            text += f"同页显示当前委托 {pending['count']} 条，未计入仓位。"
+        return text
+    gap = check.get('gap')
+    if gap == 'UNRESOLVED_FILLS':
+        return text + '后续成交无法唯一还原仓位，需重核主账户仓位页。'
+    issue = trading_accounts.WEB_GAPS.get(gap, '本轮没有新的主账户仓位核对记录')
+    recovery = ('验证后同步仓位与成交' if gap in ('LOGIN_REQUIRED', 'VERIFICATION_REQUIRED')
+                else '需从主账户网页补核仓位与成交')
+    return text + issue + '，' + recovery + '。'
+
+
 def _main_hedge_line(payload, choice, transition):
     status = payload['policy']['position_status']
     if payload['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW:
@@ -641,18 +666,21 @@ def _main_hedge_line(payload, choice, transition):
             else:
                 price = f"永续研究价 {unit['research_price']} USDT 仅供参考，以下为条件判断。{unit['quote_gap']}"
             prefix = ''
+            refreshed = payload['policy'].get('futures_refresh')
+            if refreshed:
+                prefix = _futures_observation(payload['policy'])
             if branches:
                 last = payload['policy'].get('last_verified_position')
-                if last:
+                if last and not refreshed:
                     when = utc(last['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
                     state = '空仓' if last['status'] == 'ABSENT' else '有空单'
                     prefix = f'主账户 {when} 核为{state}，当前仓位待核。'
-                else:
+                elif not refreshed:
                     prefix = '主账户当前仓位待核。'
                 flat = branches['ABSENT']
                 opening = '考虑新开保护' if flat['decision'] == 'INCREASE' else '暂不开保护'
                 prefix += f"空仓时，{opening}。{flat['reason']} "
-            elif status in ('ABSENT', 'PRESENT'):
+            elif not refreshed and status in ('ABSENT', 'PRESENT'):
                 confirmation = payload['policy']['position_confirmation']
                 when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
                 prefix = f"主账户 {when} 核为" + ('空仓。' if status == 'ABSENT' else '有空单。')

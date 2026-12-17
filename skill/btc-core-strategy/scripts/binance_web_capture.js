@@ -1,11 +1,24 @@
 // Execute this installed reader in the desktop CUA session. Keep observations in its
 // bindings until submitting them to the short-lived local receiver. It has no API keys.
-async function binanceIdentity(tab) {
+async function binanceWebAccess(tab) {
   const url = await tab.url();
+  const address = new URL(url);
+  if (address.protocol !== 'https:' || !['www.binance.com','accounts.binance.com'].includes(address.hostname))
+    throw Error('需要币安主账户总览');
+  if (/\/login(?:[/?]|$)/.test(address.pathname)) return {status:'LOGIN_REQUIRED'};
   if (url !== 'https://www.binance.com/zh-CN/my/dashboard') throw Error('需要币安主账户总览');
-  const match = (await tab.playwright.domSnapshot()).match(/generic: UID\s*\n\s*- generic: "?(\d+)"?/);
-  if (!match) throw Error('本次无有效网页会话');
-  return {identity_url: url, uid: match[1]};
+  const page = await tab.playwright.domSnapshot();
+  if (/登录会话已超时|执行安全验证|通过通行密钥验证|请使用通行密钥完成验证/.test(page))
+    return {status:'VERIFICATION_REQUIRED'};
+  const match = page.match(/generic: UID\s*\n\s*- generic: "?(\d+)"?\s*(?:\n|$)/);
+  if (!match) return {status: /(?:link|button) "登录"/.test(page)?'LOGIN_REQUIRED':'IDENTITY_UNAVAILABLE'};
+  return {status:'READY', identity:{identity_url:url,uid:match[1]}};
+}
+
+async function binanceIdentity(tab) {
+  const access=await binanceWebAccess(tab);
+  if (access.status!=='READY') throw Error(access.status);
+  return access.identity;
 }
 
 async function binanceOverview(tab) {
@@ -186,9 +199,13 @@ async function binancePositions(tab) {
   if (address.origin!=='https://www.binance.com' || (!inverse && !/^\/zh-CN\/futures\/[A-Z0-9_]+(?:USDT|USDC)(?:_\d+)?$/i.test(address.pathname)))
     throw Error('需要对应产品的币安合约仓位页');
   const snapshot=await page.domSnapshot();
+  if (/登录会话已超时|执行安全验证|(?:link|button) "登录"/.test(snapshot))
+    throw Error('需要登录主账户后再核对仓位');
   const count=snapshot.match(/tab "仓位\s*\((\d+)\)" \[selected\]/);
   if (!count || !snapshot.includes('checkbox "隐藏其他合约":')) throw Error('当前页没有展示全部合约仓位');
   const result={url,as_of:new Date().toISOString(),product:inverse?'COIN-M':'USD-M',all_symbols:true,count:Number(count[1]),rows:[],complete:false};
+  const orders=snapshot.match(/tab "当前委托\s*\((\d+)\)"/);
+  if (orders) result.open_order_tab_count=Number(orders[1]);
   if (!result.count) {
     if (!snapshot.includes('暂无仓位')) throw Error('空仓页面尚未加载');
     result.complete=true;
@@ -212,8 +229,9 @@ async function binancePositions(tab) {
     const entry=row[index(/开仓均价|开仓价格/)]?.match(/^([\d,.]+)(?:\s*(?:USDT|USDC|USD))?$/);
     if(!symbol||!size||!entry||(inverse?!/^(?:张|Cont)$/i.test(size[2]):size[2]!==symbol.replace(/(?:USDT|USDC)(?:_\d+)?$/,''))) continue;
     const side=(row[index(/方向/)]||'')+' '+contract;
-    const leg=/做空|空头|Short/i.test(side)||size[1][0]==='-'?'SHORT':
-      /做多|多头|Long/i.test(side)||size[1][0]==='+'?'LONG':null;
+    const short=/做空|空头|Short/i.test(side)||size[1][0]==='-';
+    const long=/做多|多头|Long/i.test(side)||size[1][0]==='+';
+    const leg=short===long?null:short?'SHORT':'LONG';
     if(leg) result.rows.push({symbol,leg,quantity:size[1].replace(/^[+-]/,''),entry_price:entry[1]});
   }
   result.complete=result.rows.length===result.count;

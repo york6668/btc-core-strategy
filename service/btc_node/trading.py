@@ -1305,9 +1305,19 @@ def invoke(db, method, params):
     if action == 'personal_ready':
         binding = reference(frozen_market(db, run))
         from .binance_costs import products
-        web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
-        return {'market':binding,'account_snapshot':material(db, run).get('account_snapshot'),
-                'valuation_products':products(web['payload']) if web else {}}
+        initial = material(db, run)
+        ref = initial.get('account_snapshot')
+        if ref:
+            account = trading_accounts.snapshot(db, ref)
+            valuation_products = {}
+        else:
+            web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
+            account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
+            valuation_products = products(web['payload']) if web else {}
+        refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
+                                                   run['known_at'], pinned=bool(ref), gap=account.get('futures_check'))
+        return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh,
+                'valuation_products': valuation_products}
     if action == 'import_accounts':
         frozen_market(db, run)
         return trading_accounts.import_snapshot(db, run, material(db, run))

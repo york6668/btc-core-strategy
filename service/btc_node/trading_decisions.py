@@ -2050,6 +2050,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             applied_policy.update(position_confirmation=confirmation, position_status=confirmation['status'])
         if view.get('last_verified_position'):
             applied_policy['last_verified_position'] = view['last_verified_position']
+        if view.get('futures_refresh'):
+            applied_policy['futures_refresh'] = view['futures_refresh']
         applied_policy['position_coverage'] = view.get('coverage', 'UNKNOWN')
     elif view:
         applied_policy.update(position_status=view['status'], position_account=view['account'])

@@ -202,12 +202,14 @@ def positions_view(item, previous):
         return previous
     complete = item['complete'] is True and item['all_symbols'] is True
     rows = item['rows']
-    if complete and len(rows) != item['count']:
+    if (type(item['count']) is not int or item['count'] < len(rows)
+            or (complete and len(rows) != item['count'])):
         raise ValueError('the positions tab count differs from the number of rows')
     result = {} if complete else dict(previous.get('rows', {}))
     seen = set()
     for row in rows:
         instrument, leg = symbol(row['symbol']), row['leg']
+        check_contract(instrument, item.get('product', 'USD-M'))
         if leg not in ('LONG', 'SHORT'):
             raise ValueError('missing direction in Binance position')
         key = instrument + ':' + leg
@@ -253,6 +255,64 @@ def merge_windows(windows, start, end):
         else:
             result.append([a, b])
     return result
+
+
+def check_contract(instrument, product):
+    pattern = (r'[A-Z0-9]+USD_(?:PERP|\d+)' if product == 'COIN-M'
+               else r'[A-Z0-9_]+(?:USDT|USDC|BUSD)(?:_\d+)?')
+    if not re.fullmatch(pattern, instrument):
+        raise ValueError('the contract does not belong to the selected product')
+
+
+def record_orders(ledger, item, product):
+    """Orders describe instructions at the export time. Only fills move the position."""
+    meta = item if item.get('kind') == '合约 - 订单历史' else item['exports']['orders']
+    if (meta['kind'] != '合约 - 订单历史' or meta['period'] != item['period']
+            or meta.get('product', product) != product or meta.get('selected_product', product) != product):
+        raise ValueError('the orders do not match the observed download')
+    start, end, zone = export_window(meta)
+    requested = stamp(datetime.strptime(meta['requested'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=zone))
+    orders = ledger.setdefault('orders', {})
+    for row in item['orders']:
+        instrument = symbol(row['symbol'])
+        check_contract(instrument, product)
+        if not str(row['order_id']).isdigit() or row['side'] not in ('BUY', 'SELL') or not row['status']:
+            raise ValueError('invalid Binance order')
+        key = instrument + '/' + str(row['order_id'])
+        order = {'side': row['side'], 'status': row['status'], 'executed': num(dec(row['executed'])),
+                 'exported_at': requested}
+        if row.get('leg'):
+            if row['leg'] not in ('LONG', 'SHORT', 'BOTH'):
+                raise ValueError('unknown Binance order position side')
+            order['leg'] = row['leg']
+        if 'time' in row:
+            created, updated = moment(row['time']), moment(row['updated_at'])
+            if not (utc(start) <= utc(created) < utc(end) + timedelta(seconds=1)
+                    and utc(created) <= utc(updated) <= utc(requested)):
+                raise ValueError('order outside the observed export')
+            order.update(time=created, updated_at=updated, type=row['type'],
+                         quantity=num(dec(row['quantity'])), price=num(dec(row['price'])))
+        old = orders.get(key, {})
+        for field in ('side', 'leg', 'time'):
+            if field in old and field in order and order[field] != old[field]:
+                raise Conflict('conflicting Binance order identity')
+        if old and requested < old['exported_at']:
+            continue
+        if old and old['exported_at'] == requested and any(old[k] != order[k] for k in old.keys() & order.keys()):
+            raise Conflict('conflicting Binance order at the same export time')
+        if old.get('leg'):
+            order['leg'] = old['leg']
+        orders[key] = {**old, **order} if old.get('exported_at') == requested else order
+    ledger['order_windows'] = merge_windows(ledger.get('order_windows', []), start, end)
+
+
+def link_order(fill, orders):
+    order = orders.get(fill['symbol'] + '/' + fill['order_id'])
+    if order:
+        if order['side'] != fill['side'] or (order.get('leg') and fill.get('leg', order['leg']) != order['leg']):
+            raise Conflict('order and fill disagree about the trade side')
+        if order.get('leg'):
+            fill['leg'] = order['leg']
 
 
 def cycle_summary(row):
@@ -622,6 +682,11 @@ def apply(previous, receipt):
                     amounts[unit] = {'quantity': num(dec(row['quantity'])), 'as_of': at, **rate}
         elif name == 'positions':
             sample = positions_view(item, {})
+            count = item.get('open_order_tab_count')
+            if count is not None and (type(count) is not int or count < 0 or not item['all_symbols']):
+                raise ValueError('invalid open orders tab count')
+            if count is not None and at >= ledger.get('open_order_tab', {}).get('as_of', ''):
+                ledger['open_order_tab'] = {'count': count, 'as_of': at}
             if sample['complete']:
                 anchors = ledger.setdefault('position_anchors', {})
                 if sample['as_of'] in anchors and anchors[sample['as_of']] != sample:
@@ -635,7 +700,19 @@ def apply(previous, receipt):
         elif name == 'download':
             start, end, _ = export_window(item)
             if not re.fullmatch(r'[0-9a-f]{64}', item['file_digest']):
-                raise ValueError('expected the original Binance futures trade file')
+                raise ValueError('expected the original Binance futures export')
+            if item.get('selected_product', product) != product:
+                raise ValueError('the export is for a different Binance product')
+            if 'orders' in item:
+                record_orders(ledger, item, product)
+                for fill in ledger.get('fills', {}).values():
+                    link_order(fill, ledger['orders'])
+            if item.get('kind') == '合约 - 订单历史':
+                if 'orders' not in item or 'fills' in item or 'cycles' in item:
+                    raise ValueError('order history cannot establish fills or closed positions')
+                continue
+            if item.get('kind', '合约 - 交易历史') != '合约 - 交易历史':
+                raise ValueError('expected the original Binance futures trade history')
             spec = item.get('contract_specification')
             if spec and product == 'COIN-M':
                 if spec['url'] != 'https://dapi.binance.com/dapi/v1/exchangeInfo':
@@ -649,20 +726,22 @@ def apply(previous, receipt):
                     if instrument in specifications and any(specifications[instrument][k] != v for k,v in record.items()):
                         raise Conflict('inverse contract specification changed; retain original settlement terms')
                     specifications.setdefault(symbol(instrument), {**record, 'as_of': moment(spec['as_of']), 'url': spec['url']})
-            for row in item.get('cycles', []):
-                store_cycle(ledger.setdefault('history', {}), row, 'BINANCE_POSITION_EXPORT', at)
-            orders = {(o['symbol'], str(o['order_id'])): o for o in item.get('orders', [])}
+            if 'cycles' in item:
+                meta = item['exports']['cycles']
+                if (meta['kind'] != '合约 - 持仓历史' or meta['period'] != item['period']
+                        or meta.get('product', product) != product or meta.get('selected_product', product) != product):
+                    raise ValueError('position history does not match the observed download')
+                a, b, _ = export_window(meta)
+                ledger['cycle_windows'] = merge_windows(ledger.get('cycle_windows', []), a, b)
+                for row in item['cycles']:
+                    check_contract(row['symbol'], product)
+                    store_cycle(ledger.setdefault('history', {}), row, 'BINANCE_POSITION_EXPORT', at)
+            orders = ledger.get('orders', {})
             fills = ledger.setdefault('fills', {})
             for row in item['fills']:
                 fill = fill_record(row)
-                inverse = bool(re.fullmatch(r'[A-Z0-9]+USD_(?:PERP|\d+)', fill['symbol']))
-                if inverse != (product == 'COIN-M'):
-                    raise ValueError('the trade file does not belong to the selected contract product')
-                order = orders.get((fill['symbol'], fill['order_id']))
-                if order and order['side'] != fill['side']:
-                    raise Conflict('order and fill disagree about the trade side')
-                if order and order.get('leg') in ('LONG', 'SHORT', 'BOTH'):
-                    fill['leg'] = order['leg']
+                check_contract(fill['symbol'], product)
+                link_order(fill, orders)
                 if utc(fill['time']) < utc(start) or utc(fill['time']) > utc(end) + timedelta(seconds=1):
                     raise ValueError('fill outside its export period')
                 key = fill['symbol'] + '/' + fill['trade_id']
@@ -709,7 +788,8 @@ def import_receipt(db, digest):
     record = objects.get('FACT_PROJECTION', OWNER)
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),
-            'windows': state.get('windows', []), 'finance': finance_status(state)}
+            'windows': state.get('windows', []), 'finance': finance_status(state),
+            'products': product_status(state, stamp())}
 
 
 def finance_status(state):
@@ -752,9 +832,11 @@ def personal_view(ledger):
             'trade_windows': ledger.get('windows', []), 'spot_fees': ledger.get('spot_fees', {}), 'flexible': ledger.get('flexible', {}),
             'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
                             for k, event in ledger.get('cash_events', {}).items()}}
+    view.update({k: ledger[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows') if k in ledger})
     if 'coin_futures' in ledger:
         coin = ledger['coin_futures']
-        view['coin_futures'] = {'positions': coin.get('positions', {}), 'trade_windows': coin.get('windows', [])}
+        view['coin_futures'] = {'positions': coin.get('positions', {}), 'trade_windows': coin.get('windows', []),
+                                **{k: coin[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows') if k in coin}}
     return view
 
 
@@ -836,20 +918,33 @@ def portfolio_holding(asset, row, spot):
                 {v['as_of'] for v in wallets.values()} | {row['as_of']}) > 1, 'quantity_changed_since_valuation': changed}
 
 
-def futures_status(state):
-    windows = state.get('windows', [])
-    return {'positions_as_of': state.get('positions', {}).get('last_complete_at'), 'windows': windows,
-            'gaps': [[a[1], b[0]] for a, b in zip(windows, windows[1:])],
+def coverage(windows, at):
+    """Interior gaps and the unexported tail are different. Neither certifies live positions."""
+    end = windows[-1][1] if windows else None
+    return {'windows': windows, 'gaps': [[a[1], b[0]] for a, b in zip(windows, windows[1:])],
             'resume_from': windows[0][1] if windows else None,
+            'uncovered_tail': [end, at] if not end or utc(end) < utc(at) else None}
+
+
+def futures_status(state, at=None):
+    at = stamp(at)
+    return {'positions_as_of': state.get('positions', {}).get('last_complete_at'),
+            'open_order_tab': state.get('open_order_tab'),
+            **coverage(state.get('windows', []), at),
+            'orders': {**coverage(state.get('order_windows', []), at), 'count': len(state.get('orders', {}))},
+            'position_history': coverage(state.get('cycle_windows', []), at),
             'fills': len(state.get('fills', {})),
             'matched_cycles': sum(c.get('reconciliation') == 'MATCHED' for c in state.get('history', {}).values())}
 
 
+def product_status(state, at):
+    return {'USD-M': futures_status(state, at), 'COIN-M': futures_status(state.get('coin_futures', {}), at)}
+
+
 def sync_status(db):
     record = Entities(db).get('FACT_PROJECTION', OWNER)
-    if not record:
-        return {'version': None, 'windows': []}
-    state = record['payload']
-    result = futures_status(state)
-    return {**result, 'version': record['version'], 'assets_as_of': state.get('overview', {}).get('as_of'),
-            'finance': finance_status(state), 'products': {'USD-M': result, 'COIN-M': futures_status(state.get('coin_futures', {}))}}
+    state = record['payload'] if record else {}
+    products = product_status(state, stamp())
+    return {**products['USD-M'], 'version': record['version'] if record else None,
+            'assets_as_of': state.get('overview', {}).get('as_of'),
+            'finance': finance_status(state), 'products': products}

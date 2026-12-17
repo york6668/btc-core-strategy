@@ -16,7 +16,7 @@ from urllib.request import urlopen
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from binance_accounts import now
 
@@ -93,9 +93,10 @@ def closed_rows(stream, zone):
                    'closed_quantity': row['已平仓量'], 'realized': row['结算盈亏']}
 
 
-def order_rows(stream, account):
+def order_rows(stream, account, zone):
     reader = csv.DictReader(io.TextIOWrapper(stream, encoding='utf-8-sig', newline=''))
-    needed = {'用户ID', '订单编号', '代币名称/币种名称/币对', '方向', '执行金额', '状态'}
+    needed = {'用户ID', '订单编号', '代币名称/币种名称/币对', '方向', '执行金额', '状态',
+              '时间', '更新时间', '类型', '金额', '价格'}
     if not needed <= set(reader.fieldnames or ()):
         raise ValueError('unrecognized Binance order export')
     for row in reader:
@@ -103,7 +104,10 @@ def order_rows(stream, account):
             continue
         if account_id(row['用户ID']) != account:
             raise ValueError('order export belongs to a different account')
-        yield {'symbol': row['代币名称/币种名称/币对'], 'order_id': row['订单编号'], 'side': row['方向'],
+        dates = {k: datetime.strptime(row[col], '%Y-%m-%d %H:%M:%S').replace(tzinfo=zone).isoformat()
+                 for k, col in [('time', '时间'), ('updated_at', '更新时间')]}
+        yield {**dates, 'symbol': row['代币名称/币种名称/币对'], 'order_id': row['订单编号'], 'side': row['方向'],
+               'quantity': row['金额'], 'price': row['价格'], 'type': row['类型'],
                'executed': row['执行金额'], 'status': row['状态'],
                'leg': row.get('持仓方向') or row.get('Position Side')}
 
@@ -178,6 +182,30 @@ def finance_file(path, scope, meta, owner):
     return {**meta, 'start': start, 'end': end, 'rows': rows, 'file_digest': digest}
 
 
+def futures_file(path, meta, product, kind, owner):
+    from btc_node.binance_ledger import export_window
+    _, _, zone = export_window(meta)
+    url = urlsplit(meta['url'])
+    if ((url.scheme, url.netloc, url.path) != ('https', 'www.binance.com', '/zh-CN/my/download-center')
+            or meta['kind'] != kind or meta['product'] != product or meta['selected_product'] != product):
+        raise ValueError('check the product and type on the original Binance download row')
+    requested = datetime.strptime(meta['requested'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=zone)
+    minute = requested.astimezone(timezone.utc).strftime('%Y%m%d%H%M')
+    decode = {'合约 - 交易历史': lambda stream: trade_rows(stream, owner, zone),
+              '合约 - 订单历史': lambda stream: order_rows(stream, owner, zone),
+              '合约 - 持仓历史': lambda stream: closed_rows(stream, zone)}[kind]
+    rows = export_rows(path, decode)
+    # Empty rows and the position history lack a UID. Keep their native generation minute.
+    if (not rows or kind == '合约 - 持仓历史') and minute not in path.name:
+        raise ValueError('match the original filename to the selected download time')
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    meta['file_digest'] = digest.hexdigest()
+    return rows
+
+
 def stage(directory, observation, trade_file, position_file=None, order_file=None, finance_files=None):
     if observation.pop('identity_url', '') != 'https://www.binance.com/zh-CN/my/dashboard':
         raise ValueError('read the main account identity from the Binance dashboard')
@@ -194,19 +222,14 @@ def stage(directory, observation, trade_file, position_file=None, order_file=Non
         observation[scope] = finance_file(path, scope, observation[scope], uid)
     if trade_file or position_file or order_file:
         download = observation['download']
-        from btc_node.binance_ledger import export_window
-        _, _, zone = export_window(download)
-        if trade_file is None:
-            raise ValueError('bind supplementary exports to the verified main-account trade file')
-        download['fills'] = export_rows(trade_file, lambda stream: trade_rows(stream, uid, zone))
-        if not download['fills']:
-            # Binance's empty CSV has no UID. Bind its native filename to the
-            # generated row checked in the authenticated download centre.
-            requested = datetime.strptime(download['requested'], '%Y-%m-%d %H:%M:%S').replace(tzinfo=zone)
-            token = requested.astimezone(timezone.utc).strftime('%Y%m%d%H%M')
-            if token not in trade_file.name or download.get('selected_product') != download['product']:
-                raise ValueError('empty export requires its original filename and observed product selection')
-        if download['product'] == 'COIN-M' and download['fills']:
+        if download.keys() & {'fills', 'orders', 'cycles', 'file_digest', 'contract_specification'}:
+            raise ValueError('futures history comes from the original exchange files')
+        product = download['product']
+        if trade_file:
+            download['fills'] = futures_file(trade_file, download, product, '合约 - 交易历史', uid)
+        elif not order_file or position_file:
+            raise ValueError('use a standalone order export or attach position history to the trade file')
+        if product == 'COIN-M' and download.get('fills'):
             endpoint = 'https://dapi.binance.com/dapi/v1/exchangeInfo'
             instruments = {r['symbol'] for r in download['fills']}
             try:
@@ -218,21 +241,14 @@ def stage(directory, observation, trade_file, position_file=None, order_file=Non
                 download['contract_specification'] = {'url': endpoint, 'as_of': now(), 'symbols': selected}
             except (URLError, OSError, ValueError, KeyError):
                 pass  # Store the executions; the exchange can confirm their contract terms on a later overlap.
-        for key, file, decode in [('cycles', position_file, lambda stream: closed_rows(stream, zone)),
-                                  ('orders', order_file, lambda stream: order_rows(stream, uid))]:
+        for key, file, kind in [('cycles', position_file, '合约 - 持仓历史'), ('orders', order_file, '合约 - 订单历史')]:
             if file:
-                meta = download['exports'][key]
-                if meta['period'] != download['period'] or meta['kind'] != {
-                        'cycles': '合约 - 持仓历史', 'orders': '合约 - 订单历史'}[key]:
+                meta = download['exports'][key] if trade_file else download
+                if meta['period'] != download['period']:
                     raise ValueError('the supplementary export does not cover the selected period')
-                download[key] = export_rows(file, decode)
-        with trade_file.open('rb') as stream:
-            digest = hashlib.sha256()
-            for block in iter(lambda: stream.read(1024 * 1024), b''):
-                digest.update(block)
-        download['file_digest'] = digest.hexdigest()
+                download[key] = futures_file(file, meta, product, kind, uid)
     elif 'download' in observation:
-        raise ValueError('the generated trade file is required for this window')
+        raise ValueError('supply the generated futures file for this window')
     body = json.dumps({'account': uid, 'scopes': observation}, ensure_ascii=False,
                       sort_keys=True, separators=(',', ':')).encode()
     key = hashlib.sha256(body).hexdigest()

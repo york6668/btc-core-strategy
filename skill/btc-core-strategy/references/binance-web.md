@@ -2,7 +2,17 @@
 
 活期稳定币同步同时读取已登录钱包的详情。保留实时年利率、阶梯奖励的原币区间和核对时间。页面「最高」年利率只可作为情景上限。评估补仓或定投的持币替代时，按实际可赎本金末端与各档的重叠数量估算放弃的利息。使用当期利率外推时说明期限和利率保持的假设。
 
-主账户网页和获准连接器负责同步原始观察。日常配置在公开研判冻结后统一读取已绑定的 Docker 账本版本。网页同步独立于定时研判。用户周期性登录、有可用桌面会话或提出对账时，沿该主账户做一次回补。访问失效直接保留上次已核时点。聊天可提示核对，余额、可用资金、开仓成本、成交和实际仓位均取账户原件。
+## 每轮保护建议之前
+
+公开研判冻结后，先用本轮入口读 `trading.personal_ready` 的 `futures_refresh`。此时尚未绑定个人快照。若为 `READY`，采用本轮已核实的 BTCUSDT 空单状态。若为 `PINNED`，本轮沿原账本接续，晚到的同步交给后续复评。若为 `CHECK_MAIN_WEB`，在首次 `trading.personal` 前依次做以下核对。
+
+1. 用当前节点已有的原生 Chrome 或桌面浏览器工具，优先复用常用登录会话。没有现成标签就用同一浏览器打开[主账户总览](https://www.binance.com/zh-CN/my/dashboard)。不要据昨天登录过或曾经超时推断今天状态。加载完成后，用当前发布的[网页读取程序](../scripts/binance_web_capture.js)在原生浏览器会话内调用 `const access=await binanceWebAccess(dashboard)`，只显示 `access.status`。用户标识、表格和回执只保留在本机。遇到验证提示停在该步，不代做验证，不重试登录，不传凭据。
+2. `READY` 时先核[U 本位仓位](https://www.binance.com/zh-CN/futures/BTCUSDT)全合约、原币、方向、数量和开仓均价。运行 `const positions=await binancePositions(futures)`。核当前委托卡和订单、成交历史，勿把委托数当成仓位。先把成功的仓位单独送本机。运行 `btc-core web-sync`，在同一浏览器打开返回的临时本机接收页，执行 `await binanceSave(receiver,dashboard,access.identity,{positions})`。核回执和 `trading.personal_ready` 的覆盖类型、时点与状态，按主账户实际空单给一项适用建议。初次核对、用户要求对账或仓位发生变化时，沿下节补两产品原始历史。等待导出不耽误已核仓位入库。币本位和 U 本位分别存证。每次只关闭自己临时开的标签，保留用户会话。
+3. 如果没有本轮实核，首次 `trading.personal` 的 params 带 `futures_check`。按页面真实返回使用 `VERIFICATION_REQUIRED`、`LOGIN_REQUIRED`、`IDENTITY_UNAVAILABLE`。仅在节点没有获准的桌面工具或无法连接时用 `BROWSER_UNAVAILABLE`。账户不符、表格不完整、入库未确认分别用 `ACCOUNT_MISMATCH`、`POSITIONS_INCOMPLETE`、`IMPORT_FAILED`。只记录核对问题，任何参数都不能确认仓位、代填成交或解除验证。已有当轮仓位从已核版本读取，不传成功标志。及时继续现货和合约分析，下轮再按本轮机会查。
+
+## 独立对账及历史回补
+
+按 `btc-core web-sync --status` 中两产品各自的成交、`orders` 和 `position_history` 窗口补缺。每项的 `gaps` 仅列中间断档，`uncovered_tail` 是最后覆盖截止到查询时点的未覆盖段，起点为空表示缺原始窗口。先取待补各项最早断档的交界日，不能仅凭成交覆盖推断已核委托。当前仓位有单独的实核时间，委托页显示的数量是该页全合约计数。委托历史可单独执行 `btc-core web-sync --orders "<币安原始订单历史>"`，用 `binanceExport` 核该批订单行，以 `download={...orders,as_of:new Date().toISOString()}` 单独送本机。只有原始成交能延长逐笔覆盖。聊天可提示核对，余额、可用资金、开仓成本、成交和实际仓位均取账户原件。
 
 1. 从当前节点执行 `btc-core web-sync --status` 查看已覆盖的半开时间区间、缺口和上次成功时间。首次取下载中心允许的历史窗，老于该窗口的历史保留未覆盖。后续按 U 本位、币本位各自的首个缺口或上次覆盖终点所在日期开始，按网页允许的跨度分窗，包含交界日。已有原件和同一范围的已生成文件可以复用。单独采资产或仓位时可直接运行 `btc-core web-sync`。
 2. 在用户已登录的桌面浏览器打开主账户总览、钱包总览和两个合约产品各自的仓位页。用当前发布 [网页读取程序](../scripts/binance_web_capture.js) 的函数在原生 CUA 工具中读取网页。代码来自本机固定发布文件。用 `binanceIdentity(dashboard)` 取得当前身份，`binanceOverview(wallet)` 取得以美元计值的资产及钱包分项，`binancePositions(futures)` 分别在 U 本位交易页和币本位交易页读取各产品所有当前仓位。“隐藏其他合约”须为未勾选。需要时在普通网页界面切换数量到原币。只展开资产、仓位和历史明细。美元显示读取结束后恢复原币种。单个页面失效仍提交其他已完成范围。无有效登录就结束本次网页读取，日常决策继续。

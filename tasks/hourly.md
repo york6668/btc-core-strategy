@@ -2,9 +2,11 @@
 
 按当前项目、真实触发身份及原节点执行[交易系统闭环](../skill/btc-core-strategy/references/closed-loop.md)。从节点的 `btc-core status` 取得现行入口。市场研判用本次真实触发身份调用 `btc-core enter --run-id <本轮身份>`，使用回执中的物理发布目录、节点配置、解释器和 Skill。已结束的同一触发返回原结果。在途运行接续原输入。实际准入拒绝按原作用范围处理。
 
-## 账户事实与周期性网页回补
+## 公开冻结后核对主账户
 
-公开冻结后，常规任务把获准查询的主账户范围同步入库。定投、补仓、持仓纪律和报告统一读取本轮绑定的 Docker 主账户账本版本。仅当用户周期性登录且有可用网页执行机会，或主动提出对账时，按[主账户网页回补](../skill/btc-core-strategy/references/binance-web.md)独立更新缓存。网页失效按上次核实的时点继续配置和报告。实际仓位、价格、成交和资金来自账户原件；聊天和操作记录只作核对线索。
+每轮公开冻结后、首次绑定个人账本前，先读 `trading.personal_ready`。当 `futures_refresh.next=CHECK_MAIN_WEB`，按[主账户网页核对](../skill/btc-core-strategy/references/binance-web.md)查本机常用浏览器本次登录状态。能读就用原 `btc-core web-sync` 把主账户 U 本位全部仓位同步入 Docker，核对委托和成交的未覆盖区间，再读 `trading.personal_ready`。既往超时、连接器的子账户范围或没有常驻网页均不能代替这次检查。已有本轮仓位证据时直接用。已绑定的本轮接续原版本。
+
+网页要求本人验证、没有可用浏览器或读取失败时，首次 `trading.personal` 带实际的 `futures_check` 缺口码。不要尝试代做验证、反复触发验证、要求提供密码或等待用户才能继续本轮。保留上次实核时点和状态，分别评估无空单与有空单。下轮重查。定投、补仓、持仓纪律和报告读同一份已绑定的 Docker 主账户账本。实际仓位、价格、成交和资金取账户原件。
 
 ## 使用统一入口
 
@@ -64,7 +66,7 @@
    判断区间位置是否变化时，先将前次可比报价、本轮报价及期间已核实的触价记录放回当时适用的同一区间，区分价格变化、跨界与边界调整。行情只支持两个时点均在区间内时，保留原位置判断，只更新报价、时点及其实际影响。
 
    沿用既有有效判断时传原 `market` 确切结果引用、`reason` 和 `evidence`，保留原判断的期限。在理由中承接仍可能改变判断的累计反证及本轮裁决，证据引用保留支持该推论的独立观察。已经消解的分歧说明原因后收起。周期或定价的含义已经改变时登记新判断。引用使用 `BLOB {type,digest}` 或 `OBSERVATION {type,product,series,item_key,observation_key}`，用到已完成研究时引用其确切公开实体。已有实收底稿时，旧观点、当前观点与对投资的影响确有实质差别，才提交 `notification:{kind,reason,due_at,change:{base_report_id,path,before,after,impact}}`。从同目的地实收的受影响子项摘录 `before`，从独立采纳的本轮论证摘录 `after`；`reason` 说明经济含义为什么值得用户现在知道。公开影响按 CYCLE、RISK、VALUE 选取。报价、数据补齐及补偿小幅变动若仍支持原选择，照常保存估值与复核。只有沿用或小幅重估时本轮不创建盘中通知。
-4. 公开结果冻结后读 `trading.personal`，取 `policies`、`current`、`review` 和 `portfolio`。按[交易决策主线](../skill/btc-core-strategy/references/decision-design.md)从当前政策、市场与产品用途形成结论。旧方法的记录只返回版本引用，首次按新方法重新研判各组及补偿，成员关系用 NEW。配置作者在采纳前结合冻结的公开判断、政策、对应账户事实及仍适用的正式决定与复评，独立形成结论。运行记忆用于定位原件，最近实收配置段在组合采纳后用于逐句核对。账户操作、用户采纳及上次实收稿均不进入研判。
+4. 公开冻结后先读 `trading.personal_ready`，按[本轮主账户核对](#公开冻结后核对主账户)处理 `futures_refresh`，再读 `trading.personal`，取 `policies`、`current`、`review` 和 `portfolio`。按[交易决策主线](../skill/btc-core-strategy/references/decision-design.md)从当前政策、市场与产品用途形成结论。旧方法的记录只返回版本引用，首次按新方法重新研判各组及补偿，成员关系用 NEW。配置作者在采纳前结合冻结的公开判断、政策、对应账户事实及仍适用的正式决定与复评，独立形成结论。运行记忆用于定位原件，最近实收配置段在组合采纳后用于逐句核对。账户操作、用户采纳及上次实收稿均不进入研判。
 
    个人入口在公开判断冻结后通过子账户凭据读取主账户。本轮 account_snapshot.scopes.main_spot 给出主账户现货的 status、as_of 和 view，失败项仅有 last_success 的历史时点。个人决定以 policies[subject].account_view.holdings 的底层资产合计为准。使用 account_snapshot.web 和成员 account_view 的独立时点，资金账户、理财和机器人按其钱包归属使用。BTC 空单以 position_observation 为据。本轮主账户直接核空或连续核空才按空仓评估，持仓按同一证据标准。last_verified_position 只说明上次状态，当前 UNKNOWN 分空仓和有仓给首选。报告使用同一版事实。提交有 account_view 的成员时，在 result.account_effect 填 {basis,assessment}，basis 取本成员原值，assessment 说明可确认的资金、敞口或未知范围怎样影响取舍。account_scope_changed 的成员用当前主账户依据重新采纳。
 

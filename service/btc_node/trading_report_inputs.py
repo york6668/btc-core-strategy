@@ -361,7 +361,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             'display_reason': position_explanation(hedge, previous_position)['reason'],
             'account': payload.get('account_basis'), 'previous_display': previous_position,
             **_fields(payload['policy'], ('position_status', 'position_confirmation', 'last_verified_position',
-                                          'position_coverage', 'entry_reference')),
+                                          'position_coverage', 'futures_refresh', 'entry_reference')),
             **_fields(choice, ('decision', 'reason', 'gap', 'hedged_assets', 'exposure_basis', 'direction_comparison', 'report_focus',
                                'unit_assessment', 'conditional_actions', 'cover_timing', 'value_zone', 'valid_until'))}
     if portfolio is None or portfolio['payload']['market'] != public['decision']:
