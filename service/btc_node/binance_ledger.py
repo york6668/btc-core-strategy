@@ -609,6 +609,57 @@ def since_snapshot(ledger):
     return {'events': timeline, 'pending': pending, 'latest': latest}
 
 
+def spot_fees(item):
+    """Bind each authenticated quote to its own pair, taker side and observation time."""
+    rows = item.get('rows', [item])
+    if (not isinstance(rows, list) or not rows or item.get('product', 'USD-M') != 'USD-M'
+            or ('rows' in item and ('original' in item or 'url' in item))):
+        raise ValueError('expected personal spot fee details')
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ('url', 'original', 'as_of')):
+            raise ValueError('expected an original spot fee detail and its observation time')
+        url = urlsplit(row['url'])
+        path = re.fullmatch(r'/[a-zA-Z-]+/trade/([A-Z0-9]+)_(USDT|USDC)', url.path)
+        if (url.scheme != 'https' or url.netloc != 'www.binance.com' or not path
+                or url.query.lower() not in ('', 'type=spot') or url.fragment
+                or row.get('product', 'USD-M') != 'USD-M'):
+            raise ValueError('unexpected Binance spot fee page')
+        pair = ''.join(path.groups())
+        text = row['original']
+        named = set(re.findall(r'\b([A-Z0-9]+)/(USDC|USDT)\b', text))
+        if (pair in result or (named and named != {path.groups()})
+                or not re.search(r'我的|您的|你的|\byour\b', text, re.I)):
+            raise ValueError('expected one personal fee observation per pair')
+        entry = {'as_of': moment(row['as_of']), 'url': row['url'], 'scope': 'MAIN'}
+        if 'Taker(吃单)' in text or '使用 BNB 支付费用' in text:
+            # The two numbers precede the side label. A selected BNB switch
+            # alone does not establish that BNB can actually pay the fee.
+            lines = [s.strip() for s in text.splitlines() if s.strip()]
+            if (len(lines) < 9 or lines[0] != '您的费率等级' or lines[2] != '/'.join(path.groups())
+                    or lines[4] != '没有BNB可用' or lines[6] != 'Taker(吃单)' or lines[8] != 'Maker(挂单)'
+                    or text.lower().count('taker') != 1 or text.count('吃单') != 1):
+                raise ValueError('verify the spot pair and BNB fee availability')
+            discount = re.fullmatch(r'使用 BNB 支付费用 (\d+(?:\.\d+)?)% 折扣', lines[3])
+            fees = re.fullmatch(r'(\d+(?:\.\d+)?)%\s*(\d+(?:\.\d+)?)%', lines[5])
+            if (not discount or not fees or not 0 < dec(discount[1]) < 100
+                    or dec(fees[1]) != dec(fees[2]) * (1 - dec(discount[1]) / 100)):
+                raise ValueError('unconfirmed undiscounted personal taker rate')
+            rate = dec(fees[2])
+            entry.update(bnb_available=False, discounted_taker_pct=num(dec(fees[1])))
+        else:
+            rates = list(re.finditer(r'(?:Taker(?: fee)?|吃单(?:手续费率|费率)?)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%', text, re.I))
+            if len(rates) != 1 or re.match(r'\s*\d+(?:\.\d+)?%', text[rates[0].end():]):
+                raise ValueError('read the personal taker rate displayed for this spot pair')
+            rate = dec(rates[0][1])
+        if rate >= 100:
+            raise ValueError('invalid personal taker rate')
+        result[pair] = {**entry, 'taker_pct': num(rate)}
+    if moment(item['as_of']) != max((v['as_of'] for v in result.values()), key=utc):
+        raise ValueError('spot fee batch time differs from its last observation')
+    return result
+
+
 def apply(previous, receipt):
     account = receipt['account']
     if not re.fullmatch(r'[0-9a-f]{64}', account) or previous and previous['account'] != account:
@@ -617,6 +668,15 @@ def apply(previous, receipt):
     changed = defaultdict(set)
     from . import binance_costs
     for name, item in receipt['scopes'].items():
+        if name == 'spot_fees':
+            stored = state.setdefault('spot_fees', {})
+            for pair, fee in spot_fees(item).items():
+                old = stored.get(pair)
+                if old and utc(old['as_of']) == utc(fee['as_of']) and fee != old:
+                    raise Conflict('conflicting spot fee at the same time')
+                if not old or utc(old['as_of']) < utc(fee['as_of']):
+                    stored[pair] = fee
+            continue
         if name in binance_costs.SCOPES:
             moment(item['as_of'])
             binance_costs.ingest(state, name, item)
@@ -639,8 +699,6 @@ def apply(previous, receipt):
             path = re.fullmatch(pattern, url.path, re.IGNORECASE)
         elif name == 'flexible':
             path = url.path in (ROUTES['flexible'], ROUTES['flexible'] + '/simple-earn/flexible')
-        elif name == 'spot_fees':
-            path = re.fullmatch(r'/[a-zA-Z-]+/trade/[A-Z0-9]+_(?:USDT|USDC)', url.path)
         elif name == 'cash_activity':
             path = url.path in ('/zh-CN/my/wallet/history/overview', '/zh-CN/my/orders/convert/history',
                                 '/zh-CN/my/orders/exchange/tradehistory', '/zh-CN/my/wallet/account/earn')
@@ -651,16 +709,6 @@ def apply(previous, receipt):
         at = moment(item['as_of'])
         if name == 'overview':
             ledger[name] = asset_view(item, ledger.get(name, {}))
-        elif name == 'spot_fees':
-            pair = url.path.rsplit('/', 1)[1].replace('_', '')
-            original = item['original']
-            rates = re.findall(r'(?:Taker(?: fee)?|吃单(?:手续费率|费率)?)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*%', original, re.I)
-            if (product != 'USD-M' or len(rates) != 1 or not re.search(r'我的|您的|你的|\byour\b', original, re.I)
-                    or dec(rates[0]) >= 100):
-                raise ValueError('read the personal taker rate displayed for this spot pair')
-            stored = state.setdefault('spot_fees', {})
-            if pair not in stored or millis(at) >= millis(stored[pair]['as_of']):
-                stored[pair] = {'taker_pct': num(dec(rates[0])), 'as_of': at, 'url': item['url'], 'scope': 'MAIN'}
         elif name == 'cash_activity':
             events = state.setdefault('cash_events', {})
             for row in item['rows']:

@@ -284,6 +284,10 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     result = {'cash': cash, 'market': market, 'account_basis': policy.get('account_view', {}).get('basis'),
               'baskets': {key: {**basket, 'valuation_gaps': value_gaps(topup.basket_valuations(selected, basket), basket, at)}
                           for key, basket in baskets.items()}}
+    # Keep each pair's timestamp visible before the author selects the payment route.
+    if funds.get('spot_fees'):
+        result['spot_fees'] = {pair: rate for pair, rate in funds['spot_fees'].items()
+                               if rate.get('scope') == 'MAIN' and millis(rate['as_of']) <= millis(at)}
     if recovery:
         result.update(opportunity_basis='DISCOUNT_RECOVERY', previous_groups=prior.get('groups', {}),
                       resolved_tests={k: trading_recovery.reviewed_wait(db, previous, g.get('recovery', {}), at)
