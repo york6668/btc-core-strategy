@@ -472,6 +472,7 @@ def main():
     source.add_argument('--prepare-keychain', action='store_true', help='build the local signed reader without credentials')
     source.add_argument('--keychain-status', action='store_true', help='check local availability without network or prompts')
     source.add_argument('--setup-keychain', action='store_true', help='verify in the Mac secure dialog before enrolling')
+    source.add_argument('--refresh-keychain', action='store_true', help='read main futures into Docker on demand without a trading run')
     portfolio.add_argument('--sha256', help='independent digest from the GitHub Actions artifact record')
     portfolio.add_argument('--run-id', help='GitHub run ID of the successful manual check')
     portfolio.add_argument('--attempt', help='GitHub run attempt for the artifact')

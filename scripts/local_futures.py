@@ -38,6 +38,10 @@ class Problem(Exception):
     """Only fixed error codes ever reach the CLI or an account snapshot."""
 
 
+class OnDemandError(ValueError):
+    """A standalone read can be recovered without replaying signed queries."""
+
+
 def private(path, *, directory=False):
     info = path.lstat()
     valid = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
@@ -156,9 +160,31 @@ def submit(command, digest, run_id=None):
     return node(command, 'trading.import_local_futures', params, 'binance-local-futures:' + digest)
 
 
-def handoff(proc, command, source, blobs, *, run_id=None, remember=None):
-    key = fingerprint(run_id.encode()) if run_id else 'SETUP'
-    match = receive(proc, 20 if run_id else 900).get('verify')
+def import_on_demand(command, digest, body):
+    try:
+        result = node(command, 'trading.import_local_futures', {'receipt': digest, 'mode': 'ON_DEMAND'},
+                      'binance-local-futures:' + digest)
+    except Problem:
+        raise OnDemandError('本机只读回执尚未确认入库。请用原回执接续 btc-core portfolio-sync --resume ' + digest) from None
+    products = {}
+    for product in binance_portfolio.TARGETS:
+        api = result['products'][product]['readonly_api']
+        if api.get('channel') != 'MACOS_KEYCHAIN' or millis(api['completed_at']) != body['completed_ms']:
+            raise OnDemandError('Docker 已有更新的合约核对。未采用较早回执。')
+        products[product] = {key: api[key] for key in ('symbol', 'positions', 'open', 'conditional', 'history')}
+    positions = products['USD-M']['positions']
+    short = result.get('short') or {}
+    if (short.get('source') == binance_portfolio.SOURCE and short.get('status') in ('PRESENT', 'ABSENT')
+            and not positions.get('gap') and positions['as_of'] == short.get('as_of')):
+        observation = {k: short[k] for k in ('status', 'as_of', 'quantity', 'entry_price') if k in short}
+    else:
+        observation = {'status': 'UNKNOWN', 'gap': positions.get('gap') or short.get('gap') or 'CHECK_LATEST_POSITION'}
+    return {'status': 'IMPORTED', 'version': result['version'], 'short': observation, 'products': products}
+
+
+def handoff(proc, command, source, blobs, *, run_id=None, remember=None, setup=False):
+    key = fingerprint(run_id.encode()) if run_id else 'SETUP' if setup else 'ON_DEMAND'
+    match = receive(proc, 900 if setup else 20).get('verify')
     if not isinstance(match, str) or not re.fullmatch('[a-f0-9]{64}', match):
         raise Problem('IDENTITY_UNAVAILABLE')
     if node(command, 'trading.web_sync_status', {'match_main': match}).get('matched') is not True:
@@ -171,6 +197,8 @@ def handoff(proc, command, source, blobs, *, run_id=None, remember=None):
     receipt = {'body': body, 'collector_sha256': source, 'binding': key}
     binance_portfolio.local_origin(receipt, collector_sha256=source, binding=key, earliest_ms=0)
     digest = blobs.put(encode(receipt))
+    if key == 'ON_DEMAND':
+        return import_on_demand(command, digest, body)
     if remember:
         remember({'digest': digest})
     result = submit(command, digest, run_id)
@@ -207,7 +235,7 @@ def run_reader(command, mode, blobs=None, **options):
                     raise Problem('KEYCHAIN_UNAVAILABLE')
                 result = {'status': 'AVAILABLE'}
             else:
-                result = handoff(proc, command, digest, blobs, **options)
+                result = handoff(proc, command, digest, blobs, setup=mode == '--setup', **options)
             if proc.wait(timeout=5) != 0:
                 raise Problem('READER_FAILED')
             return result
@@ -266,6 +294,11 @@ def manage(args, config, command):
             result = prepare_reader(config)
         elif args.keychain_status:
             result = run_reader(None, '--status')
+        elif args.refresh_keychain:
+            blobs = bridge(config)
+            with (blobs.root / '.read.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                result = run_reader(command, '--collect', blobs)
         else:
             result = run_reader(command, '--setup', bridge(config))
             note = '主账户已核对，合约只读密钥已保存到本机钥匙串。原交易任务下轮将自动核对。'
@@ -278,12 +311,17 @@ def manage(args, config, command):
         if args.keychain_status:
             return json.dumps({'status': code})
         message = {'CANCELLED': '已取消。',
+                   'NOT_CONFIGURED': '本机钥匙串尚未配置主账户只读密钥。',
+                   'KEYCHAIN_LOCKED': '请本人解锁本机钥匙串后再核对。',
                    'ACCOUNT_MISMATCH': '这把密钥所属账户与 Docker 已绑定的主账户不符。',
                    'READ_ONLY_NOT_VERIFIED': '无法确认只读权限，请检查所选主账户密钥。',
                    'NODE_UNAVAILABLE': '无法连接 Docker 核对主账户。',
                    'INCOMPLETE_MAIN_READ': 'U 本位仓位未完整返回。',
                    'BINANCE_-2015': '币安拒绝当前密钥、网络来源或接口权限，请核对配置。',
                    'BINANCE_-1021': '请核对 Mac 的系统时间。'}.get(code, '')
-        raise ValueError('本机合约只读配置未完成。' + message + ' ' + code) from None
+        action = '本机合约只读查询未完成。' if args.refresh_keychain else '本机合约只读配置未完成。'
+        raise ValueError(action + message + ' ' + code) from None
+    except OnDemandError:
+        raise
     except (OSError, ValueError, AttributeError, KeyError, TypeError, subprocess.SubprocessError):
         raise ValueError('请检查本机只读程序、钥匙串与 Docker 连接。') from None

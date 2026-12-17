@@ -1162,6 +1162,8 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
 
 
 def import_local_futures(db, params):
+    if 'mode' in params and (params['mode'] != 'ON_DEMAND' or 'run_ref' in params):
+        raise Conflict('an on-demand account query cannot be bound to a trading run')
     if 'run_ref' in params:
         run, release = run_record(db, params['run_ref'])
         frozen_market(db, run)
@@ -1171,12 +1173,12 @@ def import_local_futures(db, params):
         binding = fingerprint(run['ref'].encode())
         earliest = millis(initial['market_review']['assessed_at'])
     else:
-        # Interactive enrollment has no trading run and cannot change a pinned snapshot.
+        # Enrollment and explicit standalone reads cannot change a pinned snapshot.
         root = Path(db.settings['release_root']).resolve()
         release = (root.parent / 'current').resolve()
         if release.parent != root or not re.fullmatch('[a-f0-9]{40}', release.name):
             raise Conflict('unknown release of the local Binance collector')
-        binding, earliest = 'SETUP', 0
+        binding, earliest = params.get('mode', 'SETUP'), 0
     source = (release / 'scripts' / 'binance_keychain.swift').read_bytes()
     local = {'collector_sha256': fingerprint(source), 'binding': binding, 'earliest_ms': earliest}
     return binance_ledger.import_receipt(db, params['receipt'], local=local)

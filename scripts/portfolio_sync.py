@@ -1,4 +1,4 @@
-"""Import one independently verified manual GitHub artifact into this Mac's fact bridge."""
+"""Handle native Mac reads and verified manual GitHub artifacts in the local fact bridge."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -57,7 +57,7 @@ def verified_receipt(args):
 def sync(args, config, command):
     if not args.artifact and (args.sha256 or args.run_id or args.attempt):
         raise ValueError('provide run details together with --artifact')
-    if args.setup_keychain or args.keychain_status or args.prepare_keychain:
+    if args.setup_keychain or args.keychain_status or args.prepare_keychain or args.refresh_keychain:
         from local_futures import manage
         return manage(args, config, command)
     if args.recipient:
@@ -70,7 +70,11 @@ def sync(args, config, command):
         raise ValueError('the portfolio bridge must be private to the current user')
     if args.resume:
         digest = args.resume
-        blobs.get(digest)
+        receipt = json.loads(blobs.get(digest))
+        if (isinstance(receipt, dict) and receipt.get('binding') == 'ON_DEMAND'
+                and isinstance(receipt.get('body'), dict)):
+            from local_futures import import_on_demand
+            return json.dumps(import_on_demand(command, digest, receipt['body']), ensure_ascii=False)
     else:
         digest = blobs.put(verified_receipt(args))
     request = {'method': 'trading.import_portfolio_accounts', 'params': {'receipt': digest},

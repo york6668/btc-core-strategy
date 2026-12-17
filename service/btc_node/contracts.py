@@ -363,7 +363,8 @@ PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_r
 PARAMETERS['trading.web_sync_status'] = obj({'match_main': TEXT}, [])
 PARAMETERS['trading.import_web_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 PARAMETERS['trading.import_portfolio_accounts'] = obj({'receipt': TEXT}, ['receipt'])
-PARAMETERS['trading.import_local_futures'] = obj({'receipt': TEXT, 'run_ref': TEXT}, ['receipt'])
+PARAMETERS['trading.import_local_futures'] = obj({'receipt': TEXT, 'run_ref': TEXT,
+                                                'mode': {'type': 'string', 'enum': ['ON_DEMAND']}}, ['receipt'])
 
 
 def validate_object_read(method, params):
