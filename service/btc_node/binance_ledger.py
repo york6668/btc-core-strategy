@@ -926,12 +926,46 @@ def coverage(windows, at):
             'uncovered_tail': [end, at] if not end or utc(end) < utc(at) else None}
 
 
+def order_execution_check(state):
+    """Compare executed quantities at each order export. Never turn an order into a fill."""
+    orders = state.get('orders', {})
+    totals = defaultdict(Decimal)
+    linked = set()
+    linked_fills = later = 0
+    for fill in state.get('fills', {}).values():
+        key = fill['symbol'] + '/' + fill['order_id']
+        order = orders.get(key)
+        if not order:
+            continue
+        linked.add(key)
+        linked_fills += 1
+        # Both CSV clocks have second precision. The request second is open.
+        if utc(fill['time']) >= utc(order['exported_at']):
+            later += 1
+            continue
+        totals[key] += Decimal(fill['quantity'])
+    matched = excess = pending = 0
+    for key, order in orders.items():
+        observed, reported = totals.get(key, 0), Decimal(order['executed'])
+        if observed > reported:
+            excess += 1
+        elif observed < reported:
+            pending += 1
+        elif observed:
+            matched += 1
+    return {'linked_orders': len(linked), 'linked_fills': linked_fills,
+            'fills_at_or_after_export': later, 'positive_quantity_matched': matched,
+            'fills_exceed_reported': excess, 'reported_awaiting_fills': pending,
+            'both_zero_before_export': len(orders) - matched - excess - pending}
+
+
 def futures_status(state, at=None):
     at = stamp(at)
     return {'positions_as_of': state.get('positions', {}).get('last_complete_at'),
             'open_order_tab': state.get('open_order_tab'),
             **coverage(state.get('windows', []), at),
-            'orders': {**coverage(state.get('order_windows', []), at), 'count': len(state.get('orders', {}))},
+            'orders': {**coverage(state.get('order_windows', []), at), 'count': len(state.get('orders', {})),
+                       'execution_check': order_execution_check(state)},
             'position_history': coverage(state.get('cycle_windows', []), at),
             'fills': len(state.get('fills', {})),
             'matched_cycles': sum(c.get('reconciliation') == 'MATCHED' for c in state.get('history', {}).values())}
