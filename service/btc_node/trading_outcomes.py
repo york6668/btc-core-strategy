@@ -421,6 +421,57 @@ def _key(item):
             item.get('basket'), item.get('pct'), item['eligible_ms'], item['due_ms'])
 
 
+def _hedge_observations(item, view, report):
+    """Show the delivered result first. Earlier clocks explain price drift at the same exit."""
+    observed = item['observed']
+    observed.update({k: view[k] for k in ('gross_per_btc', 'funding', 'fees_slippage', 'hold_cost_difference',
+                                           'entry_minus_research') if k in view})
+    samples = view.get('samples') or {}
+    if samples.get('exit'):
+        observed['exit_sample_at'] = samples['exit']['at']
+    if view.get('gross_per_btc') is None:
+        return
+    gross, exit_price = Decimal(view['gross_per_btc']), Decimal(view['exit_price'])
+    observed['before_fees_slippage_per_btc'] = (
+        dec._amount_text(gross + Decimal(view['funding'])) if view.get('funding') is not None else None)
+
+    # Shifting the start may change both settlements and costs. Compare price effects alone.
+    def price_effect(price):
+        difference = Decimal(price) - exit_price
+        return {'gross_per_btc': dec._amount_text(difference), 'opposite_to_delivered': difference * gross < 0}
+
+    comparison = {}
+    if view.get('research_reference') is not None:
+        price = view['research_reference']
+        comparison['research'] = {'price': price, **price_effect(price)}
+    check = (report.get('attempt') or {}).get('hedge_check') or {}
+    completed = utc(report['receipt']['assistant']['completed_at'])
+    for stage, quote in (('decision', view.get('decision_quote')), ('dispatch', check.get('quote'))):
+        if not isinstance(quote, dict) or quote.get('instrument') != 'BTCUSDT-PERP':
+            continue
+        if stage == 'dispatch' and check.get('decision') != item['target']:
+            continue
+        try:
+            cutoff = utc(check['checked_at']) if stage == 'dispatch' else completed
+            received = utc(quote['received_at'])
+            if not utc(quote['observed_at']) <= received <= cutoff <= completed:
+                continue
+            if stage == 'decision' and millis(received) > view['decision_ms']:
+                continue
+            if stage == 'dispatch' and millis(received) < view['decision_ms']:
+                continue
+            book = {k: quote[k] for k in ('observed_at', 'bidPrice', 'askPrice')}
+            if not 0 < dec._decimal(book['bidPrice'], 'bid') <= dec._decimal(book['askPrice'], 'ask'):
+                continue
+        except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
+            continue  # Incomplete historical quotes must not hide a verified outcome.
+        book['open'] = price_effect(book['bidPrice'])
+        if item['position_status'] != 'ABSENT':
+            book['hold_minus_cover'] = price_effect(book['askPrice'])
+        comparison[stage] = book
+    observed['price_comparison'] = comparison
+
+
 def _status(item, view, known):
     if not item['condition_id'] or not item['due_ms']:
         return 'NO_FIXED_WINDOW'
@@ -516,6 +567,10 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
                 totals['review_proxy_due'] += 1
     priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'PRICE_PROXY': 2, 'MEASURED': 3, 'NOT_DUE': 4}
     items.sort(key=lambda item: (priority.get(item['status'], 4), -(item['due_ms'] or 0)))
+    reports = {name: report for _, name, report in receipts}
+    for item in items[:limit]:
+        if item['kind'] == 'HEDGE' and 'observed' in item:
+            _hedge_observations(item, results[_key(item)], reports[item['report_id']])
     return {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
             'excluded': dict(excluded), 'counts': {k: dict(v) for k, v in counts.items()},
             'total': len(items), 'items': items[:limit], 'hypothetical': True}

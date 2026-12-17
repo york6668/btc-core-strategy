@@ -121,6 +121,7 @@
    个人条件复核用 `trading.review` 对照原事前条件和后来可知的公开证据。公开条件按前述顺序在冻结前处理。outcome 记录条件实际走到哪一步。补到同一窗口的成交、未平仓量、修订数值，或进一步印证已采用的解释，用 impact:KEEP 登记结果与证据。原投资判断确有变化时，提交 impact:REVISE 和 judgement_change {source,after}。source 选原决定的 conclusion、primary、alternative/<编号>、value、valuation/<标的>、valuation/<标的>/price_implication 或 thesis/<键>/<字段>；公开交叉裁决与失效判断可选 crosscheck、invalidation。个人决定可选 reason、risk、opportunity_cost。after 写出在相应期限上需要取代原判断的新结论，explanation 解释实际观察怎样导致这一变化。系统从确切决定取得原经济判断，并将改判交回原研判职责。对经济含义发生变化的部分，用 PLAN、RISK 或 VALUE 与同一目的地上次实际展示的条目比较。金额相同但关键依据变化照常反馈。操作记录只在用户明确查询具体历史事实时单独读取。
 
    个人阶段用 `trading.personal {performance:{from_at,kind?,limit?}}` 核实收与待评窗口。小时轮承接最近实收的到期保护，日报按原期限回查补仓与定投。处理 DUE_UNASSESSED 时按“保护、减持与事后收益”取样并以 `trading.review` 的 outcome=MEASURED 单独记账。复核样本时保留原截止，费用不明留缺，重复、未到期或仅研究价的记录不能算作有效胜率。复盘不改旧条件、不触发补发，不阻塞有时效的现价判断。
+   保护到期取样入账后，按原实收区间回查 performance。用 observed 比较实收后毛差、资金费和成本，再用 price_comparison 定位取价时差是否翻转毛差方向。已核空仓只比较新开和不开。费用不全保留已核分项，净效果留缺。仅在影响当前取舍时概述原因。
    若检查点休市或没有恰好同刻成交，按决策方法核对基金完整交易时段或原币对首尾成交。PRICE_PROXY 单列时差、成本假设和缺项，不计入完整净效果。下一交易日只可用来确认历史覆盖，不能用其价格延长原窗口。
 
    在 trading.personal 逐项核 review 的 changed_valuation_theses、scenario_review.changed_findings、spot_holdings 及独立 hedge_advice.review。服务把相关 valuation 的 thesis_refs 与 thesis/<键> 一并冻结进决定。论点改版、增删依赖时按受影响成员重作选择，不能用旧决定加一条沿用说明代替。按原条件分别重比定投、额外补仓、存量与保护。即使价格或方向不变，也要处理旧等待、减额、保护失效与新依据，只有实质影响读者选择时更新原报告相应句子。
