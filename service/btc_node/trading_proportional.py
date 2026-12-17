@@ -71,6 +71,30 @@ def observed_books(db, raw, basket, terms, at, market, run_ref):
     return books
 
 
+def comparison_fees(db, request, basket, funds, at, books, offer, recovery, market, run_ref):
+    """Price a direct spot comparison from the bound account. Orders still need an explicit route."""
+    weights, unit = basket['weights'], basket['currency']
+    if request.get('fees') is not None:
+        return trading_entry.fee_terms(db, request['fees'], weights, funds, unit, at,
+                                       execution_basis={'market': market, 'run': run_ref})
+    if not recovery or offer or not weights or books.keys() != weights.keys() or unit not in ('USDT', 'USDC'):
+        return None
+    # Binance reassesses VIP levels daily at 08:00 UTC. Do not silently carry
+    # a displayed personal tariff over the next assessment.
+    cutoff = millis(at)
+    since = cutoff - (cutoff - 8 * 3_600_000) % 86_400_000
+    for asset in weights:
+        book = books[asset]['offer']
+        fee = funds.get('spot_fees', {}).get(asset + unit, {})
+        if (book.get('currency') != unit or book.get('asset') != asset
+                or not book.get('asks') or not book.get('filters', {}).get('LOT_SIZE')
+                or fee.get('scope') != 'MAIN' or fee.get('bnb_available') is not False
+                or not since <= millis(fee['as_of']) <= cutoff):
+            return None
+    legs = {a: {'currency': unit, 'basis': 'MAIN'} for a in weights}
+    return {**trading_entry.fee_terms(db, {'legs': legs}, weights, funds, unit, at), 'from_books': True}
+
+
 def route_margins(lower, higher):
     margins = []
     if lower.get('horizon_days') != higher.get('horizon_days'):
@@ -101,6 +125,8 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     amounts = set()
     quotes = {**(books or {}), **(offer or {}).get('legs', {})}
     model = fees or (offer or {}).get('fee_terms')
+    if model and any(q['offer']['currency'] != model['legs'][a]['currency'] for a, q in quotes.items()):
+        raise Conflict('use fees for the same pair and settlement currency as the execution book')
     for item in sizes:
         if not isinstance(item, dict):
             raise ValueError('each size needs its percentage and cost estimate')
@@ -111,10 +137,17 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
         amounts.add(amount)
         charges = trading_entry.size_cost(model, amount, basket['weights'], funds) if model else None
         cost = Decimal(charges['cost_pct']) if charges else decisions._decimal(item.get('cost_pct'), 'cost percentage at this size')
+        sensitivity = None
+        if model and model.get('from_books'):
+            if item.get('cost_pct') is not None:
+                estimate = decisions._decimal(item['cost_pct'], 'alternative cost percentage')
+                sensitivity = {'cost_pct': amount_text(estimate), 'cost': amount_text(amount * estimate / 100),
+                               'basis': decisions._text(item.get('cost_basis'), 'alternative cost basis')}
+            item = {**item, 'cost_basis': '按主账户各现货交易对所示吃单费率估算，从买入数量扣费。未计 BNB 优惠、换币或额外税费。'}
         item = {**item, 'cost_pct': amount_text(cost), 'charges': charges}
         decisions._text(item.get('cost_basis'), 'execution cost basis at this size')
         proof = offer if pct == offered_pct else None
-        invested = amount * (1 - cost / 100)
+        invested = amount * (1 - Decimal((charges or {}).get('reserve_cost_pct', cost)) / 100)
         price_legs = {a: {**leg, 'fill': trading_entry.order_fill(leg['offer'], invested, basket['weights'][a],
                                                                   funds, basket['currency'])}
                       for a, leg in quotes.items()}
@@ -131,6 +164,7 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
         depth = (price_legs.keys() == basket['weights'].keys() and all(l['fill']['covered'] for l in price_legs.values())
                  if price_legs else None)
         cases.append({**row, 'pct': amount_text(pct), 'cost_pct': amount_text(cost), 'cost_basis': item['cost_basis'],
+                      **({'cost_sensitivity': sensitivity} if sensitivity else {}),
                       'estimated_cost': amount_text(amount * cost / 100),
                       'charges': charges, 'fee_basis': {a: f['scope'] for a, f in model['legs'].items()} if model else 'ESTIMATE',
                       'decision_case': view['decision_case'], 'net_returns_pct': view['net_returns_pct'],
@@ -316,8 +350,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
                                            funds, basket['currency'], budget(Decimal(cash['base']), offered_pct),
                                            execution_basis={'market': market, 'run': run_ref}, require_positive=False, cash_budget=True, recovery=recovery)
     books = observed_books(db, request.get('books', {}), basket, terms, at, market, run_ref)
-    fees = trading_entry.fee_terms(db, request.get('fees'), basket['weights'], funds, basket['currency'], at,
-                                   execution_basis={'market': market, 'run': run_ref})
+    fees = comparison_fees(db, request, basket, funds, at, books, offer, recovery, market, run_ref)
     cases = size_cases(funds, basket, terms, cash, at, request.get('sizes', []), offer=offer, offered_pct=offered_pct,
                        books=books, decision_case=request.get('decision_case'), fees=fees, recovery=recovery)
     if recovery:
@@ -606,8 +639,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                                                    execution_basis={'market': market, 'run': run_ref}, cash_budget=True, require_positive=False, recovery=recovery)
                 result['basket_comparison'] = offer
         books = observed_books(db, row.get('books', {}), basket, terms, at, market, run_ref)
-        fees = trading_entry.fee_terms(db, row.get('fees'), basket['weights'], funds, basket['currency'], at,
-                                       execution_basis={'market': market, 'run': run_ref})
+        fees = comparison_fees(db, row, basket, funds, at, books, offer, recovery, market, run_ref)
         if offer and fees and offer.get('fee_terms') != fees:
             raise Conflict('bind the same funding route and fees to the chosen offer and all candidate sizes')
         cases = size_cases(funds, basket, terms, cash, at, row.get('sizes', []), offer=offer, offered_pct=offer_pct,
@@ -730,10 +762,15 @@ def _partial_comparison_text(group, pct):
     marks = '参考价' if case['price_basis'] != 'OFFER' or trial['status'] == 'REFERENCE' else ''
     omitted = '、'.join(f"{a} {Decimal(v):.2f}" for a, v in case['attribution']['principal'].items()
                        if a not in trial['assets'])
+    capital_label = '已估部分本金'
     if trial.get('after_same_exit_fee'):
         effects = trial['after_same_exit_fee']
         cost = Decimal(trial['amount']) - Decimal(trial['principal'])
         remaining = f"入场成本约 {cost:.2f}，余 {Decimal(trial['cash_held']):.2f}"
+        if (case.get('charges') or {}).get('received_fees'):
+            capital_label = '已估部分扣费后净敞口'
+            remaining = (f"预计支出 {Decimal(trial['amount']):.2f}，余 {Decimal(trial['cash_held']):.2f}。"
+                         f"买入资产中扣费折合约 {cost:.2f}")
         basis = '假设退出交易费相同'
     else:
         effects = trial['gross_before_costs']
@@ -741,7 +778,7 @@ def _partial_comparison_text(group, pct):
                      f"{Decimal(trial['retained_before_exit']):.2f}，局部费用待核")
         basis = '扣费前'
     excluded = f"，未计入 {omitted}" if omitted else ''
-    return (f"仅作{marks}对照，按 {case['amount']} {group['currency']} 档原数量，已估部分本金为 {legs}{total}{excluded}。"
+    return (f"仅作{marks}对照，按 {case['amount']} {group['currency']} 档原数量，{capital_label}为 {legs}{total}{excluded}。"
             f"{remaining}。{basis}，基础／压力情景约 {Decimal(effects['BASE']):+.2f}／"
             f"{Decimal(effects['ADVERSE']):+.2f} {group['currency']}。")
 

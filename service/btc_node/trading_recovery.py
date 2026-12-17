@@ -42,7 +42,7 @@ def return_ranges(legs, returns, invested, cost):
                 terminal = leg.get('holding_risk', terminal)
             if terminal is None:
                 break
-            share = Decimal(leg['weight']) / 100 * Decimal(leg.get('filled_fraction', '1'))
+            share = Decimal(leg['weight']) / 100 * Decimal(leg.get('net_fraction', leg.get('filled_fraction', '1')))
             high += share * (Decimal(terminal) / Decimal(leg['entry']) - 1)
         else:
             result[case] = {'low': decisions._amount_text(low * 100),

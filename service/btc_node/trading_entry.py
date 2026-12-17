@@ -505,6 +505,11 @@ def size_cost(model, amount, weights, funds):
     funding = model['funding_unit']
     charges, rates = {}, {}
     conversion = model.get('conversion', {})
+    # For a direct spot buy without BNB payment the commission is deducted from
+    # the received asset. Its quote equivalent is a cost, not a second cash debit.
+    received_fee = (not conversion and not model.get('equity_conversion')
+                    and all(t.get('scope') == 'MAIN' and t.get('bnb_available') is False
+                            and t['currency'] == funding for t in model['legs'].values()))
     fx_cost = Decimal(0)
     conversion_view = None
     if conversion:
@@ -550,7 +555,7 @@ def size_cost(model, amount, weights, funds):
         pct = Decimal(term['rate_pct'])
         minimum = Decimal(term['minimum'])
         # The USD stock tariff rounds up to the cent. Spot rates apply to traded principal.
-        fee = max(minimum, leg * pct / (100 + pct))
+        fee = max(minimum, leg * pct / (100 if received_fee else 100 + pct))
         if term['currency'] == 'USD':
             from decimal import ROUND_CEILING
             fee = fee.quantize(Decimal('0.01'), rounding=ROUND_CEILING)
@@ -558,10 +563,19 @@ def size_cost(model, amount, weights, funds):
     total = sum(fee / rates[a] for a, fee in charges.items()) + fx_cost
     if total >= amount:
         raise Conflict('trading and conversion costs consume this amount')
-    return {'cost_pct': dec._amount_text(100 * total / amount), 'cash_cost': dec._amount_text(total),
+    result = {'cost_pct': dec._amount_text(100 * total / amount), 'cash_cost': dec._amount_text(total),
             'fees_by_asset': {a: dec._amount_text(v) for a, v in charges.items()}, 'funding_unit': funding,
             'quote_units_per_settlement': {a: dec._amount_text(v) for a, v in rates.items()},
             'conversion': conversion_view or model.get('equity_conversion')}
+    if received_fee:
+        result.update(reserve_cost_pct='0', received_fees={
+            a: {'scope': t['scope'], 'as_of': t['as_of'], 'rate_pct': t['rate_pct']} for a, t in model['legs'].items()})
+    return result
+
+
+def received_fraction(charges, asset):
+    fee = (charges or {}).get('received_fees', {}).get(asset)
+    return Decimal(1) - Decimal(fee['rate_pct']) / 100 if fee else Decimal(1)
 
 
 def quoted_charges(charges, model, fills, amount):
@@ -583,9 +597,19 @@ def quoted_charges(charges, model, fills, amount):
     original_left = Decimal(conversion.get('unspent', '0'))
     fee_total = sum(fee / Decimal(charges['quote_units_per_settlement'][a]) for a, fee in fees.items())
     net_cost = amount - received - original_left + fee_total
-    return {**charges, 'reserve_cost_pct': charges['cost_pct'], 'cost_pct': dec._amount_text(100 * net_cost / amount),
+    debit = spent if charges.get('received_fees') else spent + fee_total
+    result = {**charges, 'reserve_cost_pct': charges.get('reserve_cost_pct', charges['cost_pct']),
+            'cost_pct': dec._amount_text(100 * net_cost / amount),
             'cash_cost': dec._amount_text(net_cost), 'fees_by_asset': {a: dec._amount_text(v) for a, v in fees.items()},
-            'trade_debit': dec._amount_text(spent + fee_total), 'settlement_unspent': dec._amount_text(received - spent - fee_total)}
+            'trade_debit': dec._amount_text(debit), 'settlement_unspent': dec._amount_text(received - debit)}
+    if charges.get('received_fees'):
+        result['received_fees'] = {}
+        for asset, term in charges['received_fees'].items():
+            gross = Decimal(fills[asset]['quantity'])
+            net = gross * received_fraction(charges, asset)
+            result['received_fees'][asset] = {**term, 'fee_quantity': dec._amount_text(gross - net),
+                                             'net_quantity': dec._amount_text(net)}
+    return result
 
 
 def _cash_comparison(db, raw, valuations, at, funds, amount, days, cash_budget):
@@ -632,7 +656,8 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
     model = fee_terms(db, raw.get('fees'), weights, funds, currency, at, execution_basis=execution_basis)
     charges = size_cost(model, amount, weights, funds) if model and amount is not None else None
     costs = Decimal(charges['cost_pct']) if charges else number(raw.get('cost_pct'), 'combined trading, FX and funding costs in percent')
-    invested = Decimal(1) - costs / 100 if cash_budget else Decimal(1)
+    reserved = Decimal((charges or {}).get('reserve_cost_pct', costs))
+    invested = Decimal(1) - reserved / 100 if cash_budget else Decimal(1)
     if invested <= 0:
         raise ValueError('the gross cash budget must cover the costs and leave investable principal')
     result = {'horizon': horizon, 'horizon_days': days, **cash_fields, 'cost_pct': dec._amount_text(costs),
@@ -709,6 +734,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         entry_price = Decimal(fill['vwap'] if amount is not None else offer['price'])
         spent = Decimal(fill['notional']) if amount is not None else Decimal(1)
         fraction = spent / (spent + Decimal(fill['unspent'])) if amount is not None else Decimal(1)
+        fraction *= received_fraction(charges, asset)
         central = Decimal(item['holding_value'])
         terminal = Decimal(estimate['adverse']) * rate if measured else fair
         for k, value in (('BASE', central), ('ADVERSE', terminal), ('HOLDING_RISK', fair)):

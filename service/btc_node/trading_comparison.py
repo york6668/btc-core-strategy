@@ -65,7 +65,7 @@ def principal(case):
     # Sizing reserves the original tariff before rounding lots. The actual fee can differ.
     reserve = (case.get('charges') or {}).get('reserve_cost_pct', case['cost_pct'])
     budget = Decimal(case['amount']) * (1 - Decimal(reserve) / 100)
-    return {a: budget * Decimal(leg['weight']) / 100 * Decimal(leg.get('filled_fraction', '1'))
+    return {a: budget * Decimal(leg['weight']) / 100 * Decimal(leg.get('net_fraction', leg.get('filled_fraction', '1')))
             for a, leg in case['leg_values'].items()}
 
 

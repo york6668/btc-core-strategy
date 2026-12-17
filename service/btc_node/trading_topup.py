@@ -318,11 +318,16 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                              'weight': str(weight)}
         share = Decimal(str(weight)) / 100
         fill = leg.get('fill')
+        fraction = Decimal(1)
         if fill:
             spent = Decimal(fill['notional'])
             fraction = spent / (spent + Decimal(fill['unspent']))
             leg_values[asset]['filled_fraction'] = decisions._amount_text(fraction)
-            share *= fraction
+        received = trading_entry.received_fraction(assumptions.get('charges'), asset)
+        if received != 1:
+            fraction *= received
+            leg_values[asset]['net_fraction'] = decisions._amount_text(fraction)
+        share *= fraction
         if recovery and measured and trading_entry.expired_value(estimate, at):
             gaps[asset] = '估值依据或检查点已过期，需重新估值'
             continue
@@ -415,7 +420,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             allocated = None
             if (cost is not None and leg_values.keys() == basket['weights'].keys() and
                     all('filled_fraction' in leg for leg in leg_values.values())):
-                allocated = invested * sum(Decimal(leg['weight']) * Decimal(leg['filled_fraction']) / 100
+                allocated = invested * sum(Decimal(leg['weight']) * Decimal(leg.get('net_fraction', leg['filled_fraction'])) / 100
                                            for leg in leg_values.values())
             for route in yield_basis.get('routes', ()):
                 cash_pct = Decimal(route['annual_pct']) * days / 365
@@ -423,7 +428,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                 for asset, leg in leg_values.items():
                     if cost is None:
                         continue
-                    fraction = invested * Decimal(leg.get('filled_fraction', '1'))
+                    fraction = invested * Decimal(leg.get('net_fraction', leg.get('filled_fraction', '1')))
                     required = Decimal(leg['entry']) * (1 + (cash_pct + cost) / (100 * fraction))
                     target = {'terminal': decisions._amount_text(required), 'currency': leg['currency']}
                     driver = leg.get('linear_driver')
@@ -449,6 +454,9 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         added = {a: decisions._amount_text(additional * invested * Decimal(str(w)) / 100) for a, w in basket['weights'].items()}
         for asset, weight in basket['weights'].items():
             fill = ((price_legs or {}).get(asset) or {}).get('fill')
+            received = trading_entry.received_fraction(assumptions.get('charges'), asset)
+            if received != 1:
+                added[asset] = decisions._amount_text(Decimal(added[asset]) * received)
             if fill and fill.get('covered'):
                 used = Decimal(fill['notional'])
                 added[asset] = decisions._amount_text(Decimal(added[asset]) * used / (used + Decimal(fill['unspent'])))

@@ -156,7 +156,11 @@ comparisons 中选中档只填 amount，理由复用本轮 risk_acceptance.reaso
 
 ## 整组低点补仓的投资判断
 
-先核对 topup_comparison 返回的 spot_fees。预览与采纳同一现货路径时，对仍适用的主账户费率，在 fees.legs 的各资产下给 {currency,basis}，currency 用该交易对的实际结算币，basis 用 MAIN。若有 basket_comparison，其 fees 保持一致。核对各腿费率时点和支付条件，用实际报价及数量计算费用。折扣资格或可用 BNB 不足以确认时，不能预扣优惠。费率变化、路径不同或时点过旧时，重核受影响交易对，未核到的费用明确估算依据。另计必要换币与退出费用，避免重复扣入场费。现货费率不能代替证券通道、合约费率或已成交的实际扣费。
+先核对 topup_comparison 返回的 spot_fees。使用当前主账户现货费率时，在 fees.legs 的各资产下给 {currency,basis}，currency 用交易对结算币，basis 用 MAIN。预览、采纳及 basket_comparison 中的实际资金路径和费用须一致。核对时点、币对、支付条件与其他税费。促销、账户折扣或交易路径有变化时，先重核相关项。现货不能替代证券、合约或已成交的实际扣费。
+
+整组直接以原币支付的对照档，若各腿都有对应币安现货深度、交易步长及[最近一次等级更新](https://www.binance.com/en/support/faq/detail/473a8456403c438e902d7b3048e49eb6)后的个人费率，页面明确无 BNB 可抵扣，且未另选费用或下单路径，预览与采纳直接按各腿普通吃单费率测算。原估费另列为 cost_sensitivity。看结果中的 fee_basis 和 execution_gaps，已有依据的吃单费不再列为缺口。额外税费、换币或退出成本若会改变判断，单独比较，给出所需证据。拟买仍须明确实际费用与支付路径。费率跨过 UTC 08:00 等级更新时间时先重核，不把旧费档当作当前确认。
+
+按[币安现货佣金口径](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/commission_faq.md)测算从买入资产扣费的情形。fills.quantity 是下单总量，charges.received_fees 记录费率时点、预计扣除数量和净得数量。按成交名义金额计现金支出，按净得数量计增量敞口。fees_by_asset 及 cash_cost 在这里是费用的计价币折算值，不要再当现金扣一次。局部保留其他成分时核实际支出和余款。退出复用同额费仅为敏感性假设，真实到账和扣费以成交回执为准。
 
 先用独立公开证据判断价格隐含什么，合理价值与受损价值在哪里，当前折价来自暂时抛压、信心、融资压力还是经营恶化。逐个成分按实际产品估值，再按政策权重决定整组。股票看盈利、现金流、资本需求与摊薄，股票代币另核权益和可成交成本，黄金与加密按各自供需、采用及货币机制分析。有依据的区间与敏感性可以支持决定，无法约束且会改变整组选择的缺项保留待核。AQR 在价格相对基本面进一步偏离后修订价值配置，Oakmark 根据估值误差、杠杆和企业质量调整目标价格与仓位。[AQR](https://www.aqr.com/Insights/Perspectives/Its-Time-for-a-Venial-Value-Timing-Sin) · [Oakmark](https://oakmark.com/news-insights/bill-nygren-market-commentary-4q22/)
 
