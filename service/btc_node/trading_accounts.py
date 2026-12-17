@@ -552,7 +552,11 @@ def position_evidence(web, opened_at, at):
     if observation.get('source') not in MAIN_POSITION_SOURCES or not observation.get('as_of'):
         return historical
     when = millis(observation['as_of'])
-    if not opened_at or not at or not millis(opened_at) <= when <= millis(at):
+    if at and when > millis(at):
+        return {}
+    if not opened_at or not at or when < millis(opened_at):
+        if opened_at and at and observation.get('status') in ('PRESENT', 'ABSENT'):
+            return {**historical, 'status': 'LAST_VERIFIED', 'coverage': 'HISTORICAL_ONLY'}
         return {**historical, 'coverage': 'HISTORICAL_ONLY'}
     if observation.get('status') not in ('PRESENT', 'ABSENT'):
         return {**historical, 'coverage': 'INCOMPLETE'}
@@ -593,8 +597,15 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None):
     if last.get('source'):
         result['confirmed_source'] = last['source']
     api = web.get('readonly_api')
-    if api and opened_at and at and millis(opened_at) <= millis(api['completed_at']) <= millis(at):
-        result['readonly_api'] = api
+    if api and opened_at and at and millis(api['completed_at']) <= millis(at):
+        if millis(opened_at) <= millis(api['completed_at']):
+            result['readonly_api'] = api
+        else:
+            # Preserve dated contract coverage separately from the web all-symbol windows.
+            prior = dict(api)
+            for key in ('open', 'conditional'):
+                prior[key] = {k: v for k, v in api[key].items() if k != 'pending'}
+            result['prior_readonly_api'] = prior
     if 'open_order_tab' in web and last.get('source') != 'BINANCE_API_READONLY':
         result['open_order_tab'] = web['open_order_tab']
     if not observed:

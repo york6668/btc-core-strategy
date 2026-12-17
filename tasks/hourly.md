@@ -6,6 +6,8 @@
 
 若本轮 `futures_refresh` 为 `READY` 且覆盖类型为 `MAIN_API_AS_OF`，采用本机已验收的主账户只读接口仓位。按各自取数时间核对普通委托、条件委托与成交。手动工作流由用户按需启动，定时任务不启动或重跑，不接触密钥或产物。只在本轮快照内使用当轮实核，更早结果说明原时点。
 
+若本轮未刷新但已有可靠仓位，account_view.status=LAST_VERIFIED。按 last_verified_position 的时间、方向和数量给“若未变化”的首选，同时保留另一种情形。不要笼统写持仓不明，避免把旧仓位、旧挂单说成实时。prior_readonly_api 保留上次 BTCUSDT 委托、成交和费用样本，网页的全品种区间另算。冲突或新成交打断证据时先说明具体原因，核清之后再确定当前执行量。
+
 每轮公开冻结后、首次绑定个人账本前，先读 `trading.personal_ready`。当 `futures_refresh.next=CHECK_MAIN_WEB`，按[主账户网页核对](../skill/btc-core-strategy/references/binance-web.md)查本机常用浏览器本次登录状态。能读就用原 `btc-core web-sync` 把主账户 U 本位全部仓位同步入 Docker，核对委托和成交的未覆盖区间，再读 `trading.personal_ready`。既往超时、连接器的子账户范围或没有常驻网页均不能代替这次检查。已有本轮仓位证据时直接用。已绑定的本轮接续原版本。
 
 网页要求本人验证、没有可用浏览器或读取失败时，首次 `trading.personal` 带实际的 `futures_check` 缺口码。不要尝试代做验证、反复触发验证、要求提供密码或等待用户才能继续本轮。保留上次实核时点和状态，分别评估无空单与有空单。下轮重查。定投、补仓、持仓纪律和报告读同一份已绑定的 Docker 主账户账本。实际仓位、价格、成交和资金取账户原件。

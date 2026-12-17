@@ -605,7 +605,7 @@ def _hedge_tradeoff(unit, status):
     paths = [('跌至', roles['CONTINUATION']), ('反弹至', roles['REBOUND'])]
     legs = [('ABSENT', '新开', 'net_per_btc', 'open_before_funding_per_btc'),
             ('PRESENT', '续持相对现在回补', 'hold_minus_cover_per_btc', 'hold_before_funding_per_btc')]
-    active = [(label, net, subtotal) for state, label, net, subtotal in legs if status in ('UNKNOWN', state)]
+    active = [(label, net, subtotal) for state, label, net, subtotal in legs if status in ('UNKNOWN', 'LAST_VERIFIED', state)]
     if not active:
         return '保护净额待核。'
     if 'RETEST' in roles and any(roles['RETEST'].get(subtotal) is not None for _, _, subtotal in active):
@@ -686,6 +686,23 @@ def _futures_observation(policy):
     if gap == 'UNRESOLVED_FILLS':
         return text + '后续成交无法唯一还原仓位，需重核主账户仓位页。'
     issue = trading_accounts.WEB_GAPS.get(gap, '本轮没有新的主账户仓位核对记录')
+    if policy['position_status'] == 'LAST_VERIFIED' and observation:
+        prior = check.get('prior_readonly_api') or {}
+        if (prior.get('symbol') == 'BTCUSDT' and observation.get('source') == prior.get('source')
+                and prior['positions'].get('as_of') == observation['as_of'] and not prior['positions'].get('gap')):
+            counts = []
+            for key, label in (('open', '普通委托'), ('conditional', '条件委托')):
+                data = prior[key]
+                if 'target_count' in data and not data.get('gap'):
+                    when = utc(data['as_of']).astimezone(DAY).strftime('%m/%d %H:%M:%S')
+                    counts.append(f"{label} {data['target_count']} 条（{when} JST）")
+            minute = millis(observation['as_of']) // 60000
+            if len(counts) == 2 and all(prior[k]['target_count'] == 0 and millis(prior[k]['as_of']) // 60000 == minute
+                                        for k in ('open', 'conditional')):
+                text += '同次核对普通委托和条件委托均为 0。'
+            elif counts:
+                text += '同次核对' + '、'.join(counts) + '。'
+        return text + '此后变化待核，' + issue + '。'
     recovery = ('验证后同步仓位与成交' if gap in ('LOGIN_REQUIRED', 'VERIFICATION_REQUIRED')
                 else '需从主账户网页补核仓位与成交')
     return text + issue + '，' + recovery + '。'
@@ -708,8 +725,10 @@ def _main_hedge_line(payload, choice, transition):
             refreshed = payload['policy'].get('futures_refresh')
             if refreshed:
                 prefix = _futures_observation(payload['policy'])
+            last = payload['policy'].get('last_verified_position') or {}
+            prior = last.get('status') if status == 'LAST_VERIFIED' else None
+            alternative = ''
             if branches:
-                last = payload['policy'].get('last_verified_position')
                 if last and not refreshed:
                     when = utc(last['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
                     state = '空仓' if last['status'] == 'ABSENT' else '有空单'
@@ -718,7 +737,12 @@ def _main_hedge_line(payload, choice, transition):
                     prefix = '主账户当前仓位待核。'
                 flat = branches['ABSENT']
                 opening = '考虑新开保护' if flat['decision'] == 'INCREASE' else '暂不开保护'
-                prefix += f"空仓时，{opening}。{flat['reason']} "
+                premise = '若仍为空仓' if prior == 'ABSENT' else '空仓时'
+                flat_text = f"{premise}，{opening}。{flat['reason']}"
+                if prior == 'PRESENT':
+                    alternative = flat_text
+                else:
+                    prefix += flat_text + ' '
             elif not refreshed and status in ('ABSENT', 'PRESENT'):
                 confirmation = payload['policy']['position_confirmation']
                 when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
@@ -726,7 +750,8 @@ def _main_hedge_line(payload, choice, transition):
             if status == 'ABSENT':
                 action = '考虑新开保护' if choice == 'INCREASE' else '暂不开保护'
             else:
-                action = ('有空单时，' if branches else '') + {
+                premise = '若仍持有空单，' if prior == 'PRESENT' else '有空单时，'
+                action = (premise if branches else '') + {
                     'KEEP': '保留现有保护', 'INCREASE': '考虑加强保护', 'REDUCE': '考虑减弱保护', 'EXIT': '考虑解除保护'}[choice]
                 if choice == 'REDUCE':
                     zone = result.get('value_zone', {})
@@ -736,7 +761,7 @@ def _main_hedge_line(payload, choice, transition):
                 end = trading_hedge.advice_deadline(result).astimezone(DAY)
                 when = end.strftime('%m/%d %H:%M:%S' if end.second or end.microsecond else '%m/%d %H:%M')
                 action += f'。本轮保护判断仅在 {when} JST 前有效'
-            return prefix + action + '。' + price + _hedge_tradeoff(unit, status) + (transition + '。' if transition else '')
+            return prefix + action + '。' + alternative + price + _hedge_tradeoff(unit, status) + (transition + '。' if transition else '')
         protection = (payload['result'].get('unit_assessment') or {}).get('protection')
         confirmation = payload['policy'].get('position_confirmation') or {}
         closed = confirmation.get('status') == 'ABSENT'
@@ -769,13 +794,14 @@ def _main_hedge_line(payload, choice, transition):
         result = payload['result']
         assets = '、'.join(result['hedged_assets']) or '无已确认的相关非零敞口'
         price = result['unit_assessment']['current_price']
-        condition = '，若原空单仍在' if status == 'UNKNOWN' and choice == 'KEEP' else ''
-        if status == 'UNKNOWN' and choice == 'INCREASE' and protection:
+        condition = '，若原空单仍在' if status in ('UNKNOWN', 'LAST_VERIFIED') and choice == 'KEEP' else ''
+        if status in ('UNKNOWN', 'LAST_VERIFIED') and choice == 'INCREASE' and protection:
             condition = '，核实净敞口和现有保护后'
             action = '按未覆盖的敞口考虑增加保护'
         return prefix + f'币安现货对冲（{assets}），BTCUSDT 永续参考 {price} USDT{condition}，' + action + (
             '（' + transition + '）' if transition else '') + '。'
-    subject = ('若主账户的原 BTCUSDT 保护空单仍在，' if status == 'UNKNOWN' else '主账户 BTCUSDT 保护空单，')
+    conditional = status in ('UNKNOWN', 'LAST_VERIFIED')
+    subject = ('若主账户的原 BTCUSDT 保护空单仍在，' if conditional else '主账户 BTCUSDT 保护空单，')
     result = payload['result']
     if choice == 'NO_POSITION':
         return '主账户已确认没有这笔 BTCUSDT 保护空单。'
@@ -793,7 +819,7 @@ def _main_hedge_line(payload, choice, transition):
     else:
         action = {'KEEP': '建议保留现有保护，目前无需调整',
                   'INCREASE': '建议增加保护', 'EXIT': '建议退出这笔保护'}[choice]
-    if status == 'UNKNOWN' and (choice in ('EXIT', 'INCREASE') or (choice == 'REDUCE' and result['cover_timing'] == 'NOW')):
+    if conditional and (choice in ('EXIT', 'INCREASE') or (choice == 'REDUCE' and result['cover_timing'] == 'NOW')):
         action += '，操作前先核实主账户合约余仓'
     line = subject + action + ('（' + transition + '）' if transition else '') + '。'
     unit = result['unit_assessment']
@@ -824,14 +850,14 @@ def position_line(record, reason=None, *, transition=None, legacy=False):
     if choice not in labels:
         raise Conflict('reassess the original short before displaying its direction')
     conditional = ('PRESENT' in payload['result'].get('conditional_actions', {}) or
-                   (policy.get('position_status') == 'UNKNOWN' and policy.get('entry_reference') is not None))
+                   (policy.get('position_status') in ('UNKNOWN', 'LAST_VERIFIED') and policy.get('entry_reference') is not None))
     premise = '（若原单仍在）' if legacy and conditional else ''
     label = labels[choice]
     if transition:
         action = '维持现有空单规模' if legacy and choice == 'KEEP' else label
         label = action + '，' + transition
     line = '原 BTCUSDT 保护性空单' + premise + '：' + label + '。'
-    if payload.get('account_basis') and policy.get('position_status') == 'UNKNOWN':
+    if payload.get('account_basis') and policy.get('position_status') in ('UNKNOWN', 'LAST_VERIFIED'):
         account = {'MAIN': '主账户', 'AGENTIC': '子账户'}.get(policy.get('position_account'), '所属账户')
         line += account + '合约的实际保护量待核，方向按每单位保护价值评估。'
     return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()

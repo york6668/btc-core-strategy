@@ -212,6 +212,21 @@ def summary(api, product):
               'history': history, 'execution_check': ledger.order_execution_check(records),
               **{name: counts(api[name]) for name in ('positions', 'open', 'conditional')}}
     result['execution_check']['partial'] = any('gap' in w[k] for w in history for k in ('orders', 'trades'))
+    # Historical commission paid, never the account's current tariff. Inverse contracts
+    # and fees in another asset cannot use a linear quote-currency denominator.
+    if product == 'USD-M' and not any('gap' in window['trades'] for window in history):
+        by_side = {}
+        for fill in records['fills'].values():
+            by_side.setdefault(fill['side'], []).append(fill)
+        for side, rows in by_side.items():
+            if not all(r['symbol'] == 'BTCUSDT' and r['fee_asset'] == 'USDT' for r in rows):
+                continue
+            amount = sum(ledger.dec(r['quantity']) * ledger.dec(r['price']) for r in rows)
+            paid = sum(ledger.dec(r['fee'], signed=True) for r in rows)
+            times = sorted((r['time'] for r in rows), key=utc)
+            result.setdefault('observed_fees', {})[side] = {
+                'count': len(rows), 'first_at': times[0], 'last_at': times[-1],
+                'weighted_bps': ledger.num(round(10000 * paid / amount, 4))}
     for name in ('open', 'conditional'):
         if result[name].get('target_count'):
             result[name]['pending'] = [

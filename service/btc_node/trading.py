@@ -753,9 +753,9 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     payload = record['payload']
     result = payload['result']
     if not frozen_display and payload['subject'] == trading_policy.POSITION_SUBJECT:
-        unknown = (view or {}).get('status', 'UNKNOWN') == 'UNKNOWN'
+        conditional = (view or {}).get('status') not in ('PRESENT', 'ABSENT')
         if (result['decision'] == 'NO_POSITION' or result['decision'] != 'UNRESOLVED'
-                and bool(result.get('conditional_actions')) != unknown):
+                and bool(result.get('conditional_actions')) != conditional):
             return {**state, 'status': 'NEEDS_REVIEW', 'review_current_price_direction': True}
         unit = result.get('unit_assessment') or {}
         if (result['decision'] != 'UNRESOLVED' and ('research_price' not in unit

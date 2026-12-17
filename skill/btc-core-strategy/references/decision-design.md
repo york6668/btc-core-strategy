@@ -186,7 +186,9 @@ comparisons 中选中档只填 amount，理由复用本轮 risk_acceptance.reaso
 
 按同一风险窗口看承受回撤、减少现货和保护后的组合净效果。保护用于重大损失风险，依据持续性、剩余敞口及保护净值裁决，风险消退或成本超过剩余价值时减弱或退出。空仓比较维持零与新开，有仓比较加强、保留、减弱和退出，仓位未知给每 BTC 条件方向并说明核实范围。核实时间只证明当次状态。
 
-主账户 BTCUSDT 合约以本轮完整或连续的直接证据为准。last_verified_position 仅作历史。status=UNKNOWN 时，在 result.conditional_actions.ABSENT 和 PRESENT 各填 {decision,reason}。前者限 KEEP 或 INCREASE，后者按四方向选一并与 result.decision 一致，direction_comparison 给四项。空仓有据才只给两项。按当时实际现货论证覆盖和代价，未核实数量不推断名义规模或用户成交。上涨透支且重大损失风险扩大时即比较保护，跌后重新计算剩余跌幅与回吐。现货低价增持和减弱保护可以同时成立。
+主账户 BTCUSDT 合约以本轮完整或连续的直接证据为准。status=LAST_VERIFIED 时以 last_verified_position 标明上次实核时点、方向、数量与可用均价，先给仓位未变时的判断。只有此后变化待核。prior_readonly_api 单列上次只读核对的时点、挂单计数、合约历史窗口。orders_through、trades_through、history_through 只描述网页全产品范围。observed_fees 分买卖方向列出历史样本数和成交额加权基点，仅作成本敏感性参考，不外推当前费档或另一方向。
+
+LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT 各填 {decision,reason}。前者限 KEEP 或 INCREASE，后者按四方向选一并与 result.decision 一致，direction_comparison 给四项。空仓有据才只给两项。按当时实际现货论证覆盖和代价，未核实数量不推断名义规模或用户成交。上涨透支且重大损失风险扩大时即比较保护，跌后重新计算剩余跌幅与回吐。现货低价增持和减弱保护可以同时成立。
 
 公开冻结后取 trading.book_quote 的 symbol=BTCUSDT-PERP。unit_assessment.basis、current_price 保留冻结合约研究价，decision_quote 传本轮返回的 source。按买一比较新开、卖一比较现有空单继续相对现在回补。scenarios 每项用 exit_price、fees_slippage、funding 和有符号的 hold_cost_difference（未来回补成本减现在回补成本），未知为 null。拿不到盘口时用 quote_gap 替代 decision_quote，给条件方向、不报 NOW。会反转理由的价格填 switch_prices。发出前服务重核最新盘口，跨过价带、判断界线、盈亏符号或已过期时，按本轮原市场重新报价、重评及替换尚未送出的版本。已发或 UNKNOWN 沿原投递核实。
 
