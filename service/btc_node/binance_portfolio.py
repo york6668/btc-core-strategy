@@ -1,4 +1,4 @@
-"""Authenticated manual Binance checks. Product-wide snapshots and BTC-only history stay separate."""
+"""Verified Binance checks. Product-wide snapshots and BTC-only history stay separate."""
 from __future__ import annotations
 
 import copy
@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import re
 
 from . import binance_ledger as ledger
-from .codec import Conflict, millis, stamp, utc
+from .codec import Conflict, encode, fingerprint, millis, stamp, utc
 
 # Only the reviewed owner-dispatch collector may supply this version of the receipt.
 PROGRAM = 'a5230cb447b1cbc8dccb4170baf7363e60264482'
@@ -33,14 +33,34 @@ def validate_origin(receipt):
             or body.get('schema') != 'binance-futures-v1'
             or body.get('repository') != 'york6668/binance-portfolio' or body.get('commit') != PROGRAM
             or not re.fullmatch('[1-9][0-9]{0,23}', body.get('run_id', ''))
-            or not re.fullmatch('[1-9][0-9]{0,9}', body.get('attempt', ''))
-            or not re.fullmatch('[a-f0-9]{64}', body.get('account', ''))
-            or set(body.get('products', {})) != set(TARGETS)):
+            or not re.fullmatch('[1-9][0-9]{0,9}', body.get('attempt', ''))):
         raise ValueError('unrecognized Binance check origin')
+    validate_body(body)
+
+
+def validate_body(body):
+    if (not re.fullmatch('[a-f0-9]{64}', body.get('account', ''))
+            or set(body.get('products', {})) != set(TARGETS)):
+        raise ValueError('invalid Binance main-account coverage')
     timestamp(body['started_ms'])
     timestamp(body['completed_ms'])
     if not 0 <= body['completed_ms'] - body['started_ms'] <= 120000:
-        raise ValueError('invalid manual check time span')
+        raise ValueError('invalid account check time span')
+
+
+def local_origin(receipt, *, collector_sha256, binding, earliest_ms):
+    body = receipt['body']
+    if (set(receipt) != {'body', 'collector_sha256', 'binding'}
+            or set(body) != {'schema', 'account', 'started_ms', 'completed_ms', 'products'}
+            or body['schema'] != 'binance-keychain-futures-v1'
+            or receipt['collector_sha256'] != collector_sha256 or receipt['binding'] != binding):
+        raise Conflict('unexpected local Binance collector or run')
+    validate_body(body)
+    if body['started_ms'] < earliest_ms:
+        raise Conflict('local futures read predates the frozen market')
+    return {'channel': 'MACOS_KEYCHAIN', 'collector_sha256': collector_sha256, 'binding': binding,
+            'run_id': 'local:' + fingerprint(encode(receipt)), 'attempt': '1',
+            'completed_at': timestamp(body['completed_ms'])}
 
 
 def position(row):
@@ -95,7 +115,7 @@ def scope(body, product, name, item, window=None):
     requested, observed = item['request_ms'], item['as_of_ms']
     at = timestamp(observed)
     if not body['started_ms'] <= requested <= observed <= body['completed_ms']:
-        raise ValueError('observation outside the verified manual run')
+        raise ValueError('observation outside the verified check')
     meta = {'requested_at': timestamp(requested), 'as_of': at}
     if 'gap' in item:
         if 'rows' in item or not re.fullmatch(r'HTTP_[1-5][0-9]{2}|BINANCE_-[0-9]{1,6}|'
@@ -151,21 +171,24 @@ def product_view(body, product):
     return {**current, 'history': history}
 
 
-def apply(previous, receipt):
-    validate_origin(receipt)
+def apply(previous, receipt, *, local=None):
     body = receipt['body']
+    if local is None:
+        validate_origin(receipt)
+        origin = {key: body[key] for key in ('run_id', 'attempt', 'commit')}
+        origin.update(artifact_sha256=receipt['artifact_sha256'], completed_at=timestamp(body['completed_ms']))
+    else:
+        origin = local_origin(receipt, **local)
     if not previous or previous.get('account') != body['account']:
         raise Conflict('the Binance main account identity does not match')
     state = copy.deepcopy(previous)
-    origin = {key: body[key] for key in ('run_id', 'attempt', 'commit')}
-    origin.update(artifact_sha256=receipt['artifact_sha256'], completed_at=timestamp(body['completed_ms']))
     for product in TARGETS:
         target = state if product == 'USD-M' else state.setdefault('coin_futures', {'product': product})
         prior = target.get('readonly_api', {})
         old = prior.get('origin', {})
         if old:
             if (old['run_id'], old['attempt']) == (origin['run_id'], origin['attempt']) and old != origin:
-                raise Conflict('changed Binance artifact for the same workflow run')
+                raise Conflict('changed Binance receipt for the same run')
             if utc(old['completed_at']) > utc(origin['completed_at']):
                 continue
             if old['completed_at'] == origin['completed_at'] and old != origin:
@@ -211,6 +234,7 @@ def summary(api, product):
               'last_positions_at': api.get('last_verified', {}).get('as_of'),
               'history': history, 'execution_check': ledger.order_execution_check(records),
               **{name: counts(api[name]) for name in ('positions', 'open', 'conditional')}}
+    result['channel'] = api['origin'].get('channel', 'GITHUB_MANUAL')
     result['execution_check']['partial'] = any('gap' in w[k] for w in history for k in ('orders', 'trades'))
     # Historical commission paid, never the account's current tariff. Inverse contracts
     # and fees in another asset cannot use a linear quote-currency denominator.

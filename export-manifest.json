@@ -13,6 +13,8 @@
     "project-methods/价值因子.md",
     "scripts/release.py",
     "scripts/portfolio_sync.py",
+    "scripts/local_futures.py",
+    "scripts/binance_keychain.swift",
     "scripts/binance_receiver.mjs",
     "scripts/policy_publication.py",
     "service/Dockerfile",

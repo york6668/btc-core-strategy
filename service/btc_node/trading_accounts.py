@@ -142,6 +142,10 @@ def import_snapshot(db, run, material):
         else:
             raise ValueError('invalid scope receipt')
     payload = {'connector': 'Binance Account', 'position_owner': 'MAIN', 'scopes': scopes}
+    if 'local_check' in receipt:
+        if not valid_local_check(receipt['local_check']):
+            raise ValueError('invalid outcome of local futures check')
+        payload['local_check'] = receipt['local_check']
     if 'futures_check' in receipt:
         if receipt['futures_check'] not in WEB_GAPS:
             raise ValueError('invalid outcome of main account browser check')
@@ -582,7 +586,17 @@ def position_evidence(web, opened_at, at):
             'coverage': 'MAIN_WEB_AS_OF' if direct else 'MAIN_WEB_CONTINUOUS'}
 
 
-def futures_refresh(web, opened_at, at, *, pinned=False, gap=None):
+def valid_local_check(value):
+    # Never accept free text, credentials, positions or an asserted balance here.
+    return isinstance(value, str) and (value in {
+        'IMPORTED', 'NOT_CONFIGURED', 'KEYCHAIN_LOCKED', 'KEYCHAIN_UNAVAILABLE', 'INVALID_CREDENTIAL',
+        'READER_TIMEOUT', 'READER_NOT_INSTALLED', 'READER_CHECK_FAILED', 'READER_FAILED', 'UNSAFE_PATH',
+        'ACCOUNT_MISMATCH', 'IDENTITY_UNAVAILABLE', 'IDENTITY_CHANGED', 'READ_ONLY_NOT_VERIFIED',
+        'READ_FAILED', 'SIZE_LIMIT', 'INVALID_RESPONSE', 'NODE_UNAVAILABLE', 'IMPORT_UNCONFIRMED'
+    } or re.fullmatch(r'HTTP_[1-5][0-9]{2}|BINANCE_-[0-9]{1,6}', value) is not None)
+
+
+def futures_refresh(web, opened_at, at, *, pinned=False, gap=None, local_check=None):
     """Assess the live read before pinning and describe exactly what the pinned ledger can support."""
     evidence = position_evidence(web, opened_at, at)
     observed = evidence.get('position_observation')
@@ -591,6 +605,8 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None):
               'product': 'USD-M', 'instrument': 'BTCUSDT', 'leg': 'SHORT',
               'confirmed_as_of': last.get('as_of'), 'confirmed_status': last.get('status'),
               'coverage': evidence.get('coverage', 'NO_OBSERVATION')}
+    if local_check:
+        result['local_check'] = local_check
     for name, source in (('trades', 'trade_windows'), ('orders', 'order_windows'), ('history', 'cycle_windows')):
         intervals = web.get(source) or []
         result[name + '_through'] = intervals[-1][1] if intervals else None
@@ -708,7 +724,8 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         view.update(account='MAIN', wallet='USDⓈ-M', instrument='BTCUSDT',
                     status='UNKNOWN', coverage='MAIN_SPOT_ONLY')
         view.update(position_evidence(web, opened_at, at))
-        view['futures_refresh'] = futures_refresh(web, opened_at, at, pinned=True, gap=payload.get('futures_check'))
+        view['futures_refresh'] = futures_refresh(web, opened_at, at, pinned=True, gap=payload.get('futures_check'),
+                                                  local_check=payload.get('local_check'))
         stable['position_observation'] = view.get('position_observation')
         stable['last_verified_position'] = view.get('last_verified_position')
         stable['position_coverage'] = view['coverage']

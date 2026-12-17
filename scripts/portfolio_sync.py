@@ -57,6 +57,9 @@ def verified_receipt(args):
 def sync(args, config, command):
     if not args.artifact and (args.sha256 or args.run_id or args.attempt):
         raise ValueError('provide run details together with --artifact')
+    if args.setup_keychain or args.keychain_status or args.prepare_keychain:
+        from local_futures import manage
+        return manage(args, config, command)
     if args.recipient:
         return receiver('--recipient').decode('ascii').strip()
     folder = Path(config['docker_service']['fact_bridge_dir']) / 'binance-portfolio'

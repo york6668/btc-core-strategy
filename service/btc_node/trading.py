@@ -29,7 +29,7 @@ WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.mar
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
           'trading.record_delivery', 'trading.assess_feedback', 'trading.inherit_feedback',
           'trading.policy', 'trading.seed_policy', 'trading.import_accounts', 'trading.hedge_advice',
-          'trading.import_web_accounts', 'trading.import_portfolio_accounts'}
+          'trading.import_web_accounts', 'trading.import_portfolio_accounts', 'trading.import_local_futures'}
 
 
 def plain(value, field):
@@ -1161,10 +1161,37 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
     return checked
 
 
+def import_local_futures(db, params):
+    if 'run_ref' in params:
+        run, release = run_record(db, params['run_ref'])
+        frozen_market(db, run)
+        initial = material(db, run)
+        if initial.get('account_snapshot'):
+            raise Conflict('this account snapshot is already pinned')
+        binding = fingerprint(run['ref'].encode())
+        earliest = millis(initial['market_review']['assessed_at'])
+    else:
+        # Interactive enrollment has no trading run and cannot change a pinned snapshot.
+        root = Path(db.settings['release_root']).resolve()
+        release = (root.parent / 'current').resolve()
+        if release.parent != root or not re.fullmatch('[a-f0-9]{40}', release.name):
+            raise Conflict('unknown release of the local Binance collector')
+        binding, earliest = 'SETUP', 0
+    source = (release / 'scripts' / 'binance_keychain.swift').read_bytes()
+    local = {'collector_sha256': fingerprint(source), 'binding': binding, 'earliest_ms': earliest}
+    return binance_ledger.import_receipt(db, params['receipt'], local=local)
+
+
 def invoke(db, method, params):
     params = dict(params)
     if method == 'trading.web_sync_status':
+        if 'match_main' in params:
+            main = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER)
+            return {'matched': bool(main and re.fullmatch('[a-f0-9]{64}', params['match_main'])
+                                    and main['payload'].get('account') == params['match_main'])}
         return binance_ledger.sync_status(db)
+    if method == 'trading.import_local_futures':
+        return import_local_futures(db, params)
     if method == 'trading.import_web_accounts':
         return binance_ledger.import_receipt(db, params['receipt'])
     if method == 'trading.import_portfolio_accounts':
@@ -1323,7 +1350,8 @@ def invoke(db, method, params):
             account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
             valuation_products = products(web['payload']) if web else {}
         refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
-                                                   run['known_at'], pinned=bool(ref), gap=account.get('futures_check'))
+                                                   run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
+                                                   local_check=account.get('local_check'))
         return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh,
                 'valuation_products': valuation_products}
     if action == 'import_accounts':

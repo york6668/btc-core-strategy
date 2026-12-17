@@ -171,7 +171,8 @@ def request(config, run_id, arguments, stdin):
     method = value['method']
     if not isinstance(method, str) or not method.startswith('trading.'):
         raise ValueError('the trading entry only accepts closed-loop operations')
-    if method in {'trading.import_web_accounts', 'trading.import_portfolio_accounts', 'trading.import_accounts'}:
+    if method in {'trading.import_web_accounts', 'trading.import_portfolio_accounts', 'trading.import_local_futures',
+                  'trading.import_accounts', 'trading.web_sync_status'}:
         raise ValueError('this operation uses its dedicated host entry')
     params = value.get('params', {})
     if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:
@@ -183,6 +184,27 @@ def request(config, run_id, arguments, stdin):
             envelope['operation_id'] = operation
         response = subprocess.run(arguments, input=json.dumps(envelope).encode(), capture_output=True)
         return decode_node_response(response, operation)
+
+    def personal_ready(*, refresh):
+        binding = call('trading.personal_ready', {})
+        result = binding.get('result') or {}
+        check = result.get('futures_refresh') or {}
+        if (not refresh or not config.get('binance_account') or not binding.get('ok')
+                or result.get('account_snapshot') or check.get('next') != 'CHECK_MAIN_WEB'):
+            return binding
+        sys.path.insert(0, str(release / 'service'))
+        sys.path.insert(0, str(release / 'scripts'))
+        from local_futures import refresh as read_main
+        status = read_main(config, arguments, run_id)
+        if status in ('IMPORTED', 'IMPORT_UNCONFIRMED'):
+            # Only the service readback can establish an actionable position.
+            binding = call('trading.personal_ready', {})
+        if binding.get('ok') and not binding['result'].get('account_snapshot'):
+            binding['result']['futures_refresh']['local_check'] = status
+        return binding
+
+    if method == 'trading.personal_ready' and not params and 'operation_id' not in value:
+        return personal_ready(refresh=True)
 
     if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
             method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry'}):
@@ -216,19 +238,21 @@ def request(config, run_id, arguments, stdin):
     if (silent_review or method in {'trading.personal', 'trading.portfolio_decision', 'trading.hedge_advice',
                                     'trading.policy', 'trading.seed_policy', 'trading.report',
                                     'trading.begin_delivery'}) and not public_risk:
-        binding = call('trading.personal_ready', {})
+        ordinary_personal = method == 'trading.personal' and not params.get('operation_records')
+        capture_account = ordinary_personal or method in {'trading.portfolio_decision', 'trading.hedge_advice'} or silent_review
+        binding = personal_ready(refresh=capture_account)
         if not binding['ok'] and method != 'trading.begin_delivery':
             return binding
         if binding['ok']:
             sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
                        policy_only=not (method == 'trading.personal' and params.get('operation_records')))
-            ordinary_personal = method == 'trading.personal' and not params.get('operation_records')
-            if (config.get('binance_account') and not binding['result'].get('account_snapshot')
-                    and (ordinary_personal or method in {'trading.portfolio_decision', 'trading.hedge_advice'} or silent_review)):
+            if config.get('binance_account') and not binding['result'].get('account_snapshot') and capture_account:
                 from binance_accounts import capture
+                check = binding['result']['futures_refresh']
                 capture(config, run, Path(config['docker_service']['fact_bridge_dir']),
                         binding['result'].get('valuation_products', {}),
-                        futures_check=params.get('futures_check') if ordinary_personal else None)
+                        local_check=check.get('local_check'),
+                        futures_check=params.get('futures_check') if ordinary_personal and check['next'] != 'READY' else None)
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
                 if not imported['ok']:
                     return imported

@@ -1,8 +1,12 @@
-# 主账户网页与手动只读接口对账
+# 主账户合约只读核对与网页对账
 
 活期稳定币同步同时读取已登录钱包的详情。保留实时年利率、阶梯奖励的原币区间和核对时间。页面「最高」年利率只可作为情景上限。评估补仓或定投的持币替代时，按实际可赎本金末端与各档的重叠数量估算放弃的利息。使用当期利率外推时说明期限和利率保持的假设。
 
 ## 每轮保护建议之前
+
+原生 `trading.personal_ready` 在本轮缺少主账户仓位且未绑定个人账本时，先用 Mac 钥匙串核对。直接进入个人配置时走同一入口。程序核对主账户和权限，分别取 U 本位与币本位全部仓位、普通及条件委托，并分两段查近 14 天 BTCUSDT 与 BTCUSD_PERP 的订单、成交。按每项各自时间和缺口使用，核对期间若出现新成交，重新确认实际仓位。已有本轮直接证据就复用。相同运行的入库回执丢失时用原摘要接续。主账户资料只在本机原事实通道与 Docker 中处理。交易任务不启动首次配置。
+
+`readonly_api.channel` 区分 `MACOS_KEYCHAIN` 和 `GITHUB_MANUAL`。`local_check` 记录本轮本机读取结果，`NOT_CONFIGURED` 仅指本机钥匙串没有这项配置。接口受限、账户不符、需交互或无法确认入库时保留准确缺口，仍检查本次网页登录状态。不能因导入成功推断某项必然完整，不能把缺失、限流或历史截断当成零。
 
 公开研判冻结后，先用本轮入口读 `trading.personal_ready` 的 `futures_refresh`。此时尚未绑定个人快照。若为 `READY`，采用本轮已核实的 BTCUSDT 空单状态。若为 `PINNED`，本轮沿原账本接续，晚到的同步交给后续复评。若为 `CHECK_MAIN_WEB`，在首次 `trading.personal` 前依次做以下核对。
 
@@ -10,9 +14,15 @@
 2. `READY` 时先核[U 本位仓位](https://www.binance.com/zh-CN/futures/BTCUSDT)全合约、原币、方向、数量和开仓均价。运行 `const positions=await binancePositions(futures)`。核当前委托卡和订单、成交历史，勿把委托数当成仓位。先把成功的仓位单独送本机。运行 `btc-core web-sync`，在同一浏览器打开返回的临时本机接收页，执行 `await binanceSave(receiver,dashboard,access.identity,{positions})`。核回执和 `trading.personal_ready` 的覆盖类型、时点与状态，按主账户实际空单给一项适用建议。初次核对、用户要求对账或仓位发生变化时，沿下节补两产品原始历史。等待导出不耽误已核仓位入库。币本位和 U 本位分别存证。每次只关闭自己临时开的标签，保留用户会话。
 3. 如果没有本轮实核，首次 `trading.personal` 的 params 带 `futures_check`。按页面真实返回使用 `VERIFICATION_REQUIRED`、`LOGIN_REQUIRED`、`IDENTITY_UNAVAILABLE`。仅在节点没有获准的桌面工具或无法连接时用 `BROWSER_UNAVAILABLE`。账户不符、表格不完整、入库未确认分别用 `ACCOUNT_MISMATCH`、`POSITIONS_INCOMPLETE`、`IMPORT_FAILED`。只记录核对问题，任何参数都不能确认仓位、代填成交或解除验证。已有当轮仓位从已核版本读取，不传成功标志。及时继续现货和合约分析，下轮再按本轮机会查。
 
+## 用户在 Mac 上首次配置或更换只读密钥
+
+在原节点运行 `btc-core portfolio-sync --prepare-keychain`，准备本机程序及同目录的「币安主账户只读设置.command」。双击该文件或本人运行 `btc-core portfolio-sync --setup-keychain`，只在 Mac 原生安全输入框中录入主账户只读 HMAC 的 API Key 和 Secret Key。程序只向币安发出固定的 HTTPS GET 请求。先核查权限和主账户身份，再读合约，结束时再次核查权限和身份。Docker 确认收到同一主账户的本次 U 本位仓位后才保存或更新钥匙串。保存成功仍需核实本次各范围及原任务后续采用情况。密钥不交给聊天、命令参数、配置文件、Docker 或报告，不从 GitHub 回取。钥匙串中此项名为「币安主账户合约只读查询」。
+
+`btc-core portfolio-sync --keychain-status` 仅检测本机程序能否非交互读取，不能证明交易所授权或实时仓位。原节点更换读取程序版本时重新准备并由本人按需核验，钥匙串要求交互时后台不弹窗。旧版设置与手动回传的接收私钥各自独立。没有本机密钥时仍按上述网页步骤与已验收回执核对。
+
 ## 用户手动核对合约
 
-用户主动要求核对且确认在免费额度内时，使用[私库手动入口](https://github.com/york6668/binance-portfolio/actions/workflows/read-futures.yml)。仅仓库所有者手动启动。原定时任务只读已验收的主账户版本，不触发或重跑 Actions，不读密钥。私库两项只读密钥留在原凭据渠道。本机用 `btc-core portfolio-sync --recipient` 创建或读回本机公开接收地址，填入 `recipient`。接收私钥留在本机用户目录，禁止进仓库、Docker、云端或对话。
+用户主动要求核对且确认在免费额度内时，使用[私库手动入口](https://github.com/york6668/binance-portfolio/actions/workflows/read-futures.yml)。仅仓库所有者手动启动。原定时任务可读已验收的主账户版本，不触发或重跑 Actions，不读 GitHub 密钥。私库两项只读密钥留在原凭据渠道。本机用 `btc-core portfolio-sync --recipient` 创建或读回本机公开接收地址，填入 `recipient`。接收私钥留在本机用户目录，禁止进仓库、Docker、云端或对话。
 
 1. 从 GitHub 核对原工作流路径 `.github/workflows/read-futures.yml`、私库、仓库所有者发起、事件 `workflow_dispatch`、`main`、已审查的提交、成功状态和运行次数。核对同一运行的唯一 `futures-运行编号-次数` 产物。只下载未过期的原 ZIP。期望摘要取自该产物在 GitHub 的独立记录。加密只能证明接收方和内容完整性，来源仍需核对。
 2. 在接收的 Mac 上运行 `btc-core portfolio-sync --artifact <原ZIP> --sha256 <GitHub产物摘要> --run-id <运行编号> --attempt <次数>`。本机检查原件、解密并核对途径，Docker 用原网页已绑定的主账户身份核对回执。没有对应主账户或身份不符就停在该步。服务中断时按原回执执行 `btc-core portfolio-sync --resume <回执摘要>`。不为重试入库重复查询币安。

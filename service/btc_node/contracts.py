@@ -212,7 +212,8 @@ PERSONAL_RESULT = {
                    'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
                    'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
                    'For trading.hedge_advice use main holdings once, frozen research and the current BTCUSDT-PERP decision book. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
-                   'direction_comparison by feasible action (flat KEEP/INCREASE, held or unknown also REDUCE/EXIT). Unknown needs conditional_actions keyed ABSENT and PRESENT with decision and reason. '
+                   'direction_comparison by feasible action (flat KEEP/INCREASE, held or uncertain also REDUCE/EXIT). LAST_VERIFIED and UNKNOWN need conditional_actions keyed ABSENT and PRESENT with decision and reason. '
+                   'Give the decisive tradeoff in each reason. The service renders the main-account observation, time, premise, action, comparisons and expiry separately. '
                    'Use unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when,protection,decision_quote,switch_prices?}. Keep current_price frozen. Supply trading.book_quote source as decision_quote, or explain quote_gap instead and omit NOW. '
                    'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?}. For the same window compare CONTINUATION below the low '
                    'and REBOUND or explain missing estimates in gap. Use role, spot_change and spot_sale_cost on these scenarios. '
@@ -359,9 +360,10 @@ TRADING_FIELDS = {
 TRADING_FIELDS['preview_report'] = TRADING_FIELDS['report']
 PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_ref', *required])
                    for action, (fields, required) in TRADING_FIELDS.items()})
-PARAMETERS['trading.web_sync_status'] = obj({}, [])
+PARAMETERS['trading.web_sync_status'] = obj({'match_main': TEXT}, [])
 PARAMETERS['trading.import_web_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 PARAMETERS['trading.import_portfolio_accounts'] = obj({'receipt': TEXT}, ['receipt'])
+PARAMETERS['trading.import_local_futures'] = obj({'receipt': TEXT, 'run_ref': TEXT}, ['receipt'])
 
 
 def validate_object_read(method, params):

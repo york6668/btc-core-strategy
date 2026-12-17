@@ -117,7 +117,7 @@ def collect(binary, project):
     return result
 
 
-def capture(config, run, bridge, products=None, *, futures_check=None):
+def capture(config, run, bridge, products=None, *, futures_check=None, local_check=None):
     if futures_check is not None and (not isinstance(futures_check, str) or futures_check not in WEB_GAPS):
         raise ValueError('futures_check accepts a browser read problem only, never an account value')
     key = hashlib.sha256(run['run_id'].encode()).hexdigest()
@@ -142,6 +142,8 @@ def capture(config, run, bridge, products=None, *, futures_check=None):
                 receipt = {'run': run['run_id'], 'release': run['commit'], 'scopes': scopes, 'valuation_marks': prices}
                 if futures_check is not None:
                     receipt['futures_check'] = futures_check
+                if local_check is not None:
+                    receipt['local_check'] = local_check
                 json.dump(receipt, stream)
                 stream.flush()
                 os.fsync(stream.fileno())

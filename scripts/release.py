@@ -464,11 +464,14 @@ def main():
     sub.add_parser('status')
     sub.add_parser('data', help='Read one service JSON request from stdin')
     sub.add_parser('mcp', help='Project data tools over stdio')
-    portfolio = sub.add_parser('portfolio-sync', help='Receive a manual encrypted Binance futures check on this Mac')
+    portfolio = sub.add_parser('portfolio-sync', help='Configure local read-only Binance checks or receive a manual check')
     source = portfolio.add_mutually_exclusive_group(required=True)
     source.add_argument('--recipient', action='store_true', help='create or reuse the Mac receiver and print its public address')
     source.add_argument('--artifact', type=Path, help='original GitHub ZIP from the reviewed owner-run main workflow')
     source.add_argument('--resume', help='resume a previously authenticated local receipt by digest')
+    source.add_argument('--prepare-keychain', action='store_true', help='build the local signed reader without credentials')
+    source.add_argument('--keychain-status', action='store_true', help='check local availability without network or prompts')
+    source.add_argument('--setup-keychain', action='store_true', help='verify in the Mac secure dialog before enrolling')
     portfolio.add_argument('--sha256', help='independent digest from the GitHub Actions artifact record')
     portfolio.add_argument('--run-id', help='GitHub run ID of the successful manual check')
     portfolio.add_argument('--attempt', help='GitHub run attempt for the artifact')
@@ -490,7 +493,8 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))
         from portfolio_sync import sync
         try:
-            print(sync(args, config, data_arguments(config, 'data') if not args.recipient else None))
+            local = args.recipient or args.prepare_keychain or args.keychain_status
+            print(sync(args, config, None if local else data_arguments(config, 'data')))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(str(error) if isinstance(error, ValueError) else 'Check the local receiver, Node and Docker service.',
                   file=sys.stderr)

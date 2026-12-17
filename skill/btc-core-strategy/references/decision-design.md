@@ -182,13 +182,15 @@ comparisons 中选中档只填 amount，理由复用本轮 risk_acceptance.reaso
 
 ## 保护、减持与事后收益
 
-每轮先从 `trading.personal_ready` 查有无本轮主账户实核，缺失时在绑定前[核对网页并更新 Docker](binance-web.md)。按 `account_view.futures_refresh` 区分实际仓位、已核时点、来源、委托和成交截止。网页和本机已验收的只读接口都能证明各自时点的主账户仓位。历史委托的 NEW、挂单数、已撤委托或其他产品的仓位均不能代替 BTCUSDT 空单。直接核到空单时按该时点的数量、开仓均价与实际受保护敞口比较。存在未结普通或条件委托时，按 `readonly_api` 里各自的 `pending` 方向、剩余量、触发价及是否仅减仓逐笔考虑成交后的保护，避免重复调整。全平指令按可平余量判断，不累计互斥委托。实仓未核时说明实际原因、恢复条件和两种仓位下的首选。
+每轮先从原生 `trading.personal_ready` 查本轮主账户实核。宿主按需自动刷新合约，仍缺失时在绑定前[核对网页并更新 Docker](binance-web.md)。按 `account_view.futures_refresh` 区分实际仓位、已核时点、来源、委托和成交截止。网页和本机已验收的只读接口都能证明各自时点的主账户仓位。历史委托的 NEW、挂单数、已撤委托或其他产品的仓位均不能代替 BTCUSDT 空单。直接核到空单时按该时点的数量、开仓均价与实际受保护敞口比较。存在未结普通或条件委托时，按 `readonly_api` 里各自的 `pending` 方向、剩余量、触发价及是否仅减仓逐笔考虑成交后的保护，避免重复调整。全平指令按可平余量判断，不累计互斥委托。实仓未核时说明实际原因、恢复条件和两种仓位下的首选。
 
 按同一风险窗口看承受回撤、减少现货和保护后的组合净效果。保护用于重大损失风险，依据持续性、剩余敞口及保护净值裁决，风险消退或成本超过剩余价值时减弱或退出。空仓比较维持零与新开，有仓比较加强、保留、减弱和退出，仓位未知给每 BTC 条件方向并说明核实范围。核实时间只证明当次状态。
 
 主账户 BTCUSDT 合约以本轮完整或连续的直接证据为准。status=LAST_VERIFIED 时以 last_verified_position 标明上次实核时点、方向、数量与可用均价，先给仓位未变时的判断。只有此后变化待核。prior_readonly_api 单列上次只读核对的时点、挂单计数、合约历史窗口。orders_through、trades_through、history_through 只描述网页全产品范围。observed_fees 分买卖方向列出历史样本数和成交额加权基点，仅作成本敏感性参考，不外推当前费档或另一方向。
 
 LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT 各填 {decision,reason}。前者限 KEEP 或 INCREASE，后者按四方向选一并与 result.decision 一致，direction_comparison 给四项。空仓有据才只给两项。按当时实际现货论证覆盖和代价，未核实数量不推断名义规模或用户成交。上涨透支且重大损失风险扩大时即比较保护，跌后重新计算剩余跌幅与回吐。现货低价增持和减弱保护可以同时成立。
+
+服务按已核记录生成时点、持仓与委托状态、条件前提、动作和期限，按同一份测算显示情景差异。`conditional_actions` 中每条 `reason` 直接说明该分支的关键取舍，不再重复已生成的账户事实、动作或同组数字。
 
 公开冻结后取 trading.book_quote 的 symbol=BTCUSDT-PERP。unit_assessment.basis、current_price 保留冻结合约研究价，decision_quote 传本轮返回的 source。按买一比较新开、卖一比较现有空单继续相对现在回补。scenarios 每项用 exit_price、fees_slippage、funding 和有符号的 hold_cost_difference（未来回补成本减现在回补成本），未知为 null。拿不到盘口时用 quote_gap 替代 decision_quote，给条件方向、不报 NOW。会反转理由的价格填 switch_prices。发出前服务重核最新盘口，跨过价带、判断界线、盈亏符号或已过期时，按本轮原市场重新报价、重评及替换尚未送出的版本。已发或 UNKNOWN 沿原投递核实。
 

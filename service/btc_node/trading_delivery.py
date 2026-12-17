@@ -660,6 +660,11 @@ def _futures_observation(policy):
         if observation['status'] == 'PRESENT':
             state = f"持 BTCUSDT 空单 {observation['quantity']} BTC，均价 {observation['entry_price']} USDT"
         source = '（只读接口）' if observation.get('source') == 'BINANCE_API_READONLY' else ''
+        if source:
+            api = check.get('readonly_api') or check.get('prior_readonly_api') or {}
+            if api.get('positions', {}).get('as_of') == observation['as_of']:
+                source = {'GITHUB_MANUAL': '（手动只读核对）',
+                          'MACOS_KEYCHAIN': '（本机只读核对）'}.get(api.get('channel'), source)
         text = f'币安主账户{source} {when} {state}。'
     if current:
         if current.get('source') == 'BINANCE_API_READONLY':
@@ -675,16 +680,26 @@ def _futures_observation(policy):
         return text
     gap = check.get('gap')
     api = check.get('readonly_api')
+    local_issue = ''
     if api and api['positions'].get('gap'):
-        text += '主账户只读接口本轮未能核清仓位。'
+        local_issue = '主账户只读接口本轮未能核清仓位。'
+    elif check.get('local_check') not in (None, 'IMPORTED'):
+        local = check['local_check']
+        local_issue = {
+            'NOT_CONFIGURED': 'Mac 钥匙串尚未配置主账户只读密钥。',
+            'ACCOUNT_MISMATCH': '本机只读密钥所属账户不符。',
+            'READ_ONLY_NOT_VERIFIED': '本机密钥未通过只读权限核验。',
+            'KEYCHAIN_LOCKED': '本机钥匙串暂不可读。',
+            'IMPORT_UNCONFIRMED': '本机未确认只读回执入库。'
+        }.get(local, '本机只读查询本轮未完成。')
     if api and any(api[key].get('target_count') for key in ('open', 'conditional')):
         text += _pending_contracts(api)
     if gap in ('LATER_TRADE', 'POSITION_CONFLICT'):
         reason = '仓位取数期间或之后还有成交' if gap == 'LATER_TRADE' else '同一时点的两份仓位记录不一致'
         issue = trading_accounts.WEB_GAPS.get(check.get('browser_gap'))
-        return text + reason + ('，' + issue if issue else '') + '，需重核当前仓位。'
+        return text + local_issue + reason + ('，' + issue if issue else '') + '，需重核当前仓位。'
     if gap == 'UNRESOLVED_FILLS':
-        return text + '后续成交无法唯一还原仓位，需重核主账户仓位页。'
+        return text + local_issue + '后续成交无法唯一还原仓位，需重核主账户仓位页。'
     issue = trading_accounts.WEB_GAPS.get(gap, '本轮没有新的主账户仓位核对记录')
     if policy['position_status'] == 'LAST_VERIFIED' and observation:
         prior = check.get('prior_readonly_api') or {}
@@ -702,10 +717,10 @@ def _futures_observation(policy):
                 text += '同次核对普通委托和条件委托均为 0。'
             elif counts:
                 text += '同次核对' + '、'.join(counts) + '。'
-        return text + '此后变化待核，' + issue + '。'
+        return text + local_issue + '此后变化待核，' + issue + '。'
     recovery = ('验证后同步仓位与成交' if gap in ('LOGIN_REQUIRED', 'VERIFICATION_REQUIRED')
                 else '需从主账户网页补核仓位与成交')
-    return text + issue + '，' + recovery + '。'
+    return text + local_issue + issue + '，' + recovery + '。'
 
 
 def _main_hedge_line(payload, choice, transition):

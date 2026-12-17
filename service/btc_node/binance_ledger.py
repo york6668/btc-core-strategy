@@ -763,19 +763,22 @@ def apply(previous, receipt):
     return state
 
 
-def import_receipt(db, digest, *, portfolio=False):
+def import_receipt(db, digest, *, portfolio=False, local=None):
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
         raise ValueError('expected a local receipt digest')
     root = Path(db.settings.get('native_facts_dir', '/run/btc/facts'))
     objects = Entities(db)
     prior = objects.get('FACT_PROJECTION', OWNER)
     previous = prior['payload'] if prior else None
-    if portfolio:
+    if portfolio or local is not None:
         from . import binance_portfolio
         receipt = json.loads(Blobs(root / 'binance-portfolio').get(digest))
-        state = binance_portfolio.apply(previous, receipt)
+        state = binance_portfolio.apply(previous, receipt, local=local)
         observed = utc(binance_portfolio.timestamp(receipt['body']['completed_ms']))
-        method, reason = 'binance-portfolio-api-v1', 'Reconcile manual main-account futures checks'
+        if local is None:
+            method, reason = 'binance-portfolio-api-v1', 'Reconcile manual main-account futures checks'
+        else:
+            method, reason = 'binance-keychain-api-v1', 'Reconcile local main-account futures checks'
     else:
         data = (root / 'binance-web' / (digest + '.json')).read_bytes()
         if fingerprint(data) != digest:
@@ -795,7 +798,7 @@ def import_receipt(db, digest, *, portfolio=False):
                      'method_version': method, 'source_ref': digest, 'change_reason': reason},
                     expected_version=prior['version'] if prior else 0, trusted_projection=True)
     record = objects.get('FACT_PROJECTION', OWNER)
-    if portfolio:
+    if portfolio or local is not None:
         return {'version': record['version'], 'products': product_status(state, stamp()),
                 'short': personal_view(state)['short'], 'applied': state != previous}
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
