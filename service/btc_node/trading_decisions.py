@@ -871,6 +871,8 @@ def _monthly(result, judgement, budget):
     compared = result.get('comparisons')
     if not isinstance(compared, list):
         raise ValueError('a basket needs a comparison of its available choices')
+    choice = judgement['decision']
+    selected = None if choice == 'UNRESOLVED' else _decimal(result.get('amount'), 'selected basket contribution')
     alternatives = {}
     for candidate in compared:
         if not isinstance(candidate, dict):
@@ -878,24 +880,25 @@ def _monthly(result, judgement, budget):
         amount = _decimal(candidate.get('amount'), 'alternative amount')
         if amount in alternatives or amount > budget:
             raise ValueError('basket alternatives must be unique and fit its own budget')
-        alternatives[amount] = _text(candidate.get('reason'), 'why this contribution is preferable or inferior for this capital')
+        # A carried comparison must never supply a second rationale for the adopted amount.
+        if amount == selected:
+            alternatives[amount] = _text((judgement.get('risk_acceptance') or result).get('reason'),
+                                         'reason for the selected contribution')
+        else:
+            alternatives[amount] = _text(candidate.get('reason'), 'why this contribution is inferior for this capital')
     if not {Decimal(0), budget} <= alternatives.keys():
         raise ValueError('a basket must compare its full contribution and skipping')
     judgement['comparisons'] = [{'amount': _amount_text(amount), 'reason': alternatives[amount]}
                                for amount in sorted(alternatives)]
-    choice = judgement['decision']
     if choice == 'UNRESOLVED':
         if result.get('amount') is not None:
             raise ValueError('an unresolved basket has no selected amount')
         judgement['amount'] = None
         return
-    # The selected alternative is the amount source. Accept `amount` as its
-    # spelling for callers that already express a choice by contribution size.
-    amount = _decimal(result.get('amount'), 'selected basket contribution')
-    if amount not in alternatives or ((amount == 0) != (choice in {'SKIP', 'DEFER'})):
+    if selected not in alternatives or ((selected == 0) != (choice in {'SKIP', 'DEFER'})):
         raise ValueError('the selected contribution must match the chosen basket alternative')
-    judgement['amount'] = _amount_text(amount)
-    other = alternatives.keys() - {amount}
+    judgement['amount'] = _amount_text(selected)
+    other = alternatives.keys() - {selected}
     if 'runner_up_amount' in result:
         runner_up = _decimal(result['runner_up_amount'], 'next-best contribution')
     elif len(other) == 1:
@@ -905,7 +908,7 @@ def _monthly(result, judgement, budget):
     if runner_up not in other:
         raise ValueError('the next-best contribution must be a different compared alternative')
     judgement['runner_up_amount'] = _amount_text(runner_up)
-    if 0 < amount < budget:
+    if 0 < selected < budget:
         judgement['amount_basis'] = _text(result.get('amount_basis'), 'why a partial amount beats the full plan')
 
 
@@ -1019,16 +1022,43 @@ def _basket_comparison(raw, policy, judgement):
         comparison['gap'] = _text(raw['gap'], 'missing comparison evidence and what would close it')
     if len(cases) < 2 and not comparison.get('gap'):
         raise ValueError('test the cost of waiting and the risk of investing or identify the missing comparison evidence in gap')
+    reported = set()
     for case in cases:
         if not isinstance(case, dict):
             raise ValueError('each measured scenario needs an assumption and comparable net returns')
         assumption = _text(case.get('assumption'), 'basis and assumptions of the scenario')
         measured = monthly_outcomes(paths, selected, case)
+        if 'report_as' in case:
+            label = case['report_as']
+            if label not in ('BASE', 'STRESS') or label in reported:
+                raise ValueError('identify one BASE and one STRESS case for the reported contribution difference')
+            reported.add(label)
+            measured['report_as'] = label
         difference = Decimal(measured['selected_minus'][runner]['net'])
         advantage = difference if Decimal(selected) > Decimal(runner) else -difference
         comparison.setdefault('cases', []).append(dict(measured, assumption=assumption,
                                                         more_invested_advantage=_amount_text(advantage)))
     return comparison
+
+
+def _monthly_rationale(policy, judgement, reason):
+    """Use the actual runner-up, direction, cash return and fees of the frozen decision."""
+    comparison = judgement['comparison_at_price']
+    runner = judgement['runner_up_amount']
+    values = {case['report_as']: Decimal(case['selected_minus'][runner]['net'])
+              for case in comparison.get('cases', []) if 'report_as' in case}
+    if not values:
+        return reason
+    if values.keys() != {'BASE', 'STRESS'}:
+        raise ValueError('pair the reported BASE and STRESS cases or omit both labels')
+    unit = policy['currency']
+    pair = r'[+−-]\d+(?:\.\d+)?\s*(?:[／/、和与])\s*[+−-]\d+(?:\.\d+)?\s*' + re.escape(unit)
+    if any('基础' in s and '压力' in s and (re.search(pair, s) or '基础情景净差约' in s)
+           for s in re.split(r'[。！？\n]', reason)):
+        raise ValueError('remove the hand-written pair of amounts from the rationale when using report_as')
+    scope = '仅按可比部分估算，' if comparison.get('gap') else '同一持有期内，'
+    return (f"{reason} {scope}{judgement['amount']} 相对 {runner} {unit}，"
+            f"基础情景净差约 {values['BASE']:+.2f} {unit}，压力情景约 {values['STRESS']:+.2f} {unit}。")
 
 
 def allocation_decision_text(payload):
@@ -1242,10 +1272,10 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
             judgement['risk_acceptance'] = {k: _text(acceptance.get(k), label) for k, label in (
                 ('reason', 'why this exposure is tolerable at the scheduled date given its weight and holding period'),
                 ('switch_when', 'what observable change would alter the scheduled amount'))}
-            reason = ' '.join(dict.fromkeys(judgement['risk_acceptance'].values()))
+            reason = judgement['risk_acceptance']['reason']
         else:
             reason = _text(result.get('reason'), 'why the scheduled contribution remains appropriate')
-        judgement.update(amount=budget, reason=f"{target} {group} 组按定投基准安排 {budget} {unit}。" + reason)
+        judgement['amount'] = budget
         if risks or result.get('material_risk') or 'comparisons' in result or 'comparison_at_price' in result:
             _monthly(result, judgement, Decimal(budget))
             comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
@@ -1271,6 +1301,10 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
             elif not comparison.get('gap'):
                 raise ValueError('identify the frozen premise used to accept the full policy amount')
             judgement.update(comparison_at_price=comparison, report_selected_amount=True)
+            reason = _monthly_rationale(policy, judgement, reason)
+        if risks:
+            reason = ' '.join(dict.fromkeys((reason, judgement['risk_acceptance']['switch_when'])))
+        judgement['reason'] = f"{target} {group} 组按定投基准安排 {budget} {unit}。" + reason
         return
     risk = _text(result.get('material_risk'), 'identify the material risk left uncompensated at the current price')
     judgement['material_risk'] = risk
@@ -1303,7 +1337,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     rationale = _text(result.get('reason'), 'why the evidenced impairment warrants this departure from the '
                       'standing contribution despite the strongest case for investing; use scenarios to test the cost')
     judgement['report_selected_amount'] = True
-    judgement['reason'] = _monthly_reason(policy, judgement, rationale)
+    judgement['reason'] = _monthly_reason(policy, judgement, _monthly_rationale(policy, judgement, rationale))
 
 
 def _monthly_window(policy, judgement, run):
