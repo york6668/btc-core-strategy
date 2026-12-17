@@ -393,6 +393,12 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         if 'groups' in choice.get('topup', {}):
             member.update({key: choice['topup'][key] for key in ('groups', 'cash', 'combined', 'retained', 'retention_reason')})
+            # Older decisions stored the observation time only in their pinned account basis.
+            cash = member['cash']
+            if 'eligible_as_of' not in cash and cash.get('eligible') is not None:
+                pool = payload.get('account_basis', {}).get('planning_funds', {}).get('pool', {})
+                if pool.get('eligible') == cash['eligible'] and pool.get('eligible_as_of'):
+                    member['cash'] = {**cash, 'eligible_as_of': pool['eligible_as_of']}
         elif policy['kind'] == 'TOPUP':
             member.update(reserves=choice['topup']['reserves'], remaining=choice['topup']['remaining'])
         member.update(source=ref, conditions=_conditions(choice), market_refs=list(payload['market_inputs']))

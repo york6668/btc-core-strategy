@@ -40,8 +40,9 @@ def capital(funds, prior, at, additions=None):
     if dates and len(dates) >= 2:
         today = Decimal(pool['eligible']) - committed
         base = max(Decimal(0), min(today, *(Decimal(row['balance']) for row in dates)))
-    return {'base': amount_text(base), 'eligible': pool.get('eligible'), 'complete': pool.get('complete', False),
-            'balance_as_of': pool.get('balance_as_of'), 'after_contributions': dates,
+    # The latest spendable components can be newer than the complete wallet overview.
+    return {'base': amount_text(base), 'eligible': pool.get('eligible'), 'eligible_as_of': pool.get('eligible_as_of'),
+            'complete': pool.get('complete', False), 'balance_as_of': pool.get('balance_as_of'), 'after_contributions': dates,
             'pending_topups_by_currency': {u: amount_text(x) for u, x in encumbered.items()},
             'pending_topups': amount_text(pending), 'pending_monthly': pool.get('monthly_pending', '0')}, issued, assignments
 
