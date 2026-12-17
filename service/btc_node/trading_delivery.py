@@ -627,6 +627,28 @@ def _hedge_tradeoff(unit, status):
     return f'按{prices} 估算，{qualifier}每 BTC ' + '，'.join(effects) + '（USDT）。'
 
 
+def _pending_contracts(api):
+    counts, effects = [], set()
+    for key, title in (('open', '普通委托'), ('conditional', '条件委托')):
+        data = api[key]
+        if data.get('gap'):
+            counts.append(title + '待核')
+            continue
+        clock = utc(data['as_of']).astimezone(DAY).strftime('%H:%M:%S')
+        counts.append(f"{title} {data['target_count']} 条（{clock} JST）")
+        for order in data.get('pending', ()):
+            if order['leg'] == 'LONG':
+                effects.add('改变多头敞口')
+            elif order['leg'] == 'SHORT':
+                effects.add('回补空单' if order['side'] == 'BUY' else '增加空单')
+            else:
+                effects.add('改变净敞口')
+    text = 'BTCUSDT ' + '、'.join(counts) + '，挂单未计入仓位。'
+    if effects:
+        text += '若成交可能' + '或'.join(sorted(effects)) + '，调整前先核未成交余量。'
+    return text
+
+
 def _futures_observation(policy):
     check = policy['futures_refresh']
     current = policy.get('position_confirmation') if policy['position_status'] in ('ABSENT', 'PRESENT') else None
@@ -637,13 +659,30 @@ def _futures_observation(policy):
         state = '无 BTCUSDT 空单'
         if observation['status'] == 'PRESENT':
             state = f"持 BTCUSDT 空单 {observation['quantity']} BTC，均价 {observation['entry_price']} USDT"
-        text = f'币安主账户 {when} {state}。'
+        source = '（只读接口）' if observation.get('source') == 'BINANCE_API_READONLY' else ''
+        text = f'币安主账户{source} {when} {state}。'
     if current:
+        if current.get('source') == 'BINANCE_API_READONLY':
+            api = check.get('readonly_api') or {}
+            if api.get('positions', {}).get('as_of') == current['as_of'] and not api['positions'].get('gap'):
+                text += _pending_contracts(api)
+            else:
+                text += '同期委托待核。'
+            return text
         pending = check.get('open_order_tab') or {}
         if pending.get('count') and pending.get('as_of') == observation['as_of']:
             text += f"同页显示当前委托 {pending['count']} 条，未计入仓位。"
         return text
     gap = check.get('gap')
+    api = check.get('readonly_api')
+    if api and api['positions'].get('gap'):
+        text += '主账户只读接口本轮未能核清仓位。'
+    if api and any(api[key].get('target_count') for key in ('open', 'conditional')):
+        text += _pending_contracts(api)
+    if gap in ('LATER_TRADE', 'POSITION_CONFLICT'):
+        reason = '仓位取数期间或之后还有成交' if gap == 'LATER_TRADE' else '同一时点的两份仓位记录不一致'
+        issue = trading_accounts.WEB_GAPS.get(check.get('browser_gap'))
+        return text + reason + ('，' + issue if issue else '') + '，需重核当前仓位。'
     if gap == 'UNRESOLVED_FILLS':
         return text + '后续成交无法唯一还原仓位，需重核主账户仓位页。'
     issue = trading_accounts.WEB_GAPS.get(gap, '本轮没有新的主账户仓位核对记录')
@@ -701,7 +740,7 @@ def _main_hedge_line(payload, choice, transition):
         protection = (payload['result'].get('unit_assessment') or {}).get('protection')
         confirmation = payload['policy'].get('position_confirmation') or {}
         closed = confirmation.get('status') == 'ABSENT'
-        web = confirmation.get('source') == 'BINANCE_WEB'
+        web = confirmation.get('source') in trading_accounts.MAIN_POSITION_SOURCES
         prefix = '原 BTCUSDT 空单已全部平仓（用户确认）。' if closed else ''
         if web:
             when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')

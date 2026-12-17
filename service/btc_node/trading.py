@@ -16,7 +16,8 @@ from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
 MARKET = 'allocation'
-SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
+SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
+                   'binance_portfolio.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
                    'trading_public_report.py', 'trading_risk_seed.py',
@@ -28,7 +29,7 @@ WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.mar
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
           'trading.record_delivery', 'trading.assess_feedback', 'trading.inherit_feedback',
           'trading.policy', 'trading.seed_policy', 'trading.import_accounts', 'trading.hedge_advice',
-          'trading.import_web_accounts'}
+          'trading.import_web_accounts', 'trading.import_portfolio_accounts'}
 
 
 def plain(value, field):
@@ -560,7 +561,7 @@ def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_c
                     if observation.get('entry_price'):
                         entry = {'instrument': 'BTCUSDT', 'product': policy['inputs']['position'].get('product'),
                                  'direction': 'SHORT', 'currency': 'USDT', 'price': observation['entry_price'],
-                                 'observed_at': observation['as_of'], 'source_ref': 'BINANCE_WEB_POSITION'}
+                                 'observed_at': observation['as_of'], 'source_ref': observation['source'] + '_POSITION'}
                         policy['entry_reference'] = {**entry, 'revision': fingerprint(encode(entry))}
     return scope, status
 
@@ -1161,6 +1162,8 @@ def invoke(db, method, params):
         return binance_ledger.sync_status(db)
     if method == 'trading.import_web_accounts':
         return binance_ledger.import_receipt(db, params['receipt'])
+    if method == 'trading.import_portfolio_accounts':
+        return binance_ledger.import_receipt(db, params['receipt'], portfolio=True)
     run, release = run_record(db, params.pop('run_ref'))
     action = method.removeprefix('trading.')
     if action == 'open':

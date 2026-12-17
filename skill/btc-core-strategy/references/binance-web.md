@@ -1,4 +1,4 @@
-# 主账户登录窗口对账
+# 主账户网页与手动只读接口对账
 
 活期稳定币同步同时读取已登录钱包的详情。保留实时年利率、阶梯奖励的原币区间和核对时间。页面「最高」年利率只可作为情景上限。评估补仓或定投的持币替代时，按实际可赎本金末端与各档的重叠数量估算放弃的利息。使用当期利率外推时说明期限和利率保持的假设。
 
@@ -9,6 +9,15 @@
 1. 用当前节点已有的原生 Chrome 或桌面浏览器工具，优先复用常用登录会话。没有现成标签就用同一浏览器打开[主账户总览](https://www.binance.com/zh-CN/my/dashboard)。不要据昨天登录过或曾经超时推断今天状态。加载完成后，用当前发布的[网页读取程序](../scripts/binance_web_capture.js)在原生浏览器会话内调用 `const access=await binanceWebAccess(dashboard)`，只显示 `access.status`。用户标识、表格和回执只保留在本机。遇到验证提示停在该步，不代做验证，不重试登录，不传凭据。
 2. `READY` 时先核[U 本位仓位](https://www.binance.com/zh-CN/futures/BTCUSDT)全合约、原币、方向、数量和开仓均价。运行 `const positions=await binancePositions(futures)`。核当前委托卡和订单、成交历史，勿把委托数当成仓位。先把成功的仓位单独送本机。运行 `btc-core web-sync`，在同一浏览器打开返回的临时本机接收页，执行 `await binanceSave(receiver,dashboard,access.identity,{positions})`。核回执和 `trading.personal_ready` 的覆盖类型、时点与状态，按主账户实际空单给一项适用建议。初次核对、用户要求对账或仓位发生变化时，沿下节补两产品原始历史。等待导出不耽误已核仓位入库。币本位和 U 本位分别存证。每次只关闭自己临时开的标签，保留用户会话。
 3. 如果没有本轮实核，首次 `trading.personal` 的 params 带 `futures_check`。按页面真实返回使用 `VERIFICATION_REQUIRED`、`LOGIN_REQUIRED`、`IDENTITY_UNAVAILABLE`。仅在节点没有获准的桌面工具或无法连接时用 `BROWSER_UNAVAILABLE`。账户不符、表格不完整、入库未确认分别用 `ACCOUNT_MISMATCH`、`POSITIONS_INCOMPLETE`、`IMPORT_FAILED`。只记录核对问题，任何参数都不能确认仓位、代填成交或解除验证。已有当轮仓位从已核版本读取，不传成功标志。及时继续现货和合约分析，下轮再按本轮机会查。
+
+## 用户手动核对合约
+
+用户主动要求核对且确认在免费额度内时，使用[私库手动入口](https://github.com/york6668/binance-portfolio/actions/workflows/read-futures.yml)。仅仓库所有者手动启动。原定时任务只读已验收的主账户版本，不触发或重跑 Actions，不读密钥。私库两项只读密钥留在原凭据渠道。本机用 `btc-core portfolio-sync --recipient` 创建或读回本机公开接收地址，填入 `recipient`。接收私钥留在本机用户目录，禁止进仓库、Docker、云端或对话。
+
+1. 从 GitHub 核对原工作流路径 `.github/workflows/read-futures.yml`、私库、仓库所有者发起、事件 `workflow_dispatch`、`main`、已审查的提交、成功状态和运行次数。核对同一运行的唯一 `futures-运行编号-次数` 产物。只下载未过期的原 ZIP。期望摘要取自该产物在 GitHub 的独立记录。加密只能证明接收方和内容完整性，来源仍需核对。
+2. 在接收的 Mac 上运行 `btc-core portfolio-sync --artifact <原ZIP> --sha256 <GitHub产物摘要> --run-id <运行编号> --attempt <次数>`。本机检查原件、解密并核对途径，Docker 用原网页已绑定的主账户身份核对回执。没有对应主账户或身份不符就停在该步。服务中断时按原回执执行 `btc-core portfolio-sync --resume <回执摘要>`。不为重试入库重复查询币安。
+3. 用 `btc-core web-sync --status` 看两个产品各自的 `readonly_api` 和网页记录。接口主仓位、普通委托和条件委托分开，`target_count` 只计各自的 BTC 合约。近两周只查 BTCUSDT 和 BTCUSD_PERP 的普通委托及逐笔。达到返回上限时保留已读记录和缺口，不延长网页的全产品区间。未成交委托有保留期限，未返回不能证明从未挂过。币本位张数不与 U 本位数量相加。
+4. 本轮直接核到主账户持仓才可用 `MAIN_API_AS_OF`。接口与网页择有依据的最新时点。同一时点冲突、读取期间或之后出现新成交，先复核仓位。失败不能清零历史仓位。限流、权限或地区受限只记录实情，不改白名单、授权或访问地点。
 
 ## 独立对账及历史回补
 

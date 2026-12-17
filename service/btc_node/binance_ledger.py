@@ -1,4 +1,4 @@
-"""Main-account observations from the Binance website, independent of strategy runs."""
+"""Main-account web and approved read-only API observations independent of strategy runs."""
 from __future__ import annotations
 
 import copy
@@ -11,10 +11,11 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .codec import Conflict, fingerprint, millis, stamp, utc
+from .codec import Blobs, Conflict, fingerprint, millis, stamp, utc
 from .entities import Entities
 
 OWNER = 'trading/accounts/binance/web'
+MAIN_POSITION_SOURCES = frozenset({'BINANCE_WEB', 'BINANCE_API_READONLY'})
 ROUTES = {'flexible': '/zh-CN/my/wallet/account/earn', 'overview': '/zh-CN/my/wallet/account/overview',
           'history': '/zh-CN/my/orders/futures/positionhistory',
           'download': '/zh-CN/my/download-center'}
@@ -762,30 +763,41 @@ def apply(previous, receipt):
     return state
 
 
-def import_receipt(db, digest):
+def import_receipt(db, digest, *, portfolio=False):
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
-        raise ValueError('expected a local web receipt digest')
-    path = Path(db.settings.get('native_facts_dir', '/run/btc/facts')) / 'binance-web' / (digest + '.json')
-    data = path.read_bytes()
-    if fingerprint(data) != digest:
-        raise Conflict('Binance browser receipt changed')
-    receipt = json.loads(data)
+        raise ValueError('expected a local receipt digest')
+    root = Path(db.settings.get('native_facts_dir', '/run/btc/facts'))
     objects = Entities(db)
     prior = objects.get('FACT_PROJECTION', OWNER)
-    state = apply(prior['payload'] if prior else None, receipt)
+    previous = prior['payload'] if prior else None
+    if portfolio:
+        from . import binance_portfolio
+        receipt = json.loads(Blobs(root / 'binance-portfolio').get(digest))
+        state = binance_portfolio.apply(previous, receipt)
+        observed = utc(binance_portfolio.timestamp(receipt['body']['completed_ms']))
+        method, reason = 'binance-portfolio-api-v1', 'Reconcile manual main-account futures checks'
+    else:
+        data = (root / 'binance-web' / (digest + '.json')).read_bytes()
+        if fingerprint(data) != digest:
+            raise Conflict('Binance browser receipt changed')
+        receipt = json.loads(data)
+        state = apply(previous, receipt)
+        observed = max(utc(v['as_of']) for v in receipt['scopes'].values())
+        method, reason = 'binance-web-v1', 'Reconcile Binance main account browser evidence'
     if prior is None or state != prior['payload']:
         now = stamp()
         # This projection joins independent wallets and products. An older
         # observation for another scope does not move the aggregate backwards.
-        observed = max(utc(v['as_of']) for v in receipt['scopes'].values())
         if prior is not None:
             observed = max(observed, datetime.fromtimestamp(prior['observed_ms'] / 1000, timezone.utc))
         objects.put({'kind': 'FACT_PROJECTION', 'scope': 'PERSONAL', 'object_id': OWNER, 'payload': state,
                      'observed_at': stamp(observed), 'known_at': now,
-                     'method_version': 'binance-web-v1', 'source_ref': digest,
-                     'change_reason': 'Reconcile Binance main account browser evidence'},
+                     'method_version': method, 'source_ref': digest, 'change_reason': reason},
                     expected_version=prior['version'] if prior else 0, trusted_projection=True)
     record = objects.get('FACT_PROJECTION', OWNER)
+    if portfolio:
+        return {'version': record['version'], 'products': product_status(state, stamp()),
+                'short': personal_view(state)['short'], 'applied': state != previous}
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),
             'windows': state.get('windows', []), 'finance': finance_status(state),
@@ -810,6 +822,7 @@ def decision_overview(original):
 
 def personal_view(ledger):
     """Keep trade history private and out of routine prompts. Pin the source version separately."""
+    from . import binance_portfolio
     positions = ledger.get('positions', {})
     short = positions.get('rows', {}).get('BTCUSDT:SHORT')
     if short:
@@ -833,16 +846,20 @@ def personal_view(ledger):
             'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
                             for k, event in ledger.get('cash_events', {}).items()}}
     view.update({k: ledger[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows') if k in ledger})
+    binance_portfolio.reconcile(view, ledger, 'USD-M')
     if 'coin_futures' in ledger:
         coin = ledger['coin_futures']
         view['coin_futures'] = {'positions': coin.get('positions', {}), 'trade_windows': coin.get('windows', []),
                                 **{k: coin[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows') if k in coin}}
+        binance_portfolio.reconcile(view['coin_futures'], coin, 'COIN-M')
     return view
 
 
 def position_effect(policy):
     value = policy.get('position_confirmation') or {}
-    return policy.get('position_status'), value.get('quantity'), value.get('entry_price'), value.get('source')
+    source = value.get('source')
+    return (policy.get('position_status'), value.get('quantity'), value.get('entry_price'),
+            'MAIN' if source in MAIN_POSITION_SOURCES else source)
 
 
 def component_changes(overview, current, previous):
@@ -972,7 +989,13 @@ def futures_status(state, at=None):
 
 
 def product_status(state, at):
-    return {'USD-M': futures_status(state, at), 'COIN-M': futures_status(state.get('coin_futures', {}), at)}
+    from . import binance_portfolio
+    result = {}
+    for product, account in (('USD-M', state), ('COIN-M', state.get('coin_futures', {}))):
+        result[product] = futures_status(account, at)
+        if account.get('readonly_api'):
+            result[product]['readonly_api'] = binance_portfolio.summary(account['readonly_api'], product)
+    return result
 
 
 def sync_status(db):

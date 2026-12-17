@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import binance_ledger
+from .binance_ledger import MAIN_POSITION_SOURCES
 from .codec import Conflict, encode, fingerprint, millis
 from .entities import Entities
 
@@ -547,8 +548,8 @@ def position_evidence(web, opened_at, at):
     """The reconciled main-wallet snapshot and any gap-free extension have their own clock."""
     observation = web.get('short') or {}
     last = observation.get('last_verified') if observation.get('status') == 'UNKNOWN' else observation
-    historical = {'last_verified_position': last} if last and last.get('source') == 'BINANCE_WEB' else {}
-    if not observation or observation.get('source') != 'BINANCE_WEB' or not observation.get('as_of'):
+    historical = {'last_verified_position': last} if last and last.get('source') in MAIN_POSITION_SOURCES else {}
+    if observation.get('source') not in MAIN_POSITION_SOURCES or not observation.get('as_of'):
         return historical
     when = millis(observation['as_of'])
     if not opened_at or not at or not millis(opened_at) <= when <= millis(at):
@@ -560,6 +561,15 @@ def position_evidence(web, opened_at, at):
     row = positions.get('rows', {}).get('BTCUSDT:SHORT') or {}
     direct = (row.get('as_of') == observation['as_of'] if observation['status'] == 'PRESENT'
               else not row and complete == observation['as_of'])
+    if observation['source'] == 'BINANCE_API_READONLY':
+        if (not direct or not positions.get('complete') or positions.get('source') != observation['source']
+                or complete != observation['as_of'] or not positions.get('requested_at')
+                or millis(positions['requested_at']) < millis(opened_at)
+                or observation.get('quantity') != row.get('quantity', '0')
+                or observation.get('entry_price') != row.get('entry_price')):
+            return {**historical, 'coverage': 'INCOMPLETE'}
+        return {'status': observation['status'], 'as_of': observation['as_of'],
+                'position_observation': observation, 'coverage': 'MAIN_API_AS_OF'}
     continuous = bool(complete and any(millis(a) <= millis(complete) <= when <= millis(b)
                                        for a, b in web.get('trade_windows', ())))
     if not direct and not continuous:
@@ -580,10 +590,19 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None):
     for name, source in (('trades', 'trade_windows'), ('orders', 'order_windows'), ('history', 'cycle_windows')):
         intervals = web.get(source) or []
         result[name + '_through'] = intervals[-1][1] if intervals else None
-    if 'open_order_tab' in web:
+    if last.get('source'):
+        result['confirmed_source'] = last['source']
+    api = web.get('readonly_api')
+    if api and opened_at and at and millis(opened_at) <= millis(api['completed_at']) <= millis(at):
+        result['readonly_api'] = api
+    if 'open_order_tab' in web and last.get('source') != 'BINANCE_API_READONLY':
         result['open_order_tab'] = web['open_order_tab']
     if not observed:
-        if gap:
+        if (web.get('short') or {}).get('gap') in ('LATER_TRADE', 'POSITION_CONFLICT'):
+            result['gap'] = web['short']['gap']
+            if gap:
+                result['browser_gap'] = gap
+        elif gap:
             result['gap'] = gap
         elif (web.get('short') or {}).get('status') == 'UNKNOWN':
             result['gap'] = 'UNRESOLVED_FILLS'

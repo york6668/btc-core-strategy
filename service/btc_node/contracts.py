@@ -240,7 +240,7 @@ TRADING_FIELDS = {
                   'futures_check': {'type': 'string', 'enum': ['VERIFICATION_REQUIRED', 'LOGIN_REQUIRED',
                       'IDENTITY_UNAVAILABLE', 'ACCOUNT_MISMATCH', 'BROWSER_UNAVAILABLE', 'POSITIONS_INCOMPLETE',
                       'IMPORT_FAILED'], 'description': 'Only a failed main-account read before the first snapshot. '
-                          'Use personal_ready first. Successful positions come exclusively from web-sync.'},
+                          'Use personal_ready first. Positions come from verified web-sync or portfolio-sync receipts.'},
                   'performance': obj({'from_at': TIME, 'to_at': TIME, 'kind': {'type': 'string',
                       'enum': ['MONTHLY', 'TOPUP', 'HEDGE']}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
                       ['from_at']),
@@ -357,6 +357,7 @@ PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_r
                    for action, (fields, required) in TRADING_FIELDS.items()})
 PARAMETERS['trading.web_sync_status'] = obj({}, [])
 PARAMETERS['trading.import_web_accounts'] = obj({'receipt': TEXT}, ['receipt'])
+PARAMETERS['trading.import_portfolio_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 
 
 def validate_object_read(method, params):

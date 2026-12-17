@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Install immutable code releases and pin execution/recovery to one version.
 
-All mutable records belong to the configured node. This tool never modifies
-strategy state, facts, cursors, research, outboxes, credentials or schedules.
+Mutable data stays on the configured node. Installing code never updates
+business records. Explicit account imports use the original Docker writer.
 """
 from __future__ import annotations
 import argparse
@@ -464,6 +464,14 @@ def main():
     sub.add_parser('status')
     sub.add_parser('data', help='Read one service JSON request from stdin')
     sub.add_parser('mcp', help='Project data tools over stdio')
+    portfolio = sub.add_parser('portfolio-sync', help='Receive a manual encrypted Binance futures check on this Mac')
+    source = portfolio.add_mutually_exclusive_group(required=True)
+    source.add_argument('--recipient', action='store_true', help='create or reuse the Mac receiver and print its public address')
+    source.add_argument('--artifact', type=Path, help='original GitHub ZIP from the reviewed owner-run main workflow')
+    source.add_argument('--resume', help='resume a previously authenticated local receipt by digest')
+    portfolio.add_argument('--sha256', help='independent digest from the GitHub Actions artifact record')
+    portfolio.add_argument('--run-id', help='GitHub run ID of the successful manual check')
+    portfolio.add_argument('--attempt', help='GitHub run attempt for the artifact')
     web = sub.add_parser('web-sync', help='Capture a signed-in Binance browser observation on this node')
     web.add_argument('--trades', type=Path, help='original futures trade CSV or ZIP from the same browser account')
     web.add_argument('--positions', type=Path, help='matching Binance position history export')
@@ -478,6 +486,16 @@ def main():
     if args.command in {'data', 'mcp'}:
         data_service(config, args.command)
         return
+    if args.command == 'portfolio-sync':
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))
+        from portfolio_sync import sync
+        try:
+            print(sync(args, config, data_arguments(config, 'data') if not args.recipient else None))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(str(error) if isinstance(error, ValueError) else 'Check the local receiver, Node and Docker service.',
+                  file=sys.stderr)
+            return 1
+        return 0
     if args.command == 'web-sync':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))

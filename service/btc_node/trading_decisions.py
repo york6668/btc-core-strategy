@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .entities import Entities
-from .trading_accounts import STABLECOINS
+from .trading_accounts import MAIN_POSITION_SOURCES, STABLECOINS
 from .trading_policy import POSITION_SUBJECT
 
 
@@ -1934,7 +1934,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     can_cover = choice == 'REDUCE' and not confirmed_closed
     main_contract = (view.get('account'), view.get('wallet'), view.get('instrument')) == ('MAIN', 'USDⓈ-M', 'BTCUSDT')
     absent = view.get('status') == 'ABSENT' and (not original or main_contract)
-    observed = bool(confirmation and confirmation.get('source') == 'BINANCE_WEB' and view.get('status') in ('PRESENT', 'ABSENT'))
+    observed = bool(confirmation and main_contract and confirmation.get('source') in MAIN_POSITION_SOURCES
+                    and confirmation.get('status') == view.get('status') and view.get('status') in ('PRESENT', 'ABSENT'))
     feasible = {'KEEP', 'INCREASE'} if absent else SHORT_DIRECTIONS | {'EXIT'}
     if original and (choice == 'NO_POSITION' or absent and not observed):
         raise ValueError('compare opening and staying flat from direct, current main-wallet evidence')
