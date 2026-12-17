@@ -4,7 +4,7 @@ from decimal import Decimal
 import json
 
 from . import binance_prices, trading_decisions as dec
-from .codec import Conflict, millis, stamp
+from .codec import Conflict, millis, stamp, utc
 
 
 def book(content, receipt):
@@ -95,11 +95,16 @@ def sensitivities(rows, *, dispatch=False):
     return result
 
 
+def advice_deadline(result):
+    """The action expires at the first boundary, even if outcome tracking continues."""
+    return min(utc(result['unit_assessment']['protection']['until']), utc(result['valid_until']))
+
+
 def check_price(result, quote, at):
     """Reprice original exits at dispatch. Never mutate the signed advice or reuse a stale side."""
     unit = result['unit_assessment']
     prior = unit['decision_quote']
-    if (millis(at) >= min(millis(unit['protection']['until']), millis(result['valid_until']))
+    if (millis(at) >= millis(advice_deadline(result))
             or millis(quote['observed_at']) < millis(prior['observed_at'])
             or not millis(quote['received_at']) <= millis(at) <= millis(quote['observed_at']) + 60_000):
         raise Conflict('the contract evaluation window or dispatch quote expired; reassess before dispatch')
@@ -131,7 +136,7 @@ def check_price(result, quote, at):
 def dispatch_check(record):
     result = record['payload']['result']
     unit = result.get('unit_assessment') or {}
-    if 'research_price' in unit and millis() >= min(millis(unit['protection']['until']), millis(result['valid_until'])):
+    if 'research_price' in unit and millis() >= millis(advice_deadline(result)):
         raise Conflict('the original protection assessment expired before dispatch')
     if not unit.get('decision_quote'):
         return None

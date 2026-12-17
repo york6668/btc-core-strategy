@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities, key as entity_key
-from . import trading_accounts, trading_decisions, trading_policy, trading_portfolio, trading_report
+from . import trading_accounts, trading_decisions, trading_hedge, trading_policy, trading_portfolio, trading_report
 from .binance_costs import REALTIME_REWARD
 
 
@@ -693,6 +693,10 @@ def _main_hedge_line(payload, choice, transition):
                     zone = result.get('value_zone', {})
                     action += {'NOW': '，现价先回补部分', 'ON_SIGNAL': '，首次回补等下述信号',
                                'AT_ZONE': f"，首次回补看 {zone.get('lower')}–{zone.get('upper')} USDT"}[result['cover_timing']]
+            if refreshed:
+                end = trading_hedge.advice_deadline(result).astimezone(DAY)
+                when = end.strftime('%m/%d %H:%M:%S' if end.second or end.microsecond else '%m/%d %H:%M')
+                action += f'。本轮保护判断仅在 {when} JST 前有效'
             return prefix + action + '。' + price + _hedge_tradeoff(unit, status) + (transition + '。' if transition else '')
         protection = (payload['result'].get('unit_assessment') or {}).get('protection')
         confirmation = payload['policy'].get('position_confirmation') or {}
