@@ -154,6 +154,8 @@
 
 预览和终稿都给 `purpose,base_report_id,assessed_at,changes,decisions,reason,obligation_ids`。原样传回底稿身份，`assessed_at` 取本轮实际形成判断的时刻。重评合约或组合后更新时点。常规预览会把评估时间对齐至所用决定及其复评均已可知的最早时刻，已给出更晚的真实评估时间则保留。核对预览返回的 `assessed_at`，沿用原期限。`decisions` 引用冻结市场、已采纳组合 `PLAN` 和全部适用配置成员；服务另绑定已采纳的独立对冲建议。用常规 `trading.feedback` 的 `daily_due` 和实际交付义务选版：当日完整日报已核收且本次是盘中变化，`purpose=UPDATE` 传 `complete=false`，仅在实际要履行完整日报义务时给 `complete=true`。盘中稿同样审读全部成员与六模块。非日报另给真实 `event_ref`。预览返回实际将显示的 `body` 和 `public_copy_id`；审读通过后用相同参数和该 `public_copy_id` 提交 `trading.report`。公开稿或实收底稿有变化时，读回并在最新稿上重核。成稿的各子项如下。
 
+完整日报冻结时，服务会一并绑定同一底稿、同一决定版本、在对应配置项完整展示原句且尚未分配的变化。发送后仍须核收。若当日日报已实收但原配置事项仍显示待反馈，先用 `trading.assess_feedback` 按本轮实际判断评估，再读 `trading.feedback`。服务核验原回执和相应原句后才补记遗漏的关联。未核实的事项继续保留，不因这项核对重复发送。
+
 | 模块 | 子项与正文内容 |
 | --- | --- |
 | `market` | `BTC`、`SPX`、`NDX` 各自的方向、当前定价及结构变化。区分底层市场与目标 VOO、QQQ 产品的身份、价格和单位。 |

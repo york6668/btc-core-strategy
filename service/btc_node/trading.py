@@ -2220,6 +2220,8 @@ def feedback(db, run, release, action, params):
             context = delivery.context(db, destination=target, at=run['known_at'])
             if not context['daily_due']:
                 raise Conflict('the daily feedback has a confirmed receipt already')
+            obligations.update(item['obligation_id'] for item in delivery.daily_updates(
+                context['obligations'], target, refs, document, body))
             obligation = delivery.require_report(db, subject='daily-feedback', trigger_ref=context['day'],
                                                  reason=params['reason'], kind='DAILY', legacy_destination=target)
             obligations.add(obligation['obligation_id'])
@@ -2364,8 +2366,16 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
     refs = public_evidence(db, evidence, required=outcome != 'EVIDENCE_LIMITED')
     correction = None
     derived_reason = False
-    if outcome != 'EVIDENCE_LIMITED' and snapshot.get('market_binding'):
-        target = destination(db)
+    target = None
+    if snapshot.get('market_binding'):
+        try:
+            target = destination(db)
+        except Conflict:
+            if outcome != 'EVIDENCE_LIMITED':
+                raise
+        else:
+            delivery.reconcile_daily_updates(db, target, run['known_at'])
+    if outcome != 'EVIDENCE_LIMITED' and target:
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
         if unchanged_spot_risk is not None:
             if (not delivery.matches_spot_risk_review(unchanged_spot_risk, base, joint)

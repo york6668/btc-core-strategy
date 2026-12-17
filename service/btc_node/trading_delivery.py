@@ -1419,6 +1419,26 @@ def _check_decision_coverage(db, obligation, decisions, body, coverage, position
         raise Conflict('retired decision coverage needs the confirmed scope ending and its displayed explanation')
 
 
+def daily_updates(notices, destination, decisions, document, body):
+    """Include an unassigned allocation change only when this edition shows its exact decision and text."""
+    if (document.get('purpose') not in ('DAILY', 'UPDATE') or not document.get('base_report_id')
+            or 'allocation' not in document.get('modules', {})):
+        return
+    allocation = trading_report.displayed_modules(document)['allocation']
+    for item in notices:
+        change = item.get('change') or {}
+        decision = item.get('decision') or {}
+        subject = item['subject']
+        path = 'allocation.' + subject
+        if (item['kind'] == 'UPDATE' and item['status'] == 'OPEN' and item['report_id'] is None
+                and item.get('destination') == destination and decision.get('kind') == 'PLAN'
+                and decision in decisions and change.get('impact') in {'PLAN', 'RISK', 'VALUE'}
+                and change.get('base_report_id') == document['base_report_id'] and change.get('path') == path
+                and path not in document.get('pending_review', {}) and change.get('after')
+                and change['after'] in allocation.get(subject, '') and change['after'] in body):
+            yield item
+
+
 def prepare(db, *, destination, body, document, decisions, obligation_ids, reason, run_ref, complete,
             supersedes=None, support=None, legacy_coverage=None, decision_coverage=None, position_line=None,
             feedback_assessment=None):
@@ -1729,12 +1749,52 @@ def _finalize_feedback(db, value, receipt):
             _close_obligation(db, obligation, assistant['completed_at'], report_id)
 
 
-def _close_obligation(db, obligation, completed_at, report_id):
+def _close_obligation(db, obligation, completed_at, report_id, *, coverage=None):
     payload = obligation['payload']
     late = payload['due_at'] is not None and millis(completed_at) > millis(payload['due_at'])
     _put(db, obligation['object_id'], obligation,
          {**payload, 'report_id': report_id, 'status': 'DELIVERED', 'completed_at': completed_at,
-          'delivered_after_due': late}, 'Close feedback from actual displayed report', active=False)
+          'delivered_after_due': late, **({'display_coverage': coverage} if coverage else {})},
+         'Close feedback from actual displayed report', active=False)
+
+
+def reconcile_daily_updates(db, destination, at):
+    """Recover an omitted link from a confirmed daily. Never change the frozen report or its receipt."""
+    by_day = {}
+    for item in _records(db, destination):
+        if (item.get('obligation_id') and item['kind'] == 'UPDATE' and item.get('change')
+                and item['report_id'] is None and item.get('destination') == destination):
+            day = utc(item['created_at']).astimezone(DAY).date().isoformat()
+            by_day.setdefault(day, []).append(item)
+    for day, notices in by_day.items():
+        credit = db.metadata(_day_key(destination, day))
+        if not credit or credit.get('archived_confirmation') or not credit.get('receipt_ref'):
+            continue
+        report = _by_id(db, credit['report_id'], REPORT)['payload']
+        receipt = report.get('receipt') or {}
+        assistant = receipt.get('assistant') or {}
+        if (report['status'] != 'DELIVERED' or not report['complete'] or report['destination'] != destination
+                or not report.get('document') or report.get('superseded_by') or report['report_id'] != credit['report_id']
+                or not receipt.get('checked_at') or assistant.get('record_ref') != credit['receipt_ref']
+                or assistant.get('completed_at') != credit['completed_at']):
+            continue
+        try:
+            if utc(receipt['checked_at']) > utc(at) or _confirmed_display(db, report, receipt) == 'MISMATCH':
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue  # A gap in an older receipt leaves the obligation open.
+        body = _restore_links(assistant['body'])
+        for notice in daily_updates(notices, destination, report['decisions'], report['document'], body):
+            key = notice['obligation_id']
+            if (utc(notice['created_at']) > utc(report['created_at']) or key in report['obligation_ids']
+                    or not allocation_shown(report, notice['subject'])):
+                continue
+            _check_decision_coverage(db, notice, report['decisions'], body, None, document=report['document'])
+            row = _by_id(db, key, OBLIGATION)
+            if row['active'] and row['payload'] == notice:
+                _close_obligation(db, row, credit['completed_at'], credit['report_id'],
+                                  coverage={'source': 'CONFIRMED_DAILY', 'receipt_ref': credit['receipt_ref'],
+                                            'checked_at': receipt['checked_at']})
 
 
 def _verified_coverage(db, destination, original, obligation, proof):
