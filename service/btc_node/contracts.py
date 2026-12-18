@@ -269,7 +269,11 @@ TRADING_FIELDS = {
     'research_result': ({'object_id': TEXT, 'version': VERSION, 'digest': TEXT}, ['object_id','version','digest']),
     'evidence': ({'source': TEXT, 'url': TEXT, 'observed_at': TIME, 'retrieved_at': TIME, 'content': TEXT},
                  ['source', 'url', 'observed_at', 'retrieved_at', 'content']),
-    'market': ({'evidence': OBJECTS, 'result': MARKET_RESULT, 'expected_version': VERSION,
+    'market': ({'evidence': {**OBJECTS, 'description': 'After public research finishes, check trading.public '
+                    'review.valuation_research_to_compare before freezing. Compare the original conditions and '
+                    'cite the exact RESEARCH entity here and in each affected product valuation. On reuse, cite '
+                    'it here and explain why the judgement holds.'},
+                'result': MARKET_RESULT, 'expected_version': VERSION,
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'Submit public trading.review entries with a new result. '
                     'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '

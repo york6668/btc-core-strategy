@@ -198,9 +198,13 @@ def public_context(db, run):
         review['economic_scenarios_to_bind'] = True
     archive = trading_archive.context(db, scope='PUBLIC', at=run['known_at'])
     targets = archive.pop('review_targets', [])
+    research = research_records(db, 'PUBLIC')
     if current:
         valuations = current['payload']['result'].get('valuations', {})
         if not binding:
+            completed = valuation_research(research, current, run['known_at'])
+            if completed:
+                review['valuation_research_to_compare'] = completed
             try:
                 decisions.check_fund_periods(current['payload']['result'])
             except Conflict as issue:
@@ -250,7 +254,7 @@ def public_context(db, run):
             'limitations': market['limitations'], 'current_market': current,
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
             'review': review, 'review_targets': targets, 'theses': trading_theses.context(db, current, as_of), 'archive': archive,
-            'research': research_records(db, 'PUBLIC'), 'pending_forecasts': trading_forecasts.pending(db, as_of if binding else run['known_at']),
+            'research': research, 'pending_forecasts': trading_forecasts.pending(db, as_of if binding else run['known_at']),
             'event_forecasts': snapshot.get('event_forecasts', {})}
 
 
@@ -357,6 +361,10 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         raise Conflict('only the independent public market assessment may adopt or review a cycle thesis')
     if forecast_comparisons is not None and not independent:
         raise Conflict('event comparisons belong to the independent public decision')
+    if independent:
+        # A result can arrive after the author's first trading.public read. Check before writing even one review.
+        completed = valuation_research(research_records(db, 'PUBLIC'), current, run['known_at'], result)
+        require_valuation_research(completed, result, refs)
     reviewed = []
     if condition_reviews is not None:
         if not independent or result is None:
@@ -1064,8 +1072,53 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
 
 def research_records(db, scope):
     owners = Entities(db)
-    return [owners.get('RESEARCH', row['object_id']) for row in owners.list(
-        scope=scope, kind='RESEARCH', active=True)['objects'] if row['object_id'].startswith('trading/')]
+    records, cursor = [], None
+    while True:
+        page = owners.list(scope=scope, kind='RESEARCH', active=True, after=cursor)
+        records.extend(owners.get('RESEARCH', row['object_id']) for row in page['objects']
+                       if row['object_id'].startswith('trading/'))
+        cursor = page['next']
+        if not cursor:
+            return records
+
+
+def valuation_research(records, current, at, result=None):
+    """Match newly received public findings to the product actually valued, including its original conditions."""
+    previous = current['payload']['result'].get('valuations', {}) if current else {}
+    proposed = previous if result is None else result.get('valuations') or {}
+    if not isinstance(proposed, dict):
+        raise ValueError('supply product valuations by name')
+    since, cutoff = current['recorded_ms'] if current else -1, millis(at)
+    comparisons = []
+    for row in records:
+        payload = row['payload']
+        if (row['scope'] != 'PUBLIC' or not row['object_id'].startswith('trading/research/')
+                or not payload.get('result') or not since < row['recorded_ms'] <= cutoff or row['known_ms'] > cutoff):
+            continue
+        subject = payload['subject']
+        prior = [v for name, v in previous.items() if subject in v.get('assets', [name])]
+        affected = [name for name, v in proposed.items()
+                    if isinstance(v, dict) and isinstance(v.get('assets', [name]), list)
+                    and subject in v.get('assets', [name])]
+        if prior or affected:
+            comparisons.append({'subject': subject, 'evidence': {'type': 'ENTITY', **reference(row)},
+                                'condition_ids': sorted({k for v in prior for k in v.get('condition_ids', [])}),
+                                'valuations': affected, 'conclusion': payload['result']['conclusion']})
+    return comparisons
+
+
+def require_valuation_research(completed, result, refs):
+    missing = []
+    for item in completed:
+        ref = item['evidence']
+        if ref not in refs or (result is not None and any(
+                ref not in (result['valuations'][name].get('evidence') or []) for name in item['valuations'])):
+            missing.append(f"{item['subject']} v{ref['version']}")
+    if missing:
+        raise Conflict('before freezing, compare completed public research for ' + ', '.join(missing)
+                       + ' with the original conditions. Read trading.public and trading.research_result, '
+                       'cite the exact RESEARCH entity in evidence and each affected valuation, and review '
+                       'changed judgements with condition_reviews. For reuse explain why the result still holds.')
 
 
 def research(db, run, *, scope, subject, question, evidence, expected_version, outcome=None):
