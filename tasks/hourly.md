@@ -6,7 +6,9 @@
 
 ## 公开冻结后核对主账户
 
-先调原生入口 `trading.personal_ready`。首次绑定前由宿主用 Mac 独立只读程序按需核主账户合约、机器人钱包和到期的现货费率，写回 Docker。本轮重复进入复用回执。分别核 `futures_refresh.next`、`trading_bots_refresh.next`、`spot_fees_refresh.next`。以回读结果确定是否补查网页。`local_check` 仅说明本机读取结果。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
+先调原生入口 `trading.personal_ready`。首次绑定前由宿主用 Mac 独立只读程序按需核主账户合约、机器人钱包和到期的现货费率，写回 Docker。主账户现货回执也在此时核对，同轮重复进入和绑定时复用。分别核 `futures_refresh.next`、`trading_bots_refresh.next`、`spot_fees_refresh.next`、`spot_totals_refresh.next`。以回读结果确定是否补查网页。`local_check` 仅说明本机读取结果。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
+
+若 `spot_totals_refresh.next=CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[底层持仓合计](../skill/btc-core-strategy/references/binance-web.md#底层持仓合计)补查主账户完整总览。与机器人需要的总览合并一次。同步后重读 `trading.personal_ready`。补查失败按实际情况带 `overview_check` 继续本轮。用已核分项说明最低敞口和待核范围，别把上次总量当现量或把理财再加一次。
 
 按 `trading_bots_refresh.observations` 的来源、数量和时点逐项采用。只有 `MACOS_KEYCHAIN` 算本机直查。`web_fallback` 列明已有网页补查及原因。若机器人钱包为 `CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[机器人钱包核对](../skill/btc-core-strategy/references/binance-web.md#机器人钱包核对)用已登录主账户补缺，重读上述入口。逐项用已核数量及时间，持仓有变时核对机器人成交。缺项保留上次实核及本轮缺口，不把未知当成零。持仓已核不代表历史成本完整。机器人资金不进可用现金池，钱包分项和账户总量只计一次。若为 `PINNED`，本轮按已绑定版本，晚到资料留给下轮。
 

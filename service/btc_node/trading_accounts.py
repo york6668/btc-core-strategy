@@ -23,6 +23,7 @@ WEB_GAPS = {
     'POSITIONS_INCOMPLETE': '网页未能完整读取合约仓位',
     'IMPORT_FAILED': '本机未确认收到新仓位',
 }
+OVERVIEW_GAPS = (set(WEB_GAPS) - {'POSITIONS_INCOMPLETE'}) | {'OVERVIEW_INCOMPLETE'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
@@ -252,13 +253,19 @@ def trading_bots_holdings(web, spot, check, previous=None):
     return result
 
 
-def import_snapshot(db, run, material):
-    from .trading import material_key, reference
-    if material.get('account_snapshot'):
-        return material['account_snapshot']
+def _account_sources(db, run, material, *, preview=False):
+    """Read the same original main-spot evidence at preview and at binding."""
     bridge = Path(db.settings.get('native_facts_dir', '/run/btc/facts'))
     path = bridge / 'accounts' / (fingerprint(run['ref'].encode()) + '.json')
-    receipt = json.loads(path.read_bytes())
+    if preview:
+        try:
+            receipt = json.loads(path.with_suffix('.spot').read_bytes())
+        except FileNotFoundError:
+            if not path.exists():
+                return None
+            receipt = json.loads(path.read_bytes())
+    else:
+        receipt = json.loads(path.read_bytes())
     if (receipt['run'] != run['ref'] or receipt['release'] != run['method_version']
             or receipt['scopes'].keys() not in (READS.keys(), LEGACY_SCOPES)):
         raise Conflict('account receipt does not match this original run and its scopes')
@@ -279,7 +286,55 @@ def import_snapshot(db, run, material):
             scopes[name] = {**item, 'last_success': last}
         else:
             raise ValueError('invalid scope receipt')
+    return receipt, previous, scopes
+
+
+def _spot_changes(overview, spot, previous):
+    prior = (previous or {}).get('payload', {}).get('scopes', {}).get('main_spot', {})
+    return binance_ledger.component_changes(overview, spot, prior)
+
+
+def spot_totals_refresh(db, run, material, web, bots):
+    """Only a newer aggregate can settle a changed component of an older total."""
+    sources = _account_sources(db, run, material, preview=True)
+    if not sources:
+        return {'next': 'READ_MAIN_SPOT', 'gaps': {}}
+    _, previous, scopes = sources
+    spot = scopes['main_spot']
+    overview = web.get('overview', {})
+    spot['quantity_changes'] = _spot_changes(overview, spot, previous)
+    current = spot if spot.get('view') else spot.get('last_success') or {}
+    gaps = {}
+    # Directly covered bot and spot components already have their own reconciliation.
+    tracked = bots.get('observations', {}).keys() | bots.get('gaps', {}).keys()
+    for asset, row in overview.get('assets', {}).items():
+        if asset in tracked:
+            continue
+        holding = binance_ledger.portfolio_holding(asset, row, current)
+        if holding['quantity_changed_since_valuation']:
+            gaps[asset] = {'reason': 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
+                           'total_as_of': row['as_of'],
+                           'changed_as_of': (holding.get('component_change') or current)['as_of']}
+    if spot['status'] != 'CURRENT' and not (overview.get('complete') and overview.get('unfiltered')
+                                            and millis(overview['as_of']) >= millis(spot['as_of'])):
+        # A total can be recovered from the web. It cannot establish spendable spot cash.
+        return {'next': 'CHECK_MAIN_WEB', 'gaps': gaps, 'reason': 'MAIN_SPOT_UNAVAILABLE',
+                'main_spot': spot['status'], 'as_of': spot['as_of']}
+    return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY', 'gaps': gaps,
+            'main_spot': spot['status'], 'as_of': spot['as_of']}
+
+
+def import_snapshot(db, run, material):
+    from .trading import material_key, reference
+    if material.get('account_snapshot'):
+        return material['account_snapshot']
+    receipt, previous, scopes = _account_sources(db, run, material)
+    objects = Entities(db)
     payload = {'connector': 'Binance Account', 'position_owner': 'MAIN', 'scopes': scopes}
+    if 'overview_check' in receipt:
+        if receipt['overview_check'] not in OVERVIEW_GAPS:
+            raise ValueError('invalid outcome of main account overview check')
+        payload['overview_check'] = receipt['overview_check']
     if 'local_check' in receipt:
         if not valid_local_check(receipt['local_check']):
             raise ValueError('invalid outcome of local futures check')
@@ -290,8 +345,8 @@ def import_snapshot(db, run, material):
         payload['futures_check'] = receipt['futures_check']
     web = objects.get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
     if web:
-        scopes['main_spot']['quantity_changes'] = binance_ledger.component_changes(
-            web['payload'].get('overview', {}), scopes['main_spot'], prior.get('main_spot', {}))
+        scopes['main_spot']['quantity_changes'] = _spot_changes(
+            web['payload'].get('overview', {}), scopes['main_spot'], previous)
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
         payload['trading_bots_refresh'] = trading_bots_refresh(web['payload'], material, run['known_at'])

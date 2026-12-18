@@ -195,16 +195,22 @@ def request(config, run_id, arguments, stdin):
         needs_local = ('CHECK_MAIN_WEB' in (check.get('next'), bots.get('next'))
                        or bool(bots.get('web_fallback')) or bool(due))
         if (not refresh or not config.get('binance_account') or not binding.get('ok')
-                or result.get('account_snapshot') or not needs_local):
+                or result.get('account_snapshot')):
             return binding
-        sys.path.insert(0, str(release / 'service'))
-        sys.path.insert(0, str(release / 'scripts'))
-        from local_futures import refresh as read_main
-        status = read_main(config, arguments, run_id, fee_pairs=due or ())
-        if status in ('IMPORTED', 'IMPORT_UNCONFIRMED'):
+        status = None
+        if needs_local:
+            sys.path.insert(0, str(release / 'service'))
+            sys.path.insert(0, str(release / 'scripts'))
+            from local_futures import refresh as read_main
+            status = read_main(config, arguments, run_id, fee_pairs=due or ())
+        preview = (result.get('spot_totals_refresh') or {}).get('next') == 'READ_MAIN_SPOT'
+        if preview:
+            from binance_accounts import capture
+            capture(config, run, Path(config['docker_service']['fact_bridge_dir']), preview=True, local_check=status)
+        if preview or status in ('IMPORTED', 'IMPORT_UNCONFIRMED'):
             # Only the service readback can establish an actionable position.
             binding = call('trading.personal_ready', {})
-        if binding.get('ok') and not binding['result'].get('account_snapshot'):
+        if status and binding.get('ok') and not binding['result'].get('account_snapshot'):
             for scope in ('futures_refresh', 'trading_bots_refresh', 'spot_fees_refresh'):
                 if scope in binding['result']:
                     binding['result'][scope]['local_check'] = status
@@ -256,9 +262,12 @@ def request(config, run_id, arguments, stdin):
             if config.get('binance_account') and not binding['result'].get('account_snapshot') and capture_account:
                 from binance_accounts import capture
                 check = binding['result']['futures_refresh']
+                totals = binding['result'].get('spot_totals_refresh', {})
                 capture(config, run, Path(config['docker_service']['fact_bridge_dir']),
                         binding['result'].get('valuation_products', {}),
                         local_check=check.get('local_check'),
+                        overview_check=(params.get('overview_check') if ordinary_personal and
+                                        totals.get('next') == 'CHECK_MAIN_WEB' else None),
                         futures_check=params.get('futures_check') if ordinary_personal and check['next'] != 'READY' else None)
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
                 if not imported['ok']:

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 # Share the scope definitions and response decoding with the installed service.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'service'))
-from btc_node.trading_accounts import READS, WEB_GAPS, read_scope
+from btc_node.trading_accounts import OVERVIEW_GAPS, READS, WEB_GAPS, read_scope
 
 
 def now():
@@ -117,36 +117,50 @@ def collect(binary, project):
     return result
 
 
-def capture(config, run, bridge, products=None, *, futures_check=None, local_check=None):
+def capture(config, run, bridge, products=None, *, futures_check=None, local_check=None,
+            preview=False, overview_check=None):
     if futures_check is not None and (not isinstance(futures_check, str) or futures_check not in WEB_GAPS):
         raise ValueError('futures_check accepts a browser read problem only, never an account value')
+    if overview_check is not None and (not isinstance(overview_check, str) or overview_check not in OVERVIEW_GAPS):
+        raise ValueError('overview_check accepts a browser read problem only, never an account value')
     key = hashlib.sha256(run['run_id'].encode()).hexdigest()
     directory = bridge / 'accounts'
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / (key + '.json')
+    pending = path.with_suffix('.spot')
     # Re-entry after a lost client response always imports the same receipt.
     with (directory / '.capture.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists():
+        if path.exists() or (preview and pending.exists()):
             return
-        scopes = collect(config['binance_account']['codex_cli'], config['project_dir'])
-        from btc_node import binance_prices
-        from btc_node.trading_accounts import SPOT_EARN_ASSETS
-        symbols = dict(products or {})
-        for name in scopes['main_spot'].get('view', {}).get('balances', {}):
-            symbols.setdefault(SPOT_EARN_ASSETS.get(name,name),'SPOT')
-        prices = binance_prices.marks(symbols)
+        if pending.exists():
+            receipt = json.loads(pending.read_bytes())
+            if receipt['run'] != run['run_id'] or receipt['release'] != run['commit']:
+                raise ValueError('spot preview belongs to a different run or release')
+        else:
+            scopes = collect(config['binance_account']['codex_cli'], config['project_dir'])
+            receipt = {'run': run['run_id'], 'release': run['commit'], 'scopes': scopes}
+        if local_check is not None:
+            receipt['local_check'] = local_check
+        if not preview:
+            from btc_node import binance_prices
+            from btc_node.trading_accounts import SPOT_EARN_ASSETS
+            symbols = dict(products or {})
+            for name in receipt['scopes']['main_spot'].get('view', {}).get('balances', {}):
+                symbols.setdefault(SPOT_EARN_ASSETS.get(name, name), 'SPOT')
+            receipt['valuation_marks'] = binance_prices.marks(symbols)
+            if futures_check is not None:
+                receipt['futures_check'] = futures_check
+            if overview_check is not None:
+                receipt['overview_check'] = overview_check
         with tempfile.NamedTemporaryFile(dir=directory, mode='w', delete=False) as stream:
             temporary = Path(stream.name)
             try:
-                receipt = {'run': run['run_id'], 'release': run['commit'], 'scopes': scopes, 'valuation_marks': prices}
-                if futures_check is not None:
-                    receipt['futures_check'] = futures_check
-                if local_check is not None:
-                    receipt['local_check'] = local_check
                 json.dump(receipt, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-                os.replace(temporary, path)
+                os.replace(temporary, pending if preview else path)
+                if not preview:
+                    pending.unlink(missing_ok=True)
             finally:
                 temporary.unlink(missing_ok=True)

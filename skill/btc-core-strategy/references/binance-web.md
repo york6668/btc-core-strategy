@@ -8,6 +8,13 @@
 
 回读本机 Docker 的版本和 `short`。只在同次 U 本位仓位完整且无后续冲突时，按 `as_of` 报 BTCUSDT 空单状态及实际数量。两类合约的 `positions`、`open`、`conditional` 分别核对，`count` 为各范围全部合约，`target_count` 只含所列 BTC 合约。两段七天 `history` 只覆盖对应 BTC 合约。单项失败保留具体缺口。入库响应不明时按提示用 `btc-core portfolio-sync --resume <原回执摘要>` 接续。接续只确认原时点，不能当成再次查询。需要补核时使用下文网页入口，保留密钥路径的具体问题。
 
+## 底层持仓合计
+
+公开判断冻结后，`trading.personal_ready` 先核对主账户现货和 LD 理财分项。部分产品没有包含在 LD 余额中。按 `spot_totals_refresh` 判断哪些旧总量已被新的分项变化推翻。账本保留总量观察时间和变动时间。每次绑定沿用同轮原件，不因补核重复请求现货。
+
+1. 仅在 `CHECK_MAIN_WEB` 时补总览。按下文 `binanceWebAccess(dashboard)` 核已登录主账户。用 `binanceOverview(wallet)` 读取[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)全部资产及钱包明细，确认小额资产未隐藏。若本轮也需机器人钱包核对，复用同一份总览。经原 `btc-core web-sync` 与 `binanceSave(receiver, dashboard, access.identity, {overview})` 送入 Docker。重读上述入口，以各资产实际观察时间核对 `gaps`。
+2. 未能补齐时，首次 `trading.personal` 按真实原因带 `overview_check`。可用 `VERIFICATION_REQUIRED`、`LOGIN_REQUIRED`、`IDENTITY_UNAVAILABLE`、`ACCOUNT_MISMATCH`、`BROWSER_UNAVAILABLE`、`OVERVIEW_INCOMPLETE` 或 `IMPORT_FAILED`。需要本人验证时停止网页操作，保留已核分项及上次总量各自的时间，继续本轮。总览恢复不能替代现货可用额、实际赎回限制或成交成本核验。`PINNED` 后不改绑。只关闭自己打开的标签。
+
 ## 机器人钱包核对
 
 公开判断冻结后，`trading.personal_ready` 分开核对合约、机器人钱包与到期的个人现货费率。独立程序用同一主账户只读密钥查[钱包明细](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/asset#query-user-wallet-balance-user_data)，请求 `needBalanceDetail=true`，只保留 Trading Bots。逐项核科技组的自由量、锁定量、受限项、账户身份及时间。和当前现货分项按底层资产合并一次，机器人资金不进入可用现金池。钱包 BTC 折算总额无法换算出单项数量。主账户现货、合约回执和机器人历史成交各有自己的覆盖范围。

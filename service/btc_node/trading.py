@@ -1486,11 +1486,18 @@ def invoke(db, method, params):
             account = trading_accounts.snapshot(db, ref)
             bots = {**account.get('trading_bots_refresh', {}), 'next': 'PINNED'}
             fees = {'next': 'PINNED', 'pairs': []}
+            positions = account.get('cost_account', {}).get('positions', {})
+            totals = {'next': 'PINNED', 'gaps': {
+                a: {'reason': p['gap'], 'total_as_of': p['quantity_as_of']}
+                for a, p in positions.items() if p.get('gap') == 'WALLET_CHANGE_REQUIRES_RECONCILIATION'}}
+            if account.get('overview_check'):
+                totals['browser_gap'] = account['overview_check']
             valuation_products = {}
         else:
             web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
             account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
             bots = trading_accounts.trading_bots_refresh(web['payload'] if web else {}, initial, run['known_at'])
+            totals = trading_accounts.spot_totals_refresh(db, run, initial, account.get('web', {}), bots)
             valuation_products = products(web['payload']) if web else {}
             scope = run_policies(db, run, release)[0] if valuation_products else {}
             fees = trading_accounts.spot_fees_refresh(account.get('web', {}), scope, valuation_products,
@@ -1498,7 +1505,7 @@ def invoke(db, method, params):
         refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
                                                    run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
                                                    local_check=account.get('local_check'))
-        return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh,
+        return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh, 'spot_totals_refresh': totals,
                 'trading_bots_refresh': bots, 'spot_fees_refresh': fees, 'valuation_products': valuation_products}
     if action == 'import_accounts':
         frozen_market(db, run)
