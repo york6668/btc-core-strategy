@@ -103,6 +103,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
                     {'digest': market_digest, 'observed_at': market['cutoff'], 'known_at': run['known_at'],
                      'provider': 'ANONYMOUS_MARKET_COLLECTION'}, write=True)
     value = {'release': run['method_version'], 'market': market_digest,
+             'btc_usd_day_lows': trading_decisions.btc_usd_day_lows(market),
              'public_known_at': run['known_at'], 'public_cutoff': market['cutoff']}
     from .reader_store import observations
     from v4.collector import capture
@@ -174,10 +175,15 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
     return {'prepared': True, **value}
 
 
+def _btc_days(db, snapshot, packet=None):
+    return snapshot.get('btc_usd_day_lows') or trading_decisions.btc_usd_day_lows(packet or db.value(snapshot['market']))
+
+
 def public_context(db, run):
     from . import trading_decisions as decisions
     snapshot = material(db, run)
     market = db.value(snapshot['market'])
+    days = _btc_days(db, snapshot, market)
     binding = snapshot.get('market_binding')
     as_of = snapshot.get('thesis_recap_at') or snapshot['public_known_at']
     if binding:
@@ -189,6 +195,9 @@ def public_context(db, run):
     if review and not current['payload']['result'].get('findings'):
         review['investment_findings_to_adopt'] = True
     elif review and not binding:
+        stale = decisions.btc_low_review(current['payload']['result'], days)
+        if stale:
+            review['btc_usd_lows_to_reassess'] = stale
         affected = decisions.monitoring_details(current['payload']['result'])
         if affected:
             review['investment_findings_to_reassess'] = affected
@@ -247,6 +256,7 @@ def public_context(db, run):
                             'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm']}
         targets.extend({'subject': current['payload']['subject'], **condition} for condition in review['conditions'])
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'],
+            'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
             'holding_inputs': snapshot.get('holding_inputs', {}),
@@ -362,6 +372,14 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if forecast_comparisons is not None and not independent:
         raise Conflict('event comparisons belong to the independent public decision')
     if independent:
+        proposed = result if result is not None else (current['payload']['result'] if current else None)
+        if isinstance(proposed, dict):
+            days = _btc_days(db, snapshot)
+            stale = decisions.btc_low_review(proposed, days)
+            if stale:
+                raise Conflict('Recheck the BTC USD spot low in ' + ', '.join(stale)
+                               + '. Use the latest complete UTC day from trading.public.btc_usd_day_lows '
+                               + 'or identify the older support by date. Latest: ' + str(days['latest']))
         # A result can arrive after the author's first trading.public read. Check before writing even one review.
         completed = valuation_research(research_records(db, 'PUBLIC'), current, run['known_at'], result)
         require_valuation_research(completed, result, refs)
@@ -715,6 +733,19 @@ def personal_context(db, run, release):
                                                  for c in state['conditions']]}
 
 
+def _monthly_btc_low_review(db, run, policy, result):
+    if policy['kind'] != 'MONTHLY' or 'BTC' not in policy['inputs']['weights']:
+        return None
+    # An existing monthly reason can already include the previously adopted risk sentence.
+    claims = [result.get(k) for k in ('risk', 'reason')]
+    if not any(isinstance(s, str) and ('完整' in s or '已闭合' in s) for s in claims):
+        return None
+    days = _btc_days(db, material(db, run))
+    if any(trading_decisions.stale_btc_low(text, days) for text in claims):
+        return days
+    return None
+
+
 def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=None, frozen_display=False):
     from . import trading_decisions as decisions
     if (record and not frozen_display and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
@@ -739,6 +770,10 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if record and policy['kind'] == 'MONTHLY' and not frozen_display:
         target = decisions.planned_date(policy, run['known_at'], record)
         result = record['payload']['result']
+        stale = _monthly_btc_low_review(db, run, policy, result)
+        if stale:
+            return {'status': 'NEEDS_REVIEW', 'conditions': decisions.decision_state(db, record, at=run['known_at'])['conditions'],
+                    'btc_usd_lows_to_reassess': stale}
         just_settled = result.get('settled_deferral') and record['source_ref'] == run['ref']
         if result.get('planned_date') != target and not just_settled:
             return {'status': 'NEEDS_REVIEW', 'conditions': [], 'planned_date': target}
@@ -907,6 +942,10 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
     opening_price = policy.get('entry_reference')
     if entry_reference != (opening_price['revision'] if opening_price else None):
         raise Conflict('bind the confirmed contract reference independently of account activity')
+    stale = _monthly_btc_low_review(db, run, policy, result)
+    if stale:
+        raise Conflict('Recheck the BTC USD spot low in the monthly risk. Date the older support separately '
+                       'from the latest complete UTC day: ' + str(stale['latest']))
     refs = public_evidence(db, evidence, required=policy['kind'] == 'MONTHLY' or result.get('decision') != 'UNRESOLVED')
     record = decisions.adopt_personal(db, subject=subject, expected_version=expected_version,
                                       market=reference(market), policy=policy, result=result,

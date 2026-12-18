@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from calendar import monthrange
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -597,6 +597,80 @@ _QUALIFIED_FLOW = re.compile(
     r'尚待|不能|撤回|更正|不再|一旦|前提|条件|有望|明日|下周|否定|并无|缺乏|仍待|有待|不成立|反转|结束|'
     r'概率|预期|可能性|尚无|假如|有赖|取决于|不等于|期待|一只|疑问')
 _FLOW_DATE = re.compile(r'\d+(?:/|月|-)\d+')
+
+
+def btc_usd_day_lows(packet):
+    """The admitted packet already verifies the instrument, hourly grid and non-duplicate UTC rows."""
+    cutoff = utc(packet['cutoff']).date()
+    days = {}
+    for name, age in (('latest', 1), ('previous', 2)):
+        day = (cutoff - timedelta(days=age)).isoformat()
+        levels = {}
+        for venue in ('coinbase', 'kraken'):
+            rows = packet['datasets'][venue + '_spot_1h']['rows']
+            lows = [Decimal(str(r['low'])) for r in rows if r['time'][:10] == day]
+            if len(lows) == 24:
+                levels[venue] = str(min(lows))
+        days[name] = {'utc_date': day, 'usd': levels}
+    return days
+
+
+_DAY_TERM = r'(?:完整|已闭合)(?:UTC)?日(?:线)?'
+_RECENT_DAY = r'最新|最近|前一|上一个?|上个'
+_LOW_THEN_PRICE = re.compile(_DAY_TERM + r'的?低(?:位|点)?(?:仍|分别|各自)?(?:为|在|是)?约?$')
+_PRICE_THEN_LOW = re.compile(r'^的?(?:' + _RECENT_DAY + r')?' + _DAY_TERM + r'的?低')
+
+
+def stale_btc_low(text, days):
+    """Only flag the preceding session's low attributed to the current USD spot day."""
+    current, prior = days['latest']['usd'], days['previous']['usd']
+    if len(current) != 2 or not prior or not isinstance(text, str):
+        return False
+    for part in re.split(r'[，。；;！？\n]', ''.join(text.split())):
+        if re.search(r'旧|此前|前日|再前|历史|阶段|回顾|曾经|当时|误写|有误|并非|不再是', part):
+            continue
+        for price in _PRICE_GROUP.finditer(part):
+            if price[2].upper() not in ('USD', '美元'):
+                continue
+            left, right = part[:price.start()], part[price.end():]
+            if _product(left, 'BTC') != 'BTC' or re.search(r'合约|永续|期货|USDT|USDC|Bitstamp', left, re.I):
+                continue
+            if not (_LOW_THEN_PRICE.search(left) or _PRICE_THEN_LOW.match(right)
+                    or (re.search(_DAY_TERM + r'约?$', left) and re.match(r'的?低', right))):
+                continue
+            if not re.search(_RECENT_DAY, part) and (
+                    _FLOW_DATE.search(left) or not re.search(r'失守|跌破|收破|跌穿|下破', part)):
+                continue
+            for n in _MARKET_NUMBER.findall(price[1]):
+                level = Decimal(n.replace(',', ''))
+                # A rounded reference shared by the two sessions cannot establish a conflict.
+                try:
+                    precision = level.normalize()
+                    if (any(Decimal(v).quantize(precision) == level for v in prior.values())
+                            and not any(Decimal(v).quantize(precision) == level for v in current.values())):
+                        return True
+                except InvalidOperation:
+                    continue
+    return False
+
+
+def btc_low_review(result, days):
+    findings = result.get('findings') or {}
+    assessments = result.get('assessments') or {}
+    if not isinstance(findings, dict) or not isinstance(assessments, dict):
+        return []  # The normal market schema check reports malformed proposals.
+    passages = {'assessments.BTC_NEXT_WINDOW': assessments.get('BTC_NEXT_WINDOW')}
+    markets, risks = findings.get('markets'), findings.get('risks')
+    if isinstance(markets, dict) and isinstance(markets.get('BTC'), dict):
+        for field in ('conclusion', 'reason'):
+            passages['findings.markets.BTC.' + field] = markets['BTC'].get(field)
+    if isinstance(risks, list) and all(isinstance(r, dict) for r in risks):
+        selected = reader_risks(risks)
+        for index, risk in enumerate(risks):
+            if risk.get('source') == 'assessment/BTC' and risk in selected:
+                for field in ('condition', 'consequence'):
+                    passages[f'findings.risks[{index}].{field}'] = risk.get(field)
+    return [path for path, text in passages.items() if stale_btc_low(text, days)]
 
 
 def check_fund_periods(result):
