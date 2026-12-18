@@ -355,7 +355,10 @@ TRADING_FIELDS = {
                 'valid_until': TIME, 'decisions': OBJECTS, 'reason': {'type': 'string', 'minLength': 1, 'description': 'For a correction of a delivered report, '
                     'this reader-facing explanation appears first. Identify the former error and current arrangement.'},
                 'obligation_ids': STRINGS,
-                'supersedes': OBJECT, 'legacy_coverage': OBJECT, 'decision_coverage': OBJECT},
+                'supersedes': OBJECT, 'legacy_coverage': OBJECT,
+                'decision_coverage': {**OBJECT, 'description': 'Key by original obligation ID. For a successor '
+                    'hedge use {excerpt: position_line} from this exact trading.preview_report response, '
+                    'including the explanation even when the lead and allocation split the text.'}},
                ['purpose', 'base_report_id', 'assessed_at', 'changes', 'decisions', 'reason']),
     'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT},
                        ['report_id', 'anchor_ref', 'expected_destination']),

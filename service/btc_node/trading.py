@@ -1554,9 +1554,10 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                         compared += ('cover_timing', 'value_zone')
                         old_unit = prior['payload']['result'].get('unit_assessment') or {}
                         new_unit = record['payload']['result'].get('unit_assessment') or {}
-                        position_changed |= (bool(old_unit.get('quote_gap')) != bool(new_unit.get('quote_gap'))
-                                             or sensitivities(old_unit.get('scenarios', [])) !=
-                                             sensitivities(new_unit.get('scenarios', [])))
+                        position_changed |= (
+                            bool(old_unit.get('quote_gap')) != bool(new_unit.get('quote_gap'))
+                            or sensitivities(old_unit.get('scenarios', []), policy=prior['payload']['policy'])
+                            != sensitivities(new_unit.get('scenarios', []), policy=record['payload']['policy']))
                     if record['payload']['policy']['kind'] == 'TOPUP':
                         compared = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
                     if not position_changed and all(before.get(k) == after.get(k) for k in compared):
@@ -2268,6 +2269,7 @@ def feedback(db, run, release, action, params):
                                             if entry['event_ref'] == support['event_ref'])}
             return {'body': body, 'assessed_at': document['assessed_at'],
                     'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],
+                    **({'position_line': position_line} if position_line else {}),
                     **trading_public_report.shared_sentence_context(trading_report.displayed_modules(document))}
         if purpose == 'DAILY' or daily_update:
             context = delivery.context(db, destination=target, at=run['known_at'])

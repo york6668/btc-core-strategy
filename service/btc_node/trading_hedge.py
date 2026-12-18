@@ -81,12 +81,19 @@ def _sign(x):
     return None if x is None else (1 if Decimal(x) > 0 else -1 if Decimal(x) < 0 else 0)
 
 
-def sensitivities(rows, *, dispatch=False):
+def sensitivities(rows, *, dispatch=False, policy=None):
     """A scale-free change test, never a probability or an instruction to trade."""
     result = []
     roles = {s.get('role'): s for s in rows}
-    for field in ('net_per_btc', 'hold_minus_cover_per_btc', 'open_before_funding_per_btc',
-                  'hold_before_funding_per_btc'):
+    fields = ('net_per_btc', 'hold_minus_cover_per_btc', 'open_before_funding_per_btc',
+              'hold_before_funding_per_btc')
+    # Only a current, confirmed flat position rules out a hold-versus-cover decision.
+    # A held short may also be increased. A previous observation is not current.
+    confirmation = (policy or {}).get('position_confirmation') or {}
+    if (policy and policy.get('position_account') == 'MAIN' and policy.get('position_status') == 'ABSENT'
+            and confirmation.get('status') == 'ABSENT' and confirmation.get('source') in dec.MAIN_POSITION_SOURCES):
+        fields = ('net_per_btc', 'open_before_funding_per_btc')
+    for field in fields:
         pair = [roles.get(role, {}).get(field) for role in ('CONTINUATION', 'REBOUND')]
         result.append([_sign(n) for n in pair])
         result.append(_sign(sum(map(Decimal, pair))) if None not in pair else None)
@@ -100,7 +107,7 @@ def advice_deadline(result):
     return min(utc(result['unit_assessment']['protection']['until']), utc(result['valid_until']))
 
 
-def check_price(result, quote, at):
+def check_price(result, quote, at, *, policy=None):
     """Reprice original exits at dispatch. Never mutate the signed advice or reuse a stale side."""
     unit = result['unit_assessment']
     prior = unit['decision_quote']
@@ -113,7 +120,8 @@ def check_price(result, quote, at):
     raw = [{k: v for k, v in row.items() if k in keys} for row in scenarios]
     revised = dec.hedge_scenarios(Decimal(quote['bidPrice']), raw) if raw else []
     hedge_effects(revised, quote)
-    changed = sensitivities(scenarios, dispatch=True) != sensitivities(revised, dispatch=True)
+    changed = (sensitivities(scenarios, dispatch=True, policy=policy)
+               != sensitivities(revised, dispatch=True, policy=policy))
     for s in revised:
         if (s.get('role') == 'CONTINUATION' and Decimal(s['exit_price']) >= Decimal(quote['bidPrice'])
                 or s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])):
@@ -145,4 +153,5 @@ def dispatch_check(record):
         quote = book(content, receipt)
     except binance_prices.ERRORS as error:
         raise Conflict('no current dispatch book; reassess conditionally with quote_gap before sending') from error
-    return {**check_price(result, quote, stamp()), 'receipt': receipt, 'decision': dec.binding(record)}
+    return {**check_price(result, quote, stamp(), policy=record['payload']['policy']),
+            'receipt': receipt, 'decision': dec.binding(record)}
