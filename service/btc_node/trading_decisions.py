@@ -2182,6 +2182,9 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         measured['protection']['until'] = until
         if 'decision_quote' in measured:
             trading_hedge.hedge_effects(measured.get('scenarios', []), measured['decision_quote'])
+            if observed and 'BTC' in judgement['hedged_assets']:
+                measured['protection'].update(trading_hedge.btc_sensitivity(
+                    view.get('futures_refresh'), measured['decision_quote'], measured.get('scenarios', [])))
             if any(s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])
                    for s in measured.get('scenarios', [])):
                 raise Conflict('price the rebound above the current ask')

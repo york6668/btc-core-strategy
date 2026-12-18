@@ -887,6 +887,53 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None, local_check=N
     return result
 
 
+def _btc_exposure(view, web, opened_at, at):
+    """Dated BTC quantity comparison only. Do not convert buying power into contracts."""
+    holding = view['holdings'].get('BTC') or {}
+    cost = holding.get('acquisition_cost') or {}
+    quality = (cost.get('quality') or {}).get('quantity') or {}
+    if (view['accounts']['main_spot']['status'] != 'CURRENT'
+            or holding.get('status') != 'NONZERO' or not holding.get('quantity')
+            or holding.get('newer_component_change') or not holding.get('as_of')
+            or cost.get('quantity') != holding['quantity'] or quality.get('status') != 'OBSERVED'
+            or quality.get('as_of') != holding['as_of'] or millis(holding['as_of']) > millis(at)):
+        return {'gap': 'BTC_TOTAL_UNCONFIRMED'}
+    spot = binance_ledger.dec(holding['quantity'])
+    position = view['position_observation']
+    if position.get('quantity') is None:
+        return {'gap': 'BTC_QUANTITY_CONFLICT'}
+    short = binance_ledger.dec(position['quantity'])
+    if not spot or bool(short) != (position['status'] == 'PRESENT'):
+        return {'gap': 'BTC_QUANTITY_CONFLICT'}
+    api = view['futures_refresh'].get('readonly_api') or {}
+    completed = api.get('completed_at')
+    # Both lists cover all symbols. Other contracts or pending orders require separate exposure attribution.
+    for wallet, symbol, count in ((web, 'BTCUSDT', int(bool(short))),
+                                   (web.get('coin_futures') or {}, 'BTCUSD_PERP', 0)):
+        data = wallet.get('readonly_api') or {}
+        actual = wallet.get('positions') or {}
+        start = actual.get('requested_at')
+        if (not completed or data.get('completed_at') != completed or data.get('channel') != 'MACOS_KEYCHAIN'
+                or data.get('symbol') != symbol or actual.get('source') != 'BINANCE_API_READONLY'
+                or actual.get('complete') is not True or not start or millis(start) < millis(opened_at)
+                or actual.get('last_complete_at') != (data.get('positions') or {}).get('as_of')
+                or not isinstance(actual.get('rows'), dict) or len(actual['rows']) != count
+                or (data.get('execution_check') or {}).get('partial') is not False
+                or (data.get('last_trade_at') and millis(data['last_trade_at']) >= millis(start))):
+            return {'gap': 'CHECK_BOTH_FUTURES_WALLETS'}
+        for name in ('positions', 'open', 'conditional'):
+            part = data.get(name) or {}
+            expected = count if name == 'positions' else 0
+            if ('gap' in part or any(type(part.get(k)) is not int or part[k] != expected
+                                     for k in ('count', 'target_count'))
+                    or not part.get('as_of') or not millis(start) <= millis(part['as_of']) <= millis(completed)):
+                return {'gap': 'CHECK_OTHER_POSITIONS_AND_ORDERS'}
+    return {'spot_btc': number(spot), 'spot_as_of': holding['as_of'],
+            'wallets_reconciled': holding.get('wallets_reconciled_at_web_capture') is True,
+            'short_btc': number(short), 'short_as_of': position['as_of'],
+            'uncovered_btc': number(max(spot - short, 0)), 'excess_short_btc': number(max(short - spot, 0))}
+
+
 def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
     kind, fields, scopes = policy['kind'], policy['inputs'], payload['scopes']
     hedge = kind == 'POSITION' and subject == 'existing-position'
@@ -978,6 +1025,8 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         view.update(position_evidence(web, opened_at, at))
         view['futures_refresh'] = futures_refresh(web, opened_at, at, pinned=True, gap=payload.get('futures_check'),
                                                   local_check=payload.get('local_check'))
+        if view['coverage'] == 'MAIN_API_AS_OF':
+            view['futures_refresh']['btc_exposure'] = _btc_exposure(view, web, opened_at, at)
         stable['position_observation'] = view.get('position_observation')
         stable['last_verified_position'] = view.get('last_verified_position')
         stable['position_coverage'] = view['coverage']

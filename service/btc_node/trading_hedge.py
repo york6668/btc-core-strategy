@@ -77,6 +77,45 @@ def hedge_effects(scenarios, quote):
                 s['per_btc']['keep_existing'] = dec._amount_text(change + net) if net is not None else None
 
 
+def btc_sensitivity(refresh, quote, scenarios):
+    """Reprice the dated BTC exposure at the displayed top level, never an executable hedge size."""
+    exposure = (refresh or {}).get('btc_exposure') or {}
+    if not exposure or exposure.get('gap') or not quote:
+        return {}
+    spot = Decimal(exposure['spot_btc'])
+    unprotected = Decimal(exposure['uncovered_btc'])
+    sell = min(unprotected, Decimal(quote['bidQty']))
+    cover = min(Decimal(exposure['short_btc']), Decimal(quote['askQty']))
+    balance = (refresh.get('readonly_api') or {}).get('usdt_balance') or {}
+    available = (Decimal(balance['available_balance']) if balance.get('asset') == 'USDT'
+                 and not balance.get('gap') and balance.get('available_balance') is not None else None)
+    rows = {}
+    for case in scenarios:
+        role = case.get('role')
+        if not role:
+            continue
+        row = rows[role] = {}
+        if case.get('spot_change') is not None:
+            row['spot_change_usdt'] = dec._amount_text(spot * Decimal(case['spot_change']))
+        # Incrementing a short sells at the bid. Releasing an existing hedge buys at the ask.
+        # A missing funding transfer or side-specific cost must not become zero by scaling.
+        for label, quantity, net, partial in (
+                ('increase', sell, 'net_per_btc', 'open_before_funding_per_btc'),
+                ('keep_minus_cover', cover, 'hold_minus_cover_per_btc', 'hold_before_funding_per_btc')):
+            field = net if case.get(net) is not None else partial
+            if not quantity or case.get(field) is None:
+                continue
+            effect = quantity * Decimal(case[field])
+            mode = '_before_funding' if field == partial else ''
+            row[label + mode + '_usdt'] = dec._amount_text(effect)
+            if label == 'increase' and role == 'REBOUND' and effect < 0 and available and available > 0:
+                row['loss' + mode + '_pct_of_available_usdt'] = dec._amount_text(-100 * effect / available)
+    return {'btc_sensitivity': {'conditional_only': True, 'bid_limited_btc': dec._amount_text(sell),
+                                'uncovered_after_bid_btc': dec._amount_text(unprotected - sell),
+                                'ask_limited_btc': dec._amount_text(cover),
+                                'quote_at': quote['observed_at'], 'scenarios': rows}}
+
+
 def _sign(x):
     return None if x is None else (1 if Decimal(x) > 0 else -1 if Decimal(x) < 0 else 0)
 
@@ -138,7 +177,10 @@ def check_price(result, quote, at, *, policy=None):
                 changed = True
     if changed:
         raise Conflict('the dispatch book crossed a decision boundary; refresh BTCUSDT-PERP, reassess and supersede the unsent report')
-    return {'quote': quote, 'checked_at': at, 'constant_cost_sensitivity': revised}
+    checked = {'quote': quote, 'checked_at': at, 'constant_cost_sensitivity': revised}
+    if 'btc_sensitivity' in unit['protection']:
+        checked.update(btc_sensitivity((policy or {}).get('futures_refresh'), quote, revised))
+    return checked
 
 
 def dispatch_check(record):
