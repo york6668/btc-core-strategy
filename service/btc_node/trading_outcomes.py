@@ -7,7 +7,7 @@ import re
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from . import binance_prices, trading_decisions as dec, trading_delivery as delivery
+from . import binance_prices, trading_decisions as dec, trading_delivery as delivery, trading_portfolio
 from .codec import Conflict, encode, millis, stamp, utc
 from .entities import Entities
 
@@ -63,14 +63,20 @@ def _member_shown(db, report, ref, subject):
 
 def delivered_at(db, report, record, known):
     shown = _receipt_time(db, report, known)
+    if record['object_id'] == trading_portfolio.OBJECT_ID:
+        if not _spot_shown(report, record):
+            raise Conflict('the delivered holding section differs from this portfolio')
+        return shown
     if not _member_shown(db, report, dec.binding(record), record['payload']['subject']):
         raise Conflict('the adopted recommendation was not displayed as current in this edition')
     return shown
 
 
 def _eligible(record, shown, kind):
+    if kind == 'SPOT':
+        return shown
     policy = record['payload']['policy']
-    if policy['kind'] == 'MONTHLY' and kind != 'SPOT':
+    if policy['kind'] == 'MONTHLY':
         day = datetime.fromisoformat(record['payload']['result']['planned_date']).replace(tzinfo=ZoneInfo(policy['calendar']))
         return max(shown, millis(day))
     return shown
@@ -86,7 +92,7 @@ def evaluation_start(objects, record, data, known):
         if not report or not name.startswith(delivery.REPORT):
             raise Conflict('the report being evaluated was not found')
         shown = delivered_at(objects.db, report['payload'], record, known)
-        if data.get('kind') == 'SPOT':
+        if data.get('kind') == 'SPOT' and record['object_id'] != trading_portfolio.OBJECT_ID:
             displayed = report['payload']
             doc = displayed.get('document') or {}
             if (data.get('portfolio') not in displayed.get('decisions', ())
@@ -396,6 +402,65 @@ def topup_end(record, case):
     return None
 
 
+def _spot_shown(report, record):
+    doc = report.get('document') or {}
+    terms = (doc.get('allocation_terms') or {}).get('spot') or {}
+    spot = record['payload'].get('spot_discipline') or {}
+    return (dec.binding(record) in report.get('decisions', ()) and bool(spot.get('assessments'))
+            and 'allocation.spot' not in (doc.get('pending_review') or {}) and terms.get('kind') == 'SPOT'
+            and all(terms.get(k) == spot.get(k) for k in ('decision', 'assessments', 'reductions', 'unresolved_assets'))
+            and delivery.allocation_shown(report, 'spot'))
+
+
+def _spot_questions(objects, record):
+    """Use the original holding valuation, never a savings plan date or a sibling instrument's return."""
+    from .trading_entry import expired_value
+    payload = record['payload']
+    spot = payload['spot_discipline']
+    market = dec._bound_record(objects, payload['market'])
+    if market['scope'] != 'PUBLIC' or market['known_ms'] > record['known_ms']:
+        raise Conflict('the holding assessment requires the original public market')
+    terms = dec.product_valuations(market['payload']['result'])
+    holdings = (payload.get('account_statement') or {}).get('holdings') or {}
+    for choice in spot['assessments'].values():
+        source = choice.get('source') or ''
+        term = terms.get(source.removeprefix('valuation/')) or {}
+        estimate = term.get('holding_estimate') or {}
+        end, days = estimate.get('checkpoint'), estimate.get('horizon_days')
+        ref = (term.get('reference') or {}).get('source')
+        for asset in choice['assets']:
+            item = {'kind': 'SPOT', 'subject': 'spot', 'asset': asset, 'decision': choice['decision'],
+                    'condition_id': 'spot/' + asset, 'due_ms': None, 'scope': 'PER_UNIT',
+                    'held_quantity': (holdings.get(asset) or {}).get('quantity'),
+                    'reduction': spot.get('reductions', {}).get(asset)}
+            if choice['decision'] == 'UNRESOLVED':
+                item['gap'] = 'UNRESOLVED'
+            elif not source.startswith('valuation/') or term.get('assessment') != choice.get('quote'):
+                item['gap'] = 'UNBOUND_VALUATION'
+            elif asset not in term.get('assets', ()):
+                item['gap'] = 'RELATED_INSTRUMENT'
+            elif (estimate.get('asset') != asset or not estimate.get('currency')
+                  or expired_value(estimate, timestamp(record['known_ms']))):
+                item['gap'] = 'NO_CURRENT_ESTIMATE'
+            elif end or type(days) is int and days > 0:
+                item.update(currency=estimate['currency'], timing='CHECKPOINT' if end else 'HOLDING_DAYS',
+                            due_ms=millis(end) if end else record['known_ms'] + days * 86400000)
+            else:
+                item['gap'] = 'NO_HOLDING_PERIOD'
+            basis = ({'asset': asset, 'reference': ref, 'currency': item['currency'],
+                      'checkpoint': end, 'horizon_days': None if end else days}
+                     if item['due_ms'] and ref else None)
+            yield item, basis
+
+
+def spot_condition(objects, record, condition_id):
+    for item, _ in _spot_questions(objects, record):
+        if item['condition_id'] == condition_id and item['due_ms']:
+            return {'id': condition_id, 'asset': item['asset'], 'currency': item['currency'],
+                    'observation_end': timestamp(item['due_ms']), 'review_at': None}
+    raise Conflict('use the exact portfolio holding and its original, independently dated valuation')
+
+
 def _questions(record):
     """Use the original preferred alternative, never select the best performer after the fact."""
     payload = record['payload']
@@ -461,7 +526,7 @@ def _observations(db, targets, known):
 
 def _key(item):
     return (item['target']['digest'], item['target']['version'], item['report_id'], item['kind'],
-            item.get('basket'), item.get('pct'), item['eligible_ms'], item['due_ms'])
+            item.get('basket'), item.get('pct'), item.get('asset'), item['eligible_ms'], item['due_ms'])
 
 
 def _hedge_observations(item, view, report):
@@ -531,11 +596,22 @@ def _status(item, view, known):
         'start_at', 'end_at', 'currency', 'price_basis', 'entry', 'exit_price', 'net_per_btc', 'hold_minus_cover',
         'with_short_per_btc', 'selected_minus', 'waiting_missed_gain', 'waiting_avoided_loss', 'later_minus_now',
         'observed_drawdown_pct', 'hypothetical_excess') if k in view}
+    if item['kind'] == 'SPOT':
+        item['observed']['start_delay_ms'] = millis(view['start_at']) - item['eligible_ms']
+        item['observed'].update({k: view[k] for k in (
+            'price', 'sale_cost', 'cash_pct', 'hold_per_unit', 'reduce_per_unit', 'reduce_minus_hold_per_unit',
+            'selected_minus_alternative_per_unit', 'avoided_loss_per_unit', 'missed_gain_per_unit', 'cost_gap')
+            if k in view})
     if view.get('sampling'):
         item['observed'].update(sampling=view['sampling'], cost_basis=view['cost_basis'],
                                 sample_times={a: {k: leg[k].get('at') or leg[k]['session_date'] for k in ('entry', 'exit')}
                                               for a, leg in view['price_paths'].items()})
         return 'PRICE_PROXY'
+    if item['kind'] == 'SPOT':
+        if view.get('reduce_minus_hold_per_unit') is None:
+            return 'INCOMPLETE_COSTS'
+        if item['observed']['start_delay_ms']:
+            return 'PARTIAL_WINDOW'
     if item['kind'] == 'HEDGE':
         item['scope'] = 'UNIT_SENSITIVITY'
         if item['cover_timing'] in ('AT_ZONE', 'ON_SIGNAL'):
@@ -597,6 +673,7 @@ def _group_revisions(items, identities, limit):
             revision = {k: item[k] for k in ('target', 'report_id', 'condition_id', 'shown_at', 'basket', 'date',
                         'eligible_ms', 'due_ms', 'entry_until_ms', 'status', 'decision', 'amount',
                         'alternative', 'pct', 'position_status', 'branches', 'assessment', 'timing', 'overlaps',
+                        'asset', 'held_quantity', 'reduction', 'currency', 'gap',
                         'cover_timing', 'native_completed_at', 'last_unconfirmed_at', 'full_readback_at') if k in item}
             if tranche:
                 revision['tranche_id'] = tranche
@@ -613,7 +690,7 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
     since, until, known = millis(from_at), millis(to_at or at), millis(at)
     if not since < until <= known or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('use a past receipt interval, and limit between 1 and 100')
-    if kind not in (None, 'HEDGE', 'MONTHLY', 'TOPUP'):
+    if kind not in (None, 'HEDGE', 'MONTHLY', 'TOPUP', 'SPOT'):
         raise ValueError('select a measurable recommendation type')
     if type(grouped) is not bool:
         raise ValueError('grouped must be a boolean')
@@ -636,6 +713,28 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
             receipts.append((shown, row['object_id'], report))
     items, seen, identities = [], set(), {}
     for shown, report_id, report in sorted(receipts):
+        if kind == 'SPOT':
+            ref = next((r for r in report.get('decisions', ()) if r['object_id'] == trading_portfolio.OBJECT_ID), None)
+            if not ref:
+                excluded['no_portfolio'] += 1
+                continue
+            record = trading_portfolio.bound(objects, ref)
+            if not _spot_shown(report, record):
+                excluded['not_shown_as_current'] += 1
+                continue
+            if shown < max(record['known_ms'], record['recorded_ms']):
+                excluded['inconsistent_clock'] += 1
+                continue
+            if ref['version'] in seen:
+                excluded['repeated_decisions'] += 1
+                continue
+            seen.add(ref['version'])
+            for question, basis in _spot_questions(objects, record):
+                item = {**question, **_delayed_readback(report), 'target': ref, 'report_id': report_id,
+                        'clock': 'DELIVERED', 'shown_at': timestamp(shown), 'eligible_ms': shown}
+                items.append(item)
+                identities[_key(item)] = (basis, None)
+            continue
         for ref in report.get('decisions', ()):
             if ref['kind'] != 'PLAN' or not ref['object_id'].startswith(dec.PERSONAL_PREFIX):
                 continue
@@ -671,15 +770,16 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
         item['status'] = _status(item, results.get(_key(item)), known)
         totals = counts[item['kind']]
         totals[item['status']] += 1
-        if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS', 'PRICE_PROXY'):
-            series = (item['kind'], item.get('basket', item['subject']))
+        if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS', 'PRICE_PROXY', 'PARTIAL_WINDOW'):
+            series = (item['kind'], item.get('asset') or item.get('basket', item['subject']))
             item['overlaps'] = occupied.get(series, 0) > item['eligible_ms']
             if not item['overlaps']:
                 totals['nonoverlapping_due'] += 1
                 occupied[series] = item['due_ms']
             if item.get('timing') == 'REVIEW_PROXY':
                 totals['review_proxy_due'] += 1
-    priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'PRICE_PROXY': 2, 'MEASURED': 3, 'NOT_DUE': 4}
+    priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'PRICE_PROXY': 2, 'PARTIAL_WINDOW': 2,
+                'MEASURED': 3, 'NOT_DUE': 4}
     items.sort(key=lambda item: (priority.get(item['status'], 4), -(item['due_ms'] or 0)))
     summary, groups = _group_revisions(items, identities, limit if grouped else 0)
     base = {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),

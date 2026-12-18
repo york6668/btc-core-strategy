@@ -1249,10 +1249,10 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
 
 def review(db, run, *, target, condition_id, outcome, explanation, evidence, notification=None, **updates):
     from . import trading_decisions as decisions
-    if notification is not None and updates.get('also_due') is not None:
-        raise ValueError('keep economic notifications separate from repeated monthly reminders')
+    if notification is not None and (outcome == 'MEASURED' or updates.get('also_due') is not None):
+        raise ValueError('keep economic notifications separate from return measurements and repeated reminders')
     snapshot = material(db, run)
-    record = decisions._bound_record(Entities(db), target)
+    record = decisions.review_target(Entities(db), target, outcome, updates.get('benchmark_comparison'))
     if record['scope'] == 'PERSONAL':
         frozen_market(db, run)
         if outcome != 'MEASURED' and not decisions.assessment_gap(record['payload']):
@@ -1260,7 +1260,7 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
     if notification is not None:
         change = notification.get('change') if isinstance(notification, dict) else None
         if (record['scope'] != 'PERSONAL' or decisions.assessment_gap(record['payload'])
-                or outcome in ('UNKNOWN', 'MEASURED') or not isinstance(change, dict)
+                or outcome == 'UNKNOWN' or not isinstance(change, dict)
                 or change.get('impact') not in {'PLAN', 'RISK', 'VALUE'}):
             raise ValueError('notify a verified economic change on a current policy recommendation')
     checked = decisions.record_review(db, target=target, condition_id=condition_id, outcome=outcome,

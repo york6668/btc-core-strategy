@@ -15,6 +15,17 @@ def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
 
 
+def bound(objects, ref):
+    """A holding decision belongs to one exact edition of the joint portfolio."""
+    if (not isinstance(ref, dict) or ref.get('object_id') != OBJECT_ID
+            or ref.get('kind') != 'PLAN' or type(ref.get('version')) is not int or ref['version'] < 1):
+        raise ValueError('bind the original holding portfolio')
+    record = objects.get('PLAN', OBJECT_ID, version=ref['version'])
+    if not record or record['scope'] != 'PERSONAL' or decisions.binding(record) != ref:
+        raise Conflict('the portfolio differs from the original holding decision')
+    return record
+
+
 def held_exposure(holding):
     if holding.get('quantity') is None and Decimal(holding.get('last_verified_bot', {}).get('quantity', '0')) > 0:
         return True

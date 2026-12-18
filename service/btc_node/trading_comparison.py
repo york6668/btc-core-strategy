@@ -587,33 +587,44 @@ def _topup_review(group, data, start, end):
 
 def _spot_review(objects, selected, data):
     from . import trading_portfolio
-    ref = data.get('portfolio')
-    if not isinstance(ref, dict) or type(ref.get('version')) is not int:
-        raise ValueError('bind the exact portfolio that assessed the exposure')
-    portfolio = objects.get('PLAN', trading_portfolio.OBJECT_ID, version=ref['version'])
-    if (not portfolio or dec.binding(portfolio) != ref or
-            dec.binding(selected) not in portfolio['payload']['decisions'].values()):
+    direct = selected['object_id'] == trading_portfolio.OBJECT_ID
+    portfolio = selected if direct else trading_portfolio.bound(objects, data.get('portfolio'))
+    ref = dec.binding(portfolio)
+    if (data.get('portfolio', ref) != ref or
+            not direct and dec.binding(selected) not in portfolio['payload']['decisions'].values()):
         raise Conflict('the reviewed decision was not in this portfolio')
     asset = dec._text(data.get('asset'), 'original underlying exposure')
     discipline = portfolio['payload']['spot_discipline']
     choice = next((a for a in discipline['assessments'].values() if asset in a['assets']), None)
-    if not choice or not any(asset in v.get('assets', []) for k, v in selected['payload']['market_inputs'].items()
-                             if k.startswith('valuation/')):
+    if not choice or not direct and not any(
+            asset in v.get('assets', []) for k, v in selected['payload']['market_inputs'].items()
+            if k.startswith('valuation/')):
         raise Conflict('review a member that valued this holding')
     amount = dec._decimal(data.get('price'), 'dated spot comparison price')
     if not amount:
         raise ValueError('give a positive initial spot price')
-    fee = dec._decimal(data.get('sale_cost'), 'sale cost per unit')
-    if fee >= amount:
-        raise ValueError('selling costs exceed the original proceeds')
     hold = amount * dec._return_percent(data.get('return_pct')) / 100
-    cut = (amount - fee) * dec._return_percent(data.get('cash_pct')) / 100 - fee
-    return {'portfolio': ref, 'asset': asset, 'decision': choice['decision'],
+    view = {'portfolio': ref, 'asset': asset, 'decision': choice['decision'],
             'currency': dec._text(data.get('currency'), 'spot comparison currency'),
             'reduction': discipline.get('reductions', {}).get(asset),
-            **{k: data[k] for k in ('price', 'sale_cost', 'return_pct', 'cash_pct')},
-            'hold_per_unit': dec._amount_text(hold), 'reduce_per_unit': dec._amount_text(cut),
-            'reduce_minus_hold_per_unit': dec._amount_text(cut - hold)}, max(portfolio['known_ms'], portfolio['recorded_ms'])
+            **{k: data.get(k) for k in ('price', 'sale_cost', 'return_pct', 'cash_pct')},
+            'hold_per_unit': dec._amount_text(hold)}
+    fee = None if direct and view['sale_cost'] is None else dec._decimal(view['sale_cost'], 'sale cost per unit')
+    cash = None if direct and view['cash_pct'] is None else dec._return_percent(view['cash_pct'])
+    if fee is not None and fee >= amount:
+        raise ValueError('selling costs exceed the original proceeds')
+    if fee is None or cash is None:
+        view['cost_gap'] = dec._text(data.get('cost_gap'), 'missing disposal cost or matched cash return')
+    else:
+        cut = (amount - fee) * cash / 100 - fee
+        view.update(reduce_per_unit=dec._amount_text(cut), reduce_minus_hold_per_unit=dec._amount_text(cut - hold))
+        if direct:
+            # A larger positive cash return on its own does not establish an avoided loss.
+            selected_difference = cut - hold if choice['decision'] == 'REDUCE' else hold - cut
+            view.update(selected_minus_alternative_per_unit=dec._amount_text(selected_difference),
+                        avoided_loss_per_unit=dec._amount_text(max(0, min(cut, 0) - min(hold, 0))),
+                        missed_gain_per_unit=dec._amount_text(max(0, max(hold, 0) - max(cut, 0))))
+    return view, max(portfolio['known_ms'], portfolio['recorded_ms'])
 
 
 def drawdown(series, start, end):
@@ -664,23 +675,29 @@ def review(objects, record, condition, data, known, *, evidence=()):
     if record['kind'] != 'PLAN' or not data.get('start_at') or not data.get('end_at'):
         raise ValueError('bind an original personal plan and its comparison window')
     payload = record['payload']
-    result = payload['result']
+    result = payload.get('result', {})
     start, end = millis(data['start_at']), millis(data['end_at'])
-    from . import trading_outcomes as outcomes
+    from . import trading_outcomes as outcomes, trading_portfolio
     anchor = outcomes.evaluation_start(objects, record, data, known)
     origin = anchor['eligible_ms']
     deadline = condition.get('observation_end') or condition.get('review_at')
     due = millis(deadline) if deadline else None
     kind = data.get('kind', 'MONTHLY')
     sampling = data.get('sampling')
-    if sampling is not None and (kind not in ('MONTHLY', 'TOPUP') or sampling not in ('FUND_SESSION', 'SPOT_TRADES')
-                                 or start != origin or data.get('net_returns') or 'portfolio_indices' in data):
+    direct = record['object_id'] == trading_portfolio.OBJECT_ID
+    if direct and (kind != 'SPOT' or condition['asset'] != data.get('asset')
+                   or condition['currency'] != data.get('currency')):
+        raise Conflict('the measured holding must match the original portfolio asset and currency')
+    if sampling is not None and (
+            not direct and kind not in ('MONTHLY', 'TOPUP') or sampling not in ('FUND_SESSION', 'SPOT_TRADES')
+            or start != origin or data.get('net_returns') or 'portfolio_indices' in data):
         raise Conflict('a sampled benchmark starts at original eligibility and excludes assumed net prices and drawdowns')
     if kind != 'HEDGE':
         if kind == 'TOPUP':
             mandate = result.get('topup', {}).get('groups', {}).get(data.get('basket'), {})
         elif kind == 'SPOT':
-            mandate = {'weights': [dec._text(data.get('asset'), 'original underlying exposure')]}
+            mandate = {'weights': [dec._text(data.get('asset'), 'original underlying exposure')],
+                       'currency': data.get('currency')}
         else:
             mandate = payload['policy']
         assets = mandate.get('weights', {})
@@ -747,7 +764,11 @@ def review(objects, record, condition, data, known, *, evidence=()):
                 dec._amount_text(spot + Decimal(outcome['net_per_btc'])) if outcome['net_per_btc'] is not None else None))
     elif kind == 'SPOT':
         asset = data['asset']
-        data.update(return_pct=rates[asset], price=data['price_paths'][asset]['entry']['price'])
+        path = data['price_paths'][asset]
+        if direct and (sampling == 'FUND_SESSION' and condition['currency'] != 'USD'
+                       or path.get('unit') != ('USD_ADJUSTED' if sampling == 'FUND_SESSION' else condition['currency'])):
+            raise Conflict('use the original holding valuation unit for the price and sale cost')
+        data.update(return_pct=rates[asset], price=path['entry']['price'])
         view, adopted = _spot_review(objects, record, data)
         origin = max(origin, adopted)
     elif kind == 'MONTHLY':

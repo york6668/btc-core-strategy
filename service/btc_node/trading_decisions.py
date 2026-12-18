@@ -2821,11 +2821,25 @@ def _also_due(objects, current, selected, condition, others, run, evidence):
     return originals[1:]
 
 
+def review_target(objects, target, outcome, comparison):
+    from . import trading_portfolio
+    if isinstance(target, dict) and target.get('object_id') == trading_portfolio.OBJECT_ID:
+        if outcome != 'MEASURED' or not isinstance(comparison, dict) or comparison.get('kind') != 'SPOT':
+            raise ValueError('a portfolio target can only measure the original spot assessment')
+        return trading_portfolio.bound(objects, target)
+    return _bound_record(objects, target)
+
+
 def record_review(database, *, target, condition_id, outcome, explanation, evidence, run,
                   impact='KEEP', next_review_at=None, benchmark_comparison=None, judgement_change=None, also_due=None):
+    from . import trading_outcomes, trading_portfolio
     objects = Entities(database)
-    selected = _bound_record(objects, target)
-    condition = next((item for item in selected['payload']['result']['conditions'] if item['id'] == condition_id), None)
+    selected = review_target(objects, target, outcome, benchmark_comparison)
+    if selected['object_id'] == trading_portfolio.OBJECT_ID:
+        # A measurement is separate from the member's next economic review. Never borrow its deadline.
+        condition = trading_outcomes.spot_condition(objects, selected, condition_id)
+    else:
+        condition = next((item for item in selected['payload']['result']['conditions'] if item['id'] == condition_id), None)
     if also_due is not None and (impact != 'KEEP' or outcome in ('UNKNOWN', 'MEASURED') or benchmark_comparison is not None
                                  or (outcome == 'PARTIAL' and next_review_at is None)):
         raise ValueError('share only an evidenced monthly review, with a common next check for an open issue')

@@ -141,6 +141,7 @@
    个人条件复核用 `trading.review` 对照原事前条件和后来可知的公开证据。公开条件按前述顺序在冻结前处理。outcome 记录条件实际走到哪一步。补到同一窗口的成交、未平仓量、修订数值，或进一步印证已采用的解释，用 impact:KEEP 登记结果与证据。原投资判断确有变化时，提交 impact:REVISE 和 judgement_change {source,after}。source 选原决定的 conclusion、primary、alternative/<编号>、value、valuation/<标的>、valuation/<标的>/price_implication 或 thesis/<键>/<字段>；公开交叉裁决与失效判断可选 crosscheck、invalidation。个人决定可选 reason、risk、opportunity_cost。after 写出在相应期限上需要取代原判断的新结论，explanation 解释实际观察怎样导致这一变化。系统从确切决定取得原经济判断，并将改判交回原研判职责。对经济含义发生变化的部分，用 PLAN、RISK 或 VALUE 与同一目的地上次实际展示的条目比较。金额相同但关键依据变化照常反馈。操作记录只在用户明确查询具体历史事实时单独读取。
 
    个人阶段用 `trading.personal {performance:{from_at,kind?,limit?}}` 核实收与待评窗口。小时轮承接最近实收的到期保护，日报按原期限回查补仓与定投。较早的保护若因实收时间冲突暂留 DUE_UNASSESSED，起点可核实后沿原回执和原截止补核，不能用较晚建议代替。处理 DUE_UNASSESSED 时按“保护、减持与事后收益”取样并以 `trading.review` 的 outcome=MEASURED 单独记账。汇总时核 opportunity_counts，按需以 grouped=true 展开同一计划、机会或保护期限内的修订。复核样本时保留原截止，费用不明留缺，重复、未到期或仅研究价的记录不能算作有效胜率。复盘不改旧条件、不触发补发，不阻塞有时效的现价判断。
+   日报另用同一 performance 指定 kind=SPOT，逐项核实收中存量续持与减持的原期限，按原组合 target 和 condition_id 登记已到期的每单位对照。缺独立估值、只有相关产品、未到期或费用不全的分开说。价格代理和未核实可卖数量不作已实现净回报。
    保护到期取样入账后，按原实收区间回查 performance。用 observed 比较实收后毛差、资金费和成本，再用 price_comparison 定位取价时差是否翻转毛差方向。已核空仓只比较新开和不开。taker_fee_sensitivity 假设开平都按原吃单费率，单列尚未扣滑点的结果。费用不全保留已核分项，净效果留缺。仅在影响当前取舍时概述原因。
    若检查点休市或没有恰好同刻成交，按决策方法核对基金完整交易时段或原币对首尾成交。PRICE_PROXY 单列时差、成本假设和缺项，不计入完整净效果。下一交易日只可用来确认历史覆盖，不能用其价格延长原窗口。
 

@@ -254,7 +254,9 @@ TRADING_FIELDS = {
                   'performance': obj({'from_at': TIME, 'to_at': TIME, 'grouped': {'type': 'boolean',
                       'description': 'Group related delivered revisions, retaining each original reference and deadline.'},
                       'kind': {'type': 'string',
-                      'enum': ['MONTHLY', 'TOPUP', 'HEDGE']}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
+                      'enum': ['MONTHLY', 'TOPUP', 'HEDGE', 'SPOT'],
+                      'description': 'Use SPOT separately for delivered holdings. The default covers the three member types.'},
+                      'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
                       ['from_at']),
                   'topup_comparison': obj({'basket': TEXT, 'research': OBJECT, 'paths': OBJECTS, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
                                            'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
@@ -337,7 +339,8 @@ TRADING_FIELDS = {
                 'benchmark_comparison': {**OBJECT, 'description': 'Monthly benchmark or kind TOPUP, HEDGE or SPOT. '
                      'Use outcome=MEASURED for returns alone. Use clock=DELIVERED with report_id or DECISION, '
                      'start_at, end_at, basis and later evidence. Preserve the original assessment horizon. '
-                     'For the full original MONTHLY or TOPUP window, sampling=FUND_SESSION uses each '
+                     'For SPOT use the portfolio target, condition_id, asset and currency from performance. '
+                     'For a full MONTHLY, TOPUP or portfolio SPOT window, sampling=FUND_SESSION uses each '
                      'price_paths asset’s fund_history source. SPOT_TRADES uses trades {entry,exit}, distribution '
                      'and distribution_basis per asset. Use original eligible_ms through due_ms as UTC times and '
                      'state costs separately. These are PRICE_PROXY only. See decision-design.'}},
