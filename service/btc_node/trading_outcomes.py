@@ -21,8 +21,14 @@ def _delayed_readback(report):
     pending = report.get('unconfirmed')
     receipt = report['receipt']
     native = receipt['assistant']['completed_at']
-    if (not pending or pending['attempt_id'] != receipt['attempt_id']
-            or utc(pending['checked_at']) < utc(native)):
+    if not pending or pending['attempt_id'] != receipt['attempt_id']:
+        return {}
+    # The platform can replace its completion timestamp as a reply grows.
+    # A readback tied to this request or answer remains evidence of a gap,
+    # even if the final timestamp moved past the incomplete observation.
+    refs = pending.get('record_refs', ())
+    if (utc(pending['checked_at']) < utc(native)
+            and receipt['request_ref'] not in refs and receipt['assistant']['record_ref'] not in refs):
         return {}
     if utc(receipt['checked_at']) < utc(pending['checked_at']):
         raise Conflict('the completed readback predates the last unconfirmed observation')
