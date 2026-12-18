@@ -25,6 +25,7 @@ HOME = Path.home()
 INSTALL = HOME / '.config' / 'binance-portfolio'
 ENV = {'HOME': str(HOME), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'en_US.UTF-8'}
 SETUP_LINK = '币安主账户只读设置.command'
+UPGRADE_LINK = '启用币安机器人钱包只读查询.command'
 LAUNCH = b'''#!/bin/zsh -f
 set -eu
 umask 077
@@ -75,6 +76,18 @@ def reader(*, prepare=False):
     # Keep the same signed executable and Keychain ACL across unrelated releases.
     digest = fingerprint_file(SOURCE)
     folder = INSTALL / ('reader-' + digest)
+    # Preparing a new binary must not switch off the user's working futures reader.
+    # Never retry another binary after a Keychain failure or an exchange refusal.
+    if not prepare:
+        enrolled = folder / 'enabled'
+        if enrolled.exists() or enrolled.is_symlink():
+            private(folder, directory=True)
+            private(enrolled)
+            if enrolled.read_text() != digest:
+                raise Problem('READER_CHECK_FAILED')
+        elif (INSTALL / ('reader-' + binance_portfolio.FUTURES_READER)).is_dir():
+            digest = binance_portfolio.FUTURES_READER
+            folder = INSTALL / ('reader-' + digest)
     binary, seal = folder / 'read-futures', folder / 'sha256'
     if prepare:
         INSTALL.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -105,16 +118,17 @@ def reader(*, prepare=False):
 def prepare_reader(config):
     reader(prepare=True)
     folder = Path(config['release_root']).resolve() / 'bin'
-    launch = folder / SETUP_LINK
     if not (folder / 'btc-core').is_file():
         raise Problem('READER_NOT_INSTALLED')
-    if launch.exists() or launch.is_symlink():
-        private(launch)
-        if launch.read_bytes() != LAUNCH:
-            raise Problem('UNSAFE_PATH')
-    else:
-        write_private(launch, LAUNCH, executable=True)
-    return {'status': 'INSTALLED', 'setup': str(launch)}
+    for name, content in ((SETUP_LINK, LAUNCH), (UPGRADE_LINK, LAUNCH.replace(b'--setup-keychain', b'--authorize-reader'))):
+        launch = folder / name
+        if launch.exists() or launch.is_symlink():
+            private(launch)
+            if launch.read_bytes() != content:
+                raise Problem('UNSAFE_PATH')
+        else:
+            write_private(launch, content, executable=True)
+    return {'status': 'INSTALLED', 'setup': str(folder / SETUP_LINK), 'upgrade': str(folder / UPGRADE_LINK)}
 
 
 def node(command, method, params, operation=None):
@@ -179,7 +193,14 @@ def import_on_demand(command, digest, body):
         observation = {k: short[k] for k in ('status', 'as_of', 'quantity', 'entry_price') if k in short}
     else:
         observation = {'status': 'UNKNOWN', 'gap': positions.get('gap') or short.get('gap') or 'CHECK_LATEST_POSITION'}
-    return {'status': 'IMPORTED', 'version': result['version'], 'short': observation, 'products': products}
+    bots = result.get('trading_bots') or {}
+    if 'trading_bots' not in body:
+        bots = {'gap': 'FUTURES_ONLY_READER'}
+    elif (bots.get('channel') != 'MACOS_KEYCHAIN' or not bots.get('as_of')
+          or millis(bots['as_of']) != body['trading_bots']['as_of_ms']):
+        bots = {'gap': 'BOT_OBSERVATION_NOT_ADOPTED'}
+    return {'status': 'IMPORTED', 'version': result['version'], 'short': observation, 'products': products,
+            'trading_bots': bots}
 
 
 def handoff(proc, command, source, blobs, *, run_id=None, remember=None, setup=False):
@@ -225,19 +246,36 @@ def handoff(proc, command, source, blobs, *, run_id=None, remember=None, setup=F
     return {'status': 'SAVED', 'version': result['version'], 'as_of': api['positions']['as_of'], 'gaps': gaps}
 
 
-def run_reader(command, mode, blobs=None, **options):
-    binary, digest = reader(prepare=mode == '--setup')
+def run_reader(command, mode, blobs=None, *, candidate=False, **options):
+    upgrade = mode in ('--setup', '--authorize-reader')
+    binary, digest = reader(prepare=upgrade or candidate)
     with subprocess.Popen([binary, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=ENV, bufsize=0) as proc:
         try:
-            if mode == '--status':
-                if receive(proc, 8) != {'status': 'AVAILABLE'}:
+            if mode in ('--status', '--authorize-reader'):
+                if receive(proc, 900 if upgrade else 8) != {'status': 'AVAILABLE'}:
                     raise Problem('KEYCHAIN_UNAVAILABLE')
-                result = {'status': 'AVAILABLE'}
+                result = {'status': 'AVAILABLE', 'scope': 'FUTURES' if digest == binance_portfolio.FUTURES_READER
+                          else 'FUTURES_AND_BOTS'}
             else:
                 result = handoff(proc, command, digest, blobs, setup=mode == '--setup', **options)
             if proc.wait(timeout=5) != 0:
                 raise Problem('READER_FAILED')
+            if upgrade:
+                # A one-time UI approval does not establish unattended access.
+                check = subprocess.run([binary, '--status'], stdin=subprocess.DEVNULL, capture_output=True,
+                                       env=ENV, timeout=10)
+                if check.returncode or json.loads(check.stdout) != {'status': 'AVAILABLE'}:
+                    raise Problem('READER_ACCESS_REQUIRED')
+                if mode == '--authorize-reader':
+                    # Keep using the enrolled reader until Docker verifies a fresh main-account read.
+                    with (blobs.root / '.read.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        result = run_reader(command, '--collect', blobs, candidate=True)
+                    positions = result['products']['USD-M']['positions']
+                    if positions.get('gap') or 'count' not in positions:
+                        raise Problem('INCOMPLETE_MAIN_READ')
+                write_private(binary.parent / 'enabled', digest.encode())
             return result
         finally:
             if proc.poll() is None:
@@ -292,6 +330,12 @@ def manage(args, config, command):
     try:
         if args.prepare_keychain:
             result = prepare_reader(config)
+        elif args.authorize_reader:
+            result = run_reader(command, '--authorize-reader', bridge(config))
+            bots = result['trading_bots']
+            status = ('机器人钱包已收到明细，仍按标的核对。' if bots.get('assets') else
+                      '机器人钱包未核实，原因 ' + bots.get('gap', 'BOT_DETAIL_MISSING') + '。')
+            return '原只读密钥已通过后台读取与主账户核验，合约已同步至 Docker。' + status
         elif args.keychain_status:
             result = run_reader(None, '--status')
         elif args.refresh_keychain:
@@ -311,6 +355,7 @@ def manage(args, config, command):
         if args.keychain_status:
             return json.dumps({'status': code})
         message = {'CANCELLED': '已取消。',
+                   'READER_ACCESS_REQUIRED': '新版尚不能在后台读取钥匙串，原程序选择保持不变。',
                    'NOT_CONFIGURED': '本机钥匙串尚未配置主账户只读密钥。',
                    'KEYCHAIN_LOCKED': '请本人解锁本机钥匙串后再核对。',
                    'ACCOUNT_MISMATCH': '这把密钥所属账户与 Docker 已绑定的主账户不符。',

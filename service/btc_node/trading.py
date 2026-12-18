@@ -198,6 +198,9 @@ def public_context(db, run):
         stale = decisions.btc_low_review(current['payload']['result'], days)
         if stale:
             review['btc_usd_lows_to_reassess'] = stale
+        pair = decisions.btc_cost_review(current['payload']['result'], snapshot.get('holding_inputs', {}))
+        if pair:
+            review['btc_realized_cost_to_reassess'] = pair
         affected = decisions.monitoring_details(current['payload']['result'])
         if affected:
             review['investment_findings_to_reassess'] = affected
@@ -374,6 +377,11 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent:
         proposed = result if result is not None else (current['payload']['result'] if current else None)
         if isinstance(proposed, dict):
+            pair = decisions.btc_cost_review(proposed, snapshot.get('holding_inputs', {}))
+            if pair:
+                raise Conflict('Recheck assessments.BTC_REALIZED_COST against holding_inputs.BTC.realized_cost. '
+                               'Use the current implied USD cost or omit this duplicate note. Keep dated comparisons '
+                               'in the valuation. Latest complete pair: ' + str(pair))
             days = _btc_days(db, snapshot)
             stale = decisions.btc_low_review(proposed, days)
             if stale:
@@ -876,7 +884,8 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
     if not frozen_display and market_inputs is not None:
         if policy['kind'] == 'TOPUP' and 'groups' in topup_plan:
             for basket in policy['baskets'].values():
-                if decisions.basket_valuations(market_inputs, {'inputs': basket}).keys() - before.keys():
+                if decisions.basket_valuations(market_inputs, {'inputs': basket},
+                                               risk_funds=policy.get('planning_funds')).keys() - before.keys():
                     return {**state, 'status': 'NEEDS_REVIEW', 'review_basket_entry': True}
         if policy['kind'] == 'MONTHLY':
             new_values = decisions.basket_valuations(market_inputs, policy).keys() - before.keys()
@@ -1438,16 +1447,18 @@ def invoke(db, method, params):
         ref = initial.get('account_snapshot')
         if ref:
             account = trading_accounts.snapshot(db, ref)
+            bots = {**account.get('trading_bots_refresh', {}), 'next': 'PINNED'}
             valuation_products = {}
         else:
             web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
             account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
+            bots = trading_accounts.trading_bots_refresh(web['payload'] if web else {}, initial, run['known_at'])
             valuation_products = products(web['payload']) if web else {}
         refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
                                                    run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
                                                    local_check=account.get('local_check'))
         return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh,
-                'valuation_products': valuation_products}
+                'trading_bots_refresh': bots, 'valuation_products': valuation_products}
     if action == 'import_accounts':
         frozen_market(db, run)
         return trading_accounts.import_snapshot(db, run, material(db, run))

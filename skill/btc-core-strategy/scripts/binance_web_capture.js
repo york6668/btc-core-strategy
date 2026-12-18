@@ -270,6 +270,27 @@ async function binanceExport(tab, kind, period, requested, product) {
   throw Error('这个日期区间的原始导出尚未完成');
 }
 
+// A specific matched movement is not a statement window. Retain only the two
+// displayed stock-conversion legs and reject an ambiguous or clipped second.
+async function binanceStockConversion(tab, displayedTime) {
+  const url=await tab.url(), page=tab.playwright;
+  if(new URL(url).origin!=='https://www.binance.com' || new URL(url).pathname!=='/zh-CN/my/wallet/history/overview'
+     || !(await page.domSnapshot()).includes('tab "总览" [selected]')) throw Error('需要主账户资金流水总览');
+  const filters=await page.getByRole('combobox').allTextContents({timeoutMs:3000});
+  if(filters[0]!=='类型总览'||filters[2]!=='资产全部') throw Error('需要同时查看兑换两侧的流水');
+  const table=page.getByRole('table').filter({has:page.getByRole('columnheader',{name:'类别',exact:true})});
+  const columns=await table.getByRole('columnheader').allTextContents({timeoutMs:3000});
+  const rows=await table.evaluate((node,at)=>{
+    const all=Array.from(node.querySelectorAll('tbody tr'),r=>Array.from(r.children,c=>c.innerText.trim()))
+      .filter(row=>row.length===5 && /^\d{4}\/\d\d\/\d\d /.test(row[0]));
+    if(!all.length || all[0][0]<=at || all[all.length-1][0]>=at) return [];
+    return all.filter(row=>row[0]===at && ['股票 - 代币兑换','bStock - 代币兑换'].includes(row[1]))
+      .map(row=>row.slice(0,4));
+  },displayedTime);
+  if(rows.length!==2) throw Error('未看到同一秒完整且唯一的股票和代币兑换两侧');
+  return {url,as_of:new Date().toISOString(),columns,rows,display_offset_minutes:-new Date().getTimezoneOffset()};
+}
+
 async function binanceBotHistory(tab) {
   const url=await tab.url(), page=tab.playwright;
   if(url!=='https://www.binance.com/zh-CN/my/orders/trading-bots/tradehistory')

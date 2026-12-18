@@ -245,7 +245,7 @@ def held_group_downside(group, estimates, horizon, fx, days=None):
 
 def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *, comparison=None,
                   quote_amount=None, settled=Decimal(0), amounts=None, risk_adjusted=False, price_legs=None, decision_case=None, recovery=False):
-    from .trading_accounts import COMMON_EXPOSURES, marginal_cash_yield
+    from .trading_accounts import risk_members, marginal_cash_yield
     full = Decimal(tranche)
     if amounts is None:
         reduced = decisions._decimal(assumptions.get('reduced_amount', str(full / 2)), 'smaller tranche')
@@ -254,10 +254,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         amounts = (Decimal(0), reduced, full)
     account = funds['cost_account']
     positions = account['positions']
-    members = set(basket['weights'])
-    for peers in COMMON_EXPOSURES.values():
-        if members.intersection(peers):
-            members.update(peers)
+    members = risk_members(basket['weights'], funds)
     group = {asset: positions.get(asset, {}) for asset in sorted(members)}
     unvalued = {}
     for asset, position in positions.items():
@@ -707,12 +704,9 @@ def size_review(funds, basket, tranche, terms, outstanding, at, authored, chosen
             'selected_amount': decisions._amount_text(chosen)}
 
 
-def basket_valuations(selected, basket):
-    from .trading_accounts import COMMON_EXPOSURES
-    assets = set(basket['weights'])
-    for peers in COMMON_EXPOSURES.values():
-        if assets.intersection(peers):
-            assets.update(peers)
+def basket_valuations(selected, basket, funds=None):
+    from .trading_accounts import risk_members
+    assets = risk_members(basket['weights'], funds)
     return {k: v for k, v in sorted(selected.items()) if k.startswith('valuation/') and assets.intersection(v.get('assets', ()))}
 
 
@@ -742,7 +736,7 @@ def comparison_view(db, policy, selected, market, previous, at, request, *, run_
         if not isinstance(refs, list) or not refs or any(k not in selected for k in refs):
             raise ValueError('use the frozen market inputs selected for this whole basket')
         selected = {k: selected[k] for k in refs}
-    valuations = basket_valuations(selected, basket)
+    valuations = basket_valuations(selected, basket, funds)
     comparison = None
     quote_amount = decisions._decimal(request.get('comparison_amount', tranche), 'amount covered by the basket offers')
     if request.get('basket_comparison') is not None:
@@ -801,7 +795,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, *, r
         if not basket or basket['currency'] not in STABLECOINS or Decimal(watch['amount']) <= 0:
             raise ValueError('select a confirmed whole basket and a positive tranche in its settlement currency')
         unit = basket['currency']
-        terms = basket_valuations(selected, basket)
+        terms = basket_valuations(selected, basket, funds)
         if registered and watch == old_watch and (basket['weights'] != prior['weights'] or unit != prior['currency']):
             raise Conflict('replace the prior watch after a change of constituents, weights or settlement currency')
         if not registered or watch['entry'] != old_watch['entry'] or watch['basket'] != old_watch['basket']:

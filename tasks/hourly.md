@@ -2,9 +2,13 @@
 
 按当前项目、真实触发身份及原节点执行[交易系统闭环](../skill/btc-core-strategy/references/closed-loop.md)。从节点的 `btc-core status` 取得现行入口。市场研判用本次真实触发身份调用 `btc-core enter --run-id <本轮身份>`，使用回执中的物理发布目录、节点配置、解释器和 Skill。已结束的同一触发返回原结果。在途运行接续原输入。实际准入拒绝按原作用范围处理。
 
+公开研判用本轮 `holding_inputs.BTC.realized_cost` 同日完整的价格和 MVRV 核对已实现成本。若有 `review.btc_realized_cost_to_reassess`，复核最新日期、数值及估值影响。可省略重复的 `assessments.BTC_REALIZED_COST`，保留时写本轮隐含成本美元值。历史比较注明日期放在估值依据中，不把已补齐的数值继续写成缺失。
+
 ## 公开冻结后核对主账户
 
-先调原生入口 `trading.personal_ready`。本轮缺少直接仓位且个人快照尚未绑定时，宿主自动走本机钥匙串授权的合约只读查询，核对主账户后写回 Docker 再读状态。本轮重复进入复用回执。以 `futures_refresh.next` 决定下一步，`local_check` 仅说明本机读取结果。没有配置、查询失败或仓位后又有成交，继续在本轮按下文核对网页。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
+先调原生入口 `trading.personal_ready`。个人快照尚未绑定且本轮缺少直接证据时，宿主优先用 Mac 钥匙串中的只读密钥核对主账户并写回 Docker。本轮重复进入复用回执。分别核 `futures_refresh.next` 和 `trading_bots_refresh.next`，`local_check` 仅说明本机读取结果。合约已核仍要看科技组的机器人钱包。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
+
+若机器人钱包为 `CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[机器人钱包核对](../skill/btc-core-strategy/references/binance-web.md#机器人钱包核对)用已登录主账户补缺，重读上述入口。逐项用已核数量及时间，持仓有变时核对机器人成交。缺项保留上次实核及本轮缺口，不把未知当成零。持仓已核不代表历史成本完整。机器人资金不进可用现金池，钱包分项和账户总量只计一次。若为 `PINNED`，本轮按已绑定版本，晚到资料留给下轮。
 
 若本轮 `futures_refresh` 为 `READY` 且覆盖类型为 `MAIN_API_AS_OF`，采用本机已验收的主账户只读接口仓位。按各自取数时间核对普通委托、条件委托与成交。手动工作流由用户按需启动，定时任务不启动或重跑，不接触密钥或产物。只在本轮快照内使用当轮实核，更早结果说明原时点。
 

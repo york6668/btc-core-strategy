@@ -37,15 +37,16 @@ enum Vault {
          kSecAttrAccount as String: "main-futures", kSecAttrSynchronizable as String: false]
     }
 
-    static func load() throws -> Credentials {
-        // This command-line host uses the file-based login Keychain. Disable its
-        // process-wide authentication UI before any lookup, even if the ACL changed.
-        try check(SecKeychainSetUserInteractionAllowed(false) == errSecSuccess, "KEYCHAIN_UNAVAILABLE")
+    static func load(interactive: Bool = false) throws -> Credentials {
+        // Only the local user's explicit reader upgrade may show the macOS access dialog.
+        // Status checks and all portfolio reads remain noninteractive.
+        try check(SecKeychainSetUserInteractionAllowed(interactive) == errSecSuccess, "KEYCHAIN_UNAVAILABLE")
         var query = item
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecReturnData as String] = true
         var value: CFTypeRef?
         let code = SecItemCopyMatching(query as CFDictionary, &value)
+        if code == errSecUserCanceled { throw Failure("CANCELLED") }
         if code == errSecItemNotFound { throw Failure("NOT_CONFIGURED") }
         guard code == errSecSuccess, let data = value as? Data else { throw Failure("KEYCHAIN_LOCKED") }
         let result = try JSONDecoder().decode(Credentials.self, from: data)
@@ -78,7 +79,7 @@ func secureEntry() throws -> Credentials {
     app.mainMenu = menu
     let alert = NSAlert()
     alert.messageText = "设置币安主账户只读查询"
-    alert.informativeText = "请使用主账户只读 HMAC 密钥。先向币安核验权限和账户，并将本次合约资料同步到本机 Docker。核验通过后才保存或更新本机登录钥匙串。原交易任务每轮可读取仓位、委托和成交。"
+    alert.informativeText = "请使用主账户只读 HMAC 密钥。先向币安核验权限和账户，并将本次合约资料和交易机器人钱包明细同步到本机 Docker。核验通过后才保存或更新本机登录钥匙串。原交易任务每轮可读取合约仓位、委托、成交和机器人持仓。"
     let stack = NSStackView()
     stack.orientation = .vertical
     stack.alignment = .leading
@@ -275,6 +276,27 @@ final class Reader {
         }
     }
 
+    private func tradingBots() -> Object {
+        let start = now()
+        do {
+            let response = try get("https://api.binance.com/sapi/v1/asset/wallet/balance",
+                                   "quoteAsset=BTC&needBalanceDetail=true&")
+            guard let wallets = response as? [Object] else { throw Failure("INVALID_RESPONSE") }
+            let bots = wallets.filter { $0["walletName"] as? String == "Trading Bots" }
+            guard bots.count == 1, let wallet = bots.first else { throw Failure("BOT_WALLET_MISSING") }
+            guard let balances = wallet["assetBalances"] as? [Object] else { throw Failure("BOT_DETAIL_MISSING") }
+            let columns: Set<String> = ["asset", "free", "locked", "freeze", "withdrawing", "btcValuation"]
+            let rows = balances.map { row in row.filter { columns.contains($0.key) } }
+            let size = try JSONSerialization.data(withJSONObject: rows).count
+            try check(size <= remaining, "SIZE_LIMIT")
+            var view = wallet.filter { ["walletName","activate","balance"].contains($0.key) }
+            view["assetBalances"] = rows
+            return ["request_ms": start, "as_of_ms": now(), "wallet": view]
+        } catch {
+            return ["request_ms": start, "as_of_ms": now(), "gap": (error as? Failure)?.code ?? "INVALID_RESPONSE"]
+        }
+    }
+
     func collect() throws -> Object {
         defer { session.invalidateAndCancel() }
         let identity = try account()
@@ -301,7 +323,18 @@ final class Reader {
         }
         let endIdentity = try account()
         try check(identity == endIdentity, "IDENTITY_CHANGED")
-        return ["schema": "binance-keychain-futures-v1", "account": identity,
+        // Isolate an unavailable Wallet endpoint from the already verified futures read.
+        var bots = tradingBots()
+        if bots["wallet"] != nil {
+            do {
+                let after = try account()
+                try check(identity == after, "IDENTITY_CHANGED")
+            } catch {
+                bots = ["request_ms": bots["request_ms"]!, "as_of_ms": now(),
+                        "gap": (error as? Failure)?.code ?? "IDENTITY_UNAVAILABLE"]
+            }
+        }
+        return ["schema": "binance-keychain-portfolio-v2", "account": identity, "trading_bots": bots,
                 "products": products, "started_ms": start, "completed_ms": now()]
     }
 }
@@ -315,9 +348,9 @@ func send(_ result: Object) throws {
 func main() throws {
     try check(CommandLine.arguments.count == 2 && isatty(STDOUT_FILENO) == 0, "HOST_REQUIRED")
     let mode = CommandLine.arguments[1]
-    try check(["--status", "--collect", "--setup"].contains(mode), "HOST_REQUIRED")
-    let credentials = try mode == "--setup" ? secureEntry() : Vault.load()
-    if mode == "--status" {
+    try check(["--status", "--collect", "--setup", "--authorize-reader"].contains(mode), "HOST_REQUIRED")
+    let credentials = try mode == "--setup" ? secureEntry() : Vault.load(interactive: mode == "--authorize-reader")
+    if mode == "--status" || mode == "--authorize-reader" {
         try send(["status": "AVAILABLE"])
         return
     }

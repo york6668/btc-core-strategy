@@ -8,8 +8,10 @@ import re
 from . import binance_ledger as ledger
 from .codec import Conflict, encode, fingerprint, millis, stamp, utc
 
-# Only the reviewed owner-dispatch collector may supply this version of the receipt.
-PROGRAM = 'a5230cb447b1cbc8dccb4170baf7363e60264482'
+# Existing receipts and the already enrolled Mac reader remain futures-only.
+MANUAL_PROGRAMS = {'a5230cb447b1cbc8dccb4170baf7363e60264482': 'binance-futures-v1',
+                   'f82dbe1e1ba312c2e821d2e4065b07c9f244ccb7': 'binance-portfolio-v2'}
+FUTURES_READER = '77cd9008b596b06ace8594243cbc0856c4d036c1141f06a0ea7f7f38dd058e45'
 TARGETS = {'USD-M': 'BTCUSDT', 'COIN-M': 'BTCUSD_PERP'}
 SOURCE = 'BINANCE_API_READONLY'
 WEEK = 7 * 86400000
@@ -30,8 +32,9 @@ def identifier(value):
 def validate_origin(receipt):
     body = receipt['body']
     if (not re.fullmatch('[a-f0-9]{64}', receipt['artifact_sha256'])
-            or body.get('schema') != 'binance-futures-v1'
-            or body.get('repository') != 'york6668/binance-portfolio' or body.get('commit') != PROGRAM
+            or body.get('commit') not in MANUAL_PROGRAMS or body.get('schema') != MANUAL_PROGRAMS[body['commit']]
+            or ('trading_bots' in body) != (body['schema'] == 'binance-portfolio-v2')
+            or body.get('repository') != 'york6668/binance-portfolio'
             or not re.fullmatch('[1-9][0-9]{0,23}', body.get('run_id', ''))
             or not re.fullmatch('[1-9][0-9]{0,9}', body.get('attempt', ''))):
         raise ValueError('unrecognized Binance check origin')
@@ -50,15 +53,20 @@ def validate_body(body):
 
 def local_origin(receipt, *, collector_sha256, binding, earliest_ms):
     body = receipt['body']
+    collector = receipt.get('collector_sha256')
+    legacy = collector == FUTURES_READER
+    fields = {'schema', 'account', 'started_ms', 'completed_ms', 'products'}
+    if not legacy:
+        fields.add('trading_bots')
     if (set(receipt) != {'body', 'collector_sha256', 'binding'}
-            or set(body) != {'schema', 'account', 'started_ms', 'completed_ms', 'products'}
-            or body['schema'] != 'binance-keychain-futures-v1'
-            or receipt['collector_sha256'] != collector_sha256 or receipt['binding'] != binding):
+            or set(body) != fields
+            or body['schema'] != ('binance-keychain-futures-v1' if legacy else 'binance-keychain-portfolio-v2')
+            or collector not in (collector_sha256, FUTURES_READER) or receipt['binding'] != binding):
         raise Conflict('unexpected local Binance collector or run')
     validate_body(body)
     if body['started_ms'] < earliest_ms:
         raise Conflict('local futures read predates the frozen market')
-    return {'channel': 'MACOS_KEYCHAIN', 'collector_sha256': collector_sha256, 'binding': binding,
+    return {'channel': 'MACOS_KEYCHAIN', 'collector_sha256': collector, 'binding': binding,
             'run_id': 'local:' + fingerprint(encode(receipt)), 'attempt': '1',
             'completed_at': timestamp(body['completed_ms'])}
 
@@ -171,6 +179,51 @@ def product_view(body, product):
     return {**current, 'history': history}
 
 
+def bot_wallet(body):
+    """Read the bot slice only. A BTC equivalent is not a token quantity or spendable cash."""
+    item = body['trading_bots']
+    requested, at = item['request_ms'], item['as_of_ms']
+    meta = {'requested_at': timestamp(requested), 'as_of': timestamp(at)}
+    if not body['started_ms'] <= requested <= at <= body['completed_ms']:
+        raise ValueError('wallet observation outside the verified check')
+    if 'gap' in item:
+        if set(item) != {'request_ms', 'as_of_ms', 'gap'} or not re.fullmatch(
+                r'HTTP_[1-5][0-9]{2}|BINANCE_-[0-9]{1,6}|READ_FAILED|SIZE_LIMIT|INVALID_RESPONSE|'
+                r'BOT_WALLET_MISSING|BOT_DETAIL_MISSING|READ_ONLY_NOT_VERIFIED|IDENTITY_CHANGED|IDENTITY_UNAVAILABLE',
+                item['gap']):
+            raise ValueError('invalid Binance wallet read status')
+        return {**meta, 'gap': item['gap']}
+    try:
+        wallet = item['wallet']
+        if wallet['walletName'] != 'Trading Bots' or wallet['activate'] is not True:
+            return {**meta, 'gap': 'BOT_WALLET_MISSING'}
+        rows = wallet['assetBalances']
+        total = ledger.dec(wallet['balance'])
+        if not isinstance(rows, list) or not rows:
+            return {**meta, 'gap': 'BOT_DETAIL_MISSING'}
+        assets = {}
+        for row in rows:
+            symbol = ledger.symbol(row['asset'])
+            if symbol in assets:
+                raise ValueError('duplicate bot asset')
+            try:
+                parts = {key: ledger.dec(row[key]) for key in ('free', 'locked', 'freeze', 'withdrawing')}
+            except (KeyError, ValueError):
+                assets[symbol] = {'gap': 'BOT_DETAIL_INCOMPLETE'}
+                continue
+            # Frozen and outbound components need explicit reconciliation; do not add overlapping amounts.
+            if parts['freeze'] or parts['withdrawing']:
+                assets[symbol] = {'gap': 'BOT_RESTRICTED_COMPONENTS'}
+                continue
+            quantity = parts['free'] + parts['locked']
+            assets[symbol] = {'quantity': ledger.num(quantity), 'locked': ledger.num(parts['locked'])}
+        if total and all(row.get('quantity') == '0' for row in assets.values()):
+            return {**meta, 'gap': 'BOT_DETAIL_MISSING'}
+        return {**meta, 'assets': assets}
+    except (KeyError, ValueError, TypeError):
+        return {**meta, 'gap': 'INVALID_RESPONSE'}
+
+
 def apply(previous, receipt, *, local=None):
     body = receipt['body']
     if local is None:
@@ -182,6 +235,24 @@ def apply(previous, receipt, *, local=None):
     if not previous or previous.get('account') != body['account']:
         raise Conflict('the Binance main account identity does not match')
     state = copy.deepcopy(previous)
+    if 'trading_bots' in body:
+        entry = {**bot_wallet(body), 'origin': origin}
+        prior = state.get('trading_bots', {})
+        if (prior and prior['as_of'] == entry['as_of']
+                and {k: v for k, v in prior.items() if k != 'last_verified'} != entry):
+            raise Conflict('conflicting bot wallet observations')
+        if not prior or utc(entry['as_of']) > utc(prior['as_of']):
+            # Keep the last individually observed amounts for omitted or incomplete assets.
+            # A partial read must not hide a previous holding or copy it into the current balance.
+            last = dict(prior.get('last_verified', {}))
+            for symbol, row in prior.get('assets', {}).items():
+                if 'quantity' in row:
+                    last[symbol] = {**row, 'as_of': prior['as_of'],
+                                    'channel': prior['origin'].get('channel', 'GITHUB_MANUAL')}
+            last = {a: r for a, r in last.items() if 'quantity' not in entry.get('assets', {}).get(a, {})}
+            if last:
+                entry['last_verified'] = last
+            state['trading_bots'] = entry
     for product in TARGETS:
         target = state if product == 'USD-M' else state.setdefault('coin_futures', {'product': product})
         prior = target.get('readonly_api', {})

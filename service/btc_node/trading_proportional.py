@@ -339,7 +339,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     if group not in baskets:
         raise ValueError('choose an active whole basket')
     basket = baskets[group]
-    terms = topup.basket_valuations(selected, basket)
+    terms = topup.basket_valuations(selected, basket, funds)
     offer = offered_pct = None
     if request.get('basket_comparison'):
         offered_pct = percent(request.get('pct'))
@@ -573,7 +573,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         action = row['decision']
         if row.get('basket_comparison') and row.get('decision_case'):
             row = {**row, 'basket_comparison': {**row['basket_comparison'], 'decision_case': row['decision_case']}}
-        terms = topup.basket_valuations(selected, basket)
+        terms = topup.basket_valuations(selected, basket, funds)
         gaps = value_gaps(terms, basket, at)
         result = {'decision': action, 'currency': basket['currency'], 'weights': basket['weights'],
                   'reason': decisions._text(row.get('reason'), 'decisive evidence for this basket'),

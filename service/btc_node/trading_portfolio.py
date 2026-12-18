@@ -16,6 +16,8 @@ def current(database):
 
 
 def held_exposure(holding):
+    if holding.get('quantity') is None and Decimal(holding.get('last_verified_bot', {}).get('quantity', '0')) > 0:
+        return True
     return any(Decimal(holding.get(field) or '0') > 0
                for field in ('quantity', 'known_quantity', 'last_verified_quantity')) or any(
         Decimal(row.get('quantity') or '0') > 0 for row in holding.get('current_components', {}).values())

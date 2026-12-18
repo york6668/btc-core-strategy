@@ -26,7 +26,8 @@ WEB_GAPS = {
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 11
+BASIS_REVISION = 12
+BOT_WALLET = '交易机器人'
 STABLECOINS = ('USDC', 'USDT')
 STABLE_POOL = 'USDC+USDT'
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
@@ -114,6 +115,115 @@ def frozen_btc_mark(market, digest):
                 'source': 'binance_spot_1h', 'market_digest': digest}
 
 
+def trading_bots_refresh(ledger, material, at):
+    """The account's futures clock says nothing about the trading-bot wallet."""
+    opened = millis(material['market_review']['assessed_at'])
+    end = millis(at)
+    api = binance_ledger.trading_bots_view(ledger) or {}
+    from .binance_portfolio import FUTURES_READER
+    origin = ledger.get('readonly_api', {}).get('origin', {})
+    futures_only = (origin.get('collector_sha256') == FUTURES_READER and
+                    opened <= millis(origin['completed_at']) <= end)
+    overview = ledger.get('overview') or {}
+    rows = overview.get('assets', {})
+    underlying = (material.get('bstocks') or {}).get('underlyings', {})
+    instruments = set(underlying)
+    instruments.update(a for a, r in rows.items() if 'bstocks' in r.get('name', '').lower())
+    tracked = {a for a in instruments if BOT_WALLET in rows.get(a, {}).get('wallets', {})
+               or a in api.get('assets', {}) or a in api.get('last_verified', {})}
+    # A transaction can race with the wallet request. History does not itself prove the balance.
+    trades = {}
+    for row in ledger.get('finance', {}).get('bot_trades', {}).get('records', {}).values():
+        asset = row['asset']
+        if asset in instruments:
+            tracked.add(asset)
+            trades[asset] = max(trades.get(asset, 0), millis(row['time']) + 999)
+    selected, gaps = {}, {}
+    for asset in sorted(tracked):
+        threshold = max(opened, trades.get(asset, 0) + 1)
+        entry = api.get('assets', {}).get(asset, {})
+        raw = rows.get(asset, {})
+        captured = raw.get('as_of')
+        page = millis(captured) if captured else 0
+        web_known = (threshold <= page <= end and
+                     binance_ledger.portfolio_holding(asset, raw, {})['wallets_reconciled_at_web_capture'])
+        part = raw.get('wallets', {}).get(BOT_WALLET, {})
+        verified = (entry.get('quantity') is not None and
+                    threshold <= millis(api['requested_at']) <= millis(api['as_of']) <= end)
+        if verified and web_known and millis(api['requested_at']) <= page <= millis(api['as_of']):
+            tolerance = Decimal(part.get('quantity_quantum') or '0') / 2
+            if abs(Decimal(part.get('quantity', '0')) - Decimal(entry['quantity'])) > tolerance:
+                gaps[asset] = 'BOT_WALLET_CONFLICT'
+                continue
+        if verified and (not web_known or page <= millis(api['as_of'])):
+            selected[asset] = {'source': api['channel'], 'as_of': api['as_of'], **entry}
+        elif web_known:
+            selected[asset] = {'source': 'BINANCE_WEB', 'as_of': captured, 'quantity': part.get('quantity', '0')}
+        else:
+            gaps[asset] = ('FUTURES_ONLY_READER' if futures_only else
+                           entry.get('gap') or api.get('gap') or
+                           ('BOT_OBSERVATION_EXPIRED' if entry or part else 'BOT_DETAIL_MISSING'))
+    from .binance_costs import products
+    kinds = products(ledger)
+    # A confirmed US share and the bStock carry related risk, but separate
+    # prices, settlement units and ownership. Never use one as a price proxy.
+    related = {a: ref['symbol'] for a, ref in underlying.items() if ref['market'] == 'US'
+               and kinds.get(ref['symbol']) == 'EQUITY' and Decimal(rows.get(ref['symbol'], {}).get('quantity', '0')) > 0}
+    return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY' if selected else 'NOT_TRACKED',
+            'observations': selected, 'gaps': gaps, 'overview_as_of': overview.get('as_of'),
+            'related_stocks': related}
+
+
+def trading_bots_holdings(web, spot, check, previous=None):
+    """Use each bStock once. Replace the bot and native slices, never the whole wallet by addition."""
+    result = {}
+    rows = web.get('overview', {}).get('assets', {})
+    for asset in sorted(set(check['observations']) | set(check['gaps'])):
+        observed = check['observations'].get(asset, {})
+        if observed.get('source') == 'BINANCE_WEB':
+            continue  # portfolio_holding already consumes the confirmed aggregate.
+        row = rows.get(asset) or {}
+        old = binance_ledger.portfolio_holding(asset, row, {}) if row else {}
+        part = spot.get('view', {}).get('balances', {}).get(asset, {})
+        gap = check['gaps'].get(asset)
+        if not gap and (spot.get('status') != 'CURRENT' or
+                        any(Decimal(part.get(k, '0')) for k in ('freeze', 'withdrawing', 'ipoable'))):
+            gap = 'MAIN_SPOT_COMPONENT_INCOMPLETE'
+        if not gap and row and (not old['wallets_reconciled_at_web_capture']
+                                or set(row['wallets']) - {BOT_WALLET, '现货账户'}):
+            gap = 'OTHER_WALLET_REQUIRES_RECONCILIATION'
+        if gap:
+            components = {BOT_WALLET: observed} if observed else {}
+            if spot.get('status') == 'CURRENT' and part:
+                components['现货账户'] = {'as_of': spot['as_of'],
+                                          'quantity': number(Decimal(part['free']) + Decimal(part['locked']))}
+            api = web.get('trading_bots', {})
+            last = api.get('last_verified', {}).get(asset)
+            if not last and 'quantity' in api.get('assets', {}).get(asset, {}):
+                last = {**api['assets'][asset], 'as_of': api['as_of'], 'channel': api['channel']}
+            prior = (previous or {}).get(asset, {})
+            if (prior.get('last_verified_quantity') is not None and prior.get('as_of')
+                    and (not old or millis(prior['as_of']) > millis(old['as_of']))):
+                old = {k: prior[k] for k in ('as_of', 'last_verified_quantity', 'wallets')}
+            result[asset] = {**old, 'quantity': None, 'status': 'UNKNOWN', 'gap': gap,
+                             'current_components': components, 'wallets': old.get('wallets', {}),
+                             'quantity_basis': 'BOT_WALLET_REQUIRES_RECONCILIATION'}
+            if last:
+                result[asset]['last_verified_bot'] = last
+            continue
+        native = Decimal(part.get('free', '0')) + Decimal(part.get('locked', '0'))
+        quantity = number(Decimal(observed['quantity']) + native)
+        wallets = {BOT_WALLET: observed, '现货账户': {'quantity': number(native), 'as_of': spot['as_of'],
+                                                  'available': part.get('free', '0')}}
+        result[asset] = {'quantity': quantity, 'quantity_basis': 'MAIN_BOTS_AND_SPOT',
+                         'as_of': min(observed['as_of'], spot['as_of'], key=millis),
+                         'status': 'NONZERO' if Decimal(quantity) else 'ZERO_IN_SCOPE',
+                         'source': 'BINANCE_API_READONLY', 'wallets': wallets,
+                         'last_verified_quantity': quantity, 'mixed_times': observed['as_of'] != spot['as_of'],
+                         'web_quantity': row.get('quantity'), 'valuation_as_of': row.get('as_of')}
+    return result
+
+
 def import_snapshot(db, run, material):
     from .trading import material_key, reference
     if material.get('account_snapshot'):
@@ -156,6 +266,10 @@ def import_snapshot(db, run, material):
             web['payload'].get('overview', {}), scopes['main_spot'], prior.get('main_spot', {}))
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
+        payload['trading_bots_refresh'] = trading_bots_refresh(web['payload'], material, run['known_at'])
+        payload['bot_holdings'] = trading_bots_holdings(payload['web'], scopes['main_spot'],
+                                                       payload['trading_bots_refresh'],
+                                                       (previous or {}).get('payload', {}).get('bot_holdings'))
         from . import binance_costs
         marks = receipt.get('valuation_marks', {})
         if any(millis(r['as_of']) > millis(run['known_at']) or
@@ -164,7 +278,8 @@ def import_snapshot(db, run, material):
         native = scopes['main_spot'].get('view')
         payload['cost_account'] = binance_costs.account(web['payload'], marks, underlying_positions(native) if native else {},
                                                          scopes['main_spot'] if native else None,
-                                                         (previous or {}).get('payload', {}).get('cost_account'))
+                                                         (previous or {}).get('payload', {}).get('cost_account'),
+                                                         bot_holdings=payload['bot_holdings'])
         payload['valuation_marks'] = marks
         for key, event in payload['web'].get('cash_events', {}).items():
             if event['kind'] != 'SPEND' or event.get('recommendation'):
@@ -344,13 +459,26 @@ def member_claims(result, assessment=None):
 COMMON_EXPOSURES = {'NASDAQ_100': ('QQQ', 'QQQM')}
 
 
+def risk_groups(funds):
+    return {**COMMON_EXPOSURES, **{name: e['assets'] for name, e in (funds or {}).get('exposures', {}).items()
+                                  if e.get('same_underlying')}}
+
+
+def risk_members(weights, funds):
+    members = set(weights)
+    for peers in risk_groups(funds).values():
+        if members.intersection(peers):
+            members.update(peers)
+    return members
+
+
 def account_statement(cost):
     """Carry the priced and unpriced holdings from the bound ledger into the formal report."""
     fields = ('quantity', 'quantity_as_of', 'last_verified_quantity', 'known_quantity', 'unknown_quantity',
               'priced_cost_quantity', 'open_cost_usd', 'price_usd', 'mark_as_of', 'known_unrealized_usd',
               'missing_valuation_pair', 'gap', 'missing_history', 'last_reconciled_basis', 'cost_through',
               'quality', 'reconciliation', 'quantity_bridge', 'balance_reconciliation',
-              'current_components', 'component_change', 'history_coverage', 'settlements')
+              'current_components', 'last_verified_bot', 'component_change', 'history_coverage', 'settlements')
     holdings = {a: {k: row[k] for k in fields if k in row}
                 for a, row in cost.get('positions', {}).items()
                 if row.get('quantity') is None or Decimal(row['quantity']) != 0}
@@ -536,11 +664,30 @@ def planning_funds(payload, baskets, schedule=None):
         'observation_basis': 'SINGLE_COHORT_COMPONENTS',
         'quality': {'status': 'CONFIRMED_COMPONENTS' if known else 'UNKNOWN', 'as_of': cash_at},
     }
-    groups = {a: (a,) for a in rows}
-    groups.update(COMMON_EXPOSURES)
-    exposures = {key: {'assets': list(assets), 'value_usd': number(sum(
-        (Decimal(rows[a]['value_usd']) for a in assets if a in rows), Decimal(0)))}
-                 for key, assets in groups.items() if any(a in rows for a in assets)}
+    values = {a: Decimal(row['value_usd']) for a, row in rows.items()}
+    effective = {}
+    for asset, holding in payload.get('bot_holdings', {}).items():
+        position = payload['cost_account']['positions'].get(asset, {})
+        price, quantity = position.get('price_usd'), holding['quantity']
+        values[asset] = (Decimal(quantity) * Decimal(price)
+                         if quantity is not None and price is not None else None)
+        effective[asset] = {'quantity_as_of': holding.get('as_of'), 'mark_as_of': position.get('mark_as_of'),
+                            'basis': holding['quantity_basis']}
+
+    def measured(assets):
+        amounts = [values[a] for a in assets if a in values]
+        return number(sum(amounts, Decimal(0))) if None not in amounts else None
+
+    related = {}
+    for token, stock in payload.get('trading_bots_refresh', {}).get('related_stocks', {}).items():
+        related.setdefault('UNDERLYING_' + stock, [stock]).append(token)
+    groups = {**{a: (a,) for a in values}, **COMMON_EXPOSURES, **related}
+    exposures = {key: {'assets': list(assets), 'value_usd': measured(assets),
+                       **({'same_underlying': True} if key in related else {}),
+                       **({'distinct_wallet_times': True} if effective.keys() & set(assets) else {})}
+                 for key, assets in groups.items() if any(a in values for a in assets)}
+    # Never form a concentration percentage with the old whole-account denominator
+    # and a newer partial valuation. The dated basket value remains available.
     cost = payload.get('cost_account') or {'method':'MOVING_WEIGHTED_AVERAGE','status':'UNKNOWN','positions':{},
                                              'known_unrealized_usd':None,'account_unrealized_usd':None}
     from .binance_costs import dollar_mark
@@ -556,8 +703,8 @@ def planning_funds(payload, baskets, schedule=None):
             'cash_yield': rates,
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()},
             'floating_pnl_usd': {a: row['known_unrealized_usd'] for a,row in cost['positions'].items() if 'known_unrealized_usd' in row},
-            'basket_values_usd': {s: number(sum((Decimal(rows[a]['value_usd']) for a in b['weights'] if a in rows),
-                                                Decimal(0))) for s, b in baskets.items()}}
+            **({'bot_valuation_basis': effective} if effective else {}),
+            'basket_values_usd': {s: measured(b['weights']) for s, b in baskets.items()}}
 
 
 def position_evidence(web, opened_at, at):
@@ -670,6 +817,7 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         return None
     if hedge or kind in ('TOPUP', 'MONTHLY', 'PORTFOLIO'):
         assets.update(payload.get('web', {}).get('overview', {}).get('assets', {}))
+        assets.update(payload.get('bot_holdings', {}))
     out = {'status': status, 'as_of': item.get('as_of')}
     signature = {'status': status}
     holdings = {a: observed.get(a, {'status': 'ZERO_IN_SCOPE' if status == 'CURRENT' else 'UNKNOWN'})
@@ -697,15 +845,19 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         out['funding_as_of'] = last['as_of']
         stable['available'] = {a: out['funding_available'].get(a) for a in assets}
     web = payload.get('web', {})
-    if web.get('overview') or not hedge:
+    if web.get('overview') or payload.get('bot_holdings') or not hedge:
         if not observed and last.get('view'):
             for asset, old in underlying_positions(last['view']).items():
                 holdings[asset] = {**old, 'as_of': last['as_of'], 'source': 'LAST_MAIN_SPOT'}
         cached = web.get('overview', {})
         for asset in assets:
             row = cached.get('assets', {}).get(asset)
-            if row:
+            if asset in payload.get('bot_holdings', {}):
+                holdings[asset] = dict(payload['bot_holdings'][asset])
+            elif row:
                 holdings[asset] = binance_ledger.portfolio_holding(asset, row, last)
+        if payload.get('trading_bots_refresh'):
+            view['accounts']['trading_bots'] = payload['trading_bots_refresh']
         if cached:
             view['accounts']['web_overview'] = {
                 'as_of': cached['as_of'], 'last_complete_at': cached['last_complete_at'],
@@ -715,7 +867,7 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
             a: {'quantity': holdings[a]['quantity'], 'basis': holdings[a]['quantity_basis'],
                 'wallets': {k: {field: v[field] for field in ('quantity', 'available') if field in v}
                             for k,v in holdings[a]['wallets'].items()}}
-            for a in assets if a in cached.get('assets', {})}
+            for a in assets if a in cached.get('assets', {}) or a in payload.get('bot_holdings', {})}
         if kind == 'PORTFOLIO':
             stable['holding_values'] = {a: {k: row[k] for k in ('value_usd',) if k in row}
                                         for a, row in cached.get('assets', {}).items()}

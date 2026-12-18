@@ -863,6 +863,9 @@ def import_receipt(db, digest, *, portfolio=False, local=None):
             method, reason = 'binance-portfolio-api-v1', 'Reconcile manual main-account futures checks'
         else:
             method, reason = 'binance-keychain-api-v1', 'Reconcile local main-account futures checks'
+        if 'trading_bots' in receipt['body']:
+            method = 'binance-portfolio-api-v2' if local is None else 'binance-keychain-api-v2'
+            reason = 'Reconcile main-account futures and Trading Bots wallet observations'
     else:
         data = (root / 'binance-web' / (digest + '.json')).read_bytes()
         if fingerprint(data) != digest:
@@ -884,7 +887,8 @@ def import_receipt(db, digest, *, portfolio=False, local=None):
     record = objects.get('FACT_PROJECTION', OWNER)
     if portfolio or local is not None:
         return {'version': record['version'], 'products': product_status(state, stamp()),
-                'short': personal_view(state)['short'], 'applied': state != previous}
+                'short': personal_view(state)['short'], 'applied': state != previous,
+                'trading_bots': trading_bots_view(state)}
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),
             'windows': state.get('windows', []), 'finance': finance_status(state),
@@ -905,6 +909,20 @@ def decision_overview(original):
     if overview.get('last_complete_overview'):
         overview['last_complete_overview'] = decision_overview(overview['last_complete_overview'])
     return overview
+
+
+def trading_bots_view(ledger):
+    def summary(entry):
+        return {**{k: entry[k] for k in ('requested_at', 'as_of', 'assets', 'gap') if k in entry},
+                'channel': entry['origin'].get('channel', 'GITHUB_MANUAL')}
+
+    api = ledger.get('trading_bots')
+    if not api:
+        return None
+    result = summary(api)
+    if api.get('last_verified'):
+        result['last_verified'] = api['last_verified']
+    return result
 
 
 def personal_view(ledger):
@@ -933,6 +951,9 @@ def personal_view(ledger):
             'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
                             for k, event in ledger.get('cash_events', {}).items()}}
     view.update({k: ledger[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows', 'flexible_available') if k in ledger})
+    bots = trading_bots_view(ledger)
+    if bots:
+        view['trading_bots'] = bots
     binance_portfolio.reconcile(view, ledger, 'USD-M')
     if 'coin_futures' in ledger:
         coin = ledger['coin_futures']
@@ -1091,4 +1112,4 @@ def sync_status(db):
     products = product_status(state, stamp())
     return {**products['USD-M'], 'version': record['version'] if record else None,
             'assets_as_of': state.get('overview', {}).get('as_of'),
-            'finance': finance_status(state), 'products': products}
+            'finance': finance_status(state), 'products': products, 'trading_bots': trading_bots_view(state)}

@@ -224,7 +224,8 @@ def _edition_correction(db, base, portfolio, market):
                 invalid = [asset for asset, row in original.get('web', {}).get('overview', {}).get('assets', {}).items()
                            if asset not in trading_accounts.STABLECOINS
                            and prior_positions.get(asset, {}).get('quantity') is not None
-                           and portfolio_holding(asset, row, original['scopes'].get('main_spot', {}))['quantity'] is None]
+                           and (original.get('bot_holdings', {}).get(asset) or
+                                portfolio_holding(asset, row, original['scopes'].get('main_spot', {})))['quantity'] is None]
                 if invalid:
                     return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
                             'accounting_correction': True, 'joint_conclusion': True,

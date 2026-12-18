@@ -189,8 +189,9 @@ def request(config, run_id, arguments, stdin):
         binding = call('trading.personal_ready', {})
         result = binding.get('result') or {}
         check = result.get('futures_refresh') or {}
+        bots = result.get('trading_bots_refresh') or {}
         if (not refresh or not config.get('binance_account') or not binding.get('ok')
-                or result.get('account_snapshot') or check.get('next') != 'CHECK_MAIN_WEB'):
+                or result.get('account_snapshot') or 'CHECK_MAIN_WEB' not in (check.get('next'), bots.get('next'))):
             return binding
         sys.path.insert(0, str(release / 'service'))
         sys.path.insert(0, str(release / 'scripts'))

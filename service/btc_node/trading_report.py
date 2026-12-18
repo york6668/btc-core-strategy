@@ -232,6 +232,9 @@ def account_statement_text(statement, pool):
         if qty is None:
             if row.get('last_verified_quantity') is not None:
                 line += '，上次核实数量 ' + quantity(row['last_verified_quantity'])
+            bot = row.get('last_verified_bot')
+            if bot:
+                line += '，机器人钱包最近核实 ' + quantity(bot['quantity']) + '（' + when(bot['as_of']) + '）'
             line += '，余额待对账'
         else:
             if known is not None and Decimal(known) < Decimal(qty):

@@ -654,6 +654,21 @@ def stale_btc_low(text, days):
     return False
 
 
+def btc_cost_review(result, inputs):
+    """Check the optional current-cost note against the same completed pair as the valuation."""
+    notes = result.get('assessments')
+    note = notes.get('BTC_REALIZED_COST') if isinstance(notes, dict) else None
+    pair = (inputs.get('BTC') or {}).get('realized_cost') or {}
+    if not isinstance(note, str) or not pair.get('implied_realized_price_usd'):
+        return None
+    cost = Decimal(pair['implied_realized_price_usd'])
+    for token in _MARKET_NUMBER.findall(unicodedata.normalize('NFKC', note)):
+        value = Decimal(token.replace(',', ''))
+        if abs(cost - value) <= Decimal('0.5').scaleb(value.as_tuple().exponent):
+            return None
+    return {k: pair[k] for k in ('day', 'price_usd', 'mvrv', 'implied_realized_price_usd')}
+
+
 def btc_low_review(result, days):
     findings = result.get('findings') or {}
     assessments = result.get('assessments') or {}
@@ -1247,11 +1262,12 @@ def account_constraint(result, policy, selected=None, *, at=None):
             facts = {'eligible': eligible, 'scheduled': funds['monthly'][unit], 'currency': unit}
     elif kind == 'CONCENTRATION':
         group = constraint.get('exposure')
-        from .trading_accounts import COMMON_EXPOSURES
-        group = next((name for name, members in COMMON_EXPOSURES.items() if group in members), group)
+        from .trading_accounts import risk_groups
+        group = next((name for name, members in risk_groups(funds).items() if group in members), group)
         exposure = funds.get('exposures', {}).get(group)
         rate, total = funds.get('usd_per_unit', {}).get(unit), funds.get('total_usd')
-        if not exposure or not rate or not total or Decimal(total) <= 0:
+        if (not exposure or exposure.get('value_usd') is None or exposure.get('distinct_wallet_times')
+                or not rate or not total or Decimal(total) <= 0):
             raise Conflict('identify the measured risk group, whole-account value and settlement-currency valuation')
         weights = policy['inputs']['weights']
         fraction = sum((Decimal(str(weights.get(a, 0))) for a in exposure['assets']), Decimal(0)) / 100
@@ -1729,8 +1745,11 @@ def _decision_case(selected, anchor, policy, *, states=None, subject=None):
     return {**anchor, 'state': case['state']}
 
 
-def basket_valuations(market_inputs, policy):
+def basket_valuations(market_inputs, policy, *, risk_funds=None):
     assets = set(policy['inputs']['weights'])
+    if risk_funds:
+        from .trading_accounts import risk_members
+        assets = risk_members(assets, risk_funds)
     return {source: value for source, value in market_inputs.items()
             if source.startswith('valuation/') and not assets.isdisjoint(value.get('assets', ()))}
 
@@ -2223,7 +2242,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         result = {**result, 'conditions': monthly_review_conditions(result, policy, risks, target, run['known_at'])}
     elif kind == 'TOPUP':
         for basket in policy['baskets'].values():
-            selected.update(basket_valuations(inputs, {'inputs': basket}))
+            selected.update(basket_valuations(inputs, {'inputs': basket}, risk_funds=policy.get('planning_funds')))
         if 'conditions' not in result:
             result = {**result, 'conditions': []}
     elif kind in ('OPPORTUNITY', 'POSITION'):

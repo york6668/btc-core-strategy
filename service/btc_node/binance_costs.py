@@ -22,7 +22,7 @@ EXPORTS = {
     'earn_reward_export': '理财 - 赚币',
     'rwusd_redemptions': '理财 - 赚币',
 }
-SCOPES = {'stock_orders', 'recurring_history', 'bot_history', 'earn_rewards', *EXPORTS}
+SCOPES = {'stock_orders', 'stock_conversion', 'recurring_history', 'bot_history', 'earn_rewards', *EXPORTS}
 ZERO = Decimal(0)
 REALTIME_REWARD = 'Simple Earn Real-Time APR'
 TIER_REWARD = 'Simple Earn Flexible Interest'
@@ -252,6 +252,21 @@ def bot_history(item):
     return stamp(start), stamp(end), rows
 
 
+def stock_conversion(item):
+    if item.get('columns') != ['时间', '类别', '资产', '数量', '备注'] or len(item['rows']) != 2:
+        raise ValueError('read both legs of one stock conversion from the wallet overview')
+    zone = timezone(timedelta(minutes=int(item['display_offset_minutes'])))
+    legs = {kind: (stamp(datetime.strptime(at, '%Y/%m/%d %H:%M:%S').replace(tzinfo=zone)),
+                   symbol(asset), dec(delta, signed=True)) for at, kind, asset, delta in item['rows']}
+    if set(legs) != {'bStock - 代币兑换', '股票 - 代币兑换'}:
+        raise ValueError('missing stock or token side of the conversion')
+    at, token, quantity = legs['bStock - 代币兑换']
+    when, equity, shares = legs['股票 - 代币兑换']
+    if at != when or equity == token or shares * quantity >= 0 or utc(at) > utc(item['as_of']):
+        raise ValueError('unmatched stock conversion')
+    return {'time': at, 'token': token, 'token_delta': num(quantity), 'equity': equity, 'share_delta': num(shares)}
+
+
 def ingest(state, scope, item):
     path = urlsplit(item['url'])
     exported = scope in EXPORTS
@@ -260,11 +275,20 @@ def ingest(state, scope, item):
     reward_page = scope == 'earn_rewards'
     bot_page = scope == 'bot_history'
     expected = {'stock_orders': '/zh-CN/my/orders/stocks/orderhistory',
+                'stock_conversion': '/zh-CN/my/wallet/history/overview',
                 'earn_rewards': '/zh-CN/my/earn/history/simple-earn/flexible',
                 'bot_history': '/zh-CN/my/orders/trading-bots/tradehistory',
                 'recurring_history': '/zh-CN/my/orders/convert/recurringorder'}.get(scope, '/zh-CN/my/download-center')
     if path.scheme != 'https' or path.netloc != 'www.binance.com' or path.path != expected:
         raise ValueError('use the original main-account history for this product')
+    if scope == 'stock_conversion':
+        row = stock_conversion(item)
+        history = state.setdefault('finance', {}).setdefault(scope, {'records': {}, 'windows': []})
+        key = fingerprint(encode([row['time'], row['token']]))
+        if history['records'].setdefault(key, row) != row:
+            raise Conflict('different stock movements for the same conversion')
+        history['as_of'] = max(item['as_of'], history.get('as_of', item['as_of']), key=utc)
+        return  # A two-leg observation cannot extend account-activity coverage.
     if bot_page:
         start, end, rows = bot_history(item)
         scope = 'bot_trades'
@@ -481,6 +505,16 @@ def movements(finance, *, stock_rows=None):
     counterpart = defaultdict(lambda: ZERO)
     exchanges = defaultdict(lambda: defaultdict(lambda: ZERO))
     rows = finance.get('account_activity', {}).get('records', {})
+    # A complete statement supersedes overlapping page observations. Do not add the
+    # same two movements twice, or treat a change of asset form as a cash sale.
+    windows = finance.get('account_activity', {}).get('windows', ())
+    conversions = finance.get('stock_conversion', {}).get('records', {}).values()
+    for event in conversions:
+        at, asset = event['time'], event['equity']
+        equity.add(asset)
+        if not any(utc(start) <= utc(at) <= utc(end) for start, end in windows):
+            add(event['token'], at, Decimal(event['token_delta']), None, 'STOCK_CONVERSION')
+            add(asset, at, Decimal(event['share_delta']), None, 'STOCK_CONVERSION')
     for reward in supplementary_rewards(finance):
         qty = Decimal(reward['delta'])
         add(reward['asset'], reward['time'], qty, {reward['asset']: qty}, reward['operation'])
@@ -601,8 +635,13 @@ def finance_status(state):
 def products(ledger):
     rows = ledger.get('overview', {}).get('assets', {})
     result = dict.fromkeys(rows, 'SPOT')
+    bots = ledger.get('trading_bots', {})
+    for group in (bots.get('last_verified', {}), bots.get('assets', {})):
+        result.update({a: 'SPOT' for a, r in group.items() if Decimal(r.get('quantity', '0')) > 0})
     for r in ledger.get('finance', {}).get('stock_orders', {}).get('records', {}).values():
         result[r['asset']] = 'EQUITY'
+    for r in ledger.get('finance', {}).get('stock_conversion', {}).get('records', {}).values():
+        result[r['equity']] = 'EQUITY'
     for r in ledger.get('finance', {}).get('account_activity', {}).get('records', {}).values():
         if r['asset'].startswith('EQ_'):
             result[r['asset'][3:]] = 'EQUITY'
@@ -919,7 +958,7 @@ def cost_reconciliation(row, entry):
     return result
 
 
-def account(ledger, marks, connector=None, spot=None, prior=None):
+def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holdings=None):
     from .binance_ledger import portfolio_holding
 
     finance = ledger.get('finance', {})
@@ -928,6 +967,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
     overview = ledger.get('overview', {})
     assets = overview.get('assets', {})
     subjects = set(assets) | set(moves)
+    subjects.update(bot_holdings or {})
     if connector:
         subjects.update(connector)
     result = {}
@@ -935,7 +975,27 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
     priced_any = False
     for a in sorted(subjects):
         row = assets.get(a)
-        if row:
+        tracked = (bot_holdings or {}).get(a)
+        if tracked:
+            if tracked['quantity'] is None:
+                result[a] = {k: tracked[k] for k in ('quantity', 'last_verified_quantity', 'last_verified_bot',
+                                                     'current_components', 'gap')
+                             if k in tracked}
+                result[a].update(known_quantity='0', unknown_quantity=None, quantity_as_of=tracked.get('as_of'))
+                previous = (prior or {}).get('positions', {}).get(a, {})
+                anchor = previous.get('balance_reconciliation') or {}
+                if anchor.get('status') == 'UNRECONCILED':
+                    result[a]['balance_reconciliation'] = anchor
+                if row and row['as_of'] == result[a]['quantity_as_of']:
+                    result[a]['quantity_quantum'] = row.get('quantity_quantum')
+                mark = dollar_mark(a, marks)
+                if mark:
+                    result[a].update(price_usd=num(mark[0]), mark_as_of=mark[1], mark_source=marks[a]['source'])
+                continue
+            qty, end = Decimal(tracked['quantity']), tracked['as_of']
+            # A newer signed quantity has no new displayed cost price. Keep the web observation unmodified.
+            row = {'quantity_quantum': '0'}
+        elif row:
             qty = Decimal(row['quantity'])
             end = row['as_of']
             if spot and spot.get('view') and utc(spot['as_of']) > utc(end):
@@ -1042,7 +1102,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None):
                 entry.update(native_price=quote['price'], native_price_currency=quote['currency'],
                              native_mark_as_of=quote['as_of'])
             entry['missing_valuation_pair'] = (quote['currency'] if quote else a) + '/USD'
-        if row:
+        if row and not tracked:
             reconciliation = cost_reconciliation(row, entry)
             if reconciliation:
                 entry['reconciliation'] = reconciliation
