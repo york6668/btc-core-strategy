@@ -649,7 +649,7 @@ def _pending_contracts(api):
     return text
 
 
-def _futures_observation(policy):
+def _futures_observation(policy, *, brief=False):
     check = policy['futures_refresh']
     current = policy.get('position_confirmation') if policy['position_status'] in ('ABSENT', 'PRESENT') else None
     observation = current or policy.get('last_verified_position')
@@ -670,13 +670,19 @@ def _futures_observation(policy):
         if current.get('source') == 'BINANCE_API_READONLY':
             api = check.get('readonly_api') or {}
             if api.get('positions', {}).get('as_of') == current['as_of'] and not api['positions'].get('gap'):
+                if brief and all(not api[k].get('gap') and api[k].get('target_count') == 0
+                                 and millis(api[k]['as_of']) // 60000 == millis(current['as_of']) // 60000
+                                 for k in ('open', 'conditional')):
+                    return text + 'BTCUSDT 普通委托和条件委托均为 0。'
                 text += _pending_contracts(api)
             else:
                 text += '同期委托待核。'
             return text
         pending = check.get('open_order_tab') or {}
-        if pending.get('count') and pending.get('as_of') == observation['as_of']:
+        if (pending.get('count') or (brief and pending.get('count') == 0)) and pending.get('as_of') == observation['as_of']:
             text += f"同页显示当前委托 {pending['count']} 条，未计入仓位。"
+        if brief:
+            text += '本次网页记录未分列普通委托和条件委托。'
         return text
     gap = check.get('gap')
     api = check.get('readonly_api')
@@ -692,7 +698,7 @@ def _futures_observation(policy):
             'KEYCHAIN_LOCKED': '本机钥匙串暂不可读。',
             'IMPORT_UNCONFIRMED': '本机未确认只读回执入库。'
         }.get(local, '本机只读查询本轮未完成。')
-    if api and any(api[key].get('target_count') for key in ('open', 'conditional')):
+    if api and (brief or any(api[key].get('target_count') for key in ('open', 'conditional'))):
         text += _pending_contracts(api)
     if gap in ('LATER_TRADE', 'POSITION_CONFLICT'):
         reason = '仓位取数期间或之后还有成交' if gap == 'LATER_TRADE' else '同一时点的两份仓位记录不一致'
@@ -723,7 +729,22 @@ def _futures_observation(policy):
     return text + local_issue + issue + '，' + recovery + '。'
 
 
-def _main_hedge_line(payload, choice, transition):
+def silent_hedge_review(record, *, at, current):
+    """A private run conclusion for review, never a new display or a renewed delivery deadline."""
+    payload = record['payload']
+    policy, result = payload['policy'], payload['result']
+    if (policy.get('position_account') != 'MAIN' or not policy.get('futures_refresh')
+            or policy.get('review_focus') != trading_decisions.SHORT_REVIEW):
+        return None
+    unit = result.get('unit_assessment') or {}
+    if (not current or result['decision'] == 'UNRESOLVED' or 'research_price' not in unit
+            or not (unit.get('protection') or {}).get('until') or not result.get('valid_until')
+            or utc(at) >= trading_hedge.advice_deadline(result)):
+        return _futures_observation(policy, brief=True) + '本轮保护方向待复评。'
+    return _main_hedge_line(payload, position_action(record), None, brief=True)
+
+
+def _main_hedge_line(payload, choice, transition, *, brief=False):
     status = payload['policy']['position_status']
     if payload['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW:
         result = payload['result']
@@ -739,7 +760,7 @@ def _main_hedge_line(payload, choice, transition):
             prefix = ''
             refreshed = payload['policy'].get('futures_refresh')
             if refreshed:
-                prefix = _futures_observation(payload['policy'])
+                prefix = _futures_observation(payload['policy'], brief=brief)
             last = payload['policy'].get('last_verified_position') or {}
             prior = last.get('status') if status == 'LAST_VERIFIED' else None
             alternative = ''
@@ -753,7 +774,7 @@ def _main_hedge_line(payload, choice, transition):
                 flat = branches['ABSENT']
                 opening = '考虑新开保护' if flat['decision'] == 'INCREASE' else '暂不开保护'
                 premise = '若仍为空仓' if prior == 'ABSENT' else '空仓时'
-                flat_text = f"{premise}，{opening}。{flat['reason']}"
+                flat_text = f"{premise}，{opening}。" + ('' if brief else flat['reason'])
                 if prior == 'PRESENT':
                     alternative = flat_text
                 else:
@@ -776,6 +797,10 @@ def _main_hedge_line(payload, choice, transition):
                 end = trading_hedge.advice_deadline(result).astimezone(DAY)
                 when = end.strftime('%m/%d %H:%M:%S' if end.second or end.microsecond else '%m/%d %H:%M')
                 action += f'。本轮保护判断仅在 {when} JST 前有效'
+            if brief:
+                limit = '' if quote else '缺本轮可成交报价，仅作条件判断。'
+                trigger = (result.get('report_focus') or {}).get('reassess_when') or unit.get('reassess_when', '')
+                return limit + prefix + action + '。' + alternative + trigger
             return prefix + action + '。' + alternative + price + _hedge_tradeoff(unit, status) + (transition + '。' if transition else '')
         protection = (payload['result'].get('unit_assessment') or {}).get('protection')
         confirmation = payload['policy'].get('position_confirmation') or {}

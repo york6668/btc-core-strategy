@@ -259,7 +259,10 @@ TRADING_FIELDS = {
     'feedback': ({'decision_id': TEXT, 'before_report_id': TEXT, 'writing_inputs': {'type': 'boolean'},
                   'risk_seed_inputs': {'type': 'boolean'}, 'public_writing_inputs': {'type': 'boolean'}}, []),
     'inherit_feedback': ({'retain': OBJECTS}, []),
-    'assess_feedback': ({'outcome': TEXT, 'reason': TEXT, 'evidence': OBJECTS,
+    'assess_feedback': ({'outcome': {**TEXT, 'description': 'For SILENT, keep the returned silent_hedge.summary in '
+                                    'the private run conclusion with its original observation time, conditions and '
+                                    'expiry. A silent review is not a delivered report.'},
+                         'reason': TEXT, 'evidence': OBJECTS,
                          'unchanged_spot_risk': obj({'base_report_id': TEXT, 'portfolio': OBJECT, 'reason': TEXT},
                                                     ['base_report_id','portfolio','reason'])},
                         ['outcome','reason','evidence']),

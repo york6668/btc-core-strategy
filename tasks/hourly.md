@@ -192,4 +192,6 @@
 
 历史尝试沿 `archived_attempts` 查原目标和原绑定。对仍为 SENDING 或 UNKNOWN 且已有原请求绑定的归档尝试，明确取得原请求对应的完成正文后，用 `trading.record_delivery` 的 CONFIRM_ARCHIVED 追加核收。原正文、请求和发送记录保留原身份。
 
-本轮结束时回收确切研究、决定及实际反馈状态，由 `btc-core finish --run-id <原生运行身份>` 关闭执行。原任务的最终回复按正式报告中已采纳的同一动作简述变化，补仓用用户可见结论，核收链接及运行完成信息另列。内部情景价、观察时间和条件留给复评。确有同轮正式送达时，核对报告 run_ref 等于本轮 run_id、status=DELIVERED，再用其 destination.thread_id 与 receipt.assistant.record_ref 给该条正式消息的链接。本轮静默、交付待核或仅恢复早前报告时写对应结果。下一实际运行按各自期限续接原条件、确切结果和未决义务。研究待办、市场兑现和送达由其各自事实记录推进。
+在 `trading.assess_feedback` 实际返回 SILENT 时，读取同一回执的 `silent_hedge.summary`（接续用本轮 `trading.feedback` 的 `feedback_assessment.silent_hedge.summary`）。这条私人复评供原任务结语和助手核对，未单独发正式报告。最终回复正文写“本轮静默复评”并保留这条摘要，含主账户核对来源、实际时点、仓位、普通与条件委托、适用动作和原截止。保留条件与提前失效依据。写结语前若判断已到期或有新反证，只保留查仓事实并说明需重评。没有同轮凭据不能从上次实收补成新核实。仅刷新事实维持静默，不在通知标题、inbox 摘要写账户数据，不增加投递或续期旧报告。
+
+本轮结束时回收确切研究、决定及实际反馈状态，由 `btc-core finish --run-id <原生运行身份>` 关闭执行。原任务的最终回复按本轮已采纳的动作简述变化，补仓用用户可见结论，核收链接及运行完成信息另列。内部情景价和采样细节留给复评。确有同轮正式送达时，核对报告 run_ref 等于本轮 run_id、status=DELIVERED，再用其 destination.thread_id 与 receipt.assistant.record_ref 给该条正式消息的链接。本轮静默、交付待核或仅恢复早前报告时写对应结果。下一实际运行按各自期限续接原条件、确切结果和未决义务。研究待办、市场兑现和送达由其各自事实记录推进。

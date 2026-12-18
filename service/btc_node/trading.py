@@ -2393,7 +2393,7 @@ def _require_current_feedback_review(db, run, release, market):
     if comparison and comparison['requires_adoption']:
         raise Conflict('adopt the joint effect of the current market scenarios before choosing silence')
     if not scope:
-        return
+        return hedge
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     if trading_portfolio.public_review_inputs(db, records, run['known_at']):
         raise Conflict('assess the outstanding public changes on their affected portfolio members before choosing silence')
@@ -2407,6 +2407,23 @@ def _require_current_feedback_review(db, run, release, market):
         due = _unchecked_due_condition(state)
         if due:
             raise Conflict('check the due decision condition before choosing silence: ' + subject + '/' + due)
+    return hedge
+
+
+def _silent_hedge(db, run, snapshot, hedge):
+    """Only carry the reviewed decision attached to this run's own market and personal snapshot."""
+    from . import trading_delivery as delivery
+    ref = hedge.get('current')
+    if not ref or not snapshot.get('account_snapshot'):
+        return None
+    record = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
+    if (not record or reference(record) != ref or record['source_ref'] != run['ref']
+            or record['scope'] != 'PERSONAL' or record['payload']['subject'] != trading_policy.POSITION_SUBJECT
+            or record['payload'].get('market') != snapshot.get('market_binding')
+            or (record['payload'].get('account_basis') or {}).get('snapshot') != snapshot['account_snapshot']):
+        return None
+    text = delivery.silent_hedge_review(record, at=run['known_at'], current=hedge['review']['status'] == 'CURRENT')
+    return {'decision': ref, 'summary': text} if text else None
 
 
 def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_spot_risk=None):
@@ -2453,7 +2470,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         status = delivery.context(db, destination=destination(db), at=run['known_at'])
         if not correction and (status['daily_due'] or status['due_obligation_ids']):
             raise Conflict('daily or due material feedback is outstanding; check the original obligation and delivery')
-        _require_current_feedback_review(db, run, release, market)
+        hedge = _require_current_feedback_review(db, run, release, market)
     if correction:
         obligation = delivery.require_report(db, subject='material-feedback', trigger_ref=correction['report_id'],
                                             reason=correction['reason'], kind='CORRECTION', due_at=run['known_at'],
@@ -2461,6 +2478,10 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         outcome, reason = 'REPORT_REQUIRED', correction['reason']
     result = {'outcome': outcome, 'reason': plain(reason, 'actual feedback basis'), 'evidence': refs,
               'decided_at': run['known_at'], 'recorded_by': 'ASSESS_FEEDBACK'}
+    if outcome == 'SILENT':
+        reviewed = _silent_hedge(db, run, snapshot, hedge)
+        if reviewed:
+            result['silent_hedge'] = reviewed
     if snapshot.get('market_binding') and outcome == 'REPORT_REQUIRED':
         trading_fund_flows.check_report(db, snapshot['market_binding'], result['reason'])
     if unchanged_spot_risk is not None:
