@@ -7,6 +7,7 @@ import re
 from decimal import Decimal
 
 from .codec import Conflict, millis, utc
+from .binance_ledger import current_spot_fee
 from . import trading_decisions as dec
 
 
@@ -428,7 +429,7 @@ def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
             raise Conflict('use the quoted payment currency of the basket')
         if item.get('basis') == 'MAIN':
             actual = funds.get('spot_fees', {}).get(asset + unit, {})
-            if actual.get('scope') != 'MAIN' or millis(actual['as_of']) > millis(at):
+            if not current_spot_fee(actual, at):
                 raise Conflict('the synchronized main account has no applicable taker rate for this pair')
             model['legs'][asset] = {**actual, 'rate_pct': actual['taker_pct'], 'minimum': '0', 'currency': unit}
             continue
@@ -492,7 +493,7 @@ def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
             if not quote.get('asks'):
                 raise Conflict('use current native depth for the funding conversion')
             commission = funds.get('spot_fees', {}).get(base + unit, {})
-            if commission.get('scope') != 'MAIN' or millis(commission['as_of']) > millis(at):
+            if not current_spot_fee(commission, at):
                 raise Conflict('price the main-account conversion fee for this pair')
             model['conversion'] = {'from': funding, 'to': target, 'offer': quote, 'commission': commission}
         elif conversion:

@@ -1473,17 +1473,21 @@ def invoke(db, method, params):
         if ref:
             account = trading_accounts.snapshot(db, ref)
             bots = {**account.get('trading_bots_refresh', {}), 'next': 'PINNED'}
+            fees = {'next': 'PINNED', 'pairs': []}
             valuation_products = {}
         else:
             web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
             account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
             bots = trading_accounts.trading_bots_refresh(web['payload'] if web else {}, initial, run['known_at'])
             valuation_products = products(web['payload']) if web else {}
+            scope = run_policies(db, run, release)[0] if valuation_products else {}
+            fees = trading_accounts.spot_fees_refresh(account.get('web', {}), scope, valuation_products,
+                                                       run['known_at'])
         refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
                                                    run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
                                                    local_check=account.get('local_check'))
         return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh,
-                'trading_bots_refresh': bots, 'valuation_products': valuation_products}
+                'trading_bots_refresh': bots, 'spot_fees_refresh': fees, 'valuation_products': valuation_products}
     if action == 'import_accounts':
         frozen_market(db, run)
         return trading_accounts.import_snapshot(db, run, material(db, run))

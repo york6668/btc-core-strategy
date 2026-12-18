@@ -3,6 +3,7 @@ from decimal import Decimal, ROUND_DOWN
 
 from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
 from .codec import Conflict, encode, fingerprint, millis
+from .binance_ledger import current_spot_fee
 from .trading_accounts import COMMON_EXPOSURES, STABLE_POOL, marginal_cash_yield
 
 BASKET_NAMES = {'basket-557f70cff0106ce45574': 'BTC／BNB 组', 'basket-bbb31e53212abf64dfd4': '美股与黄金组',
@@ -79,17 +80,12 @@ def comparison_fees(db, request, basket, funds, at, books, offer, recovery, mark
                                        execution_basis={'market': market, 'run': run_ref})
     if not recovery or offer or not weights or books.keys() != weights.keys() or unit not in ('USDT', 'USDC'):
         return None
-    # Binance reassesses VIP levels daily at 08:00 UTC. Do not silently carry
-    # a displayed personal tariff over the next assessment.
-    cutoff = millis(at)
-    since = cutoff - (cutoff - 8 * 3_600_000) % 86_400_000
     for asset in weights:
         book = books[asset]['offer']
         fee = funds.get('spot_fees', {}).get(asset + unit, {})
         if (book.get('currency') != unit or book.get('asset') != asset
                 or not book.get('asks') or not book.get('filters', {}).get('LOT_SIZE')
-                or fee.get('scope') != 'MAIN' or fee.get('bnb_available') is not False
-                or not since <= millis(fee['as_of']) <= cutoff):
+                or not current_spot_fee(fee, at) or fee.get('bnb_available') is not False):
             return None
     legs = {a: {'currency': unit, 'basis': 'MAIN'} for a in weights}
     return {**trading_entry.fee_terms(db, {'legs': legs}, weights, funds, unit, at), 'from_books': True}
@@ -318,10 +314,10 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     result = {'cash': cash, 'market': market, 'account_basis': policy.get('account_view', {}).get('basis'),
               'baskets': {key: {**basket, 'valuation_gaps': value_gaps(topup.basket_valuations(selected, basket), basket, at)}
                           for key, basket in baskets.items()}}
-    # Keep each pair's timestamp visible before the author selects the payment route.
+    # Historical observations stay in the ledger, not in the list of applicable tariffs.
     if funds.get('spot_fees'):
         result['spot_fees'] = {pair: rate for pair, rate in funds['spot_fees'].items()
-                               if rate.get('scope') == 'MAIN' and millis(rate['as_of']) <= millis(at)}
+                               if current_spot_fee(rate, at)}
     if any(src.get('last_flexible_check') for src in funds.get('cash_sources', {}).values()):
         result['cash_sources'] = funds['cash_sources']
     if recovery:

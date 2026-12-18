@@ -208,6 +208,38 @@ async function binanceSpotFee(tab, detail) {
   return {url, as_of: new Date().toISOString(), original: await detail.innerText({timeoutMs:3000})};
 }
 
+// Use one new, dedicated tab for the missing pairs from trading.personal_ready.
+async function binanceSpotFeeBatch(tab, pairs) {
+  if (!Array.isArray(pairs) || !pairs.every(p=>typeof p==='string' && /^[A-Z0-9]+_(USDC|USDT)$/.test(p)))
+    throw Error('需要原交易任务列出的现货交易对');
+  const rows=[], gaps={}, page=tab.playwright;
+  const needsLogin=async()=>/登录会话已超时|执行安全验证|通过通行密钥验证|请使用通行密钥完成验证|(?:link|button) "登录"/.test(await page.domSnapshot());
+  for (const pair of new Set(pairs)) {
+    const url='https://www.binance.com/zh-CN/trade/'+pair+'?type=spot';
+    await tab.goto(url);
+    if (await tab.url()!==url) { gaps[pair]='PAGE_CHANGED'; break; }
+    const entry=page.getByRole('button',{name:'手续费等级',exact:true});
+    const detail=page.getByRole('tooltip').filter({hasText:'您的费率等级'});
+    try {
+      await entry.waitFor({state:'visible',timeoutMs:9000});
+      if (await needsLogin()) { gaps[pair]='LOGIN_REQUIRED'; break; }
+      if (!await detail.isVisible()) await entry.click({timeoutMs:3000});
+      await detail.waitFor({state:'visible',timeoutMs:5000});
+    } catch (error) {
+      if (!/timeout|timed out/i.test(String(error))) throw error;
+      if (await tab.url()!==url || await needsLogin()) { gaps[pair]='SESSION_UNAVAILABLE'; break; }
+      gaps[pair]='DETAIL_UNAVAILABLE'; continue;
+    }
+    const row=await binanceSpotFee(tab,detail);
+    const lines=row.original.split('\n').map(s=>s.trim()).filter(Boolean);
+    if (row.url!==url || lines[2]!==pair.replace('_','/') || lines[4]!=='没有BNB可用' || lines[6]!=='Taker(吃单)') {
+      gaps[pair]='CHECK_FEE_BASIS'; continue;
+    }
+    rows.push(row);
+  }
+  return {spot_fees:rows.length?{rows,as_of:rows[rows.length-1].as_of}:null,gaps};
+}
+
 async function binancePositions(tab) {
   const url=await tab.url(), page=tab.playwright;
   const address=new URL(url);

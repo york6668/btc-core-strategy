@@ -115,6 +115,25 @@ def frozen_btc_mark(market, digest):
                 'source': 'binance_spot_1h', 'market_digest': digest}
 
 
+def spot_fees_refresh(web, policies, products, at):
+    """Only refresh the dated spot pairs used for active original-weight recovery comparisons."""
+    fees = web.get('spot_fees', {})
+    pairs = set()
+    for policy in policies.values():
+        if policy['kind'] != 'TOPUP' or policy['inputs'].get('opportunity_basis') != 'DISCOUNT_RECOVERY':
+            continue
+        for basket in policy['baskets'].values():
+            unit = basket['currency']
+            if unit not in STABLECOINS:
+                continue
+            for asset in basket['weights']:
+                if products.get(asset) == 'SPOT':
+                    pairs.add((asset, unit))
+    missing = [f'{asset}_{unit}' for asset, unit in sorted(pairs)
+               if not binance_ledger.current_spot_fee(fees.get(asset + unit), at)]
+    return {'next': 'CHECK_MAIN_WEB' if missing else 'READY' if pairs else 'NOT_TRACKED', 'pairs': missing}
+
+
 def trading_bots_refresh(ledger, material, at):
     """The account's futures clock says nothing about the trading-bot wallet."""
     opened = millis(material['market_review']['assessed_at'])

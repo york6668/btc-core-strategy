@@ -19,6 +19,14 @@
 
 若代币变化无法由交易解释，查[主账户资金流水总览](https://www.binance.com/zh-CN/my/wallet/history/overview)。在全部资产、同一秒完整两侧均可见的页面用 `binanceStockConversion(tab, 页面所示时间)` 读[股票和代币兑换](https://www.binance.com/en/support/faq/detail/f0d41139fadc4790bf9a4c0c7bce2e88)，以 `{stock_conversion: movement}` 同步到本机。采用两侧实际数量，不补造交易、现金或成本，不延长完整流水区间。按已核原股和代币各自的货币、时间、报价与情景分别算损益，合并同一标的风险，正式篮子的权重不变。
 
+## 现货费率核对
+
+原配比补仓按交易对使用主账户吃单费率。[币安等级每日复核](https://www.binance.com/en/support/announcement/detail/7eb7da9adde645df9bcd50a9b33c80f8)后，旧费档仅保留原时点。UTC 08:00 起使用新一期证据。合约与机器人仓位的实核不能推断现货费率。
+
+1. 公开冻结后先查 `trading.personal_ready`。只有 `spot_fees_refresh.next=CHECK_MAIN_WEB` 时，才需要补查其 `pairs`。有合约或钱包实数先保存。使用同一个已核主账户，按下文 `binanceWebAccess(dashboard)` 确认 READY。不要开启其他会话或尝试代做验证。
+2. 用本次新开的空白标签调用 `const fees=await binanceSpotFeeBatch(tab,spot_fees_refresh.pairs)`。它按交易对只读“手续费等级”，核对当前币对、吃单行和 BNB 可用条件。查看 gaps，只提交已核行。遇到登录或验证要求停在该步。勿修改抵扣开关、下单或改变任何交易设置。
+3. 若 `fees.spot_fees` 有值，单独运行一次 `btc-core web-sync`，用 `binanceSave(receiver,dashboard,access.identity,{spot_fees:fees.spot_fees})` 交给本机。回读 `trading.personal_ready`，只关闭本次打开的标签。READY 表示当期费率已观察，实际收费币种和能否按普通费率计算仍看补仓预览。剩余缺项按证据列明条件和代价。已 PINNED 的快照不重绑。
+
 ## 每轮保护建议之前
 
 原生 `trading.personal_ready` 在本轮缺少主账户仓位且未绑定个人账本时，先用 Mac 钥匙串核对。直接进入个人配置时走同一入口。程序核对主账户和权限，分别取 U 本位与币本位全部仓位、普通及条件委托，并分两段查近 14 天 BTCUSDT 与 BTCUSD_PERP 的订单、成交。按每项各自时间和缺口使用，核对期间若出现新成交，重新确认实际仓位。已有本轮直接证据就复用。相同运行的入库回执丢失时用原摘要接续。主账户资料只在本机原事实通道与 Docker 中处理。交易任务不启动首次配置。

@@ -6,9 +6,11 @@
 
 ## 公开冻结后核对主账户
 
-先调原生入口 `trading.personal_ready`。个人快照尚未绑定且本轮缺少直接证据时，宿主优先用 Mac 钥匙串中的只读密钥核对主账户并写回 Docker。本轮重复进入复用回执。分别核 `futures_refresh.next` 和 `trading_bots_refresh.next`，`local_check` 仅说明本机读取结果。合约已核仍要看科技组的机器人钱包。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
+先调原生入口 `trading.personal_ready`。个人快照尚未绑定且本轮缺少直接证据时，宿主优先用 Mac 钥匙串中的只读密钥核对主账户并写回 Docker。本轮重复进入复用回执。分别核 `futures_refresh.next`、`trading_bots_refresh.next`、`spot_fees_refresh.next`，`local_check` 仅说明本机读取结果。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
 
 若机器人钱包为 `CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[机器人钱包核对](../skill/btc-core-strategy/references/binance-web.md#机器人钱包核对)用已登录主账户补缺，重读上述入口。逐项用已核数量及时间，持仓有变时核对机器人成交。缺项保留上次实核及本轮缺口，不把未知当成零。持仓已核不代表历史成本完整。机器人资金不进可用现金池，钱包分项和账户总量只计一次。若为 `PINNED`，本轮按已绑定版本，晚到资料留给下轮。
+
+若 `spot_fees_refresh.next=CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[现货费率核对](../skill/btc-core-strategy/references/binance-web.md#现货费率核对)用 `binanceSpotFeeBatch` 只补查 pairs，独立同步后重读 `trading.personal_ready`。费率缺项不耽误已核仓位、定投或保护。补仓按当期费用或注明假设的情景重算。
 
 若本轮 `futures_refresh` 为 `READY` 且覆盖类型为 `MAIN_API_AS_OF`，采用本机已验收的主账户只读接口仓位。按各自取数时间核对普通委托、条件委托与成交。手动工作流由用户按需启动，定时任务不启动或重跑，不接触密钥或产物。只在本轮快照内使用当轮实核，更早结果说明原时点。
 
