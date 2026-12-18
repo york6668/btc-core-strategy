@@ -932,6 +932,26 @@ def _display_match(body, displayed):
     return 'MISMATCH'
 
 
+def spot_display_review(db, attempts):
+    """Point the private author to missing per-holding passages without accepting a partial display."""
+    review = []
+    for item in attempts:
+        if (item.get('status') != 'CORRECTION_REQUIRED' or item.get('text_match') != 'MISMATCH'
+                or item.get('superseded_by')):
+            continue
+        terms = (item.get('document') or {}).get('allocation_terms') or {}
+        impacts = (terms.get('spot') or {}).get('assessments') or {}
+        if not impacts:
+            continue
+        displayed = _restore_links(item['receipt']['assistant']['body'])
+        source = _body(db, item)
+        missing = [name for name, entry in impacts.items()
+                   if (text := entry.get('report_impact')) and text in source and text not in displayed]
+        if missing:
+            review.append({'report_id': item['report_id'], 'assessments': sorted(missing)})
+    return review
+
+
 def _archive(db, path):
     item = db.one('SELECT digest FROM documents WHERE document_key=%s AND kind=%s',
                   (identity('strategy', path), 'FILE'))

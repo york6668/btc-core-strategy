@@ -97,6 +97,8 @@
 
    月度三组按原配比评估。另用 trading.portfolio_decision 顶层 spot_discipline={decision:HOLD／REDUCE／UNRESOLVED,reason} 评估存量，逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持给 reductions（原币数量）及 cases[asset]={source,quote,tradeoff}，核对减持前后数量与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
 
+   公开市场冻结后，在采纳组合前核对 `trading.feedback {}` 中的 `spot_display_review`。这里仅列原报告和实收未逐字呈现的逐项说明名称。按本轮证据独立裁决。存量 reason 说整体取舍，单项动作、限制及改判条件由对应 report_impact 完整说明，避免把同一个判断用近似句写两遍。重评这些项时核对新原句、原方向、费用、单位和适用条件。文字修正不改变投资判断，不省略尚未解决的限制。
+
    公开研究截止与政策采用时点分别保留。市场冻结后登记的有效政策用于当前个人配置；补录后重读 trading.personal，按其当前 policy_basis 与 source.version 继续，历史决定仍沿原政策绑定复评。
 
    对有效 TOPUP，先看 inputs.sizing。AVAILABLE_CASH_PERCENT 使用 `trading.personal {"topup_comparison":{}}` 读取同版 Docker 账本的已核可用 USDC＋USDT、已建议待结算款、两期定投日期和共同可补资金。已确认到账或到期资金按日期计入。只核实部分余额时用已核下限，资金待核时逐组保留未知。全账户敞口、原始成本和既有浮亏用于判断风险。额外补仓与本期定投各自评估。
@@ -189,6 +191,8 @@
 投递沿原已授权目的地和实际可用原生入口。先核目标真实游标，再用 `trading.begin_delivery {report_id,anchor_ref}`。仅首次明确返回 ready_to_send=true 时，使用返回的原目的地及确切 request_body 发起实际调用。公开风险先行投递时，在同一获准工具编排内解析回执、把原请求字节直接交给已核目的地，回读正文在该编排内核对并登记。公开研判上下文只接收投递身份、状态和核对结果，不打印 request_body、个人段落或完整回读。按[正式服务的原生投递回执接口](../service/README.md#原生投递回执)登记工具受理、绑定实际原请求并核对其完成正文。投递回执和源稿保留原身份。效果无法确认时沿原尝试保留 UNKNOWN；明确拒绝时只停止对应发送，沿原证据保留义务。失败及未知范围、回读和更正按[当前交付方法](../skill/btc-core-strategy/references/market-reporting.md#当前交付)处理。
 
 核收时 `assistant.tool_calls` 给同一原生回合的实际调用列表，已核无调用给 `[]`。类型错误只修回读材料，核实原请求和完成回合再按原身份 CONFIRM。不能凭计数认定无调用，也不能因此换稿重发。
+
+实收文字确有差异时保留原回执和待更正状态。逐项核实是否影响动作、金额、理由、时限和风险。影响判断的沿原流程及时更正。若仅文字差异且判断完整，避免为了补一个字重复投递同样内容。将未核过的事项留给原任务，在下一份有效报告中用 `supersedes` 和原义务身份承接，并核对新正文。交付待核的结语不把显示当作正式核收，写明查仓时间与保护截止。结语时已到期的方向只供回顾，不作为当前建议。
 
 承接仍有效的历史反馈时，用 `trading.inherit_feedback {retain:[{review_id,reason}]}` 取得义务。新正文覆盖该含义时，将返回的 `inherited` 中相应身份列入 `obligation_ids`，在 `legacy_coverage` 中按该身份说明实际覆盖方式。
 

@@ -2075,6 +2075,8 @@ def feedback(db, run, release, action, params):
                           'pending_report_ids': [item['report_id'] for item in status.get('pending', ())],
                           'reconcile_report_ids': [item['report_id'] for item in status['reconcile']],
                           'writing_inputs': {'allocation': {'status': 'NEEDS_ADOPTION'}}}
+                if not params and (notice := delivery.spot_display_review(db, status['reconcile'])):
+                    result['spot_display_review'] = notice
                 if 'decision_id' in params:
                     result['previous_display'] = delivery.previous_display(db, destination=target, at=run['known_at'], **params)
                     if params['decision_id'].startswith(trading_decisions.PERSONAL_PREFIX):
@@ -2111,6 +2113,8 @@ def feedback(db, run, release, action, params):
                 market, portfolio, records, direction, prior, hedge=position)}
         before = {**delivery.context(db, destination=target, at=run['known_at']), **edition}
         if not params:
+            if notice := delivery.spot_display_review(db, before['reconcile']):
+                before['spot_display_review'] = notice
             joint = trading_portfolio.current(db)
             spot_review = (edition['feedback_assessment'] or {}).get('unchanged_spot_risk')
             before['allocation_updates'] = delivery.allocation_updates(
