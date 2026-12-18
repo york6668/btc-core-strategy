@@ -6,6 +6,7 @@
     "conditional": ["symbol", "positionSide", "algoId", "side", "orderType", "algoStatus", "quantity", "price", "triggerPrice", "reduceOnly", "closePosition", "createTime", "updateTime"],
     "trades": ["symbol", "positionSide", "id", "orderId", "side", "price", "qty", "time", "commission", "commissionAsset", "realizedPnl"],
     "spotFee": ["symbol", "standardCommission", "taxCommission", "specialCommission", "discount"],
+    "contractFee": ["symbol", "makerCommissionRate", "takerCommissionRate"],
     "wallet": ["asset", "free", "locked", "freeze", "withdrawing", "btcValuation"]
   },
   "queries": [
@@ -19,6 +20,7 @@
     {"name": "USD-M.orders", "path": "/fapi/v1/allOrders", "columns": "orders", "symbol": "BTCUSDT", "weeklyLimit": 1000},
     {"name": "COIN-M.trades", "path": "/dapi/v1/userTrades", "columns": "trades", "symbol": "BTCUSD_PERP", "weeklyLimit": 1000},
     {"name": "COIN-M.orders", "path": "/dapi/v1/allOrders", "columns": "orders", "symbol": "BTCUSD_PERP", "weeklyLimit": 100},
+    {"name": "USD-M.commission", "path": "/fapi/v1/commissionRate", "columns": "contractFee", "symbol": "BTCUSDT"},
     {"name": "trading_bots", "path": "/sapi/v1/asset/wallet/balance", "columns": "wallet", "wallet": "Trading Bots"}
   ]
 }

@@ -436,6 +436,28 @@ def drawdown(series, start, end):
     return dec._amount_text(100 * worst)
 
 
+def _taker_sensitivity(record, entry, outcome):
+    """A flat account could open and close. Neither leg is an observed execution."""
+    policy = record['payload']['policy']
+    api = (policy.get('futures_refresh') or {}).get('readonly_api') or {}
+    quote = api.get('commission_quote') or {}
+    if (policy['position_status'] != 'ABSENT' or outcome['fees_slippage'] is not None
+            or api.get('channel') != 'MACOS_KEYCHAIN' or api.get('symbol') != 'BTCUSDT'
+            or quote.get('symbol') != 'BTCUSDT' or 'gap' in quote or 'taker_bps' not in quote
+            or millis(quote['as_of']) > record['known_ms']):
+        return {}
+    turnover = Decimal(entry) + Decimal(outcome['exit_price'])
+    cost = turnover * Decimal(quote['taker_bps']) / 10000
+    result = {'as_of': quote['as_of'], 'taker_bps': quote['taker_bps'],
+              'round_trip_fee_per_btc': dec._amount_text(cost)}
+    if outcome['funding'] is not None:
+        left = Decimal(outcome['gross_per_btc']) + Decimal(outcome['funding']) - cost
+        result['before_slippage_per_btc'] = dec._amount_text(left)
+        if left >= 0:
+            result['break_even_slippage_bps_per_side'] = dec._amount_text(10000 * left / turnover)
+    return {'taker_fee_sensitivity': result}
+
+
 def review(objects, record, condition, data, known, *, evidence=()):
     """Score the original recommendation, never infer the investor's execution from a later price."""
     if record['kind'] != 'PLAN' or not data.get('start_at') or not data.get('end_at'):
@@ -514,6 +536,7 @@ def review(objects, record, condition, data, known, *, evidence=()):
                 'decision_quote': unit.get('decision_quote'), 'sample_digest': data['sample_digest'],
                 'samples': samples, 'price_basis': 'PUBLIC_TRADE_PROXY'}
         view['entry_minus_research'] = dec._amount_text(Decimal(entry) - Decimal(view['research_reference']))
+        view.update(_taker_sensitivity(record, entry, outcome))
         if data.get('hold_cost_difference') is not None and data.get('funding') is not None:
             view['hold_minus_cover'] = dec._amount_text(
                 Decimal(outcome['gross_per_btc']) + Decimal(outcome['funding']) - Decimal(outcome['hold_cost_difference']))

@@ -468,7 +468,7 @@ def _hedge_observations(item, view, report):
     """Show the delivered result first. Earlier clocks explain price drift at the same exit."""
     observed = item['observed']
     observed.update({k: view[k] for k in ('gross_per_btc', 'funding', 'fees_slippage', 'hold_cost_difference',
-                                           'entry_minus_research') if k in view})
+                                           'entry_minus_research', 'taker_fee_sensitivity') if k in view})
     samples = view.get('samples') or {}
     if samples.get('exit'):
         observed['exit_sample_at'] = samples['exit']['at']

@@ -199,6 +199,8 @@ comparisons 中选中档只填 amount，理由复用本轮 risk_acceptance.reaso
 
 主账户 BTCUSDT 合约以本轮完整或连续的直接证据为准。status=LAST_VERIFIED 时以 last_verified_position 标明上次实核时点、方向、数量与可用均价，先给仓位未变时的判断。只有此后变化待核。prior_readonly_api 单列上次只读核对的时点、挂单计数、合约历史窗口。orders_through、trades_through、history_through 只描述网页全产品范围。observed_fees 分买卖方向列出历史样本数和成交额加权基点，仅作成本敏感性参考，不外推当前费档或另一方向。
 
+本轮 futures_refresh.readonly_api.commission_quote 按时点列 BTCUSDT 个人合约挂单及吃单费率，单位为基点。估算开仓和回补时按各腿名义额、执行方式分别算，保留滑点与折抵假设。已持有的保护不再扣过去的开仓费。费率缺项不影响独立核实的仓位。到期复评中，原判断已核空仓且缺完整交易成本时，taker_fee_sensitivity 按原吃单费率不变计算双边手续费。资金费可核时另给滑点前每 BTC 差额，非负时给双边相同滑点的单边盈亏平衡基点。不能用此估算填实付费用或改成净收益已核。
+
 LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT 各填 {decision,reason}。前者限 KEEP 或 INCREASE，后者按四方向选一并与 result.decision 一致，direction_comparison 给四项。空仓有据才只给两项。按当时实际现货论证覆盖和代价，未核实数量不推断名义规模或用户成交。上涨透支且重大损失风险扩大时即比较保护，跌后重新计算剩余跌幅与回吐。现货低价增持和减弱保护可以同时成立。
 
 服务按已核记录生成时点、持仓与委托状态、条件前提、动作和期限，按同一份测算显示情景差异。`conditional_actions` 中每条 `reason` 直接说明该分支的关键取舍，不再重复已生成的账户事实、动作或同组数字。

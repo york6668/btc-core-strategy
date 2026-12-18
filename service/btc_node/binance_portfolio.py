@@ -88,6 +88,12 @@ def validate_coverage(plan):
             or not re.fullmatch('/sapi/v[1-9][0-9]?/asset/wallet/balance', wallet.get('path', ''))
             or not {'asset', 'free', 'locked', 'freeze', 'withdrawing'} <= set(plan['columns'][wallet['columns']])):
         raise Conflict('invalid Binance Trading Bots coverage')
+    # Older pinned releases have no contract tariff query.
+    if 'USD-M.commission' in by_name:
+        item = by_name['USD-M.commission']
+        if (item.get('path') != '/fapi/v1/commissionRate' or item.get('symbol') != TARGETS['USD-M']
+                or set(plan['columns'][item['columns']]) != {'symbol', 'makerCommissionRate', 'takerCommissionRate'}):
+            raise Conflict('invalid Binance USD-M commission coverage')
 
 
 def query_bytes(source, pairs=()):
@@ -107,8 +113,10 @@ def reader_release(release, pairs=()):
     folder = release / 'binance-readonly'
     if not folder.exists():
         return {'collector_sha256': fingerprint((release / 'scripts/binance_keychain.swift').read_bytes())}
+    profile = query_bytes((folder / 'queries.json').read_bytes(), pairs)
     return {'collector_sha256': fingerprint((folder / 'Reader.swift').read_bytes()),
-            'profile_sha256': fingerprint(query_bytes((folder / 'queries.json').read_bytes(), pairs))}
+            'profile_sha256': fingerprint(profile),
+            'query_names': [item['name'] for item in json.loads(profile)['queries']]}
 
 
 def portfolio_body(body):
@@ -123,7 +131,7 @@ def portfolio_body(body):
     expected = {product + '.' + scope for product in TARGETS
                 for scope in ('positions', 'open', 'conditional', 'orders', 'trades')}
     expected.update('fee.' + pair for pair in fee_pairs(body))
-    if set(reads) != expected | {'trading_bots'}:
+    if set(reads) - {'USD-M.commission'} != expected | {'trading_bots'}:
         raise Conflict('unexpected Binance read coverage')
     products = {}
     for product, symbol in TARGETS.items():
@@ -147,7 +155,7 @@ def portfolio_body(body):
     return {**body, 'products': products, 'trading_bots': reads['trading_bots']}
 
 
-def local_origin(receipt, *, collector_sha256, binding, earliest_ms, profile_sha256=None):
+def local_origin(receipt, *, collector_sha256, binding, earliest_ms, profile_sha256=None, query_names=None):
     raw = receipt['body']
     collector = receipt.get('collector_sha256')
     fields = {'schema', 'account', 'started_ms', 'completed_ms'}
@@ -161,6 +169,8 @@ def local_origin(receipt, *, collector_sha256, binding, earliest_ms, profile_sha
         schema = 'binance-keychain-reads-v1'
         fields.update(('queries', 'profile_sha256'))
         if (not profile_sha256 or raw.get('profile_sha256') != profile_sha256 or collector != collector_sha256
+                or not isinstance(raw.get('queries'), dict)
+                or (query_names is not None and set(raw['queries']) != set(query_names))
                 or (fee_pairs(raw) and not re.fullmatch('[a-f0-9]{64}', binding))
                 or not re.fullmatch('[a-f0-9]{64}', collector or '')):
             raise Conflict('unexpected Binance reader or query profile')
@@ -240,6 +250,15 @@ def scope(body, product, name, item, window=None):
         rows = item['rows']
         if not isinstance(rows, list) or 'truncated' in item and not window:
             raise ValueError('incomplete current account snapshot')
+        if name == 'commission':
+            row, = rows
+            if (product != 'USD-M' or row['symbol'] != TARGETS[product]
+                    or not re.fullmatch(r'-?0(?:\.[0-9]{1,18})?', row['makerCommissionRate'])
+                    or not re.fullmatch(r'0(?:\.[0-9]{1,18})?', row['takerCommissionRate'])):
+                raise ValueError('invalid contract tariff')
+            return {**meta, 'symbol': row['symbol'],
+                    'maker_bps': ledger.num(ledger.dec(row['makerCommissionRate'], signed=True) * 10000),
+                    'taker_bps': ledger.num(ledger.dec(row['takerCommissionRate']) * 10000)}
         if name == 'positions':
             values = [position(r) for r in rows]
             view = ledger.positions_view({'as_of': at, 'rows': values, 'product': product,
@@ -270,6 +289,13 @@ def scope(body, product, name, item, window=None):
 def product_view(body, product):
     raw = body['products'][product]
     current = {key: scope(body, product, key, raw[key]) for key in ('positions', 'open', 'conditional')}
+    if (product == 'USD-M' and body.get('schema') == 'binance-keychain-reads-v1'
+            and 'USD-M.commission' in body['queries']):
+        try:
+            current['commission_quote'] = scope(body, product, 'commission', body['queries']['USD-M.commission'])
+        except (KeyError, TypeError, ValueError):
+            # A malformed optional timestamp cannot invalidate an independent position read.
+            current['commission_quote'] = {'gap': 'INVALID_RESPONSE'}
     history = []
     if len(raw['history']) != 2:
         raise ValueError('expected the two original Binance history windows')
@@ -452,6 +478,8 @@ def summary(api, product):
               'history': history, 'execution_check': ledger.order_execution_check(records),
               **{name: counts(api[name]) for name in ('positions', 'open', 'conditional')}}
     result['channel'] = api['origin'].get('channel', 'GITHUB_MANUAL')
+    if product == 'USD-M' and 'commission_quote' in api:
+        result['commission_quote'] = api['commission_quote']
     result['execution_check']['partial'] = any('gap' in w[k] for w in history for k in ('orders', 'trades'))
     # Historical commission paid, never the account's current tariff. Inverse contracts
     # and fees in another asset cannot use a linear quote-currency denominator.
