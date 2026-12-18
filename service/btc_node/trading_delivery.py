@@ -933,6 +933,31 @@ def _display_match(body, displayed):
     return 'MISMATCH'
 
 
+def _pending_prefix(body, receipt):
+    """A native completion flag can precede most of the streamed answer."""
+    assistant = receipt['assistant']
+    displayed = _restore_links(assistant['body'])
+    if (assistant['tool_calls'] or SECRET.search(displayed)
+            or _display_match(body, assistant['body']) != 'MISMATCH'):
+        return False
+    # A read may also stop inside a platform URL token.
+    before, marker, tail = displayed.rpartition('\ue200')
+    if marker and '\ue201' not in tail:
+        if 'url\ue202'.startswith(tail):
+            displayed = before + '['
+        elif tail.startswith('url\ue202'):
+            label, separator, target = tail[4:].partition('\ue202')
+            displayed = before + '[' + label + ('](' + target if separator else '')
+    if not displayed or len(displayed) >= len(body) or not body.startswith(displayed):
+        return False
+    # A terminal interruption is a real mismatch. A second read of the
+    # same prefix, by itself, is not evidence that generation stopped.
+    return not any(isinstance(issue, dict) and issue.get('kind') == 'FINAL_TRUNCATION'
+                   and issue.get('record_ref') == assistant['record_ref']
+                   and isinstance(issue.get('evidence'), str) and issue['evidence'].strip()
+                   for issue in receipt['review']['unresolved_issues'])
+
+
 def spot_display_review(db, attempts):
     """Point the private author to missing per-holding passages without accepting a partial display."""
     review = []
@@ -1660,7 +1685,8 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None):
         db.metadata(recovery_key, report_id, write=True)
     # Earlier attempts and their readbacks remain in entity history. This
     # attempt's state only contains evidence actually observed for this attempt.
-    value = {key: item for key, item in value.items() if key not in {'transport', 'unconfirmed', 'receipt', 'text_match'}}
+    value = {key: item for key, item in value.items()
+             if key not in {'transport', 'unconfirmed', 'partial_readback', 'receipt', 'text_match'}}
     attempt_id = 'sha256:' + identity(report_id, number)
     attempt = {'attempt_id': attempt_id, 'destination': value['destination'], 'anchor_ref': anchor_ref,
                'run_ref': run_ref, 'started_at': stamp()}
@@ -2010,18 +2036,31 @@ def record(db, *, report_id, action, receipt):
     if action == 'BIND_REQUEST':
         added = {'attempt': _request_binding(db, value, receipt)}
     elif action == 'CONFIRM':
-        match = _confirmed_display(db, value, receipt)
+        body = _body(db, value)
+        match = _confirmed_display(db, value, receipt, body=body)
         if state == 'CORRECTION_REQUIRED' and receipt['assistant'] != value['receipt']['assistant']:
             raise Conflict('correction requires the original actual display or a new report')
-        added = {'status': 'CORRECTION_REQUIRED' if match == 'MISMATCH' else 'DELIVERED',
-                 'receipt': receipt, 'text_match': match}
-        if added['status'] == 'DELIVERED':
-            _finalize_feedback(db, value, receipt)
+        prior = value.get('unconfirmed')
+        if (prior and prior['attempt_id'] == receipt['attempt_id']
+                and utc(receipt['checked_at']) < utc(prior['checked_at'])):
+            raise Conflict('re-read the original request after the latest unconfirmed observation')
+        if state != 'CORRECTION_REQUIRED' and match == 'MISMATCH' and _pending_prefix(body, receipt):
+            # Do not close the obligation or freeze a transient prefix as
+            # an immutable correction. Keep the original attempt recoverable.
+            observed = {key: receipt[key] for key in ('attempt_id', 'checked_at', 'record_refs')}
+            observed.update(schema='BTC_UNCONFIRMED_READBACK_V1',
+                            detail='仅回读到冻结正文的前段。沿原请求核对完整正文及实际结束状态。')
+            added = {'status': 'UNKNOWN', 'unconfirmed': observed, 'partial_readback': receipt}
+        else:
+            added = {'status': 'CORRECTION_REQUIRED' if match == 'MISMATCH' else 'DELIVERED',
+                     'receipt': receipt, 'text_match': match}
+            if added['status'] == 'DELIVERED':
+                _finalize_feedback(db, value, receipt)
     elif action == 'ACKNOWLEDGE':
         new_status = _acknowledge(value, receipt)
         if value.get('transport') and millis(receipt['recorded_at']) < millis(value['transport']['recorded_at']):
             return value
-        if value.get('unconfirmed') and millis(receipt['recorded_at']) < millis(value['unconfirmed']['checked_at']):
+        if value.get('unconfirmed') and utc(receipt['recorded_at']) < utc(value['unconfirmed']['checked_at']):
             return value
         added = {'status': new_status, 'transport': receipt}
     elif action == 'UNKNOWN':
@@ -2032,7 +2071,7 @@ def record(db, *, report_id, action, receipt):
         _attempt_receipt(receipt, value, checked='checked_at')
         if value.get('transport') and millis(receipt['checked_at']) < millis(value['transport']['recorded_at']):
             return value
-        if value.get('unconfirmed') and millis(receipt['checked_at']) < millis(value['unconfirmed']['checked_at']):
+        if value.get('unconfirmed') and utc(receipt['checked_at']) < utc(value['unconfirmed']['checked_at']):
             return value
         added = {'status': 'UNKNOWN', 'unconfirmed': receipt}
     elif action in {'NOT_SENT', 'BLOCKED'}:
@@ -2041,6 +2080,9 @@ def record(db, *, report_id, action, receipt):
     else:
         raise ValueError('unsupported native delivery action')
     result = {**value, **added}
+    if result['status'] in {'DELIVERED', 'CORRECTION_REQUIRED'}:
+        # The original observation remains in entity history.
+        result.pop('partial_readback', None)
     _put(db, report_id, row, result, 'Record native delivery evidence',
          active=(row['active'] and result['status'] != 'DELIVERED' and
                  (not result.get('superseded_by') or result['status'] in {'SENDING', 'UNKNOWN'})),

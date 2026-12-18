@@ -16,6 +16,20 @@ def timestamp(ms):
     return stamp(datetime.fromtimestamp(ms / 1000, timezone.utc))
 
 
+def _delayed_readback(report):
+    """Keep the native timestamp, but do not backdate a recovered, streamed answer."""
+    pending = report.get('unconfirmed')
+    receipt = report['receipt']
+    native = receipt['assistant']['completed_at']
+    if (not pending or pending['attempt_id'] != receipt['attempt_id']
+            or utc(pending['checked_at']) < utc(native)):
+        return {}
+    if utc(receipt['checked_at']) < utc(pending['checked_at']):
+        raise Conflict('the completed readback predates the last unconfirmed observation')
+    return {'native_completed_at': native, 'last_unconfirmed_at': pending['checked_at'],
+            'full_readback_at': receipt['checked_at']}
+
+
 def _receipt_time(db, report, known):
     """A queued, accepted or subsequently edited decision does not establish a display."""
     from .trading import destination
@@ -27,7 +41,7 @@ def _receipt_time(db, report, known):
             or delivery._confirmed_display(db, report, receipt) == 'MISMATCH'):
         raise Conflict('use the confirmed delivery of this exact decision known by the review cutoff')
     # Exchange history has millisecond resolution. Never include a trade before the actual receipt.
-    at = utc(assistant['completed_at'])
+    at = utc(_delayed_readback(report).get('full_readback_at', assistant['completed_at']))
     return millis(at) + int(at.microsecond % 1000 != 0)
 
 
@@ -76,7 +90,8 @@ def evaluation_start(objects, record, data, known):
         if shown < earliest:
             raise Conflict('delivery predates the decision')
         earliest = shown
-        ref.update(report_id=name, completed_at=report['payload']['receipt']['assistant']['completed_at'])
+        ref.update(report_id=name, completed_at=report['payload']['receipt']['assistant']['completed_at'],
+                   **_delayed_readback(report['payload']))
     elif clock != 'DECISION' or data.get('report_id'):
         raise ValueError('use clock=DECISION or DELIVERED with its report_id; a frozen quote is a research reference')
     return {**ref, 'eligible_ms': _eligible(record, earliest, data.get('kind'))}
@@ -237,12 +252,29 @@ def sampled_returns(db, paths, assets, evidence, known, start, end, currency):
     return mode, samples, rates
 
 
+def _priced_hedge_unit(result):
+    """Legacy prose did not bind both a unit price and a protection horizon."""
+    unit = result.get('unit_assessment') or {}
+    if (not unit.get('current_price') or not unit.get('horizon')
+            or not isinstance(unit.get('protection', {}), dict)):
+        return {}
+    return unit
+
+
 def hedge_end(result, condition):
-    end = result['unit_assessment'].get('protection', {}).get('until')
+    unit = _priced_hedge_unit(result)
+    if not unit:
+        raise Conflict('no priced assessment with an original hedge horizon is available')
+    end = unit.get('protection', {}).get('until')
     end = end or condition.get('observation_end') or condition.get('review_at')
     if not end:
         raise Conflict('no original hedge horizon is available')
     return millis(end)
+
+
+def hedge_entry_end(result, end):
+    """The advice may expire before the original observation horizon."""
+    return min(end, millis(result['valid_until'])) if result.get('valid_until') else end
 
 
 def _history(path, start, end):
@@ -296,17 +328,18 @@ def hedge_history(db, run, request):
     known = millis(run['known_at'])
     anchor = evaluation_start(objects, record, request, known)
     start, end = anchor['eligible_ms'], hedge_end(result, condition)
-    if not start < end <= known:
+    entry_end = hedge_entry_end(result, end)
+    if start >= entry_end or end > known:
         raise Conflict('no matured actionable interval before the original deadline')
     samples = {}
     refs = []
     for key in ('entry', 'exit'):
-        point, content, receipt = trade_sample(start, end, first=key == 'entry')
+        point, content, receipt = trade_sample(start, entry_end - 1 if key == 'entry' else end, first=key == 'entry')
         samples[key] = point
         refs.append(register_evidence(db, {**run, 'known_at': receipt['received_at']}, source='Binance BTCUSDT perpetual aggTrades',
                                       url=receipt['url'], observed_at=point['at'], retrieved_at=receipt['received_at'], content=content))
     entered = millis(samples['entry']['at'])
-    if entered >= millis(samples['exit']['at']):
+    if entered >= min(entry_end, millis(samples['exit']['at'])):
         raise Conflict('no distinct opening and closing observations in the original window')
     funding = None
     try:
@@ -340,6 +373,7 @@ def hedge_sample(db, record, data, anchor, due, condition_id, known, evidence):
     proof = db.value(digest)
     samples = proof['samples']
     if (proof['target'] != dec.binding(record) or proof['condition_id'] != condition_id or proof['anchor'] != anchor
+            or millis(samples['entry']['at']) >= hedge_entry_end(record['payload']['result'], due)
             or proof['end_ms'] != due or millis(data['end_at']) != due or not all(r in evidence for r in proof['evidence'])
             or samples['entry']['at'] != data['start_at'] or data['exit_price'] != samples['exit']['price']
             or data.get('funding') != proof['funding']):
@@ -365,14 +399,17 @@ def _questions(record):
     first = conditions[0] if conditions else {}
     base = {'decision': result.get('decision'), 'condition_id': first.get('id'), 'subject': payload['subject']}
     if policy.get('kind') == 'POSITION' and payload['subject'] == dec.POSITION_SUBJECT:
-        unit = result.get('unit_assessment') or {}
-        horizon = (unit.get('protection') or {}).get('until')
+        unit = _priced_hedge_unit(result)
+        horizon = unit.get('protection', {}).get('until')
         deadline = horizon or first.get('observation_end') or first.get('review_at')
+        end = millis(deadline) if deadline and unit else None
+        if end and (entry_end := hedge_entry_end(result, end)) < end:
+            base['entry_until_ms'] = entry_end
         yield {**base, 'kind': 'HEDGE', 'position_status': policy.get('position_status'),
                'branches': {name: b['decision'] for name, b in result.get('conditional_actions', {}).items()},
                'cover_timing': result.get('cover_timing'), 'quote_gap': bool(unit.get('quote_gap')),
                'timing': 'PROTECTION' if horizon else 'REVIEW_PROXY',
-               'due_ms': millis(deadline) if deadline and unit else None}
+               'due_ms': end}
     elif policy.get('kind') == 'MONTHLY' and result.get('planned_date'):
         checkpoint = (result.get('comparison_at_price') or {}).get('checkpoint')
         yield {**base, 'kind': 'MONTHLY', 'date': result['planned_date'], 'amount': result.get('amount'),
@@ -475,12 +512,15 @@ def _hedge_observations(item, view, report):
 def _status(item, view, known):
     if not item['condition_id'] or not item['due_ms']:
         return 'NO_FIXED_WINDOW'
-    if item['eligible_ms'] >= item['due_ms']:
+    if item['eligible_ms'] >= item.get('entry_until_ms', item['due_ms']):
         return 'NO_ACTIONABLE_WINDOW'
     if item['due_ms'] > known:
         return 'NOT_DUE'
     if not view:
         return 'DUE_UNASSESSED'
+    if item['kind'] == 'HEDGE' and millis(view['start_at']) >= item.get('entry_until_ms', item['due_ms']):
+        # Older comparisons could use a first trade after the advice had expired.
+        return 'NO_ACTIONABLE_WINDOW'
     item['observed'] = {k: view[k] for k in (
         'start_at', 'end_at', 'currency', 'price_basis', 'entry', 'exit_price', 'net_per_btc', 'hold_minus_cover',
         'with_short_per_btc', 'selected_minus', 'waiting_missed_gain', 'waiting_avoided_loss', 'later_minus_now',
@@ -548,7 +588,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
             seen.add(key)
             for question in _questions(record):
                 if not kind or kind == question['kind']:
-                    items.append({**question, 'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
+                    items.append({**question, **_delayed_readback(report),
+                                  'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
                                   'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])})
     results = _observations(db, sorted({item['target']['digest'] for item in items}), known)
     counts = defaultdict(Counter)

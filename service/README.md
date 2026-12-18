@@ -39,6 +39,10 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 - **实际正文。** 从同一完成回合取得 `agentMessage`。`assistant` 包含 `record_ref,parent_request_ref,role,body,completed,tool_calls,completed_at`。使用 `agentMessage.id`、原 `userMessage.id`、`role=assistant`、实收原文、实际完成状态、回合实际工具调用和该回合的 `completedAt`。请求与助手身份都列入 `record_refs`。传入 `tool_calls` 的实际列表，已核无调用时给 `[]`。数字、布尔值和空值均不能证明无调用。列表缺失或类型错误时回读原回合，沿原尝试、请求与助手记录重新提交核收，不能据此更正正文或重发。无法确认仍按原尝试处理。
 - **核对证据。** 原生回合时间若为 Unix 秒，保留小数并转换为 UTC ISO 8601。`checked_at` 是本次实际核对时刻，`recorded_at` 是运输回执登记时刻。`review` 包含 `reviewer_role=MAIN,agent_id,source_hash,display_hash,bindings=[],checks={},unresolved_issues`。摘要分别来自冻结正文和实收原文的 UTF-8 字节，`agent_id` 为实际核对者。确认送达要求实际完成、无工具调用、无未解问题和全文匹配。正文缺失、标为截断或缺少原生完成时间时，按现有证据保留原尝试。
 
+原生回合可能先标记完成，正文还在增长。仅取得冻结正文的前段时，按原尝试登记 `UNKNOWN`。误以 `CONFIRM` 提交的前段也会保留为 `UNKNOWN`，原回读可在该版的 `partial_readback` 核对。全文出现后用同一请求与新回读的真实时间核收。若原生界面已明确显示生成中断、最终只展示前段，在实际回读的 `review.unresolved_issues` 中附 `{kind:"FINAL_TRUNCATION",record_ref:原助手消息身份,evidence:原生终止证据}`，沿原 `CONFIRM` 登记待更正。仅有 completed 标记、等待时长或多次相同的开头都不能证明中断。
+
+效果核验沿用原生完成时间。同一发送尝试在该时间或之后仍有未核实回读时，以随后完整核收的 `checked_at` 为保守起点。保留原生时间，按原建议有效期核可参与窗口。历史观测和原始回执不改写。旧版仅有保护描述、缺少原单位价格或期限依据时列为 `NO_FIXED_WINDOW`，不从叙述中推断价格或补造观察期。
+
 ## 准备与迁移
 
 已完成研究的跨节点承接使用 `append-dependencies --root <归档根目录> --manifest <明确清单>`，先带 `--check-only` 核对源字节和目标登记。清单为 `BTC_RESEARCH_DEPENDENCIES_V1`，`files` 每项只含相对 `path` 与 `sha256:…` 格式的原始字节摘要；路径相对原 `.strategy`，仅允许已有研究、证据及投资记录归档目录，拒绝策略版本、current、资产事实和符号链接。它在已有节点事务内增加缺失条目，并将清单内已有相同字节的 RAW／到期等登记提升为 KEY、清除相应回收标记；预检及回执将新增、已有内容不变、保留属性调整和回收清理分开计数。同路径异内容整批阻断；不初始化数据库、不删除或覆盖命名空间、不投影业务状态，也不物化正式文件视图。原作者、请求、结果、原始字节及其原基线不改写，清单外登记不变；内容摘要不是作者或批准证明，跨基线适用性仍由正常 MAIN 组装和原精确批准契约验证。未决操作先由原入口核清，不在其恢复过程中增补。
