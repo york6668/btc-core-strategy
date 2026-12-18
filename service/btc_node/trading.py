@@ -1449,6 +1449,18 @@ def invoke(db, method, params):
             from . import trading_outcomes
             frozen_market(db, run)
             return trading_outcomes.performance(db, run['known_at'], **params['performance'])
+        if 'monthly_comparison' in params:
+            if len(params) != 1:
+                raise ValueError('request the monthly comparison on its own')
+            from .trading_comparison import monthly_preview
+            market = frozen_market(db, run)
+            scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
+            request = params['monthly_comparison']
+            policy = scope.get(request['subject'])
+            if not policy or policy['kind'] != 'MONTHLY':
+                raise Conflict('use an active monthly contribution policy')
+            return monthly_preview(db, run, reference(market), policy,
+                                   trading_decisions.market_inputs(db, market, at=run['known_at']), request)
         if 'topup_comparison' in params:
             if len(params) != 1:
                 raise ValueError('request the basket comparison on its own')

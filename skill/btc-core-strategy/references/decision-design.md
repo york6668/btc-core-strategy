@@ -122,6 +122,10 @@ comparisons 中选中档只填 amount，理由复用本轮 risk_acceptance.reaso
 
 每个 case 给 assumption、按全组成分列的 returns_pct、cash_pct、cost_basis。已是全成本净回报给 net_returns=true，否则用 costs 按各档规范金额字符串和适用的 research 给结算币金额，各路径扣费一次。非同比例提议在 comparison_at_price.research_amounts 按全组列明实际金额（未投写 0），另给同额原比例档，research_reason 写明针对哪几项、风险代价和是否值得改规则。selected_minus 只比较有变化的成分相对留存的净差额。定投金额只从原比例选择，改配只作比较。每次复盘按新证据重算，避免把另一个配比的计算移植到正式安排。
 
+定投资金与额外补仓分开试算。对直接以本组结算币买入的币安现货，可用 `trading.personal {monthly_comparison:{subject,amounts,evidence,research_amounts?}}`。amounts 给待比金额字符串数组，零和足额自动纳入，evidence 给本轮冻结后对应交易对的 trading.book_quote.source。正式成员引用相同原件，服务按采纳时仍有效的盘口和主账户费率重算，记入 comparison_at_price.current_spot。非同比例方案需要同额原配比对照，不能占用预算。
+
+current_spot.paths 逐腿按可见卖盘、限价规则和数量步长核支出、净得份额和留存。主账户未用 BNB 抵费时从到手份额扣佣金。full_minus 固定用足额减各备选，同量部分抵消。covered_net 只算同期限有单位终值的差异，假设退出沿用同档费率，未动用的现金按面额保留。unvalued_proceeds_to_match 是其他有差额但缺估值的份额合计还须贡献多少净变现额才能打平，含正负号。只缺共同成分的盘口时可以比较差异部分，整组支出仍待核。当前卖盘试算不可替代计划日重核、原定投检查点收益或跨币种执行依据。
+
 定投基准确定后，用同一组经济路径比较额外现货与等待的增量收益和共同风险。现货折价可以改善，同时下行保护的剩余价值可以下降。零追加是有效的经济选择。组合与对冲统一按每种底层资产的总敞口比较。币安主账户现货账本上以 BTC 计量的理财（LDBTC）与原生 BTC 按面额合并，同笔资产只计一次。普通活期以申购币种记账，有独立兑换率的份额按实际兑换率折算；产品形态仅在影响换算、赎回可用性或成本时说明。产品行缺 USDT 报价时仍有底层数量，可用同轮对应现货报价说明估值。BTCUSDT 对冲建议使用同轮读到的主账户合计敞口及独立市场证据。先判断这轮下行风险走到现价还剩多少、会持续到哪项驱动消退或哪个有依据的期限，再用同一现货敞口比较三种方向的剩余保护、反弹回吐和可核成本。把这段经济期限与下次取得新证据重算的时点分别交付。较远期限的证据不足时，保留已成立的短期方向，明确缺哪项观察会影响之后的选择。即使价格仍在下降，保护已不足以抵偿成本与回吐时可现价先减；卖压与敞口仍足以支持保护时可维持或加强。建议减弱时给现价、同合约回补价带或观察信号。实际期货数量未知时以每 BTC 表达。
 
 专业实践分别提供了三个具体参照。挪威主权基金 2020 年在股票基准权重跌至 65.8% 后逐步恢复 70% 的配置，反弹减少了需要买入的量。[挪威央行复盘](https://www.nbim.no/en/news-and-insights/submissions-to-ministry/2021/management-of-the-government-pension-fund-global-in-the-light-of-the-coronavirus-pandemic/)

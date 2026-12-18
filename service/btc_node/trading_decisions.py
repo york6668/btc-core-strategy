@@ -1173,7 +1173,14 @@ def monthly_decision_text(choice):
         if not research:
             return choice['reason']
         amount = _amount_text(sum(Decimal(x) for x in research['assets'].values()))
-        return (choice['reason'] + ' 仅作对照，改配后合计 ' + amount + '，' + comparison['research_reason'])
+        text = choice['reason'] + ' 仅作对照，改配后合计 ' + amount + '，' + comparison['research_reason']
+        spot = comparison.get('current_spot', {})
+        change = spot.get('full_minus', {}).get('research', {})
+        if change.get('net_quantity'):
+            units = '、'.join(f"{a} {Decimal(n):+f}" for a, n in change['net_quantity'].items())
+            text += (f" 按本轮盘口和费率试算，基准相对改配的支出差 {Decimal(change['extra_spent']):+.2f} "
+                     f"{spot['currency']}，扣费后数量差为 {units}。计划日需重核。")
+        return text
     comparison = choice.get('comparison_at_price')
     if not comparison:
         return None
@@ -2294,6 +2301,13 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         if kind == 'MONTHLY':
             applied_policy.update(calendar=policy['calendar'], day_of_month=policy['day_of_month'], weights=policy['inputs']['weights'])
             scheduled_contribution(database, result, judgement, policy, selected, run, previous)
+            comparison = judgement.get('comparison_at_price')
+            if comparison and comparison.get('paths'):
+                from .trading_comparison import monthly_spot
+                view = monthly_spot(database, run, binding(public), policy, selected, comparison['paths'],
+                                    _evidence(evidence, required=False))
+                if view is not None:
+                    comparison['current_spot'] = view
         else:
             if 'calendar' in policy:
                 judgement['month'] = _monthly_window(policy, judgement, run)

@@ -54,6 +54,198 @@ def monthly_outcomes(paths, selected, data):
             'costs': {k: dec._amount_text(v) for k, v in fees.items()}, 'selected_minus': deltas}
 
 
+def _monthly_spot_books(db, run, market, evidence, assets, unit):
+    """Use only original, post-freeze depth receipts cited by this decision."""
+    import json
+    import re
+    from urllib.parse import parse_qs, urlsplit
+    from . import trading_entry as entry
+    basis = {'market': market, 'run': run['ref']}
+    pairs = {a + unit: a for a in assets}
+    names = sorted({'trading.public.' + source['digest'].removeprefix('sha256:') for source in evidence
+                    if source.get('type') == 'BLOB' and isinstance(source.get('digest'), str)
+                    and re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}', source['digest']) and not source.get('sample')})
+    latest, ambiguous = {}, set()
+    for offset in range(0, len(names), 100):
+        chunk = names[offset:offset + 100]
+        rows = db.rows('SELECT name,digest FROM node_metadata WHERE name IN ('
+                       + ','.join(['%s'] * len(chunk)) + ')', chunk)
+        for row in rows:
+            meta = db.value(row['digest'])
+            if meta.get('execution_basis') != basis:
+                continue
+            receipt = meta.get('direct_book_receipt') or {}
+            url = urlsplit(receipt.get('url', ''))
+            symbol = parse_qs(url.query).get('symbol')
+            if (url.hostname != 'api.binance.com' or url.path != '/api/v3/depth'
+                    or not symbol or len(symbol) != 1 or symbol[0] not in pairs):
+                continue
+            asset = pairs[symbol[0]]
+            if not receipt.get('requested_at'):
+                continue
+            time = millis(receipt['requested_at'])
+            if time > latest.get(asset, (-1,))[0]:
+                latest[asset] = time, row['name'].removeprefix('trading.public.')
+                ambiguous.discard(asset)
+            elif time == latest[asset][0]:
+                ambiguous.add(asset)
+    books, gaps = {}, {}
+    for asset, (_, digest) in latest.items():
+        if asset in ambiguous:
+            gaps[asset] = 'AMBIGUOUS_BOOK'
+            continue
+        source = {'type': 'BLOB', 'digest': digest}
+        try:
+            quote = db.value(digest)['content']
+            raw = {'source': source, 'quote': quote, 'asset': asset, 'currency': unit,
+                   'price': json.loads(quote)['asks'][0][0]}
+            books[asset] = entry.ask(db, raw, {}, asset, run['known_at'], 0, execution_basis=basis)
+        except (Conflict, ValueError, KeyError, IndexError, TypeError):
+            gaps[asset] = 'UNUSABLE_BOOK'
+    return books, gaps
+
+
+def _monthly_spot_path(path, budget, unit, books, fees, funds, gaps):
+    from . import trading_entry as entry
+    legs, unavailable = {}, {}
+    for asset, target in path['assets'].items():
+        amount = Decimal(target)
+        if not amount:
+            continue
+        if asset in gaps:
+            unavailable[asset] = gaps[asset]
+            continue
+        fill = entry.order_fill(books[asset], amount, 100, funds, unit)
+        if not fill['covered']:
+            unavailable[asset] = fill['gap']
+            continue
+        # Same-unit direct spot. Commission reduces the quantity, never the cash a second time.
+        model = {**fees, 'legs': {asset: fees['legs'][asset]}}
+        charges = entry.size_cost(model, amount, {asset: 100}, funds)
+        priced = entry.quoted_charges(charges, model, {asset: fill}, amount)
+        legs[asset] = {'spent': fill['notional'], 'quantity': fill['quantity'], 'vwap': fill['vwap'],
+                       'entry_fee': priced['fees_by_asset'][asset],
+                       'net_quantity': priced['received_fees'][asset]['net_quantity']}
+    if unavailable:
+        return {'legs': legs, 'gaps': unavailable}
+    spent = sum((Decimal(leg['spent']) for leg in legs.values()), Decimal(0))
+    return {'spent': dec._amount_text(spent), 'retained': dec._amount_text(budget - spent), 'legs': legs}
+
+
+def _monthly_spot_delta(full, other, changed, terminal, rates, estimates):
+    """Cancel common orders before evaluating missing books, prices or terminal values."""
+    from .trading_entry import cash_holding_period
+    gaps = {a: reason for path in (full, other) for a, reason in path.get('gaps', {}).items() if a in changed}
+    if gaps:
+        return {'gaps': gaps}
+
+    def delta(asset, key):
+        return (Decimal(full['legs'].get(asset, {}).get(key, '0'))
+                - Decimal(other['legs'].get(asset, {}).get(key, '0')))
+
+    units = {a: q for a in sorted(changed) if (q := delta(a, 'net_quantity'))}
+    covered = sorted(units.keys() & terminal.keys())
+    debit = sum((delta(a, 'spent') for a in sorted(changed)), Decimal(0))
+    result = {'extra_spent': dec._amount_text(debit), 'net_quantity': {a: dec._amount_text(q) for a, q in units.items()}}
+    if covered:
+        try:
+            horizon, days = cash_holding_period([estimates[a] for a in covered], {}, recovery=True)
+        except Conflict:
+            horizon, days = None, None
+        if horizon:
+            result.update(horizon=horizon, horizon_days=days)
+        else:
+            result['valuation_gap'] = 'NO_COMMON_HORIZON'
+            covered = []
+    missing = result['unvalued'] = sorted(units.keys() - set(covered))
+    # Net proceeds of the still unvalued difference needed to match retaining cash at par.
+    paid = sum(delta(a, 'spent') for a in covered)
+    proceeds = {k: sum(units[a] * terminal[a][k] * (1 - rates[a] / 100) for a in covered)
+                for k in ('base', 'adverse')}
+    if covered:
+        result['covered_net'] = {k: dec._amount_text(v - paid) for k, v in proceeds.items()}
+    if missing:
+        result['unvalued_proceeds_to_match'] = {k: dec._amount_text(debit - v) for k, v in proceeds.items()}
+    return result
+
+
+def monthly_spot(db, run, market, policy, inputs, paths, evidence):
+    """Reference at current direct spot quotes. No forecast of the plan-date execution price."""
+    from . import trading_entry as entry
+    from .binance_ledger import current_spot_fee
+    unit, weights = policy['currency'], policy['inputs']['weights']
+    funds = policy.get('planning_funds') or {}
+    tariffs = funds.get('spot_fees', {})
+    if unit not in ('USDC', 'USDT') or not any(a + unit in tariffs for a in weights):
+        return None
+    books, gaps = _monthly_spot_books(db, run, market, evidence, weights, unit)
+    if not books and not gaps:
+        return None
+    at = run['known_at']
+    sources = {a: {'source': b['source'], 'observed_ms': b['observed_ms']} for a, b in books.items()}
+    result = {'as_of': at, 'currency': unit, 'books': sources}
+    for asset in weights:
+        fee = tariffs.get(asset + unit, {})
+        if asset not in books:
+            gaps.setdefault(asset, 'MISSING_BOOK')
+        elif not books[asset].get('filters', {}).get('LOT_SIZE'):
+            gaps[asset] = 'MISSING_LOT_SIZE'
+        elif not current_spot_fee(fee, at) or fee.get('bnb_available') is not False:
+            gaps[asset] = 'FEE_UNCONFIRMED'
+    eligible = {a: w for a, w in weights.items() if a not in gaps}
+    if not eligible:
+        return {**result, 'gaps': gaps}
+    model = entry.fee_terms(db, {'legs': {a: {'basis': 'MAIN', 'currency': unit} for a in eligible}},
+                            eligible, funds, unit, at)
+    rates = {a: Decimal(t['rate_pct']) for a, t in model['legs'].items()}
+    for a, t in model['legs'].items():
+        sources[a].update(taker_pct=t['rate_pct'], fee_as_of=t['as_of'])
+    amounts = {k: _monthly_spot_path(path, Decimal(policy['budget']), unit, books, model, funds, gaps)
+               for k, path in paths.items()}
+    estimates = {}
+    for valuation in dec.basket_valuations(inputs, policy).values():
+        estimate = valuation.get('holding_estimate')
+        if (estimate and estimate.get('asset') in weights and not entry.expired_value(estimate, at)
+                and all(estimate.get(key) is not None for key in ('base', 'adverse', 'currency'))):
+            estimates.setdefault(estimate['asset'], []).append(estimate)
+    known, terminal, marks = {}, {}, {}
+    value_gaps = {}
+    for a in weights:
+        if len(estimates.get(a, ())) != 1:
+            value_gaps[a] = 'AMBIGUOUS_ESTIMATE' if a in estimates else 'NO_CURRENT_ESTIMATE'
+            continue
+        estimate = estimates[a][0]
+        try:
+            fx, used = entry.valuation_conversion(funds, estimate['currency'], unit, at)
+        except Conflict:
+            value_gaps[a] = 'MISSING_FX'
+            continue
+        marks.update(used)
+        known[a] = estimate
+        terminal[a] = {k: Decimal(estimate[k]) * fx for k in ('base', 'adverse')}
+    base = dec._amount_text(Decimal(policy['budget']))
+    differences = {}
+    for key, other in amounts.items():
+        if key == base:
+            continue
+        changed = {a for a in weights if paths[base]['assets'][a] != paths[key]['assets'][a]}
+        differences[key] = _monthly_spot_delta(amounts[base], other, changed, terminal, rates, known)
+    return {**result, 'valuation_gaps': value_gaps, 'valuation_fx': marks,
+            'exit_assumption': 'SAME_TAKER_RATE', 'cash_assumption': 'PAR', 'paths': amounts,
+            'full_minus': differences}
+
+
+def monthly_preview(db, run, market, policy, inputs, request):
+    budget = Decimal(policy['budget'])
+    amounts = [dec._decimal(n, 'monthly alternative') for n in request.get('amounts', [])]
+    if any(a > budget for a in amounts):
+        raise ValueError('compare amounts within the monthly budget')
+    judgement = {'amount': budget, 'comparisons': [{'amount': a} for a in amounts]}
+    paths = monthly_paths(policy['inputs']['weights'], budget, judgement, request.get('research_amounts'))
+    view = monthly_spot(db, run, market, policy, inputs, paths, dec._evidence(request['evidence']))
+    return {'policy_paths': paths, 'current_spot': view or {'gap': 'NO_DIRECT_SPOT_COVERAGE'}}
+
+
 def same_horizon(a, b):
     days = a.get('horizon_days')
     if days or b.get('horizon_days'):

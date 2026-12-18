@@ -248,6 +248,9 @@ TRADING_FIELDS = {
                   'futures_check': {'type': 'string', 'enum': list(WEB_GAPS),
                       'description': 'Only a failed main-account read before the first snapshot. '
                           'Use personal_ready first. Positions come from verified web-sync or portfolio-sync receipts.'},
+                  'monthly_comparison': obj({'subject': TEXT, 'amounts': STRINGS, 'research_amounts': OBJECT,
+                      'evidence': {**OBJECTS, 'description': 'Direct spot book sources for this market and run. '
+                                   'Include the same sources in the monthly decision.'}}, ['subject', 'evidence']),
                   'performance': obj({'from_at': TIME, 'to_at': TIME, 'grouped': {'type': 'boolean',
                       'description': 'Group related delivered revisions, retaining each original reference and deadline.'},
                       'kind': {'type': 'string',
