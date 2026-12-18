@@ -88,12 +88,18 @@ def validate_coverage(plan):
             or not re.fullmatch('/sapi/v[1-9][0-9]?/asset/wallet/balance', wallet.get('path', ''))
             or not {'asset', 'free', 'locked', 'freeze', 'withdrawing'} <= set(plan['columns'][wallet['columns']])):
         raise Conflict('invalid Binance Trading Bots coverage')
-    # Older pinned releases have no contract tariff query.
+    # Older pinned releases may not have these optional account queries.
     if 'USD-M.commission' in by_name:
         item = by_name['USD-M.commission']
         if (item.get('path') != '/fapi/v1/commissionRate' or item.get('symbol') != TARGETS['USD-M']
                 or set(plan['columns'][item['columns']]) != {'symbol', 'makerCommissionRate', 'takerCommissionRate'}):
             raise Conflict('invalid Binance USD-M commission coverage')
+    if 'USD-M.balance' in by_name:
+        item = by_name['USD-M.balance']
+        columns = {'asset', 'balance', 'availableBalance', 'marginAvailable', 'updateTime'}
+        if (set(item) != {'name', 'path', 'columns'} or item['path'] != '/fapi/v3/balance'
+                or set(plan['columns'][item['columns']]) != columns):
+            raise Conflict('invalid Binance USD-M balance coverage')
 
 
 def query_bytes(source, pairs=()):
@@ -131,7 +137,7 @@ def portfolio_body(body):
     expected = {product + '.' + scope for product in TARGETS
                 for scope in ('positions', 'open', 'conditional', 'orders', 'trades')}
     expected.update('fee.' + pair for pair in fee_pairs(body))
-    if set(reads) - {'USD-M.commission'} != expected | {'trading_bots'}:
+    if set(reads) - {'USD-M.commission', 'USD-M.balance'} != expected | {'trading_bots'}:
         raise Conflict('unexpected Binance read coverage')
     products = {}
     for product, symbol in TARGETS.items():
@@ -250,6 +256,19 @@ def scope(body, product, name, item, window=None):
         rows = item['rows']
         if not isinstance(rows, list) or 'truncated' in item and not window:
             raise ValueError('incomplete current account snapshot')
+        if name == 'balance':
+            # Do not add together balances from the different collateral rows.
+            # Availability can include shared collateral and is not contract size.
+            row, = [r for r in rows if r['asset'] == 'USDT']
+            updated = row['updateTime']
+            if (product != 'USD-M' or type(row['marginAvailable']) is not bool
+                    or type(updated) is not int or not 0 <= updated <= observed
+                    or not all(re.fullmatch(r'-?[0-9]{1,20}(?:\.[0-9]{1,18})?', row[k])
+                               for k in ('balance', 'availableBalance'))):
+                raise ValueError('invalid USD-M USDT balance')
+            return {**meta, 'asset': 'USDT', 'wallet_balance': ledger.num(ledger.dec(row['balance'], signed=True)),
+                    'available_balance': ledger.num(ledger.dec(row['availableBalance'], signed=True)),
+                    'multi_asset_eligible': row['marginAvailable'], 'updated_at': timestamp(updated) if updated else None}
         if name == 'commission':
             row, = rows
             if (product != 'USD-M' or row['symbol'] != TARGETS[product]
@@ -289,13 +308,15 @@ def scope(body, product, name, item, window=None):
 def product_view(body, product):
     raw = body['products'][product]
     current = {key: scope(body, product, key, raw[key]) for key in ('positions', 'open', 'conditional')}
-    if (product == 'USD-M' and body.get('schema') == 'binance-keychain-reads-v1'
-            and 'USD-M.commission' in body['queries']):
-        try:
-            current['commission_quote'] = scope(body, product, 'commission', body['queries']['USD-M.commission'])
-        except (KeyError, TypeError, ValueError):
-            # A malformed optional timestamp cannot invalidate an independent position read.
-            current['commission_quote'] = {'gap': 'INVALID_RESPONSE'}
+    if product == 'USD-M' and body.get('schema') == 'binance-keychain-reads-v1':
+        for name, field in (('commission', 'commission_quote'), ('balance', 'usdt_balance')):
+            query = product + '.' + name
+            if query in body['queries']:
+                try:
+                    current[field] = scope(body, product, name, body['queries'][query])
+                except (KeyError, TypeError, ValueError):
+                    # A malformed optional timestamp cannot invalidate an independent position read.
+                    current[field] = {'gap': 'INVALID_RESPONSE'}
     history = []
     if len(raw['history']) != 2:
         raise ValueError('expected the two original Binance history windows')
@@ -478,8 +499,10 @@ def summary(api, product):
               'history': history, 'execution_check': ledger.order_execution_check(records),
               **{name: counts(api[name]) for name in ('positions', 'open', 'conditional')}}
     result['channel'] = api['origin'].get('channel', 'GITHUB_MANUAL')
-    if product == 'USD-M' and 'commission_quote' in api:
-        result['commission_quote'] = api['commission_quote']
+    if product == 'USD-M':
+        for field in ('commission_quote', 'usdt_balance'):
+            if field in api:
+                result[field] = api[field]
     result['execution_check']['partial'] = any('gap' in w[k] for w in history for k in ('orders', 'trades'))
     # Historical commission paid, never the account's current tariff. Inverse contracts
     # and fees in another asset cannot use a linear quote-currency denominator.

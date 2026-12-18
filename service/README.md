@@ -8,6 +8,8 @@
 
 原任务另用同一签名程序读取 [BTCUSDT 个人合约费率](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account#user-commission-rate-user_data)。原决定中 `commission_quote` 保留请求时间、响应时间和基点数，`observed_fees` 只列历史实际成交样本。费率缺项与持仓、委托和机器人余额各自核验。已核空仓的成本敏感性取原决定费率，不向历史决定补入后来费率。
 
+同次读取[币安 U 本位合约余额](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/account#futures-account-balance-v3-user_data)。只在个人保护判断中使用 USDT 行的 `usdt_balance`。独立记录账户钱包余额、可用额和观测时间，返回的最后变动时间为零时留空。可用额与钱包余额可不同，不能与其他抵押币或现货资金相加。未核实的保证金模式、杠杆、开仓和维持条件不能从余额或抵押资格推断。
+
 正式切换前运行与候选源码一致的 core 服务。原有文件式记录仅通过其只读来源承接。后续节中关于旧 CLI、目录投影和节点备用调度的入口用于已部署的旧运行及其证据复核。
 
 `compose.yaml` 的 analysis、reader、collector profile 共用部署定义。分析节点使用独立 MySQL 8.4 数据卷与单独挂载的内容寻址证据目录；核心服务、reader、维护任务在容器内，模型与原生发送/回读、Keychain、三份确认文件在宿主。数据目录、凭据与机器配置只属于节点，不进入源码、镜像构建上下文或云端任务。镜像构建白名单仅包含 service 源码及依赖声明。

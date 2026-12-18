@@ -857,9 +857,10 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None, local_check=N
         result['confirmed_source'] = last['source']
     api = web.get('readonly_api')
     if api and opened_at and at and millis(api['completed_at']) <= millis(at):
-        quote = api.get('commission_quote') or {}
-        if quote.get('requested_at') and millis(quote['requested_at']) < millis(opened_at):
-            api = {k: v for k, v in api.items() if k != 'commission_quote'}
+        for field in ('commission_quote', 'usdt_balance'):
+            quote = api.get(field) or {}
+            if quote.get('requested_at') and millis(quote['requested_at']) < millis(opened_at):
+                api = {k: v for k, v in api.items() if k != field}
         if millis(opened_at) <= millis(api['completed_at']):
             result['readonly_api'] = api
         else:
