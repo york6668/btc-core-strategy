@@ -546,14 +546,77 @@ def _status(item, view, known):
     return 'MEASURED'
 
 
-def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
-    """Coverage by delivered recommendation. Non-overlapping windows are not independent trials."""
+def _opportunity(record, question):
+    """Identify a decision window from its mandate or original condition, never its later result."""
+    payload = record['payload']
+    policy, result = payload['policy'], payload['result']
+    kind, subject = question['kind'], question['subject']
+    if kind == 'MONTHLY':
+        keys = ('calendar', 'currency', 'budget')
+        if question['due_ms'] and all(policy.get(k) is not None for k in keys):
+            return {'subject': subject, 'planned_date': question['date'], 'due_ms': question['due_ms'],
+                    **{k: policy[k] for k in keys}}
+    elif kind == 'HEDGE':
+        if question['due_ms']:
+            return {'subject': subject, 'timing': question['timing'], 'due_ms': question['due_ms']}
+    elif kind == 'TOPUP':
+        basket = question['basket']
+        group = result['topup']['groups'][basket]
+        opportunity = group.get('opportunity_id') or (group.get('watch') or {}).get('id')
+        if opportunity:
+            return {'basket': basket, 'opportunity_id': opportunity, 'policy_basis': policy.get('basis')}
+        if group.get('tranche_id'):
+            return {'basket': basket, 'tranche_id': group['tranche_id']}
+        # Carried conditions refer to their first adoption. A predecessor is a different test.
+        ids = (group.get('recovery') or {}).get('condition_ids')
+        if ids and set(ids) <= {c['id'] for c in result.get('conditions', ())}:
+            origins = {}
+            for cid in sorted(ids):
+                source = payload.get('condition_sources', {}).get(cid)
+                origins[cid] = source['target'] if source else dec.binding(record)
+            return {'basket': basket, 'conditions': origins}
+    # Never merge legacy records merely because both lack the same identifying field.
+    return None
+
+
+def _group_revisions(items, identities, limit):
+    """Summarize coverage without picking a winning edition or extending a deadline."""
+    groups, counts = {}, defaultdict(lambda: Counter(identified=0, unidentified=0, additional_revisions=0))
+    for item in items:
+        kind = item['kind']
+        basis, tranche = identities[_key(item)]
+        totals = counts[kind]
+        key = (kind, encode(basis)) if basis else _key(item)
+        if key not in groups:
+            groups[key] = {'kind': kind, 'basis': basis, 'revisions': []} if len(groups) < limit else None
+            totals['identified' if basis else 'unidentified'] += 1
+        else:
+            totals['additional_revisions'] += 1
+        totals['versions'] += 1
+        if groups[key] is not None:
+            revision = {k: item[k] for k in ('target', 'report_id', 'condition_id', 'shown_at', 'basket', 'date',
+                        'eligible_ms', 'due_ms', 'entry_until_ms', 'status', 'decision', 'amount',
+                        'alternative', 'pct', 'position_status', 'branches', 'assessment', 'timing', 'overlaps',
+                        'cover_timing', 'native_completed_at', 'last_unconfirmed_at', 'full_readback_at') if k in item}
+            if tranche:
+                revision['tranche_id'] = tranche
+            groups[key]['revisions'].append(revision)
+    selected = [g for g in groups.values() if g is not None]
+    for group in selected:
+        group['revisions'].sort(key=lambda r: (r['eligible_ms'], r['shown_at'], r['target']['version']))
+    return {k: dict(v) for k, v in counts.items()}, selected
+
+
+def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False):
+    """Coverage by delivered recommendation. A group or a window is not an independent trial."""
     from .trading import destination
     since, until, known = millis(from_at), millis(to_at or at), millis(at)
     if not since < until <= known or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('use a past receipt interval, and limit between 1 and 100')
     if kind not in (None, 'HEDGE', 'MONTHLY', 'TOPUP'):
         raise ValueError('select a measurable recommendation type')
+    if type(grouped) is not bool:
+        raise ValueError('grouped must be a boolean')
     rows = db.rows('SELECT e.object_id,v.digest FROM entities e JOIN entity_versions v '
                    'ON e.entity_key=v.entity_key AND v.version=e.current_version '
                    "WHERE e.kind='DELIVERY' AND e.scope='PERSONAL' AND e.active=0 AND e.product=%s "
@@ -571,7 +634,7 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
             continue
         if since <= shown < until:
             receipts.append((shown, row['object_id'], report))
-    items, seen = [], set()
+    items, seen, identities = [], set(), {}
     for shown, report_id, report in sorted(receipts):
         for ref in report.get('decisions', ()):
             if ref['kind'] != 'PLAN' or not ref['object_id'].startswith(dec.PERSONAL_PREFIX):
@@ -594,9 +657,13 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
             seen.add(key)
             for question in _questions(record):
                 if not kind or kind == question['kind']:
-                    items.append({**question, **_delayed_readback(report),
-                                  'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
-                                  'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])})
+                    item = {**question, **_delayed_readback(report),
+                            'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
+                            'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])}
+                    items.append(item)
+                    topup = record['payload']['result'].get('topup') or {}
+                    group = topup.get('groups', {}).get(question.get('basket'), {})
+                    identities[_key(item)] = (_opportunity(record, question), group.get('tranche_id'))
     results = _observations(db, sorted({item['target']['digest'] for item in items}), known)
     counts = defaultdict(Counter)
     occupied = {}
@@ -614,10 +681,15 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12):
                 totals['review_proxy_due'] += 1
     priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'PRICE_PROXY': 2, 'MEASURED': 3, 'NOT_DUE': 4}
     items.sort(key=lambda item: (priority.get(item['status'], 4), -(item['due_ms'] or 0)))
+    summary, groups = _group_revisions(items, identities, limit if grouped else 0)
+    base = {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
+            'excluded': dict(excluded), 'opportunity_counts': summary, 'hypothetical': True}
+    version_counts = {k: dict(v) for k, v in counts.items()}
+    if grouped:
+        return {**base, 'version_counts': version_counts, 'version_total': len(items),
+                'group_total': sum(n['identified'] + n['unidentified'] for n in summary.values()), 'groups': groups}
     reports = {name: report for _, name, report in receipts}
     for item in items[:limit]:
         if item['kind'] == 'HEDGE' and 'observed' in item:
             _hedge_observations(item, results[_key(item)], reports[item['report_id']])
-    return {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
-            'excluded': dict(excluded), 'counts': {k: dict(v) for k, v in counts.items()},
-            'total': len(items), 'items': items[:limit], 'hypothetical': True}
+    return {**base, 'counts': version_counts, 'total': len(items), 'items': items[:limit]}

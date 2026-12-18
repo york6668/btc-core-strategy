@@ -121,6 +121,15 @@ def contributions(case, weights):
                     for a, v in fees['fees_by_asset'].items()}
         # Illustrate repeating trading fees only. Neither future tariffs nor a reverse FX trade are observed.
         result['same_exit_fee'] = dec._amount_text(sum(by_asset.values()))
+        if result.get('missing_break_even_pct'):
+            # Repeat each entry fee as a sensitivity, not a tariff forecast or an estimate of value.
+            both = entry + sum(by_asset.values())
+            result['missing_break_even_after_same_exit_fee_pct'] = {
+                k: dec._amount_text(100 * (both - sum(gross[k].values())) / missing)
+                for k in result['missing_break_even_pct']}
+            if not fees.get('conversion'):
+                result['missing_vs_retention_pct'] = dec._amount_text(
+                    200 * sum(by_asset[a] for a in result['missing']) / missing)
         result['after_same_exit_fee'] = {k: dec._amount_text(Decimal(v) - sum(by_asset.values()))
                                          for k, v in case['outcomes'].items()}
         result['by_asset_after_same_fees'] = {

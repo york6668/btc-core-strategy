@@ -1,5 +1,5 @@
 """Size whole-basket additions against one dated, reconciled stablecoin balance."""
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_FLOOR
 
 from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
 from .codec import Conflict, encode, fingerprint, millis
@@ -179,6 +179,36 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     return cases
 
 
+def _subset_stress(case, trial, currency, funds):
+    """Repeat the same research purchase as a sensitivity, counting existing holdings once."""
+    if not trial or 'ADVERSE' not in trial.get('after_same_exit_fee', {}):
+        return
+    capacity = case['capacity']
+    if (case.get('charges') or {}).get('conversion') or capacity.get('funding_unit') != currency:
+        return  # The smaller conversion and its residual have not been quoted.
+    debit = Decimal(trial['amount'])
+    if debit <= 0 or debit > Decimal(case['amount']):
+        return
+    current = case['existing_forward_adverse']
+    existing = current['known_change_usd']
+    fx = funds.get('valuation_fx', {}).get(currency) or {}
+    rate = Decimal(fx.get('price_usd') or '0')
+    change = Decimal(trial['after_same_exit_fee']['ADVERSE']) * rate if rate.is_finite() and rate > 0 else None
+    room = Decimal(capacity['after_reserves']) + Decimal(case['amount'])
+    unit_room = capacity.get('settlement_room')
+    risk = {'existing_assets': current['covered_assets'], 'existing_gaps': current['gaps'],
+            'existing_known_change_usd': existing, 'added_change_usd': amount_text(change),
+            'settlement_currency': currency, 'valuation_fx': fx}
+    for label, count in (('first', 1), ('same_size_twice', 2)):
+        risk[label] = {
+            'covered_change_usd': (amount_text(Decimal(existing) + count * change)
+                                   if existing is not None and change is not None else None),
+            'after_reserves': amount_text(room - count * debit),
+            'settlement_room': (amount_text(Decimal(unit_room) + Decimal(case['amount']) - count * debit)
+                                if unit_room is not None else None)}
+    trial['stress_test'] = risk
+
+
 def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer):
     """Explore different uses of the same capital. No candidate enters the allocation or issued ledger."""
     weights = basket['weights']
@@ -212,6 +242,8 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
     trading_comparison.cash_alternatives(cases, weights)
     trading_comparison.compare_paths(cases, request.get('paths', []))
     trading_recovery.size_capacity(cases, cash, funds)
+    for case in cases:
+        _subset_stress(case, case.get('research_only', {}).get('retain_unvalued'), basket['currency'], funds)
     research = request.get('research')
     if research is None:
         return
@@ -239,6 +271,7 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
             if all(a not in case['valuation_gaps'] and case['leg_values'].get(a, {}).get('state') in ('OPEN_RISK', 'INTACT')
                    and Decimal(case['leg_values'][a]['base']) > Decimal(case['leg_values'][a]['entry']) for a in keep):
                 trial['discounted'] = trading_comparison.leave_cash(case, keep)
+                _subset_stress(case, trial['discounted'], basket['currency'], funds)
         if not proposed:
             continue
         trial['reweighted'] = alternative = {'weights': proposed, 'status': 'UNPRICED'}
@@ -750,6 +783,27 @@ def retained_text(plan):
     return f"预留定投后{qualified}留存 {retained:,.2f} U"
 
 
+def _subset_stress_text(trial):
+    stress = trial.get('stress_test')
+    if not stress:
+        return ''
+    combined = stress['first']['covered_change_usd']
+    effect = ('存量与这笔合计的压力变动待核' if combined is None else
+              f"计入本组可估存量，压力变动约 {Decimal(combined):+.2f} 美元")
+    if stress['existing_gaps']:
+        effect += '，未含 ' + '、'.join(stress['existing_gaps']) + ' 存量'
+    again = stress['same_size_twice']
+    left = Decimal(again['after_reserves']).quantize(Decimal('0.01'), rounding=ROUND_FLOOR)
+    room = f"两期预留后至少余 {left} U" if left >= 0 else f"已核余款差 {-left} U"
+    if again['settlement_room'] is None:
+        room += '，原币余力待核'
+    elif Decimal(again['settlement_room']) < 0:
+        room += f"，已核 {stress['settlement_currency']} 不足"
+    repeat = (f"压力变动约 {Decimal(again['covered_change_usd']):+.2f} 美元，"
+              if again['covered_change_usd'] is not None else '')
+    return f"{effect}。单算这组，若按同价再投同额，{repeat}{room}。"
+
+
 def _partial_comparison_text(group, pct):
     case = next(c for c in group['cases'] if c['pct'] == pct)
     trial = case['research_only']['retain_unvalued']
@@ -776,7 +830,7 @@ def _partial_comparison_text(group, pct):
     excluded = f"，未计入 {omitted}" if omitted else ''
     return (f"仅作{marks}对照，按 {case['amount']} {group['currency']} 档原数量，{capital_label}为 {legs}{total}{excluded}。"
             f"{remaining}。{basis}，基础／压力情景约 {Decimal(effects['BASE']):+.2f}／"
-            f"{Decimal(effects['ADVERSE']):+.2f} {group['currency']}。")
+            f"{Decimal(effects['ADVERSE']):+.2f} {group['currency']}。" + _subset_stress_text(trial))
 
 
 def scenario_text(group):
@@ -820,7 +874,7 @@ def scenario_text(group):
                 effect = (f"。扣费前基础和压力情景约 {Decimal(gross['BASE']):+.2f} / "
                           f"{Decimal(gross['ADVERSE']):+.2f} {unit}")
             lines.append(f"仅作研究，按 {study['comparison_budget']} {unit} 试算 {parts}，{amounts}{effect}。"
-                         + rule[study['rule_review']] + '。' + study['tradeoff'])
+                         + _subset_stress_text(trial) + rule[study['rule_review']] + '。' + study['tradeoff'])
         elif group['recovery'].get('partial_comparison_pct'):
             lines.append(_partial_comparison_text(group, group['recovery']['partial_comparison_pct']))
         return ' '.join(lines)

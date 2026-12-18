@@ -1,4 +1,5 @@
 """Discoverable input contracts for business tools; payloads remain domain-owned."""
+from .trading_accounts import OVERVIEW_GAPS, WEB_GAPS
 
 
 def obj(properties, required=()):
@@ -242,11 +243,14 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
-                  'futures_check': {'type': 'string', 'enum': ['VERIFICATION_REQUIRED', 'LOGIN_REQUIRED',
-                      'IDENTITY_UNAVAILABLE', 'ACCOUNT_MISMATCH', 'BROWSER_UNAVAILABLE', 'POSITIONS_INCOMPLETE',
-                      'IMPORT_FAILED'], 'description': 'Only a failed main-account read before the first snapshot. '
+                  'overview_check': {'type': 'string', 'enum': sorted(OVERVIEW_GAPS),
+                      'description': 'Only the reason a needed wallet overview could not be reconciled before binding.'},
+                  'futures_check': {'type': 'string', 'enum': list(WEB_GAPS),
+                      'description': 'Only a failed main-account read before the first snapshot. '
                           'Use personal_ready first. Positions come from verified web-sync or portfolio-sync receipts.'},
-                  'performance': obj({'from_at': TIME, 'to_at': TIME, 'kind': {'type': 'string',
+                  'performance': obj({'from_at': TIME, 'to_at': TIME, 'grouped': {'type': 'boolean',
+                      'description': 'Group related delivered revisions, retaining each original reference and deadline.'},
+                      'kind': {'type': 'string',
                       'enum': ['MONTHLY', 'TOPUP', 'HEDGE']}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
                       ['from_at']),
                   'topup_comparison': obj({'basket': TEXT, 'research': OBJECT, 'paths': OBJECTS, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
