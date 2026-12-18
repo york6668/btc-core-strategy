@@ -20,7 +20,9 @@ from btc_node import binance_portfolio
 from btc_node.codec import Blobs, encode, fingerprint, fingerprint_file, millis, sync_directory
 from btc_node.trading_accounts import valid_local_check
 
-SOURCE = Path(__file__).resolve().with_name('binance_keychain.swift')
+RELEASE = Path(__file__).resolve().parents[1]
+SOURCE = RELEASE / 'binance-readonly' / 'Reader.swift'
+QUERIES = SOURCE.with_name('queries.json')
 HOME = Path.home()
 INSTALL = HOME / '.config' / 'binance-portfolio'
 ENV = {'HOME': str(HOME), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'en_US.UTF-8'}
@@ -72,23 +74,33 @@ def tool(args, timeout=10):
         raise Problem('READER_CHECK_FAILED')
 
 
-def reader(*, prepare=False):
-    # Keep the same signed executable and Keychain ACL across unrelated releases.
-    digest = fingerprint_file(SOURCE)
+def enabled(digest):
     folder = INSTALL / ('reader-' + digest)
-    # Preparing a new binary must not switch off the user's working futures reader.
-    # Never retry another binary after a Keychain failure or an exchange refusal.
-    if not prepare:
-        enrolled = folder / 'enabled'
-        if enrolled.exists() or enrolled.is_symlink():
-            private(folder, directory=True)
-            private(enrolled)
-            if enrolled.read_text() != digest:
-                raise Problem('READER_CHECK_FAILED')
+    marker = folder / 'enabled'
+    if not (marker.exists() or marker.is_symlink()):
+        return False
+    private(folder, directory=True)
+    private(marker)
+    if marker.read_text() != digest:
+        raise Problem('READER_CHECK_FAILED')
+    return True
+
+
+def reader(*, prepare=False):
+    # Select exactly one reader before Keychain access. Never switch on a denial.
+    # Only changes to the independent native transport can change its identity.
+    native = digest = fingerprint_file(SOURCE)
+    if not prepare and not enabled(native):
+        if enabled(binance_portfolio.PORTFOLIO_READER):
+            digest = binance_portfolio.PORTFOLIO_READER
         elif (INSTALL / ('reader-' + binance_portfolio.FUTURES_READER)).is_dir():
             digest = binance_portfolio.FUTURES_READER
-            folder = INSTALL / ('reader-' + digest)
-    binary, seal = folder / 'read-futures', folder / 'sha256'
+        else:
+            raise Problem('READER_ACCESS_REQUIRED' if (INSTALL / ('reader-' + native)).is_dir()
+                          else 'READER_NOT_INSTALLED')
+    folder = INSTALL / ('reader-' + digest)
+    binary = folder / ('binance-readonly' if digest == native else 'read-futures')
+    seal = folder / 'sha256'
     if prepare:
         INSTALL.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not INSTALL.exists() or not prepare and not folder.exists():
@@ -99,7 +111,8 @@ def reader(*, prepare=False):
             target = Path(tmp) / binary.name
             tool(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-O', SOURCE, '-o', target], 120)
             target.chmod(0o700)
-            tool(['/usr/bin/codesign', '--force', '--sign', '-', '--options', 'runtime', target])
+            tool(['/usr/bin/codesign', '--force', '--sign', '-', '--options', 'runtime',
+                  '--identifier', 'local.binance.readonly', target])
             tool(['/usr/bin/codesign', '--verify', '--strict', target])
             if fingerprint_file(SOURCE) != digest:
                 raise Problem('READER_CHECK_FAILED')
@@ -115,8 +128,30 @@ def reader(*, prepare=False):
     return binary, digest
 
 
+def query_profile(binary, fee_pairs=()):
+    """Install data independently of the executable. Keep pinned profiles for replay."""
+    try:
+        content = binance_portfolio.query_bytes(QUERIES.read_bytes(), fee_pairs)
+    except (KeyError, TypeError, ValueError):
+        raise Problem('INVALID_QUERY_PLAN') from None
+    digest = fingerprint(content)
+    path = binary.parent / ('queries-' + digest + '.json')
+    if path.exists() or path.is_symlink():
+        private(path)
+        if path.read_bytes() != content:
+            raise Problem('INVALID_QUERY_PLAN')
+    else:
+        write_private(path, content)
+    check = subprocess.run([binary, '--check-profile', digest], stdin=subprocess.DEVNULL,
+                           capture_output=True, env=ENV, timeout=10)
+    if check.returncode or json.loads(check.stdout).get('profile_sha256') != digest:
+        raise Problem('INVALID_QUERY_PLAN')
+    return digest
+
+
 def prepare_reader(config):
-    reader(prepare=True)
+    binary, digest = reader(prepare=True)
+    profile = query_profile(binary)
     folder = Path(config['release_root']).resolve() / 'bin'
     if not (folder / 'btc-core').is_file():
         raise Problem('READER_NOT_INSTALLED')
@@ -128,7 +163,8 @@ def prepare_reader(config):
                 raise Problem('UNSAFE_PATH')
         else:
             write_private(launch, content, executable=True)
-    return {'status': 'INSTALLED', 'setup': str(folder / SETUP_LINK), 'upgrade': str(folder / UPGRADE_LINK)}
+    return {'status': 'INSTALLED', 'reader': digest, 'profile_sha256': profile,
+            'activated': enabled(digest), 'setup': str(folder / SETUP_LINK), 'upgrade': str(folder / UPGRADE_LINK)}
 
 
 def node(command, method, params, operation=None):
@@ -175,6 +211,7 @@ def submit(command, digest, run_id=None):
 
 
 def import_on_demand(command, digest, body):
+    body = binance_portfolio.portfolio_body(body)
     try:
         result = node(command, 'trading.import_local_futures', {'receipt': digest, 'mode': 'ON_DEMAND'},
                       'binance-local-futures:' + digest)
@@ -203,7 +240,7 @@ def import_on_demand(command, digest, body):
             'trading_bots': bots}
 
 
-def handoff(proc, command, source, blobs, *, run_id=None, remember=None, setup=False):
+def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember=None, setup=False):
     key = fingerprint(run_id.encode()) if run_id else 'SETUP' if setup else 'ON_DEMAND'
     match = receive(proc, 900 if setup else 20).get('verify')
     if not isinstance(match, str) or not re.fullmatch('[a-f0-9]{64}', match):
@@ -216,7 +253,8 @@ def handoff(proc, command, source, blobs, *, run_id=None, remember=None, setup=F
     if body.get('account') != match:
         raise Problem('IDENTITY_CHANGED')
     receipt = {'body': body, 'collector_sha256': source, 'binding': key}
-    binance_portfolio.local_origin(receipt, collector_sha256=source, binding=key, earliest_ms=0)
+    binance_portfolio.local_origin(receipt, collector_sha256=source, profile_sha256=profile,
+                                   binding=key, earliest_ms=0)
     digest = blobs.put(encode(receipt))
     if key == 'ON_DEMAND':
         return import_on_demand(command, digest, body)
@@ -243,31 +281,42 @@ def handoff(proc, command, source, blobs, *, run_id=None, remember=None, setup=F
             missing.append('history')
         if missing:
             gaps[product] = missing
-    return {'status': 'SAVED', 'version': result['version'], 'as_of': api['positions']['as_of'], 'gaps': gaps}
+    return {'status': 'SAVED', 'version': result['version'], 'as_of': api['positions']['as_of'],
+            'trading_bots': result.get('trading_bots'), 'gaps': gaps}
 
 
-def run_reader(command, mode, blobs=None, *, candidate=False, **options):
-    upgrade = mode in ('--setup', '--authorize-reader')
+def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), **options):
+    upgrade = mode in ('--setup', '--authorize-reader', '--adopt-reader')
     binary, digest = reader(prepare=upgrade or candidate)
-    with subprocess.Popen([binary, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    current = digest == fingerprint_file(SOURCE)
+    # Only the owner-launched upgrade may request a Keychain dialog. A previously
+    # granted ACL can be verified after an interrupted activation without UI.
+    action = '--status' if mode == '--adopt-reader' else mode
+    profile = query_profile(binary, fee_pairs) if current and action in ('--collect', '--setup') else None
+    command_line = [binary, action]
+    if profile:
+        command_line.append(profile)
+    with subprocess.Popen(command_line, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=ENV, bufsize=0) as proc:
         try:
-            if mode in ('--status', '--authorize-reader'):
-                if receive(proc, 900 if upgrade else 8) != {'status': 'AVAILABLE'}:
+            if action in ('--status', '--authorize-reader'):
+                if receive(proc, 900 if action == '--authorize-reader' else 8) != {'status': 'AVAILABLE'}:
                     raise Problem('KEYCHAIN_UNAVAILABLE')
                 result = {'status': 'AVAILABLE', 'scope': 'FUTURES' if digest == binance_portfolio.FUTURES_READER
-                          else 'FUTURES_AND_BOTS'}
+                          else 'FUTURES_AND_BOTS', 'reader': digest, 'standalone': current,
+                          'profile_sha256': fingerprint_file(QUERIES) if current else None}
             else:
-                result = handoff(proc, command, digest, blobs, setup=mode == '--setup', **options)
+                result = handoff(proc, command, digest, blobs, profile=profile, setup=mode == '--setup', **options)
             if proc.wait(timeout=5) != 0:
                 raise Problem('READER_FAILED')
             if upgrade:
                 # A one-time UI approval does not establish unattended access.
-                check = subprocess.run([binary, '--status'], stdin=subprocess.DEVNULL, capture_output=True,
-                                       env=ENV, timeout=10)
-                if check.returncode or json.loads(check.stdout) != {'status': 'AVAILABLE'}:
-                    raise Problem('READER_ACCESS_REQUIRED')
-                if mode == '--authorize-reader':
+                if action != '--status':
+                    check = subprocess.run([binary, '--status'], stdin=subprocess.DEVNULL, capture_output=True,
+                                           env=ENV, timeout=10)
+                    if check.returncode or json.loads(check.stdout) != {'status': 'AVAILABLE'}:
+                        raise Problem('READER_ACCESS_REQUIRED')
+                if mode != '--setup':
                     # Keep using the enrolled reader until Docker verifies a fresh main-account read.
                     with (blobs.root / '.read.lock').open('a') as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -290,7 +339,7 @@ def bridge(config):
     return blobs
 
 
-def refresh(config, command, run_id):
+def refresh(config, command, run_id, *, fee_pairs=()):
     """Called only after the service authorizes an unpinned personal phase."""
     try:
         blobs = bridge(config)
@@ -313,7 +362,8 @@ def refresh(config, command, run_id):
                     return 'IMPORTED'
                 return prior['status'] if valid_local_check(prior.get('status')) else 'READER_FAILED'
             try:
-                outcome = run_reader(command, '--collect', blobs, run_id=run_id, remember=remember)
+                outcome = run_reader(command, '--collect', blobs, run_id=run_id, remember=remember,
+                                     fee_pairs=fee_pairs[:binance_portfolio.MAX_FEE_PAIRS])
             except Problem as error:
                 if marker.exists():
                     raise
@@ -326,16 +376,32 @@ def refresh(config, command, run_id):
         return 'READER_FAILED'
 
 
+def wallet_coverage(result, config):
+    """Only the direct wallet result from this import can satisfy this check."""
+    view = result.get('trading_bots') or {}
+    assets = view.get('assets', {}) if view.get('channel') == 'MACOS_KEYCHAIN' else {}
+    tracked = sorted(config.get('public_bstocks') or {})
+    gaps = {name: assets.get(name, {}).get('gap') or view.get('gap') or 'BOT_DETAIL_MISSING'
+            for name in tracked if assets.get(name, {}).get('quantity') is None}
+    return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY' if tracked else 'NOT_TRACKED',
+            'confirmed': [name for name in tracked if name not in gaps], 'gaps': gaps}
+
+
 def manage(args, config, command):
     try:
         if args.prepare_keychain:
             result = prepare_reader(config)
-        elif args.authorize_reader:
-            result = run_reader(command, '--authorize-reader', bridge(config))
-            bots = result['trading_bots']
-            status = ('机器人钱包已收到明细，仍按标的核对。' if bots.get('assets') else
-                      '机器人钱包未核实，原因 ' + bots.get('gap', 'BOT_DETAIL_MISSING') + '。')
-            return '原只读密钥已通过后台读取与主账户核验，合约已同步至 Docker。' + status
+        elif args.authorize_reader or args.adopt_reader:
+            mode = '--authorize-reader' if args.authorize_reader else '--adopt-reader'
+            result = run_reader(command, mode, bridge(config))
+            check = wallet_coverage(result, config)
+            if args.adopt_reader:
+                return json.dumps({**result, 'trading_bots_refresh': check}, ensure_ascii=False)
+            missing = '、'.join(name + ' ' + reason for name, reason in check['gaps'].items())
+            status = f"密钥直查机器人钱包已核 {len(check['confirmed'])} 项。"
+            if missing:
+                status += '需网页补查 ' + missing + '。'
+            return f"独立只读程序已启用，主账户核验通过，Docker 账本版本 {result['version']}。" + status
         elif args.keychain_status:
             result = run_reader(None, '--status')
         elif args.refresh_keychain:
@@ -343,9 +409,11 @@ def manage(args, config, command):
             with (blobs.root / '.read.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 result = run_reader(command, '--collect', blobs)
+            result['trading_bots_refresh'] = wallet_coverage(result, config)
         else:
             result = run_reader(command, '--setup', bridge(config))
-            note = '主账户已核对，合约只读密钥已保存到本机钥匙串。原交易任务下轮将自动核对。'
+            result['trading_bots_refresh'] = wallet_coverage(result, config)
+            note = '主账户已核对，只读密钥已保存到本机钥匙串。原交易任务下轮将自动核对。'
             if result['gaps']:
                 note += '部分委托、成交或币本位资料还需核对。'
             return note + '\n' + json.dumps(result, ensure_ascii=False)
@@ -357,14 +425,15 @@ def manage(args, config, command):
         message = {'CANCELLED': '已取消。',
                    'READER_ACCESS_REQUIRED': '新版尚不能在后台读取钥匙串，原程序选择保持不变。',
                    'NOT_CONFIGURED': '本机钥匙串尚未配置主账户只读密钥。',
-                   'KEYCHAIN_LOCKED': '请本人解锁本机钥匙串后再核对。',
+                   'KEYCHAIN_LOCKED': '所选程序未能在后台读取本机钥匙串。',
+                   'INVALID_QUERY_PLAN': '只读查询清单未通过校验，未发起账户查询。',
                    'ACCOUNT_MISMATCH': '这把密钥所属账户与 Docker 已绑定的主账户不符。',
                    'READ_ONLY_NOT_VERIFIED': '无法确认只读权限，请检查所选主账户密钥。',
                    'NODE_UNAVAILABLE': '无法连接 Docker 核对主账户。',
                    'INCOMPLETE_MAIN_READ': 'U 本位仓位未完整返回。',
                    'BINANCE_-2015': '币安拒绝当前密钥、网络来源或接口权限，请核对配置。',
                    'BINANCE_-1021': '请核对 Mac 的系统时间。'}.get(code, '')
-        action = '本机合约只读查询未完成。' if args.refresh_keychain else '本机合约只读配置未完成。'
+        action = '本机只读查询未完成。' if args.refresh_keychain else '本机只读配置未完成。'
         raise ValueError(action + message + ' ' + code) from None
     except OnDemandError:
         raise

@@ -698,6 +698,15 @@ def spot_fees(item):
     return result
 
 
+def merge_spot_fee(state, pair, fee):
+    stored = state.setdefault('spot_fees', {})
+    old = stored.get(pair)
+    if old and utc(old['as_of']) == utc(fee['as_of']) and fee != old:
+        raise Conflict('conflicting spot fee at the same time')
+    if not old or utc(old['as_of']) < utc(fee['as_of']):
+        stored[pair] = fee
+
+
 def apply(previous, receipt):
     account = receipt['account']
     if not re.fullmatch(r'[0-9a-f]{64}', account) or previous and previous['account'] != account:
@@ -707,13 +716,8 @@ def apply(previous, receipt):
     from . import binance_costs
     for name, item in receipt['scopes'].items():
         if name == 'spot_fees':
-            stored = state.setdefault('spot_fees', {})
             for pair, fee in spot_fees(item).items():
-                old = stored.get(pair)
-                if old and utc(old['as_of']) == utc(fee['as_of']) and fee != old:
-                    raise Conflict('conflicting spot fee at the same time')
-                if not old or utc(old['as_of']) < utc(fee['as_of']):
-                    stored[pair] = fee
+                merge_spot_fee(state, pair, fee)
             continue
         if name in binance_costs.SCOPES:
             moment(item['as_of'])
@@ -856,16 +860,17 @@ def apply(previous, receipt):
     return state
 
 
-def import_receipt(db, digest, *, portfolio=False, local=None):
+def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
         raise ValueError('expected a local receipt digest')
     root = Path(db.settings.get('native_facts_dir', '/run/btc/facts'))
     objects = Entities(db)
     prior = objects.get('FACT_PROJECTION', OWNER)
     previous = prior['payload'] if prior else None
-    if portfolio or local is not None:
+    if portfolio or resolve_local is not None:
         from . import binance_portfolio
         receipt = json.loads(Blobs(root / 'binance-portfolio').get(digest))
+        local = resolve_local(receipt['body'], previous) if resolve_local is not None else None
         state = binance_portfolio.apply(previous, receipt, local=local)
         observed = utc(binance_portfolio.timestamp(receipt['body']['completed_ms']))
         if local is None:
@@ -875,6 +880,9 @@ def import_receipt(db, digest, *, portfolio=False, local=None):
         if 'trading_bots' in receipt['body']:
             method = 'binance-portfolio-api-v2' if local is None else 'binance-keychain-api-v2'
             reason = 'Reconcile main-account futures and Trading Bots wallet observations'
+        elif local is not None and 'queries' in receipt['body']:
+            method = 'binance-keychain-reads-v1'
+            reason = 'Reconcile signed main-account futures and Trading Bots by the installed query profile'
     else:
         data = (root / 'binance-web' / (digest + '.json')).read_bytes()
         if fingerprint(data) != digest:
@@ -894,7 +902,7 @@ def import_receipt(db, digest, *, portfolio=False, local=None):
                      'method_version': method, 'source_ref': digest, 'change_reason': reason},
                     expected_version=prior['version'] if prior else 0, trusted_projection=True)
     record = objects.get('FACT_PROJECTION', OWNER)
-    if portfolio or local is not None:
+    if portfolio or resolve_local is not None:
         return {'version': record['version'], 'products': product_status(state, stamp()),
                 'short': personal_view(state)['short'], 'applied': state != previous,
                 'trading_bots': trading_bots_view(state)}

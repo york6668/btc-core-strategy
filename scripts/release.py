@@ -471,6 +471,7 @@ def main():
     source.add_argument('--resume', help='resume a previously authenticated local receipt by digest')
     source.add_argument('--prepare-keychain', action='store_true', help='build the local signed reader without credentials')
     source.add_argument('--keychain-status', action='store_true', help='check local availability without network or prompts')
+    source.add_argument('--adopt-reader', action='store_true', help='verify and switch to an already authorized reader without prompts')
     source.add_argument('--authorize-reader', action='store_true', help='personally confirm macOS access to the existing read-only item after a collector upgrade')
     source.add_argument('--setup-keychain', action='store_true', help='verify in the Mac secure dialog before enrolling')
     source.add_argument('--refresh-keychain', action='store_true', help='read enrolled main-account scopes into Docker without a trading run')

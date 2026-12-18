@@ -10,9 +10,9 @@
 
 ## 机器人钱包核对
 
-公开判断冻结后，`trading.personal_ready` 分开核合约与机器人钱包。新版本机读取器用同一主账户只读密钥查[钱包明细](https://developers.binance.com/docs/wallet/asset/query-user-wallet-balance)，请求 `needBalanceDetail=true`，只保留 Trading Bots。对科技组逐项核自由和锁定量、其他受限项、账户身份及时间，合并同一主账户现货分项。钱包 BTC 折算总额无法换算出各只股票代币的数量。主账户现货接口、合约回执、机器人历史成交各有自己的范围。
+公开判断冻结后，`trading.personal_ready` 分开核对合约、机器人钱包与到期的个人现货费率。独立程序用同一主账户只读密钥查[钱包明细](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/asset#query-user-wallet-balance-user_data)，请求 `needBalanceDetail=true`，只保留 Trading Bots。逐项核科技组的自由量、锁定量、受限项、账户身份及时间。和当前现货分项按底层资产合并一次，机器人资金不进入可用现金池。钱包 BTC 折算总额无法换算出单项数量。主账户现货、合约回执和机器人历史成交各有自己的覆盖范围。
 
-1. `trading_bots_refresh.next=READY` 时按 observations 采用每项来源、数量和时点。检查后续账户视图的合并数量及缺口。`PINNED` 沿原版本接续。合约缺项按下节单独核对。
+1. 按 `trading_bots_refresh.observations` 逐项核对来源、数量和时间。`READY` 允许同一轮混合来源，只有 `MACOS_KEYCHAIN` 计入本机直查。`web_fallback` 说明各项沿用了哪些网页核对及原因。密钥数量与稍后网页一致时保留密钥来源。发生冲突、缺项或有更新成交时，按该资产重新核对。`PINNED` 沿原版本接续。合约缺项按下节处理。
 2. `CHECK_MAIN_WEB` 时先看 gaps。沿下文原桌面浏览器和 `btc-core web-sync` 接收入口，用 `binanceWebAccess(dashboard)` 核对已登录主账户，在[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)用 `binanceOverview(wallet)` 读取完整资产和钱包分项，核[交易机器人](https://www.binance.com/zh-CN/my/wallet/account/trading-bots)对应项。以 `binanceSave(receiver, dashboard, access.identity, {overview})` 原样同步。无需为读取明细新增授权或手动工作流。登录或验证失效只说明该范围，保留已核合约和其他资产。
 3. 数量变化、已有新成交或要补历史时，在[现货机器人成交](https://www.binance.com/zh-CN/my/orders/trading-bots/tradehistory)核对日期、全部标的、双向和全部页，用 `binanceBotHistory(tab)` 读取，另用一次本机接收入口送 `{bot_history: history}`。用数量变动、净成交及费用逐项对账。若成交晚于持仓核验，须有更晚的余额才能确认当前数量。不要把净卖出当新增可调配资金。
 4. 入库后在个人快照绑定前重读 `trading.personal_ready`。原件冲突、未能核验、只收到折算总额或缺少分项时，保留可确认数量、时间、明确缺项及其影响，按条件评估补仓和共同下跌。不能沿用上轮整组总值当本轮实核。只关闭本次打开的标签。
@@ -21,7 +21,7 @@
 
 ## 现货费率核对
 
-原配比补仓按交易对使用主账户吃单费率。[币安等级每日复核](https://www.binance.com/en/support/announcement/detail/7eb7da9adde645df9bcd50a9b33c80f8)后，旧费档仅保留原时点。UTC 08:00 起使用新一期证据。合约与机器人仓位的实核不能推断现货费率。
+原配比补仓按交易对使用主账户吃单费率。每期从 UTC 08:00 开始。仅对策略所用且缺少当期证据的交易对，先查[个人费率](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints#query-commission-rates-user_data)，逐项核标准费、税费、特别费、买卖方向和折扣。费率不对称、折扣扣费条件不明或接口失败时，仅为缺项补查网页。合约和机器人余额各自独立生效。
 
 1. 公开冻结后先查 `trading.personal_ready`。只有 `spot_fees_refresh.next=CHECK_MAIN_WEB` 时，才需要补查其 `pairs`。有合约或钱包实数先保存。使用同一个已核主账户，按下文 `binanceWebAccess(dashboard)` 确认 READY。不要开启其他会话或尝试代做验证。
 2. 用本次新开的空白标签调用 `const fees=await binanceSpotFeeBatch(tab,spot_fees_refresh.pairs)`。它按交易对只读“手续费等级”，核对当前币对、吃单行和 BNB 可用条件。查看 gaps，只提交已核行。遇到登录或验证要求停在该步。勿修改抵扣开关、下单或改变任何交易设置。
@@ -43,7 +43,9 @@
 
 在原节点运行 `btc-core portfolio-sync --prepare-keychain`，准备本机程序及同目录的「币安主账户只读设置.command」。双击该文件或本人运行 `btc-core portfolio-sync --setup-keychain`，只在 Mac 原生安全输入框中录入主账户只读 HMAC 的 API Key 和 Secret Key。程序只向币安发出固定的 HTTPS GET 请求。先核查权限和主账户身份，再读合约，结束时再次核查权限和身份。Docker 确认收到同一主账户的本次 U 本位仓位后才保存或更新钥匙串。保存成功仍需核实本次各范围及原任务后续采用情况。密钥不交给聊天、命令参数、配置文件、Docker 或报告，不从 GitHub 回取。钥匙串中此项名为「币安主账户合约只读查询」。
 
-`btc-core portfolio-sync --keychain-status` 只读检查本机后台可用性与已选择程序的查询范围。FUTURES 仅核合约，FUTURES_AND_BOTS 还会查询机器人钱包。都以 Docker 的实际返回为准。已配置密钥的旧版升级时，`--prepare-keychain` 保留原读取器。本人在 Mac 打开同目录「启用币安机器人钱包只读查询.command」或运行 `btc-core portfolio-sync --authorize-reader`。仅在本人认可新版访问现有钥匙串条目时，在系统对话框选“始终允许”。不用重新输入密钥。程序随后检查后台读取、主账户、只读权限及 Docker 的本轮 U 本位仓位，核过才切换。机器人明细有独立回执及缺口。定时任务不触发交互或代为操作，旧版设置与手动回传的接收私钥各自独立。
+已有密钥从旧程序迁移时，先执行 `btc-core portfolio-sync --prepare-keychain`。先用 `btc-core portfolio-sync --adopt-reader` 无弹窗核验已获准的程序。若系统要求本人操作，由本人打开同目录「启用币安机器人钱包只读查询.command」或运行 `btc-core portfolio-sync --authorize-reader`。确认系统提示的程序为 `binance-readonly` 和上述钥匙串项后，可选“始终允许”。不用重新输入币安密钥。若已授权后因网络或 Docker 中断，用 `--adopt-reader` 接续，无需重复授权。后台可读、只读权限、主账户和 Docker 当次 U 本位仓位都通过后，才切换默认程序。切换前继续沿用原程序。定时任务不触发交互，不改钥匙串授权。
+
+`btc-core portfolio-sync --keychain-status` 只反映后台读取和程序选择。`standalone=true` 表示选中了独立程序，`FUTURES` 只查合约，`FUTURES_AND_BOTS` 还会查机器人钱包。实际直查覆盖看 `--refresh-keychain` 的 Docker 回执、`trading_bots_refresh.confirmed` 和逐项 `gaps`。程序可读、导入成功、余额齐全和交易任务实际采用分别确认。
 
 ## 用户手动核对合约
 

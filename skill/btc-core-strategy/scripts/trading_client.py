@@ -190,18 +190,24 @@ def request(config, run_id, arguments, stdin):
         result = binding.get('result') or {}
         check = result.get('futures_refresh') or {}
         bots = result.get('trading_bots_refresh') or {}
+        fees = result.get('spot_fees_refresh') or {}
+        due = fees.get('pairs') if fees.get('next') == 'CHECK_MAIN_WEB' else []
+        needs_local = ('CHECK_MAIN_WEB' in (check.get('next'), bots.get('next'))
+                       or bool(bots.get('web_fallback')) or bool(due))
         if (not refresh or not config.get('binance_account') or not binding.get('ok')
-                or result.get('account_snapshot') or 'CHECK_MAIN_WEB' not in (check.get('next'), bots.get('next'))):
+                or result.get('account_snapshot') or not needs_local):
             return binding
         sys.path.insert(0, str(release / 'service'))
         sys.path.insert(0, str(release / 'scripts'))
         from local_futures import refresh as read_main
-        status = read_main(config, arguments, run_id)
+        status = read_main(config, arguments, run_id, fee_pairs=due or ())
         if status in ('IMPORTED', 'IMPORT_UNCONFIRMED'):
             # Only the service readback can establish an actionable position.
             binding = call('trading.personal_ready', {})
         if binding.get('ok') and not binding['result'].get('account_snapshot'):
-            binding['result']['futures_refresh']['local_check'] = status
+            for scope in ('futures_refresh', 'trading_bots_refresh', 'spot_fees_refresh'):
+                if scope in binding['result']:
+                    binding['result'][scope]['local_check'] = status
         return binding
 
     if method == 'trading.personal_ready' and not params and 'operation_id' not in value:

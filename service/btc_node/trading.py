@@ -1305,9 +1305,21 @@ def import_local_futures(db, params):
         if release.parent != root or not re.fullmatch('[a-f0-9]{40}', release.name):
             raise Conflict('unknown release of the local Binance collector')
         binding, earliest = params.get('mode', 'SETUP'), 0
-    source = (release / 'scripts' / 'binance_keychain.swift').read_bytes()
-    local = {'collector_sha256': fingerprint(source), 'binding': binding, 'earliest_ms': earliest}
-    return binance_ledger.import_receipt(db, params['receipt'], local=local)
+    def resolve_local(body, previous):
+        from .binance_portfolio import fee_pairs, reader_release
+        pairs = fee_pairs(body)
+        if pairs:
+            if 'run_ref' not in params or not previous:
+                raise Conflict('spot commission checks require a trading run')
+            from .binance_costs import products
+            # Check eligibility, not whether a simultaneous update has since filled the gap.
+            scope = run_policies(db, run, release)[0]
+            eligible = trading_accounts.spot_fees_refresh({}, scope, products(previous), run['known_at'])
+            if not set(pairs) <= set(eligible['pairs']):
+                raise Conflict('unexpected Binance commission pair for this trading run')
+        return {**reader_release(release, pairs), 'binding': binding, 'earliest_ms': earliest}
+
+    return binance_ledger.import_receipt(db, params['receipt'], resolve_local=resolve_local)
 
 
 def invoke(db, method, params):

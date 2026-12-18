@@ -148,8 +148,10 @@ def trading_bots_refresh(ledger, material, at):
     underlying = (material.get('bstocks') or {}).get('underlyings', {})
     instruments = set(underlying)
     instruments.update(a for a, r in rows.items() if 'bstocks' in r.get('name', '').lower())
-    tracked = {a for a in instruments if BOT_WALLET in rows.get(a, {}).get('wallets', {})
-               or a in api.get('assets', {}) or a in api.get('last_verified', {})}
+    # Membership comes from the configured public basket even on the first
+    # sync. A missing wallet row for a configured token is not evidence of zero.
+    tracked = set(underlying) | {a for a in instruments if BOT_WALLET in rows.get(a, {}).get('wallets', {})
+                                or a in api.get('assets', {}) or a in api.get('last_verified', {})}
     # A transaction can race with the wallet request. History does not itself prove the balance.
     trades = {}
     for row in ledger.get('finance', {}).get('bot_trades', {}).get('records', {}).values():
@@ -157,7 +159,7 @@ def trading_bots_refresh(ledger, material, at):
         if asset in instruments:
             tracked.add(asset)
             trades[asset] = max(trades.get(asset, 0), millis(row['time']) + 999)
-    selected, gaps = {}, {}
+    selected, gaps, fallback = {}, {}, {}
     for asset in sorted(tracked):
         threshold = max(opened, trades.get(asset, 0) + 1)
         entry = api.get('assets', {}).get(asset, {})
@@ -169,19 +171,25 @@ def trading_bots_refresh(ledger, material, at):
         part = raw.get('wallets', {}).get(BOT_WALLET, {})
         verified = (entry.get('quantity') is not None and
                     threshold <= millis(api['requested_at']) <= millis(api['as_of']) <= end)
-        if verified and web_known and millis(api['requested_at']) <= page <= millis(api['as_of']):
+        if verified and web_known and page >= millis(api['requested_at']):
             tolerance = Decimal(part.get('quantity_quantum') or '0') / 2
             if abs(Decimal(part.get('quantity', '0')) - Decimal(entry['quantity'])) > tolerance:
-                gaps[asset] = 'BOT_WALLET_CONFLICT'
-                continue
-        if verified and (not web_known or page <= millis(api['as_of'])):
+                if page <= millis(api['as_of']):
+                    gaps[asset] = 'BOT_WALLET_CONFLICT'
+                    continue
+                # A later changed balance invalidates the old observation for this asset only.
+                verified = False
+                fallback[asset] = 'NEWER_WEB_BALANCE'
+        if verified:
             selected[asset] = {'source': api['channel'], 'as_of': api['as_of'], **entry}
-        elif web_known:
+            continue
+        reason = ('FUTURES_ONLY_READER' if futures_only else entry.get('gap') or api.get('gap')
+                  or ('BOT_OBSERVATION_EXPIRED' if entry else 'BOT_DETAIL_MISSING'))
+        if web_known:
             selected[asset] = {'source': 'BINANCE_WEB', 'as_of': captured, 'quantity': part.get('quantity', '0')}
+            fallback.setdefault(asset, reason)
         else:
-            gaps[asset] = ('FUTURES_ONLY_READER' if futures_only else
-                           entry.get('gap') or api.get('gap') or
-                           ('BOT_OBSERVATION_EXPIRED' if entry or part else 'BOT_DETAIL_MISSING'))
+            gaps[asset] = reason
     from .binance_costs import products
     kinds = products(ledger)
     # A confirmed US share and the bStock carry related risk, but separate
@@ -189,7 +197,8 @@ def trading_bots_refresh(ledger, material, at):
     related = {a: ref['symbol'] for a, ref in underlying.items() if ref['market'] == 'US'
                and kinds.get(ref['symbol']) == 'EQUITY' and Decimal(rows.get(ref['symbol'], {}).get('quantity', '0')) > 0}
     return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY' if selected else 'NOT_TRACKED',
-            'observations': selected, 'gaps': gaps, 'overview_as_of': overview.get('as_of'),
+            'observations': selected, 'gaps': gaps, 'web_fallback': fallback,
+            'overview_as_of': overview.get('as_of'),
             'related_stocks': related}
 
 
@@ -769,6 +778,7 @@ def valid_local_check(value):
     return isinstance(value, str) and (value in {
         'IMPORTED', 'NOT_CONFIGURED', 'KEYCHAIN_LOCKED', 'KEYCHAIN_UNAVAILABLE', 'INVALID_CREDENTIAL',
         'READER_TIMEOUT', 'READER_NOT_INSTALLED', 'READER_CHECK_FAILED', 'READER_FAILED', 'UNSAFE_PATH',
+        'INVALID_QUERY_PLAN', 'READER_ACCESS_REQUIRED',
         'ACCOUNT_MISMATCH', 'IDENTITY_UNAVAILABLE', 'IDENTITY_CHANGED', 'READ_ONLY_NOT_VERIFIED',
         'READ_FAILED', 'SIZE_LIMIT', 'INVALID_RESPONSE', 'NODE_UNAVAILABLE', 'IMPORT_UNCONFIRMED'
     } or re.fullmatch(r'HTTP_[1-5][0-9]{2}|BINANCE_-[0-9]{1,6}', value) is not None)

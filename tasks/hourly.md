@@ -6,9 +6,9 @@
 
 ## 公开冻结后核对主账户
 
-先调原生入口 `trading.personal_ready`。个人快照尚未绑定且本轮缺少直接证据时，宿主优先用 Mac 钥匙串中的只读密钥核对主账户并写回 Docker。本轮重复进入复用回执。分别核 `futures_refresh.next`、`trading_bots_refresh.next`、`spot_fees_refresh.next`，`local_check` 仅说明本机读取结果。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
+先调原生入口 `trading.personal_ready`。首次绑定前由宿主用 Mac 独立只读程序按需核主账户合约、机器人钱包和到期的现货费率，写回 Docker。本轮重复进入复用回执。分别核 `futures_refresh.next`、`trading_bots_refresh.next`、`spot_fees_refresh.next`。以回读结果确定是否补查网页。`local_check` 仅说明本机读取结果。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。
 
-若机器人钱包为 `CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[机器人钱包核对](../skill/btc-core-strategy/references/binance-web.md#机器人钱包核对)用已登录主账户补缺，重读上述入口。逐项用已核数量及时间，持仓有变时核对机器人成交。缺项保留上次实核及本轮缺口，不把未知当成零。持仓已核不代表历史成本完整。机器人资金不进可用现金池，钱包分项和账户总量只计一次。若为 `PINNED`，本轮按已绑定版本，晚到资料留给下轮。
+按 `trading_bots_refresh.observations` 的来源、数量和时点逐项采用。只有 `MACOS_KEYCHAIN` 算本机直查。`web_fallback` 列明已有网页补查及原因。若机器人钱包为 `CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[机器人钱包核对](../skill/btc-core-strategy/references/binance-web.md#机器人钱包核对)用已登录主账户补缺，重读上述入口。逐项用已核数量及时间，持仓有变时核对机器人成交。缺项保留上次实核及本轮缺口，不把未知当成零。持仓已核不代表历史成本完整。机器人资金不进可用现金池，钱包分项和账户总量只计一次。若为 `PINNED`，本轮按已绑定版本，晚到资料留给下轮。
 
 若 `spot_fees_refresh.next=CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[现货费率核对](../skill/btc-core-strategy/references/binance-web.md#现货费率核对)用 `binanceSpotFeeBatch` 只补查 pairs，独立同步后重读 `trading.personal_ready`。费率缺项不耽误已核仓位、定投或保护。补仓按当期费用或注明假设的情景重算。
 
@@ -85,7 +85,7 @@
    判断区间位置是否变化时，先将前次可比报价、本轮报价及期间已核实的触价记录放回当时适用的同一区间，区分价格变化、跨界与边界调整。行情只支持两个时点均在区间内时，保留原位置判断，只更新报价、时点及其实际影响。
 
    沿用既有有效判断时传原 `market` 确切结果引用、`reason` 和 `evidence`，保留原判断的期限。在理由中承接仍可能改变判断的累计反证及本轮裁决，证据引用保留支持该推论的独立观察。已经消解的分歧说明原因后收起。周期或定价的含义已经改变时登记新判断。引用使用 `BLOB {type,digest}` 或 `OBSERVATION {type,product,series,item_key,observation_key}`，用到已完成研究时引用其确切公开实体。已有实收底稿时，旧观点、当前观点与对投资的影响确有实质差别，才提交 `notification:{kind,reason,due_at,change:{base_report_id,path,before,after,impact}}`。从同目的地实收的受影响子项摘录 `before`，从独立采纳的本轮论证摘录 `after`；`reason` 说明经济含义为什么值得用户现在知道。公开影响按 CYCLE、RISK、VALUE 选取。报价、数据补齐及补偿小幅变动若仍支持原选择，照常保存估值与复核。只有沿用或小幅重估时本轮不创建盘中通知。
-4. 公开冻结后先读 `trading.personal_ready`，按[本轮主账户核对](#公开冻结后核对主账户)处理 `futures_refresh`，再读 `trading.personal`，取 `policies`、`current`、`review` 和 `portfolio`。按[交易决策主线](../skill/btc-core-strategy/references/decision-design.md)从当前政策、市场与产品用途形成结论。旧方法的记录只返回版本引用，首次按新方法重新研判各组及补偿，成员关系用 NEW。配置作者在采纳前结合冻结的公开判断、政策、对应账户事实及仍适用的正式决定与复评，独立形成结论。运行记忆用于定位原件，最近实收配置段在组合采纳后用于逐句核对。账户操作、用户采纳及上次实收稿均不进入研判。
+4. 公开冻结后先读 `trading.personal_ready`，按[本轮主账户核对](#公开冻结后核对主账户)核对合约、机器人钱包和费率，再读 `trading.personal`，取 `policies`、`current`、`review` 和 `portfolio`。按[交易决策主线](../skill/btc-core-strategy/references/decision-design.md)从当前政策、市场与产品用途形成结论。旧方法的记录只返回版本引用，首次按新方法重新研判各组及补偿，成员关系用 NEW。配置作者在采纳前结合冻结的公开判断、政策、对应账户事实及仍适用的正式决定与复评，独立形成结论。运行记忆用于定位原件，最近实收配置段在组合采纳后用于逐句核对。账户操作、用户采纳及上次实收稿均不进入研判。
 
    个人入口在公开判断冻结后通过子账户凭据读取主账户。本轮 account_snapshot.scopes.main_spot 给出主账户现货的 status、as_of 和 view，失败项仅有 last_success 的历史时点。个人决定以 policies[subject].account_view.holdings 的底层资产合计为准。使用 account_snapshot.web 和成员 account_view 的独立时点，资金账户、理财和机器人按其钱包归属使用。BTC 空单以 position_observation 为据。本轮主账户直接核空或连续核空才按空仓评估，持仓按同一证据标准。last_verified_position 只说明上次状态，当前 UNKNOWN 分空仓和有仓给首选。报告使用同一版事实。提交有 account_view 的成员时，在 result.account_effect 填 {basis,assessment}，basis 取本成员原值，assessment 说明可确认的资金、敞口或未知范围怎样影响取舍。account_scope_changed 的成员用当前主账户依据重新采纳。
 

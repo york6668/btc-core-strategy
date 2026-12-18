@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "columns": {
+    "positions": ["symbol", "positionSide", "positionAmt", "entryPrice", "updateTime"],
+    "orders": ["symbol", "positionSide", "orderId", "side", "type", "status", "origQty", "executedQty", "price", "stopPrice", "reduceOnly", "closePosition", "time", "updateTime"],
+    "conditional": ["symbol", "positionSide", "algoId", "side", "orderType", "algoStatus", "quantity", "price", "triggerPrice", "reduceOnly", "closePosition", "createTime", "updateTime"],
+    "trades": ["symbol", "positionSide", "id", "orderId", "side", "price", "qty", "time", "commission", "commissionAsset", "realizedPnl"],
+    "spotFee": ["symbol", "standardCommission", "taxCommission", "specialCommission", "discount"],
+    "wallet": ["asset", "free", "locked", "freeze", "withdrawing", "btcValuation"]
+  },
+  "queries": [
+    {"name": "USD-M.positions", "path": "/fapi/v3/positionRisk", "columns": "positions"},
+    {"name": "COIN-M.positions", "path": "/dapi/v1/positionRisk", "columns": "positions"},
+    {"name": "USD-M.open", "path": "/fapi/v1/openOrders", "columns": "orders"},
+    {"name": "USD-M.conditional", "path": "/fapi/v1/openAlgoOrders", "columns": "conditional"},
+    {"name": "COIN-M.open", "path": "/dapi/v1/openOrders", "columns": "orders"},
+    {"name": "COIN-M.conditional", "path": "/dapi/v1/openAlgoOrders", "columns": "conditional"},
+    {"name": "USD-M.trades", "path": "/fapi/v1/userTrades", "columns": "trades", "symbol": "BTCUSDT", "weeklyLimit": 1000},
+    {"name": "USD-M.orders", "path": "/fapi/v1/allOrders", "columns": "orders", "symbol": "BTCUSDT", "weeklyLimit": 1000},
+    {"name": "COIN-M.trades", "path": "/dapi/v1/userTrades", "columns": "trades", "symbol": "BTCUSD_PERP", "weeklyLimit": 1000},
+    {"name": "COIN-M.orders", "path": "/dapi/v1/allOrders", "columns": "orders", "symbol": "BTCUSD_PERP", "weeklyLimit": 100},
+    {"name": "trading_bots", "path": "/sapi/v1/asset/wallet/balance", "columns": "wallet", "wallet": "Trading Bots"}
+  ]
+}

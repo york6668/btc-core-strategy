@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+import json
 import re
 
 from . import binance_ledger as ledger
 from .codec import Conflict, encode, fingerprint, millis, stamp, utc
 
-# Existing receipts and the already enrolled Mac reader remain futures-only.
+# The original two Mac collectors are accepted only with their original schemas.
 MANUAL_PROGRAMS = {'a5230cb447b1cbc8dccb4170baf7363e60264482': 'binance-futures-v1',
                    'f82dbe1e1ba312c2e821d2e4065b07c9f244ccb7': 'binance-portfolio-v2'}
 FUTURES_READER = '77cd9008b596b06ace8594243cbc0856c4d036c1141f06a0ea7f7f38dd058e45'
+PORTFOLIO_READER = 'e5070b9a256e238a1a26cfc430dcbbc0f625db13cbac29034a6d45da86f6dcde'
 TARGETS = {'USD-M': 'BTCUSDT', 'COIN-M': 'BTCUSD_PERP'}
 SOURCE = 'BINANCE_API_READONLY'
 WEEK = 7 * 86400000
+MAX_FEE_PAIRS = 14
 
 
 def timestamp(value):
@@ -51,22 +54,125 @@ def validate_body(body):
         raise ValueError('invalid account check time span')
 
 
-def local_origin(receipt, *, collector_sha256, binding, earliest_ms):
-    body = receipt['body']
+def checked_pairs(names):
+    pairs = sorted(set(names))
+    if len(pairs) > MAX_FEE_PAIRS or any(not re.fullmatch('[A-Z0-9]{1,24}_(USDC|USDT)', p) for p in pairs):
+        raise Conflict('invalid Binance commission pairs')
+    return pairs
+
+
+def fee_pairs(body):
+    if body.get('schema') != 'binance-keychain-reads-v1':
+        return []
+    reads = body.get('queries', {})
+    if not isinstance(reads, dict):
+        raise Conflict('invalid Binance read set')
+    return checked_pairs(name[4:] for name in reads if name.startswith('fee.'))
+
+
+def validate_coverage(plan):
+    """A filtered or misrouted empty array must never certify an empty account."""
+    by_name = {item['name']: item for item in plan['queries']}
+    paths = {'positions': 'positionRisk', 'open': 'openOrders', 'conditional': 'openAlgoOrders',
+             'orders': 'allOrders', 'trades': 'userTrades'}
+    for product, prefix in (('USD-M', 'fapi'), ('COIN-M', 'dapi')):
+        for scope, operation in paths.items():
+            item = by_name.get(product + '.' + scope, {})
+            history = scope in ('orders', 'trades')
+            if (not re.fullmatch(f'/{prefix}/v[1-9][0-9]?/{operation}', item.get('path', ''))
+                    or item.get('symbol') != (TARGETS[product] if history else None)
+                    or ('weeklyLimit' in item) != history):
+                raise Conflict('invalid Binance product coverage')
+    wallet = by_name.get('trading_bots', {})
+    if (wallet.get('wallet') != 'Trading Bots'
+            or not re.fullmatch('/sapi/v[1-9][0-9]?/asset/wallet/balance', wallet.get('path', ''))
+            or not {'asset', 'free', 'locked', 'freeze', 'withdrawing'} <= set(plan['columns'][wallet['columns']])):
+        raise Conflict('invalid Binance Trading Bots coverage')
+
+
+def query_bytes(source, pairs=()):
+    """The host and Docker independently regenerate the exact dated fee supplement."""
+    plan = json.loads(source)
+    validate_coverage(plan)
+    if not pairs:
+        return source
+    for pair in checked_pairs(pairs):
+        plan['queries'].append({'name': 'fee.' + pair, 'path': '/api/v3/account/commission',
+                                'symbol': pair.replace('_', ''), 'columns': 'spotFee'})
+    return encode(plan)
+
+
+def reader_release(release, pairs=()):
+    """Use the version pinned to the run. Older releases have no external query profile."""
+    folder = release / 'binance-readonly'
+    if not folder.exists():
+        return {'collector_sha256': fingerprint((release / 'scripts/binance_keychain.swift').read_bytes())}
+    return {'collector_sha256': fingerprint((folder / 'Reader.swift').read_bytes()),
+            'profile_sha256': fingerprint(query_bytes((folder / 'queries.json').read_bytes(), pairs))}
+
+
+def portfolio_body(body):
+    """Map the stable reader's separately timed observations to the portfolio contract.
+
+    Preserve the native receipt byte-for-byte. A new query or mapping is a release
+    change, independent of the executable that can access the login keychain.
+    """
+    if body.get('schema') != 'binance-keychain-reads-v1':
+        return body
+    reads = body['queries']
+    expected = {product + '.' + scope for product in TARGETS
+                for scope in ('positions', 'open', 'conditional', 'orders', 'trades')}
+    expected.update('fee.' + pair for pair in fee_pairs(body))
+    if set(reads) != expected | {'trading_bots'}:
+        raise Conflict('unexpected Binance read coverage')
+    products = {}
+    for product, symbol in TARGETS.items():
+        current = {key: reads[product + '.' + key] for key in ('positions', 'open', 'conditional')}
+        windows = {key: reads[product + '.' + key] for key in ('orders', 'trades')}
+        if any(not isinstance(rows, list) or len(rows) != 2 for rows in windows.values()):
+            raise Conflict('incomplete Binance history windows')
+        history = []
+        for index in range(2):
+            window = {}
+            for scope, values in windows.items():
+                row = values[index]
+                if row['symbol'] != symbol:
+                    raise Conflict('wrong history contract')
+                for key in ('symbol', 'start_ms', 'end_ms'):
+                    if window.setdefault(key, row[key]) != row[key]:
+                        raise Conflict('Binance history intervals differ')
+                window[scope] = {k: v for k, v in row.items() if k not in ('symbol', 'start_ms', 'end_ms')}
+            history.append(window)
+        products[product] = {**current, 'history': history}
+    return {**body, 'products': products, 'trading_bots': reads['trading_bots']}
+
+
+def local_origin(receipt, *, collector_sha256, binding, earliest_ms, profile_sha256=None):
+    raw = receipt['body']
     collector = receipt.get('collector_sha256')
-    legacy = collector == FUTURES_READER
-    fields = {'schema', 'account', 'started_ms', 'completed_ms', 'products'}
-    if not legacy:
-        fields.add('trading_bots')
-    if (set(receipt) != {'body', 'collector_sha256', 'binding'}
-            or set(body) != fields
-            or body['schema'] != ('binance-keychain-futures-v1' if legacy else 'binance-keychain-portfolio-v2')
-            or collector not in (collector_sha256, FUTURES_READER) or receipt['binding'] != binding):
+    fields = {'schema', 'account', 'started_ms', 'completed_ms'}
+    if collector == FUTURES_READER:
+        schema = 'binance-keychain-futures-v1'
+        fields.add('products')
+    elif collector == PORTFOLIO_READER and (profile_sha256 or collector_sha256 == PORTFOLIO_READER):
+        schema = 'binance-keychain-portfolio-v2'
+        fields.update(('products', 'trading_bots'))
+    else:
+        schema = 'binance-keychain-reads-v1'
+        fields.update(('queries', 'profile_sha256'))
+        if (not profile_sha256 or raw.get('profile_sha256') != profile_sha256 or collector != collector_sha256
+                or (fee_pairs(raw) and not re.fullmatch('[a-f0-9]{64}', binding))
+                or not re.fullmatch('[a-f0-9]{64}', collector or '')):
+            raise Conflict('unexpected Binance reader or query profile')
+    if (set(receipt) != {'body', 'collector_sha256', 'binding'} or set(raw) != fields
+            or raw['schema'] != schema or receipt['binding'] != binding):
         raise Conflict('unexpected local Binance collector or run')
+    body = portfolio_body(raw)
     validate_body(body)
     if body['started_ms'] < earliest_ms:
         raise Conflict('local futures read predates the frozen market')
     return {'channel': 'MACOS_KEYCHAIN', 'collector_sha256': collector, 'binding': binding,
+            **({'profile_sha256': profile_sha256} if 'queries' in raw else {}),
             'run_id': 'local:' + fingerprint(encode(receipt)), 'attempt': '1',
             'completed_at': timestamp(body['completed_ms'])}
 
@@ -217,11 +323,46 @@ def bot_wallet(body):
                 continue
             quantity = parts['free'] + parts['locked']
             assets[symbol] = {'quantity': ledger.num(quantity), 'locked': ledger.num(parts['locked'])}
+            if body.get('schema') == 'binance-keychain-reads-v1':
+                assets[symbol]['free'] = ledger.num(parts['free'])
         if total and all(row.get('quantity') == '0' for row in assets.values()):
             return {**meta, 'gap': 'BOT_DETAIL_MISSING'}
         return {**meta, 'assets': assets}
     except (KeyError, ValueError, TypeError):
         return {**meta, 'gap': 'INVALID_RESPONSE'}
+
+
+def spot_fee(body, pair):
+    """Use one dated, symmetric taker rate only if its payment basis is unambiguous."""
+    try:
+        item = body['queries']['fee.' + pair]
+        start, at = item['request_ms'], item['as_of_ms']
+        if ('gap' in item or not body['started_ms'] <= start <= at <= body['completed_ms']
+                or not ledger.current_spot_fee({'scope': 'MAIN', 'as_of': timestamp(start)}, timestamp(at))
+                or not isinstance(item['rows'], list) or len(item['rows']) != 1):
+            return None
+        row = item['rows'][0]
+        discount = row['discount']
+        if (row['symbol'] != pair.replace('_', '')
+                or any(type(discount[k]) is not bool for k in ('enabledForAccount', 'enabledForSymbol'))):
+            return None
+        enabled = discount['enabledForAccount'] and discount['enabledForSymbol']
+        no_bnb = item.get('no_free_bnb') is True
+        if enabled and (discount['discountAsset'] != 'BNB' or not no_bnb):
+            return None
+        # The same fee is used for entry and exit. Do not silently equate unequal sides.
+        components = [row[k] for k in ('standardCommission', 'taxCommission', 'specialCommission')]
+        buy, sell = (sum(ledger.dec(c['taker']) + ledger.dec(c[side]) for c in components)
+                     for side in ('buyer', 'seller'))
+        if buy != sell or buy >= 1:
+            return None
+        result = {'as_of': timestamp(at), 'scope': 'MAIN', 'source': 'MACOS_KEYCHAIN',
+                  'taker_pct': ledger.num(buy * 100)}
+        if no_bnb:
+            result['bnb_available'] = False
+        return result
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def apply(previous, receipt, *, local=None):
@@ -232,9 +373,14 @@ def apply(previous, receipt, *, local=None):
         origin.update(artifact_sha256=receipt['artifact_sha256'], completed_at=timestamp(body['completed_ms']))
     else:
         origin = local_origin(receipt, **local)
+        body = portfolio_body(body)
     if not previous or previous.get('account') != body['account']:
         raise Conflict('the Binance main account identity does not match')
     state = copy.deepcopy(previous)
+    for pair in fee_pairs(body):
+        fee = spot_fee(body, pair)
+        if fee is not None:
+            ledger.merge_spot_fee(state, pair.replace('_', ''), fee)
     if 'trading_bots' in body:
         entry = {**bot_wallet(body), 'origin': origin}
         prior = state.get('trading_bots', {})
