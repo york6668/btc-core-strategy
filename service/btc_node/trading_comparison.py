@@ -374,6 +374,31 @@ def _no_fill_outcomes(row, trial, paired):
     return view['after_same_exit_fee'] if paired else row['outcomes']
 
 
+def _switch_levels(cost, outcomes):
+    """Solve V * (1 + value move) / (1 + price move) = cost, holding cash, FX and fee amounts fixed."""
+    if cost <= 0:
+        return {}
+    levels = {}
+    for scenario, net in outcomes.items():
+        terminal = cost + Decimal(net)
+        if terminal > 0:
+            levels[scenario] = {
+                'price_move_pct': dec._amount_text(100 * Decimal(net) / cost),
+                'value_move_pct': dec._amount_text(-100 * Decimal(net) / terminal)}
+    return levels
+
+
+def _priced_basis(case, trial, paired):
+    view = case['attribution']
+    if view['missing']:
+        part = trial.get('retain_unvalued') or {}
+        if not part.get('after_same_exit_fee'):
+            return None
+        return Decimal(part['amount']) + Decimal(part['entry_fee'])
+    return (sum(Decimal(v) for v in view['principal'].values()) + Decimal(view['entry_cost'])
+            + (Decimal(view['same_exit_fee']) if paired else 0))
+
+
 def cash_alternatives(cases, weights):
     """Preserve the measurable alternatives even before an analyst proposes new weights."""
     previous = None
@@ -386,6 +411,16 @@ def cash_alternatives(cases, weights):
             trial['retain_unvalued'] = leave_cash(case, weights.keys() - missing)
         elif not missing and len(weights) > 1 and 'same_exit_fee' in view:
             trial['leave_out'] = {a: leave_cash(case, weights.keys() - {a}) for a in weights}
+
+        # No assumption about when an order will fill or how a missing company will perform.
+        both = 'same_exit_fee' in view
+        cost = _priced_basis(case, trial, both)
+        if cost is not None and case.get('horizon'):
+            levels = _switch_levels(cost, _no_fill_outcomes(case, trial, both))
+            if levels:
+                trial['break_even'] = {'assets': sorted(weights.keys() - missing),
+                                       'fees': 'REPEAT_ENTRY' if both else 'ENTRY_ONLY',
+                                       'cost_basis': dec._amount_text(cost), 'vs_retaining': levels}
 
         # Compare identical cash budgets if neither waiting trigger ever arrives.
         # No forecast of a future fee, price or trigger is required for this comparison.
@@ -400,6 +435,12 @@ def cash_alternatives(cases, weights):
                     'fees': 'REPEAT_ENTRY' if paired else 'ENTRY_ONLY',
                     'wait': '0', 'first_only': first, 'now': full,
                     'now_minus_first': {k: dec._amount_text(Decimal(v) - Decimal(first[k])) for k, v in full.items()}}
+                # Reprice both alternatives together. Only the incremental exposure changes the ranking.
+                extra = (_priced_basis(case, trial, paired)
+                         - _priced_basis(previous, previous.get('research_only', {}), paired))
+                margin = _switch_levels(extra, trial['no_later_fill']['now_minus_first'])
+                if margin:
+                    trial['no_later_fill']['incremental_break_even'] = margin
         if trial:
             case['research_only'] = trial
         previous = case

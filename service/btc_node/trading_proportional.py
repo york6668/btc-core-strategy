@@ -209,6 +209,63 @@ def _subset_stress(case, trial, currency, funds):
     trial['stress_test'] = risk
 
 
+def _unvalued_stress(case, funds, at):
+    """Keep the unknown return explicit. Reuse the direct order and count existing quantities once."""
+    research = case.get('research_only', {})
+    risk = research.get('retain_unvalued', {}).get('stress_test')
+    missing = case['attribution']['missing']
+    if (not risk or not missing or set(missing) != set(risk['existing_gaps'])
+            or risk['first']['covered_change_usd'] is None or case['price_basis'] != 'OFFER'
+            or not case['depth_covers_size'] or not (case.get('charges') or {}).get('received_fees')):
+        return
+    fees = case['charges']
+    fx = risk['valuation_fx']
+    held = added = outlay = Decimal(0)
+    rows = {}
+    try:
+        cutoff = millis(at)
+        if not fx.get('as_of') or millis(fx['as_of']) > cutoff:
+            return
+        for asset in sorted(set(risk['existing_assets']) | set(missing)):
+            pos = funds['cost_account']['positions'][asset]
+            if any(pos['quality'][k]['status'] != 'OBSERVED' or not pos[field]
+                   or pos['quality'][k].get('as_of') != pos[field] or millis(pos[field]) > cutoff
+                   for k, field in (('quantity', 'quantity_as_of'), ('valuation', 'mark_as_of'))):
+                return
+            qty = decisions._decimal(pos['quantity'], 'held quantity')
+            price = decisions._decimal(pos['price_usd'], 'mark')
+            if not price:
+                return
+            if asset not in missing:
+                continue
+            order = case['fills'][asset]
+            if (order['currency'] != risk['settlement_currency'] or not order['covered']
+                    or decisions._decimal(fees['quote_units_per_settlement'][asset], 'quote rate') != 1):
+                return
+            receipt = fees['received_fees'][asset]
+            net = decisions._decimal(receipt['net_quantity'], 'net receipt')
+            withheld = decisions._decimal(receipt['fee_quantity'], 'entry fee')
+            debit = decisions._decimal(order['notional'], 'order value')
+            exit_fee = decisions._decimal(fees['fees_by_asset'][asset], 'same exit fee')
+            if not net or not debit or net + withheld != decisions._decimal(order['quantity'], 'gross receipt'):
+                return
+            # The entry fee already reduces net quantity. Only repeat the exit fee here.
+            held += qty * price
+            added += net * price
+            outlay += (debit + exit_fee) * Decimal(fx['price_usd'])
+            rows[asset] = {'existing_usd': amount_text(qty * price), 'added_usd': amount_text(net * price),
+                           'quantity_as_of': pos['quantity_as_of'], 'mark_as_of': pos['mark_as_of']}
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return  # An older snapshot may lack dated, observed quantities or marks.
+    sensitivity = {'by_asset': rows, 'existing_per_pct_drop_usd': amount_text(-held / 100)}
+    for label, count in (('first', 1), ('same_size_twice', 2)):
+        partial = Decimal(risk[label]['covered_change_usd'])
+        sensitivity[label] = {
+            'whole_if_marks_unchanged_usd': amount_text(partial + count * (added - outlay)),
+            'whole_per_pct_drop_usd': amount_text(-(held + count * added) / 100)}
+    research['unvalued_stress'] = sensitivity
+
+
 def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer):
     """Explore different uses of the same capital. No candidate enters the allocation or issued ledger."""
     weights = basket['weights']
@@ -244,6 +301,7 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
     trading_recovery.size_capacity(cases, cash, funds)
     for case in cases:
         _subset_stress(case, case.get('research_only', {}).get('retain_unvalued'), basket['currency'], funds)
+        _unvalued_stress(case, funds, at)
     research = request.get('research')
     if research is None:
         return
@@ -783,7 +841,7 @@ def retained_text(plan):
     return f"预留定投后{qualified}留存 {retained:,.2f} U"
 
 
-def _subset_stress_text(trial):
+def _subset_stress_text(trial, unvalued=None):
     stress = trial.get('stress_test')
     if not stress:
         return ''
@@ -792,6 +850,9 @@ def _subset_stress_text(trial):
               f"计入本组可估存量，压力变动约 {Decimal(combined):+.2f} 美元")
     if stress['existing_gaps']:
         effect += '，未含 ' + '、'.join(stress['existing_gaps']) + ' 存量'
+        if unvalued:
+            loss = -Decimal(unvalued['existing_per_pct_drop_usd'])
+            effect += f'。这部分存量市值每跌 1%，另损约 {loss:.2f} 美元'
     again = stress['same_size_twice']
     left = Decimal(again['after_reserves']).quantize(Decimal('0.01'), rounding=ROUND_FLOOR)
     room = f"两期预留后至少余 {left} U" if left >= 0 else f"已核余款差 {-left} U"
@@ -830,7 +891,8 @@ def _partial_comparison_text(group, pct):
     excluded = f"，未计入 {omitted}" if omitted else ''
     return (f"仅作{marks}对照，按 {case['amount']} {group['currency']} 档原数量，{capital_label}为 {legs}{total}{excluded}。"
             f"{remaining}。{basis}，基础／压力情景约 {Decimal(effects['BASE']):+.2f}／"
-            f"{Decimal(effects['ADVERSE']):+.2f} {group['currency']}。" + _subset_stress_text(trial))
+            f"{Decimal(effects['ADVERSE']):+.2f} {group['currency']}。"
+            + _subset_stress_text(trial, case['research_only'].get('unvalued_stress')))
 
 
 def scenario_text(group):

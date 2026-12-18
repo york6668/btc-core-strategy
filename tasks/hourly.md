@@ -117,7 +117,7 @@
 
    对有效 TOPUP，先看 inputs.sizing。AVAILABLE_CASH_PERCENT 使用 `trading.personal {"topup_comparison":{}}` 读取同版 Docker 账本的已核可用 USDC＋USDT、已建议待结算款、两期定投日期和共同可补资金。已确认到账或到期资金按日期计入。只核实部分余额时用已核下限，资金待核时逐组保留未知。全账户敞口、原始成本和既有浮亏用于判断风险。额外补仓与本期定投各自评估。
 
-   试算比例不决定本轮金额。按当前敞口、折价误差、共跌损失和下一笔可用款解释为什么选这一档，原档不合适就重测。缺值时用 attribution 核缺失部分改变选择的临界回报。局部候选按 stress_test 区分已覆盖存量与未知项，核同额再投后的压力和结算币余力。不得据此预定下一笔。
+   试算比例不决定本轮金额。按当前敞口、折价误差、共跌损失和下一笔可用款解释为什么选这一档，原档不合适就重测。缺值时用 attribution 核缺失部分改变选择的临界回报。局部候选按 stress_test 区分已覆盖存量与未知项，核同额再投后的压力和结算币余力。不得据此预定下一笔。 若有 research_only.break_even，核买价和终值分别变化多少会打平，比较多投一档的 incremental_break_even。用 unvalued_stress 核缺值存量和原配比新增的风险。仅在影响取舍时解释，不把打平幅度当买点或完整路径。
 
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY，按固定方法“整组低点补仓的投资判断”处理。用 `trading.personal {topup_comparison:{}}` 取余款、原批次、spot_fees 与 resolved_tests。同交易对且费用条件仍适用时按各腿 MAIN 费率测算。以预览返回的 fee_basis、charges 和 execution_gaps 判定各腿费用覆盖。按净得数量计敞口，另核换币和未覆盖的税费。按各组本轮实际报价预览并以同口径采纳。先比较跌价但价值仍稳、同价出现新证据和价值同步下修。用 sizes、paths 或说明 path_gap，分别看首批、整笔、等价格、等证据与未等到修复。独立价值给有依据的区间或明确缺口。看 attribution、capacity、execution_gaps、risk_value_gaps 和共跌后下一批余力。估值、库存或成交依据缺失可能改判，填 UNRESOLVED，写明缺口和条件。估值支持但执行或敞口待核，优先给 recovery.conditional_pct、basis 和 size_reason。可主动等待时才填 WAIT。受损暂停并重评存量。按金额而非次数核对两期预留与已有占用。
 
