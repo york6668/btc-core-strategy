@@ -2617,6 +2617,104 @@ def _later_evidence(database, objects, evidence, *, original, cutoff, observatio
     return False
 
 
+def monthly_public_checks(db, plan, checks, inputs, run, independent):
+    """Match a due amount reminder to its own public observation, never to another price test."""
+    if not plan or not independent or plan.get('source_ref') == run['ref']:
+        return
+    payload = plan['payload']
+    result = payload['result']
+    source = (result.get('case_basis') or {}).get('source')
+    if (payload['policy']['kind'] != 'MONTHLY' or result.get('decision') != 'CONTINUE'
+            or not result.get('risk_acceptance') or result.get('account_constraint')
+            or not source or source not in payload.get('market_inputs', {})):
+        return
+    previous = payload['market_inputs'][source]
+    current = inputs.get(source, {})
+    state = (previous.get('holding_case') or {}).get('state')
+    if (state not in ('OPEN_RISK', 'IMPAIRED') or (current.get('holding_case') or {}).get('state') != state
+            or current.get('assets') != previous.get('assets')):
+        return
+    verified = {r['object_id']: r for r in independent}
+    objects, versions = Entities(db), {}
+    known = millis(run['known_at'])
+    for check in checks:
+        last = check.get('review')
+        if (check.get('from_prior_version') or check.get('review_of') != source or check.get('also_due')
+                or not check.get('market_condition')
+                or (last and (last['outcome'] != 'PARTIAL' or last['impact'] != 'KEEP'
+                              or last.get('benchmark_comparison') or last.get('shared_followup')))
+                or not _reminder_key(objects, plan, check, versions)):
+            continue
+        cid = check['market_condition']
+        before = previous['conditions'][cid]
+        after = current.get('conditions', {}).get(cid, {})
+        ref = after.get('review_ref')
+        next_at = after.get('next_review_at')
+        if (not ref or verified.get(ref['object_id']) != ref or not after.get('pending')
+                or after.get('outcome') != 'PARTIAL' or after.get('observation_closed')
+                or after.get('observation_end') or not next_at or millis(next_at) <= known
+                or after['origin'] != before['origin'] or after['criterion'] != before['criterion']
+                or not before.get('next_review_at')
+                or millis(check['next_review_at']) != millis(before['next_review_at'])):
+            continue
+        observation = objects.get('REVIEW', ref['object_id'], version=ref['version'])
+        if (not observation or binding(observation) != ref or observation['scope'] != 'PUBLIC'
+                or observation['source_ref'] != run['ref']
+                or not millis(check['next_review_at']) <= observation['known_ms'] <= known):
+            continue
+        finding = observation['payload']
+        if (finding['condition_id'] != cid or finding['subject'] != after['origin']
+                or (finding.get('revision_reviewed_ms') or 0) > plan['known_ms']
+                or finding['outcome'] != 'PARTIAL' or finding['impact'] != 'KEEP'
+                or finding['next_review_at'] != next_at):
+            continue
+        # Do not defer a private deadline on the strength of an already used observation.
+        since = max(plan['known_ms'], plan['recorded_ms'], check.get('review_known_ms') or 0)
+        if _later_evidence(db, objects, observation['dependencies'], original=since, cutoff=observation['known_ms']):
+            yield check, observation
+
+
+def apply_monthly_checks(db, prior, adopted, run, independent):
+    """Record the effect of an actual same-period decision on each independently verified reminder."""
+    proposal = adopted['payload']
+    result = proposal['result']
+    if (adopted['object_id'] != prior['object_id'] or adopted['version'] != prior['version'] + 1
+            or adopted['source_ref'] != run['ref'] or adopted['known_ms'] != millis(run['known_at'])
+            or _plan_period(prior['payload']) != _plan_period(proposal)
+            or not result.get('case_basis') or not result.get('risk_acceptance') or result.get('account_constraint')):
+        return []
+    conditions = {c['id']: c for c in result['conditions']}
+    checks = decision_state(db, prior, at=run['known_at'])['conditions']
+    objects, applied = Entities(db), []
+    for check, observation in monthly_public_checks(db, prior, checks, proposal['market_inputs'], run, independent):
+        cid = check['id']
+        origin = check['origin']
+        if (cid not in conditions or proposal.get('condition_sources', {}).get(cid, {}).get('target') != origin
+                or result['case_basis']['source'] != check['review_of']
+                or _monthly_reminder(proposal, conditions[cid]) != _monthly_reminder(prior['payload'], check)):
+            continue
+        oid = _review_id(origin, cid)
+        last = check.get('review_ref')
+        if last and last['object_id'] != oid:
+            continue
+        finding = observation['payload']
+        acceptance = result['risk_acceptance']
+        reason = (f"{finding['explanation']}\n{result['planned_date']} 本组维持 "
+                  f"{result['amount']} {proposal['policy']['currency']}。"
+                  f"{acceptance['reason']} {acceptance['switch_when']}")
+        payload = {'subject': origin, 'condition_id': cid, 'outcome': 'PARTIAL', 'impact': 'KEEP',
+                   'revision_required': False, 'revision_reviewed_ms': None, 'explanation': reason,
+                   'next_review_at': finding['next_review_at'], 'public_review': binding(observation),
+                   'monthly_decision': binding(adopted)}
+        refs = [{'type': 'BLOB', 'digest': origin['digest'], 'relation': 'ORIGINAL_JUDGEMENT'},
+                {'type': 'BLOB', 'digest': observation['digest'], 'relation': 'PUBLIC_CONDITION_REVIEW'},
+                {'type': 'BLOB', 'digest': adopted['digest'], 'relation': 'MONTHLY_DECISION'}]
+        saved = _save(objects, kind='REVIEW', object_id=oid, scope=prior['scope'], payload=payload,
+                      evidence=refs, run=run, expected_version=last['version'] if last else 0, reason=reason)
+        applied.append(binding(saved))
+    return applied
+
+
 def _realized_comparison(record, observed, known):
     policy, result = record['payload']['policy'], record['payload']['result']
     if policy.get('kind') != 'MONTHLY' or result.get('amount') is None or 'planned_date' not in result:

@@ -304,7 +304,12 @@ TRADING_FIELDS = {
                           'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
          'spot_discipline': {**OBJECT, 'description': 'Independent existing spot decision {decision:HOLD/REDUCE/UNRESOLVED,reason,assessments:{name:{assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations,source?,quote?,report_impact?}},reductions?,cases?}. Cover each positive non-cash exposure exactly once, individually or by shared exposure; compare HOLD with feasible REDUCE and applicable protection, fees, upside forgone and proceeds use. Bind resolved assessments to a frozen valuation source and its exact assessment quote. UNRESOLVED identifies the dependent scope and requires report_impact. Include material data limitations in report_impact beside the action. Each reduction gives actual instrument quantity and cases[asset]={source,quote,tradeoff}. Historical cost does not determine forward risk or mechanically trigger either action.'},
-         'member_reviews': {'type': 'object', 'additionalProperties': obj({
+         'member_reviews': {'type': 'object',
+                            'description': 'For a newly assessed monthly member, compare the actual dated amount. '
+                             'CONTINUE or REPRICE with the same holding risk and amount can apply individual '
+                             'monthly_rechecks from trading.personal. Verify applied_public_reviews on that member. '
+                             'Handle any remaining due conditions separately.',
+                            'additionalProperties': obj({
              'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',
                                                     'READY', 'ADDITIONAL']},
              'reason': TEXT, 'review_basis': TEXT, 'public_review_basis': TEXT},

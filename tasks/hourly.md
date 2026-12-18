@@ -93,7 +93,9 @@
 
    正式复评从本期经济决定生成。月度 conditions 用数组，每项为 {id,review_of,review_at,market_condition?}，省略 criterion。常态可用空数组，到了计划日自动重评。review_of 可用 policy_date（复评日须等于计划日），也可用本组已冻结为 IMPAIRED 或 OPEN_RISK 的 valuation/<名称>。检验具体公开条件时在 market_condition 填该估值所绑定的条件 ID。服务承接仍在有效期内的公开风险观察及其原窗口。日内折价在适用的整组补仓计划复评，原空单在其当前周期内复评是否应减持。历史暂缓只沿原期限结算。当旧方法返回 new_policy_assessment 时，按当前公开持有期风险建立相应条件，旧版的条件引用留在原记录。新方法内只承接同一政策期与同一经济问题的 predecessor。policy_changed 表示重估相应主体，按当前来源重建仍有效的公开风险观察。旧的事件已不再适用时退役原条件。
 
-   复核月度组时先核公开原判断与个人用途。若 `trading.personal` 的 review_targets 列出 also_due，按决策方法检查其中的历史版本。同一后置事实支持相同结论的项，随主项 `trading.review` 传 also_due 原引用数组。核对 also_reviewed 与主项回执，覆盖到的版本不重复提交。只限 KEEP，PARTIAL 给共同 next_review_at。证据不同、未决、改判、有独立兑现期或独立提醒时分开。不要为更换复查钟重建相同条件。缺证保留原待核，不用延期替代复核，不因历史积压耽误有时效的独立判断和应发报告。
+   先读 `trading.personal`。review 中保留全部到期条件。monthly_rechecks 列出本轮已按各自原条件独立核过、可由本期金额判断承接的提醒。它们在新决定采纳前仍待核。逐项对照 public_review 与当期影响，同一风险同额延续时先用 `trading.portfolio_decision` 提交本期重估、risk_acceptance 和 member_reviews。核回该组 applied_public_reviews，再查剩余到期项。旧价位逐个用各自原观察和复核结果，禁止拿最近一个反弹价位或同一段行情解释替代所有历史检验。若分项结论不同、决定复用、换期或需改判，按各原目标单独处理。
+
+   review_targets 列出其余目标。若有 also_due，按决策方法检查其中的历史版本。同一后置事实支持相同结论的项，随主项 `trading.review` 传 also_due 原引用数组。核对 also_reviewed 与主项回执，覆盖到的版本不重复提交。只限 KEEP，PARTIAL 给共同 next_review_at。证据不同、未决、改判、有独立兑现期或独立提醒时分开。不要为更换复查钟重建相同条件。缺证保留原待核，不用延期替代复核，不因历史积压耽误有时效的独立判断和应发报告。
 
    月度组取 `policies[subject].planned_date` 作为本期标识写入 result。常态给 CONTINUE、政策足额 amount 和决定性 reason。每段理由回答计划日这笔资金承担的风险、可承受原因和改额条件。普通行情中的提前入场测算另属独立机会。日内下跌、报价陈旧或缺少完美入场点各自只影响其能证明的事实。休市使用最后可靠报价及其时点，在下一可比时段核价。政策日以后面向下一期。若该组返回 deferred_until 和 deferral_source，则按返回的 planned_date 复评本期基准与现时重大风险，并在原截止前决定继续暂缓、恢复或结束。旧版同组已正式登记且未到期的月内暂缓也从这个入口承接。上海月初零时可作为上一期暂缓的排他上界，届时转向下一期。同一组合可以同时有两个不同月份的计划。
 

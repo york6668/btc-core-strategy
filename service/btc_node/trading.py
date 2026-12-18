@@ -730,6 +730,23 @@ def personal_context(db, run, release):
             active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r},
                                                  scenarios=trading_portfolio.scenario_effects(active['payload']))):
         usable_plan = None
+    # Keep every pending check in the member state. A public observation is
+    # not itself a private review. A new dated allocation can apply it once.
+    independent = material(db, run).get('independent_condition_reviews', [])
+    targets, monthly = [], []
+    for subject, state in review.items():
+        record, policy = records[subject], scope[subject]
+        checks = state['conditions']
+        matched = {}
+        if (record and policy['kind'] == 'MONTHLY' and record['payload']['policy']['basis'] == policy['basis']
+                and policy.get('planned_date') == record['payload']['result'].get('planned_date')):
+            matched = {c['id']: reference(observation) for c, observation in
+                       decisions.monthly_public_checks(db, record, checks, inputs, run, independent)}
+        for c in checks:
+            if c['id'] in matched and not c.get('from_prior_version'):
+                monthly.append({'subject': subject, **c, 'public_review': matched[c['id']]})
+            else:
+                targets.append({'subject': subject, **c})
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
@@ -737,8 +754,7 @@ def personal_context(db, run, release):
                                  if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
             'scenario_review': trading_portfolio.scenario_review(db, active, market),
-            'review': review, 'review_targets': [{'subject': s, **c} for s, state in review.items()
-                                                 for c in state['conditions']]}
+            'review': review, 'review_targets': targets, 'monthly_rechecks': monthly}
 
 
 def _monthly_btc_low_review(db, run, policy, result):
@@ -1097,6 +1113,15 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         detail = ', '.join(f'{subject} ({", ".join(changed[subject])})' for subject in sorted(affected))
         raise Conflict('reassess decisions whose linked portfolio inputs changed: ' + detail)
     compared = trading_portfolio.compare_members(db, prior_refs, records, reuse, reviews)
+    independent = material(db, run).get('independent_condition_reviews', [])
+    for subject, row in compared.items():
+        if (not independent or subject not in submitted or scope[subject]['kind'] != 'MONTHLY'
+                or row.get('relation') not in ('CONTINUE', 'REPRICE') or not row.get('previous')):
+            continue
+        prior = trading_decisions._bound_record(Entities(db), row['previous'])
+        applied = trading_decisions.apply_monthly_checks(db, prior, records[subject], run, independent)
+        if applied:
+            row['applied_public_reviews'] = applied
     for subject, input_review in input_reviews.items():
         compared[subject]['input_review'] = input_review
     for edge in interactions:
