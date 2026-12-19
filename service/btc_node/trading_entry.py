@@ -367,7 +367,20 @@ def order_fill(offer, principal, weight, funds, currency):
         return {'covered': False, 'gap': '可见卖盘不足', 'visible_notional': dec._amount_text(target - remaining)}
     if step:
         quantity = (affordable // step) * step
-    if not quantity or quantity < Decimal(lot.get('minQty', '0')) or (Decimal(lot.get('maxQty', '0')) and quantity > Decimal(lot['maxQty'])):
+    fill = quantity_fill(filters, levels, quantity)
+    if not fill['covered']:
+        return fill
+    spend = Decimal(fill['notional'])
+    return {**fill, 'quantity': dec._amount_text(quantity), 'vwap': dec._amount_text(spend / quantity),
+            'unspent': dec._amount_text(max(Decimal(0), target - spend)), 'currency': offer['currency']}
+
+
+def quantity_fill(filters, levels, quantity, *, sell=False):
+    """Price a fixed limit order against already validated levels on the selected side."""
+    lot = filters.get('LOT_SIZE', {})
+    step = Decimal(lot.get('stepSize', '0'))
+    if (quantity <= 0 or (step and quantity % step) or quantity < Decimal(lot.get('minQty', '0'))
+            or (Decimal(lot.get('maxQty', '0')) and quantity > Decimal(lot['maxQty']))):
         return {'covered': False, 'gap': '数量不符交易步长或数量限额'}
     pending, spend, count = quantity, Decimal(0), 0
     for price, available in levels:
@@ -377,6 +390,8 @@ def order_fill(offer, principal, weight, funds, currency):
         count += 1
         if pending <= 0:
             break
+    if pending > 0:
+        return {'covered': False, 'gap': '可见买盘不足' if sell else '可见卖盘不足'}
     limit_value = quantity * price
     for f in (filters.get('NOTIONAL', {}), filters.get('MIN_NOTIONAL', {})):
         if limit_value < Decimal(f.get('minNotional', '0')) or (Decimal(f.get('maxNotional', '0')) and limit_value > Decimal(f['maxNotional'])):
@@ -385,10 +400,9 @@ def order_fill(offer, principal, weight, funds, currency):
     tick = Decimal(pf.get('tickSize', '0'))
     if (price < Decimal(pf.get('minPrice', '0')) or (Decimal(pf.get('maxPrice', '0')) and price > Decimal(pf['maxPrice']))
             or (tick and price % tick)):
-        return {'covered': False, 'gap': '最末卖价不符限价规则'}
-    return {'covered': True, 'quantity': dec._amount_text(quantity), 'vwap': dec._amount_text(spend / quantity),
-            'notional': dec._amount_text(spend), 'unspent': dec._amount_text(max(Decimal(0), target - spend)),
-            'levels_used': count, 'worst_ask': dec._amount_text(price), 'currency': offer['currency']}
+        return {'covered': False, 'gap': '最末买价不符限价规则' if sell else '最末卖价不符限价规则'}
+    return {'covered': True, 'notional': dec._amount_text(spend), 'levels_used': count,
+            'worst_bid' if sell else 'worst_ask': dec._amount_text(price)}
 
 
 def order_depth(offer, principal, weight, funds, currency):

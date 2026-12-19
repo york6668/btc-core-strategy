@@ -119,6 +119,8 @@
 
    试算比例不决定本轮金额。按当前敞口、折价误差、共跌损失和下一笔可用款解释为什么选这一档，原档不合适就重测。缺值时用 attribution 核缺失部分改变选择的临界回报。局部候选按 stress_test 区分已覆盖存量与未知项，核同额再投后的压力和结算币余力。不得据此预定下一笔。 若有 research_only.break_even，核买价和终值分别变化多少会打平，比较多投一档的 incremental_break_even。用 unvalued_stress 核缺值存量和原配比新增的风险。仅在影响取舍时解释，不把打平幅度当买点或完整路径。
 
+   预览有 research_only.observed_wait 时，先核前次同额试算到本轮之间，等低价是否真省钱，分批改变了多少，原缺估值是否补齐。按原条件和新证据重新判断。只在影响选择时写入正文，注明是两次决策盘口试算。不能代替实收后的复评，也不能替代未来的分批与等待比较。
+
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY，按固定方法“整组低点补仓的投资判断”处理。用 `trading.personal {topup_comparison:{}}` 取余款、原批次、spot_fees 与 resolved_tests。同交易对且费用条件仍适用时按各腿 MAIN 费率测算。以预览返回的 fee_basis、charges 和 execution_gaps 判定各腿费用覆盖。按净得数量计敞口，另核换币和未覆盖的税费。按各组本轮实际报价预览并以同口径采纳。先比较跌价但价值仍稳、同价出现新证据和价值同步下修。用 sizes、paths 或说明 path_gap，分别看首批、整笔、等价格、等证据与未等到修复。独立价值给有依据的区间或明确缺口。看 attribution、capacity、execution_gaps、risk_value_gaps 和共跌后下一批余力。估值、库存或成交依据缺失可能改判，填 UNRESOLVED，写明缺口和条件。估值支持但执行或敞口待核，优先给 recovery.conditional_pct、basis 和 size_reason。可主动等待时才填 WAIT。受损暂停并重评存量。按金额而非次数核对两期预留与已有占用。
 
    按实际支付路径核各组盘口、费用与成交深度。股票代币权益和外汇转换进入估值，费用按真实支付路径核算。VALUE 可在本轮独立估值和现价成立时参与，CONFIRMATION 用原登记条件及后置证据。BUY 给 opportunity_id、tranche_id、pct、size_reason 和完整 basket_comparison。至少比较两档，核对本批与下一批共跌损失。下一批试算不同档位时给 recovery.next_pct 和 next_size_reason。BUY 和可估的 WAIT 给 recovery.alternative_pct、tradeoff、staged。仅部分成分能独立估值且有充分折价时，必须另给 research={discounted_assets,pct,basis,tradeoff,rule_review}，据预览列候选金额、保留金额、费用、风险及是否值得改配，正式仍按原比例，不占候选资金。后续批次给变化的 increment_basis 与前次之后的新报价。逐组提交 topup.groups、retention_reason 和适用 settlements，第一句写本轮额外投入总额及待核组。接口细节见固定方法。

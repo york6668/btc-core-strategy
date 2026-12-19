@@ -266,7 +266,7 @@ def _unvalued_stress(case, funds, at):
     research['unvalued_stress'] = sensitivity
 
 
-def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer):
+def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer, *, group, basis, previous):
     """Explore different uses of the same capital. No candidate enters the allocation or issued ledger."""
     weights = basket['weights']
     model = fees or (offer or {}).get('fee_terms')
@@ -299,6 +299,7 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
     trading_comparison.cash_alternatives(cases, weights)
     trading_comparison.compare_paths(cases, request.get('paths', []))
     trading_recovery.size_capacity(cases, cash, funds)
+    trading_comparison.observed_wait(cases, quotes, basket, group, basis, previous)
     for case in cases:
         _subset_stress(case, case.get('research_only', {}).get('retain_unvalued'), basket['currency'], funds)
         _unvalued_stress(case, funds, at)
@@ -443,7 +444,8 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     if recovery:
         if offer and fees and offer.get('fee_terms') != fees:
             raise Conflict('use the same fees for preview and adoption')
-        compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer)
+        compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer,
+                        group=group, basis=policy.get('basis'), previous=previous)
     if offered_pct and not any(Decimal(c['pct']) == offered_pct for c in cases):
         raise ValueError('include the quoted percentage in the size comparison')
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
@@ -734,7 +736,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         if offer and not any(Decimal(c['pct']) == offer_pct for c in cases):
             raise ValueError('include the amount covered by the executable offers in the size comparison')
         if recovery:
-            compare_entries(row, cases, funds, basket, terms, cash, at, books, fees, offer)
+            compare_entries(row, cases, funds, basket, terms, cash, at, books, fees, offer,
+                            group=group, basis=policy.get('basis'), previous=previous)
             candidate = research_choice(row, cases)
             if candidate:
                 result['research_only'] = candidate

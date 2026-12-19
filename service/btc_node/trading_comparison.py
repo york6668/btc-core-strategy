@@ -871,3 +871,147 @@ def review(objects, record, condition, data, known, *, evidence=()):
             'start_at': data['start_at'], 'end_at': data['end_at'], 'original_review_at': condition['review_at'],
             'due_ms': due, 'interim': end < due, 'hypothetical': True,
             'basis': dec._text(data.get('basis'), 'observed prices, timing, return and cost assumptions')}
+
+
+def _direct_purchase(case, assets, unit):
+    """Reuse the actual measured size, net of fees paid in the received tokens."""
+    charges = case.get('charges') or {}
+    rates = charges.get('received_fees') or {}
+    space = (case.get('capacity') or {}).get('settlement_room')
+    if (case.get('price_basis') != 'OFFER' or not case.get('depth_covers_size')
+            or case.get('execution_gaps') != {} or charges.get('conversion') or charges.get('funding_unit') != unit
+            or (charges.get('fees_by_asset') or {}).keys() != assets.keys()
+            or space is None or Decimal(space) < 0 or rates.keys() != assets.keys()):
+        return
+    legs = {}
+    for a, fee in rates.items():
+        fill = case.get('fills', {}).get(a, {})
+        if (fee.get('scope') != 'MAIN' or not fill.get('covered') or fill.get('currency') != unit
+                or not fee.get('net_quantity') or not fee.get('as_of')):
+            return
+        rate = Decimal(fee['rate_pct']) / 100
+        net, spent = Decimal(fee['net_quantity']), Decimal(fill['notional'])
+        if (not 0 <= rate < 1 or net != Decimal(fill['quantity']) * (1 - rate)
+                or net <= 0 or spent <= 0 or Decimal(charges['fees_by_asset'][a]) != rate * spent):
+            return
+        legs[a] = (net, spent, rate)
+    if sum(row[1] for row in legs.values()) <= Decimal(case['amount']):
+        return legs
+
+
+def _bid_result(assets, purchases, books, budget):
+    """Value combined units once per symbol. Unmarketable fractions stay separate from proceeds."""
+    from . import trading_entry as entry
+    spent = buy_fee = sell_fee = proceeds = dust = Decimal(0)
+    for a in assets:
+        offer, step, rate = books[a]
+        held = sum(path[a][0] for path in purchases)
+        sellable = (held // step) * step
+        fill = entry.quantity_fill(offer['filters'], [(Decimal(p), Decimal(q)) for p, q in offer['bids']],
+                                   sellable, sell=True)
+        if not fill['covered']:
+            return {'gap': fill['gap'], 'asset': a}
+        gross = Decimal(fill['notional'])
+        spent += sum(path[a][1] for path in purchases)
+        buy_fee += sum(path[a][1] * path[a][2] for path in purchases)
+        sell_fee += gross * rate
+        proceeds += gross * (1 - rate)
+        dust += (held - sellable) * Decimal(offer['bids'][0][0])
+    return {k: dec._amount_text(v) for k, v in {
+        'spent': spent, 'retained': budget - spent, 'buy_fee': buy_fee, 'sell_fee': sell_fee,
+        'proceeds': proceeds, 'dust_at_bid': dust, 'cash_change': proceeds - spent,
+        'marked_change': proceeds - spent + dust}.items()}
+
+
+def _replacement(assets, earlier, books, weights, budget):
+    """How much would the previous net units cost at the new asks, including lot rounding?"""
+    from decimal import ROUND_CEILING
+    from . import trading_entry as entry
+    extra, excess = {}, {}
+    debit = limit = before = Decimal(0)
+    for a in assets:
+        offer, step, rate = books[a]
+        net, paid, _ = earlier[a]
+        quantity = (net / (step * (1 - rate))).to_integral_value(rounding=ROUND_CEILING) * step
+        fill = entry.quantity_fill(offer['filters'], [(Decimal(p), Decimal(q)) for p, q in offer['asks']], quantity)
+        if not fill['covered']:
+            return {'gap': fill['gap'], 'asset': a}
+        added = quantity * (1 - rate) - net
+        if added:
+            extra[a] = dec._amount_text(added)
+        debit += Decimal(fill['notional'])
+        reserve = quantity * Decimal(fill['worst_ask'])
+        target = budget * Decimal(str(weights[a])) / 100
+        if reserve > target:
+            excess[a] = dec._amount_text(reserve - target)
+        limit += reserve
+        before += paid
+    return {'debit': dec._amount_text(debit), 'limit_cash': dec._amount_text(limit),
+            'over_weight_budget': excess,
+            'change': dec._amount_text(debit - before), 'extra_quantity': extra}
+
+
+def observed_wait(cases, quotes, basket, group, basis, previous):
+    """Compare consecutive decision books at one checkpoint. Never infer a fill, evidence trigger or user return."""
+    from . import trading_entry as entry
+    if not previous or not cases or not basis:
+        return
+    payload = previous['payload']
+    prior = payload.get('result', {}).get('topup', {}).get('groups', {}).get(group, {})
+    unit, weights = basket['currency'], basket['weights']
+    if (payload.get('policy', {}).get('basis') != basis or prior.get('weights') != weights
+            or prior.get('currency') != unit or prior.get('decision') not in ('UNRESOLVED', 'WAIT')
+            or (prior.get('book_sources') or {}).keys() != weights.keys() or quotes.keys() != weights.keys()):
+        return
+    old = {Decimal(c['amount']): c for c in prior.get('cases', [])}
+    for current in cases:
+        budget = Decimal(current['amount'])
+        full = old.get(budget)
+        if not full:
+            continue
+        earlier = _direct_purchase(full, weights, unit)
+        later = _direct_purchase(current, weights, unit)
+        if (not earlier or not later or not full.get('price_as_of')
+                or full['price_as_of'].keys() != weights.keys()
+                or any(type(t) is not int or not 0 < t <= previous['known_ms'] for t in full['price_as_of'].values())):
+            continue
+        books = {}
+        for a, row in quotes.items():
+            offer = row['offer']
+            step = Decimal(offer.get('filters', {}).get('LOT_SIZE', {}).get('stepSize', '0'))
+            if (step <= 0 or offer.get('currency') != unit or offer.get('asset') != a
+                    or not offer.get('asks') or not offer.get('bids')
+                    or any(Decimal(p) <= 0 for p, _ in offer['bids'])
+                    or Decimal(offer['bids'][0][0]) >= Decimal(offer['asks'][0][0])
+                    or not offer.get('source') or offer['source'] == prior['book_sources'][a]
+                    or offer['observed_ms'] <= previous['recorded_ms']):
+                return
+            books[a] = offer, step, later[a][2]
+        before = set(full['valuation_gaps'])
+        result = {'previous': dec.binding(previous), 'previous_known_ms': previous['known_ms'],
+                  'previous_book_ms': full['price_as_of'], 'current_book_ms': current['price_as_of'],
+                  'budget': current['amount'], 'currency': unit, 'previous_gaps': sorted(before),
+                  'current_gaps': sorted(current['valuation_gaps']), 'exit_fee': 'CURRENT_TAKER_RATE',
+                  'retain_cash_change': '0'}
+        routes = {'earlier': [earlier], 'later': [later]}
+        smaller = max((n for n in old if 0 < n < budget), default=None)
+        first = _direct_purchase(old[smaller], weights, unit) if smaller else None
+        if first and old[smaller].get('price_as_of') == full.get('price_as_of'):
+            result['first_budget'] = dec._amount_text(smaller)
+            routes['first_only'] = [first]
+            second = {}
+            for a, (offer, _, rate) in books.items():
+                fill = entry.order_fill(offer, budget - smaller, weights[a], {}, unit)
+                if not fill['covered']:
+                    result['second_gap'] = {'asset': a, 'gap': fill['gap']}
+                    break
+                second[a] = (Decimal(fill['quantity']) * (1 - rate), Decimal(fill['notional']), rate)
+            else:
+                routes['staged'] = [first, second]
+        subsets = {'whole': sorted(weights)}
+        if before and weights.keys() - before:
+            subsets['previously_valued'] = sorted(weights.keys() - before)
+        for key, assets in subsets.items():
+            result[key] = {'assets': assets, 'replacement': _replacement(assets, earlier, books, weights, budget),
+                           **{name: _bid_result(assets, path, books, budget) for name, path in routes.items()}}
+        current.setdefault('research_only', {})['observed_wait'] = result
