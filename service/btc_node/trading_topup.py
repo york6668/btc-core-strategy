@@ -566,6 +566,8 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         raise ValueError('the estimated costs consume the entire cash budget')
     base = adverse = risk_case = delayed = Decimal(0)
     missing_delay, missing_risk = [], []
+    if recovery:
+        from .trading_recovery import missing_risk_value, return_ranges
     gaps = {}
     leg_values = {}
     basket_estimates = []
@@ -579,6 +581,13 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             value = terms[leg['valuation']]
         estimate = value.get('holding_estimate') or {}
         measured = estimate.get('asset') == asset
+        # A missing mark, FX rate or fill may block pricing, but cannot
+        # resolve an outstanding valuation question.
+        if recovery and measured:
+            if risk_adjusted and missing_risk_value(value, asset, at):
+                missing_risk.append(asset)
+            if 'delayed' not in estimate and not trading_entry.expired_value(estimate, at):
+                missing_delay.append(asset)
         bound = value.get('holding_bounds') or {}
         if bound.get('asset') != asset or trading_entry.expired_value(bound, at):
             bound = {}
@@ -639,12 +648,9 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                 leg_values[asset]['user_limit'] = decisions._amount_text(Decimal(limit['max']) * rate)
         if estimate.get('linear_driver'):
             leg_values[asset]['linear_driver'] = estimate['linear_driver']
-        if recovery:
-            if 'delayed' in estimate:
-                leg_values[asset]['delayed'] = estimate['delayed']
-                delayed += share * (Decimal(estimate['delayed']) / entry - 1)
-            else:
-                missing_delay.append(asset)
+        if recovery and 'delayed' in estimate:
+            leg_values[asset]['delayed'] = estimate['delayed']
+            delayed += share * (Decimal(estimate['delayed']) / entry - 1)
         base += share * (Decimal(estimate['base']) / entry - 1)
         adverse += share * (Decimal(estimate['adverse']) / entry - 1)
         if risk_adjusted:
@@ -656,7 +662,6 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                 if recovery and state == 'OPEN_RISK':
                     terminal = estimate.get('risk_value')
                     if terminal is None:
-                        missing_risk.append(asset)
                         continue
                 if terminal is None:
                     terminal = estimate['base'] if state == 'INTACT' else estimate['adverse']
@@ -795,7 +800,6 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             'common_horizon': horizon, 'horizon_days': days, 'currency': currency, 'scenarios': scenarios,
             'cost_pct': str(cost) if cost is not None else None, 'cost_basis': assumptions.get('cost_basis')}
     if recovery:
-        from .trading_recovery import return_ranges
         return {**result, 'delay_value_gaps': missing_delay, 'risk_value_gaps': missing_risk,
                 'return_ranges_pct': return_ranges(leg_values, returns, invested, cost)}
     return {**result, 'cash_return_pct': full_case['cash_return_pct'], 'cash_return_upper_pct': full_case['cash_return_upper_pct'],

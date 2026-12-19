@@ -608,6 +608,13 @@ def loss_comparison(cases, raw):
             'basis': reason, 'supported_amounts': supported}
 
 
+def missing_risk_value(value, asset, at):
+    """An open risk belongs to the current valuation, independent of a tradable quote."""
+    estimate = value.get('holding_estimate') or {}
+    return (estimate.get('asset') == asset and (value.get('holding_case') or {}).get('state') == 'OPEN_RISK'
+            and estimate.get('risk_value') is None and not trading_entry.expired_value(estimate, at))
+
+
 def validate_sizes(db, row, result, terms, cases, pct, base, at):
     action = result['decision']
     raw = row['recovery']
@@ -615,9 +622,11 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at):
     loss = loss_comparison(cases, raw)
     if loss is not None:
         result['recovery']['loss_capacity'] = loss
-    risks = sorted({a for c in cases for a in c.get('risk_value_gaps', ())})
+    risks = {a for c in cases for a in c.get('risk_value_gaps', ())}
+    if not cases:
+        risks = {a for a in result['weights'] if any(missing_risk_value(v, a, at) for v in terms.values())}
     if risks:
-        result['recovery']['risk_value_gaps'] = risks
+        result['recovery']['risk_value_gaps'] = sorted(risks)
     if result['recovery']['assessment'] == 'IMPAIRED' and 'conditional_pct' in raw:
         raise Conflict('first restore the damaged holding thesis before pricing a new tranche')
     if (base and action == 'UNRESOLVED' and not cases and any(
