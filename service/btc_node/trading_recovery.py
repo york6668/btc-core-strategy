@@ -7,46 +7,59 @@ from .entities import Entities
 
 
 def estimate_ranges(estimate):
+    """Retain legacy lower-bound semantics unless a supported independent estimate is provided."""
     result = dict(estimate)
     ranges = estimate.get('ranges')
     if ranges is None:
         return result
-    if not isinstance(ranges, dict) or not ranges or ranges.keys() - {'base', 'adverse', 'delayed'}:
-        raise ValueError('valuation ranges cover base, adverse and optional delayed outcomes')
+    if not isinstance(ranges, dict) or not ranges or ranges.keys() - {'base', 'adverse', 'delayed', 'risk_value'}:
+        raise ValueError('valuation ranges cover base, adverse, residual risk and delayed recovery')
     result['ranges'] = {}
     for case, interval in ranges.items():
         if not isinstance(interval, dict) or set(interval) != {'low', 'high'}:
             raise ValueError('give both low and high values for each estimated range')
         low = decisions._decimal(interval['low'], 'supported value range lower bound')
         high = decisions._decimal(interval['high'], 'supported value range upper bound')
-        if low > high:
-            raise ValueError('order the supported value range')
-        if case in estimate and Decimal(str(estimate[case])) != low:
-            raise ValueError('use the range lower bound in the scalar compatibility field, or omit it')
-        result[case] = decisions._amount_text(low)
+        value = decisions._decimal(estimate.get(case, low), 'supported value within the range')
+        if not low <= value <= high:
+            raise ValueError('the supported value must be inside its own interval')
+        if case == 'base':
+            if value != low or estimate.get('base_basis'):
+                if 'base' not in estimate:
+                    raise ValueError('supply the independently derived central value')
+                result['base_basis'] = decisions._text(estimate.get('base_basis'), 'economic drivers of the central value')
+                result['base_method'] = 'SUPPORTED_CENTRAL'
+            else:
+                result['base_method'] = 'LEGACY_LOWER_BOUND'
+        if case == 'risk_value' and 'risk_value' not in estimate:
+            result['risk_method'] = 'SUPPORTED_LOWER_BOUND'
+        if case == 'adverse' and value != low:
+            raise ValueError('keep the lower adverse endpoint for the loss budget')
+        result[case] = decisions._amount_text(value)
         result['ranges'][case] = {'low': decisions._amount_text(low), 'high': decisions._amount_text(high)}
     return result
 
 
 def return_ranges(legs, returns, invested, cost):
     result = {}
-    for case, low in returns.items():
-        high = Decimal(0)
-        for leg in legs.values():
-            name = case.lower()
-            if case == 'HOLDING_RISK':
-                name = 'base' if leg['state'] == 'INTACT' else 'adverse'
-            terminal = (leg.get('ranges', {}).get(name) or {}).get('high', leg.get(name))
-            if case == 'HOLDING_RISK' and leg.get('holding_risk') != leg.get(name):
-                # An explicitly supported alternative is a point estimate, not the adverse interval.
-                terminal = leg.get('holding_risk', terminal)
-            if terminal is None:
-                break
-            share = Decimal(leg['weight']) / 100 * Decimal(leg.get('net_fraction', leg.get('filled_fraction', '1')))
-            high += share * (Decimal(terminal) / Decimal(leg['entry']) - 1)
-        else:
-            result[case] = {'low': decisions._amount_text(low * 100),
-                            'high': decisions._amount_text((high * invested - cost / 100) * 100)}
+    for case in returns:
+        bounds = {}
+        for side in ('low', 'high'):
+            gross = Decimal(0)
+            for leg in legs.values():
+                name = case.lower()
+                if case == 'HOLDING_RISK':
+                    name = 'base' if leg['state'] == 'INTACT' else 'risk_value'
+                fallback = leg.get('holding_risk') if case == 'HOLDING_RISK' else leg.get(name)
+                terminal = (leg.get('ranges', {}).get(name) or {}).get(side, fallback)
+                if terminal is None:
+                    break
+                share = Decimal(leg['weight']) / 100 * Decimal(leg.get('net_fraction', leg.get('filled_fraction', '1')))
+                gross += share * (Decimal(terminal) / Decimal(leg['entry']) - 1)
+            else:
+                bounds[side] = decisions._amount_text(gross * invested * 100 - cost)
+        if len(bounds) == 2:
+            result[case] = bounds
     return result
 
 
@@ -157,9 +170,7 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
     increment = None
     if prior:
         latest = max(prior, key=lambda v: millis(v['issued_at']))
-        increment = decisions._ranking_basis(db, terms, row.get('increment_basis'), at)
-        if increment == latest.get('increment_basis', latest.get('basis')):
-            raise Conflict('a further tranche requires a changed economic or price-value judgement')
+        increment = decisions._ranking_basis(db, terms, row.get('increment_basis') or basis, at)
     execution = {'market': market, 'run': run_ref}
     observed = {}
     after = 0
@@ -181,12 +192,55 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
                      'currency': leg['offer']['currency'], 'state': leg['state'], 'value': leg['holding_value'],
                      'risk': (leg.get('risk_case') or {}).get('value')}
                  for a, leg in offer['legs'].items()}
+    # Isolate the underlying economic judgement from a change in the quote FX mark.
+    thesis = {}
+    for asset, leg in offer['legs'].items():
+        estimate = terms[leg['valuation']]['holding_estimate']
+        thesis[asset] = {'value': estimate['base'], 'unit': estimate['currency'],
+                         'risk': estimate.get('risk_value'), 'state': economics[asset]['state']}
     signal = fingerprint(encode([group, economics]))
     if any(v.get('signal') == signal for v in issued.values()):
         raise Conflict('the same observed opportunity already has a recommendation')
+    if prior:
+        before = latest.get('economics') or {}
+        # Compare like units before looking at a new ID, offered depth or order size.
+        comparable = (before.keys() == economics.keys() and latest.get('weights') == basket['weights']
+                      and all(before[a]['currency'] == v['currency'] for a, v in economics.items()))
+        if not comparable:
+            raise Conflict('reassess the old tranche on the same basket and valuation units before adding')
+        changes = {a: {k: Decimal(v[k]) - Decimal(before[a][k]) for k in ('price', 'value')}
+                   for a, v in economics.items()}
+        original = latest.get('thesis')
+        if original:
+            if original.keys() != thesis.keys() or any(original[a]['unit'] != v['unit'] for a, v in thesis.items()):
+                raise Conflict('align valuation units before comparing a later tranche')
+            same_thesis = all(old['state'] == thesis[a]['state']
+                              and Decimal(old['value']) == Decimal(thesis[a]['value'])
+                              and Decimal(old.get('risk') or old['value']) ==
+                              Decimal(thesis[a].get('risk') or thesis[a]['value']) for a, old in original.items())
+            lower_value = any(Decimal(v['value']) < Decimal(original[a]['value'])
+                              or Decimal(v.get('risk') or v['value']) <
+                                 Decimal(original[a].get('risk') or original[a]['value']) for a, v in thesis.items())
+        else:
+            lower_value = any(v['value'] < 0 for v in changes.values())
+            same_thesis = all(v['value'] == 0 and before[a].get('risk') == economics[a].get('risk')
+                              and before[a].get('state') == economics[a]['state'] for a, v in changes.items())
+        if same_thesis and latest.get('opportunity_id') and latest['opportunity_id'] != opportunity:
+            raise Conflict('keep the same opportunity_id while accumulating the unchanged thesis')
+        if lower_value and (not row.get('revaluation') or increment == latest.get('increment_basis', latest.get('basis'))):
+            raise Conflict('support a changed holding value with fresh economic evidence before adding')
+        if same_thesis and not any(v['price'] < 0 for v in changes.values()):
+            raise Conflict('a new timestamp, tranche name or budget alone is not a better entry')
+        if not same_thesis and increment == latest.get('increment_basis', latest.get('basis')):
+            raise Conflict('bind changed valuation assumptions to the new evidence behind them')
     record = {'basket': group, 'opportunity_id': opportunity, 'currency': basket['currency'],
               'weights': basket['weights'], 'amount': decisions._amount_text(amount), 'issued_at': at,
-              'signal': signal, 'economics': economics, 'basis': basis, 'increment_basis': increment or basis}
+              'signal': signal, 'economics': economics, 'thesis': thesis, 'basis': basis, 'increment_basis': increment or basis}
+    if prior:
+        record.update(previous_signal=latest['signal'], same_thesis=same_thesis,
+                      prior_edge_pct=latest.get('edge_pct'), previous_amount=latest['amount'])
+        if lower_value:
+            record['revaluation'] = decisions._text(row['revaluation'], 'effect of the revised holding value')
     if watch:
         record.update(entry=watch['entry'], valid_through=watch['valid_through'])
     return offer, observed, record
@@ -197,8 +251,69 @@ def incremental_outcomes(lower, higher):
         raise Conflict('compare candidate sizes at the same valuation checkpoint')
     return {'smaller_pct': lower['pct'],
             'additional_cash': decisions._amount_text(Decimal(higher['amount']) - Decimal(lower['amount'])),
+            'net_after_exit': {k: decisions._amount_text(Decimal(v) - Decimal(lower['net_after_exit'][k]))
+                               for k, v in higher.get('net_after_exit', {}).items() if k in lower.get('net_after_exit', {})},
             'outcomes': {k: decisions._amount_text(Decimal(v) - Decimal(lower['outcomes'][k]))
                          for k, v in higher.get('outcomes', {}).items() if k in lower.get('outcomes', {})}}
+
+
+def position_review(weights, funds, at):
+    """Compare the whole holding and the last observed buy separately, before testing a new size."""
+    from .trading_accounts import risk_members
+    positions = funds.get('cost_account', {}).get('positions', {})
+    cutoff = millis(at)
+    rows, losses, partial, gaps = {}, [], [], []
+    total = Decimal(0)
+    priced = False
+    for asset in sorted(risk_members(weights, funds)):
+        position = positions.get(asset, {})
+        quality = position.get('quality', {})
+        row = rows[asset] = {'in_basket': asset in weights, 'coverage': 'UNKNOWN'}
+        for key, clock, field in (('quantity', 'quantity_as_of', 'quantity'), ('valuation', 'mark_as_of', 'price_usd')):
+            check = quality.get(key, {})
+            if (check.get('status') == 'OBSERVED' and check.get('as_of') == position.get(clock)
+                    and position.get(clock) and millis(position[clock]) <= cutoff and position.get(field) is not None):
+                row.update({clock: position[clock], field: position[field]})
+        if row.get('quantity') == '0':
+            row['coverage'] = 'EMPTY'
+            continue
+        mark = Decimal(row.get('price_usd', '0'))
+        purchase = position.get('last_observed_purchase')
+        if purchase and millis(purchase['at']) <= cutoff and mark > 0 and Decimal(purchase['unit_cost_usd']) > 0:
+            row['last_purchase'] = {**purchase, 'mark_vs_purchase_pct': decisions._amount_text(
+                (mark / Decimal(purchase['unit_cost_usd']) - 1) * 100)}
+        cost = quality.get('cost', {})
+        if (row.get('quantity_as_of') and cost.get('status') in ('COMPLETE', 'PARTIAL')
+                and cost.get('as_of') == position.get('cost_through') == row['quantity_as_of']):
+            source = position
+        else:
+            source = position.get('last_reconciled_basis') or {}
+        q = Decimal(source.get('priced_cost_quantity') or '0')
+        basis = Decimal(source.get('open_cost_usd') or '0')
+        if (mark > 0 and basis > 0 and 0 < q <= Decimal(source.get('quantity') or '0')
+                and source.get('cost_through') and millis(source['cost_through']) <= cutoff):
+            avg = basis / q
+            unit = {'through': source['cost_through'], 'priced_quantity': source['priced_cost_quantity'],
+                    'cost_usd': source['open_cost_usd'], 'average_usd': decisions._amount_text(avg),
+                    'mark_vs_average_pct': decisions._amount_text((mark / avg - 1) * 100)}
+            if source is position:
+                row['coverage'] = 'COMPLETE' if q == Decimal(row['quantity']) and cost['status'] == 'COMPLETE' else 'PARTIAL'
+                change = q * mark - basis
+                row['current'] = {**unit, 'known_unrealized_usd': decisions._amount_text(change)}
+                if change < 0:
+                    (losses if row['coverage'] == 'COMPLETE' else partial).append(asset)
+                total += change
+                priced = True
+            else:
+                # Even an unchanged quantity cannot rule out trading in the gap.
+                row['historical_basis'] = unit
+        if row['coverage'] != 'COMPLETE':
+            gaps.append(asset)
+            if position.get('gap'):
+                row['gap'] = position['gap']
+    return {'by_asset': rows, 'loss_assets': losses, 'partial_loss_assets': partial, 'gaps': gaps,
+            'known_unrealized_usd': decisions._amount_text(total) if priced else None,
+            'combined_unrealized_usd': decisions._amount_text(total) if not gaps else None}
 
 
 def size_capacity(cases, cash, funds):
@@ -212,9 +327,20 @@ def size_capacity(cases, cash, funds):
         room = base - current
         forward = case['existing_forward_adverse']
         stress = case.get('combined_forward_adverse_change_usd')
+        pending = Decimal(cash.get('committed_stress_usd', '0'))
+        if cash.get('unpriced_commitments'):
+            stress = None
+        elif stress is not None:
+            stress = decisions._amount_text(Decimal(stress) + pending)
         capacity = {'after_reserves': decisions._amount_text(room), 'existing_change_usd': forward['change_usd'],
                     'existing_gaps': forward['gaps'], 'added_change_usd': case.get('adverse_change_usd'),
+                    'committed_change_usd': decisions._amount_text(pending),
+                    'unpriced_commitments': cash.get('unpriced_commitments', []),
                     'combined_change_usd': stress, 'next_choices': []}
+        if cash.get('conditional_only'):
+            capacity['verified_base'] = cash.get('verified_base')
+            capacity['funding_gaps'] = cash.get('funding_gaps', {})
+            case.setdefault('execution_gaps', {})['funding'] = ['VERIFY_AVAILABLE_FUNDS']
         if base:
             capacity['share_of_free_cash_pct'] = decisions._amount_text(current * 100 / base)
             if stress is not None:
@@ -229,9 +355,10 @@ def size_capacity(cases, cash, funds):
             capacity['settlement_room'] = (decisions._amount_text(Decimal(eligible) - pending - current)
                                            if eligible is not None else None)
             if eligible is None or Decimal(capacity['settlement_room']) < 0:
-                case.setdefault('execution_gaps', {})['funding'] = ['SETTLEMENT_CURRENCY']
+                case.setdefault('execution_gaps', {}).setdefault('funding', []).append('SETTLEMENT_CURRENCY')
         for later in cases:
-            if not same_horizon(later, case) or Decimal(later['amount']) > room:
+            if (not same_horizon(later, case) or Decimal(later['amount']) > room
+                    or later.get('depth_covers_size') is False):
                 continue
             other = later.get('adverse_change_usd')
             if other is None:
@@ -246,6 +373,11 @@ def size_capacity(cases, cash, funds):
                 'settlement_room': decisions._amount_text(remaining_unit) if remaining_unit is not None else None,
                 'combined_change_usd': decisions._amount_text(Decimal(stress) + Decimal(other))
                     if stress is not None else None})
+        if stress is not None:
+            losses = [max(Decimal(0), -Decimal(n['combined_change_usd'])) for n in capacity['next_choices']
+                      if n['combined_change_usd'] is not None]
+            capacity['joint_loss_usd'] = decisions._amount_text(max(Decimal(0), -Decimal(stress)))
+            capacity['minimum_two_batch_loss_usd'] = decisions._amount_text(min(losses)) if losses else None
         case['capacity'] = capacity
 
 
@@ -259,6 +391,8 @@ def _classify(row, result, terms, cases, base):
             raise Conflict('pause new money for the impaired basket and reassess the affected existing positions')
         return 'IMPAIRED'
     if base is None:
+        return 'FUNDING_UNKNOWN'
+    if result.get('sizing_basis') == 'CONDITIONAL' and action == 'UNRESOLVED' and not result['valuation_gaps']:
         return 'FUNDING_UNKNOWN'
     if not base:
         if action == 'BUY':
@@ -308,33 +442,203 @@ def _sizing(review, raw, candidate):
 
 
 def price_gaps(candidate):
-    return {asset: {'ceiling': leg['discount_ceiling'], 'currency': leg['currency'], 'entry': leg['entry']}
-            for asset, leg in candidate['leg_values'].items()
-            if leg.get('discount_ceiling') and Decimal(leg['entry']) > Decimal(leg['discount_ceiling'])}
+    result = {}
+    for asset, leg in candidate['leg_values'].items():
+        worst = Decimal(leg.get('worst_entry', leg['entry']))
+        caps = [Decimal(leg[k]) for k in ('user_limit', 'discount_ceiling') if leg.get(k)]
+        if caps and worst > min(caps):
+            result[asset] = {'kind': 'HARD' if leg.get('user_limit') and worst > Decimal(leg['user_limit']) else 'LEGACY',
+                             'ceiling': decisions._amount_text(min(caps)), 'currency': leg['currency'],
+                             'entry': leg['entry'], 'worst': decisions._amount_text(worst)}
+        elif leg.get('ideal_price') and Decimal(leg['entry']) > Decimal(leg['ideal_price']):
+            over = Decimal(leg['entry']) - Decimal(leg['ideal_price'])
+            result[asset] = {'kind': 'IDEAL', 'ceiling': leg['ideal_price'], 'currency': leg['currency'],
+                             'entry': leg['entry'], 'overpay_per_unit': decisions._amount_text(over),
+                             'overpay_on_net': decisions._amount_text(over * Decimal(leg['net_quantity']))
+                             if leg.get('net_quantity') else None}
+    return result
+
+
+def exit_cost(terms, proceeds):
+    """Gross proceeds and returned fee are in the same original settlement currency."""
+    from decimal import ROUND_CEILING
+    total = Decimal(0)
+    for asset, gross in proceeds.items():
+        if gross <= 0:
+            continue
+        term = terms[asset]
+        fx = Decimal(term['quote_units_per_settlement'])
+        fee = max(Decimal(term['minimum']), gross * fx * Decimal(term['rate_pct']) / 100)
+        if term['currency'] == 'USD':
+            fee = fee.quantize(Decimal('0.01'), rounding=ROUND_CEILING)
+        total += fee / fx
+    return total
+
+
+def net_cases(case, fees, funds, currency):
+    """Cost an exit of the net units at each terminal value. No second debit of the entry fee."""
+    charges = case.get('charges') or {}
+    result, after = {}, {}
+    if not fees or 'trade_debit' not in charges or not case['depth_covers_size']:
+        return
+    legs = case['leg_values']
+    terms = {a: {**{k: fees['legs'][a][k] for k in ('minimum', 'rate_pct', 'currency')},
+                 'quote_units_per_settlement': charges['quote_units_per_settlement'][a]} for a in legs}
+    case['exit_terms'] = terms
+    ranges = {}
+    for name, profit in case['outcomes'].items():
+        proceeds, lower, upper = {}, {}, {}
+        for asset, leg in legs.items():
+            estimation = leg.get(name.lower())
+            if estimation is None or not leg.get('net_quantity'):
+                break
+            fill = case['fills'][asset]
+            # Convert via the same verified VWAP pair used in the valuation.
+            quote = Decimal(fill['vwap']) / Decimal(leg['entry'])
+            factor = Decimal(leg['net_quantity']) * quote / Decimal(terms[asset]['quote_units_per_settlement'])
+            proceeds[asset] = factor * Decimal(estimation)
+            key = name.lower()
+            if name == 'HOLDING_RISK':
+                key = 'base' if leg['state'] == 'INTACT' else 'risk_value'
+            band = leg.get('ranges', {}).get(key) or {}
+            lower[asset] = factor * Decimal(band.get('low', estimation))
+            upper[asset] = factor * Decimal(band.get('high', estimation))
+        else:
+            exit_fee = exit_cost(terms, proceeds)
+            result[name] = decisions._amount_text(exit_fee)
+            after[name] = decisions._amount_text(Decimal(profit) - exit_fee)
+            bounds = case.get('return_ranges_pct', {}).get(name)
+            if bounds:
+                ranges[name] = {side: decisions._amount_text(
+                    Decimal(bounds[side]) - 100 * exit_cost(terms, values) / Decimal(case['amount']))
+                    for side, values in (('low', lower), ('high', upper))}
+    case['return_ranges_after_exit_pct'] = ranges
+    case.update(exit_cost=result, net_after_exit=after, exit_assumption='SAME_VERIFIED_RATE_AND_FX')
+    if 'ADVERSE' in after:
+        usd = (funds.get('valuation_fx', {}).get(currency) or {}).get('price_usd')
+        if usd:
+            pressure = Decimal(after['ADVERSE']) * Decimal(usd)
+            case['adverse_change_usd'] = decisions._amount_text(pressure)
+            case['adverse_change_cash'] = after['ADVERSE']
+            held = case['existing_forward_adverse']['change_usd']
+            if held is not None:
+                case['combined_forward_adverse_change_usd'] = decisions._amount_text(Decimal(held) + pressure)
+    if after:
+        residual = any(leg.get('state') == 'OPEN_RISK' for leg in case['leg_values'].values())
+        supported = 'HOLDING_RISK' if residual else 'BASE'
+        if supported in after:
+            gain = Decimal(after[supported])
+            case['supported_case'] = supported
+            case['supported_edge_pct'] = decisions._amount_text(100 * gain / Decimal(case['amount']))
+            case['remaining_fee_room'] = after[supported]
+            basis = sum(Decimal(v) for v in case['added_exposure'].values())
+            if basis + gain > 0:
+                case['terminal_decline_to_break_even_pct'] = decisions._amount_text(100 * gain / (basis + gain))
+
+
+def cost_after_purchase(case, positions, funds, currency):
+    """Hypothetical cost bridge only. Never move the ledger or fill in unknown old cost."""
+    charges = case.get('charges') or {}
+    if not charges.get('trade_debit'):
+        return {}
+    fx = (funds.get('valuation_fx', {}).get(currency) or {}).get('price_usd')
+    if not fx:
+        return {}
+    result = {}
+    for asset, fill in case.get('fills', {}).items():
+        if not fill.get('covered'):
+            continue
+        net = Decimal((charges.get('received_fees', {}).get(asset) or {}).get('net_quantity', fill['quantity']))
+        rate = Decimal(charges['quote_units_per_settlement'][asset])
+        paid = Decimal(fill['notional'])
+        if not charges.get('received_fees'):
+            paid += Decimal(charges['fees_by_asset'][asset])
+        cost = paid / rate * Decimal(fx)
+        if not net:
+            continue
+        row = {'net_quantity': decisions._amount_text(net), 'added_cost_usd': decisions._amount_text(cost),
+               'batch_unit_cost_usd': decisions._amount_text(cost / net)}
+        held = positions.get(asset, {})
+        q = held.get('quantity')
+        if charges.get('conversion'):
+            row['gap'] = 'CONVERSION_COST_ALLOCATION'
+        elif q is not None and not Decimal(q):
+            row['new_average_usd'] = row['batch_unit_cost_usd']
+        elif (q and held.get('open_cost_usd') is not None and Decimal(q) == Decimal(held.get('priced_cost_quantity') or 0)
+              and held.get('cost_through') == held.get('quantity_as_of') and not held.get('gap')):
+            old = Decimal(held['open_cost_usd'])
+            row.update(old_average_usd=decisions._amount_text(old / Decimal(q)),
+                       new_average_usd=decisions._amount_text((old + cost) / (Decimal(q) + net)))
+        else:
+            row['gap'] = 'EXISTING_COST_INCOMPLETE'
+        result[asset] = row
+    return result
+
+
+def loss_comparison(cases, raw):
+    """Review-specific joint loss capacity, not a fixed percentage or a second cash reserve."""
+    proposed = raw.get('loss_capacity')
+    if proposed is None:
+        return None
+    if not isinstance(proposed, dict):
+        raise ValueError('state the measured joint loss capacity and its basis')
+    lower = decisions._decimal(proposed.get('lower_usd'), 'supported lower loss capacity in USD')
+    upper = decisions._decimal(proposed.get('upper_usd', proposed.get('lower_usd')), 'upper loss capacity in USD')
+    if upper < lower:
+        raise ValueError('order the lower and upper supported loss capacities')
+    reason = decisions._text(proposed.get('basis'), 'derive loss capacity from dated funds, holdings and common stress')
+    supported = []
+    for case in cases:
+        capacity = case['capacity']
+        if capacity.get('joint_loss_usd') is None:
+            continue
+        first = Decimal(capacity['joint_loss_usd'])
+        for nxt in capacity['next_choices']:
+            if nxt['combined_change_usd'] is None:
+                continue
+            loss = max(first, -Decimal(nxt['combined_change_usd']))
+            nxt.update(loss_room_usd=decisions._amount_text(lower - loss),
+                       risk_status='SUPPORTED' if loss <= lower else 'CONDITIONAL' if loss <= upper else 'EXCEEDS_CAPACITY')
+        if (not case.get('execution_gaps') and case.get('supported_edge_pct') and Decimal(case['supported_edge_pct']) > 0
+                and not any(x['kind'] != 'IDEAL' for x in case.get('price_gaps', {}).values())
+                and any(n.get('risk_status') == 'SUPPORTED' and (n.get('settlement_room') is None
+                        or Decimal(n['settlement_room']) >= 0) for n in capacity['next_choices'])):
+            supported.append(case['amount'])
+    return {'lower_usd': decisions._amount_text(lower), 'upper_usd': decisions._amount_text(upper),
+            'basis': reason, 'supported_amounts': supported}
 
 
 def validate_sizes(db, row, result, terms, cases, pct, base, at):
     action = result['decision']
     raw = row['recovery']
     result['recovery']['assessment'] = _classify(row, result, terms, cases, base)
+    loss = loss_comparison(cases, raw)
+    if loss is not None:
+        result['recovery']['loss_capacity'] = loss
     risks = sorted({a for c in cases for a in c.get('risk_value_gaps', ())})
     if risks:
         result['recovery']['risk_value_gaps'] = risks
     if result['recovery']['assessment'] == 'IMPAIRED' and 'conditional_pct' in raw:
         raise Conflict('first restore the damaged holding thesis before pricing a new tranche')
     if (base and action == 'UNRESOLVED' and not cases and any(
-            (v.get('holding_estimate') or {}).get('discount_ceiling') for v in terms.values())):
+            any((v.get('holding_estimate') or {}).get(k) for k in ('discount_ceiling', 'ideal_price')) for v in terms.values())):
         raise Conflict('test a measured conditional amount or account for the missing prices on the candidate')
     if 'conditional_pct' in raw:
         trial = decisions._decimal(raw['conditional_pct'], 'economically preferred size awaiting execution evidence')
         candidate = next((c for c in cases if Decimal(c['pct']) == trial), None)
         if (action != 'UNRESOLVED' or not candidate or not candidate['outcomes']
-                or not (candidate['execution_gaps'] or candidate.get('risk_value_gaps')
-                        or candidate['capacity']['combined_change_usd'] is None)
+                or not (candidate['execution_gaps'] or candidate.get('risk_value_gaps') or not loss
+                        or candidate['capacity']['combined_change_usd'] is None
+                        or any(n.get('risk_status') == 'CONDITIONAL' for n in candidate['capacity']['next_choices']))
                 or not result['recovery'].get('basis') or not candidate['capacity']['next_choices']
                 or Decimal(candidate['outcomes']['BASE']) <= 0):
             raise Conflict('conditional sizing needs value support, next-tranche room and a risk, exposure or execution gap')
         _sizing(result['recovery'], raw, candidate)
+        next_row = result['recovery']['sizing']['next']
+        if (any(v['kind'] != 'IDEAL' for v in price_gaps(candidate).values())
+                or next_row.get('risk_status') == 'EXCEEDS_CAPACITY'
+                or candidate.get('supported_edge_pct') is not None and Decimal(candidate['supported_edge_pct']) <= 0):
+            raise Conflict('a conditional amount still respects an established limit or loss ceiling')
         result['recovery']['conditional'] = {'pct': candidate['pct'], 'amount': candidate['amount'],
                                               'risk_value_gaps': candidate.get('risk_value_gaps', []),
                                               'execution_gaps': candidate['execution_gaps'],
@@ -370,21 +674,45 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at):
             raise Conflict('measure the chosen basket’s value, adverse outcome, costs and executable size')
         if selected['capacity']['combined_change_usd'] is None:
             raise Conflict('give a conditional size until the existing exposure and joint loss can be assessed')
-        if not selected['capacity']['next_choices'] or len(cases) < 2:
-            raise Conflict('compare distinct sizes and retain room for a subsequent measured tranche')
+        if not selected['capacity']['next_choices']:
+            raise Conflict('retain capacity for at least one measured follow-up')
+        if len(cases) < 2 and selected.get('trade_band', {}).get('largest_with_minimum_next') != selected['amount']:
+            raise Conflict('compare the minimum viable order and a distinct larger lot or its binding limit')
         _sizing(result['recovery'], raw, selected)
-        chosen = selected['outcomes'].get(selected['decision_case'])
-        if chosen is None or Decimal(chosen) <= 0 or Decimal(selected['outcomes']['BASE']) <= 0:
-            raise Conflict('the selected valuation and supported base must both cover the entry and its costs')
+        follow = result['recovery']['sizing']['next']
+        if not loss or follow.get('risk_status') != 'SUPPORTED':
+            raise Conflict('reduce the size or give a conditional amount until both losses fit the supported range')
+        if follow.get('settlement_room') is None or Decimal(follow['settlement_room']) < 0:
+            raise Conflict('retain the actual funding currency for the measured follow-up')
+        if not selected.get('net_after_exit') or selected.get('supported_edge_pct') is None:
+            raise Conflict('measure the complete basket net of entry, FX and a priced exit')
+        floor = decisions._decimal(raw.get('minimum_edge_pct'), 'minimum group discount after fees')
+        if floor <= 0 or Decimal(selected['supported_edge_pct']) < floor:
+            raise Conflict('the evidenced whole-basket discount must cover remaining uncertainty and costs')
+        result['recovery'].update(minimum_edge_pct=decisions._amount_text(floor), supported_case=selected['supported_case'],
+                                  edge_pct=selected['supported_edge_pct'], discount_basis=decisions._text(
+                                      raw.get('discount_basis'), 'why the measured group discount compensates the remaining risks'))
         if selected.get('risk_value_gaps'):
             raise Conflict('price the remaining material holding risk before advising a new purchase')
-        if result['recovery']['stance'] == 'VALUE' and price_gaps(selected):
-            raise Conflict('the proposed value entry exceeds a frozen discount ceiling; revalue or wait')
+        deviations = selected.get('price_gaps') or price_gaps(selected)
+        if any(v['kind'] != 'IDEAL' for v in deviations.values()):
+            raise Conflict('a hard or unresolved legacy ceiling applies to both entry paths')
+        if deviations:
+            result['recovery']['above_ideal'] = deviations
+            result['recovery']['basket_tradeoff'] = decisions._text(raw.get('basket_tradeoff'),
+                'compare excess paid over research targets with retaining those legs in cash at original weights')
         if not any(c.get('entry_paths') for c in cases):
             result['recovery']['path_gap'] = decisions._text(raw.get('path_gap'),
                 'why the later quote cannot be estimated and what would reverse early participation')
         result['size_reason'] = decisions._text(row.get('size_reason'), 'why this amount fits existing exposure and waiting risk')
         smaller = [c for c in cases if Decimal(c['pct']) < pct]
         result['increment_over_smaller'] = [incremental_outcomes(c, selected) for c in smaller]
+        bigger = next((c for c in cases if Decimal(c['pct']) > pct), None)
+        result['recovery']['scale_up'] = ({
+            'amount': bigger['amount'], 'increment': incremental_outcomes(selected, bigger),
+            'combined_change_usd': bigger['capacity']['combined_change_usd'],
+            'two_batch_loss_usd': bigger['capacity'].get('minimum_two_batch_loss_usd'),
+            'reason': decisions._text(raw.get('scale_up_reason'), 'why forgo the next larger measured size')}
+            if bigger else {'limit': selected.get('trade_band'), 'reason': result['size_reason']})
     if action == 'WAIT' and base is None:
         raise Conflict('mark funding unresolved when there is no confirmed spendable lower bound')

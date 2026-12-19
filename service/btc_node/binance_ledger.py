@@ -870,7 +870,8 @@ def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
     if portfolio or resolve_local is not None:
         from . import binance_portfolio
         receipt = json.loads(Blobs(root / 'binance-portfolio').get(digest))
-        local = resolve_local(receipt['body'], previous) if resolve_local is not None else None
+        from . import binance_spot
+        local = resolve_local(receipt['body'], previous, receipt.get('collector_sha256')) if resolve_local is not None else None
         state = binance_portfolio.apply(previous, receipt, local=local)
         observed = utc(binance_portfolio.timestamp(receipt['body']['completed_ms']))
         if local is None:
@@ -905,7 +906,7 @@ def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
     if portfolio or resolve_local is not None:
         return {'version': record['version'], 'products': product_status(state, stamp()),
                 'short': personal_view(state)['short'], 'applied': state != previous,
-                'trading_bots': trading_bots_view(state)}
+                'trading_bots': trading_bots_view(state), 'main_api': binance_spot.summary(state)}
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),
             'windows': state.get('windows', []), 'finance': finance_status(state),
@@ -968,6 +969,9 @@ def personal_view(ledger):
             'cash_events': {k: {f: v for f, v in event.items() if f != 'original'}
                             for k, event in ledger.get('cash_events', {}).items()}}
     view.update({k: ledger[k] for k in ('open_order_tab', 'order_windows', 'cycle_windows', 'flexible_available') if k in ledger})
+    if ledger.get('main_api'):
+        from . import binance_spot
+        view['main_api'] = binance_spot.personal(ledger)
     bots = trading_bots_view(ledger)
     if bots:
         view['trading_bots'] = bots
@@ -1044,6 +1048,16 @@ def portfolio_holding(asset, row, spot):
         # A component alone can disprove an older aggregate. It cannot establish a new total.
         minimum = sum((dec(v['quantity']) for v in components.values()), Decimal(0))
         changed |= minimum > original_total + Decimal(row.get('quantity_quantum') or '0') / 2
+    verified = spot.get('verified_wallets', {}).get(asset)
+    if verified and millis(verified['as_of']) >= millis(row['as_of']):
+        return {'status': 'NONZERO' if dec(verified['quantity']) else 'ZERO_IN_SCOPE',
+                'source': 'BINANCE_API_READONLY', 'quantity_basis': 'VERIFIED_WALLETS',
+                **verified, 'last_verified_quantity': verified['quantity'], 'current_components': components,
+                'newer_component_change': changed, 'wallets_reconciled_at_web_capture': reconciled,
+                'quantity_reconciliation': {'status': 'DIRECT_WALLET_COMPONENTS'},
+                'web_quantity': row['quantity'], 'valuation_as_of': row['as_of'],
+                'last_web_value_usd': row['value_usd'], 'mixed_times': True,
+                'quantity_changed_since_valuation': dec(verified['quantity']) != original_total}
     # LD tokens are one component of Earn. The overview's Earn wallet may also
     # contain other products; its entire balance keeps its own observation time.
     metrics = {k: row[k] for k in ('price_usd', 'metrics_as_of', 'metrics_currency') if k in row}

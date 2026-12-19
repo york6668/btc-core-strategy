@@ -1,0 +1,412 @@
+"""Normalize main-account projections. Only the signed reader sees the API key."""
+from __future__ import annotations
+
+from collections import defaultdict
+from decimal import Decimal
+import re
+
+from .binance_ledger import dec, merge_windows, num, symbol
+from .binance_portfolio import HISTORY_PATHS, identifier, timestamp
+from .codec import Conflict, fingerprint, millis
+
+SPOT_TOOL = 'BINANCE_API_READONLY'
+DAY = 86400000
+ZERO = Decimal(0)
+SCOPES = ('spot.account', 'spot.open', 'earn.flexible', 'earn.locked', 'earn.redemptions')
+OPEN = {'NEW', 'PARTIALLY_FILLED', 'PENDING_NEW', 'PENDING_CANCEL'}
+GAP = re.compile(r'HTTP_[1-5][0-9]{2}|BINANCE_-[0-9]{1,6}|READ_FAILED|SIZE_LIMIT|INVALID_RESPONSE|'
+                 r'READ_ONLY_NOT_VERIFIED|IDENTITY_CHANGED|IDENTITY_UNAVAILABLE')
+
+
+def unique(rows, parse):
+    result = {}
+    if not isinstance(rows, list):
+        raise ValueError('missing detail list')
+    for row in rows:
+        key, value = parse(row)
+        if key in result:
+            raise ValueError('duplicate account record')
+        result[key] = value
+    return result
+
+
+def balance(row, *, wallet=False):
+    fields = ('free', 'locked', 'freeze', 'withdrawing') if wallet else ('free', 'locked')
+    parts = {k: num(dec(row[k])) for k in fields}
+    return symbol(row['asset']), {**parts, 'quantity': num(sum(map(Decimal, parts.values()), ZERO))}
+
+
+def wallet(row):
+    name = row['walletName']
+    if (not isinstance(name, str) or not name.strip() or len(name) > 80 or name == 'Trading Bots'
+            or type(row['activate']) is not bool):
+        raise ValueError('invalid balance source')
+    result = {'active': row['activate'], 'btc_equivalent': num(dec(row['balance'], signed=True))}
+    try:
+        entries = unique(row['assetBalances'], lambda r: balance(r, wallet=True))
+        if not entries and dec(row['balance'], signed=True):
+            raise ValueError('no detail for wallet')
+        result['assets'] = {k: r for k, r in entries.items() if Decimal(r['quantity'])}
+    except (KeyError, TypeError, ValueError):
+        result['gap'] = 'DETAIL_UNAVAILABLE'
+    return name, result
+
+
+def flexible(row):
+    asset, key = symbol(row['asset']), symbol(row['productId'])
+    total = dec(row['totalAmount'])
+    collateral = dec(row['collateralAmount']) if 'collateralAmount' in row else None
+    if (collateral is not None and collateral > total or type(row.get('canRedeem')) is not bool):
+        raise ValueError('invalid flexible position')
+    return key, {'asset': asset, 'quantity': num(total), 'can_redeem': row['canRedeem'],
+                 'collateral': num(collateral) if collateral is not None else None,
+                 'planning_limit': num(total - (collateral or ZERO)) if row['canRedeem'] else '0'}
+
+
+def redemption(row, end):
+    if (not end - DAY <= row['time'] < end or row['status'] not in ('CREATED', 'PAID', 'FAILED')
+            or row['destAccount'] not in ('SPOT', 'FUNDING')):
+        raise ValueError('invalid redemption record')
+    return identifier(row['redeemId']), {'asset': symbol(row['asset']), 'amount': num(dec(row['amount'])),
+                                         'time': timestamp(row['time']), 'status': row['status'],
+                                         'destination': row['destAccount'], 'product': symbol(row['projectId'])}
+
+
+def locked(row):
+    return identifier(row['positionId']), {'asset': symbol(row['asset']), 'quantity': num(dec(row['amount'])),
+                                           'status': symbol(row['status']), 'project': symbol(row['projectId'])}
+
+
+def order(row, now, *, pending=False):
+    pair, side = symbol(row['symbol']), row['side']
+    key = pair + '/' + identifier(row['orderId'])
+    qty, done = dec(row['origQty']), dec(row['executedQty'])
+    at, updated = row['time'], row['updateTime']
+    if (not at <= updated <= now or side not in ('BUY', 'SELL') or qty and done > qty
+            or pending and row['status'] not in OPEN):
+        raise ValueError('invalid spot order')
+    price, debit = dec(row['price']), dec(row['cummulativeQuoteQty'])
+    quote = dec(row.get('origQuoteOrderQty', '0'))
+    left = None
+    if side == 'BUY' and row['status'] in OPEN:
+        if quote > 0 and quote >= debit:
+            left = num(quote - debit)
+        elif price and qty >= done:
+            left = num((qty - done) * price)
+    tag = row.get('clientOrderId')
+    return key, {'symbol': pair, 'side': side, 'type': symbol(row['type']), 'status': symbol(row['status']),
+                 'quantity': num(qty), 'executed': num(done), 'amount': num(debit), 'price': num(price),
+                 'time': timestamp(at), 'updated': timestamp(updated), 'open_quote': left,
+                 'client_ref': fingerprint(tag.encode()) if isinstance(tag, str) and tag else None}
+
+
+def trade(row):
+    pair = symbol(row['symbol'])
+    qty, quote, price = dec(row['qty']), dec(row['quoteQty']), dec(row['price'])
+    if (pair[-4:] not in ('USDC', 'USDT') or type(row['isBuyer']) is not bool or min(qty, quote, price) <= 0
+            or abs(qty * price - quote) > max(Decimal('0.00000001'), Decimal(1).scaleb(quote.as_tuple().exponent))):
+        raise ValueError('invalid spot execution')
+    trade_id = identifier(row['id'])
+    return pair + '/' + trade_id, {
+        'time': timestamp(row['time']), 'asset': symbol(pair[:-4]), 'unit': pair[-4:],
+        'side': 'BUY' if row['isBuyer'] else 'SELL', 'price': num(price), 'quantity': num(qty),
+        'amount': num(quote), 'fee': num(dec(row['commission'])), 'fee_asset': symbol(row['commissionAsset']),
+        'trade_id': trade_id, 'order_id': identifier(row['orderId'])}
+
+
+def observation(body, item, name):
+    meta = {}
+    try:
+        start, end = item['request_ms'], item['as_of_ms']
+        if not body['started_ms'] <= start <= end <= body['completed_ms']:
+            raise ValueError('outside observation period')
+        meta.update(requested_at=timestamp(start), as_of=timestamp(end))
+        if name == 'wallets':
+            rows = unique(item['wallets'], wallet)
+            if not rows:
+                raise ValueError('empty wallet response')
+            return {**meta, 'rows': rows}
+        if 'gap' in item:
+            if not GAP.fullmatch(item['gap']) or 'rows' in item:
+                raise ValueError('ambiguous read')
+            return {**meta, 'gap': item['gap']}
+        parse = {'spot.account': balance, 'spot.open': lambda r: order(r, end, pending=True),
+                 'earn.flexible': flexible, 'earn.locked': locked, 'earn.redemptions': lambda r: redemption(r, start),
+                 'spot.orders': lambda r: order(r, end), 'spot.trades': trade}[name]
+        rows = unique(item['rows'], parse)
+        if name in HISTORY_PATHS:
+            if any(not k.startswith(item['symbol'] + '/') or not item['start_ms'] <= millis(r['time']) < item['end_ms']
+                   for k, r in rows.items()):
+                raise ValueError('misplaced execution')
+            if len(rows) >= 1000 or item.get('truncated'):
+                meta['gap'] = 'LIMIT_REACHED'
+        elif item.get('truncated'):
+            raise ValueError('truncated snapshot')
+        return {**meta, 'rows': rows}
+    except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
+        return {**meta, 'gap': 'INVALID_RESPONSE'}
+
+
+def merge_history(activity, body, name, item):
+    scope = observation(body, item, name)
+    rows = scope.pop('rows', {})
+    pair = item['symbol']
+    start, end = timestamp(item['start_ms']), timestamp(item['end_ms'])
+    records = activity.setdefault(name, {})
+    windows = activity.setdefault('coverage', {}).setdefault(pair, {})
+    for key, row in rows.items():
+        old = records.get(key)
+        if old and old != row:
+            if (name == 'spot.trades' or millis(old['updated']) == millis(row['updated'])
+                    or any(old[k] != row[k] for k in ('symbol', 'side', 'time'))):
+                scope['gap'] = 'CONFLICTING_EXECUTION'
+                continue
+            if millis(old['updated']) > millis(row['updated']):
+                continue
+        records[key] = row
+    if 'gap' not in scope:
+        windows[name] = merge_windows(windows.get(name, []), start, end)
+    return {'pair': pair, 'scope': name, 'from': start, 'until': end, **scope, 'count': len(rows)}
+
+
+def apply(state, body, origin):
+    reads = body['queries']
+    old = state.get('main_api', {})
+    if old and millis(old['origin']['completed_at']) >= body['completed_ms']:
+        if old['origin'] != origin and millis(old['origin']['completed_at']) == body['completed_ms']:
+            raise Conflict('conflicting main account snapshot')
+        return
+    current = {k: observation(body, reads[k], k) for k in SCOPES}
+    current['wallets'] = observation(body, reads['trading_bots'], 'wallets')
+    history = [merge_history(state.setdefault('spot_activity', {}), body, name, item)
+               for name in HISTORY_PATHS for item in reads.get(name, [])]
+    state['main_api'] = {**current, 'history': history, 'origin': origin}
+
+
+def summary(ledger):
+    api = ledger.get('main_api')
+    if not api:
+        return None
+    status = {}
+    for name in (*SCOPES, 'wallets'):
+        scope = api[name]
+        status[name] = {k: v for k, v in scope.items() if k != 'rows'}
+        if 'rows' in scope:
+            status[name]['count'] = len(scope['rows'])
+    return {'source': SPOT_TOOL, 'completed_at': api['origin']['completed_at'],
+            'scopes': status, 'history': api['history']}
+
+
+def spot_scope(ledger, run_ref, opened, at):
+    """Only this run's post-freeze balance. No caller-supplied quantities."""
+    api = ledger.get('main_api', {})
+    scope = api.get('spot.account') or {}
+    origin = api.get('origin', {})
+    if (origin.get('binding') != fingerprint(run_ref.encode()) or 'rows' not in scope
+            or not millis(opened) <= millis(scope['requested_at']) <= millis(origin['completed_at']) <= millis(at)):
+        return None
+    view = {'balances': {k: {**v, 'valuation_status': 'UNPRICED', 'valuation': None, 'available_valuation': None,
+                              'quote': 'USDT'} for k, v in scope['rows'].items() if Decimal(v['quantity'])},
+            'underlying_rates_usdt': {}}
+    return {'tool': SPOT_TOOL, 'arguments': {'scope': 'spot.account'}, 'status': 'CURRENT',
+            'requested_at': scope['requested_at'], 'as_of': scope['as_of'],
+            'receipt_digest': origin['run_id'].split(':', 1)[1], 'view': view}
+
+
+def finance(ledger):
+    """Use native trade IDs. Old exports without trade IDs may already cover a whole order."""
+    original = ledger.get('finance', {})
+    extra = ledger.get('spot_activity', {}).get('spot.trades', {})
+    if not extra:
+        return original, set()
+    source = original.get('spot_trades', {})
+    records = dict(source.get('records', {}))
+    by_order = defaultdict(list)
+    for row in records.values():
+        by_order[row['asset'], row['unit'], str(row.get('order_id'))].append(row)
+    conflicts = set()
+    for row in extra.values():
+        previous = by_order[row['asset'], row['unit'], row['order_id']]
+        same = [r for r in previous if str(r.get('trade_id')) == row['trade_id']]
+        no_id = [r for r in previous if not r.get('trade_id')]
+        if same or no_id:
+            # A partial or ambiguous match is never a second purchase.
+            fields = ('quantity', 'amount', 'side', 'price', 'fee', 'fee_asset')
+            if not any(all(old.get(k) == row[k] for k in fields)
+                       and millis(old['time']) // 1000 == millis(row['time']) // 1000 for old in same or no_id):
+                conflicts.add(row['asset'])
+            elif no_id and not same:
+                no_id_match = next(old for old in no_id if all(old.get(k) == row[k] for k in fields)
+                                   and millis(old['time']) // 1000 == millis(row['time']) // 1000)
+                previous.remove(no_id_match)
+            continue
+        key = '/'.join((row['asset'], row['unit'], row['trade_id']))
+        if key in records:
+            conflicts.add(row['asset'])
+            continue
+        records[key] = row
+    return {**original, 'spot_trades': {**source, 'records': records}}, conflicts
+
+
+def settlement_view(ledger):
+    """Account identity was checked on import. Keep order linkage without client text in the snapshot."""
+    api = ledger.get('main_api') or {}
+    if not api:
+        return {}
+    activity = ledger.get('spot_activity') or {}
+    order_book = activity.get('spot.orders', {})
+    latest = api['spot.open']
+    payments = {}
+    for key, fill in activity.get('spot.trades', {}).items():
+        if fill['side'] != 'BUY':
+            continue
+        asset, unit = fill['asset'], fill['unit']
+        parent = asset + unit + '/' + fill['order_id']
+        source = order_book.get(parent) or latest.get('rows', {}).get(parent) or {}
+        spent = Decimal(fill['amount']) + (Decimal(fill['fee']) if fill['fee_asset'] == unit else ZERO)
+        net = Decimal(fill['quantity']) - (Decimal(fill['fee']) if fill['fee_asset'] == asset else ZERO)
+        payments['spot-' + key.replace('/', '-')] = {
+            'kind': 'SPEND', 'asset': asset, 'currency': unit, 'quantity': num(spent), 'net_quantity': num(net),
+            'order_ref': parent, 'client_ref': source.get('client_ref') if source.get('side') == 'BUY' else None,
+            'fee': fill['fee'], 'fee_asset': fill['fee_asset'], 'settles_at': fill['time'],
+            'as_of': api['origin']['completed_at'], 'active': True, 'source': SPOT_TOOL}
+    unresolved = {}
+    paid_by_order, quotes, sides = defaultdict(Decimal), defaultdict(Decimal), defaultdict(set)
+    for fill in activity.get('spot.trades', {}).values():
+        parent = fill['asset'] + fill['unit'] + '/' + fill['order_id']
+        paid_by_order[parent] += Decimal(fill['quantity'])
+        quotes[parent] += Decimal(fill['amount'])
+        sides[parent].add(fill['side'])
+        if parent not in order_book and fill['side'] == 'BUY':
+            unresolved[parent] = fill['time']
+    for key, item in order_book.items():
+        active = latest.get('rows', {}).get(key)
+        if item['side'] != 'BUY' and 'BUY' not in sides[key]:
+            continue
+        if (paid_by_order[key] != Decimal(item['executed']) or quotes[key] != Decimal(item['amount'])
+                or sides[key] - {item['side']} or (item['status'] in OPEN) != bool(active)
+                or active and any(active[k] != item[k] for k in ('client_ref', 'executed', 'side', 'amount'))):
+            unresolved[key] = item['updated']
+    for event in payments.values():
+        if event['order_ref'] in unresolved:
+            event['reconcile_gap'] = 'ORDER_FILL_DIFFERENCE'
+    spot = api['wallets'].get('rows', {}).get('Spot', {}).get('assets')
+    locked, transfers = {}, {}
+    if spot is not None:
+        for unit in ('USDT', 'USDC'):
+            row = spot.get(unit, {})
+            locked[unit] = row.get('locked', '0')
+            transfers[unit] = num(dec(row.get('withdrawing', '0')) + dec(row.get('freeze', '0')))
+            if ('rows' not in api['earn.redemptions'] or any(r['asset'] == unit and r['status'] == 'CREATED'
+                                                            for r in api['earn.redemptions']['rows'].values())):
+                transfers.pop(unit)
+    return {'cash_events': payments, 'coverage': activity.get('coverage', {}), 'locked': locked,
+            'in_transit': transfers,
+            'open': latest, 'unresolved': unresolved, 'observed': api['history'],
+            'wallets_as_of': api['wallets'].get('as_of'), 'checked_at': api['origin']['completed_at']}
+
+
+def merge_payments(web):
+    """One debit per order or its fills. A coincident numeric ID in another market is unrelated."""
+    events = web.setdefault('cash_events', {})
+    activity = web['main_api']['settlement']
+    groups = defaultdict(dict)
+    for ref, fill in activity.pop('cash_events', {}).items():
+        groups[fill['order_ref']][ref] = fill
+    for parent, fills in groups.items():
+        original = parent.split('/')[-1]
+        event = events.get(original, {})
+        first = next(iter(fills.values()))
+        if (event.get('kind') == 'SPEND' and event.get('active', True)
+                and all(event[k] == first[k] for k in ('currency', 'asset'))):
+            total = sum(Decimal(f['quantity']) for f in fills.values())
+            tags = {f.get('client_ref') for f in fills.values()} - {None}
+            event['order_ref'] = parent
+            event['trade_refs'] = sorted(fills)
+            if (total != Decimal(event['quantity']) or len(tags) > 1 or parent in activity.get('unresolved', {})
+                    or tags and event.get('recommendation') and fingerprint(event['recommendation'].encode()) not in tags):
+                event['reconcile_gap'] = 'CONFLICTING_DEBIT'
+                event['disputed_amount'] = num(max(total, Decimal(event['quantity'])))
+            elif tags:
+                event['client_ref'] = tags.pop()
+            continue
+        for ref, fill in fills.items():
+            if ref in events and events[ref] != fill:
+                events[ref]['reconcile_gap'] = 'CONFLICTING_DEBIT'
+            else:
+                events[ref] = fill
+
+
+def personal(ledger):
+    api = ledger.get('main_api')
+    if not api:
+        return {}
+    summary_view = summary(ledger)
+    summary_view.update(flexible=api['earn.flexible'], locked=api['earn.locked'],
+                        redemptions=api['earn.redemptions'],
+                        wallets=api['wallets'], settlement=settlement_view(ledger))
+    return summary_view
+
+
+# The exchange's BTC wallet totals are never token quantities. Omitted wallet
+# details cannot be filled from an old total when another component changed.
+WALLETS = {'Spot': '现货账户', 'Funding': '资金账户', 'Earn': '理财账户',
+           'USDⓈ-M Futures': '合约账户（U本位）', 'COIN-M Futures': '合约账户（币本位）'}
+
+
+def components(web, scope):
+    api = web.get('main_api') or {}
+    wallets = api.get('wallets') or {}
+    bots = web.get('trading_bots') or {}
+    if (scope.get('tool') != SPOT_TOOL or 'rows' not in wallets or not wallets['rows']
+            or bots.get('gap') or bots.get('as_of') != wallets['as_of']
+            or bots.get('channel') != 'MACOS_KEYCHAIN'):
+        return {}
+    parts = {}
+    for name, row in wallets['rows'].items():
+        if row.get('gap'):
+            if not row['active'] and not Decimal(row['btc_equivalent']):
+                continue
+            return {}
+        key = WALLETS.get(name, name)
+        if key in parts or key == '交易机器人':
+            return {}
+        parts[key] = row['assets']
+    if '现货账户' not in parts:
+        return {}
+    parts['交易机器人'] = bots.get('assets', {})
+    if any('quantity' not in r for r in parts['交易机器人'].values()):
+        return {}
+    result = {}
+    spot = scope['view']['balances']
+    subjects = set(spot).union(web.get('overview', {}).get('assets', {}), *parts.values())
+    earn = api.get('flexible', {})
+    for asset in subjects:
+        if asset.startswith('LD') or not asset:
+            continue
+        current = spot.get(asset, {})
+        native = Decimal(current.get('free', '0')) + Decimal(current.get('locked', '0'))
+        if native != Decimal(parts['现货账户'].get(asset, {}).get('quantity', '0')):
+            continue
+        # LD and Simple Earn represent a claim on the same units. Either may be
+        # incomplete. The wallet summary alone replaces the aggregate only once.
+        certificate = spot.get('LD' + asset, {})
+        shares = Decimal(certificate.get('free', '0')) + Decimal(certificate.get('locked', '0'))
+        flex = sum((Decimal(v['quantity']) for v in earn.get('rows', {}).values() if v['asset'] == asset), ZERO)
+        wallet_earn = Decimal(parts.get('理财账户', {}).get(asset, {}).get('quantity', '0'))
+        if max(flex, shares) > wallet_earn or shares and 'rows' in earn and shares != flex:
+            continue
+        prior = web.get('overview', {}).get('assets', {}).get(asset, {})
+        if set(prior.get('wallets', {})) - set(parts):
+            continue
+        if any('LD' + asset in balances for balances in parts.values()):
+            continue
+        series = {k: {'quantity': r[asset]['quantity'], 'as_of': wallets['as_of']}
+                  for k, r in parts.items() if asset in r}
+        if not series and prior and Decimal(prior['quantity']):
+            continue
+        if '现货账户' in series:
+            series['现货账户']['available'] = current.get('free', '0')
+        result[asset] = {'wallets': series, 'quantity': num(sum((Decimal(r['quantity']) for r in series.values()), ZERO)),
+                         'as_of': wallets['as_of']}
+    return result

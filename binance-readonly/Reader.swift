@@ -132,6 +132,10 @@ struct Query: Decodable {
     let symbol: String?
     let weeklyLimit: Int?
     let wallet: String?
+    let symbols: [String]?
+    let days: Int?
+    var isEarn: Bool { path.hasPrefix("/sapi/v1/simple-earn/") }
+    var isSpot: Bool { path == "/api/v3/account" }
 
     var host: String {
         if path.hasPrefix("/fapi/") { return "fapi.binance.com" }
@@ -148,7 +152,23 @@ struct Query: Decodable {
         let futures = matches(path, #"^/(fapi|dapi)/v[1-9][0-9]?/(positionRisk|openOrders|openAlgoOrders|allOrders|userTrades|balance|income|commissionRate)$"#)
         let spot = matches(path, #"^/api/v[1-9][0-9]?/(openOrders|allOrders|myTrades|account/commission)$"#)
         let assets = matches(path, #"^/sapi/v[1-9][0-9]?/asset/(wallet/balance|tradeFee)$"#)
-        try check((futures || spot || assets) && matches(name, #"^[a-zA-Z0-9_.-]{1,48}$"#),
+        let earn = matches(path, #"^/sapi/v1/simple-earn/(flexible|locked)/position$"#) ||
+                   path == "/sapi/v1/simple-earn/flexible/history/redemptionRecord"
+        let config = path == "/fapi/v1/symbolConfig" || path == "/fapi/v1/accountConfig"
+        if config {
+            try check(weeklyLimit == nil && (path.hasSuffix("/symbolConfig") ? symbol != nil : symbol == nil),
+                      "INVALID_QUERY_PLAN")
+        }
+        if let pairs = symbols {
+            try check(["/api/v3/myTrades", "/api/v3/allOrders"].contains(path) &&
+                      symbol == nil && weeklyLimit == nil && !pairs.isEmpty && (1...7).contains(days ?? 1) &&
+                      pairs.count * (days ?? 1) <= 14 &&
+                      Set(pairs).count == pairs.count &&
+                      pairs.allSatisfy({ matches($0, #"^[A-Z0-9]{1,24}(USDC|USDT)$"#) }), "INVALID_QUERY_PLAN")
+        }
+        if days != nil { try check(symbols != nil, "INVALID_QUERY_PLAN") }
+        if earn || isSpot { try check(symbol == nil && weeklyLimit == nil, "INVALID_QUERY_PLAN") }
+        try check((futures || spot || assets || earn || isSpot || config) && matches(name, #"^[a-zA-Z0-9_.-]{1,48}$"#),
                   "INVALID_QUERY_PLAN")
         if let pair = symbol {
             try check(matches(pair, #"^[A-Z0-9_]{2,32}$"#), "INVALID_QUERY_PLAN")
@@ -189,9 +209,9 @@ struct QueryPlan: Decodable {
         guard let object = try? JSONSerialization.jsonObject(with: bytes) as? Object,
               Set(object.keys) == ["version", "columns", "queries"],
               let items = object["queries"] as? [Object],
-              items.allSatisfy({ Set($0.keys).isSubset(of: ["name", "path", "columns", "symbol", "weeklyLimit", "wallet"]) }),
+              items.allSatisfy({ Set($0.keys).isSubset(of: ["name", "path", "columns", "symbol", "weeklyLimit", "wallet", "symbols", "days"]) }),
               let plan = try? JSONDecoder().decode(QueryPlan.self, from: bytes),
-              plan.version == 1, !plan.queries.isEmpty, plan.queries.count <= 32,
+              [1, 2].contains(plan.version), !plan.queries.isEmpty, plan.queries.count <= (plan.version == 1 ? 32 : 37),
               Set(plan.queries.map(\.name)).count == plan.queries.count,
               plan.queries.filter({ $0.isWallet }).count <= 1
         else { throw Failure("INVALID_QUERY_PLAN") }
@@ -199,6 +219,7 @@ struct QueryPlan: Decodable {
             try query.validate()
             guard let names = plan.columns[query.columns], !names.isEmpty, names.count <= 32,
                   Set(names).count == names.count,
+                  query.path != "/fapi/v1/accountConfig" || Set(names).isSubset(of: ["dualSidePosition", "multiAssetsMargin"]),
                   names.allSatisfy({ matches($0, "^[A-Za-z][a-zA-Z0-9]{0,47}$") })
             else { throw Failure("INVALID_QUERY_PLAN") }
         }
@@ -213,6 +234,8 @@ final class Reader {
     private var unavailable: [String: String] = [:]
     private var remaining = 1024 * 1024
     private var noFreeBNB: Bool?
+    private var spotObservation: Object?
+    private var stopOptionalAt: Int64 = .max
 
     init(_ credentials: Credentials) {
         self.credentials = credentials
@@ -273,7 +296,7 @@ final class Reader {
         return value
     }
 
-    private func account() throws -> String {
+    private func account(captureSpot: Bool = false) throws -> String {
         guard let flags = try get("https://api.binance.com/sapi/v1/account/apiRestrictions") as? Object
         else { throw Failure("READ_ONLY_NOT_VERIFIED") }
         let required = ["enableWithdrawals", "enableInternalTransfer", "enableMargin", "enableFutures",
@@ -288,12 +311,24 @@ final class Reader {
                 try check(flag(name, false), "READ_ONLY_NOT_VERIFIED")
             }
         }
+        let requested = now()
         guard let raw = try get("https://api.binance.com/api/v3/account", "omitZeroBalances=true&") as? Object,
               let uid = raw["uid"], CFGetTypeID(uid as CFTypeRef) != CFBooleanGetTypeID(),
               matches(String(describing: uid), "^[1-9][0-9]{0,23}$")
         else { throw Failure("IDENTITY_UNAVAILABLE") }
-        // Only a yes/no observation is used for fee eligibility. Do not export
-        // the spot account, BNB amount, or the exchange's account identifier.
+        // The identity, account permissions and raw account response stay in this process.
+        if captureSpot {
+            var view: Object = ["request_ms": requested, "as_of_ms": now()]
+            if let rows = raw["balances"] as? [Object] {
+                let selected = rows.map { row in row.filter { ["asset", "free", "locked"].contains($0.key) } }
+                let size = try JSONSerialization.data(withJSONObject: selected).count
+                if size <= remaining {
+                    remaining -= size
+                    view["rows"] = selected
+                } else { view["gap"] = "SIZE_LIMIT" }
+            } else { view["gap"] = "INVALID_RESPONSE" }
+            spotObservation = view
+        }
         noFreeBNB = nil
         if let rows = raw["balances"] as? [Object], !rows.isEmpty,
            rows.allSatisfy({ $0["asset"] is String }) {
@@ -306,40 +341,75 @@ final class Reader {
         return hex(SHA256.hash(data: Data("binance-main:\(uid)".utf8)))
     }
 
-    private func read(_ query: Query, keys: Set<String>, window: (Int64,Int64)? = nil) -> Object {
+    // Only complete, stable pages are offered as a current product list.
+    private func earnRows(_ query: Query, until end: Int64) throws -> [Object] {
+        var rows: [Object] = []
+        var expected: Int?
+        let range = query.path.hasSuffix("/redemptionRecord") ? "startTime=\(end - 86400000)&endTime=\(end - 1)&" : ""
+        for page in 1...10 {
+            try check(now() < stopOptionalAt, "READ_FAILED")
+            guard let result = try get("https://" + query.host + query.path,
+                                       range + "current=\(page)&size=100&") as? Object,
+                  let total = result["total"] as? Int, total >= 0, total <= 1000,
+                  expected == nil || expected == total, let batch = result["rows"] as? [Object],
+                  batch.count <= 100, rows.count + batch.count <= total else { throw Failure("INVALID_RESPONSE") }
+            expected = total
+            rows += batch
+            if rows.count == total { return rows }
+            try check(!batch.isEmpty, "INVALID_RESPONSE")
+        }
+        throw Failure("SIZE_LIMIT")
+    }
+
+    private func read(_ query: Query, keys: Set<String>, window: (Int64,Int64)? = nil,
+                      pair: String? = nil, details: Bool = false) -> Object {
         let start = now()
-        var params = query.symbol.map { "symbol=\($0)&" } ?? ""
+        let instrument = pair ?? query.symbol
+        var params = instrument.map { "symbol=\($0)&" } ?? ""
         var meta: Object = ["request_ms": start]
-        if let (from, to) = window, let limit = query.weeklyLimit {
+        if let (from, to) = window, let limit = pair == nil ? query.weeklyLimit : 1000 {
             params += "startTime=\(from)&endTime=\(to-1)&limit=\(limit)&"
             meta["start_ms"] = from
             meta["end_ms"] = to
-            meta["symbol"] = query.symbol
+            meta["symbol"] = instrument
         }
         if query.isWallet { params = "quoteAsset=BTC&needBalanceDetail=true&" }
         do {
-            let raw = try get("https://" + query.host + query.path, params)
+            try check(now() < stopOptionalAt, "READ_FAILED")
+            let raw: Any = try query.isEarn ? earnRows(query, until: start) : get("https://" + query.host + query.path, params)
             let received = now()
             var view: Object = [:]
             if let walletName = query.wallet {
                 guard let wallets = raw as? [Object] else { throw Failure("INVALID_RESPONSE") }
                 let matches = wallets.filter { $0["walletName"] as? String == walletName }
-                guard matches.count == 1, let wallet = matches.first else { throw Failure("BOT_WALLET_MISSING") }
-                guard let balances = wallet["assetBalances"] as? [Object] else { throw Failure("BOT_DETAIL_MISSING") }
-                var selected = wallet.filter { ["walletName","activate","balance"].contains($0.key) }
-                selected["assetBalances"] = balances.map { row in row.filter { keys.contains($0.key) } }
-                view["wallet"] = selected
+                if details {
+                    view["wallets"] = wallets.filter { $0["walletName"] as? String != walletName }.map { item -> Object in
+                        var part = item.filter { ["walletName", "activate", "balance"].contains($0.key) }
+                        if let balances = item["assetBalances"] as? [Object] {
+                            part["assetBalances"] = balances.map { row in row.filter { keys.contains($0.key) } }
+                        }
+                        return part
+                    }
+                }
+                if matches.count == 1, let wallet = matches.first, let balances = wallet["assetBalances"] as? [Object] {
+                    var selected = wallet.filter { ["walletName","activate","balance"].contains($0.key) }
+                    selected["assetBalances"] = balances.map { row in row.filter { keys.contains($0.key) } }
+                    view["wallet"] = selected
+                } else {
+                    view["gap"] = matches.count == 1 ? "BOT_DETAIL_MISSING" : "BOT_WALLET_MISSING"
+                }
             } else {
                 let rows: [Object]
                 if let list = raw as? [Object] {
                     rows = list
                 } else if let single = raw as? Object,
-                          query.path.hasSuffix("/commission") || query.path.hasSuffix("/commissionRate") {
+                          query.path.hasSuffix("/commission") || query.path.hasSuffix("/commissionRate") ||
+                          query.path == "/fapi/v1/accountConfig" {
                     rows = [single]
                 } else { throw Failure("INVALID_RESPONSE") }
                 var selected: [Object] = []
                 for row in rows {
-                    if let symbol = query.symbol, row["symbol"] as? String != symbol {
+                    if let symbol = instrument, row["symbol"] as? String != symbol {
                         throw Failure("INVALID_RESPONSE")
                     }
                     if query.path.hasSuffix("/positionRisk") {
@@ -350,9 +420,13 @@ final class Reader {
                     selected.append(row.filter { keys.contains($0.key) })
                 }
                 view["rows"] = selected
-                if let limit = query.weeklyLimit, rows.count >= limit { view["truncated"] = true }
+                if let limit = pair == nil ? query.weeklyLimit : 1000, rows.count >= limit { view["truncated"] = true }
             }
-            let size = try JSONSerialization.data(withJSONObject: view).count
+            var size = try JSONSerialization.data(withJSONObject: view).count
+            if size > remaining, view.removeValue(forKey: "wallets") != nil {
+                // Keep a verified bot slice even when other wallets exceed the receipt budget.
+                size = try JSONSerialization.data(withJSONObject: view).count
+            }
             try check(size <= remaining, "SIZE_LIMIT")
             remaining -= size
             meta["as_of_ms"] = received
@@ -372,7 +446,9 @@ final class Reader {
         let start = now()
         var results: Object = [:]
         var end: Int64?
-        for query in plan.queries where !query.isWallet && !query.isFee {
+        stopOptionalAt = start + 90000
+        let mandatory = plan.queries.filter { !$0.isWallet && !$0.isFee && !$0.isSpot && !$0.isEarn && $0.symbols == nil }
+        for query in mandatory.filter({ $0.weeklyLimit == nil }) + mandatory.filter({ $0.weeklyLimit != nil }) {
             let columns = Set(plan.columns[query.columns]!)
             if query.weeklyLimit == nil {
                 results[query.name] = read(query, keys: columns)
@@ -385,12 +461,13 @@ final class Reader {
                 }
             }
         }
-        let endIdentity = try account()
+        let endIdentity = try account(captureSpot: plan.queries.contains(where: { $0.isSpot }))
+        for query in plan.queries where query.isSpot { results[query.name] = spotObservation }
         try check(identity == endIdentity, "IDENTITY_CHANGED")
         // A failed wallet check cannot invalidate separately verified derivatives.
         for query in plan.queries where query.isWallet {
-            var result = read(query, keys: Set(plan.columns[query.columns]!))
-            if result["wallet"] != nil {
+            var result = read(query, keys: Set(plan.columns[query.columns]!), details: plan.version == 2)
+            if result["wallet"] != nil || result["wallets"] != nil {
                 do {
                     let after = try account()
                     try check(identity == after, "IDENTITY_CHANGED")
@@ -401,7 +478,10 @@ final class Reader {
             }
             results[query.name] = result
         }
-        // Rate checks are optional and run last. Never lose an already verified
+        for query in plan.queries where query.isEarn {
+            results[query.name] = read(query, keys: Set(plan.columns[query.columns]!))
+        }
+        // Rate checks are optional. Never lose an already verified
         // position or bot balance to a rate limit, stale fee or missing discount.
         let fees = plan.queries.filter(\.isFee)
         if !fees.isEmpty {
@@ -430,6 +510,39 @@ final class Reader {
                 }
             }
             for (key, item) in checked { results[key] = item }
+        }
+        let through = now()
+        let optional = plan.queries.filter { $0.symbols != nil || $0.isEarn }
+        for query in optional where query.symbols != nil {
+            var segments: [Object] = []
+            for offset in 0..<(query.days ?? 1) {
+                let limit = through - Int64(offset) * 86400000
+                for pair in query.symbols! {
+                    segments.append(read(query, keys: Set(plan.columns[query.columns]!),
+                                         window: (limit - 86400000, limit), pair: pair))
+                }
+            }
+            results[query.name] = segments
+        }
+        if !optional.isEmpty {
+            do {
+                let verified = try account()
+                try check(identity == verified, "IDENTITY_CHANGED")
+            } catch {
+                for query in optional {
+                    let gap = (error as? Failure)?.code ?? "IDENTITY_UNAVAILABLE"
+                    if let segments = results[query.name] as? [Object] {
+                        results[query.name] = segments.map { item -> Object in
+                            var failed = item.filter { ["symbol", "start_ms", "end_ms", "request_ms"].contains($0.key) }
+                            failed["gap"] = gap
+                            failed["as_of_ms"] = now()
+                            return failed
+                        }
+                    } else {
+                        results[query.name] = ["request_ms": start, "as_of_ms": now(), "gap": gap]
+                    }
+                }
+            }
         }
         return ["schema": "binance-keychain-reads-v1", "account": identity,
                 "started_ms": start, "completed_ms": now(), "queries": results, "profile_sha256": digest]

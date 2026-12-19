@@ -165,11 +165,11 @@ MARKET_RESULT = {
                    'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
                    'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
-                   'Use public holding_inputs and the issuer or network disclosures to estimate the holding values of crypto and the tokenized equity underlyings. For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,horizon_days?,base,adverse,premise} in the public valuation. Give horizon_days for a measured calendar-day horizon, with estimated per-unit total values over the stated horizon and actual observed holding evidence. State residual OPEN_RISK value with risk_value and risk_basis, distinct from adverse. For a justified discount threshold give discount_ceiling, discount_basis and valid_until. Without a valuation give holding_value_gap and, only with independent bounds, holding_bounds={asset,currency,horizon_days,low,high,premise,valid_until}. For a common dated checkpoint replace horizon_days with checkpoint. VALUE must respect each declared discount_ceiling. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
+                   'Use public holding_inputs and the issuer or network disclosures to estimate the holding values of crypto and the tokenized equity underlyings. For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,horizon_days?,base,adverse,premise} in the public valuation. Give horizon_days for a measured calendar-day horizon, with estimated per-unit total values over the stated horizon and actual observed holding evidence. State residual OPEN_RISK value with risk_value and risk_basis, distinct from adverse. For a research target give ideal_price, ideal_basis and valid_until. Preserve existing discount_ceiling as binding. Without a valuation give holding_value_gap and, only with independent bounds, holding_bounds={asset,currency,horizon_days,low,high,premise,valid_until}. For a common dated checkpoint replace horizon_days with checkpoint. Both entry paths respect policy hard limits and binding legacy ceilings. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
-                   'holding_estimate may supply ranges:{base:{low,high},adverse:{low,high},delayed?:{low,high}}. '
-                   'Scalar base/adverse/delayed use the corresponding lower bound when a range is supplied and may be omitted. Delayed needs delay_basis. '
+                   'holding_estimate may supply ranges:{base:{low,high},adverse:{low,high},delayed?:{low,high},risk_value?:{low,high}}. '
+                   'Support a central base inside its range with base_basis. Omitted scalar uses the lower bound only. Keep adverse at its lower bound. Delayed needs delay_basis. '
                    'share_terms may supply ranges in the underlying unit using the same observed rights and FX. '
                    'checkpoint is an optional ISO timestamp specifying when these values apply, separate from holding_case.horizon for economic maturation. '
                    'Use a common checkpoint for basket aggregation, with explicit assumptions about value still unrealized at that point. '
@@ -192,8 +192,8 @@ PERSONAL_RESULT = {
                    'Submit topup={groups:{basket_id:{decision,reason,reconsider_when,gap?,watch?,pct?,sizes?,comparison_pct?,observation?,basket_comparison?,exclusion_basis?}},retention_reason,settlements?}. '
                    'For opportunity_basis=DISCOUNT_RECOVERY each group supplies recovery:{stance,basis?:{source,quote},now,wait_price,wait_evidence,condition_ids,review_ref?}. '
                    'BUY stance is VALUE or CONFIRMATION, WAIT stance is WAIT_PRICE, WAIT_EVIDENCE, PAUSED or REVALUE, and UNRESOLVED stance is UNRESOLVED. '
-                   'Bind condition_ids to this personal result. BUY includes opportunity_id,tranche_id,size_reason,pct and executable basket_comparison with fees. '
-                   'VALUE can be first assessed now. CONFIRMATION needs the registered watch and its later observation. A subsequent tranche gives changed increment_basis:{source,quote} and refreshed quotes. '
+                   'Bind condition_ids to this personal result. BUY includes opportunity_id,tranche_id,reserve_until,size_reason,pct and executable basket_comparison with fees. Give recovery.loss_capacity={lower_usd,upper_usd?,basis}, minimum_edge_pct, discount_basis, scale_up_reason if a larger size exists and basket_tradeoff if above an ideal. Test principal after fees and joint losses including next tranche. '
+                   'VALUE can be first assessed now. CONFIRMATION needs the registered watch and its later observation. For the same thesis keep opportunity_id, reprice a later cheaper quote and verify improved after-cost discount. Changed value needs increment_basis:{source,quote} and a value cut needs revaluation. '
                    'Review material changes with trading.review, judgement_change.source=basket/<basket_id> or the public valuation, then attach recovery.review_ref. '
                    'For measured BUY and WAIT include recovery.alternative_pct (0 for retaining cash or a different measured pct), tradeoff and staged. '
                    'Give paths or recovery.path_gap when comparing a purchase with waiting. Use capacity for existing and combined stress plus next tranche. An alternate recovery.next_pct requires next_size_reason. For incomplete values wait only if independent upper bounds rule out entry, with exclusion_basis and recovery.gap_effect. Pause impaired assets and reassess existing holdings. '
@@ -203,7 +203,7 @@ PERSONAL_RESULT = {
                    'Read research_only.retain_unvalued, leave_out and no_later_fill. REFERENCE is indicative only. The service never allocates research cash. '
                    'For missing holding-risk values compare break_even.risk_gap with no_later_fill.incremental_risk_gap. These thresholds are sensitivities only. '
                    'Read attribution, entry_paths, research_only, outcomes, return_ranges_pct and combined exposure. Judge current participation versus waiting for price and waiting for evidence. '
-                   'Choose meaningful candidate sizes. Cash yields are outside this mandate’s entry and size ranking. Unknown decisive value or funding is UNRESOLVED. '
+                   'With books and fees inspect trade_band, net_after_exit and computed sizes first. Request funding_basis=CONDITIONAL to study unverified funding only. Use topup_comparison.groups with per-group pct,next_pct?,minimum_edge_pct,loss_capacity and the same books and fees for concurrent candidates. Cash yields are outside this mandate’s entry and size ranking. Unknown decisive value or funding is UNRESOLVED. '
                    'Use sizes:[{pct,cost_pct?,cost_basis,horizon_days?}], books, fees and watch:{id,entry,cancel_when,valid_through}. Under earlier policies compare cash_routes, net_returns_pct, fills and marginal size. When scenarios disagree give decision_case and scenario_basis:{source,quote}. MARKET_CONDITION binds the adopted product condition_id, criterion and origin; observe its review_ref. '
                    'For each proportional basket quote, give holding_value and risk_case.value in the frozen estimate currency. The bound dated FX marks translate those values to the executable quote currency. '
                    'Legacy TOPUP uses prior_topup, the 1:1 USDC+USDT pool, dated commitments, confirmed debits and original weights. Register watch={id,basket,amount,entry,cancel_when,valid_through}; '
@@ -217,7 +217,7 @@ PERSONAL_RESULT = {
                    'direction_comparison by feasible action (flat KEEP/INCREASE, held or uncertain also REDUCE/EXIT). LAST_VERIFIED and UNKNOWN need conditional_actions keyed ABSENT and PRESENT with decision and reason. '
                    'Give the decisive tradeoff in each reason. The service renders the main-account observation, time, premise, action, comparisons and expiry separately. '
                    'Use unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when,protection,decision_quote,switch_prices?}. Keep current_price frozen. Supply trading.book_quote source as decision_quote, or explain quote_gap instead and omit NOW. '
-                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?}. For the same window compare CONTINUATION below the low '
+                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?,partial_cover_btc?}. For REDUCE with verified BTC exposure and order book compare a partial_cover_btc within the uncommitted short and ask depth. For the same window compare CONTINUATION below the low '
                    'and REBOUND or explain missing estimates in gap. Use role, spot_change and spot_sale_cost on these scenarios. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
                    'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs. '
@@ -259,7 +259,7 @@ TRADING_FIELDS = {
                       'description': 'Use SPOT separately for delivered holdings. The default covers the three member types.'},
                       'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
                       ['from_at']),
-                  'topup_comparison': obj({'basket': TEXT, 'research': OBJECT, 'paths': OBJECTS, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
+                  'topup_comparison': obj({'groups': OBJECT, 'funding_basis': TEXT, 'loss_capacity': OBJECT, 'basket': TEXT, 'research': OBJECT, 'paths': OBJECTS, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
                                            'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
                                            'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
@@ -349,7 +349,9 @@ TRADING_FIELDS = {
                      'For a full MONTHLY, TOPUP or portfolio SPOT window, sampling=FUND_SESSION uses each '
                      'price_paths asset’s fund_history source. SPOT_TRADES uses trades {entry,exit}, distribution '
                      'and distribution_basis per asset. Use original eligible_ms through due_ms as UTC times and '
-                     'state costs separately. These are PRICE_PROXY only. See decision-design.'}},
+                     'state costs separately. These are PRICE_PROXY only. TOPUP later.trigger_review must bind '
+                     'the dated original condition. For an unfilled second tranche give first_pct and first_exit_cost. '
+                     'Use alternative_exit_cost to compare different sizes. See decision-design.'}},
                ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
     'research': ({'scope': SCOPE, 'subject': TEXT, 'question': TEXT, 'evidence': OBJECTS,
                   'expected_version': VERSION, 'outcome': OBJECT},
@@ -391,7 +393,7 @@ TRADING_FIELDS = {
 TRADING_FIELDS['preview_report'] = TRADING_FIELDS['report']
 PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_ref', *required])
                    for action, (fields, required) in TRADING_FIELDS.items()})
-PARAMETERS['trading.web_sync_status'] = obj({'match_main': TEXT}, [])
+PARAMETERS['trading.web_sync_status'] = obj({'match_main': TEXT, 'portfolio_reads': {'type': 'boolean'}}, [])
 PARAMETERS['trading.import_web_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 PARAMETERS['trading.import_portfolio_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 PARAMETERS['trading.import_local_futures'] = obj({'receipt': TEXT, 'run_ref': TEXT,

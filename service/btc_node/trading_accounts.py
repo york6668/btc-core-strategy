@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import binance_ledger
 from .binance_ledger import MAIN_POSITION_SOURCES
-from .codec import Conflict, encode, fingerprint, millis
+from .codec import Conflict, encode, fingerprint, millis, utc
 from .entities import Entities
 
 # The agent account is the credential for this explicitly main-account read.
@@ -27,7 +27,7 @@ OVERVIEW_GAPS = (set(WEB_GAPS) - {'POSITIONS_INCOMPLETE'}) | {'OVERVIEW_INCOMPLE
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
-BASIS_REVISION = 12
+BASIS_REVISION = 13
 BOT_WALLET = '交易机器人'
 STABLECOINS = ('USDC', 'USDT')
 STABLE_POOL = 'USDC+USDT'
@@ -253,6 +253,34 @@ def trading_bots_holdings(web, spot, check, previous=None):
     return result
 
 
+def account_refresh(web, run, material, policies, products):
+    """Request the current main scopes after market freeze, including non-expired fee pairs' orders."""
+    from . import binance_spot
+    payload = (web or {}).get('payload', {})
+    opened = material['market_review']['assessed_at']
+    main = binance_spot.spot_scope(payload, run['ref'], opened, run['known_at'])
+    pairs = spot_fees_refresh({}, policies, products, run['known_at'])['pairs']
+    result = {'next': 'READ_MAIN_API', 'history_pairs': pairs[:14], 'days': 1}
+    api = payload.get('main_api', {})
+    if not main:
+        # Cover a longer outage only when the capped request can span all active pairs.
+        previous = api.get('origin', {}).get('completed_at')
+        if previous and pairs:
+            gap = max(0, millis(run['known_at']) - millis(previous))
+            result['days'] = max(1, min(7, 14 // len(pairs), 1 + gap // binance_spot.DAY))
+        return result
+    gaps = {k: api[k]['gap'] for k in (*binance_spot.SCOPES, 'wallets') if 'gap' in api[k]}
+    for row in api['history']:
+        if row.get('gap'):
+            gaps[row['scope'] + '.' + row['pair']] = row['gap']
+    for pair in pairs:
+        if not any(r['pair'] == pair.replace('_', '') for r in api['history']):
+            gaps['history.' + pair] = 'NOT_QUERIED'
+    return {**result, 'next': 'CHECK_MISSING_SCOPE' if gaps else 'READY', 'gaps': gaps,
+            'spot_ref': {'tool': binance_spot.SPOT_TOOL, 'version': web['version'],
+                         'receipt_digest': main['receipt_digest']}, 'as_of': main['as_of']}
+
+
 def _account_sources(db, run, material, *, preview=False):
     """Read the same original main-spot evidence at preview and at binding."""
     bridge = Path(db.settings.get('native_facts_dir', '/run/btc/facts'))
@@ -275,6 +303,19 @@ def _account_sources(db, run, material, *, preview=False):
     scopes = {}
     for name, (endpoint, arguments) in READS.items():
         item = receipt['scopes'][name]
+        if name == 'main_spot' and item.get('tool') == 'BINANCE_API_READONLY':
+            from . import binance_spot
+            if (set(item) != {'tool', 'version', 'receipt_digest'} or type(item['version']) is not int
+                    or item['version'] <= 0):
+                raise Conflict('expected a versioned main-account reference')
+            record = objects.get('FACT_PROJECTION', binance_ledger.OWNER, version=item['version'])
+            native = binance_spot.spot_scope((record or {}).get('payload', {}), run['ref'],
+                                             material['market_review']['assessed_at'], run['known_at'])
+            if (not native or native['receipt_digest'] != item['receipt_digest']
+                    or record['known_ms'] > millis(run['known_at'])):
+                raise Conflict('the signed spot reference is not from this run')
+            scopes[name] = {**native, 'source_version': item['version']}
+            continue
         if (item.get('tool') != endpoint or item.get('arguments') != arguments or
                 not millis(material['market_review']['assessed_at']) <= millis(item['requested_at']) <= millis(item['as_of']) <= millis(run['known_at'])):
             raise Conflict('account source or time does not match the frozen run')
@@ -302,6 +343,8 @@ def spot_totals_refresh(db, run, material, web, bots):
     _, previous, scopes = sources
     spot = scopes['main_spot']
     overview = web.get('overview', {})
+    from .binance_spot import components
+    spot['verified_wallets'] = components(web, spot)
     spot['quantity_changes'] = _spot_changes(overview, spot, previous)
     current = spot if spot.get('view') else spot.get('last_success') or {}
     gaps = {}
@@ -311,7 +354,7 @@ def spot_totals_refresh(db, run, material, web, bots):
         if asset in tracked:
             continue
         holding = binance_ledger.portfolio_holding(asset, row, current)
-        if holding['quantity_changed_since_valuation']:
+        if holding['quantity_changed_since_valuation'] and holding['quantity_basis'] != 'VERIFIED_WALLETS':
             gaps[asset] = {'reason': 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
                            'total_as_of': row['as_of'],
                            'changed_as_of': (holding.get('component_change') or current)['as_of']}
@@ -320,8 +363,14 @@ def spot_totals_refresh(db, run, material, web, bots):
         # A total can be recovered from the web. It cannot establish spendable spot cash.
         return {'next': 'CHECK_MAIN_WEB', 'gaps': gaps, 'reason': 'MAIN_SPOT_UNAVAILABLE',
                 'main_spot': spot['status'], 'as_of': spot['as_of']}
+    sources, _ = cash_observation({'scopes': scopes, 'web': web,
+                                   'account_window_start': material['market_review']['assessed_at']})
+    verify = [u for u, row in sources.items() if row.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME']
     return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY', 'gaps': gaps,
-            'main_spot': spot['status'], 'as_of': spot['as_of']}
+            'funding_next': 'CHECK_REDEMPTION_LIMIT' if verify else 'CHECK_TRANSFER' if any(
+                s.get('gap') == 'PENDING_CREDIT' for s in sources.values()) else 'USE_VERIFIED_COMPONENTS',
+            'main_spot': spot['status'], 'as_of': spot['as_of'], 'cash_sources': sources,
+            'verify_flexible': verify}
 
 
 def import_snapshot(db, run, material):
@@ -330,7 +379,10 @@ def import_snapshot(db, run, material):
         return material['account_snapshot']
     receipt, previous, scopes = _account_sources(db, run, material)
     objects = Entities(db)
-    payload = {'connector': 'Binance Account', 'position_owner': 'MAIN', 'scopes': scopes}
+    native_source = scopes['main_spot'].get('tool') == 'BINANCE_API_READONLY'
+    payload = {'connector': 'BINANCE_API_READONLY' if native_source else 'Binance Account',
+               'position_owner': 'MAIN', 'scopes': scopes,
+               'account_window_start': material['market_review']['assessed_at']}
     if 'overview_check' in receipt:
         if receipt['overview_check'] not in OVERVIEW_GAPS:
             raise ValueError('invalid outcome of main account overview check')
@@ -349,6 +401,17 @@ def import_snapshot(db, run, material):
             web['payload'].get('overview', {}), scopes['main_spot'], previous)
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
+        api_origin = web['payload'].get('main_api', {}).get('origin', {})
+        if web['payload'].get('main_api'):
+            from .binance_spot import merge_payments
+            merge_payments(payload['web'])
+        if native_source:
+            from .binance_spot import components
+            if web['payload'].get('main_api', {}).get('origin', {}).get('run_id') != 'local:' + scopes['main_spot']['receipt_digest']:
+                raise Conflict('the main-account projection changed during snapshot capture')
+            scopes['main_spot']['verified_wallets'] = components(payload['web'], scopes['main_spot'])
+        elif api_origin.get('binding') != fingerprint(run['ref'].encode()):
+            payload['web'].pop('main_api', None)
         payload['trading_bots_refresh'] = trading_bots_refresh(web['payload'], material, run['known_at'])
         payload['bot_holdings'] = trading_bots_holdings(payload['web'], scopes['main_spot'],
                                                        payload['trading_bots_refresh'],
@@ -377,6 +440,9 @@ def import_snapshot(db, run, material):
                     uses.add(use)
             if len(uses) == 1:
                 event['recommendation'] = uses.pop()
+                event['confirmed_operation'] = True
+            elif len(uses) > 1:
+                event['reconcile_gap'] = 'MULTIPLE_RECOMMENDATIONS'
     current = scopes['main_spot']
     if current['status'] == 'CURRENT' and 'LDBTC' in current['view']['balances']:
         mark = frozen_btc_mark(db.value(material['market']), material['market'])
@@ -385,7 +451,7 @@ def import_snapshot(db, run, material):
     objects.put({'kind': 'FACT_PROJECTION', 'object_id': OWNER, 'scope': 'PERSONAL',
                  'payload': payload, 'source_ref': run['ref'], 'method_version': run['method_version'],
                  'observed_at': max((s['as_of'] for s in scopes.values()), key=millis),
-                 'known_at': run['known_at'], 'change_reason': 'Read main account spot through the Binance account connector'},
+                 'known_at': run['known_at'], 'change_reason': 'Bind the verified main account scope to the original run'},
                 expected_version=previous['version'] if previous else 0, trusted_projection=True)
     ref = reference(objects.get('FACT_PROJECTION', OWNER))
     db.metadata(material_key(run['ref']), {**material, 'account_snapshot': ref}, write=True)
@@ -559,7 +625,7 @@ def account_statement(cost):
     """Carry the priced and unpriced holdings from the bound ledger into the formal report."""
     fields = ('quantity', 'quantity_as_of', 'last_verified_quantity', 'known_quantity', 'unknown_quantity',
               'priced_cost_quantity', 'open_cost_usd', 'price_usd', 'mark_as_of', 'known_unrealized_usd',
-              'missing_valuation_pair', 'gap', 'missing_history', 'last_reconciled_basis', 'cost_through',
+              'missing_valuation_pair', 'gap', 'missing_history', 'last_reconciled_basis', 'last_observed_purchase', 'cost_through',
               'quality', 'reconciliation', 'quantity_bridge', 'balance_reconciliation',
               'current_components', 'last_verified_bot', 'component_change', 'history_coverage', 'settlements')
     holdings = {a: {k: row[k] for k in fields if k in row}
@@ -588,7 +654,7 @@ def marginal_cash_yield(funds, amount):
         rate_times = {}
         for unit in order:
             src = sources.get(unit, {})
-            take = min(remaining, Decimal(src.get('redeemable') or 0), Decimal(src.get('included') or 0))
+            take = min(remaining, Decimal(src.get('redeemable') or 0))
             if take <= 0:
                 continue
             rate = rates.get(unit, {})
@@ -642,57 +708,92 @@ def marginal_cash_yield(funds, amount):
 
 
 def cash_observation(payload):
-    """Use one observed cohort. A later partial wallet never preserves older cash."""
+    """Combine spendable sources by unit. A redemption is never also a spot credit or a maturity."""
     spot = payload.get('scopes', {}).get('main_spot', {})
-    unavailable = spot.get('status') not in (None, 'CURRENT')
-    failed_at = spot.get('requested_at') or spot.get('as_of')
-    if spot.get('status') != 'CURRENT':
-        spot = {}
-    flexible = payload.get('web', {}).get('flexible', {})
-    limits = payload.get('web', {}).get('flexible_available') or {}
-    times = [r['as_of'] for u, r in flexible.items() if u in STABLECOINS and r.get('as_of')]
-    if limits:
-        times.append(limits['as_of'])
-    if spot.get('view'):
-        times.append(spot['as_of'])
-    if not times:
-        return {}, None
-    at = max(times, key=millis)
-    if unavailable and (not failed_at or millis(at) <= millis(failed_at)):
-        # A failed new observation cannot certify that older cash remains spendable.
-        # Historical totals remain in the account view, outside the current floor.
-        return {}, None
-    native = bool(spot.get('view') and millis(spot['as_of']) == millis(at))
-    balances = spot.get('view', {}).get('balances', {})
-    result = {}
+    web = payload.get('web') or {}
+    limits = web.get('flexible_available', {})
+    api = web.get('main_api') or {}
+    flexible, redemptions = api.get('flexible', {}), api.get('redemptions', {})
+    current = spot.get('status') == 'CURRENT' and bool(spot.get('view'))
+    balances = spot['view']['balances'] if current else {}
+    opened = payload.get('account_window_start') or spot.get('requested_at') or spot.get('as_of')
+    times = [spot['as_of']] if current else []
+    out = {}
     for unit in STABLECOINS:
+        native = balances.get(unit, {})
+        free = Decimal(native.get('free', '0')) if current else None
+        certificate = balances.get('LD' + unit)
+        shares = Decimal(certificate['free']) if certificate else None
+        plans = [r for r in flexible.get('rows', {}).values() if r['asset'] == unit]
+        fresh = bool(opened and 'rows' in flexible and millis(flexible['requested_at']) >= millis(opened))
+        ceiling = sum((Decimal(r['planning_limit']) for r in plans), Decimal(0)) if fresh else shares
+        if fresh and shares is not None:
+            ceiling = min(ceiling, shares)
         detail = limits.get('balances', {}).get(unit)
-        # A product's total and an enabled button do not prove the amount available.
-        # Keep both observation times if another source changed during this check.
-        observations = (spot.get('as_of'), failed_at, flexible.get(unit, {}).get('as_of'))
-        current = (detail and millis(limits['as_of']) == millis(at)
-                   and all(millis(x) <= millis(detail['as_of']) for x in observations if x))
-        if current:
-            earn = min(Decimal(detail['available']), Decimal(detail['daily_limit']))
-            free = Decimal(balances.get(unit, {}).get('free', '0')) if native else None
-            result[unit] = {'spot_free': number(free) if native else None, 'spot_as_of': at if native else None,
-                            'redeemable': number(earn), 'earn_as_of': detail['as_of'],
-                            'earn_source': 'FLEXIBLE_AVAILABLE', 'included': number(earn + (free or 0)),
-                            'transferable_wallets': {}, 'coverage': 'OBSERVED_COMPONENTS' if native else 'FLEXIBLE_ONLY'}
-        elif native:
-            free = Decimal(balances.get(unit, {}).get('free', '0'))
-            earn = Decimal(balances.get('LD' + unit, {}).get('free', '0'))
-            result[unit] = {'spot_free': number(free), 'spot_as_of': at,
-                            'redeemable': number(earn), 'earn_as_of': at,
-                            'earn_source': 'OBSERVED_COMPONENT', 'included': number(free + earn),
-                            'transferable_wallets': {}, 'coverage': 'OBSERVED_COMPONENTS'}
-        else:
-            result[unit] = {'spot_free': None, 'spot_as_of': None, 'redeemable': None,
-                            'earn_as_of': None, 'earn_source': None, 'included': None,
-                            'transferable_wallets': {}, 'coverage': 'UNOBSERVED_IN_COHORT'}
-        if detail:
-            result[unit]['last_flexible_check'] = {**detail, 'used': bool(current)}
-    return result, at
+        same_check = bool(detail and opened and millis(detail['as_of']) >= millis(opened))
+        # Only reuse a same-day cap with current signed positions and the complete
+        # prior 24 hours of debits. A product subscription quota is not a redemption limit.
+        checked = bool(fresh and 'rows' in redemptions and millis(redemptions['requested_at']) >= millis(opened))
+        records = [r for r in redemptions.get('rows', {}).values() if r['asset'] == unit] if checked else []
+        same_day = bool(checked and detail and current and utc(detail['as_of']).date() == utc(spot['as_of']).date()
+                        and millis(spot['as_of']) - millis(detail['as_of']) < 86400000
+                        and shares is not None and all(r.get('collateral') is not None for r in plans))
+        used = sum((Decimal(r['amount']) for r in records if r['status'] != 'FAILED'), Decimal(0))
+        pending = any(r['status'] == 'CREATED' for r in records)
+        if any(r['status'] == 'PAID' and current and millis(r['time']) >= millis(spot['requested_at'])
+               for r in records):
+            pending = True
+        verified = same_check or same_day
+        redeemable = None
+        if verified:
+            redeemable = min(Decimal(detail['available']), max(Decimal(0), Decimal(detail['daily_limit']) - used))
+            if ceiling is not None:
+                redeemable = min(redeemable, ceiling)
+        reference = spot.get('as_of') or opened
+        # A separately dated maturity may belong to this same product.
+        overlap = any(ev['kind'] == 'MATURITY' and ev.get('active', True) and ev['currency'] == unit
+                      and (not reference or millis(ev['settles_at']) > millis(reference))
+                      for ev in web.get('cash_events', {}).values())
+        if overlap or pending:
+            redeemable = ceiling = None
+        planning = redeemable if redeemable is not None else ceiling
+        source = ('FLEXIBLE_AVAILABLE' if same_check else 'SIGNED_POSITION_AND_DAILY_LIMIT' if same_day
+                  else 'SIMPLE_EARN' if fresh else 'LD_SHARES' if certificate else None)
+        detail_at = (detail['as_of'] if same_check else flexible['as_of'] if fresh
+                     else spot.get('as_of') if certificate else None)
+        # Funding wallet is separate from both spot and margin. A wallet total,
+        # free collateral or a bot's balance is never proof of transferability.
+        transfers = {}
+        overview = web.get('overview', {}).get('assets', {}).get(unit, {})
+        for name, part in overview.get('wallets', {}).items():
+            if (name not in ('资金账户', 'Funding') or 'transferable' not in part or not opened
+                    or not overview.get('wallets_complete') or millis(part['as_of']) < millis(opened)):
+                continue
+            funding = api.get('wallets', {}).get('rows', {}).get('Funding', {}).get('assets')
+            verified_transfer = Decimal(part['transferable'])
+            if funding is not None:
+                verified_transfer = min(verified_transfer, Decimal(funding.get(unit, {}).get('free', '0')))
+            transfers['资金账户'] = {'quantity': number(verified_transfer), 'as_of': part['as_of']}
+        movable = sum((Decimal(r['quantity']) for r in transfers.values()), Decimal(0))
+        known = current or redeemable is not None or bool(transfers)
+        usable = (free or Decimal(0)) + movable + (redeemable or Decimal(0))
+        dates = [s for s in (spot.get('as_of') if current else None, detail_at, *(v['as_of'] for v in transfers.values())) if s]
+        times.extend(dates)
+        out[unit] = {
+            'spot_free': number(free) if current else None, 'spot_as_of': spot.get('as_of') if current else None,
+            'spot_locked': native.get('locked', '0') if current else None, 'as_of': max(dates, key=millis) if dates else None,
+            'redeemable': number(redeemable) if redeemable is not None else None,
+            'earn_as_of': detail_at, 'earn_source': source, 'transferable_wallets': transfers,
+            'included': number(usable) if known else None,
+            'planning_earn': number(planning) if planning is not None else None,
+            'planning_extra': number(planning) if planning is not None and redeemable is None else '0',
+            'arrival': 'SAME_DAY_TO_SPOT' if redeemable else None,
+            'coverage': 'CONFIRMED_COMPONENTS' if known else 'UNOBSERVED',
+            **({'last_flexible_check': {**detail, 'used': verified and not overlap and not pending}} if detail else {}),
+            **({'redeemed_24h': number(used)} if checked else {}),
+            **({'gap': 'PENDING_CREDIT'} if pending or overlap else
+               {'gap': 'VERIFY_REDEMPTION_AND_CREDIT_TIME'} if not verified and ceiling else {})}
+    return out, max(times, key=millis) if times else None
 
 
 def planning_funds(payload, baskets, schedule=None):
@@ -708,7 +809,6 @@ def planning_funds(payload, baskets, schedule=None):
         unit = basket['currency']
         scheduled[unit] = scheduled.get(unit, Decimal(0)) + Decimal(basket['budget'])
     balances, eligible, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}
-    spot_rows = spot.get('view', {}).get('balances', {})
     cash_sources, cash_at = cash_observation(payload)
     web = payload.get('web', {})
     for unit in dict.fromkeys((*STABLECOINS, *scheduled)):
@@ -722,7 +822,7 @@ def planning_funds(payload, baskets, schedule=None):
             unit_usd[unit] = number(Decimal(row['value_usd']) / Decimal(row['quantity']))
         source = cash_sources.get(unit, {})
         eligible[unit] = source.get('included')
-        observed_at[unit] = source.get('spot_as_of') or source.get('earn_as_of')
+        observed_at[unit] = source.get('spot_as_of') or source.get('as_of')
         coverage[unit] = False  # Components do not establish full-wallet coverage.
     dates = {}
     for unit in STABLECOINS:
@@ -744,7 +844,10 @@ def planning_funds(payload, baskets, schedule=None):
         'outstanding': '0',
         'cash_yields': rates,
         'eligible_as_of': cash_at,
-        'observation_basis': 'SINGLE_COHORT_COMPONENTS',
+        'observation_basis': 'AVAILABLE_WALLETS_V2',
+        'planning_eligible': (number(sum(known) + sum(Decimal(s.get('planning_extra') or 0) for s in cash_sources.values()))
+                              if known or any(s.get('planning_earn') for s in cash_sources.values()) else None),
+        'funding_gaps': {u: s['gap'] for u, s in cash_sources.items() if s.get('gap')},
         'quality': {'status': 'CONFIRMED_COMPONENTS' if known else 'UNKNOWN', 'as_of': cash_at},
     }
     values = {a: Decimal(row['value_usd']) for a, row in rows.items()}
@@ -783,6 +886,7 @@ def planning_funds(payload, baskets, schedule=None):
             'cash_sources': cash_sources, 'pool': pool, 'spot_fees': web.get('spot_fees', {}),
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': web.get('cash_events', {}),
+            'spot_settlement': web.get('main_api', {}).get('settlement', {}),
             'cash_yield': rates,
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()},
             'floating_pnl_usd': {a: row['known_unrealized_usd'] for a,row in cost['positions'].items() if 'known_unrealized_usd' in row},
@@ -857,12 +961,15 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None, local_check=N
         result['confirmed_source'] = last['source']
     api = web.get('readonly_api')
     if api and opened_at and at and millis(api['completed_at']) <= millis(at):
-        for field in ('commission_quote', 'usdt_balance'):
+        for field in ('commission_quote', 'usdt_balance', 'margin_assets', 'account_mode', 'contract_config'):
             quote = api.get(field) or {}
             if quote.get('requested_at') and millis(quote['requested_at']) < millis(opened_at):
                 api = {k: v for k, v in api.items() if k != field}
         if millis(opened_at) <= millis(api['completed_at']):
             result['readonly_api'] = api
+            if (observed and observed.get('source') == 'BINANCE_API_READONLY'
+                    and observed.get('as_of') == (api.get('positions') or {}).get('as_of')):
+                result['pending_short'] = _pending_short(api, binance_ledger.dec(observed['quantity']))
         else:
             # Preserve dated contract coverage separately from the web all-symbol windows.
             prior = dict(api)
@@ -887,6 +994,44 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None, local_check=N
     return result
 
 
+def _pending_short(api, short):
+    """Upper bounds for two separate fill paths. A possible cover never finances a new short."""
+    increase = close = Decimal(0)
+    close_all, linked, reversing = False, 0, False
+    dual = (api.get('account_mode') or {}).get('dual_side')
+    for name in ('open', 'conditional'):
+        part = api.get(name) or {}
+        orders = part.get('pending', ())
+        if (part.get('gap') or part.get('target_count') != len(orders)):
+            return {'gap': 'CHECK_PENDING_ORDERS'}
+        for order in orders:
+            if order.get('linked_open') is True:
+                linked += 1
+                continue
+            if order.get('linked_open') is False:
+                return {'gap': 'CHECK_TRIGGERED_ORDER'}
+            leg, side = order['leg'], order['side']
+            if leg == 'LONG' or dual is not None and dual != (leg == 'SHORT'):
+                return {'gap': 'CHECK_POSITION_MODE_AND_LONG'}
+            if order.get('closePosition'):
+                if side == 'BUY':
+                    close_all = True
+                elif leg == 'SHORT':
+                    return {'gap': 'CHECK_CLOSE_INSTRUCTION'}
+                continue
+            size = binance_ledger.dec(order['remaining'])
+            if side == 'BUY':
+                close += size
+                reversing |= leg == 'BOTH' and not order.get('reduceOnly')
+            elif not order.get('reduceOnly'):
+                increase += size
+    possible_close = short if close_all else min(short, close)
+    return {'possible_increase_btc': number(increase), 'possible_cover_btc': number(possible_close),
+            'close_all': close_all, 'linked_children': linked, 'may_reverse': reversing and close > short,
+            'maximum_short_btc': number(short + increase), 'minimum_short_btc': number(short - possible_close),
+            'coverable_btc': number(short - possible_close)}
+
+
 def _btc_exposure(view, web, opened_at, at):
     """Dated BTC quantity comparison only. Do not convert buying power into contracts."""
     holding = view['holdings'].get('BTC') or {}
@@ -907,7 +1052,7 @@ def _btc_exposure(view, web, opened_at, at):
         return {'gap': 'BTC_QUANTITY_CONFLICT'}
     api = view['futures_refresh'].get('readonly_api') or {}
     completed = api.get('completed_at')
-    # Both lists cover all symbols. Other contracts or pending orders require separate exposure attribution.
+    # A truncated history limits attribution, not the independent, current position.
     for wallet, symbol, count in ((web, 'BTCUSDT', int(bool(short))),
                                    (web.get('coin_futures') or {}, 'BTCUSD_PERP', 0)):
         data = wallet.get('readonly_api') or {}
@@ -918,20 +1063,26 @@ def _btc_exposure(view, web, opened_at, at):
                 or actual.get('complete') is not True or not start or millis(start) < millis(opened_at)
                 or actual.get('last_complete_at') != (data.get('positions') or {}).get('as_of')
                 or not isinstance(actual.get('rows'), dict) or len(actual['rows']) != count
-                or (data.get('execution_check') or {}).get('partial') is not False
                 or (data.get('last_trade_at') and millis(data['last_trade_at']) >= millis(start))):
             return {'gap': 'CHECK_BOTH_FUTURES_WALLETS'}
         for name in ('positions', 'open', 'conditional'):
             part = data.get(name) or {}
-            expected = count if name == 'positions' else 0
+            expected = count if name == 'positions' else len(part.get('pending', ())) if wallet is web else 0
             if ('gap' in part or any(type(part.get(k)) is not int or part[k] != expected
                                      for k in ('count', 'target_count'))
-                    or not part.get('as_of') or not millis(start) <= millis(part['as_of']) <= millis(completed)):
+                    or not part.get('as_of') or not millis(start) <= millis(part['as_of']) <= millis(completed)
+                    or part.get('requested_at') and millis(part['requested_at']) < millis(opened_at)):
                 return {'gap': 'CHECK_OTHER_POSITIONS_AND_ORDERS'}
+    pending = view['futures_refresh'].get('pending_short') or _pending_short(api, short)
+    if pending.get('gap'):
+        return pending
+    maximum = binance_ledger.dec(pending['maximum_short_btc'])
     return {'spot_btc': number(spot), 'spot_as_of': holding['as_of'],
             'wallets_reconciled': holding.get('wallets_reconciled_at_web_capture') is True,
             'short_btc': number(short), 'short_as_of': position['as_of'],
-            'uncovered_btc': number(max(spot - short, 0)), 'excess_short_btc': number(max(short - spot, 0))}
+            'uncovered_btc': number(max(spot - short, 0)), 'excess_short_btc': number(max(short - spot, 0)),
+            'additional_ceiling_btc': number(max(spot - maximum, 0)),
+            'possible_excess_btc': number(max(maximum - spot, 0)), **pending}
 
 
 def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
@@ -1037,6 +1188,10 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         stable['planning_funds'] = {k: funds[k] for k in
                                     ('complete', 'total_usd', 'pool', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
                                      'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events', 'cost_account') if k in funds}
+        if policy['kind'] == 'TOPUP':
+            pending = funds.get('spot_settlement', {})
+            stable['settlement_evidence'] = fingerprint(encode({
+                k: pending.get(k) for k in ('open', 'coverage', 'in_transit', 'unresolved', 'locked')}))
         if policy['kind'] == 'TOPUP' and funds.get('spot_fees'):
             stable['planning_funds']['spot_fees'] = funds['spot_fees']
         if funds.get('pool'):
@@ -1045,9 +1200,12 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
             stable['planning_funds']['pool']['quality'] = {k: v for k, v in pool.get('quality', {}).items() if k != 'as_of'}
         if funds.get('cost_account'):
             cost=funds['cost_account']
+            cost_fields = ('quantity', 'known_quantity', 'unknown_quantity', 'gap', 'priced_cost_quantity',
+                           'open_cost', 'open_cost_usd', 'known_unrealized_usd', 'missing_valuation_pair')
+            if policy['kind'] == 'TOPUP':
+                cost_fields += ('last_observed_purchase', 'last_reconciled_basis')
             stable['planning_funds']['cost_account']={
-                'status':cost['status'],'positions':{a:{k:p[k] for k in ('quantity','known_quantity','unknown_quantity',
-                    'gap','priced_cost_quantity','open_cost','open_cost_usd','known_unrealized_usd','missing_valuation_pair') if k in p}
+                'status':cost['status'],'positions':{a:{k:p[k] for k in cost_fields if k in p}
                     for a,p in cost['positions'].items()}}
     return {'snapshot': ref, 'basis': fingerprint(encode(stable)), **view}
 

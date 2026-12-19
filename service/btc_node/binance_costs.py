@@ -376,6 +376,29 @@ def matched_conversion_postings(rows, native):
     return matched
 
 
+def stock_conversion_postings(rows, conversions):
+    """Match statement copies of the two wallet legs, never just their date range."""
+    if not conversions:
+        return set()
+    postings = defaultdict(deque)
+    times = {r['time'] for r in conversions}
+    for key, row in rows.items():
+        if row['time'] not in times:
+            continue
+        operation = row['operation'].casefold()
+        if not ('代币兑换' in operation or (('convert' in operation or 'conversion' in operation)
+                                         and ('stock' in operation or 'equity' in operation))):
+            continue
+        postings[(row['time'], row['asset'].removeprefix('EQ_'), Decimal(row['delta']))].append(key)
+    matched = set()
+    for r in conversions:
+        for asset, qty in (('token', 'token_delta'), ('equity', 'share_delta')):
+            same = postings.get((r['time'], r[asset], Decimal(r[qty])))
+            if same:
+                matched.add(same.popleft())
+    return matched
+
+
 def supplementary_rewards(finance):
     """Daily Earn accrual stays in Earn. Spot tier payouts can appear in both source statements."""
     payouts = Counter((utc(r['time']).date(), r['asset'], Decimal(r['delta']))
@@ -505,20 +528,19 @@ def movements(finance, *, stock_rows=None):
     counterpart = defaultdict(lambda: ZERO)
     exchanges = defaultdict(lambda: defaultdict(lambda: ZERO))
     rows = finance.get('account_activity', {}).get('records', {})
-    # A complete statement supersedes overlapping page observations. Do not add the
-    # same two movements twice, or treat a change of asset form as a cash sale.
-    windows = finance.get('account_activity', {}).get('windows', ())
+    # The activity export can omit a conversion even within its covered window.
+    # Keep the verified pair and consume only individual matching statement legs.
     conversions = finance.get('stock_conversion', {}).get('records', {}).values()
     for event in conversions:
         at, asset = event['time'], event['equity']
         equity.add(asset)
-        if not any(utc(start) <= utc(at) <= utc(end) for start, end in windows):
-            add(event['token'], at, Decimal(event['token_delta']), None, 'STOCK_CONVERSION')
-            add(asset, at, Decimal(event['share_delta']), None, 'STOCK_CONVERSION')
+        add(event['token'], at, Decimal(event['token_delta']), None, 'STOCK_CONVERSION')
+        add(asset, at, Decimal(event['share_delta']), None, 'STOCK_CONVERSION')
     for reward in supplementary_rewards(finance):
         qty = Decimal(reward['delta'])
         add(reward['asset'], reward['time'], qty, {reward['asset']: qty}, reward['operation'])
     converted = matched_conversion_postings(rows, conversion_legs)
+    converted.update(stock_conversion_postings(rows, conversions))
     for order, (debit_key, debit_at), (credit_key, credit_at) in settled_redemptions(finance):
         net = Decimal(order['received'])
         add('RWUSD', debit_at, -Decimal(order['gross']), {'USDC': net}, 'RWUSD - Redemption')
@@ -635,6 +657,9 @@ def finance_status(state):
 def products(ledger):
     rows = ledger.get('overview', {}).get('assets', {})
     result = dict.fromkeys(rows, 'SPOT')
+    for key in ledger.get('main_api', {}).get('spot.account', {}).get('rows', {}):
+        from .trading_accounts import SPOT_EARN_ASSETS
+        result.setdefault(SPOT_EARN_ASSETS.get(key, key), 'SPOT')
     bots = ledger.get('trading_bots', {})
     for group in (bots.get('last_verified', {}), bots.get('assets', {})):
         result.update({a: 'SPOT' for a, r in group.items() if Decimal(r.get('quantity', '0')) > 0})
@@ -958,10 +983,79 @@ def cost_reconciliation(row, entry):
     return result
 
 
+def _last_purchase(asset, events, end, rates):
+    """An observed purchase is a price comparison, never proof of the remaining lot."""
+    latest = None
+    quantity = cost = ZERO
+    cutoff = utc(end)
+    for at, q, terms, kind in events:
+        if (kind not in ('TRADE', 'Binance Convert') or q <= 0 or utc(at) > cutoff
+                or (latest and utc(at) < utc(latest)) or (terms and asset in terms)):
+            continue
+        if latest != at:
+            latest, quantity, cost = at, ZERO, ZERO
+        quantity += q
+        usd = value_in_usd(terms, at, rates) if terms else None
+        cost = cost + usd if cost is not None and usd is not None else None
+    if latest and cost is not None and cost > 0:
+        return {'at': latest, 'quantity': num(quantity), 'cost_usd': num(cost),
+                'unit_cost_usd': num(cost / quantity)}
+
+
+def _balance_check(events, at, qty, quantum, previous):
+    anchor = previous.get('balance_reconciliation', {})
+    if anchor.get('status') != 'UNRECONCILED':
+        anchor = {}
+    opening_at = anchor.get('opening_at') or previous.get('quantity_as_of')
+    opening_qty = anchor.get('opening_quantity') or previous.get('quantity') or previous.get('last_verified_quantity')
+    if not opening_at or opening_qty is None or utc(opening_at) >= utc(at):
+        return None
+    delta = sum((ev[1] for ev in events if utc(opening_at) < utc(ev[0]) <= utc(at)), ZERO)
+    residual = qty - Decimal(opening_qty) - delta
+    opening_quantum = anchor.get('opening_quantum') or previous.get('quantity_quantum')
+    precision = (Decimal(quantum or '0') + Decimal(opening_quantum or '0')) / 2
+    return {'opening_at': opening_at, 'opening_quantity': opening_qty, 'opening_quantum': opening_quantum,
+            'recorded_movement': num(delta), 'closing_at': at, 'closing_quantity': num(qty),
+            'unexplained_quantity': num(residual), 'display_tolerance': num(precision),
+            'status': 'UNRECONCILED' if abs(residual) > precision else 'MATCHED_DISPLAY_PRECISION'}
+
+
+def _late_basis(previous, finance, asset, equity, events, rates):
+    """A later history export can cover a prior observed holding but not the newer wallet."""
+    at = previous.get('quantity_as_of')
+    if (not at or not previous.get('gap') or not Decimal(previous.get('quantity') or '0')
+            or previous.get('quality', {}).get('quantity', {}).get('status') != 'OBSERVED'):
+        return None
+    coverage, missing = history_coverage(finance, asset, equity, at)
+    if missing:
+        return None
+    qty = Decimal(previous['quantity'])
+    quantum = previous.get('quantity_quantum') or '0'
+    anchor = previous.get('balance_reconciliation')
+    if anchor:
+        check = _balance_check(events, at, qty, quantum, {'quantity_as_of': anchor['opening_at'],
+            'quantity': anchor['opening_quantity'], 'quantity_quantum': anchor.get('opening_quantum')})
+        if not check or check['status'] != 'MATCHED_DISPLAY_PRECISION':
+            return None
+    start = max((w['start'] for w in coverage.values()), key=utc)
+    book = inventory(qty, events, start, at, rates, Decimal(quantum) / 2)
+    if not book or not Decimal(book['priced_cost_quantity']):
+        return None
+    result = {k: book[k] for k in ('known_quantity', 'unknown_quantity', 'priced_cost_quantity',
+                                    'open_cost', 'open_cost_usd')}
+    result.update(quantity=previous['quantity'], quantity_as_of=at, cost_through=at)
+    if previous.get('price_usd') and previous.get('mark_as_of'):
+        result['mark_as_of'] = previous['mark_as_of']
+        result['known_unrealized_usd'] = num(Decimal(book['priced_cost_quantity']) *
+                                             Decimal(previous['price_usd']) - Decimal(book['open_cost_usd']))
+    return result
+
+
 def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holdings=None):
     from .binance_ledger import portfolio_holding
 
-    finance = ledger.get('finance', {})
+    from .binance_spot import finance as joined_finance
+    finance, disputed_trades = joined_finance(ledger)
     settlements = stock_settlements(finance)
     moves, equity = movements(finance, stock_rows=settlements)
     overview = ledger.get('overview', {})
@@ -1001,7 +1095,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
             if spot and spot.get('view') and utc(spot['as_of']) > utc(end):
                 current = portfolio_holding(a, row, spot)
                 if current['quantity_changed_since_valuation']:
-                    if current['quantity_basis'] != 'UPDATED_SPOT_COMPONENT':
+                    if current['quantity_basis'] not in ('UPDATED_SPOT_COMPONENT', 'VERIFIED_WALLETS'):
                         result[a] = {
                             'quantity': None,
                             'last_verified_quantity': num(qty),
@@ -1018,7 +1112,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
                             result[a].update(price_usd=num(mark[0]), mark_as_of=mark[1], mark_source=marks[a]['source'])
                         continue
                     qty = Decimal(current['quantity'])
-                    end = spot['as_of']
+                    end = current['as_of']
         elif (connector or {}).get(a, {}).get('status') == 'NONZERO':
             q = connector[a].get('quantity')
             result[a] = {
@@ -1039,24 +1133,14 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
         entry = {'quantity': num(qty), 'quantity_as_of': end, 'history_coverage': covered,
                  'quantity_quantum': (row or {}).get('quantity_quantum')}
         previous = (prior or {}).get('positions', {}).get(a, {})
-        anchor = previous.get('balance_reconciliation', {})
-        if anchor.get('status') != 'UNRECONCILED':
-            anchor = {}
-        opening_at = anchor.get('opening_at') or previous.get('quantity_as_of')
-        opening_qty = anchor.get('opening_quantity') or previous.get('quantity') or previous.get('last_verified_quantity')
-        movement_gap = False
-        if opening_at and opening_qty is not None and utc(opening_at) < utc(end):
-            delta = sum((event[1] for event in moves.get(a, ()) if utc(opening_at) < utc(event[0]) <= utc(end)), ZERO)
-            residual = qty - Decimal(opening_qty) - delta
-            precision = (Decimal((row or {}).get('quantity_quantum') or '0') +
-                         Decimal(anchor.get('opening_quantum') or previous.get('quantity_quantum') or '0')) / 2
-            movement_gap = abs(residual) > precision
-            entry['balance_reconciliation'] = {
-                'opening_at': opening_at, 'opening_quantity': opening_qty,
-                'opening_quantum': anchor.get('opening_quantum') or previous.get('quantity_quantum'),
-                'recorded_movement': num(delta), 'closing_at': end, 'closing_quantity': num(qty),
-                'unexplained_quantity': num(residual), 'display_tolerance': num(precision),
-                'status': 'UNRECONCILED' if movement_gap else 'MATCHED_DISPLAY_PRECISION'}
+        check = _balance_check(moves.get(a, ()), end, qty, entry['quantity_quantum'], previous)
+        movement_gap = a in disputed_trades or check is not None and check['status'] == 'UNRECONCILED'
+        if check:
+            entry['balance_reconciliation'] = check
+        if qty > 0:
+            purchase = _last_purchase(a, moves.get(a, ()), end, ledger.get('acquisition_fx', {}))
+            if purchase:
+                entry['last_observed_purchase'] = purchase
         if a in equity:
             entry['settlements'] = [{k: r[k] for k in
                 ('order_id', 'sequence', 'time', 'quantity', 'unit', 'amount', 'fee', 'settlement_status', 'settlement_at', 'settlement_refs') if k in r}
@@ -1133,6 +1217,12 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
             previous_cost = {k: old[k] for k in ('quantity', 'quantity_as_of', 'known_quantity', 'unknown_quantity',
                               'priced_cost_quantity', 'open_cost', 'open_cost_usd', 'cost_through',
                               'known_unrealized_usd', 'mark_as_of') if k in old}
+        elif (old.get('quantity_as_of') and entry.get('quantity_as_of')
+              and utc(old['quantity_as_of']) < utc(entry['quantity_as_of'])
+              and (not (previous_cost or {}).get('cost_through')
+                   or utc(old['quantity_as_of']) > utc(previous_cost['cost_through']))):
+            previous_cost = _late_basis(old, finance, asset, equity, moves.get(asset, ()),
+                                        ledger.get('acquisition_fx', {})) or previous_cost
         if previous_cost:
             entry['last_reconciled_basis'] = previous_cost
             historical = True

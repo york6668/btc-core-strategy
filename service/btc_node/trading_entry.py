@@ -727,6 +727,8 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         if fx_marks:
             item['valuation_fx'] = {'currency': value_unit, 'holding_value': dec._amount_text(fair), 'marks': fx_marks}
         fair = Decimal(item['holding_value'])
+        if recovery and case['state'] in ('IMPAIRED', 'UNESTABLISHED'):
+            raise Conflict('reassess the impaired or unestablished thesis before buying')
         if case['state'] != 'INTACT':
             counter = leg.get('risk_case') or {}
             if (counter.get('evidence') != case.get('observation') or not case.get('countercase')
@@ -739,6 +741,9 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
                          measured and risk_text == estimate['premise'] and downside == Decimal(estimate['adverse']) or
                          risk_text in (value.get('price_implication'), case['countercase'], case['transmission']) and
                          value_supported(risk_text, downside, value_unit))
+            if recovery and (estimate.get('risk_value') is None or downside != Decimal(estimate['risk_value'])
+                             or risk_text != estimate.get('risk_basis')):
+                raise Conflict('use the independently evidenced residual value, not the adverse stress scenario')
             if downside * rate > fair or not supported:
                 raise Conflict('use the value left after the observed holding risk')
             item['risk_case'] = {**counter, 'value': dec._amount_text(downside * rate),

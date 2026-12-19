@@ -14,6 +14,15 @@ MANUAL_PROGRAMS = {'a5230cb447b1cbc8dccb4170baf7363e60264482': 'binance-futures-
                    'f82dbe1e1ba312c2e821d2e4065b07c9f244ccb7': 'binance-portfolio-v2'}
 FUTURES_READER = '77cd9008b596b06ace8594243cbc0856c4d036c1141f06a0ea7f7f38dd058e45'
 PORTFOLIO_READER = 'e5070b9a256e238a1a26cfc430dcbbc0f625db13cbac29034a6d45da86f6dcde'
+PROFILE_READER = '34e40ea0ae138f95f02f9b3f21d95b19621437a1cae416300a87325e95785399'
+BASE_PROFILE = '3c42cd5c8422b33a6e19618e5bbbba19f37a2b6ef979d1e1f0db81336bcd6fc2'
+ACCOUNT_PATHS = {'spot.account': '/api/v3/account', 'spot.open': '/api/v3/openOrders',
+                 'USD-M.config': '/fapi/v1/symbolConfig', 'USD-M.mode': '/fapi/v1/accountConfig',
+                 'COIN-M.balance': '/dapi/v1/balance', 'earn.flexible': '/sapi/v1/simple-earn/flexible/position',
+                 'earn.locked': '/sapi/v1/simple-earn/locked/position',
+                 'earn.redemptions': '/sapi/v1/simple-earn/flexible/history/redemptionRecord'}
+HISTORY_PATHS = {'spot.orders': '/api/v3/allOrders', 'spot.trades': '/api/v3/myTrades'}
+DAY = 86400000
 TARGETS = {'USD-M': 'BTCUSDT', 'COIN-M': 'BTCUSD_PERP'}
 SOURCE = 'BINANCE_API_READONLY'
 WEEK = 7 * 86400000
@@ -102,25 +111,76 @@ def validate_coverage(plan):
             raise Conflict('invalid Binance USD-M balance coverage')
 
 
-def query_bytes(source, pairs=()):
-    """The host and Docker independently regenerate the exact dated fee supplement."""
+def history_request(body):
+    """Rebuild the exact requested symbols and windows, even for scoped failures."""
+    reads = body.get('queries', {})
+    if not HISTORY_PATHS.keys() & reads.keys():
+        return [], 1
+    shapes = []
+    for name in HISTORY_PATHS:
+        rows = reads.get(name)
+        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_FEE_PAIRS:
+            raise Conflict('incomplete Binance account history request')
+        shapes.append([(row['symbol'], row['start_ms'], row['end_ms']) for row in rows])
+    pairs = checked_pairs(s[:-4] + '_' + s[-4:] for s, _, _ in shapes[0])
+    end = shapes[0][0][2]
+    days = len(shapes[0]) // len(pairs)
+    expected = [(p.replace('_', ''), end - DAY * (i + 1), end - DAY * i)
+                for i in range(days) for p in pairs]
+    if (shapes != [expected, expected] or not 1 <= days <= 7 or not body['started_ms'] <= end <= body['completed_ms']
+            or any(r['request_ms'] < r['end_ms'] for name in HISTORY_PATHS for r in reads[name])):
+        raise Conflict('unexpected Binance account history coverage')
+    return pairs, days
+
+
+def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1):
+    """Host and Docker regenerate the same plan. The original binary keeps its original base."""
     plan = json.loads(source)
     validate_coverage(plan)
-    if not pairs:
-        return source
+    if extension is None:
+        if history_pairs or days != 1:
+            raise Conflict('account history requires the current Binance reader')
+        if not pairs:
+            return source
+    else:
+        extra = json.loads(extension)
+        if (extra['version'] != 2 or set(extra['columns']) & set(plan['columns'])
+                or type(days) is not int or not 1 <= days <= 7 or days * len(history_pairs) > MAX_FEE_PAIRS):
+            raise Conflict('unexpected account query extension')
+        for key, paths in [('queries', ACCOUNT_PATHS), ('history', HISTORY_PATHS)]:
+            if (len(extra[key]) != len(paths) or {q['name']: q['path'] for q in extra[key]} != paths
+                    or any(q.get('symbol') != (TARGETS['USD-M'] if q['name'] == 'USD-M.config' else None)
+                           or set(q) - {'name', 'path', 'symbol', 'columns'} for q in extra[key])):
+                raise Conflict('invalid account scope definition')
+        plan['version'] = extra['version']
+        plan['columns'].update(extra['columns'])
+        # An activated algo and the working child are a single pending instruction.
+        plan['columns']['conditional'].extend(['actualOrderId', 'triggerTime'])
+        plan['queries'].extend(extra['queries'])
+        if history_pairs:
+            symbols = [p.replace('_', '') for p in checked_pairs(history_pairs)]
+            plan['queries'].extend({**q, 'symbols': symbols, 'days': days} for q in extra['history'])
     for pair in checked_pairs(pairs):
         plan['queries'].append({'name': 'fee.' + pair, 'path': '/api/v3/account/commission',
                                 'symbol': pair.replace('_', ''), 'columns': 'spotFee'})
     return encode(plan)
 
 
-def reader_release(release, pairs=()):
+def reader_release(release, pairs=(), *, collector=None, history_pairs=(), days=1):
     """Use the version pinned to the run. Older releases have no external query profile."""
     folder = release / 'binance-readonly'
     if not folder.exists():
         return {'collector_sha256': fingerprint((release / 'scripts/binance_keychain.swift').read_bytes())}
-    profile = query_bytes((folder / 'queries.json').read_bytes(), pairs)
-    return {'collector_sha256': fingerprint((folder / 'Reader.swift').read_bytes()),
+    base = (folder / 'queries.json').read_bytes()
+    native = fingerprint((folder / 'Reader.swift').read_bytes())
+    extension = folder / 'account.json'
+    if collector == PROFILE_READER and native != PROFILE_READER:
+        if fingerprint(base) != BASE_PROFILE:
+            raise Conflict('unrecognized legacy Binance profile')
+        native = PROFILE_READER
+    profile = query_bytes(base, pairs, extension=extension.read_bytes() if extension.exists()
+                          and native != PROFILE_READER else None, history_pairs=history_pairs, days=days)
+    return {'collector_sha256': native,
             'profile_sha256': fingerprint(profile),
             'query_names': [item['name'] for item in json.loads(profile)['queries']]}
 
@@ -137,6 +197,10 @@ def portfolio_body(body):
     expected = {product + '.' + scope for product in TARGETS
                 for scope in ('positions', 'open', 'conditional', 'orders', 'trades')}
     expected.update('fee.' + pair for pair in fee_pairs(body))
+    if ACCOUNT_PATHS.keys() & reads.keys():
+        expected.update(ACCOUNT_PATHS)
+        if history_request(body)[0]:
+            expected.update(HISTORY_PATHS)
     if set(reads) - {'USD-M.commission', 'USD-M.balance'} != expected | {'trading_bots'}:
         raise Conflict('unexpected Binance read coverage')
     products = {}
@@ -219,6 +283,10 @@ def order(row, product, at, conditional):
                   row['quantity' if conditional else 'origQty'])), 'price': ledger.num(ledger.dec(row['price']))}
     if not conditional:
         result['executed'] = ledger.num(ledger.dec(row['executedQty']))
+    elif row.get('actualOrderId') not in (None, '', '0', 0):
+        result['child'] = instrument + '/' + identifier(row['actualOrderId'])
+    elif row.get('triggerTime') or status not in ('NEW', 'PENDING_NEW'):
+        result['triggered'] = True
     for field in ('stopPrice', 'triggerPrice'):
         if field in row:
             result['trigger_price'] = ledger.num(ledger.dec(row[field]))
@@ -257,18 +325,32 @@ def scope(body, product, name, item, window=None):
         if not isinstance(rows, list) or 'truncated' in item and not window:
             raise ValueError('incomplete current account snapshot')
         if name == 'balance':
-            # Do not add together balances from the different collateral rows.
-            # Availability can include shared collateral and is not contract size.
-            row, = [r for r in rows if r['asset'] == 'USDT']
-            updated = row['updateTime']
-            if (product != 'USD-M' or type(row['marginAvailable']) is not bool
-                    or type(updated) is not int or not 0 <= updated <= observed
-                    or not all(re.fullmatch(r'-?[0-9]{1,20}(?:\.[0-9]{1,18})?', row[k])
-                               for k in ('balance', 'availableBalance'))):
-                raise ValueError('invalid USD-M USDT balance')
-            return {**meta, 'asset': 'USDT', 'wallet_balance': ledger.num(ledger.dec(row['balance'], signed=True)),
-                    'available_balance': ledger.num(ledger.dec(row['availableBalance'], signed=True)),
-                    'multi_asset_eligible': row['marginAvailable'], 'updated_at': timestamp(updated) if updated else None}
+            assets = {}
+            for row in rows:
+                key = ledger.symbol(row['asset'])
+                updated = row['updateTime']
+                if (key in assets or type(updated) is not int or not 0 <= updated <= observed
+                        or product == 'USD-M' and type(row['marginAvailable']) is not bool
+                        or not all(re.fullmatch(r'-?[0-9]{1,20}(?:\.[0-9]{1,18})?', row[k])
+                                   for k in ('balance', 'availableBalance'))):
+                    raise ValueError('invalid margin asset')
+                assets[key] = {'asset': key, 'wallet_balance': ledger.num(ledger.dec(row['balance'], signed=True)),
+                               'available_balance': ledger.num(ledger.dec(row['availableBalance'], signed=True)),
+                               **({'multi_asset_eligible': row['marginAvailable']} if product == 'USD-M' else {}),
+                               'updated_at': timestamp(updated) if updated else None}
+            return {**meta, 'assets': assets}
+        if name == 'mode':
+            row, = rows
+            if any(type(row[k]) is not bool for k in ('dualSidePosition', 'multiAssetsMargin')):
+                raise ValueError('invalid futures account mode')
+            return {**meta, 'dual_side': row['dualSidePosition'], 'multi_asset': row['multiAssetsMargin']}
+        if name == 'config':
+            row, = rows
+            if (row['symbol'] != TARGETS[product] or row['marginType'] not in ('ISOLATED', 'CROSSED')
+                    or type(row['leverage']) is not int or row['leverage'] <= 0):
+                raise ValueError('invalid futures leverage or margin type')
+            return {**meta, 'symbol': row['symbol'], 'margin_type': row['marginType'], 'leverage': row['leverage'],
+                    'max_notional': ledger.num(ledger.dec(row['maxNotionalValue']))}
         if name == 'commission':
             row, = rows
             if (product != 'USD-M' or row['symbol'] != TARGETS[product]
@@ -308,8 +390,9 @@ def scope(body, product, name, item, window=None):
 def product_view(body, product):
     raw = body['products'][product]
     current = {key: scope(body, product, key, raw[key]) for key in ('positions', 'open', 'conditional')}
-    if product == 'USD-M' and body.get('schema') == 'binance-keychain-reads-v1':
-        for name, field in (('commission', 'commission_quote'), ('balance', 'usdt_balance')):
+    if body.get('schema') == 'binance-keychain-reads-v1':
+        for name, field in (('commission', 'commission_quote'), ('balance', 'margin_assets'),
+                            ('mode', 'account_mode'), ('config', 'contract_config')):
             query = product + '.' + name
             if query in body['queries']:
                 try:
@@ -317,6 +400,10 @@ def product_view(body, product):
                 except (KeyError, TypeError, ValueError):
                     # A malformed optional timestamp cannot invalidate an independent position read.
                     current[field] = {'gap': 'INVALID_RESPONSE'}
+        if product == 'USD-M' and 'margin_assets' in current:
+            balances = current['margin_assets']
+            current['usdt_balance'] = {**{k: v for k, v in balances.items() if k != 'assets'},
+                                       **balances.get('assets', {}).get('USDT', {'gap': balances.get('gap', 'USDT_NOT_RETURNED')})}
     history = []
     if len(raw['history']) != 2:
         raise ValueError('expected the two original Binance history windows')
@@ -340,7 +427,7 @@ def bot_wallet(body):
     if not body['started_ms'] <= requested <= at <= body['completed_ms']:
         raise ValueError('wallet observation outside the verified check')
     if 'gap' in item:
-        if set(item) != {'request_ms', 'as_of_ms', 'gap'} or not re.fullmatch(
+        if set(item) - {'wallets'} != {'request_ms', 'as_of_ms', 'gap'} or not re.fullmatch(
                 r'HTTP_[1-5][0-9]{2}|BINANCE_-[0-9]{1,6}|READ_FAILED|SIZE_LIMIT|INVALID_RESPONSE|'
                 r'BOT_WALLET_MISSING|BOT_DETAIL_MISSING|READ_ONLY_NOT_VERIFIED|IDENTITY_CHANGED|IDENTITY_UNAVAILABLE',
                 item['gap']):
@@ -424,6 +511,9 @@ def apply(previous, receipt, *, local=None):
     if not previous or previous.get('account') != body['account']:
         raise Conflict('the Binance main account identity does not match')
     state = copy.deepcopy(previous)
+    if local is not None and 'spot.account' in body.get('queries', {}):
+        from . import binance_spot
+        binance_spot.apply(state, body, origin)
     for pair in fee_pairs(body):
         fee = spot_fee(body, pair)
         if fee is not None:
@@ -450,6 +540,8 @@ def apply(previous, receipt, *, local=None):
         target = state if product == 'USD-M' else state.setdefault('coin_futures', {'product': product})
         prior = target.get('readonly_api', {})
         old = prior.get('origin', {})
+        if old == origin:
+            continue
         if old:
             if (old['run_id'], old['attempt']) == (origin['run_id'], origin['attempt']) and old != origin:
                 raise Conflict('changed Binance receipt for the same run')
@@ -479,7 +571,7 @@ def summary(api, product):
     symbol = TARGETS[product]
 
     def counts(view):
-        result = {'as_of': view['as_of']}
+        result = {k: view[k] for k in ('as_of', 'requested_at') if k in view}
         if 'rows' in view:
             result['count'] = len(view['rows'])
             result['target_count'] = sum(row['symbol'] == symbol for row in view['rows'].values())
@@ -499,10 +591,9 @@ def summary(api, product):
               'history': history, 'execution_check': ledger.order_execution_check(records),
               **{name: counts(api[name]) for name in ('positions', 'open', 'conditional')}}
     result['channel'] = api['origin'].get('channel', 'GITHUB_MANUAL')
-    if product == 'USD-M':
-        for field in ('commission_quote', 'usdt_balance'):
-            if field in api:
-                result[field] = api[field]
+    for field in ('commission_quote', 'usdt_balance', 'margin_assets', 'account_mode', 'contract_config'):
+        if field in api:
+            result[field] = api[field]
     result['execution_check']['partial'] = any('gap' in w[k] for w in history for k in ('orders', 'trades'))
     # Historical commission paid, never the account's current tariff. Inverse contracts
     # and fees in another asset cannot use a linear quote-currency denominator.
@@ -521,10 +612,18 @@ def summary(api, product):
                 'weighted_bps': ledger.num(round(10000 * paid / amount, 4))}
     for name in ('open', 'conditional'):
         if result[name].get('target_count'):
-            result[name]['pending'] = [
-                {key: order[key] for key in ('side', 'leg', 'remaining', 'reduceOnly', 'closePosition',
-                                             'type', 'price', 'trigger_price') if key in order}
-                for _, order in sorted(api[name]['rows'].items()) if order['symbol'] == symbol]
+            orders = result[name]['pending'] = []
+            for _, order in sorted(api[name]['rows'].items()):
+                if order['symbol'] != symbol:
+                    continue
+                pending = {key: order[key] for key in ('side', 'leg', 'remaining', 'executed', 'reduceOnly',
+                           'closePosition', 'type', 'price', 'trigger_price') if key in order}
+                if order.get('child'):
+                    child = api['open'].get('rows', {}).get(order['child'])
+                    pending['linked_open'] = bool(child and all(child[k] == order[k] for k in ('symbol', 'leg', 'side')))
+                elif order.get('triggered'):
+                    pending['linked_open'] = False
+                orders.append(pending)
     if api.get('last_trade_at'):
         result['last_trade_at'] = api['last_trade_at']
     return result

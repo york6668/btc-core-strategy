@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "columns": {
+    "spot": ["asset", "free", "locked"],
+    "spotOrders": ["symbol", "orderId", "clientOrderId", "side", "type", "status", "origQty", "origQuoteOrderQty", "executedQty", "cummulativeQuoteQty", "price", "stopPrice", "time", "updateTime"],
+    "spotFills": ["symbol", "id", "orderId", "isBuyer", "price", "qty", "quoteQty", "time", "commission", "commissionAsset"],
+    "redemptions": ["asset", "amount", "time", "redeemId", "projectId", "destAccount", "status"],
+    "flexible": ["asset", "productId", "totalAmount", "collateralAmount", "canRedeem"],
+    "locked": ["asset", "projectId", "positionId", "amount", "status", "redeemAmount", "canRedeemEarly", "deliverDate"],
+    "accountMode": ["dualSidePosition", "multiAssetsMargin"],
+    "contractConfig": ["symbol", "marginType", "leverage", "maxNotionalValue"],
+    "coinBalance": ["asset", "balance", "availableBalance", "updateTime"]
+  },
+  "queries": [
+    {"name": "spot.account", "path": "/api/v3/account", "columns": "spot"},
+    {"name": "spot.open", "path": "/api/v3/openOrders", "columns": "spotOrders"},
+    {"name": "USD-M.mode", "path": "/fapi/v1/accountConfig", "columns": "accountMode"},
+    {"name": "USD-M.config", "path": "/fapi/v1/symbolConfig", "symbol": "BTCUSDT", "columns": "contractConfig"},
+    {"name": "COIN-M.balance", "path": "/dapi/v1/balance", "columns": "coinBalance"},
+    {"name": "earn.flexible", "path": "/sapi/v1/simple-earn/flexible/position", "columns": "flexible"},
+    {"name": "earn.redemptions", "path": "/sapi/v1/simple-earn/flexible/history/redemptionRecord", "columns": "redemptions"},
+    {"name": "earn.locked", "path": "/sapi/v1/simple-earn/locked/position", "columns": "locked"}
+  ],
+  "history": [
+    {"name": "spot.orders", "path": "/api/v3/allOrders", "columns": "spotOrders"},
+    {"name": "spot.trades", "path": "/api/v3/myTrades", "columns": "spotFills"}
+  ]
+}

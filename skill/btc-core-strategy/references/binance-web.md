@@ -10,6 +10,10 @@
 
 ## 底层持仓合计
 
+公开冻结后，先看 `main_account_refresh` 和 `spot_totals_refresh.cash_sources`。核对签名程序、同一主账户、适用查询清单、时间、覆盖交易对和回执版本。新版同轮已有 `spot_ref` 时直接绑定该现货结果，缺失才复用原获准的主账户只读来源。每项按自己的 as_of 核，漏页与超时只影响对应项。先恢复原未决操作，禁止因为未取得回执改用另一程序重读。
+
+将现货可用、理财已核可赎且可在用款前到账部分、其他已核可转资金合计。USDC 和 USDT 按面额联合规划，付款前逐币核实。LD 与同份活期权益只计一次，先扣抵押、冻结、在途和已用额度。已核未来到期款只在相应日期生效。对比 `included`、`redeemable` 与 `planning_extra`。同日上限可用当期签名活期分项、LD 与完整赎回记录复核。若 `spot_totals_refresh.verify_flexible` 非空且差额影响定投、补仓或次批，绑定前只补核列出的币种可赎额度和到账条件，再读 `trading.personal_ready`。不能取得时留条件金额及需核差额，不能把未核份额当零或直接全额计入。合约保证金、未解冻款和机器人余额另列。
+
 公开判断冻结后，`trading.personal_ready` 先核对主账户现货和 LD 理财分项。部分产品没有包含在 LD 余额中。按 `spot_totals_refresh` 判断哪些旧总量已被新的分项变化推翻。账本保留总量观察时间和变动时间。每次绑定沿用同轮原件，不因补核重复请求现货。
 
 1. 仅在 `CHECK_MAIN_WEB` 时补总览。按下文 `binanceWebAccess(dashboard)` 核已登录主账户。用 `binanceOverview(wallet)` 读取[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)全部资产及钱包明细，确认小额资产未隐藏。若本轮也需机器人钱包核对，复用同一份总览。经原 `btc-core web-sync` 与 `binanceSave(receiver, dashboard, access.identity, {overview})` 送入 Docker。重读上述入口，以各资产实际观察时间核对 `gaps`。
@@ -17,7 +21,7 @@
 
 ## 机器人钱包核对
 
-公开判断冻结后，`trading.personal_ready` 分开核对合约、机器人钱包与到期的个人现货费率。独立程序用同一主账户只读密钥查[钱包明细](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/asset#query-user-wallet-balance-user_data)，请求 `needBalanceDetail=true`，只保留 Trading Bots。逐项核科技组的自由量、锁定量、受限项、账户身份及时间。和当前现货分项按底层资产合并一次，机器人资金不进入可用现金池。钱包 BTC 折算总额无法换算出单项数量。主账户现货、合约回执和机器人历史成交各有自己的覆盖范围。
+公开判断冻结后，`trading.personal_ready` 分开核对合约、机器人钱包与到期的个人现货费率。独立程序用同一主账户只读密钥查[钱包明细](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/asset#query-user-wallet-balance-user_data)，请求 `needBalanceDetail=true`，旧版只保留 Trading Bots。新版也核其他钱包明细，按钱包与 LD、现货、理财分项去重。逐项核科技组的自由量、锁定量、受限项、账户身份及时间。和当前现货分项按底层资产合并一次，机器人资金不进入可用现金池。钱包 BTC 折算总额无法换算出单项数量。主账户现货、合约回执和机器人历史成交各有自己的覆盖范围。
 
 1. 按 `trading_bots_refresh.observations` 逐项核对来源、数量和时间。`READY` 允许同一轮混合来源，只有 `MACOS_KEYCHAIN` 计入本机直查。`web_fallback` 说明各项沿用了哪些网页核对及原因。密钥数量与稍后网页一致时保留密钥来源。发生冲突、缺项或有更新成交时，按该资产重新核对。`PINNED` 沿原版本接续。合约缺项按下节处理。
 2. `CHECK_MAIN_WEB` 时先看 gaps。沿下文原桌面浏览器和 `btc-core web-sync` 接收入口，用 `binanceWebAccess(dashboard)` 核对已登录主账户，在[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)用 `binanceOverview(wallet)` 读取完整资产和钱包分项，核[交易机器人](https://www.binance.com/zh-CN/my/wallet/account/trading-bots)对应项。以 `binanceSave(receiver, dashboard, access.identity, {overview})` 原样同步。无需为读取明细新增授权或手动工作流。登录或验证失效只说明该范围，保留已核合约和其他资产。
@@ -50,9 +54,9 @@
 
 在原节点运行 `btc-core portfolio-sync --prepare-keychain`，准备本机程序及同目录的「币安主账户只读设置.command」。双击该文件或本人运行 `btc-core portfolio-sync --setup-keychain`，只在 Mac 原生安全输入框中录入主账户只读 HMAC 的 API Key 和 Secret Key。程序只向币安发出固定的 HTTPS GET 请求。先核查权限和主账户身份，再读合约，结束时再次核查权限和身份。Docker 确认收到同一主账户的本次 U 本位仓位后才保存或更新钥匙串。保存成功仍需核实本次各范围及原任务后续采用情况。密钥不交给聊天、命令参数、配置文件、Docker 或报告，不从 GitHub 回取。钥匙串中此项名为「币安主账户合约只读查询」。
 
-已有密钥从旧程序迁移时，先执行 `btc-core portfolio-sync --prepare-keychain`。先用 `btc-core portfolio-sync --adopt-reader` 无弹窗核验已获准的程序。若系统要求本人操作，由本人打开同目录「启用币安机器人钱包只读查询.command」或运行 `btc-core portfolio-sync --authorize-reader`。确认系统提示的程序为 `binance-readonly` 和上述钥匙串项后，可选“始终允许”。不用重新输入币安密钥。若已授权后因网络或 Docker 中断，用 `--adopt-reader` 接续，无需重复授权。后台可读、只读权限、主账户和 Docker 当次 U 本位仓位都通过后，才切换默认程序。切换前继续沿用原程序。定时任务不触发交互，不改钥匙串授权。
+已有密钥从旧程序迁移时，先执行 `btc-core portfolio-sync --prepare-keychain`。先用 `btc-core portfolio-sync --adopt-reader` 无弹窗核验已获准的程序。若系统要求本人操作，由本人打开同目录「启用币安主账户只读查询.command」或运行 `btc-core portfolio-sync --authorize-reader`。确认系统提示的程序为 `binance-readonly` 和上述钥匙串项后，可选“始终允许”。不用重新输入币安密钥。若已授权后因网络或 Docker 中断，用 `--adopt-reader` 接续，无需重复授权。后台可读、只读权限、主账户、两类合约、保证金与费率、现货、理财、机器人及 Docker 读回均通过后，才切换默认程序。切换前继续沿用原程序。定时任务不触发交互，不改钥匙串授权。
 
-`btc-core portfolio-sync --keychain-status` 只反映后台读取和程序选择。`standalone=true` 表示选中了独立程序，`FUTURES` 只查合约，`FUTURES_AND_BOTS` 还会查机器人钱包。实际直查覆盖看 `--refresh-keychain` 的 Docker 回执、`trading_bots_refresh.confirmed` 和逐项 `gaps`。程序可读、导入成功、余额齐全和交易任务实际采用分别确认。
+`btc-core portfolio-sync --keychain-status` 只反映后台读取和程序选择。`standalone=true` 表示选中了独立程序，`FUTURES` 只查合约，`FUTURES_AND_BOTS` 还会查机器人钱包，`MAIN_ACCOUNT` 增加现货、理财及合约配置。实际直查覆盖看 `--refresh-keychain` 的 Docker 回执、`trading_bots_refresh.confirmed` 和逐项 `gaps`。程序可读、导入成功、余额齐全和交易任务实际采用分别确认。
 
 ## 用户手动核对合约
 

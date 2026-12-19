@@ -27,7 +27,7 @@ HOME = Path.home()
 INSTALL = HOME / '.config' / 'binance-portfolio'
 ENV = {'HOME': str(HOME), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'LANG': 'en_US.UTF-8'}
 SETUP_LINK = '币安主账户只读设置.command'
-UPGRADE_LINK = '启用币安机器人钱包只读查询.command'
+UPGRADE_LINK = '启用币安主账户只读查询.command'
 LAUNCH = b'''#!/bin/zsh -f
 set -eu
 umask 077
@@ -91,7 +91,9 @@ def reader(*, prepare=False):
     # Only changes to the independent native transport can change its identity.
     native = digest = fingerprint_file(SOURCE)
     if not prepare and not enabled(native):
-        if enabled(binance_portfolio.PORTFOLIO_READER):
+        if enabled(binance_portfolio.PROFILE_READER):
+            digest = binance_portfolio.PROFILE_READER
+        elif enabled(binance_portfolio.PORTFOLIO_READER):
             digest = binance_portfolio.PORTFOLIO_READER
         elif (INSTALL / ('reader-' + binance_portfolio.FUTURES_READER)).is_dir():
             digest = binance_portfolio.FUTURES_READER
@@ -99,7 +101,7 @@ def reader(*, prepare=False):
             raise Problem('READER_ACCESS_REQUIRED' if (INSTALL / ('reader-' + native)).is_dir()
                           else 'READER_NOT_INSTALLED')
     folder = INSTALL / ('reader-' + digest)
-    binary = folder / ('binance-readonly' if digest == native else 'read-futures')
+    binary = folder / ('binance-readonly' if digest in (native, binance_portfolio.PROFILE_READER) else 'read-futures')
     seal = folder / 'sha256'
     if prepare:
         INSTALL.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -128,10 +130,16 @@ def reader(*, prepare=False):
     return binary, digest
 
 
-def query_profile(binary, fee_pairs=()):
+def query_profile(binary, fee_pairs=(), *, history_pairs=(), days=1):
     """Install data independently of the executable. Keep pinned profiles for replay."""
     try:
-        content = binance_portfolio.query_bytes(QUERIES.read_bytes(), fee_pairs)
+        current = binary.parent.name == 'reader-' + fingerprint_file(SOURCE)
+        base = QUERIES.read_bytes()
+        if not current and fingerprint(base) != binance_portfolio.BASE_PROFILE:
+            raise Problem('INVALID_QUERY_PLAN')
+        content = binance_portfolio.query_bytes(
+            base, fee_pairs, extension=SOURCE.with_name('account.json').read_bytes() if current else None,
+            history_pairs=history_pairs if current else (), days=days if current else 1)
     except (KeyError, TypeError, ValueError):
         raise Problem('INVALID_QUERY_PLAN') from None
     digest = fingerprint(content)
@@ -223,6 +231,11 @@ def import_on_demand(command, digest, body):
         if api.get('channel') != 'MACOS_KEYCHAIN' or millis(api['completed_at']) != body['completed_ms']:
             raise OnDemandError('Docker 已有更新的合约核对。未采用较早回执。')
         products[product] = {key: api[key] for key in ('symbol', 'positions', 'open', 'conditional', 'history')}
+        for name in ('margin_assets', 'commission_quote', 'account_mode', 'contract_config', 'usdt_balance'):
+            if name in api:
+                products[product][name] = {k: v for k, v in api[name].items() if k in ('gap', 'as_of')}
+                if 'assets' in api[name]:
+                    products[product][name]['assets'] = sorted(api[name]['assets'])
     positions = products['USD-M']['positions']
     short = result.get('short') or {}
     if (short.get('source') == binance_portfolio.SOURCE and short.get('status') in ('PRESENT', 'ABSENT')
@@ -236,11 +249,88 @@ def import_on_demand(command, digest, body):
     elif (bots.get('channel') != 'MACOS_KEYCHAIN' or not bots.get('as_of')
           or millis(bots['as_of']) != body['trading_bots']['as_of_ms']):
         bots = {'gap': 'BOT_OBSERVATION_NOT_ADOPTED'}
+    main = result.get('main_api')
+    if not main or millis(main['completed_at']) != body['completed_ms'] or 'spot.account' not in body.get('queries', {}):
+        main = None
     return {'status': 'IMPORTED', 'version': result['version'], 'short': observation, 'products': products,
-            'trading_bots': bots}
+            'trading_bots': bots, 'main_api': main}
 
 
-def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember=None, setup=False):
+def candidate_coverage(body, tracked):
+    """A candidate cannot replace an enrolled reader with a partial current check."""
+    from btc_node import binance_spot
+    mapped = binance_portfolio.portfolio_body(body)
+    gaps = {}
+    for product in binance_portfolio.TARGETS:
+        api = binance_portfolio.product_view(mapped, product)
+        for key in ('positions', 'open', 'conditional', 'margin_assets'):
+            if key not in api or 'gap' in api[key]:
+                gaps[product + '.' + key] = api.get(key, {}).get('gap', 'NOT_RETURNED')
+        for index, window in enumerate(api['history']):
+            for key in ('orders', 'trades'):
+                if window[key].get('gap'):
+                    gaps[f'{product}.{key}.{index}'] = window[key]['gap']
+        if product == 'USD-M':
+            for key in ('usdt_balance', 'commission_quote', 'account_mode', 'contract_config'):
+                if key not in api or 'gap' in api[key]:
+                    gaps[key] = api.get(key, {}).get('gap', 'NOT_RETURNED')
+    bots = binance_portfolio.bot_wallet(mapped)
+    if bots.get('gap') or any(bots.get('assets', {}).get(k, {}).get('quantity') is None for k in tracked):
+        gaps['trading_bots'] = bots.get('gap', 'BOT_DETAIL_MISSING')
+    for name in (*binance_spot.SCOPES, 'wallets'):
+        item = body['queries']['trading_bots' if name == 'wallets' else name]
+        check = binance_spot.observation(body, item, name)
+        if check.get('gap'):
+            gaps[name] = check['gap']
+    for name in binance_portfolio.HISTORY_PATHS:
+        for item in body['queries'].get(name, ()):
+            check = binance_spot.observation(body, item, name)
+            if check.get('gap'):
+                gaps[name + '.' + item['symbol']] = check['gap']
+    if gaps:
+        raise OnDemandError('候选程序未切换，保留原程序。缺项 ' + '、'.join(f'{k} {v}' for k, v in gaps.items()))
+
+
+def check_readback(result, body, tracked):
+    """The candidate may only take over after Docker adopted each of its current reads."""
+    from btc_node import binance_spot
+    mapped = binance_portfolio.portfolio_body(body)
+    main = result.get('main_api') or {}
+    bot = result['trading_bots']
+    if (not main or bot.get('gap') or result['short']['status'] == 'UNKNOWN'
+            or any(bot.get('assets', {}).get(name, {}).get('quantity') is None for name in tracked)):
+        raise Problem('INCOMPLETE_MAIN_READ')
+    for name in (*binance_spot.SCOPES, 'wallets'):
+        scope = main['scopes'].get(name, {})
+        raw = body['queries']['trading_bots' if name == 'wallets' else name]
+        if ('count' not in scope or scope.get('gap') or millis(scope['as_of']) != raw['as_of_ms']
+                or scope['count'] != len(raw['wallets' if name == 'wallets' else 'rows'])):
+            raise Problem('INCOMPLETE_MAIN_READ')
+    expected = {(name, r['symbol'], r['end_ms'], len(r['rows']))
+                for name in binance_portfolio.HISTORY_PATHS for r in body['queries'].get(name, ())}
+    if expected != {(r['scope'], r['pair'], millis(r['until']), r['count'])
+                    for r in main['history'] if not r.get('gap')}:
+        raise Problem('INCOMPLETE_MAIN_READ')
+    for product in binance_portfolio.TARGETS:
+        api = binance_portfolio.product_view(mapped, product)
+        summary = result['products'][product]
+        for key, value in api.items():
+            if key == 'history':
+                if len(value) != len(summary[key]):
+                    raise Problem('INCOMPLETE_MAIN_READ')
+                for row, observed in zip(value, summary[key]):
+                    if any(observed[side].get('gap') or observed[side].get('count') != len(row[side]['rows'])
+                           for side in ('orders', 'trades')):
+                        raise Problem('INCOMPLETE_MAIN_READ')
+                continue
+            scope = summary.get(key, {})
+            if (scope.get('gap') or scope.get('as_of') != value['as_of']
+                    or 'rows' in value and scope.get('count') != len(value['rows'])
+                    or 'assets' in value and scope.get('assets') != sorted(value['assets'])):
+                raise Problem('INCOMPLETE_MAIN_READ')
+
+
+def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember=None, setup=False, tracked=None):
     key = fingerprint(run_id.encode()) if run_id else 'SETUP' if setup else 'ON_DEMAND'
     match = receive(proc, 900 if setup else 20).get('verify')
     if not isinstance(match, str) or not re.fullmatch('[a-f0-9]{64}', match):
@@ -255,9 +345,14 @@ def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember
     receipt = {'body': body, 'collector_sha256': source, 'binding': key}
     binance_portfolio.local_origin(receipt, collector_sha256=source, profile_sha256=profile,
                                    binding=key, earliest_ms=0)
+    if tracked is not None:
+        candidate_coverage(body, tracked)
     digest = blobs.put(encode(receipt))
     if key == 'ON_DEMAND':
-        return import_on_demand(command, digest, body)
+        result = import_on_demand(command, digest, body)
+        if tracked is not None:
+            check_readback(result, body, tracked)
+        return result
     if remember:
         remember({'digest': digest})
     result = submit(command, digest, run_id)
@@ -285,14 +380,19 @@ def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember
             'trading_bots': result.get('trading_bots'), 'gaps': gaps}
 
 
-def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), **options):
+def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), history_pairs=(), days=1,
+               **options):
     upgrade = mode in ('--setup', '--authorize-reader', '--adopt-reader')
     binary, digest = reader(prepare=upgrade or candidate)
     current = digest == fingerprint_file(SOURCE)
     # Only the owner-launched upgrade may request a Keychain dialog. A previously
     # granted ACL can be verified after an interrupted activation without UI.
     action = '--status' if mode == '--adopt-reader' else mode
-    profile = query_profile(binary, fee_pairs) if current and action in ('--collect', '--setup') else None
+    standalone = current or digest == binance_portfolio.PROFILE_READER
+    if current and action == '--collect' and not options.get('run_id') and not history_pairs:
+        history_pairs = node(command, 'trading.web_sync_status', {'portfolio_reads': True})['history_pairs']
+    profile = query_profile(binary, fee_pairs, history_pairs=history_pairs, days=days) if (
+        standalone and action in ('--collect', '--setup')) else None
     command_line = [binary, action]
     if profile:
         command_line.append(profile)
@@ -303,8 +403,9 @@ def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), **op
                 if receive(proc, 900 if action == '--authorize-reader' else 8) != {'status': 'AVAILABLE'}:
                     raise Problem('KEYCHAIN_UNAVAILABLE')
                 result = {'status': 'AVAILABLE', 'scope': 'FUTURES' if digest == binance_portfolio.FUTURES_READER
-                          else 'FUTURES_AND_BOTS', 'reader': digest, 'standalone': current,
-                          'profile_sha256': fingerprint_file(QUERIES) if current else None}
+                          else 'MAIN_ACCOUNT' if current else 'FUTURES_AND_BOTS',
+                          'reader': digest, 'standalone': standalone,
+                          'profile_sha256': query_profile(binary) if standalone else None}
             else:
                 result = handoff(proc, command, digest, blobs, profile=profile, setup=mode == '--setup', **options)
             if proc.wait(timeout=5) != 0:
@@ -320,10 +421,7 @@ def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), **op
                     # Keep using the enrolled reader until Docker verifies a fresh main-account read.
                     with (blobs.root / '.read.lock').open('a') as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX)
-                        result = run_reader(command, '--collect', blobs, candidate=True)
-                    positions = result['products']['USD-M']['positions']
-                    if positions.get('gap') or 'count' not in positions:
-                        raise Problem('INCOMPLETE_MAIN_READ')
+                        result = run_reader(command, '--collect', blobs, candidate=True, tracked=options.get('tracked', ()))
                 write_private(binary.parent / 'enabled', digest.encode())
             return result
         finally:
@@ -339,7 +437,7 @@ def bridge(config):
     return blobs
 
 
-def refresh(config, command, run_id, *, fee_pairs=()):
+def refresh(config, command, run_id, *, fee_pairs=(), history_pairs=(), days=1):
     """Called only after the service authorizes an unpinned personal phase."""
     try:
         blobs = bridge(config)
@@ -363,7 +461,8 @@ def refresh(config, command, run_id, *, fee_pairs=()):
                 return prior['status'] if valid_local_check(prior.get('status')) else 'READER_FAILED'
             try:
                 outcome = run_reader(command, '--collect', blobs, run_id=run_id, remember=remember,
-                                     fee_pairs=fee_pairs[:binance_portfolio.MAX_FEE_PAIRS])
+                                     fee_pairs=fee_pairs[:binance_portfolio.MAX_FEE_PAIRS],
+                                     history_pairs=history_pairs, days=days)
             except Problem as error:
                 if marker.exists():
                     raise
@@ -393,12 +492,12 @@ def manage(args, config, command):
             result = prepare_reader(config)
         elif args.authorize_reader or args.adopt_reader:
             mode = '--authorize-reader' if args.authorize_reader else '--adopt-reader'
-            result = run_reader(command, mode, bridge(config))
+            result = run_reader(command, mode, bridge(config), tracked=tuple(config.get('public_bstocks') or ()))
             check = wallet_coverage(result, config)
             if args.adopt_reader:
                 return json.dumps({**result, 'trading_bots_refresh': check}, ensure_ascii=False)
             missing = '、'.join(name + ' ' + reason for name, reason in check['gaps'].items())
-            status = f"密钥直查机器人钱包已核 {len(check['confirmed'])} 项。"
+            status = f"密钥直查现货、理财和合约已核，机器人钱包已核 {len(check['confirmed'])} 项。"
             if missing:
                 status += '需网页补查 ' + missing + '。'
             return f"独立只读程序已启用，主账户核验通过，Docker 账本版本 {result['version']}。" + status
@@ -425,6 +524,7 @@ def manage(args, config, command):
         message = {'CANCELLED': '已取消。',
                    'READER_ACCESS_REQUIRED': '新版尚不能在后台读取钥匙串，原程序选择保持不变。',
                    'NOT_CONFIGURED': '本机钥匙串尚未配置主账户只读密钥。',
+                   'KEYCHAIN_UNAVAILABLE': '当前只读程序未取得钥匙串访问，原配置保留。',
                    'KEYCHAIN_LOCKED': '所选程序未能在后台读取本机钥匙串。',
                    'INVALID_QUERY_PLAN': '只读查询清单未通过校验，未发起账户查询。',
                    'ACCOUNT_MISMATCH': '这把密钥所属账户与 Docker 已绑定的主账户不符。',

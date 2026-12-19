@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from . import trading_accounts, trading_decisions as decisions
-from .codec import Conflict, identity, millis, stamp
+from .codec import Conflict, identity, millis
 from .entities import Entities, key
 
 
@@ -207,8 +207,8 @@ def _choice(record):
     result = payload['result']
     choice = {key: result[key] for key in ('decision', 'amount', 'month', 'planned_date', 'defer_until', 'cover_timing') if key in result}
     if 'groups' in result.get('topup', {}):
-        from .trading_proportional import actions
-        choice['groups'] = actions(result['topup'])
+        from .trading_proportional import actions, decision_terms
+        choice['groups'] = decision_terms(actions(result['topup']))
     elif 'topup' in result:
         plan = result['topup']
         watch = plan.get('watch') or {}

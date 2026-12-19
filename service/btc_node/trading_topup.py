@@ -95,46 +95,225 @@ def entry_observation(db, observation, terms, entry, known_at, at, *, execution_
     return proof if require_met else {**proof, 'entry_met': meets_entry}
 
 
+def payment_match(event, key, item):
+    """Only a direct client order reference or a confirmed operations record can allocate a debit."""
+    direct = event.get('recommendation')
+    client = event.get('client_ref')
+    tags = {fingerprint(key.encode())}
+    if item.get('client_tags'):
+        tag = item['client_tags'].get(event.get('asset'))
+        if tag:
+            tags.add(fingerprint(tag.encode()))
+    if direct:
+        return direct == key and (not client or client in tags or event.get('confirmed_operation') is True)
+    return client is not None and client in tags
+
+
 def settlement_refs(funds, issued, prior, additions=None):
     assignments = {key: list(refs) for key, refs in prior.items()}
     for key, refs in (additions or {}).items():
-        if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+        if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs) or len(refs) != len(set(refs)):
             raise ValueError('name actual account receipt IDs assigned to an issued tranche')
         if not set(assignments.get(key, ())).issubset(refs):
             raise Conflict('retain the cash receipts already reconciled to this tranche')
         assignments[key] = list(refs)
     for reference, event in funds.get('cash_events', {}).items():
-        key = event.get('recommendation')
-        if key in issued and event['kind'] == 'SPEND' and reference not in assignments.get(key, ()):
-            assignments.setdefault(key, []).append(reference)
+        if event['kind'] != 'SPEND' or not event.get('active', True):
+            continue
+        matches = [key for key, item in issued.items() if payment_match(event, key, item)]
+        if len(matches) == 1:
+            refs = assignments.setdefault(matches[0], [])
+            if reference not in refs:
+                refs.append(reference)
     return assignments
 
 
-def settled_amounts(funds, issued, assignments, *, cap_at_advice=False):
-    paid = {}
-    matched = set()
-    for key, item in issued.items():
-        unit, amount = item['currency'], Decimal(item['amount'])
-        if unit not in STABLECOINS:
-            raise Conflict('issued basket must settle in the shared stablecoins')
-        settled = Decimal(0)
-        for reference in assignments.get(key, ()):
-            event = funds.get('cash_events', {}).get(reference)
-            if (reference in matched or not event or event['kind'] != 'SPEND' or event['currency'] not in STABLECOINS
-                    or event.get('recommendation') != key or not event.get('active', True)
-                    or event['asset'] not in item.get('weights', {}) or not item.get('issued_at')
-                    or millis(event['settles_at']) < millis(item['issued_at'])):
-                raise Conflict('bind a distinct completed stablecoin debit for this issued basket')
-            matched.add(reference)
-            as_of = funds.get('eligible_as_of', {}).get(event['currency'])
-            if as_of and millis(as_of) >= millis(event['settles_at']):
-                settled += Decimal(event['quantity'])
-        if settled > amount and not cap_at_advice:
-            raise Conflict('the attributed debits exceed this recommendation')
-        paid[key] = min(amount, settled)
+def _checked_debits(funds, issued, assignments, *, blocked=(), strict=()):
+    """Isolate conflicting old references. Only explicitly linked, reflected debits settle an advice."""
     if set(assignments) - issued.keys():
         raise Conflict('retain the issued recommendation for each attributed cash receipt')
-    return paid
+    claims = {}
+    for key, references in assignments.items():
+        for ref in references:
+            claims.setdefault(ref, []).append(key)
+    paid, disputed = {}, {}
+    for key, item in issued.items():
+        unit = item.get('funding_unit', item['currency'])
+        if unit not in STABLECOINS:
+            raise Conflict('issued basket must settle in the shared stablecoins')
+        paid[key], disputed[key] = {}, {}
+        for ref in assignments.get(key, ()):
+            event = funds.get('cash_events', {}).get(ref)
+            if (ref in blocked or len(claims[ref]) != 1 or not event or event.get('reconcile_gap')
+                    or event['kind'] != 'SPEND' or event['currency'] != unit or not payment_match(event, key, item)
+                    or not event.get('active', True) or event['asset'] not in item.get('weights', {})
+                    or not item.get('issued_at') or millis(event['settles_at']) < millis(item['issued_at'])
+                    or Decimal(event['quantity']) <= 0):
+                if (key, ref) in strict:
+                    raise Conflict('bind a distinct completed stablecoin debit for this issued basket')
+                disputed[key][ref] = event.get('disputed_amount', event['quantity']) if event else None
+                continue
+            as_of = funds.get('cash_sources', {}).get(unit, {}).get('spot_as_of')
+            if not as_of and 'spot_settlement' not in funds:
+                as_of = funds.get('eligible_as_of', {}).get(unit)
+            if as_of and millis(as_of) >= millis(event['settles_at']):
+                paid[key][ref] = event['quantity']
+            else:
+                disputed[key][ref] = event['quantity']
+    return paid, disputed
+
+
+def settled_amounts(funds, issued, assignments, *, cap_at_advice=False):
+    """Legacy fixed-budget contracts reject any invalid assignment."""
+    strict = {(key, ref) for key, refs in assignments.items() for ref in refs}
+    paid, _ = _checked_debits(funds, issued, assignments, strict=strict)
+    result = {}
+    for key, item in issued.items():
+        amount = Decimal(item['amount'])
+        settled = sum(map(Decimal, paid[key].values()), Decimal(0))
+        if settled > amount and not cap_at_advice:
+            raise Conflict('the attributed debits exceed this recommendation')
+        result[key] = min(amount, settled)
+    return result
+
+
+def _orders(funds, key, item, seen):
+    """A tag identifies the order. Only a matching total of actual locks proves a cash deduction."""
+    unit = item.get('funding_unit', item['currency'])
+    account = funds.get('spot_settlement', {})
+    source = funds.get('cash_sources', {}).get(unit, {})
+    opened = account.get('open', {})
+    pending = reflected = uncertain = total = Decimal(0)
+    if ('rows' not in opened or opened.get('gap') or not source.get('spot_as_of')
+            or source.get('spot_locked') is None or not account.get('wallets_as_of') or not item.get('issued_at')):
+        return 'PENDING_CURRENT_CHECK', pending, reflected, uncertain
+    start = millis(item['issued_at'])
+    end = millis(item.get('reserve_until') or opened['as_of'])
+    for order in opened['rows'].values():
+        if order['side'] != 'BUY' or not order['symbol'].endswith(unit):
+            continue
+        if order.get('open_quote') is None:
+            return 'UNPRICED_ORDER', pending, Decimal(0), uncertain
+        left = Decimal(order['open_quote'])
+        total += left
+        asset = order['symbol'][:-len(unit)]
+        if asset not in item['weights'] or millis(order['time']) < start:
+            continue
+        client = order.get('client_ref')
+        if not payment_match({**order, 'asset': asset}, key, item) or client in seen and seen[client] != key:
+            if millis(order['time']) <= end and not seen.get(client):
+                uncertain += left
+            continue
+        pending += left
+        if millis(order['updated']) <= millis(source['spot_as_of']) and order['type'] in ('LIMIT', 'LIMIT_MAKER'):
+            reflected += left
+    locked = account.get('locked', {}).get(unit)
+    if locked is None or total != Decimal(source['spot_locked']) or total != Decimal(locked):
+        return 'FREEZE_OR_TRANSFER_PENDING', pending, Decimal(0), uncertain
+    return None, pending, reflected, uncertain
+
+
+def _release_check(funds, key, item, at, seen, disputed):
+    """Reconcile unused amounts against an overlapping post-expiry account observation."""
+    unit = item.get('funding_unit', item['currency'])
+    account = funds.get('spot_settlement', {})
+    source = funds.get('cash_sources', {}).get(unit, {})
+    gap, pending, reflected, unassigned = _orders(funds, key, item, seen)
+    expiry, issued = item.get('reserve_until'), item.get('issued_at')
+    if not issued or not expiry:
+        return 'NO_EXPLICIT_EXPIRY', pending, reflected, None
+    if not item.get('spot_pairs') or set(item['spot_pairs']) != set(item['weights']):
+        return 'PRODUCT_HISTORY_REQUIRED', pending, reflected, None
+    pairs = set(item['spot_pairs'].values())
+    if any(p != a + unit for a, p in item['spot_pairs'].items()):
+        return 'FUNDING_ROUTE_NOT_RECONCILED', pending, reflected, None
+    if gap:
+        return gap, pending, reflected, None
+    start, end = millis(issued), millis(expiry)
+    latest = min(millis(t) for t in (source['spot_as_of'], account['open']['as_of'], account['wallets_as_of'], at))
+    if latest < end:
+        return 'PRE_ADVICE_BALANCE' if latest < start else 'LIVE', pending, reflected, None
+    if account.get('in_transit', {}).get(unit) != '0':
+        return 'FREEZE_OR_TRANSFER_PENDING', pending, reflected, None
+    for pair in pairs:
+        coverage = account.get('coverage', {}).get(pair, {})
+        if any(not any(millis(a) <= start and millis(b) >= latest for a, b in coverage.get(name, []))
+               for name in ('spot.orders', 'spot.trades')):
+            return 'HISTORY_GAP', pending, reflected, None
+        if any(r.get('gap') and r['pair'] == pair and millis(r['until']) >= start
+               for r in account.get('observed', ())):
+            return 'HISTORY_GAP', pending, reflected, None
+    if any(ref.split('/')[0] in pairs and millis(t) >= start for ref, t in account.get('unresolved', {}).items()):
+        return 'ORDER_FILL_DIFFERENCE', pending, reflected, None
+    for ref, event in funds.get('cash_events', {}).items():
+        if (event['kind'] != 'SPEND' or not event.get('active', True) or event['currency'] != unit
+                or event['asset'] not in item['weights'] or millis(event['settles_at']) < start):
+            continue
+        if millis(event['settles_at']) > millis(source['spot_as_of']):
+            return 'BALANCE_BEFORE_FILL', pending, reflected, None
+        if (millis(event['settles_at']) <= end and not payment_match(event, key, item)
+                and not event.get('recommendation') and not seen.get(event.get('client_ref'))):
+            disputed[ref] = event.get('disputed_amount', event['quantity'])
+    if any(x is None for x in disputed.values()):
+        return 'RECEIPT_MISSING', pending, reflected, None
+    uncertain = unassigned + sum(map(Decimal, disputed.values()), Decimal(0))
+    return 'DISPUTED' if uncertain else 'RECONCILED', pending, reflected, uncertain
+
+
+def reservations(funds, prior, at, additions=None):
+    """One source for preview, reuse, scheduled decisions and combined adoption."""
+    issued = {k: dict(v) for k, v in prior.get('issued', {}).items()}
+    previous_refs = prior.get('settlements', {})
+    assignments = settlement_refs(funds, issued, previous_refs, additions)
+    strict = {(k, ref) for k, refs in (additions or {}).items() for ref in refs
+              if ref not in previous_refs.get(k, ())}
+    blocked = set(funds.get('monthly_refs', ())) | set(funds.get('disputed_refs', ()))
+    paid, conflicts = _checked_debits(funds, issued, assignments, blocked=blocked, strict=strict)
+    tags = {fingerprint(k.encode()): k for k in funds.get('monthly_keys', ())}
+    for key, item in issued.items():
+        for tag in (key, *item.get('client_tags', {}).values()):
+            tag_id = fingerprint(tag.encode())
+            if tags.setdefault(tag_id, key) != key or key in funds.get('monthly_keys', ()):
+                tags[tag_id] = None
+    by_unit = {}
+    for key, item in issued.items():
+        previous = item.get('reconciliation') or {}
+        amount = Decimal(item['amount'])
+        disputed = conflicts[key]
+        confirmed = paid[key]
+        old = previous.get('settled_refs', {})
+        # A subsequent partial snapshot cannot undo a previously proven debit.
+        for ref, value in old.items():
+            if ref not in funds.get('cash_events', {}) and ref not in blocked:
+                confirmed[ref] = value
+                disputed.pop(ref, None)
+        settled = min(amount, sum(map(Decimal, confirmed.values()), Decimal(0)))
+        if not old and not disputed:
+            settled = max(settled, Decimal(previous.get('settled', '0')))
+        gap, orders, reflected, uncertain = _release_check(funds, key, item, at, tags, disputed)
+        remaining = max(Decimal(0), amount - settled)
+        released = min(remaining, Decimal(previous.get('released', '0')))
+        if uncertain is not None:
+            released = max(Decimal(0), remaining - orders - uncertain)
+        elif orders:
+            released = min(released, max(Decimal(0), remaining - orders))
+        outstanding = remaining - released
+        reflected = min(outstanding, reflected)
+        debit = outstanding - reflected
+        unit = item.get('funding_unit', item['currency'])
+        by_unit[unit] = by_unit.get(unit, Decimal(0)) + debit
+        row = {'status': gap, 'settled_refs': confirmed, 'disputed_refs': disputed,
+               **{k: decisions._amount_text(v) for k, v in
+               (('settled', settled), ('released', released), ('open', orders), ('reflected', reflected),
+                ('outstanding', outstanding), ('deduct', debit))}}
+        if uncertain is not None:
+            row['unassigned'] = decisions._amount_text(min(uncertain, outstanding))
+        if previous and (Decimal(previous['released']) > released or Decimal(previous['settled']) > settled):
+            row['review'] = 'LATE_EXECUTION_OR_ORDER'
+        if not previous or any(previous.get(k) != v for k, v in row.items()):
+            row.update(assessed_at=at, evidence=funds.get('ledger'))
+            item['reconciliation'] = row
+    return issued, assignments, by_unit
 
 
 def reserve_balances(funds, limit, issued, assignments):
@@ -171,7 +350,7 @@ def cash_forecast(funds, outstanding, amount, at):
 def held_group_change(group, estimates, horizon, fx, days=None, scenario='adverse'):
     """Forward price exposure is independent of historical acquisition costs."""
     from .trading_accounts import COMMON_EXPOSURES
-    total, covered, gaps, proxies = Decimal(0), [], [], {}
+    total, covered, gaps, proxies, changes = Decimal(0), [], [], {}, {}
     def terminal(asset):
         estimate = estimates.get(asset, {})
         unit = estimate.get('currency')
@@ -196,11 +375,13 @@ def held_group_change(group, estimates, horizon, fx, days=None, scenario='advers
         if quantity is None or mark is None or value is None:
             gaps.append(asset)
             continue
-        total += Decimal(quantity) * (value - Decimal(mark))
+        change = Decimal(quantity) * (value - Decimal(mark))
+        changes[asset] = decisions._amount_text(change)
+        total += change
         covered.append(asset)
     return {'known_change_usd': decisions._amount_text(total) if covered or not gaps else None,
             'change_usd': decisions._amount_text(total) if not gaps else None,
-            'covered_assets': covered, 'gaps': gaps, 'index_proxies': proxies,
+            'covered_assets': covered, 'change_by_asset_usd': changes, 'gaps': gaps, 'index_proxies': proxies,
             'basis': 'CURRENT_QUANTITY_AND_MARK', 'scenario': scenario, 'horizon': horizon,
             'liquidation_cost_included': False}
 
@@ -288,9 +469,11 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
     for asset, weight in basket['weights'].items():
         value = next((v for v in terms.values() if (v.get('holding_estimate') or {}).get('asset') == asset),
                      next((v for v in terms.values() if asset in v.get('assets', ())), {}))
-        estimate = value.get('holding_estimate') or {}
         position = positions.get(asset, {})
         leg = (price_legs or (comparison or {}).get('legs', {})).get(asset, {})
+        if recovery and leg.get('valuation') in terms:
+            value = terms[leg['valuation']]
+        estimate = value.get('holding_estimate') or {}
         measured = estimate.get('asset') == asset
         bound = value.get('holding_bounds') or {}
         if bound.get('asset') != asset or trading_entry.expired_value(bound, at):
@@ -340,8 +523,16 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             leg_values[asset]['ranges'] = estimate.get('ranges', {})
             leg_values[asset]['checkpoint'] = estimate.get('checkpoint')
             leg_values[asset]['state'] = (value.get('holding_case') or {}).get('state')
-            if estimate.get('discount_ceiling'):
-                leg_values[asset]['discount_ceiling'] = estimate['discount_ceiling']
+            for key in ('discount_ceiling', 'ideal_price', 'base_method', 'risk_method'):
+                if estimate.get(key):
+                    leg_values[asset][key] = estimate[key]
+            if fill:
+                leg_values[asset]['worst_entry'] = decisions._amount_text(Decimal(fill['worst_ask']) * offer_to_value)
+                leg_values[asset]['net_quantity'] = decisions._amount_text(Decimal(fill['quantity']) * received)
+            limit = funds.get('hard_limits', {}).get(asset)
+            if limit:
+                rate, _ = trading_entry.valuation_conversion(funds, limit['currency'], unit, at)
+                leg_values[asset]['user_limit'] = decisions._amount_text(Decimal(limit['max']) * rate)
         if estimate.get('linear_driver'):
             leg_values[asset]['linear_driver'] = estimate['linear_driver']
         if recovery:
@@ -358,7 +549,7 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
                 gaps[asset] = '该产品的持有依据仍待核实'
             else:
                 terminal = (leg.get('valuation_fx') or {}).get('risk_value') or (leg.get('risk_case') or {}).get('value')
-                if terminal is None and recovery and state == 'OPEN_RISK':
+                if recovery and state == 'OPEN_RISK':
                     terminal = estimate.get('risk_value')
                     if terminal is None:
                         missing_risk.append(asset)

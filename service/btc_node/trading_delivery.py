@@ -232,14 +232,14 @@ def _edition_correction(db, base, portfolio, market):
                             'reason': '上份实收所绑定的账户已有更新组件与旧总量冲突，但仍按旧 '
                                       + '、'.join(sorted(invalid)) + ' 数量计算持仓及风险。须撤回受影响的数量和情景金额，'
                                       '按当前已核总量及成交重新比较持有、减持与保护；未对齐部分明确待核，不能把旧数继续当当前持仓。'}
-            if account_ref and old_pool.get('observation_basis') != 'SINGLE_COHORT_COMPONENTS':
+            if account_ref and old_pool.get('observation_basis') != 'AVAILABLE_WALLETS_V2':
                 original = trading_accounts.snapshot(db, account_ref)
                 corrected = trading_accounts.planning_funds(original, {}).get('pool', {})
                 before, after = old_pool.get('eligible'), corrected.get('eligible')
                 if before is not None and after is not None and Decimal(before) > Decimal(after):
                     return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
                             'accounting_correction': True,
-                            'reason': '此前资金口径混用了不同时点的余额，不能继续作为可调配下限。按该报告原账户快照重算，'
+                            'reason': '此前可调配金额包含可赎额度待核的份额或过时余额。按原账户快照重算，'
                                       '同一观察批次可确认的 USDC+USDT 为 ' + after + '，原列 ' + before +
                                       '。须撤回原下限，按当前已核资金重新说明预留和追加；历史完整余额仅作对照。'}
             review = now['result'].get('size_review') or {}
@@ -452,8 +452,8 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         result = member['payload']['result']
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
         if 'groups' in result.get('topup', {}):
-            from .trading_proportional import actions
-            changed = changed or prior.get('groups') != actions(result['topup'])
+            from .trading_proportional import actions, decision_terms
+            changed = changed or decision_terms(prior.get('groups')) != decision_terms(actions(result['topup']))
         date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
         retired_premise = trading_decisions.account_premise(before, measured=subject in base.get('account_assessed_members', ()))
         prior_ref = previously_shown.get(ref['object_id'])
@@ -676,6 +676,12 @@ def _futures_observation(policy, *, brief=False):
                                  for k in ('open', 'conditional')):
                     return text + 'BTCUSDT 普通委托和条件委托均为 0。'
                 text += _pending_contracts(api)
+                pending = check.get('pending_short') or {}
+                if pending.get('gap'):
+                    text += '未结数量或关联委托待核。'
+                elif pending and any(api[k].get('target_count') for k in ('open', 'conditional')):
+                    text += (f"若相应委托成交，空单可能为 {pending['minimum_short_btc']}–"
+                             f"{pending['maximum_short_btc']} BTC，另可回补最多 {pending['coverable_btc']} BTC。")
             else:
                 text += '同期委托待核。'
             return text
@@ -794,6 +800,13 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
                     zone = result.get('value_zone', {})
                     action += {'NOW': '，现价先回补部分', 'ON_SIGNAL': '，首次回补等下述信号',
                                'AT_ZONE': f"，首次回补看 {zone.get('lower')}–{zone.get('upper')} USDT"}[result['cover_timing']]
+            sensitivity = unit.get('protection', {}).get('btc_sensitivity') or {}
+            if choice == 'INCREASE' and (not sensitivity or sensitivity.get('opening_limit', {}).get('gaps')):
+                action += '，仅作方向判断，敞口或保证金与费用条件核清后再定量'
+            if choice == 'REDUCE' and sensitivity.get('partial_cover_btc'):
+                action += f"（以首次回补 {sensitivity['partial_cover_btc']} BTC 作比较）"
+            if choice == 'EXIT' and sensitivity and not sensitivity.get('exit_depth_covers_short'):
+                action += '，已有委托或卖一深度限制一次性回补'
             limits = unit.get('readback_limits')
             if refreshed or limits is not None:
                 end = trading_hedge.advice_deadline(result).astimezone(DAY)

@@ -394,6 +394,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         if 'groups' in choice.get('topup', {}):
             member.update({key: choice['topup'][key] for key in ('groups', 'cash', 'combined', 'retained', 'retention_reason')})
+            member.update(_fields(choice['topup'], ('decision_version', 'recommended_total', 'outstanding')))
             # Older decisions stored the observation time only in their pinned account basis.
             cash = member['cash']
             if 'eligible_as_of' not in cash and cash.get('eligible') is not None:

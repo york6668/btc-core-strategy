@@ -118,7 +118,7 @@ def collect(binary, project):
 
 
 def capture(config, run, bridge, products=None, *, futures_check=None, local_check=None,
-            preview=False, overview_check=None):
+            preview=False, overview_check=None, spot_ref=None):
     if futures_check is not None and (not isinstance(futures_check, str) or futures_check not in WEB_GAPS):
         raise ValueError('futures_check accepts a browser read problem only, never an account value')
     if overview_check is not None and (not isinstance(overview_check, str) or overview_check not in OVERVIEW_GAPS):
@@ -138,7 +138,8 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
             if receipt['run'] != run['run_id'] or receipt['release'] != run['commit']:
                 raise ValueError('spot preview belongs to a different run or release')
         else:
-            scopes = collect(config['binance_account']['codex_cli'], config['project_dir'])
+            scopes = ({'main_spot': spot_ref} if spot_ref else
+                      collect(config['binance_account']['codex_cli'], config['project_dir']))
             receipt = {'run': run['run_id'], 'release': run['commit'], 'scopes': scopes}
         if local_check is not None:
             receipt['local_check'] = local_check

@@ -1640,7 +1640,10 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
             if unit != target_unit:
                 raise ValueError('finish the valuation conversion in the quoted token unit')
             estimate = dict(estimate)
-            cases = ['base', 'adverse'] + (['delayed'] if 'delayed' in share_terms else [])
+            cases = ['base', 'adverse'] + [k for k in ('delayed', 'risk_value') if k in share_terms]
+            for k in ('base_method', 'base_basis', 'risk_method', 'risk_basis', 'delay_basis'):
+                if k in share_terms:
+                    estimate[k] = share_terms[k]
             for k in cases:
                 value = _decimal(share_terms.get(k), 'terminal per listed share') * factor
                 if k in estimate and _decimal(estimate[k], 'terminal per token') != value:
@@ -1662,10 +1665,22 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
                                     'premise': _text(estimate.get('premise'), 'observed drivers and valuation assumptions')}
         if estimate.get('ranges'):
             item['holding_estimate']['ranges'] = estimate['ranges']
+            for k in ('base_method', 'base_basis', 'risk_method'):
+                if k in estimate:
+                    item['holding_estimate'][k] = estimate[k]
+        if estimate.get('base_basis') and not estimate.get('ranges', {}).get('base'):
+            item['holding_estimate'].update(base_method='SUPPORTED_CENTRAL',
+                base_basis=_text(estimate['base_basis'], 'economic drivers of the central estimate'))
         if estimate.get('checkpoint'):
             item['holding_estimate']['checkpoint'] = utc(estimate['checkpoint']).isoformat()
         if estimate.get('valid_until'):
             item['holding_estimate']['valid_until'] = utc(estimate['valid_until']).isoformat()
+        if estimate.get('ideal_price') is not None:
+            ideal = _decimal(estimate['ideal_price'], 'non-binding research entry target')
+            if not 0 < ideal < base or not estimate.get('valid_until') or estimate.get('discount_ceiling') is not None:
+                raise ValueError('use one expiring research target below supported value, keeping legacy ceilings separate')
+            item['holding_estimate'].update(ideal_price=_amount_text(ideal), ideal_basis=_text(
+                estimate.get('ideal_basis'), 'evidence for the preferred price, distinct from a user limit'))
         if estimate.get('discount_ceiling') is not None:
             ceiling = _decimal(estimate['discount_ceiling'], 'entry price compensating for valuation uncertainty')
             if not 0 < ceiling < base or not estimate.get('valid_until'):
@@ -1674,7 +1689,10 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
                 estimate.get('discount_basis'), 'why the discount covers the remaining uncertainty'))
         if estimate.get('risk_value') is not None:
             residual = _decimal(estimate['risk_value'], 'remaining value conditional on the open risk')
-            if item['holding_case']['state'] != 'OPEN_RISK' or not adverse <= residual <= base:
+            residual_range = estimate.get('ranges', {}).get('risk_value', {})
+            if (item['holding_case']['state'] != 'OPEN_RISK' or not adverse <= residual <= base
+                    or not adverse <= Decimal(residual_range.get('low', residual)) <= residual
+                    or not residual <= Decimal(residual_range.get('high', residual)) <= base):
                 raise ValueError('price an open risk explicitly inside the adverse-to-base range')
             item['holding_estimate'].update(risk_value=_amount_text(residual), risk_basis=_text(
                 estimate.get('risk_basis'), 'economic basis for residual value, distinct from stress'))
@@ -2173,7 +2191,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             raise ValueError('use a cycle observation applicable to BTC')
         horizon = _text(unit['horizon'], 'how long or under what market conditions the observed spot exposure needs protection')
         trigger = _text(unit['reassess_when'], 'next observation that calls for reassessing protection')
-        measured = judgement['unit_assessment'] = {'basis': basis, 'research_price': _amount_text(price),
+        measured = judgement['unit_assessment'] = {'decision_version': 2, 'basis': basis, 'research_price': _amount_text(price),
                                         'horizon': horizon,
                                         'cycle_basis': cycle, 'reassess_when': trigger,
                                         'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
@@ -2200,15 +2218,20 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         if _time(until, 'end of the original hedge comparison') <= millis(at):
             raise ValueError('compare future hedge outcomes over a prospective window')
         measured['protection']['until'] = until
+        partial_cover = unit['protection'].get('partial_cover_btc')
+        if partial_cover is not None and (not observed or absent or 'BTC' not in judgement['hedged_assets']):
+            raise Conflict('size the partial comparison against directly observed BTC exposure and short only')
         if 'decision_quote' in measured:
             measured['readback_limits'] = trading_hedge.scenario_limits(measured.get('scenarios', []))
             trading_hedge.hedge_effects(measured.get('scenarios', []), measured['decision_quote'])
             if observed and 'BTC' in judgement['hedged_assets']:
                 measured['protection'].update(trading_hedge.btc_sensitivity(
-                    view.get('futures_refresh'), measured['decision_quote'], measured.get('scenarios', [])))
+                    view.get('futures_refresh'), measured['decision_quote'], measured.get('scenarios', []), partial_cover))
             if any(s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])
                    for s in measured.get('scenarios', [])):
                 raise Conflict('price the rebound above the current ask')
+        if observed and 'BTC' in judgement['hedged_assets']:
+            trading_hedge.validate_direction(choice, view.get('futures_refresh'), measured, partial_cover)
         if can_cover:
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         judgement['reason'] = _text(result.get('reason'), 'why this hedge direction fits now and what would change it')

@@ -517,6 +517,8 @@ def _questions(record):
         if end and (entry_end := hedge_entry_end(result, end)) < end:
             base['entry_until_ms'] = entry_end
         yield {**base, 'kind': 'HEDGE', 'position_status': policy.get('position_status'),
+               'method_version': unit.get('decision_version', 1),
+               'alternative': unit.get('protection', {}).get('alternative'),
                'branches': {name: b['decision'] for name, b in result.get('conditional_actions', {}).items()},
                'cover_timing': result.get('cover_timing'), 'quote_gap': bool(unit.get('quote_gap')),
                'timing': 'PROTECTION' if horizon else 'REVIEW_PROXY',
@@ -530,14 +532,20 @@ def _questions(record):
             recovery = group.get('recovery') or {}
             ids = recovery.get('condition_ids') or ()
             pct = (group.get('planned_pct') if group.get('decision') == 'BUY' else
-                   recovery.get('conditional', {}).get('pct') or recovery.get('comparison', {}).get('alternative_pct')
+                   recovery.get('comparison', {}).get('alternative_pct') or recovery.get('conditional', {}).get('pct')
                    or group.get('planned_pct'))
             cases = group.get('cases') or []
             case = next((c for c in cases if c['pct'] == pct), None) if pct else (cases[0] if cases else None)
             complete = case and case.get('leg_values', {}).keys() == group['weights'].keys()
+            stage = ('ADDITIONAL' if group.get('increment_review') else 'FIRST' if group.get('decision') == 'BUY'
+                     else 'CONDITIONAL' if recovery.get('conditional') else 'NO_ENTRY')
             yield {**base, 'kind': 'TOPUP', 'basket': basket, 'decision': group.get('decision'),
+                   'method_version': result['topup'].get('decision_version', 1), 'stage': stage,
+                   'currency': group.get('currency'), 'condition_amount': (recovery.get('conditional') or {}).get('amount'),
+                   'research_budget': (group.get('research_only') or {}).get('comparison_budget'),
                    'condition_id': ids[0] if ids else None, 'pct': case and case['pct'],
-                   'amount': group.get('amount'), 'alternative': case and case['amount'],
+                   'amount': group.get('amount'), 'alternative': (recovery.get('comparison') or {}).get(
+                       'alternative_amount', case and case['amount']),
                    'assessment': recovery.get('assessment', recovery.get('stance')),
                    'due_ms': topup_end(record, case) if complete else None}
 
@@ -646,7 +654,10 @@ def _status(item, view, known):
     item['observed'] = {k: view[k] for k in (
         'start_at', 'end_at', 'currency', 'price_basis', 'entry', 'exit_price', 'net_per_btc', 'hold_minus_cover',
         'with_short_per_btc', 'selected_minus', 'waiting_missed_gain', 'waiting_avoided_loss', 'later_minus_now',
-        'observed_drawdown_pct', 'hypothetical_excess') if k in view}
+        'observed_drawdown_pct', 'hypothetical_excess', 'comparison_gap', 'valuation_errors', 'original_budget',
+        'selected_minus_alternative', 'later_status') if k in view}
+    if view.get('later_status') == 'HYPOTHETICAL_UNVERIFIED_TRIGGER':
+        item['observed'].pop('later_minus_now', None)
     if item['kind'] == 'SPOT':
         item['observed']['start_delay_ms'] = millis(view['start_at']) - item['eligible_ms']
         item['observed'].update({k: view[k] for k in (
@@ -658,6 +669,13 @@ def _status(item, view, known):
                                 sample_times={a: {k: leg[k].get('at') or leg[k]['session_date'] for k in ('entry', 'exit')}
                                               for a, leg in view['price_paths'].items()})
         return 'PRICE_PROXY'
+    if item['kind'] == 'TOPUP':
+        if view.get('condition_id') != item.get('condition_id'):
+            return 'OTHER_CONDITION'
+        if millis(view['start_at']) != item['eligible_ms']:
+            return 'PARTIAL_WINDOW'
+        if view.get('price_basis') != 'OFFER':
+            return 'PRICE_PROXY'
     if item['kind'] == 'SPOT':
         if view.get('reduce_minus_hold_per_unit') is None:
             return 'INCOMPLETE_COSTS'
@@ -670,6 +688,8 @@ def _status(item, view, known):
         if (view.get('net_per_btc') is None
                 or (item['position_status'] != 'ABSENT' and view.get('hold_minus_cover') is None)):
             return 'INCOMPLETE_COSTS'
+        if view.get('price_basis') == 'PUBLIC_TRADE_PROXY':
+            return 'PRICE_PROXY'
     return 'MEASURED'
 
 
@@ -724,7 +744,8 @@ def _group_revisions(items, identities, limit):
             revision = {k: item[k] for k in ('target', 'report_id', 'condition_id', 'shown_at', 'basket', 'date',
                         'eligible_ms', 'due_ms', 'entry_until_ms', 'status', 'decision', 'amount',
                         'alternative', 'pct', 'position_status', 'branches', 'assessment', 'timing', 'overlaps',
-                        'asset', 'held_quantity', 'reduction', 'currency', 'gap',
+                        'asset', 'held_quantity', 'reduction', 'currency', 'gap', 'method_version', 'stage',
+                        'condition_amount', 'research_budget',
                         'cover_timing', 'native_completed_at', 'last_unconfirmed_at', 'full_readback_at') if k in item}
             if tranche:
                 revision['tranche_id'] = tranche
@@ -733,6 +754,126 @@ def _group_revisions(items, identities, limit):
     for group in selected:
         group['revisions'].sort(key=lambda r: (r['eligible_ms'], r['shown_at'], r['target']['version']))
     return {k: dict(v) for k, v in counts.items()}, selected
+
+
+def _distribution(values):
+    ranked = sorted(values)
+    size = len(values)
+    median = (ranked[(size - 1) // 2] + ranked[size // 2]) / 2
+    return {'n': size, 'min': dec._amount_text(ranked[0]), 'median': dec._amount_text(median),
+            'max': dec._amount_text(ranked[-1]), 'sum': dec._amount_text(sum(values))}
+
+
+def _indicator_metrics(summary, item, view):
+    """Execution is not inferred from a public print or an assumed cost."""
+    if item['kind'] == 'HEDGE':
+        spot = view.get('spot_comparison') or {}
+        candidates = {'gross_per_btc': view.get('gross_per_btc'),
+                      'spot_change': spot.get('spot_change'), 'net_per_btc': view.get('net_per_btc'),
+                      'hold_minus_cover': view.get('hold_minus_cover')}
+        if spot.get('spot_with_hedge') is not None and spot.get('spot_change') is not None:
+            plain, protected = Decimal(spot['spot_change']), Decimal(spot['spot_with_hedge'])
+            basis = spot['hedge_basis']
+            candidates[basis + '/combined'] = protected
+            candidates[basis + '/loss_reduction'] = min(Decimal(0), protected) - min(Decimal(0), plain)
+            candidates[basis + '/effect'] = protected - plain
+    else:
+        candidates = {k: view.get(k) for k in ('selected_minus_alternative', 'waiting_missed_gain',
+                                              'waiting_avoided_loss')}
+    for field, value in candidates.items():
+        if value is not None:
+            summary['proxy_metrics'][field].append(Decimal(value))
+
+
+def _coverage(items, identities, results, known):
+    """First eligible edition by receipt order. Never replace an unmeasured window with a winner."""
+    totals, occupied, opportunities = {}, {}, set()
+    for item in items:
+        kind = item['kind']
+        if kind not in ('HEDGE', 'TOPUP'):
+            continue
+        key, status = _key(item), item['status']
+        name = item.get('basket') or item['subject']
+        stage = item.get('stage') or item.get('position_status') or 'UNKNOWN'
+        unit = 'USDT/BTC' if kind == 'HEDGE' else item.get('currency')
+        group = (kind, name, stage, item['method_version'], unit)
+        summary = totals.setdefault(group, {'kind': kind, 'subject': name, 'stage': stage,
+                                           'method_version': item['method_version'], 'unit': unit,
+                                           'observations': 0, 'due': 0, 'complete': 0,
+                                           'excluded': Counter(), 'metrics': defaultdict(list),
+                                           'proxy_metrics': defaultdict(list), 'separate_reviews': Counter()})
+        summary['observations'] += 1
+        for field in ('condition_amount', 'research_budget'):
+            if item.get(field) is not None:
+                summary['separate_reviews'][field] += 1
+        excluded = summary['excluded']
+        if not item.get('due_ms') or item['due_ms'] > known or status in ('NO_ACTIONABLE_WINDOW', 'NO_FIXED_WINDOW'):
+            excluded[status] += 1
+            continue
+        summary['due'] += 1
+        identity = identities[key][0]
+        if not identity:
+            excluded['NO_ORIGINAL_OPPORTUNITY'] += 1
+            continue
+        fingerprint = (kind, encode(identity))
+        if fingerprint in opportunities:
+            excluded['SAME_OPPORTUNITY'] += 1
+            continue
+        opportunities.add(fingerprint)
+        series = kind, name
+        if occupied.get(series, 0) > item['eligible_ms']:
+            excluded['OVERLAPPING_HORIZON'] += 1
+            continue
+        occupied[series] = item['due_ms']
+        view = results.get(key) or {}
+        if status in ('PRICE_PROXY', 'INCOMPLETE_COSTS') and view:
+            _indicator_metrics(summary, item, view)
+        if status != 'MEASURED':
+            excluded[status] += 1
+            continue
+        if kind == 'TOPUP' and (stage == 'CONDITIONAL' or view.get('later_status') == 'HYPOTHETICAL_UNVERIFIED_TRIGGER'
+                                and view.get('selected_minus_alternative') is None):
+            excluded['CONDITIONAL_ONLY'] += 1
+            continue
+        if kind == 'HEDGE':
+            if view.get('price_basis') == 'PUBLIC_TRADE_PROXY' or item.get('trigger') == 'NOT_VERIFIED':
+                excluded['HEDGE_TRADE_PROXY_OR_TRIGGER'] += 1
+                continue
+            delta = None
+            if stage == 'ABSENT':
+                net = Decimal(view['net_per_btc'])
+                delta = net if item['decision'] == 'INCREASE' else -net
+            elif stage == 'PRESENT' and {item['decision'], item.get('alternative')} == {'KEEP', 'EXIT'}:
+                gain = Decimal(view['hold_minus_cover'])
+                delta = gain if item['decision'] == 'KEEP' else -gain
+            if delta is None:
+                excluded['NO_QUANTIFIED_HEDGE_PAIR'] += 1
+                continue
+        else:
+            if item.get('decision') not in ('WAIT', 'BUY') or view.get('selected_minus_alternative') is None:
+                excluded[view.get('comparison_gap') or 'NO_FORMAL_PAIR'] += 1
+                continue
+            delta = Decimal(view['selected_minus_alternative'])
+        metrics = summary['metrics']
+        summary['complete'] += 1
+        metrics['selected_minus_alternative'].append(delta)
+        for field in ('waiting_missed_gain', 'waiting_avoided_loss'):
+            if field in view and item['decision'] == 'WAIT':
+                metrics[field].append(Decimal(view[field]))
+        if view.get('later_status') in ('AFTER_CONFIRMED_CONDITION', 'RETAINED_CASH'):
+            metrics['later_minus_now'].append(Decimal(view['later_minus_now']))
+        for asset, pair in view.get('valuation_errors', {}).items():
+            for field in ('outside_range_by', 'actual_minus_base'):
+                if field in pair:
+                    metrics[asset + '/' + pair['unit'] + '/' + field].append(Decimal(pair[field]))
+        for path, value in view.get('observed_drawdown_pct', {}).items():
+            metrics['observed_drawdown_pct/' + path].append(Decimal(value))
+    for summary in totals.values():
+        summary['excluded'] = dict(summary['excluded'])
+        summary['separate_reviews'] = dict(summary['separate_reviews'])
+        for field in ('metrics', 'proxy_metrics'):
+            summary[field] = {k: _distribution(v) for k, v in summary[field].items()}
+    return list(totals.values())
 
 
 def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False):
@@ -829,12 +970,13 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                 occupied[series] = item['due_ms']
             if item.get('timing') == 'REVIEW_PROXY':
                 totals['review_proxy_due'] += 1
+    coverage = _coverage(items, identities, results, known)
     priority = {'DUE_UNASSESSED': 0, 'INCOMPLETE_COSTS': 1, 'PRICE_PROXY': 2, 'PARTIAL_WINDOW': 2,
                 'MEASURED': 3, 'NOT_DUE': 4}
     items.sort(key=lambda item: (priority.get(item['status'], 4), -(item['due_ms'] or 0)))
     summary, groups = _group_revisions(items, identities, limit if grouped else 0)
     base = {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
-            'excluded': dict(excluded), 'opportunity_counts': summary, 'hypothetical': True}
+            'excluded': dict(excluded), 'opportunity_counts': summary, 'hypothetical': True, 'reliability': coverage}
     version_counts = {k: dict(v) for k, v in counts.items()}
     if grouped:
         return {**base, 'version_counts': version_counts, 'version_total': len(items),

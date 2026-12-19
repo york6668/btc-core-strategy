@@ -17,9 +17,9 @@
 
 只有 `binance-readonly/Reader.swift` 编译的本机程序接触登录钥匙串和签名请求。程序只允许指定的币安 HTTPS 主机、只读 GET 路径与受限参数，拒绝重定向。宿主和 Docker 只处理账户匹配摘要及所需字段。安装按程序源码摘要复用同一个已签名文件，不随策略或服务版本重编译。
 
-在已支持的只读接口范围内，改 `binance-readonly/queries.json` 选择接口版本、产品、交易对和字段，同时更新 `service/btc_node/binance_portfolio.py` 中的回执映射与对应消费逻辑。宿主和 Docker 按原运行发布版本分别核对清单摘要。已到期的费率按组合缺项生成附加查询。同一运行回执不明时只重交原件。扩大主机、权限或请求类型需重新审查程序，变更可执行文件可能需要本人再次确认。
+在已支持的只读接口范围内，保留 `binance-readonly/queries.json` 的旧程序基线，在 `binance-readonly/account.json` 及派生清单选择已支持的接口、产品和字段，同时更新 `service/btc_node/binance_portfolio.py` 中的回执映射与对应消费逻辑。宿主和 Docker 按原运行发布版本分别核对清单摘要。已到期的费率按组合缺项生成附加查询。同一运行回执不明时只重交原件。扩大主机、权限或请求类型需重新审查程序，变更可执行文件可能需要本人再次确认。
 
-旧程序继续服务到本人完成[本机迁移与主账户核验](skill/btc-core-strategy/references/binance-web.md#用户在-mac-上首次配置或更换只读密钥)。网页只补查缺项，合约、机器人余额、历史成本和费率分别验收。
+旧程序继续服务到本人完成[本机迁移与主账户核验](skill/btc-core-strategy/references/binance-web.md#用户在-mac-上首次配置或更换只读密钥)。网页只补查缺项，主账户现货、理财、合约、机器人余额、历史成本和费率分别验收。按计划使用资金前核清理财当日剩余额度与到账，交易部署不改密钥权限。
 
 ## 验证
 

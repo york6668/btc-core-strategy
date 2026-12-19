@@ -12,7 +12,7 @@ import json
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
+from .codec import Conflict, encode, fingerprint, identity, utc
 from .entities import Entities
 from .fact_views import NAMES
 
@@ -26,7 +26,7 @@ FIELDS = {
     'MONTHLY': {'weights', 'budget', 'currency', 'calendar', 'day_of_month', 'purpose', 'constraints'},
     'OPPORTUNITY': {'asset', 'product', 'budget', 'minimum', 'currency', 'calendar', 'limit', 'purpose', 'constraints'},
     'POSITION': {'position', 'baseline', 'purpose', 'constraints'},
-    'TOPUP': {'sizing', 'opportunity_basis', 'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
+    'TOPUP': {'sizing', 'opportunity_basis', 'hard_limits', 'reserves', 'first_basket', 'first_amount', 'first_currency', 'purpose', 'constraints'},
 }
 DECLARATION = re.compile(r'^## (\d{4}-\d{2}-\d{2}) (END )?(MONTHLY|POSITION|OPPORTUNITY|TOPUP) ([a-z0-9][a-z0-9-]*)$', re.MULTILINE)
 NUM = r'(?:[0-9]+(?:,[0-9]{3})*)(?:\.[0-9]+)?'
@@ -116,6 +116,13 @@ def _policy(kind, fields):
             view['calendar'] = _calendar(values['calendar'])
         values.update({k: v for k, v in view.items() if k != 'kind'})
     elif kind == 'TOPUP' and 'sizing' in values:
+        if 'hard_limits' in values:
+            limits = values['hard_limits']
+            if (not isinstance(limits, dict) or not limits or any(
+                    not re.fullmatch('[A-Z0-9_.-]{1,48}', a) or not isinstance(term, dict)
+                    or set(term) != {'max', 'currency'} or not re.fullmatch('[A-Z]{2,10}', term['currency'])
+                    or _number(term['max'], 'hard price limit') <= 0 for a, term in limits.items())):
+                raise ValueError('bind each user price maximum to an asset and currency')
         if values['sizing'] != 'AVAILABLE_CASH_PERCENT' or values.keys() & {'reserves', 'first_basket', 'first_amount', 'first_currency'}:
             raise ValueError('use one sizing policy for the active whole baskets')
     elif kind == 'TOPUP':
@@ -228,6 +235,10 @@ def _verify_fields(policy, refs):
             if not any(inputs[key] in ref['quote'] for ref in refs):
                 raise Conflict('cite the confirmed wording for policy ' + key)
     if policy['kind'] == 'TOPUP' and 'sizing' in inputs:
+        limits = [json.loads(line.removeprefix('- 用户硬限价 ')) for line in source.splitlines()
+                  if line.startswith('- 用户硬限价 ')]
+        if limits != ([inputs['hard_limits']] if 'hard_limits' in inputs else []):
+            raise Conflict('a user limit must match its confirmed allocation policy')
         if source.splitlines().count('- 补仓定额 ' + inputs['sizing']) != 1:
             raise Conflict('bind proportional sizing to the confirmed basket policy')
         if 'opportunity_basis' in inputs and source.splitlines().count('- 机会判断 ' + inputs['opportunity_basis']) != 1:
@@ -544,6 +555,8 @@ def explicit_mandates(files, at, *, declarations=None):
                 key, _, value = content.partition(' ')
                 if key == '初始补仓参数':
                     terms.update(json.loads(value))
+                elif key == '用户硬限价':
+                    terms['hard_limits'] = json.loads(value)
                 elif key == '补仓定额':
                     terms['sizing'] = value
                 elif key == '机会判断':

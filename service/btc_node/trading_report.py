@@ -178,8 +178,16 @@ def account_statement_text(statement, pool):
                      f"已建议待扣 {money(pool['outstanding'])}。")
         for unit, source in pool.get('sources', {}).items():
             if source.get('included') is not None:
-                lines.append(f"{unit} 计入 {money(source['included'])}，现货核对 {when(source.get('spot_as_of'))}，"
-                             f"理财核对 {when(source.get('earn_as_of'))}。")
+                parts = [f"现货可用 {money(source['spot_free'])}"] if source.get('spot_free') is not None else []
+                if source.get('redeemable') is not None:
+                    parts.append(f"活期可赎 {money(source['redeemable'])}，按当日到账计，支付前核到账与报价")
+                if Decimal(source.get('planning_extra') or '0'):
+                    parts.append(f"另有理财 {money(source['planning_extra'])} 待核可赎额度与到账时间")
+                for wallet, value in source.get('transferable_wallets', {}).items():
+                    parts.append(f"{wallet}可转 {money(value['quantity'])}")
+                lines.append(f"{unit} 计入 {money(source['included'])}，" + '，'.join(parts) + '。')
+        for day, row in pool.get('conditional_contributions', {}).items():
+            lines.append(f"{day} 定投保留原计划，用款前还须核实 {money(row['verify_before_payment'])} 到账。")
     if not statement:
         return ' '.join(lines)
     items = statement['holdings']
@@ -276,6 +284,8 @@ def check_allocation_amounts(item, text, terms):
         from .trading_proportional import action_text
         if any(action_text(group) not in text for group in terms['groups'].values()) or terms['retained_text'] not in text:
             raise Conflict('show each adopted basket action and the retained available cash')
+        if any(clause not in text for clause in terms.get('required_details', ())):
+            raise Conflict('preserve first or further entry terms, conditional limits and off-policy research separately')
         return
     if item == 'cash':
         if any(isinstance(v, dict) for v in terms.values()):

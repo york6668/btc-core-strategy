@@ -97,18 +97,60 @@ def _sale_parity(case):
             {'terms': remaining, 'break_even_sum': difference} if remaining else {'sell_minus_hedged': difference})
 
 
-def btc_sensitivity(refresh, quote, scenarios):
-    """Reprice the dated BTC exposure at the displayed top level, never an executable hedge size."""
+def _short_limit(api, quote, exposure, sell):
+    """Conditional opening bound only. Do not add cross-collateral lines or infer a liquidation price."""
+    mode, config = api.get('account_mode') or {}, api.get('contract_config') or {}
+    rate, balance = api.get('commission_quote') or {}, api.get('usdt_balance') or {}
+    missing = []
+    if (mode.get('gap') or type(mode.get('multi_asset')) is not bool
+            or type(mode.get('dual_side')) is not bool):
+        missing.append('ACCOUNT_MODE')
+    elif mode['multi_asset']:
+        missing.append('JOINT_COLLATERAL')
+    if (config.get('gap') or config.get('symbol') != 'BTCUSDT' or not config.get('leverage')
+            or not config.get('max_notional') or config.get('margin_type') not in ('CROSSED', 'ISOLATED')):
+        missing.append('CONTRACT_CONFIG')
+    if rate.get('gap') or rate.get('symbol') != 'BTCUSDT' or rate.get('taker_bps') is None:
+        missing.append('TAKER_FEE')
+    if balance.get('gap') or balance.get('asset') != 'USDT' or balance.get('available_balance') is None:
+        missing.append('AVAILABLE_MARGIN')
+    if exposure.get('may_reverse'):
+        missing.append('REVERSAL_ORDER')
+    if not exposure.get('wallets_reconciled'):
+        missing.append('SPOT_RECONCILIATION')
+    if missing:
+        return {'gaps': missing}
+    price = Decimal(quote['bidPrice'])
+    margin = max(Decimal(0), Decimal(balance['available_balance']))
+    taker = Decimal(rate['taker_bps']) / 10000
+    room = Decimal(config['max_notional']) / price - Decimal(exposure['maximum_short_btc'])
+    initial = price / config['leverage']
+    bound = max(Decimal(0), min(room, sell, margin / (initial + price * taker)))
+    return {'ceiling_btc': dec._amount_text(bound), 'margin_type': config['margin_type'],
+            'leverage': config['leverage'], 'initial_margin_at_ceiling_usdt': dec._amount_text(initial * bound),
+            'opening_taker_fee_usdt': dec._amount_text(bound * price * taker),
+            'basis': 'INITIAL_MARGIN_AND_ENTRY_FEE_ONLY'}
+
+
+def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):
+    """Compare from now versus closing now. Use current depth only once per mutually exclusive route."""
     exposure = (refresh or {}).get('btc_exposure') or {}
     if not exposure or exposure.get('gap') or not quote:
         return {}
-    spot = Decimal(exposure['spot_btc'])
-    unprotected = Decimal(exposure['uncovered_btc'])
+    spot, short = Decimal(exposure['spot_btc']), Decimal(exposure['short_btc'])
+    unprotected = Decimal(exposure.get('additional_ceiling_btc', exposure['uncovered_btc']))
+    coverable = Decimal(exposure.get('coverable_btc', exposure['short_btc']))
     sell = min(unprotected, Decimal(quote['bidQty']))
-    cover = min(Decimal(exposure['short_btc']), Decimal(quote['askQty']))
-    balance = (refresh.get('readonly_api') or {}).get('usdt_balance') or {}
-    available = (Decimal(balance['available_balance']) if balance.get('asset') == 'USDT'
-                 and not balance.get('gap') and balance.get('available_balance') is not None else None)
+    cover = min(coverable, Decimal(quote['askQty']))
+    api = refresh.get('readonly_api') or {}
+    limit = (_short_limit(api, quote, exposure, sell) if 'maximum_short_btc' in exposure
+             else {'gaps': ['PENDING_EXPOSURE']})
+    if 'ceiling_btc' in limit:
+        sell = Decimal(limit['ceiling_btc'])
+    if partial_cover is not None:
+        partial_cover = dec._decimal(partial_cover, 'partial cover comparison in BTC')
+        if not 0 < partial_cover < short or partial_cover > cover:
+            raise Conflict('compare only a partial cover within uncommitted short quantity and current ask depth')
     rows = {}
     for case in scenarios:
         role = case.get('role')
@@ -117,23 +159,60 @@ def btc_sensitivity(refresh, quote, scenarios):
         row = rows[role] = {}
         if case.get('spot_change') is not None:
             row['spot_change_usdt'] = dec._amount_text(spot * Decimal(case['spot_change']))
-        # Incrementing a short sells at the bid. Releasing an existing hedge buys at the ask.
-        # A missing funding transfer or side-specific cost must not become zero by scaling.
+        # Delta versus the original short, including no change. Do not charge historical entry again.
         for label, quantity, net, partial in (
                 ('increase', sell, 'net_per_btc', 'open_before_funding_per_btc'),
                 ('keep_minus_cover', cover, 'hold_minus_cover_per_btc', 'hold_before_funding_per_btc')):
             field = net if case.get(net) is not None else partial
             if not quantity or case.get(field) is None:
                 continue
-            effect = quantity * Decimal(case[field])
-            mode = '_before_funding' if field == partial else ''
-            row[label + mode + '_usdt'] = dec._amount_text(effect)
-            if label == 'increase' and role == 'REBOUND' and effect < 0 and available and available > 0:
-                row['loss' + mode + '_pct_of_available_usdt'] = dec._amount_text(-100 * effect / available)
+            unit = Decimal(case[field])
+            effect = quantity * unit
+            suffix = ('_before_funding' if field == partial else '') + '_usdt'
+            row[label + suffix] = dec._amount_text(effect)
+            if label == 'increase' and role == 'REBOUND' and effect < 0 and 'ceiling_btc' in limit:
+                available = Decimal(api['usdt_balance']['available_balance'])
+                row['loss' + ('_before_funding' if field == partial else '') + '_pct_of_available_usdt'] = dec._amount_text(
+                    -100 * effect / available)
+            if label == 'keep_minus_cover':
+                if partial_cover is not None:
+                    row['reduce_minus_keep' + suffix] = dec._amount_text(-partial_cover * unit)
+                if short == cover:
+                    row['exit_minus_keep' + suffix] = dec._amount_text(-effect)
+            if 'spot_change_usdt' in row and ((not short and label == 'increase')
+                                               or (short == cover and label == 'keep_minus_cover')):
+                row['spot_plus_' + label + suffix] = dec._amount_text(Decimal(row['spot_change_usdt']) + effect)
+        tariff = api.get('commission_quote') or {}
+        if not tariff.get('gap') and tariff.get('taker_bps') is not None:
+            fraction = Decimal(tariff['taker_bps']) / 10000
+            close = Decimal(case['exit_price']) * fraction
+            row['open_and_cover_taker_per_btc'] = dec._amount_text(Decimal(quote['bidPrice']) * fraction + close)
+            row['later_minus_now_cover_fee_per_btc'] = dec._amount_text(close - Decimal(quote['askPrice']) * fraction)
     return {'btc_sensitivity': {'conditional_only': True, 'bid_limited_btc': dec._amount_text(sell),
                                 'uncovered_after_bid_btc': dec._amount_text(unprotected - sell),
                                 'ask_limited_btc': dec._amount_text(cover),
+                                'opening_limit': limit, 'exit_depth_covers_short': bool(short and cover == short),
+                                'partial_cover_btc': dec._amount_text(partial_cover) if partial_cover else None,
                                 'quote_at': quote['observed_at'], 'scenarios': rows}}
+
+
+def validate_direction(choice, refresh, unit, partial_cover):
+    exposure = (refresh or {}).get('btc_exposure') or {}
+    if not exposure or exposure.get('gap'):
+        if partial_cover is not None:
+            raise Conflict('confirm account exposure and orders before comparing a partial amount')
+        return
+    if choice == 'INCREASE' and not Decimal(exposure['additional_ceiling_btc']):
+        raise Conflict('existing and possible short exposure already covers the verified underlying')
+    if choice in ('REDUCE', 'EXIT') and not Decimal(exposure['coverable_btc']):
+        raise Conflict('reconcile the outstanding cover orders before proposing a further cover')
+    view = unit['protection'].get('btc_sensitivity') or {}
+    if choice == 'INCREASE' and view.get('bid_limited_btc') == '0':
+        raise Conflict('no current capacity for incremental protection')
+    if choice == 'REDUCE' and view and partial_cover is None:
+        raise ValueError('give protection.partial_cover_btc for a first reduction within ask depth')
+    if partial_cover is not None and not view.get('partial_cover_btc'):
+        raise Conflict('a quantified cover comparison requires current position, BTC exposure and decision book')
 
 
 def _sign(x):
@@ -195,6 +274,17 @@ def _reprice(result, quote, policy):
     boundary = reached_scenario(scenario_limits(revised), quote['bidPrice'], quote['askPrice'])
     if boundary:
         return revised, boundary
+    view = unit['protection'].get('btc_sensitivity') or {}
+    partial = view.get('partial_cover_btc')
+    if partial and Decimal(partial) > Decimal(quote['askQty']):
+        return revised, {'reason': 'COVER_DEPTH', 'limit': partial}
+    if result.get('decision') == 'EXIT' and view.get('exit_depth_covers_short') and (
+            Decimal(view['ask_limited_btc']) > Decimal(quote['askQty'])):
+        return revised, {'reason': 'EXIT_DEPTH'}
+    if result.get('decision') == 'INCREASE' and view.get('opening_limit', {}).get('ceiling_btc'):
+        new = btc_sensitivity((policy or {}).get('futures_refresh'), quote, revised).get('btc_sensitivity') or {}
+        if new.get('bid_limited_btc') in (None, '0'):
+            return revised, {'reason': 'OPENING_CAPACITY'}
     limits = list(unit.get('switch_prices', ()))
     zone = result.get('value_zone', {})
     limits.extend(zone[k] for k in ('lower', 'upper') if k in zone)
@@ -224,7 +314,8 @@ def check_price(result, quote, at, *, policy=None):
         raise Conflict('the dispatch book crossed a decision boundary; refresh BTCUSDT-PERP, reassess and supersede the unsent report')
     checked = {'quote': quote, 'checked_at': at, 'constant_cost_sensitivity': revised}
     if 'btc_sensitivity' in unit['protection']:
-        checked.update(btc_sensitivity((policy or {}).get('futures_refresh'), quote, revised))
+        checked.update(btc_sensitivity((policy or {}).get('futures_refresh'), quote, revised,
+                                       unit['protection']['btc_sensitivity'].get('partial_cover_btc')))
     return checked
 
 

@@ -192,7 +192,8 @@ def request(config, run_id, arguments, stdin):
         bots = result.get('trading_bots_refresh') or {}
         fees = result.get('spot_fees_refresh') or {}
         due = fees.get('pairs') if fees.get('next') == 'CHECK_MAIN_WEB' else []
-        needs_local = ('CHECK_MAIN_WEB' in (check.get('next'), bots.get('next'))
+        main = result.get('main_account_refresh') or {}
+        needs_local = (main.get('next') == 'READ_MAIN_API' or 'CHECK_MAIN_WEB' in (check.get('next'), bots.get('next'))
                        or bool(bots.get('web_fallback')) or bool(due))
         if (not refresh or not config.get('binance_account') or not binding.get('ok')
                 or result.get('account_snapshot')):
@@ -202,16 +203,27 @@ def request(config, run_id, arguments, stdin):
             sys.path.insert(0, str(release / 'service'))
             sys.path.insert(0, str(release / 'scripts'))
             from local_futures import refresh as read_main
-            status = read_main(config, arguments, run_id, fee_pairs=due or ())
+            status = read_main(config, arguments, run_id, fee_pairs=due or (),
+                               history_pairs=main.get('history_pairs', ()), days=main.get('days', 1))
+            if status in ('IMPORTED', 'IMPORT_UNCONFIRMED'):
+                binding = call('trading.personal_ready', {})
+                result = binding.get('result') or {}
+                if not binding.get('ok') or result.get('account_snapshot'):
+                    return binding
+                main = result.get('main_account_refresh') or {}
+                if status == 'IMPORT_UNCONFIRMED' and not main.get('spot_ref'):
+                    # Resume the original operation on re-entry. Never pin a failed fallback over an unknown import.
+                    raise ValueError('核对原只读回执的 Docker 导入结果后再绑定个人快照')
         preview = (result.get('spot_totals_refresh') or {}).get('next') == 'READ_MAIN_SPOT'
         if preview:
             from binance_accounts import capture
-            capture(config, run, Path(config['docker_service']['fact_bridge_dir']), preview=True, local_check=status)
-        if preview or status in ('IMPORTED', 'IMPORT_UNCONFIRMED'):
+            capture(config, run, Path(config['docker_service']['fact_bridge_dir']), preview=True,
+                    local_check=status, spot_ref=main.get('spot_ref'))
+        if preview:
             # Only the service readback can establish an actionable position.
             binding = call('trading.personal_ready', {})
         if status and binding.get('ok') and not binding['result'].get('account_snapshot'):
-            for scope in ('futures_refresh', 'trading_bots_refresh', 'spot_fees_refresh'):
+            for scope in ('futures_refresh', 'trading_bots_refresh', 'spot_fees_refresh', 'main_account_refresh'):
                 if scope in binding['result']:
                     binding['result'][scope]['local_check'] = status
         return binding
@@ -266,6 +278,7 @@ def request(config, run_id, arguments, stdin):
                 capture(config, run, Path(config['docker_service']['fact_bridge_dir']),
                         binding['result'].get('valuation_products', {}),
                         local_check=check.get('local_check'),
+                        spot_ref=binding['result'].get('main_account_refresh', {}).get('spot_ref'),
                         overview_check=(params.get('overview_check') if ordinary_personal and
                                         totals.get('next') == 'CHECK_MAIN_WEB' else None),
                         futures_check=params.get('futures_check') if ordinary_personal and check['next'] != 'READY' else None)
