@@ -240,6 +240,47 @@ def sensitivities(rows, *, dispatch=False, policy=None):
     return result
 
 
+def same_before_funding(left, right):
+    """Check a change of funding basis on a common gross-minus-cost curve.
+
+    This compares directions only. Never fill an unknown funding amount or
+    change the cost basis of a quote, dispatch, outcome or displayed return.
+    """
+    lp, rp = left['policy'], right['policy']
+    if (lp.get('position_status') not in ('ABSENT', 'PRESENT')
+            or any(lp.get(k) != rp.get(k) for k in ('position_status', 'position_account', 'source'))
+            or lp.get('position_account') != 'MAIN'):
+        return False
+    curves = []
+    for payload in (left, right):
+        policy, result = payload['policy'], payload['result']
+        confirmation = policy.get('position_confirmation') or {}
+        if (confirmation.get('source') not in dec.MAIN_POSITION_SOURCES
+                or confirmation.get('status') != policy['position_status']):
+            return False
+        rows = (result.get('unit_assessment') or {}).get('scenarios') or []
+        roles = {s.get('role') for s in rows}
+        if not {'CONTINUATION', 'REBOUND'} <= roles or len(roles) != len(rows):
+            return False
+        view, basis = [], {}
+        for s in rows:
+            known = s.get('funding') is not None
+            if known and Decimal(s['funding']) != 0:
+                return False
+            basis[s['role']] = known
+            opening = s.get('net_per_btc' if known else 'open_before_funding_per_btc')
+            holding = s.get('hold_minus_cover_per_btc' if known else 'hold_before_funding_per_btc')
+            if (opening is None or s.get('gross_per_btc') is None or s.get('fees_slippage') is None
+                    or Decimal(opening) != Decimal(s['gross_per_btc']) - Decimal(s['fees_slippage'])
+                    or policy['position_status'] == 'PRESENT' and holding is None):
+                return False
+            view.append({'role': s['role'], 'open_before_funding_per_btc': opening,
+                         'hold_before_funding_per_btc': holding})
+        curves.append((basis, sensitivities(view, dispatch=True, policy=policy)))
+    a, b = curves
+    return a[0].keys() == b[0].keys() and a[0] != b[0] and a[1] == b[1]
+
+
 def advice_deadline(result):
     """The action expires at the first boundary, even if outcome tracking continues."""
     return min(utc(result['unit_assessment']['protection']['until']), utc(result['valid_until']))

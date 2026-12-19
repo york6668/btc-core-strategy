@@ -679,7 +679,8 @@ def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal)
     scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
     if subject not in scope:
         raise Conflict('capture the confirmed hedge mandate before assessing it')
-    proposal.setdefault('notification', {'reason': '本轮实际币安现货所需的保护方向有更新。'})
+    from .trading_delivery import DEFAULT_DIRECTION_REASON
+    proposal.setdefault('notification', {'reason': DEFAULT_DIRECTION_REASON})
     advice = adopt_personal(db, run, market, {subject: scope[subject]}, **proposal)
     reviews = {subject: {'public_review_basis': public_review_basis, 'reason': advice['payload']['result']['reason']}}
     trading_portfolio.resolve_public_changes(db, advice, {subject: advice}, reviews, run)
@@ -1762,24 +1763,21 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                 ref = previous['decision']
                 prior = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
                 if prior and reference(prior) == ref:
-                    before, after = trading_portfolio._choice(prior), trading_portfolio._choice(record)
-                    position_changed = (subject == trading_policy.POSITION_SUBJECT and
-                                        binance_ledger.position_effect(prior['payload']['policy']) !=
-                                        binance_ledger.position_effect(record['payload']['policy']))
-                    compared = ('decision', 'amount', 'currency', 'conditional_actions')
                     if subject == trading_policy.POSITION_SUBJECT:
-                        from .trading_hedge import sensitivities
-                        compared += ('cover_timing', 'value_zone')
-                        old_unit = prior['payload']['result'].get('unit_assessment') or {}
-                        new_unit = record['payload']['result'].get('unit_assessment') or {}
-                        position_changed |= (
-                            bool(old_unit.get('quote_gap')) != bool(new_unit.get('quote_gap'))
-                            or sensitivities(old_unit.get('scenarios', []), policy=prior['payload']['policy'])
-                            != sensitivities(new_unit.get('scenarios', []), policy=record['payload']['policy']))
-                    if record['payload']['policy']['kind'] == 'TOPUP':
-                        compared = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
-                    if not position_changed and all(before.get(k) == after.get(k) for k in compared):
-                        return 'ASSESSMENT_ONLY'
+                        effect = delivery.direction_change(prior, record)
+                        automatic = (notification == {'reason': delivery.DEFAULT_DIRECTION_REASON}
+                                     and trigger_ref is None and condition_review is None)
+                        if effect == 'SAME' or automatic and effect == 'FUNDING_BASIS_ONLY':
+                            if automatic and effect == 'SAME':
+                                delivery.reconcile_direction_basis(db, target, previous, prior, record)
+                            return 'ASSESSMENT_ONLY'
+                    else:
+                        before, after = trading_portfolio._choice(prior), trading_portfolio._choice(record)
+                        compared = ('decision', 'amount', 'currency', 'conditional_actions')
+                        if record['payload']['policy']['kind'] == 'TOPUP':
+                            compared = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
+                        if all(before.get(k) == after.get(k) for k in compared):
+                            return 'ASSESSMENT_ONLY'
     elif change is not None:
         raise ValueError('a decision comparison is for an ordinary intraday update')
     if (subject == trading_policy.POSITION_SUBJECT and record['kind'] == 'PLAN'

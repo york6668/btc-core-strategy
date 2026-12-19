@@ -1199,6 +1199,94 @@ def previous_display(db, *, destination, decision_id, at, before_report_id=None)
     return found
 
 
+DEFAULT_DIRECTION_REASON = '本轮实际币安现货所需的保护方向有更新。'
+
+
+def direction_change(previous, record):
+    """Classify an ordinary automatic hedge notice, separately from an explicit risk update."""
+    from .binance_ledger import position_effect
+    before, after = trading_portfolio._choice(previous), trading_portfolio._choice(record)
+    terms = ('decision', 'amount', 'currency', 'conditional_actions', 'cover_timing', 'value_zone')
+    left, right = previous['payload'], record['payload']
+    lp, rp = left['policy'], right['policy']
+    old = left['result'].get('unit_assessment') or {}
+    new = right['result'].get('unit_assessment') or {}
+    if (any(before.get(k) != after.get(k) for k in terms)
+            or position_effect(lp) != position_effect(rp)
+            or bool(old.get('quote_gap')) != bool(new.get('quote_gap'))):
+        return 'CHANGED'
+    earlier, current = lp.get('futures_refresh') or {}, rp.get('futures_refresh') or {}
+
+    def pending_effect(refresh):
+        pending = refresh.get('pending_short') or {}
+        return (pending.get('possible_increase_btc', '0'), pending.get('possible_cover_btc', '0'),
+                bool(pending.get('may_reverse')), bool(pending.get('close_all')))
+
+    if (pending_effect(earlier) != pending_effect(current) or any(
+            earlier[k] != current[k] for k in ('instrument', 'product', 'leg') if k in earlier and k in current)):
+        return 'CHANGED'
+    if (trading_hedge.sensitivities(old.get('scenarios', []), policy=lp)
+            == trading_hedge.sensitivities(new.get('scenarios', []), policy=rp)):
+        return 'SAME'
+    if (earlier.get('pending_short') and current.get('pending_short')
+            and trading_hedge.same_before_funding(left, right)):
+        return 'FUNDING_BASIS_ONLY'
+    return 'CHANGED'
+
+
+def reconcile_direction_basis(db, destination, previous, prior, record):
+    """Retire an unassigned automatic notice only after its own round corrected the basis."""
+    if (previous.get('source') != 'NATIVE_READBACK' or not previous.get('position_line')
+            or previous.get('position_pending_review') or not previous.get('receipt_ref')):
+        return
+    if (trading_decisions.binding(prior) != previous['decision'] or direction_change(prior, record) != 'SAME'
+            or record['payload']['policy'].get('source') != prior['payload']['policy'].get('source')):
+        return
+    active = list(_records(db, destination))
+    if any('obligation_id' not in v for v in active):
+        return  # Do not interfere with a draft, an unresolved send or a correction.
+    objects = Entities(db)
+    for item in active:
+        ref = item.get('decision') or {}
+        if (item.get('kind') != 'UPDATE' or item.get('scope') != 'DIRECTION'
+                or item.get('subject') != trading_policy.POSITION_SUBJECT
+                or item.get('status') != 'OPEN' or item.get('reason') != DEFAULT_DIRECTION_REASON
+                or item.get('report_id') is not None or item.get('due_at') is not None
+                or 'change' in item or 'legacy' in item or 'public_risk' in item or 'destination' in item
+                or ref.get('kind') != 'PLAN' or ref.get('object_id') != record['object_id']
+                or not prior['version'] < ref.get('version', 0) < record['version']
+                or item['trigger_ref'] != ref['digest'] or item['obligation_id'] != _obligation_id(item)):
+            continue
+        origin = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        revised = objects.get('PLAN', ref['object_id'], version=ref['version'] + 1)
+        if (not origin or not revised or trading_decisions.binding(origin) != ref
+                or origin['source_ref'] != revised['source_ref']
+                or origin['payload'].get('market') != revised['payload'].get('market')
+                or not (origin['payload'].get('account_basis') or {}).get('snapshot')
+                or origin['payload']['account_basis']['snapshot'] != (revised['payload'].get('account_basis') or {}).get('snapshot')
+                or direction_change(prior, origin) != 'FUNDING_BASIS_ONLY'
+                or direction_change(origin, revised) != 'FUNDING_BASIS_ONLY'
+                or direction_change(prior, revised) != 'SAME'):
+            continue
+        shown = previous_display(db, destination=destination, decision_id=ref['object_id'], at=item['created_at'])
+        if not shown or any(shown.get(k) != previous[k] for k in ('report_id', 'receipt_ref', 'decision')):
+            continue
+        displayed = objects.get('DELIVERY', shown['report_id'])
+        report = (displayed or {}).get('payload') or {}
+        checked = (report.get('receipt') or {}).get('checked_at')
+        if (report.get('destination') != destination or report.get('status') != 'DELIVERED'
+                or report.get('text_match') != 'EXACT' or report.get('superseded_by')
+                or not checked or millis(checked) > millis(item['created_at'])):
+            continue
+        notice = _by_id(db, item['obligation_id'], OBLIGATION)
+        if notice['active'] and notice['version'] == 1 and notice['payload'] == item:
+            proof = {'reason': 'FUNDING_BASIS_ONLY', 'report_id': previous['report_id'],
+                     'receipt_ref': previous['receipt_ref'], 'displayed': previous['decision'],
+                     'corrected': trading_decisions.binding(revised), 'reviewed': trading_decisions.binding(record)}
+            _put(db, item['obligation_id'], notice, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
+                 'Same direction after funding basis correction; no display or delivery credit', active=False)
+
+
 def position_already_displayed(db, destination, record, at):
     decision_id = record['object_id']
     ref = trading_decisions.binding(record)
