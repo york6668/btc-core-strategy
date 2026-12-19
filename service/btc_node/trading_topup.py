@@ -177,7 +177,7 @@ def settled_amounts(funds, issued, assignments, *, cap_at_advice=False):
     return result
 
 
-def _orders(funds, key, item, seen):
+def _orders(funds, key, item, seen, unlinked=None):
     """A tag identifies the order. Only a matching total of actual locks proves a cash deduction."""
     unit = item.get('funding_unit', item['currency'])
     account = funds.get('spot_settlement', {})
@@ -189,7 +189,8 @@ def _orders(funds, key, item, seen):
         return 'PENDING_CURRENT_CHECK', pending, reflected, uncertain
     start = millis(item['issued_at'])
     end = millis(item.get('reserve_until') or opened['as_of'])
-    for order in opened['rows'].values():
+    candidates = {}
+    for ref, order in opened['rows'].items():
         if order['side'] != 'BUY' or not order['symbol'].endswith(unit):
             continue
         if order.get('open_quote') is None:
@@ -200,25 +201,30 @@ def _orders(funds, key, item, seen):
         if asset not in item['weights'] or millis(order['time']) < start:
             continue
         client = order.get('client_ref')
+        reflected_in_cash = (millis(order['updated']) <= min(millis(source['spot_as_of']), millis(account['wallets_as_of']))
+                             and order['type'] in ('LIMIT', 'LIMIT_MAKER'))
         if not payment_match({**order, 'asset': asset}, key, item) or client in seen and seen[client] != key:
             if millis(order['time']) <= end and not seen.get(client):
                 uncertain += left
+                candidates[ref] = (left, reflected_in_cash)
             continue
         pending += left
-        if millis(order['updated']) <= millis(source['spot_as_of']) and order['type'] in ('LIMIT', 'LIMIT_MAKER'):
+        if reflected_in_cash:
             reflected += left
     locked = account.get('locked', {}).get(unit)
     if locked is None or total != Decimal(source['spot_locked']) or total != Decimal(locked):
         return 'FREEZE_OR_TRANSFER_PENDING', pending, Decimal(0), uncertain
+    if unlinked is not None:
+        unlinked.update(candidates)
     return None, pending, reflected, uncertain
 
 
-def _release_check(funds, key, item, at, seen, disputed):
+def _release_check(funds, key, item, at, seen, disputed, unlinked):
     """Reconcile unused amounts against an overlapping post-expiry account observation."""
     unit = item.get('funding_unit', item['currency'])
     account = funds.get('spot_settlement', {})
     source = funds.get('cash_sources', {}).get(unit, {})
-    gap, pending, reflected, unassigned = _orders(funds, key, item, seen)
+    gap, pending, reflected, unassigned = _orders(funds, key, item, seen, unlinked)
     expiry, issued = item.get('reserve_until'), item.get('issued_at')
     if not issued or not expiry:
         return 'NO_EXPLICIT_EXPIRY', pending, reflected, None
@@ -260,6 +266,63 @@ def _release_check(funds, key, item, at, seen, disputed):
     return 'DISPUTED' if uncertain else 'RECONCILED', pending, reflected, uncertain
 
 
+def _shared_holds(claims, room, issued):
+    """Bound disputed exposure once per receipt, without assigning any execution.
+
+    Allocate possible loss to the higher-risk tranches first. Overlapping sets
+    of receipts may need rerouting to cover the full, jointly possible amount.
+    """
+    from collections import defaultdict, deque
+
+    def risk(key):
+        entry = issued[key]
+        loss = entry.get('adverse_change_usd')
+        return (loss is not None, Decimal(loss or '0') / Decimal(entry['amount']), key)
+
+    remaining, held = {}, defaultdict(dict)
+    for entries in claims.values():
+        for ref, value in entries.items():
+            remaining[ref] = max(remaining.get(ref, Decimal(0)), value)
+    result = {}
+    for key in sorted(claims, key=risk):
+        wanted = room[key]
+        while wanted > 0:
+            queue = deque([key])
+            parent, seen = {key: None}, set()
+            target = None
+            while queue and target is None:
+                current = queue.popleft()
+                for ref in sorted(claims[current]):
+                    if ref in seen:
+                        continue
+                    seen.add(ref)
+                    if remaining[ref]:
+                        target = (current, ref)
+                        break
+                    for other, value in held[ref].items():
+                        if value and other not in parent:
+                            parent[other] = (current, ref)
+                            queue.append(other)
+            if not target:
+                break
+            current, ref = target
+            amount = min(wanted, remaining[ref])
+            moves = [(current, ref, None)]
+            while current != key:
+                prior, via = parent[current]
+                amount = min(amount, held[via][current])
+                moves.append((prior, via, current))
+                current = prior
+            for owner, source, previous in moves:
+                if previous is not None:
+                    held[source][previous] -= amount
+                held[source][owner] = held[source].get(owner, Decimal(0)) + amount
+            remaining[ref] -= amount
+            wanted -= amount
+        result[key] = room[key] - wanted
+    return result
+
+
 def reservations(funds, prior, at, additions=None):
     """One source for preview, reuse, scheduled decisions and combined adoption."""
     issued = {k: dict(v) for k, v in prior.get('issued', {}).items()}
@@ -275,7 +338,7 @@ def reservations(funds, prior, at, additions=None):
             tag_id = fingerprint(tag.encode())
             if tags.setdefault(tag_id, key) != key or key in funds.get('monthly_keys', ()):
                 tags[tag_id] = None
-    by_unit = {}
+    by_unit, rows, room, unpaid, frozen = {}, {}, {}, {}, {}
     for key, item in issued.items():
         previous = item.get('reconciliation') or {}
         amount = Decimal(item['amount'])
@@ -290,7 +353,8 @@ def reservations(funds, prior, at, additions=None):
         settled = min(amount, sum(map(Decimal, confirmed.values()), Decimal(0)))
         if not old and not disputed:
             settled = max(settled, Decimal(previous.get('settled', '0')))
-        gap, orders, reflected, uncertain = _release_check(funds, key, item, at, tags, disputed)
+        unlinked = {}
+        gap, orders, reflected, uncertain = _release_check(funds, key, item, at, tags, disputed, unlinked)
         remaining = max(Decimal(0), amount - settled)
         released = min(remaining, Decimal(previous.get('released', '0')))
         if uncertain is not None:
@@ -300,17 +364,57 @@ def reservations(funds, prior, at, additions=None):
         outstanding = remaining - released
         reflected = min(outstanding, reflected)
         debit = outstanding - reflected
-        unit = item.get('funding_unit', item['currency'])
-        by_unit[unit] = by_unit.get(unit, Decimal(0)) + debit
-        row = {'status': gap, 'settled_refs': confirmed, 'disputed_refs': disputed,
-               **{k: decisions._amount_text(v) for k, v in
+        row = rows[key] = {
+            'status': gap, 'settled_refs': confirmed, 'disputed_refs': disputed,
+            **{k: decisions._amount_text(v) for k, v in
                (('settled', settled), ('released', released), ('open', orders), ('reflected', reflected),
                 ('outstanding', outstanding), ('deduct', debit))}}
+        # A missing history window does not turn one previously identified
+        # claim into several. Carry the identities, never the old lock credit.
+        if uncertain is None and Decimal(previous.get('unassigned', '0')):
+            for ref, value in previous.get('disputed_refs', {}).items():
+                if ref not in confirmed and disputed.get(ref) is None:
+                    disputed[ref] = value
+            old_orders = previous.get('disputed_orders', {})
+            unlinked = {ref: (Decimal(value), unlinked.get(ref) == (Decimal(value), True))
+                        for ref, value in old_orders.items()}
+            evidenced = sum((Decimal(x) for x in disputed.values() if x), Decimal(0))
+            evidenced += sum((x for x, _ in unlinked.values()), Decimal(0))
+            uncertain = min(Decimal(previous['unassigned']), evidenced)
         if uncertain is not None:
-            row['unassigned'] = decisions._amount_text(min(uncertain, outstanding))
+            possible = min(uncertain, max(Decimal(0), outstanding - orders))
+            row['unassigned'] = decisions._amount_text(possible)
+            if possible:
+                room[key] = possible
+                unpaid[key] = {('debit', ref): Decimal(value) for ref, value in disputed.items() if value}
+                if unlinked:
+                    row['disputed_orders'] = {ref: decisions._amount_text(value)
+                                              for ref, (value, _) in unlinked.items()}
+                frozen[key] = {}
+                for ref, (value, reflected_in_cash) in unlinked.items():
+                    group = frozen if reflected_in_cash else unpaid
+                    group[key][('order', ref)] = value
         if previous and (Decimal(previous['released']) > released or Decimal(previous['settled']) > settled):
             row['review'] = 'LATE_EXECUTION_OR_ORDER'
-        if not previous or any(previous.get(k) != v for k, v in row.items()):
+    # A possible claim stays visible on each affected batch. It is neither a
+    # payment nor an automatic release. Reserve cash and stress only once.
+    cash = _shared_holds(unpaid, room, issued)
+    # A frozen order may be specific to a batch that also shares a debit with
+    # another batch. Re-route the debit for the gross risk bound independently.
+    gross = _shared_holds({k: {**unpaid[k], **frozen[k]} for k in room}, room, issued) if any(frozen.values()) else cash
+    for key, row in rows.items():
+        item = issued[key]
+        previous = item.get('reconciliation') or {}
+        if key in room:
+            shared = room[key] - gross[key]
+            if shared:
+                row['shared_hold_elsewhere'] = decisions._amount_text(shared)
+            row['reflected'] = decisions._amount_text(Decimal(row['reflected']) + gross[key] - cash[key])
+            row['deduct'] = decisions._amount_text(Decimal(row['deduct']) - room[key] + cash[key])
+        unit = item.get('funding_unit', item['currency'])
+        by_unit[unit] = by_unit.get(unit, Decimal(0)) + Decimal(row['deduct'])
+        if (not previous or any(previous.get(k) != v for k, v in row.items())
+                or previous.get('shared_hold_elsewhere') != row.get('shared_hold_elsewhere')):
             row.update(assessed_at=at, evidence=funds.get('ledger'))
             item['reconciliation'] = row
     return issued, assignments, by_unit

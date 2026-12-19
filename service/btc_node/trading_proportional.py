@@ -51,7 +51,8 @@ def capital(funds, prior, at, additions=None):
               'reservations': {k: v['reconciliation'] for k, v in issued.items()}}
     unpriced, risk = [], Decimal(0)
     for key, item in issued.items():
-        left = Decimal(item['reconciliation']['outstanding'])
+        row = item['reconciliation']
+        left = Decimal(row['outstanding']) - Decimal(row.get('shared_hold_elsewhere', '0'))
         if not left:
             continue
         if item.get('adverse_change_usd') is None:

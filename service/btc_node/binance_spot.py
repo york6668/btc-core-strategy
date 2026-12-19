@@ -52,8 +52,15 @@ def wallet(row):
     return name, result
 
 
+def earn_product(value):
+    # Simple Earn project IDs (for example Axs*90) are not trading symbols.
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.*-]{0,63}', value):
+        raise ValueError('invalid Simple Earn product ID')
+    return value
+
+
 def flexible(row):
-    asset, key = symbol(row['asset']), symbol(row['productId'])
+    asset, key = symbol(row['asset']), earn_product(row['productId'])
     total = dec(row['totalAmount'])
     collateral = dec(row['collateralAmount']) if 'collateralAmount' in row else None
     if (collateral is not None and collateral > total or type(row.get('canRedeem')) is not bool):
@@ -69,12 +76,12 @@ def redemption(row, end):
         raise ValueError('invalid redemption record')
     return identifier(row['redeemId']), {'asset': symbol(row['asset']), 'amount': num(dec(row['amount'])),
                                          'time': timestamp(row['time']), 'status': row['status'],
-                                         'destination': row['destAccount'], 'product': symbol(row['projectId'])}
+                                         'destination': row['destAccount'], 'product': earn_product(row['projectId'])}
 
 
 def locked(row):
     return identifier(row['positionId']), {'asset': symbol(row['asset']), 'quantity': num(dec(row['amount'])),
-                                           'status': symbol(row['status']), 'project': symbol(row['projectId'])}
+                                           'status': symbol(row['status']), 'project': earn_product(row['projectId'])}
 
 
 def order(row, now, *, pending=False):
