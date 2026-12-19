@@ -904,9 +904,13 @@ def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
                     expected_version=prior['version'] if prior else 0, trusted_projection=True)
     record = objects.get('FACT_PROJECTION', OWNER)
     if portfolio or resolve_local is not None:
-        return {'version': record['version'], 'products': product_status(state, stamp()),
-                'short': personal_view(state)['short'], 'applied': state != previous,
-                'trading_bots': trading_bots_view(state), 'main_api': binance_spot.summary(state)}
+        stored = record['payload']
+        if stored != state:
+            raise Conflict('Binance receipt does not match the stored account projection')
+        return {'version': record['version'], 'products': product_status(stored, stamp()),
+                'short': personal_view(stored)['short'], 'applied': stored != previous,
+                'trading_bots': trading_bots_view(stored),
+                'main_api': binance_spot.summary(stored, proof=bool(local and local['binding'] == 'ON_DEMAND'))}
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),
             'windows': state.get('windows', []), 'finance': finance_status(state),

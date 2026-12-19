@@ -297,30 +297,45 @@ def check_readback(result, body, tracked):
     mapped = binance_portfolio.portfolio_body(body)
     main = result.get('main_api') or {}
     bot = result['trading_bots']
+    expected_bots = binance_portfolio.bot_wallet(mapped)
     if (not main or bot.get('gap') or result['short']['status'] == 'UNKNOWN'
+            or bot.get('assets') != expected_bots.get('assets') or bot.get('as_of') != expected_bots.get('as_of')
             or any(bot.get('assets', {}).get(name, {}).get('quantity') is None for name in tracked)):
         raise Problem('INCOMPLETE_MAIN_READ')
     for name in (*binance_spot.SCOPES, 'wallets'):
         scope = main['scopes'].get(name, {})
         raw = body['queries']['trading_bots' if name == 'wallets' else name]
+        observed = binance_spot.observation(body, raw, name)
         if ('count' not in scope or scope.get('gap') or millis(scope['as_of']) != raw['as_of_ms']
+                or 'rows' not in observed or scope.get('observed_digest') != fingerprint(encode(observed['rows']))
                 or scope['count'] != len(raw['wallets' if name == 'wallets' else 'rows'])):
             raise Problem('INCOMPLETE_MAIN_READ')
-    expected = {(name, r['symbol'], r['end_ms'], len(r['rows']))
-                for name in binance_portfolio.HISTORY_PATHS for r in body['queries'].get(name, ())}
-    if expected != {(r['scope'], r['pair'], millis(r['until']), r['count'])
-                    for r in main['history'] if not r.get('gap')}:
+    expected = sorted((name, r['symbol'], r['start_ms'], r['end_ms'], r['as_of_ms'], len(r['rows']))
+                      for name in binance_portfolio.HISTORY_PATHS for r in body['queries'].get(name, ()))
+    if (any(r.get('gap') for r in main['history'])
+            or expected != sorted((r['scope'], r['pair'], millis(r['from']), millis(r['until']),
+                                   millis(r['as_of']), r['count']) for r in main['history'])):
         raise Problem('INCOMPLETE_MAIN_READ')
     for product in binance_portfolio.TARGETS:
         api = binance_portfolio.product_view(mapped, product)
         summary = result['products'][product]
+        if product == 'USD-M':
+            positions = api['positions']
+            short = positions['rows'].get('BTCUSDT:SHORT')
+            expected_short = {'as_of': positions['as_of'], 'status': 'ABSENT', 'quantity': '0'}
+            if short:
+                expected_short.update(status='PRESENT', quantity=short['quantity'], entry_price=short['entry_price'])
+            if result['short'] != expected_short:
+                raise Problem('INCOMPLETE_MAIN_READ')
         for key, value in api.items():
             if key == 'history':
                 if len(value) != len(summary[key]):
                     raise Problem('INCOMPLETE_MAIN_READ')
                 for row, observed in zip(value, summary[key]):
-                    if any(observed[side].get('gap') or observed[side].get('count') != len(row[side]['rows'])
-                           for side in ('orders', 'trades')):
+                    if (any(row[k] != observed.get(k) for k in ('from', 'until'))
+                            or any(observed[side].get('gap') or observed[side].get('count') != len(row[side]['rows'])
+                                   or observed[side].get('as_of') != row[side]['as_of']
+                                   for side in ('orders', 'trades'))):
                         raise Problem('INCOMPLETE_MAIN_READ')
                 continue
             scope = summary.get(key, {})
@@ -530,7 +545,7 @@ def manage(args, config, command):
                    'ACCOUNT_MISMATCH': '这把密钥所属账户与 Docker 已绑定的主账户不符。',
                    'READ_ONLY_NOT_VERIFIED': '无法确认只读权限，请检查所选主账户密钥。',
                    'NODE_UNAVAILABLE': '无法连接 Docker 核对主账户。',
-                   'INCOMPLETE_MAIN_READ': 'U 本位仓位未完整返回。',
+                   'INCOMPLETE_MAIN_READ': '主账户分项回读不完整或与原回执不符。',
                    'BINANCE_-2015': '币安拒绝当前密钥、网络来源或接口权限，请核对配置。',
                    'BINANCE_-1021': '请核对 Mac 的系统时间。'}.get(code, '')
         action = '本机只读查询未完成。' if args.refresh_keychain else '本机只读配置未完成。'

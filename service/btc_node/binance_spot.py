@@ -7,7 +7,7 @@ import re
 
 from .binance_ledger import dec, merge_windows, num, symbol
 from .binance_portfolio import HISTORY_PATHS, identifier, timestamp
-from .codec import Conflict, fingerprint, millis
+from .codec import Conflict, encode, fingerprint, millis
 
 SPOT_TOOL = 'BINANCE_API_READONLY'
 DAY = 86400000
@@ -190,7 +190,7 @@ def apply(state, body, origin):
     state['main_api'] = {**current, 'history': history, 'origin': origin}
 
 
-def summary(ledger):
+def summary(ledger, *, proof=False):
     api = ledger.get('main_api')
     if not api:
         return None
@@ -200,6 +200,8 @@ def summary(ledger):
         status[name] = {k: v for k, v in scope.items() if k != 'rows'}
         if 'rows' in scope:
             status[name]['count'] = len(scope['rows'])
+            if proof:
+                status[name]['observed_digest'] = fingerprint(encode(scope['rows']))
     return {'source': SPOT_TOOL, 'completed_at': api['origin']['completed_at'],
             'scopes': status, 'history': api['history']}
 
