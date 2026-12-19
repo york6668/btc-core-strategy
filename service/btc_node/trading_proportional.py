@@ -601,6 +601,18 @@ def _retain_partial_comparison(group, cases):
             or review.get('conditional') or group.get('research_only')):
         return
     case = min(cases, key=lambda c: Decimal(c['amount']))
+    if case.get('depth_covers_size') is False:
+        # A carried budget can fall below today's lot floor. Use only the
+        # observed whole-basket minimum, never search for a profitable size.
+        floor = case.get('trade_band', {}).get('minimum')
+        if not floor or Decimal(floor) <= Decimal(case['amount']):
+            return
+        case = next((c for c in cases if Decimal(c['amount']) == Decimal(floor)), None)
+        if (not case or not case.get('depth_covers_size') or case.get('execution_gaps')
+                or case.get('price_basis') != 'OFFER' or case['leg_values'].keys() != group['weights'].keys()
+                or any(gap['kind'] != 'IDEAL' for gap in case.get('price_gaps', {}).values())):
+            return
+        review['benchmark_pct'] = case['pct']
     trials = case.get('research_only', {})
     trial = trials.get('positive_subset') or trials.get('retain_unvalued', {})
     effects = trial.get('after_same_exit_fee') or trial.get('gross_before_costs', {})
@@ -610,7 +622,7 @@ def _retain_partial_comparison(group, cases):
             or remaining is None or Decimal(remaining) < 0 or any(Decimal(v) <= 0 for v in trial['principal_by_asset'].values())
             or any(case['leg_values'][a].get('state') not in ('OPEN_RISK', 'INTACT') for a in trial['assets'])):
         return
-    # Freeze only the reference to the smallest measured size. The figures already belong to this case.
+    # The figures already belong to this case.
     review['partial_comparison_pct'] = case['pct']
     if 'positive_subset' in trials:
         review['partial_comparison_kind'] = 'positive_subset'
@@ -1401,6 +1413,10 @@ def scenario_text(group):
             lines.append(f"仅作研究，按 {study['comparison_budget']} {unit} 试算 {parts}，{amounts}{effect}。"
                          + _subset_stress_text(trial) + rule[study['rule_review']] + '。' + study['tradeoff'])
         elif group['recovery'].get('partial_comparison_pct'):
+            if group['recovery'].get('benchmark_pct'):
+                small = min(Decimal(c['amount']) for c in group['cases'])
+                lines.append(f"{small:.2f} {group['currency']} 低于整组最低交易额，按原配比最小可行档复核。"
+                             + ('' if group['recovery'].get('partial_comparison_kind') else '局部试算不占款，保留原配比。'))
             lines.append(_partial_comparison_text(group, group['recovery']['partial_comparison_pct']))
         return ' '.join(lines)
     cases = group.get('cases') or []

@@ -533,7 +533,7 @@ def _questions(record):
             ids = recovery.get('condition_ids') or ()
             pct = (group.get('planned_pct') if group.get('decision') == 'BUY' else
                    recovery.get('comparison', {}).get('alternative_pct') or recovery.get('conditional', {}).get('pct')
-                   or group.get('planned_pct'))
+                   or group.get('planned_pct') or recovery.get('benchmark_pct'))
             cases = group.get('cases') or []
             case = next((c for c in cases if c['pct'] == pct), None) if pct else (cases[0] if cases else None)
             complete = case and case.get('leg_values', {}).keys() == group['weights'].keys()
