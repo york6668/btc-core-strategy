@@ -201,6 +201,7 @@ PERSONAL_RESULT = {
                    'For resolved_tests give recovery.reassessment, and for continued waiting a new basis and remaining_risk. '
                    'TOPUP conditions include criterion and review_of. For a discounted subset with unpriced members compare research:{discounted_assets,pct,basis,tradeoff,rule_review:KEEP|RECONSIDER|UNRESOLVED,new_weights?} in preview and adoption. '
                    'Read research_only.retain_unvalued, leave_out and no_later_fill. REFERENCE is indicative only. The service never allocates research cash. '
+                   'For missing holding-risk values compare break_even.risk_gap with no_later_fill.incremental_risk_gap. These thresholds are sensitivities only. '
                    'Read attribution, entry_paths, research_only, outcomes, return_ranges_pct and combined exposure. Judge current participation versus waiting for price and waiting for evidence. '
                    'Choose meaningful candidate sizes. Cash yields are outside this mandate’s entry and size ranking. Unknown decisive value or funding is UNRESOLVED. '
                    'Use sizes:[{pct,cost_pct?,cost_basis,horizon_days?}], books, fees and watch:{id,entry,cancel_when,valid_through}. Under earlier policies compare cash_routes, net_returns_pct, fills and marginal size. When scenarios disagree give decision_case and scenario_basis:{source,quote}. MARKET_CONDITION binds the adopted product condition_id, criterion and origin; observe its review_ref. '

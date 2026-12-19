@@ -123,6 +123,8 @@
 
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY，按固定方法“整组低点补仓的投资判断”处理。用 `trading.personal {topup_comparison:{}}` 取余款、原批次、spot_fees 与 resolved_tests。同交易对且费用条件仍适用时按各腿 MAIN 费率测算。以预览返回的 fee_basis、charges 和 execution_gaps 判定各腿费用覆盖。按净得数量计敞口，另核换币和未覆盖的税费。按各组本轮实际报价预览并以同口径采纳。先比较跌价但价值仍稳、同价出现新证据和价值同步下修。用 sizes、paths 或说明 path_gap，分别看首批、整笔、等价格、等证据与未等到修复。独立价值给有依据的区间或明确缺口。看 attribution、capacity、execution_gaps、risk_value_gaps 和共跌后下一批余力。估值、库存或成交依据缺失可能改判，填 UNRESOLVED，写明缺口和条件。估值支持但执行或敞口待核，优先给 recovery.conditional_pct、basis 和 size_reason。可主动等待时才填 WAIT。受损暂停并重评存量。按金额而非次数核对两期预留与已有占用。
 
+   仍缺持有风险终值时，查 research_only.break_even.risk_gap 及 no_later_fill.incremental_risk_gap。区分首档是否值得与多投一档是否值得。按已有敞口、共同压力和下一笔余力选择实际候选金额，说明哪些价格或价值变化会改变选择。上期试算百分比不自动沿用。反推门槛不充当估值，条件金额不预占资金。
+
    按实际支付路径核各组盘口、费用与成交深度。股票代币权益和外汇转换进入估值，费用按真实支付路径核算。VALUE 可在本轮独立估值和现价成立时参与，CONFIRMATION 用原登记条件及后置证据。BUY 给 opportunity_id、tranche_id、pct、size_reason 和完整 basket_comparison。至少比较两档，核对本批与下一批共跌损失。下一批试算不同档位时给 recovery.next_pct 和 next_size_reason。BUY 和可估的 WAIT 给 recovery.alternative_pct、tradeoff、staged。仅部分成分能独立估值且有充分折价时，必须另给 research={discounted_assets,pct,basis,tradeoff,rule_review}，据预览列候选金额、保留金额、费用、风险及是否值得改配，正式仍按原比例，不占候选资金。后续批次给变化的 increment_basis 与前次之后的新报价。逐组提交 topup.groups、retention_reason 和适用 settlements，第一句写本轮额外投入总额及待核组。接口细节见固定方法。
 
    对冲作者独立读取 `trading.personal {"hedge_only":true}`。policy.account_view.holdings 提供连接器及已核网页账本合并后的主账户底层实际持仓，position_observation 提供另一来源的合约仓位和核对时间。以 holdings 的同一底层资产合计和冻结行情判断保护价值。原生 BTC 与 BTC 理财合并后直接衡量，按 BTC 只列一次。产品行缺报价时仍评估每 BTC 的保护；其他底层资产使用同轮相关性或下跌敏感度证据。月度计划、预算、拟买金额和独立追加不进入对冲输入。主账户合约数量未知时按每 BTC 给条件方向。policy.position_confirmation 只绑定当前有据状态。主账户历史核对时间单列。已确认全平时，保护价值仍按现货和行情评估，原单的回补字段省略。

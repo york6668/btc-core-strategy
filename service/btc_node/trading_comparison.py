@@ -396,18 +396,17 @@ def _no_fill_outcomes(row, trial, paired):
     return view['after_same_exit_fee'] if paired else row['outcomes']
 
 
-def _switch_levels(cost, outcomes):
+def _switch_level(cost, net):
     """Solve V * (1 + value move) / (1 + price move) = cost, holding cash, FX and fee amounts fixed."""
-    if cost <= 0:
+    terminal = cost + net
+    if cost <= 0 or terminal <= 0:
         return {}
-    levels = {}
-    for scenario, net in outcomes.items():
-        terminal = cost + Decimal(net)
-        if terminal > 0:
-            levels[scenario] = {
-                'price_move_pct': dec._amount_text(100 * Decimal(net) / cost),
-                'value_move_pct': dec._amount_text(-100 * Decimal(net) / terminal)}
-    return levels
+    return {'price_move_pct': dec._amount_text(100 * net / cost),
+            'value_move_pct': dec._amount_text(-100 * net / terminal)}
+
+
+def _switch_levels(cost, outcomes):
+    return {name: level for name, net in outcomes.items() if (level := _switch_level(cost, Decimal(net)))}
 
 
 def _priced_basis(case, trial, paired):
@@ -419,6 +418,50 @@ def _priced_basis(case, trial, paired):
         return Decimal(part['amount']) + Decimal(part['entry_fee'])
     return (sum(Decimal(v) for v in view['principal'].values()) + Decimal(view['entry_cost'])
             + (Decimal(view['same_exit_fee']) if paired else 0))
+
+
+def _risk_break_even(case, assets, cost, smaller=None):
+    """Solve only for unpriced holding risk. Never put the solution back into an estimate."""
+    gaps = set(case.get('risk_value_gaps', ())).intersection(assets)
+    if not gaps or cost <= 0:
+        return None
+    if smaller and gaps != set(smaller.get('risk_value_gaps', ())).intersection(assets):
+        return None
+    required = cost
+    unknown = {}
+    for asset in assets:
+        leg = case['leg_values'][asset]
+        if leg.get('state') not in ('INTACT', 'OPEN_RISK'):
+            return None
+        # The coefficient converts a terminal unit value to settlement cash at the original FX.
+        units = Decimal(case['attribution']['principal'][asset]) / Decimal(leg['entry'])
+        if smaller:
+            earlier = smaller['leg_values'][asset]
+            if any(leg.get(k) != earlier.get(k) for k in ('currency', 'checkpoint', 'state', 'base', 'holding_risk')):
+                return None
+            units -= Decimal(smaller['attribution']['principal'][asset]) / Decimal(earlier['entry'])
+        if units < 0:
+            return None
+        if asset in gaps:
+            if units:
+                unknown[asset] = units
+        elif leg.get('holding_risk') is not None:
+            required -= units * Decimal(leg['holding_risk'])
+        else:
+            return None
+    if not unknown:
+        return None
+    values = {a: units * Decimal(case['leg_values'][a]['base']) for a, units in unknown.items()}
+    margin = sum(values.values()) - required
+    result = {'assets': list(unknown), 'required_proceeds': dec._amount_text(max(required, Decimal(0))),
+              'margin_at_base': dec._amount_text(margin), 'one_at_a_time': {}}
+    result.update(_switch_level(required, margin))
+    for asset, units in unknown.items():
+        needed = values[asset] - margin
+        result['one_at_a_time'][asset] = {
+            'currency': case['leg_values'][asset]['currency'],
+            'required_terminal': dec._amount_text(max(needed, Decimal(0)) / units)}
+    return result
 
 
 def cash_alternatives(cases, weights):
@@ -443,6 +486,8 @@ def cash_alternatives(cases, weights):
                 trial['break_even'] = {'assets': sorted(weights.keys() - missing),
                                        'fees': 'REPEAT_ENTRY' if both else 'ENTRY_ONLY',
                                        'cost_basis': dec._amount_text(cost), 'vs_retaining': levels}
+                if risk := _risk_break_even(case, trial['break_even']['assets'], cost):
+                    trial['break_even']['risk_gap'] = risk
 
         # Compare identical cash budgets if neither waiting trigger ever arrives.
         # No forecast of a future fee, price or trigger is required for this comparison.
@@ -463,6 +508,8 @@ def cash_alternatives(cases, weights):
                 margin = _switch_levels(extra, trial['no_later_fill']['now_minus_first'])
                 if margin:
                     trial['no_later_fill']['incremental_break_even'] = margin
+                if risk := _risk_break_even(case, trial['no_later_fill']['assets'], extra, previous):
+                    trial['no_later_fill']['incremental_risk_gap'] = risk
         if trial:
             case['research_only'] = trial
         previous = case
