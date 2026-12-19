@@ -736,38 +736,52 @@ def cash_observation(payload):
         same_check = bool(detail and opened and millis(detail['as_of']) >= millis(opened))
         # Only reuse a same-day cap with current signed positions and the complete
         # prior 24 hours of debits. A product subscription quota is not a redemption limit.
-        checked = bool(fresh and 'rows' in redemptions and millis(redemptions['requested_at']) >= millis(opened))
-        records = [r for r in redemptions.get('rows', {}).values() if r['asset'] == unit] if checked else []
-        same_day = bool(checked and detail and current and utc(detail['as_of']).date() == utc(spot['as_of']).date()
+        checked = bool(opened and 'rows' in redemptions and millis(redemptions['requested_at']) >= millis(opened))
+        records = {key: r for key, r in redemptions.get('rows', {}).items() if r['asset'] == unit} if checked else {}
+        same_day = bool(fresh and checked and detail and current and utc(detail['as_of']).date() == utc(spot['as_of']).date()
                         and millis(spot['as_of']) - millis(detail['as_of']) < 86400000
                         and shares is not None and all(r.get('collateral') is not None for r in plans))
-        used = sum((Decimal(r['amount']) for r in records if r['status'] != 'FAILED'), Decimal(0))
-        pending = any(r['status'] == 'CREATED' for r in records)
-        if any(r['status'] == 'PAID' and current and millis(r['time']) >= millis(spot['requested_at'])
-               for r in records):
-            pending = True
+        used = sum((Decimal(r['amount']) for r in records.values() if r['status'] != 'FAILED'), Decimal(0))
+        # A transfer can appear in both the redemption log and the dated
+        # statement. Withhold its principal, not the entire currency balance.
+        in_flight = {key: Decimal(r['amount']) for key, r in records.items()
+                     if r['status'] == 'CREATED' or (r['status'] == 'PAID' and current
+                         and millis(r['time']) >= millis(spot['requested_at']))}
+        reference = spot.get('as_of') or opened
+        exclude_future = []
+        for key, event in web.get('cash_events', {}).items():
+            if (event['kind'] != 'MATURITY' or not event.get('active', True) or event['currency'] != unit
+                    or reference and millis(event['settles_at']) <= millis(reference)):
+                continue
+            amount = Decimal(event['quantity'])
+            other = records.get(key)
+            if other and (other['status'] != 'CREATED' or Decimal(other['amount']) != amount):
+                # A terminal status or conflicting amount cannot support a second future inflow.
+                exclude_future.append(key)
+                if Decimal(other['amount']) == amount:
+                    continue
+            in_flight[key] = max(in_flight.get(key, Decimal(0)), amount)
+        overlap = sum(in_flight.values(), Decimal(0))
         verified = same_check or same_day
         redeemable = None
-        difference = Decimal(0)
+        difference = held = Decimal(0)
         if verified:
-            limit = min(Decimal(detail['available']), max(Decimal(0), Decimal(detail['daily_limit']) - used))
+            # The daily cap is a separate bound. Do not subtract an in-flight
+            # redemption again from a quota already reduced by that debit.
+            quota = max(Decimal(0), Decimal(detail['daily_limit']) - used)
+            available = Decimal(detail['available'])
             if product is not None:
-                limit = min(limit, product)
-            redeemable = min(limit, shares) if shares is not None else limit
-            # A current redemption view or signed position may exceed LD.free.
-            # Only the unmatched part can enter a conditional comparison, never
-            # locked shares, unavailable products or a stale standalone balance.
+                available = min(available, product)
+            covered = min(available, shares) if shares is not None else available
+            redeemable = min(quota, max(Decimal(0), covered - overlap))
+            held = min(quota, covered) - redeemable
+            limit = min(quota, max(Decimal(0), available - overlap))
             if limit > redeemable and not any(Decimal(certificate.get(k) or 0)
                                               for k in ('locked', 'withdrawing', 'freeze')):
                 difference = limit - redeemable
-        reference = spot.get('as_of') or opened
-        # A separately dated maturity may belong to this same product.
-        overlap = any(ev['kind'] == 'MATURITY' and ev.get('active', True) and ev['currency'] == unit
-                      and (not reference or millis(ev['settles_at']) > millis(reference))
-                      for ev in web.get('cash_events', {}).values())
-        if overlap or pending:
-            redeemable = ceiling = None
-            difference = Decimal(0)
+        elif ceiling is not None:
+            held = min(ceiling, overlap)
+            ceiling -= held
         planning = redeemable + difference if redeemable is not None else ceiling
         source = ('FLEXIBLE_AVAILABLE' if same_check else 'SIGNED_POSITION_AND_DAILY_LIMIT' if same_day
                   else 'SIMPLE_EARN' if fresh else 'LD_SHARES' if certificate else None)
@@ -801,10 +815,13 @@ def cash_observation(payload):
             'planning_extra': number(planning) if planning is not None and redeemable is None else number(difference),
             'arrival': 'SAME_DAY_TO_SPOT' if redeemable else None,
             'coverage': 'CONFIRMED_COMPONENTS' if known else 'UNOBSERVED',
-            **({'last_flexible_check': {**detail, 'used': verified and not overlap and not pending}} if detail else {}),
+            **({'last_flexible_check': {**detail, 'used': verified}} if detail else {}),
             **({'redeemed_24h': number(used)} if checked else {}),
-            **({'gap': 'PENDING_CREDIT'} if pending or overlap else
-               {'gap': 'RECONCILE_EARN_SHARES', 'ld_free': number(shares)} if difference else
+            **({'earn_overlap_held': number(held)} if held else {}),
+            **({'exclude_maturities': sorted(exclude_future)} if exclude_future else {}),
+            **({'ld_free': number(shares)} if difference else {}),
+            **({'gap': 'PENDING_CREDIT'} if overlap or exclude_future else
+               {'gap': 'RECONCILE_EARN_SHARES'} if difference else
                {'gap': 'VERIFY_REDEMPTION_AND_CREDIT_TIME'} if not verified and ceiling else {})}
     return out, max(times, key=millis) if times else None
 
@@ -824,6 +841,9 @@ def planning_funds(payload, baskets, schedule=None):
     balances, eligible, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}
     cash_sources, cash_at = cash_observation(payload)
     web = payload.get('web', {})
+    exclude = {ref for source in cash_sources.values() for ref in source.get('exclude_maturities', ())}
+    cash_events = {key: ({**event, 'active': False} if key in exclude else event)
+                   for key, event in web.get('cash_events', {}).items()}
     for unit in dict.fromkeys((*STABLECOINS, *scheduled)):
         row = rows.get(unit, {})
         holding = binance_ledger.portfolio_holding(unit, row, spot) if row else {}
@@ -898,7 +918,7 @@ def planning_funds(payload, baskets, schedule=None):
             'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
             'cash_sources': cash_sources, 'pool': pool, 'spot_fees': web.get('spot_fees', {}),
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
-            'scheduled_dates': schedule or {}, 'cash_events': web.get('cash_events', {}),
+            'scheduled_dates': schedule or {}, 'cash_events': cash_events,
             'spot_settlement': web.get('main_api', {}).get('settlement', {}),
             'cash_yield': rates,
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()},

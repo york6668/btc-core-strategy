@@ -181,8 +181,10 @@ def account_statement_text(statement, pool):
                 parts = [f"现货可用 {money(source['spot_free'])}"] if source.get('spot_free') is not None else []
                 if source.get('redeemable') is not None:
                     parts.append(f"活期可赎 {money(source['redeemable'])}，按当日到账计，支付前核到账与报价")
+                if source.get('earn_overlap_held'):
+                    parts.append(f"活期中可能与在途或到期款重合的 {money(source['earn_overlap_held'])} 已留出")
                 if Decimal(source.get('planning_extra') or '0'):
-                    if source.get('gap') == 'RECONCILE_EARN_SHARES':
+                    if source.get('gap') == 'RECONCILE_EARN_SHARES' or source.get('ld_free') is not None:
                         parts.append(f"可赎额与份额相差 {money(source['planning_extra'])}，仅作条件测算")
                     else:
                         parts.append(f"另有理财 {money(source['planning_extra'])} 待核可赎额度与到账时间")
