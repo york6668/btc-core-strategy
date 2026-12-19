@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 from http.client import HTTPException
+from time import monotonic, sleep
 import json
 
 from . import binance_prices, trading_decisions as dec
@@ -370,16 +371,44 @@ def readback_check(record, confirmed_at):
     if utc(at) >= deadline:
         return {**evidence, 'checked_at': at, 'status': 'EXPIRED'}
     try:
-        content, receipt = binance_prices.perpetual_book(timeout=2)
-        quote = book(content, receipt)
-        at = stamp()
-        evidence.update(receipt=receipt, quote=quote)
-        if utc(at) >= deadline:
-            return {**evidence, 'checked_at': at, 'status': 'EXPIRED'}
-        if (utc(quote['observed_at']) < utc(confirmed_at) or utc(receipt['requested_at']) < utc(confirmed_at)
-                or utc(quote['received_at']) > utc(at) or millis(at) - millis(quote['observed_at']) > 60_000):
-            return {**evidence, 'checked_at': at, 'status': 'UNVERIFIED', 'reason': 'BOOK_TIME'}
-        _, boundary = _reprice(result, quote, payload['policy'])
+        # A request made after confirmation can return the last exchange
+        # update from just before it. Keep that observation and require a new
+        # event, without extending the read budget or the decision window.
+        stop = monotonic() + 2
+        timeout = min(2, (deadline - utc(at)).total_seconds())
+        for sample in range(2):
+            content, receipt = binance_prices.perpetual_book(timeout=timeout)
+            quote = book(content, receipt)
+            at = stamp()
+            evidence.update(receipt=receipt, quote=quote)
+            if utc(at) >= deadline:
+                return {**evidence, 'checked_at': at, 'status': 'EXPIRED'}
+            invalid = {**evidence, 'checked_at': at, 'status': 'UNVERIFIED', 'reason': 'BOOK_TIME'}
+            remaining = stop - monotonic()
+            if (remaining < 0 or utc(receipt['requested_at']) < utc(confirmed_at) or utc(quote['received_at']) > utc(at)
+                    or millis(at) - millis(quote['observed_at']) > 60_000):
+                return invalid
+            if sample:
+                first = evidence['earlier_book']['quote']
+                if (utc(receipt['requested_at']) < utc(first['received_at'])
+                        or quote['update_id'] <= first['update_id']):
+                    return invalid
+            _, boundary = _reprice(result, quote, payload['policy'])
+            if utc(quote['observed_at']) >= utc(confirmed_at):
+                break
+            if sample or boundary or remaining <= 0:
+                return invalid
+            evidence['earlier_book'] = {'quote': quote, 'receipt': receipt, 'checked_at': at, 'reason': 'BOOK_TIME'}
+            # Give the feed time to advance. Reserve at least half of the
+            # remaining window for the request and recheck both clocks.
+            lag = (utc(quote['received_at']) - utc(quote['observed_at'])).total_seconds()
+            sleep(min(lag, remaining / 2, (deadline - utc(at)).total_seconds() / 2))
+            at = stamp()
+            if utc(at) >= deadline:
+                return {**evidence, 'checked_at': at, 'status': 'EXPIRED'}
+            timeout = min(stop - monotonic(), (deadline - utc(at)).total_seconds())
+            if timeout <= 0:
+                return {**invalid, 'checked_at': at}
     except (*binance_prices.ERRORS, HTTPException, RecursionError):
         at = stamp()
         return {**evidence, 'checked_at': at, 'status': 'EXPIRED' if utc(at) >= deadline else 'UNVERIFIED',
