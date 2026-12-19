@@ -275,6 +275,57 @@ def same_horizon(a, b):
     return bool(a.get('horizon')) and a['horizon'] == b.get('horizon')
 
 
+def mark_fee_boundary(cases, cash, currency):
+    """Sensitivity only. A common fixed cost at two marks is not a tariff or an executable minimum."""
+    if len(cases) < 2:
+        return
+    first, second = cases[:2]
+    if (not same_horizon(first, second) or first['leg_values'] != second['leg_values']
+            or first.get('cost_basis') != second.get('cost_basis')
+            or any(c.get('price_basis') != 'MARK' or c.get('fee_basis') != 'ESTIMATE'
+                   or c.get('fills') or c.get('valuation_gaps') or not c.get('outcomes')
+                   or not {'BASE', 'ADVERSE'} <= c['outcomes'].keys() for c in (first, second))
+            or any(leg.get('state') not in ('OPEN_RISK', 'INTACT') for leg in first['leg_values'].values())):
+        return
+    fee = Decimal(first['estimated_cost'])
+    if not 0 < fee < Decimal(first['amount']) or fee != Decimal(second['estimated_cost']):
+        return
+    rates = {}
+    for name in ('BASE', 'ADVERSE'):
+        a, b = [(Decimal(c['outcomes'][name]) + fee) / (Decimal(c['amount']) - fee) for c in (first, second)]
+        if abs(a - b) > Decimal('1e-18'):
+            return
+        rates[name] = a
+    if rates['BASE'] <= 0:
+        return
+    cent = Decimal('0.01')
+    # First cent with positive net value in this scenario. It does not imply
+    # an adequate discount, depth, a binding fee or an instruction to spend.
+    boundary = fee + fee / rates['BASE']
+    if boundary >= Decimal(cash['base']):
+        return
+    amount = (boundary // cent + 1) * cent
+    if amount > Decimal(cash['base']):
+        return
+    change = (amount - fee) * rates['BASE'] - fee
+    adverse = (amount - fee) * rates['ADVERSE'] - fee
+    probe = {'basis': 'UNCHANGED_ESTIMATED_COST', 'currency': currency,
+             'anchors': [first['amount'], second['amount']], 'fixed_cost': first['estimated_cost'],
+             'first_positive': dec._amount_text(amount), 'base_change': dec._amount_text(change),
+             'previous_cent_change': dec._amount_text(change - cent * rates['BASE']),
+             'adverse_change': dec._amount_text(adverse),
+             'cash_after_two': dec._amount_text(Decimal(cash['base']) - 2 * amount)}
+    capacity = first['capacity']
+    if (capacity.get('combined_change_usd') is not None and capacity.get('added_change_usd') is not None
+            and Decimal(first['outcomes']['ADVERSE']) < 0):
+        added = Decimal(capacity['added_change_usd'])
+        existing = Decimal(capacity['combined_change_usd']) - added
+        inc = adverse * added / Decimal(first['outcomes']['ADVERSE'])
+        probe.update(stress_usd=dec._amount_text(existing + inc),
+                     two_batch_stress_usd=dec._amount_text(existing + 2 * inc))
+    first.setdefault('research_only', {})['mark_fee_boundary'] = probe
+
+
 def principal(case):
     # Sizing reserves the original tariff before rounding lots. The actual fee can differ.
     reserve = (case.get('charges') or {}).get('reserve_cost_pct', case['cost_pct'])

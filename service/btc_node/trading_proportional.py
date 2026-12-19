@@ -507,6 +507,7 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
                 gap['without_leg'] = case.get('research_only', {}).get('leave_out', {}).get(asset)
     trading_comparison.compare_paths(cases, request.get('paths', []))
     trading_recovery.size_capacity(cases, cash, funds)
+    trading_comparison.mark_fee_boundary(cases, cash, basket['currency'])
     trading_comparison.observed_wait(cases, quotes, basket, group, basis, previous)
     for case in cases:
         _subset_stress(case, case.get('research_only', {}).get('retain_unvalued'), basket['currency'], funds)
