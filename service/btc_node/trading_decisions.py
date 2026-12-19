@@ -2201,6 +2201,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             raise ValueError('compare future hedge outcomes over a prospective window')
         measured['protection']['until'] = until
         if 'decision_quote' in measured:
+            measured['readback_limits'] = trading_hedge.scenario_limits(measured.get('scenarios', []))
             trading_hedge.hedge_effects(measured.get('scenarios', []), measured['decision_quote'])
             if observed and 'BTC' in judgement['hedged_assets']:
                 measured['protection'].update(trading_hedge.btc_sensitivity(

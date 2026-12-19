@@ -794,10 +794,16 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
                     zone = result.get('value_zone', {})
                     action += {'NOW': '，现价先回补部分', 'ON_SIGNAL': '，首次回补等下述信号',
                                'AT_ZONE': f"，首次回补看 {zone.get('lower')}–{zone.get('upper')} USDT"}[result['cover_timing']]
-            if refreshed:
+            limits = unit.get('readback_limits')
+            if refreshed or limits is not None:
                 end = trading_hedge.advice_deadline(result).astimezone(DAY)
                 when = end.strftime('%m/%d %H:%M:%S' if end.second or end.microsecond else '%m/%d %H:%M')
-                action += f'。本轮保护判断仅在 {when} JST 前有效'
+                if limits is not None and 'CONTINUATION' in limits and 'REBOUND' in limits:
+                    boundary = (f"永续买一降至 {limits['CONTINUATION']} 或卖一升至 {limits['REBOUND']} USDT"
+                                if brief else '永续触及续跌或反弹情景价')
+                    action += f'。本轮保护判断最迟至 {when} JST，{boundary}须提前重评'
+                else:
+                    action += f'。本轮保护判断仅在 {when} JST 前有效'
             if brief:
                 limit = '' if quote else '缺本轮可成交报价，仅作条件判断。'
                 trigger = (result.get('report_focus') or {}).get('reassess_when') or unit.get('reassess_when', '')
@@ -1174,6 +1180,9 @@ def previous_display(db, *, destination, decision_id, at, before_report_id=None)
         found = ({'report_id': report['report_id'], 'completed_at': assistant['completed_at'],
                   'receipt_ref': assistant['record_ref'], 'body': assistant['body'], 'source': 'NATIVE_READBACK',
                   **member} if member['decision'] else None)
+        check = report.get('hedge_readback')
+        if found and check and check['decision'] == member['decision'] and utc(check['checked_at']) <= cutoff:
+            found['hedge_readback'] = check
     return found
 
 
@@ -2021,6 +2030,22 @@ def reconcile_archived(db, *, destination, report_id, receipt):
     return result
 
 
+def _check_displayed_hedge(db, report):
+    """Only price an actual display of the still-current, dispatch-checked main hedge."""
+    ref = ((report.get('attempt') or {}).get('hedge_check') or {}).get('decision')
+    subject = trading_policy.POSITION_SUBJECT
+    if (not ref or report.get('superseded_by') or ref not in report.get('decisions', ())
+            or ref['object_id'] != trading_decisions.PERSONAL_PREFIX + subject):
+        return None
+    record = trading_decisions.current_decision(db, subject)
+    if not record or not record['active'] or trading_decisions.binding(record) != ref:
+        return None
+    shown = _displayed_member(db, report, ref['object_id'])
+    if not shown or shown['decision'] != ref or shown.get('position_pending_review'):
+        return None
+    return trading_hedge.readback_check(record, report['receipt']['checked_at'])
+
+
 def record(db, *, report_id, action, receipt):
     row = _by_id(db, report_id, REPORT)
     value = row['payload']
@@ -2055,6 +2080,8 @@ def record(db, *, report_id, action, receipt):
             added = {'status': 'CORRECTION_REQUIRED' if match == 'MISMATCH' else 'DELIVERED',
                      'receipt': receipt, 'text_match': match}
             if added['status'] == 'DELIVERED':
+                if check := _check_displayed_hedge(db, {**value, **added}):
+                    added['hedge_readback'] = check
                 _finalize_feedback(db, value, receipt)
     elif action == 'ACKNOWLEDGE':
         new_status = _acknowledge(value, receipt)

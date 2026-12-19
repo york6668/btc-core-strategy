@@ -1,6 +1,7 @@
 """Main BTC hedge. Independent market, marginal order, dispatch and outcome clocks."""
 from datetime import datetime, timezone
 from decimal import Decimal
+from http.client import HTTPException
 import json
 
 from . import binance_prices, trading_decisions as dec
@@ -146,25 +147,35 @@ def advice_deadline(result):
     return min(utc(result['unit_assessment']['protection']['until']), utc(result['valid_until']))
 
 
-def check_price(result, quote, at, *, policy=None):
-    """Reprice original exits at dispatch. Never mutate the signed advice or reuse a stale side."""
+def scenario_limits(scenarios):
+    return {s['role']: s['exit_price'] for s in scenarios if s.get('role') in ('CONTINUATION', 'REBOUND')}
+
+
+def reached_scenario(limits, bid, ask):
+    if 'CONTINUATION' in limits and Decimal(bid) <= Decimal(limits['CONTINUATION']):
+        return {'reason': 'CONTINUATION', 'limit': limits['CONTINUATION'], 'side': 'bidPrice'}
+    if 'REBOUND' in limits and Decimal(ask) >= Decimal(limits['REBOUND']):
+        return {'reason': 'REBOUND', 'limit': limits['REBOUND'], 'side': 'askPrice'}
+    return None
+
+
+def _reprice(result, quote, policy):
+    """Use identical economic boundaries before dispatch and after confirmed display."""
     unit = result['unit_assessment']
     prior = unit['decision_quote']
-    if (millis(at) >= millis(advice_deadline(result))
-            or millis(quote['observed_at']) < millis(prior['observed_at'])
-            or not millis(quote['received_at']) <= millis(at) <= millis(quote['observed_at']) + 60_000):
-        raise Conflict('the contract evaluation window or dispatch quote expired; reassess before dispatch')
     scenarios = unit.get('scenarios', [])
     keys = {'case', 'role', 'exit_price', 'funding', 'fees_slippage', 'spot_change', 'spot_sale_cost', 'hold_cost_difference'}
     raw = [{k: v for k, v in row.items() if k in keys} for row in scenarios]
-    revised = dec.hedge_scenarios(Decimal(quote['bidPrice']), raw) if raw else []
-    hedge_effects(revised, quote)
-    changed = (sensitivities(scenarios, dispatch=True, policy=policy)
-               != sensitivities(revised, dispatch=True, policy=policy))
-    for s in revised:
-        if (s.get('role') == 'CONTINUATION' and Decimal(s['exit_price']) >= Decimal(quote['bidPrice'])
-                or s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])):
-            changed = True
+
+    def priced(book):
+        rows = dec.hedge_scenarios(Decimal(book['bidPrice']), raw) if raw else []
+        hedge_effects(rows, book)
+        return rows
+
+    revised = priced(quote)
+    boundary = reached_scenario(scenario_limits(revised), quote['bidPrice'], quote['askPrice'])
+    if boundary:
+        return revised, boundary
     limits = list(unit.get('switch_prices', ()))
     zone = result.get('value_zone', {})
     limits.extend(zone[k] for k in ('lower', 'upper') if k in zone)
@@ -174,13 +185,55 @@ def check_price(result, quote, at, *, policy=None):
     for limit in limits:
         for side in ('bidPrice', 'askPrice'):
             if _sign(Decimal(prior[side]) - Decimal(limit)) != _sign(Decimal(quote[side]) - Decimal(limit)):
-                changed = True
+                return revised, {'reason': 'PRICE_LEVEL', 'limit': limit, 'side': side}
+    # Older decisions did not persist pre-funding amounts. Compare both books on the same cost basis.
+    if sensitivities(priced(prior), dispatch=True, policy=policy) != sensitivities(revised, dispatch=True, policy=policy):
+        return revised, {'reason': 'SENSITIVITY'}
+    return revised, None
+
+
+def check_price(result, quote, at, *, policy=None):
+    """Reprice original exits at dispatch. Never mutate the signed advice or reuse a stale side."""
+    unit = result['unit_assessment']
+    prior = unit['decision_quote']
+    if (millis(at) >= millis(advice_deadline(result))
+            or millis(quote['observed_at']) < millis(prior['observed_at'])
+            or not millis(quote['received_at']) <= millis(at) <= millis(quote['observed_at']) + 60_000):
+        raise Conflict('the contract evaluation window or dispatch quote expired; reassess before dispatch')
+    revised, changed = _reprice(result, quote, policy)
     if changed:
         raise Conflict('the dispatch book crossed a decision boundary; refresh BTCUSDT-PERP, reassess and supersede the unsent report')
     checked = {'quote': quote, 'checked_at': at, 'constant_cost_sensitivity': revised}
     if 'btc_sensitivity' in unit['protection']:
         checked.update(btc_sensitivity((policy or {}).get('futures_refresh'), quote, revised))
     return checked
+
+
+def readback_check(record, confirmed_at):
+    """A later public book can invalidate advice, never its native receipt or original deadline."""
+    payload = record['payload']
+    result = payload['result']
+    deadline = advice_deadline(result)
+    evidence = {'decision': dec.binding(record), 'confirmed_at': confirmed_at, 'until': stamp(deadline)}
+    at = stamp()
+    if utc(at) >= deadline:
+        return {**evidence, 'checked_at': at, 'status': 'EXPIRED'}
+    try:
+        content, receipt = binance_prices.perpetual_book(timeout=2)
+        quote = book(content, receipt)
+        at = stamp()
+        evidence.update(receipt=receipt, quote=quote)
+        if utc(at) >= deadline:
+            return {**evidence, 'checked_at': at, 'status': 'EXPIRED'}
+        if (utc(quote['observed_at']) < utc(confirmed_at) or utc(receipt['requested_at']) < utc(confirmed_at)
+                or utc(quote['received_at']) > utc(at) or millis(at) - millis(quote['observed_at']) > 60_000):
+            return {**evidence, 'checked_at': at, 'status': 'UNVERIFIED', 'reason': 'BOOK_TIME'}
+        _, boundary = _reprice(result, quote, payload['policy'])
+    except (*binance_prices.ERRORS, HTTPException, RecursionError):
+        at = stamp()
+        return {**evidence, 'checked_at': at, 'status': 'EXPIRED' if utc(at) >= deadline else 'UNVERIFIED',
+                'reason': 'NO_VALID_BOOK'}
+    return {**evidence, 'checked_at': at, 'status': 'REASSESS' if boundary else 'IN_RANGE', **(boundary or {})}
 
 
 def dispatch_check(record):

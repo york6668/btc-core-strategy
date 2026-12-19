@@ -152,7 +152,8 @@ def prior_position(db, destination, position, at):
     ref = shown['decision']
     objects = Entities(db)
     prior = objects.get(ref['kind'], ref['object_id'], version=ref['version'])
-    view = _fields(shown, ('report_id', 'completed_at', 'decision', 'position_line', 'position_pending_review'))
+    view = _fields(shown, ('report_id', 'completed_at', 'decision', 'position_line', 'position_pending_review',
+                           'hedge_readback'))
     if not prior or binding(prior) != ref:
         return view
     choice = trading_portfolio._choice(prior)

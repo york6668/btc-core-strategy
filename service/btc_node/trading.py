@@ -771,6 +771,18 @@ def _monthly_btc_low_review(db, run, policy, result):
 
 
 def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=None, frozen_display=False):
+    state = _personal_state(db, record, policy, run, market_inputs=market_inputs, portfolio=portfolio,
+                            frozen_display=frozen_display)
+    if record and record['payload']['subject'] == trading_policy.POSITION_SUBJECT:
+        from .trading_delivery import previous_display
+        previous = previous_display(db, destination=destination(db), decision_id=record['object_id'], at=run['known_at'])
+        check = (previous or {}).get('hedge_readback')
+        if check and check['decision'] == reference(record) and check['status'] != 'IN_RANGE':
+            return {**state, 'status': 'NEEDS_REVIEW', 'hedge_readback': check}
+    return state
+
+
+def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen_display):
     from . import trading_decisions as decisions
     if (record and not frozen_display and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
             and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW):

@@ -177,10 +177,10 @@ def bnb_burn_share(inputs):
     return {'end_date': fees['day'], 'windows': windows, 'sources': [fees['source'], burn['source']]} if windows else {}
 
 
-def get(url, *, dated_history=False):
+def get(url, *, dated_history=False, timeout=6):
     start = stamp()
     request = Request(url, headers={'User-Agent': 'Mozilla/5.0 (public market data)', 'Cache-Control': 'no-cache'})
-    with urlopen(request, timeout=6) as response:
+    with urlopen(request, timeout=timeout) as response:
         if response.geturl() != url or (not dated_history and int(response.headers.get('Age') or 0) > 60):
             raise ValueError('public market response was redirected or cached')
         content = response.read(2_000_001).decode()
@@ -199,8 +199,8 @@ def ticker(pair):
     return content, receipt
 
 
-def perpetual_book():
-    content, receipt = get(BTC_PERPETUAL_BOOK)
+def perpetual_book(*, timeout=6):
+    content, receipt = get(BTC_PERPETUAL_BOOK, timeout=timeout)
     return content, {**receipt, 'instrument': 'BTCUSDT-PERP'}
 
 

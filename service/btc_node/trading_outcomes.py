@@ -7,7 +7,7 @@ import re
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
-from . import binance_prices, trading_decisions as dec, trading_delivery as delivery, trading_portfolio
+from . import binance_prices, trading_decisions as dec, trading_delivery as delivery, trading_hedge, trading_portfolio
 from .codec import Conflict, encode, millis, stamp, utc
 from .entities import Entities
 
@@ -532,6 +532,16 @@ def _key(item):
 def _hedge_observations(item, view, report):
     """Show the delivered result first. Earlier clocks explain price drift at the same exit."""
     observed = item['observed']
+    # The first comparable trade is a price proxy, separate from a later executable book.
+    check = (report.get('attempt') or {}).get('hedge_check') or {}
+    if check.get('decision') == item['target'] and observed.get('entry') is not None:
+        limits = trading_hedge.scenario_limits(check.get('constant_cost_sensitivity', ()))
+        edge = trading_hedge.reached_scenario(limits, observed['entry'], observed['entry'])
+        if edge:
+            observed['entry_reached_scenario'] = {k: edge[k] for k in ('reason', 'limit')}
+    readback = report.get('hedge_readback')
+    if readback and readback['decision'] == item['target']:
+        observed['hedge_readback'] = readback
     observed.update({k: view[k] for k in ('gross_per_btc', 'funding', 'fees_slippage', 'hold_cost_difference',
                                            'entry_minus_research', 'taker_fee_sensitivity') if k in view})
     samples = view.get('samples') or {}
@@ -552,7 +562,6 @@ def _hedge_observations(item, view, report):
     if view.get('research_reference') is not None:
         price = view['research_reference']
         comparison['research'] = {'price': price, **price_effect(price)}
-    check = (report.get('attempt') or {}).get('hedge_check') or {}
     completed = utc(report['receipt']['assistant']['completed_at'])
     for stage, quote in (('decision', view.get('decision_quote')), ('dispatch', check.get('quote'))):
         if not isinstance(quote, dict) or quote.get('instrument') != 'BTCUSDT-PERP':

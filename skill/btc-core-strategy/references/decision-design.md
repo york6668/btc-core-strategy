@@ -220,6 +220,8 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 
 公开冻结后取 trading.book_quote 的 symbol=BTCUSDT-PERP。unit_assessment.basis、current_price 保留冻结合约研究价，decision_quote 传本轮返回的 source。按买一比较新开、卖一比较现有空单继续相对现在回补。scenarios 每项用 exit_price、fees_slippage、funding 和有符号的 hold_cost_difference（未来回补成本减现在回补成本），未知为 null。拿不到盘口时用 quote_gap 替代 decision_quote，给条件方向、不报 NOW。会反转理由的价格填 switch_prices。发出前服务重核最新盘口，跨过价带、判断界线、盈亏符号或已过期时，按本轮原市场重新报价、重评及替换尚未送出的版本。已发或 UNKNOWN 沿原投递核实。
 
+核收全文后，原报告的 hedge_readback 只核当时仍适用的主账户保护决定。IN_RANGE 仅表示所取盘口未触发原条件，不能证明期间一直未越界。REASSESS 记录触及的情景、价位或成本敏感性变化，EXPIRED 表示原时限已过，UNVERIFIED 表示缺可靠的核收后盘口。后三者沿原决定重评，核最新盘口、账户时点、风险及期限，说明原来的取舍是否仍成立。原回执、原测算与复评各自保留。到期结果的 observed.entry_reached_scenario 单独标明起算成交已到达的情景价，成交记录不能替代当时可交易深度。
+
 资金费尚不能定额时保留 funding=null。在有交易成本情景的一侧，服务按每 BTC 单列新开或续持的未计资金费差额，完整净额留空。送前按同一成本假设检查复测、续跌和反弹的差额是否变号。续跌与反弹只在同一费用口径下比较合计符号。若资金费的不确定性足以改变首选，说明翻转所需的有符号金额及复核时点。结算后核原期限内的真实资金费，不能用此前估算代填。
 
 可行方向给 unit_assessment.protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?}。until 取保护的经济终点，与定时复核分开。alternative 为另一可行方向，后三种取舍写同一期限的风险和净效果，scale 说明保护范围及规模依据，release 说明减保或退出条件。scenarios 的同期限比较增加 role、spot_change、spot_sale_cost。CONTINUATION 跌破同合约 recent_low 且低于现价，REBOUND 回到现价以上，RETEST 仅重试前低。更远期情景不填 role。各值均为每 BTC 的 USDT，spot_change 是保留现货的有符号变动，spot_sale_cost 是立即卖出单位成本。资金费有符号，未知成本或现货变动给 null。合约毛额与净额分开，有依据才计算一单位现货配一单位空单的情景净值。缺同期限破位或反弹估计时用 gap 解释影响并给能改判的观察。续跌幅度参照同窗波动、订单深度或历史相似破位，轻微跌破不能代替重大损失估算。给定一条净盈利的延续路径和一条净亏损的反弹路径时，two_case_break_even_pct 表示只在这两个结果中保护净值持平所需的延续概率。实际概率及更深风险另核。
