@@ -1130,6 +1130,27 @@ def _basket_comparison(raw, policy, judgement):
     return comparison
 
 
+def _monthly_amount_pair(text, unit):
+    amount = r'(?<![\d.])[+＋−-]\s*\d+(?:,\d{3})*(?:\.\d+)?\s*'
+    currency = re.escape(unit)
+    pair = amount + '(?:' + currency + r'\s*)?[／/、，,和与]\s*' + amount + currency
+    if re.search(pair, text, re.I):
+        return True
+    return any('基础' in line and ('压力' in line or '不利' in line)
+               and len(re.findall(amount + currency, line, re.I)) >= 2
+               for line in re.split(r'[。！？\n]', text))
+
+
+def _bind_monthly_spot(comparison, view):
+    if view is None:
+        return
+    gap = comparison.get('gap', '')
+    if gap and view.get('summary') and _monthly_amount_pair(gap, view['currency']):
+        raise ValueError('keep comparison_at_price.gap for missing evidence and its impact only. '
+                         'Remove the manual amount pair and use current_spot.summary from the monthly preview')
+    comparison['current_spot'] = view
+
+
 def _monthly_rationale(policy, judgement, reason):
     """Use the actual runner-up, direction, cash return and fees of the frozen decision."""
     comparison = judgement['comparison_at_price']
@@ -1141,8 +1162,7 @@ def _monthly_rationale(policy, judgement, reason):
     if values.keys() != {'BASE', 'STRESS'}:
         raise ValueError('pair the reported BASE and STRESS cases or omit both labels')
     unit = policy['currency']
-    pair = r'[+−-]\d+(?:\.\d+)?\s*(?:[／/、和与])\s*[+−-]\d+(?:\.\d+)?\s*' + re.escape(unit)
-    if any('基础' in s and '压力' in s and (re.search(pair, s) or '基础情景净差约' in s)
+    if any('基础' in s and '压力' in s and (_monthly_amount_pair(s, unit) or '基础情景净差约' in s)
            for s in re.split(r'[。！？\n]', reason)):
         raise ValueError('remove the hand-written pair of amounts from the rationale when using report_as')
     scope = '仅按可比部分估算，' if comparison.get('gap') else '同一持有期内，'
@@ -2309,8 +2329,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
                 from .trading_comparison import monthly_spot
                 view = monthly_spot(database, run, binding(public), policy, selected, comparison['paths'],
                                     _evidence(evidence, required=False))
-                if view is not None:
-                    comparison['current_spot'] = view
+                _bind_monthly_spot(comparison, view)
         else:
             if 'calendar' in policy:
                 judgement['month'] = _monthly_window(policy, judgement, run)

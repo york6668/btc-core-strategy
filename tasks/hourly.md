@@ -107,7 +107,7 @@
 
    定投 comparisons 中选中档只填 amount，其他档各给 amount 和理由。需要展示本轮情景差额时，把可比的两条 cases 分别标 report_as=BASE 和 STRESS，由服务按选中档减次选档生成两项净差额。理由只写决策依据、未估成分及差额适用范围。沿用部分旧输入时也重新核对各档价格、收益、费用和次选金额，不抄上次的差额。
 
-   加密和股票代币定投用 `trading.personal {monthly_comparison:{subject,amounts,evidence,research_amounts?}}` 核当轮直购试算。amounts 列部分金额字符串，evidence 列本轮各腿盘口的 source，采纳时给该定投成员同一批证据。按 current_spot.full_minus 区分扣费后已估部分、缺值部分的打平要求和取整留存。缺值不默认跟随现金收益，gap 说明影响和改判依据。计划日另外取价。
+   加密和股票代币定投用 `trading.personal {monthly_comparison:{subject,amounts,evidence,research_amounts?}}` 核当轮直购试算。amounts 列部分金额字符串，evidence 列本轮各腿盘口的 source，采纳时给该定投成员同一批证据。按 current_spot.full_minus 区分扣费后已估部分、缺值部分的打平要求和取整留存。读取 current_spot.summary 与各档数据核差额。comparison_at_price.gap 只写缺什么、影响和改判依据，不手填成对金额。未估部分保留打平要求。计划日另外取价。
 
    月度三组按原配比评估。另用 trading.portfolio_decision 顶层 spot_discipline={decision:HOLD／REDUCE／UNRESOLVED,reason} 评估存量，逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持给 reductions（原币数量）及 cases[asset]={source,quote,tradeoff}，核对减持前后数量与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
 

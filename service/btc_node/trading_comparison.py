@@ -169,6 +169,27 @@ def _monthly_spot_delta(full, other, changed, terminal, rates, estimates):
     return result
 
 
+def _monthly_spot_summary(base, unit, differences):
+    """Describe the computed order differences without relying on restated amounts in the evidence gap."""
+    lines = []
+    for key, change in differences.items():
+        net = change.get('covered_net')
+        if not net:
+            continue
+        other = '研究配比' if key == 'research' else f'{key} {unit}'
+        missing = change['unvalued']
+        scope = '仅计可估成分，' if missing else ''
+        line = (f"足额 {base} {unit} 相对 {other}，{scope}基础净差约 {Decimal(net['base']):+.2f} {unit}，"
+                f"压力净差约 {Decimal(net['adverse']):+.2f} {unit}。")
+        if missing:
+            match = change['unvalued_proceeds_to_match']
+            line += (f"两种情景下，{'、'.join(missing)} 的净回款差分别达到 "
+                     f"{Decimal(match['base']):+.2f} 和 {Decimal(match['adverse']):+.2f} {unit} 时打平。")
+        lines.append(line)
+    if lines:
+        return '按当前卖盘试算买入，退出沿用同档吃单费率，留存按面额计。' + ''.join(lines)
+
+
 def monthly_spot(db, run, market, policy, inputs, paths, evidence):
     """Reference at current direct spot quotes. No forecast of the plan-date execution price."""
     from . import trading_entry as entry
@@ -230,9 +251,10 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence):
             continue
         changed = {a for a in weights if paths[base]['assets'][a] != paths[key]['assets'][a]}
         differences[key] = _monthly_spot_delta(amounts[base], other, changed, terminal, rates, known)
+    summary = _monthly_spot_summary(base, unit, differences)
     return {**result, 'valuation_gaps': value_gaps, 'valuation_fx': marks,
             'exit_assumption': 'SAME_TAKER_RATE', 'cash_assumption': 'PAR', 'paths': amounts,
-            'full_minus': differences}
+            'full_minus': differences, **({'summary': summary} if summary else {})}
 
 
 def monthly_preview(db, run, market, policy, inputs, request):
