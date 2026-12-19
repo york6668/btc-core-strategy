@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
+from http.client import HTTPException
 import json
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -299,17 +300,25 @@ def _history(path, start, end):
     return rows, content, receipt
 
 
-def trade_sample(start, end, *, first):
+def trade_sample(start, end, *, first, spot=False):
     """Use a bounded, complete exchange slice; reject an ambiguous tail, never use a later close."""
     for width in (1000, 10_000, 60_000):
         a, b = (start, min(end, start + width)) if first else (max(start, end - width), end)
-        rows, content, receipt = _history('aggTrades', a, b)
+        if spot:
+            url = binance_prices.SPOT + 'aggTrades?' + urlencode(
+                {'symbol': 'BTCUSDT', 'startTime': a, 'endTime': b, 'limit': 1000})
+            content, receipt = binance_prices.get(url, dated_history=True, timeout=2)
+            rows = json.loads(content, parse_float=Decimal)
+            if not isinstance(rows, list) or receipt['url'] != url or millis(receipt['received_at']) < b:
+                raise ValueError('unconfirmed BTCUSDT spot history')
+        else:
+            rows, content, receipt = _history('aggTrades', a, b)
         if not rows:
             if a == start and b == end:
                 break
             continue
         return _trade_point(rows, a, b, first=first), content, receipt
-    raise Conflict('no nearby contract trade inside the original window; retain the price gap')
+    raise Conflict('no nearby trade inside the original window; retain the price gap')
 
 
 def _trade_point(rows, a, b, *, first):
@@ -324,6 +333,28 @@ def _trade_point(rows, a, b, *, first):
         raise ValueError('use a positive trade price and quantity')
     return {'at': timestamp(sample['T']), 'price': dec._amount_text(price),
             'trade_id': sample['a'], 'quantity': sample['q']}
+
+
+def _paired_spot(db, run, samples, refs, start, entry_end, end):
+    """Sample each market from the original edges. Retain the actual lead or lag of each instrument."""
+    from .trading import register_evidence
+    reads = {}
+    for key, last in (('entry', entry_end - 1), ('exit', end)):
+        try:
+            reads[key] = trade_sample(start, last, first=key == 'entry', spot=True)
+        except (*binance_prices.ERRORS, HTTPException, RecursionError):
+            return {'gap': 'SPOT_' + key.upper() + '_UNVERIFIED'}
+    opened = max(millis(samples['entry']['at']), millis(reads['entry'][0]['at']))
+    closed = min(millis(samples['exit']['at']), millis(reads['exit'][0]['at']))
+    if opened >= closed:
+        return {'gap': 'NO_COMMON_WINDOW'}
+    spot = {}
+    for key, (point, raw, receipt) in reads.items():
+        ref = register_evidence(db, {**run, 'known_at': receipt['received_at']}, source='Binance BTCUSDT spot aggTrades',
+                                url=receipt['url'], observed_at=point['at'], retrieved_at=receipt['received_at'], content=raw)
+        refs.append(ref)
+        spot[key] = {**point, 'source': ref, 'distance_ms': abs(millis(point['at']) - (start if key == 'entry' else end))}
+    return spot
 
 
 def hedge_history(db, run, request):
@@ -365,6 +396,7 @@ def hedge_history(db, run, request):
     except binance_prices.ERRORS:
         # Funding unavailable is distinct from an observed empty interval.
         pass
+    samples['spot'] = _paired_spot(db, run, samples, refs, start, entry_end, end)
     proof = {'target': dec.binding(record), 'condition_id': condition['id'], 'anchor': anchor, 'end_ms': end,
              'samples': samples, 'funding': funding, 'evidence': refs}
     digest = db.put_blob(encode(proof))
@@ -390,6 +422,14 @@ def hedge_sample(db, record, data, anchor, due, condition_id, known, evidence):
             or samples['entry']['at'] != data['start_at'] or data['exit_price'] != samples['exit']['price']
             or data.get('funding') != proof['funding']):
         raise Conflict('use the unmodified prices, window and evidence of this exact target')
+    spot = samples.get('spot')
+    if spot is not None and 'gap' not in spot:
+        for key in ('entry', 'exit'):
+            last = hedge_entry_end(record['payload']['result'], due) - 1 if key == 'entry' else due
+            point = _spot_point(db, 'BTCUSDT', spot[key]['source'], evidence, known, anchor['eligible_ms'], last,
+                                first=key == 'entry')
+            if point != spot[key]:
+                raise Conflict('use the bound spot trades at the original hedge window edges')
     return samples
 
 
@@ -547,6 +587,8 @@ def _hedge_observations(item, view, report):
     samples = view.get('samples') or {}
     if samples.get('exit'):
         observed['exit_sample_at'] = samples['exit']['at']
+    if 'spot_comparison' in view:
+        observed['spot_comparison'] = view['spot_comparison']
     if view.get('gross_per_btc') is None:
         return
     gross, exit_price = Decimal(view['gross_per_btc']), Decimal(view['exit_price'])

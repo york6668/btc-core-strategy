@@ -344,6 +344,7 @@ TRADING_FIELDS = {
                 'benchmark_comparison': {**OBJECT, 'description': 'Monthly benchmark or kind TOPUP, HEDGE or SPOT. '
                      'Use outcome=MEASURED for returns alone. Use clock=DELIVERED with report_id or DECISION, '
                      'start_at, end_at, basis and later evidence. Preserve the original assessment horizon. '
+                     'For HEDGE return all book_quote evidence. The service derives spot_change from paired BTCUSDT trades. '
                      'For SPOT use the portfolio target, condition_id, asset and currency from performance. '
                      'For a full MONTHLY, TOPUP or portfolio SPOT window, sampling=FUND_SESSION uses each '
                      'price_paths asset’s fund_history source. SPOT_TRADES uses trades {entry,exit}, distribution '

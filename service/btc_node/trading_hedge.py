@@ -76,6 +76,25 @@ def hedge_effects(scenarios, quote):
             s['basis_change'] = dec._amount_text(Decimal(s['exit_price']) - Decimal(quote['bidPrice']) - change)
             if 'per_btc' in s:
                 s['per_btc']['keep_existing'] = dec._amount_text(change + net) if net is not None else None
+        if s.get('role'):
+            _sale_parity(s)
+
+
+def _sale_parity(case):
+    """At equal proceeds, spot change + sale cost + incremental short return sum to zero."""
+    spot = ('spot_change', 'spot_sale_cost')
+    known = sum((Decimal(case[k]) for k in spot if case.get(k) is not None), Decimal(0))
+    for leg, net, partial in (
+            ('new_short', 'net_per_btc', 'open_before_funding_per_btc'),
+            ('keep_vs_cover', 'hold_minus_cover_per_btc', 'hold_before_funding_per_btc')):
+        # An unknown signed funding transfer belongs on the left of the equation, never in a net return.
+        value = case.get(net) if case.get('funding') is not None else case.get(partial)
+        if value is None:
+            continue
+        remaining = [k for k in (*spot, 'funding') if case.get(k) is None]
+        difference = dec._amount_text(-known - Decimal(value))
+        case.setdefault('sale_parity', {})[leg] = (
+            {'terms': remaining, 'break_even_sum': difference} if remaining else {'sell_minus_hedged': difference})
 
 
 def btc_sensitivity(refresh, quote, scenarios):

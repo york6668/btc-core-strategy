@@ -780,6 +780,52 @@ def _taker_sensitivity(record, entry, outcome):
     return {'taker_fee_sensitivity': result}
 
 
+def _hedge_spot_comparison(view, supplied):
+    """Per BTC, compare keeping spot, selling to cash at par and keeping the same risk unit hedged."""
+    samples = view['samples']
+    spot = samples.get('spot')
+    change = dec._decimal(supplied, 'spot change per BTC', signed=True) if supplied is not None else None
+    if spot is not None:
+        if 'gap' in spot:
+            if change is not None:
+                raise Conflict('spot trades are not verified for the original hedge window')
+            view['spot_comparison'] = spot
+            return
+        entry, exit_price = (Decimal(spot[k]['price']) for k in ('entry', 'exit'))
+        if change is not None and change != exit_price - entry:
+            raise Conflict('the spot change differs from the paired BTCUSDT observations')
+        change = exit_price - entry
+        basis = Decimal(view['entry']) - entry
+        final_basis = Decimal(view['exit_price']) - exit_price
+        comparison = view['spot_comparison'] = {
+            'price_basis': 'PUBLIC_TRADE_PROXY', 'unit': 'USDT/BTC',
+            'spot_change': dec._amount_text(change), 'entry_basis': dec._amount_text(basis),
+            'exit_basis': dec._amount_text(final_basis), 'basis_change': dec._amount_text(final_basis - basis),
+            'sell_minus_hold_before_sale_cost': dec._amount_text(-change)}
+        for k in ('entry', 'exit'):
+            comparison[k] = {'price': spot[k]['price'], 'at': spot[k]['at'], 'distance_ms': spot[k]['distance_ms'],
+                             'spot_minus_perp_ms': millis(spot[k]['at']) - millis(samples[k]['at'])}
+        # Selling or keeping an unhedged unit assumes an existing short is covered now.
+        # Only the future-versus-immediate cover cost belongs to the retained hedge.
+        if view['position_status'] == 'ABSENT':
+            effect, mode = view['net_per_btc'], 'NEW_SHORT'
+            if effect is None:
+                effect = view.get('taker_fee_sensitivity', {}).get('before_slippage_per_btc')
+                mode = 'NEW_SHORT_BEFORE_SLIPPAGE'
+        elif view['position_status'] == 'PRESENT':
+            effect, mode = view.get('hold_minus_cover'), 'KEEP_VS_COVER'
+        else:
+            effect = None
+        if effect is not None:
+            combined = change + Decimal(effect)
+            comparison.update(hedge_basis=mode, spot_with_hedge=dec._amount_text(combined),
+                              sell_minus_hedged_before_sale_cost=dec._amount_text(-combined))
+    if change is not None:
+        # Preserve the original unit fields for older observations. A fee sensitivity is not a net result.
+        view.update(spot_change=dec._amount_text(change), with_short_per_btc=(
+            dec._amount_text(change + Decimal(view['net_per_btc'])) if view['net_per_btc'] is not None else None))
+
+
 def review(objects, record, condition, data, known, *, evidence=()):
     """Score the original recommendation, never infer the investor's execution from a later price."""
     if record['kind'] != 'PLAN' or not data.get('start_at') or not data.get('end_at'):
@@ -868,10 +914,7 @@ def review(objects, record, condition, data, known, *, evidence=()):
         if data.get('hold_cost_difference') is not None and data.get('funding') is not None:
             view['hold_minus_cover'] = dec._amount_text(
                 Decimal(outcome['gross_per_btc']) + Decimal(outcome['funding']) - Decimal(outcome['hold_cost_difference']))
-        if data.get('spot_change') is not None:
-            spot = dec._decimal(data['spot_change'], 'spot change per BTC', signed=True)
-            view.update(spot_change=dec._amount_text(spot), with_short_per_btc=(
-                dec._amount_text(spot + Decimal(outcome['net_per_btc'])) if outcome['net_per_btc'] is not None else None))
+        _hedge_spot_comparison(view, data.get('spot_change'))
     elif kind == 'SPOT':
         asset = data['asset']
         path = data['price_paths'][asset]
