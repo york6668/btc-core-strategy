@@ -303,7 +303,11 @@ TRADING_FIELDS = {
     'thesis_recap': ({'target': OBJECT, 'expected_version': VERSION, 'direction': THESIS_TEST,
                       'mechanism': THESIS_TEST, 'timing': THESIS_TEST, 'lesson': TEXT, 'evidence': OBJECTS},
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
-    'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT}, PERSONAL_DECISION_FIELDS[1]),
+    'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT,
+                      'entry_reference': {**TEXT, 'type': ['string', 'null'],
+                                          'description': 'Send the current hedge policy entry_reference.revision '
+                                                         'when present. Otherwise omit this field or use null.'}},
+                     PERSONAL_DECISION_FIELDS[1]),
     'portfolio_decision': (
         {'expected_version': VERSION, 'market': OBJECT,
          'conclusion': {**TEXT, 'description': 'Reader-facing joint choice and decisive economic rationale. With a basket reserve this paragraph is the complete headline. Keep its entry levels and review schedule in the internal watch.'},
