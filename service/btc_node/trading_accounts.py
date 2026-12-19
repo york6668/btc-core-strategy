@@ -366,11 +366,13 @@ def spot_totals_refresh(db, run, material, web, bots):
     sources, _ = cash_observation({'scopes': scopes, 'web': web,
                                    'account_window_start': material['market_review']['assessed_at']})
     verify = [u for u, row in sources.items() if row.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME']
+    differences = [u for u, row in sources.items() if row.get('gap') == 'RECONCILE_EARN_SHARES']
     return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY', 'gaps': gaps,
             'funding_next': 'CHECK_REDEMPTION_LIMIT' if verify else 'CHECK_TRANSFER' if any(
-                s.get('gap') == 'PENDING_CREDIT' for s in sources.values()) else 'USE_VERIFIED_COMPONENTS',
+                s.get('gap') == 'PENDING_CREDIT' for s in sources.values()) else (
+                    'RECONCILE_EARN_SHARES' if differences else 'USE_VERIFIED_COMPONENTS'),
             'main_spot': spot['status'], 'as_of': spot['as_of'], 'cash_sources': sources,
-            'verify_flexible': verify}
+            'verify_flexible': verify, 'reconcile_flexible': differences}
 
 
 def import_snapshot(db, run, material):
@@ -726,9 +728,10 @@ def cash_observation(payload):
         shares = Decimal(certificate['free']) if certificate else None
         plans = [r for r in flexible.get('rows', {}).values() if r['asset'] == unit]
         fresh = bool(opened and 'rows' in flexible and millis(flexible['requested_at']) >= millis(opened))
-        ceiling = sum((Decimal(r['planning_limit']) for r in plans), Decimal(0)) if fresh else shares
+        product = sum((Decimal(r['planning_limit']) for r in plans), Decimal(0)) if fresh else None
+        ceiling = product if fresh else shares
         if fresh and shares is not None:
-            ceiling = min(ceiling, shares)
+            ceiling = min(product, shares)
         detail = limits.get('balances', {}).get(unit)
         same_check = bool(detail and opened and millis(detail['as_of']) >= millis(opened))
         # Only reuse a same-day cap with current signed positions and the complete
@@ -745,10 +748,18 @@ def cash_observation(payload):
             pending = True
         verified = same_check or same_day
         redeemable = None
+        difference = Decimal(0)
         if verified:
-            redeemable = min(Decimal(detail['available']), max(Decimal(0), Decimal(detail['daily_limit']) - used))
-            if ceiling is not None:
-                redeemable = min(redeemable, ceiling)
+            limit = min(Decimal(detail['available']), max(Decimal(0), Decimal(detail['daily_limit']) - used))
+            if product is not None:
+                limit = min(limit, product)
+            redeemable = min(limit, shares) if shares is not None else limit
+            # A current redemption view or signed position may exceed LD.free.
+            # Only the unmatched part can enter a conditional comparison, never
+            # locked shares, unavailable products or a stale standalone balance.
+            if limit > redeemable and not any(Decimal(certificate.get(k) or 0)
+                                              for k in ('locked', 'withdrawing', 'freeze')):
+                difference = limit - redeemable
         reference = spot.get('as_of') or opened
         # A separately dated maturity may belong to this same product.
         overlap = any(ev['kind'] == 'MATURITY' and ev.get('active', True) and ev['currency'] == unit
@@ -756,7 +767,8 @@ def cash_observation(payload):
                       for ev in web.get('cash_events', {}).values())
         if overlap or pending:
             redeemable = ceiling = None
-        planning = redeemable if redeemable is not None else ceiling
+            difference = Decimal(0)
+        planning = redeemable + difference if redeemable is not None else ceiling
         source = ('FLEXIBLE_AVAILABLE' if same_check else 'SIGNED_POSITION_AND_DAILY_LIMIT' if same_day
                   else 'SIMPLE_EARN' if fresh else 'LD_SHARES' if certificate else None)
         detail_at = (detail['as_of'] if same_check else flexible['as_of'] if fresh
@@ -786,12 +798,13 @@ def cash_observation(payload):
             'earn_as_of': detail_at, 'earn_source': source, 'transferable_wallets': transfers,
             'included': number(usable) if known else None,
             'planning_earn': number(planning) if planning is not None else None,
-            'planning_extra': number(planning) if planning is not None and redeemable is None else '0',
+            'planning_extra': number(planning) if planning is not None and redeemable is None else number(difference),
             'arrival': 'SAME_DAY_TO_SPOT' if redeemable else None,
             'coverage': 'CONFIRMED_COMPONENTS' if known else 'UNOBSERVED',
             **({'last_flexible_check': {**detail, 'used': verified and not overlap and not pending}} if detail else {}),
             **({'redeemed_24h': number(used)} if checked else {}),
             **({'gap': 'PENDING_CREDIT'} if pending or overlap else
+               {'gap': 'RECONCILE_EARN_SHARES', 'ld_free': number(shares)} if difference else
                {'gap': 'VERIFY_REDEMPTION_AND_CREDIT_TIME'} if not verified and ceiling else {})}
     return out, max(times, key=millis) if times else None
 

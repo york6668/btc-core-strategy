@@ -182,10 +182,15 @@ def account_statement_text(statement, pool):
                 if source.get('redeemable') is not None:
                     parts.append(f"活期可赎 {money(source['redeemable'])}，按当日到账计，支付前核到账与报价")
                 if Decimal(source.get('planning_extra') or '0'):
-                    parts.append(f"另有理财 {money(source['planning_extra'])} 待核可赎额度与到账时间")
+                    if source.get('gap') == 'RECONCILE_EARN_SHARES':
+                        parts.append(f"可赎额与份额相差 {money(source['planning_extra'])}，仅作条件测算")
+                    else:
+                        parts.append(f"另有理财 {money(source['planning_extra'])} 待核可赎额度与到账时间")
                 for wallet, value in source.get('transferable_wallets', {}).items():
                     parts.append(f"{wallet}可转 {money(value['quantity'])}")
                 lines.append(f"{unit} 计入 {money(source['included'])}，" + '，'.join(parts) + '。')
+            elif Decimal(source.get('planning_extra') or '0'):
+                lines.append(f"{unit} 可用额待核，理财 {money(source['planning_extra'])} 仅作条件测算。")
         for day, row in pool.get('conditional_contributions', {}).items():
             lines.append(f"{day} 定投保留原计划，用款前还须核实 {money(row['verify_before_payment'])} 到账。")
     if not statement:

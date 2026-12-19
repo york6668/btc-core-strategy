@@ -10,7 +10,7 @@
 
 公开冻结后，先看 `main_account_refresh` 和 `spot_totals_refresh.cash_sources`。核对签名程序、同一主账户、适用查询清单、时间、覆盖交易对和回执版本。新版同轮已有 `spot_ref` 时直接绑定该现货结果，缺失才复用原获准的主账户只读来源。每项按自己的 as_of 核，漏页与超时只影响对应项。先恢复原未决操作，禁止因为未取得回执改用另一程序重读。
 
-将现货可用、理财已核可赎且可在用款前到账部分、其他已核可转资金合计。USDC 和 USDT 按面额联合规划，付款前逐币核实。LD 与同份活期权益只计一次，先扣抵押、冻结、在途和已用额度。已核未来到期款只在相应日期生效。对比 `included`、`redeemable` 与 `planning_extra`。同日上限可用当期签名活期分项、LD 与完整赎回记录复核。若 `spot_totals_refresh.verify_flexible` 非空且差额影响定投、补仓或次批，绑定前只补核列出的币种可赎额度和到账条件，再读 `trading.personal_ready`。不能取得时留条件金额及需核差额，不能把未核份额当零或直接全额计入。合约保证金、未解冻款和机器人余额另列。
+将现货可用、理财已核可赎且可在用款前到账部分、其他已核可转资金合计。USDC 和 USDT 按面额联合规划，付款前逐币核实。LD 与同份活期权益只计一次，先扣抵押、冻结、在途和已用额度。已核未来到期款只在相应日期生效。对比 `included`、`redeemable` 与 `planning_extra`。同日上限可用当期签名活期分项、LD 与完整赎回记录复核。若 `spot_totals_refresh.verify_flexible` 非空且差额影响定投、补仓或次批，绑定前只补核列出的币种可赎额度和到账条件，再读 `trading.personal_ready`。若 `reconcile_flexible` 仍列出币种，按已核较小额做正式试算，超出份额的净差额只计入 `planning_extra`。差额影响选择时给出两档余力、成因待核项与改判条件，已核部分不再重复查询。不能取得时留条件金额及需核差额，不能把未核份额当零或直接全额计入。合约保证金、未解冻款和机器人余额另列。
 
 若 `spot_totals_refresh.next=CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[底层持仓合计](../skill/btc-core-strategy/references/binance-web.md#底层持仓合计)补查主账户完整总览。与机器人需要的总览合并一次。同步后重读 `trading.personal_ready`。补查失败按实际情况带 `overview_check` 继续本轮。用已核分项说明最低敞口和待核范围，别把上次总量当现量或把理财再加一次。
 
