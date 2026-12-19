@@ -200,7 +200,7 @@ PERSONAL_RESULT = {
                    'When execution or exposure evidence is missing, UNRESOLVED can give size_reason, recovery.basis and recovery.conditional_pct without reserving cash. '
                    'For resolved_tests give recovery.reassessment, and for continued waiting a new basis and remaining_risk. '
                    'TOPUP conditions include criterion and review_of. For a discounted subset with unpriced members compare research:{discounted_assets,pct,basis,tradeoff,rule_review:KEEP|RECONSIDER|UNRESOLVED,new_weights?} in preview and adoption. '
-                   'Read research_only.retain_unvalued, leave_out and no_later_fill. REFERENCE is indicative only. The service never allocates research cash. '
+                   'Read research_only.retain_unvalued, positive_subset, leave_out and no_later_fill. Positive contributions alone do not establish a discount. REFERENCE is indicative only. The service never allocates research cash. '
                    'For missing holding-risk values compare break_even.risk_gap with no_later_fill.incremental_risk_gap. These thresholds are sensitivities only. '
                    'Read attribution, entry_paths, research_only, outcomes, return_ranges_pct and combined exposure. Judge current participation versus waiting for price and waiting for evidence. '
                    'With books and fees inspect trade_band, net_after_exit and computed sizes first. Request funding_basis=CONDITIONAL to study unverified funding only. Use topup_comparison.groups with per-group pct,next_pct?,minimum_edge_pct,loss_capacity and the same books and fees for concurrent candidates. Cash yields are outside this mandate’s entry and size ranking. Unknown decisive value or funding is UNRESOLVED. '

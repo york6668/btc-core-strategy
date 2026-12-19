@@ -524,7 +524,23 @@ def cash_alternatives(cases, weights):
         # Exclude missing valuations together. Valued does not mean discounted.
         missing = set(view['missing'])
         if missing and weights.keys() - missing:
-            trial['retain_unvalued'] = leave_cash(case, weights.keys() - missing)
+            valued = weights.keys() - missing
+            trial['retain_unvalued'] = leave_cash(case, valued)
+            # A fully priced but expensive leg can erase the positive contributions
+            # of other priced legs. Compare their original quantities, without
+            # inferring a sufficient discount or reallocating the unused money.
+            net = view.get('by_asset_after_same_fees', {})
+            base = net.get('BASE', {})
+            if (view.get('fee_basis') == 'QUOTED_SIZE' and case.get('price_basis') == 'OFFER'
+                    and not case['charges'].get('conversion') and not Decimal(view['conversion_cost'])
+                    and base.keys() == valued and net.get('ADVERSE', {}).keys() == valued):
+                positive = {a for a in valued if Decimal(base[a]) > 0}
+                if (positive and any(Decimal(v) < 0 for v in base.values()) and all(
+                        case['leg_values'][a].get('state') in ('OPEN_RISK', 'INTACT')
+                        and a not in case.get('execution_gaps', {})
+                        and case.get('price_gaps', {}).get(a, {}).get('kind') in (None, 'IDEAL')
+                        for a in positive)):
+                    trial['positive_subset'] = leave_cash(case, positive)
         elif not missing and len(weights) > 1 and 'same_exit_fee' in view:
             trial['leave_out'] = {a: leave_cash(case, weights.keys() - {a}) for a in weights}
 

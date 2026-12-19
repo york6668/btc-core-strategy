@@ -402,6 +402,8 @@ def _subset_stress(case, trial, currency, funds):
     risk = {'existing_assets': current['covered_assets'], 'existing_gaps': current['gaps'],
             'existing_known_change_usd': existing, 'added_change_usd': amount_text(change),
             'settlement_currency': currency, 'valuation_fx': fx}
+    if 'verified_base' in capacity:
+        risk['conditional_funding'] = True
     for label, count in (('first', 1), ('same_size_twice', 2)):
         risk[label] = {
             'covered_change_usd': (amount_text(Decimal(existing) + count * change)
@@ -510,7 +512,8 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
     trading_comparison.mark_fee_boundary(cases, cash, basket['currency'])
     trading_comparison.observed_wait(cases, quotes, basket, group, basis, previous)
     for case in cases:
-        _subset_stress(case, case.get('research_only', {}).get('retain_unvalued'), basket['currency'], funds)
+        for comparison in ('retain_unvalued', 'positive_subset'):
+            _subset_stress(case, case.get('research_only', {}).get(comparison), basket['currency'], funds)
         _unvalued_stress(case, funds, at)
     research = request.get('research')
     if research is None:
@@ -598,7 +601,8 @@ def _retain_partial_comparison(group, cases):
             or review.get('conditional') or group.get('research_only')):
         return
     case = min(cases, key=lambda c: Decimal(c['amount']))
-    trial = case.get('research_only', {}).get('retain_unvalued', {})
+    trials = case.get('research_only', {})
+    trial = trials.get('positive_subset') or trials.get('retain_unvalued', {})
     effects = trial.get('after_same_exit_fee') or trial.get('gross_before_costs', {})
     remaining = trial.get('cash_held', trial.get('retained_before_exit'))
     if (not trial.get('principal_by_asset') or not {'BASE', 'ADVERSE'} <= effects.keys()
@@ -608,6 +612,8 @@ def _retain_partial_comparison(group, cases):
         return
     # Freeze only the reference to the smallest measured size. The figures already belong to this case.
     review['partial_comparison_pct'] = case['pct']
+    if 'positive_subset' in trials:
+        review['partial_comparison_kind'] = 'positive_subset'
 
 
 def preview(db, policy, selected, market, previous, at, request, run_ref):
@@ -1224,7 +1230,10 @@ def _subset_stress_text(trial, unvalued=None):
             effect += f'。这部分存量市值每跌 1%，另损约 {loss:.2f} 美元'
     again = stress['same_size_twice']
     left = Decimal(again['after_reserves']).quantize(Decimal('0.01'), rounding=ROUND_FLOOR)
-    room = f"两期预留后至少余 {left} U" if left >= 0 else f"已核余款差 {-left} U"
+    if stress.get('conditional_funding'):
+        room = '待核资金如期可用时，' + (f"两期预留后预计余 {left} U" if left >= 0 else f"预计仍差 {-left} U")
+    else:
+        room = f"两期预留后至少余 {left} U" if left >= 0 else f"已核余款差 {-left} U"
     if again['settlement_room'] is None:
         room += '，原币余力待核'
     elif Decimal(again['settlement_room']) < 0:
@@ -1236,7 +1245,27 @@ def _subset_stress_text(trial, unvalued=None):
 
 def _partial_comparison_text(group, pct):
     case = next(c for c in group['cases'] if c['pct'] == pct)
-    trial = case['research_only']['retain_unvalued']
+    kind = group['recovery'].get('partial_comparison_kind', 'retain_unvalued')
+    trial = case['research_only'][kind]
+    if kind == 'positive_subset':
+        unit = group['currency']
+        rest = case['research_only']['retain_unvalued']
+        effects = trial['after_same_exit_fee']
+        weight = sum(Decimal(group['weights'][a]) for a in trial['assets'])
+        names = '、'.join(trial['assets'])
+        other = '、'.join(a for a in rest['assets'] if a not in trial['assets'])
+
+        def change(value):
+            n = Decimal(value)
+            return f"{n:+.2g}" if 0 < abs(n) < Decimal('0.01') else f"{n:+.2f}"
+
+        return (f"仅作研究，不占款。按 {case['amount']} {unit} 档原数量，只买 {names} "
+                f"约用 {Decimal(trial['amount']):.2f}，含买入费约 {Decimal(trial['entry_fee']):.3g}，"
+                f"留 {Decimal(trial['cash_held']):.2f} {unit}。新增投入会集中在原占 {amount_text(weight)}% 的成分。"
+                f"假设退出费相同，基准／压力净差约 {change(effects['BASE'])}／{change(effects['ADVERSE'])} {unit}。"
+                f"若也纳入 {other}，基准净差约 {change(rest['after_same_exit_fee']['BASE'])} {unit}。"
+                "现有依据不足以确认明显折价，保留原配比。"
+                + _subset_stress_text(trial, case['research_only'].get('unvalued_stress')))
     legs = '、'.join(f"{a} {Decimal(v):.2f}" for a, v in trial['principal_by_asset'].items())
     total = f"（共 {Decimal(trial['principal']):.2f}）" if len(trial['assets']) > 1 else ''
     marks = '参考价' if case['price_basis'] != 'OFFER' or trial['status'] == 'REFERENCE' else ''
