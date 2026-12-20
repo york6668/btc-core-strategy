@@ -14,6 +14,8 @@
 
 将现货可用、理财已核可赎且可在用款前到账部分、其他已核可转资金合计。USDC 和 USDT 按面额联合规划，付款前逐币核实。LD 与同份活期权益只计一次，先扣抵押、冻结、在途和已用额度。已核未来到期款只在相应日期生效。对比 `included`、`redeemable` 与 `planning_extra`。同日上限可用当期签名活期分项、LD 与完整赎回记录复核。若 `spot_totals_refresh.verify_flexible` 非空且差额影响定投、补仓或次批，绑定前只补核列出的币种可赎额度和到账条件，再读 `trading.personal_ready`。不能取得时留条件金额及需核差额，不能把未核份额当零或直接全额计入。合约保证金、未解冻款和机器人余额另列。
 
+LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎额的分项、上限与时间。优先用本轮密钥查到的活期净额和赎回记录。若缺该分项且本轮可赎预览高于 LD，`CHECK_MAIN_WEB` 的 `RECONCILE_EARN_SHARES` 沿同一次主账户总览补核两币的钱包分项。核现货数量一致，再取理财分项、总量扣除其他钱包后的余量、可赎额及剩余额度的较小值。读回 `included`，不再加 LD 或总量。`reconcile_flexible` 仍有差额时只将 `planning_extra` 作条件测算。补核不表示资金新流入。仅当差额影响取舍才说明两档余力和改判条件，不为尾差重复查网页。
+
 公开判断冻结后，`trading.personal_ready` 先核对主账户现货和 LD 理财分项。部分产品没有包含在 LD 余额中。按 `spot_totals_refresh` 判断哪些旧总量已被新的分项变化推翻。账本保留总量观察时间和变动时间。每次绑定沿用同轮原件，不因补核重复请求现货。
 
 1. 仅在 `CHECK_MAIN_WEB` 时补总览。按下文 `binanceWebAccess(dashboard)` 核已登录主账户。用 `binanceOverview(wallet)` 读取[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)全部资产及钱包明细，确认小额资产未隐藏。若本轮也需机器人钱包核对，复用同一份总览。经原 `btc-core web-sync` 与 `binanceSave(receiver, dashboard, access.identity, {overview})` 送入 Docker。重读上述入口，以各资产实际观察时间核对 `gaps`。

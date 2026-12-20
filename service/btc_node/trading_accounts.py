@@ -367,6 +367,10 @@ def spot_totals_refresh(db, run, material, web, bots):
                                    'account_window_start': material['market_review']['assessed_at']})
     verify = [u for u, row in sources.items() if row.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME']
     differences = [u for u, row in sources.items() if row.get('gap') == 'RECONCILE_EARN_SHARES']
+    for unit in differences:
+        if sources[unit].get('check_earn_wallet') and unit not in gaps:
+            gaps[unit] = {'reason': 'RECONCILE_EARN_SHARES', 'total_as_of': overview.get('assets', {}).get(unit, {}).get('as_of'),
+                          'changed_as_of': sources[unit]['earn_as_of']}
     return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY', 'gaps': gaps,
             'funding_next': 'CHECK_REDEMPTION_LIMIT' if verify else 'CHECK_TRANSFER' if any(
                 s.get('gap') == 'PENDING_CREDIT' for s in sources.values()) else (
@@ -709,6 +713,26 @@ def marginal_cash_yield(funds, amount):
     return {**best, 'routes': routes}
 
 
+def _earn_wallet_limit(overview, unit, native, opened):
+    """Bound this check's redemption by the Earn slice and the residual after every other wallet."""
+    row = overview.get('assets', {}).get(unit, {})
+    parts = row.get('wallets', {})
+    earn = parts.get('理财账户')
+    if (not earn or not row.get('wallets_complete') or row.get('quantity') is None
+            or not row.get('as_of') or millis(row['as_of']) < millis(opened)
+            or any(p.get('as_of') != row['as_of'] or p.get('quantity') is None for p in parts.values())):
+        return None
+    # A move between spot and Earn during the observation could otherwise count twice.
+    spot = Decimal(native.get('free', '0')) + Decimal(native.get('locked', '0'))
+    if (spot != Decimal(parts.get('现货账户', {}).get('quantity', '0'))
+            or any(Decimal(native.get(k) or 0) for k in ('freeze', 'withdrawing', 'ipoable'))):
+        return None
+    other = sum((Decimal(p['quantity']) for k, p in parts.items() if k != '理财账户'), Decimal(0))
+    bound = min(Decimal(earn['quantity']), Decimal(earn.get('available', earn['quantity'])),
+                max(Decimal(0), Decimal(row['quantity']) - other))
+    return {'source': 'EARN_WALLET', 'limit': number(bound), 'as_of': row['as_of']}
+
+
 def cash_observation(payload):
     """Combine spendable sources by unit. A redemption is never also a spot credit or a maturity."""
     spot = payload.get('scopes', {}).get('main_spot', {})
@@ -765,6 +789,8 @@ def cash_observation(payload):
         verified = same_check or same_day
         redeemable = None
         difference = held = Decimal(0)
+        backing = None
+        check_wallet = False
         if verified:
             # The daily cap is a separate bound. Do not subtract an in-flight
             # redemption again from a quota already reduced by that debit.
@@ -773,11 +799,32 @@ def cash_observation(payload):
             if product is not None:
                 available = min(available, product)
             covered = min(available, shares) if shares is not None else available
+            restricted = any(Decimal((certificate or {}).get(k) or 0)
+                             for k in ('locked', 'withdrawing', 'freeze', 'ipoable'))
+            # LD is a component observation, not an additional asset or a hard cap
+            # on a separately verified same-currency redemption. Keep old dates,
+            # restrictions and unsettled transfers out of any increase.
+            if current and millis(spot['as_of']) >= millis(opened):
+                extra = min(available, quota) - covered
+                can_extend = extra > 0 and not restricted and not overlap and not exclude_future
+                overview = web.get('overview', {})
+                wallet = _earn_wallet_limit(overview, unit, native, opened)
+                if can_extend and fresh and checked and all(r.get('collateral') is not None for r in plans):
+                    backing = {'source': 'SIGNED_FLEXIBLE', 'limit': number(product), 'as_of': flexible['as_of']}
+                    covered = available
+                elif can_extend and not fresh and same_check:
+                    seen = overview.get('assets', {}).get(unit, {}).get('as_of')
+                    check_wallet = (not seen or millis(seen) < millis(opened)) and extra >= Decimal('0.01')
+                    if wallet:
+                        backing, covered = wallet, available
+                # A smaller observed wallet also limits the estimate when LD is
+                # higher, or when only part of a transfer has settled.
+                if wallet and Decimal(wallet['limit']) < covered:
+                    backing, covered = wallet, Decimal(wallet['limit'])
             redeemable = min(quota, max(Decimal(0), covered - overlap))
             held = min(quota, covered) - redeemable
             limit = min(quota, max(Decimal(0), available - overlap))
-            if limit > redeemable and not any(Decimal(certificate.get(k) or 0)
-                                              for k in ('locked', 'withdrawing', 'freeze')):
+            if limit > redeemable and not restricted:
                 difference = limit - redeemable
         elif ceiling is not None:
             held = min(ceiling, overlap)
@@ -804,6 +851,8 @@ def cash_observation(payload):
         known = current or redeemable is not None or bool(transfers)
         usable = (free or Decimal(0)) + movable + (redeemable or Decimal(0))
         dates = [s for s in (spot.get('as_of') if current else None, detail_at, *(v['as_of'] for v in transfers.values())) if s]
+        if backing:
+            dates.append(backing['as_of'])
         times.extend(dates)
         out[unit] = {
             'spot_free': number(free) if current else None, 'spot_as_of': spot.get('as_of') if current else None,
@@ -819,7 +868,9 @@ def cash_observation(payload):
             **({'redeemed_24h': number(used)} if checked else {}),
             **({'earn_overlap_held': number(held)} if held else {}),
             **({'exclude_maturities': sorted(exclude_future)} if exclude_future else {}),
-            **({'ld_free': number(shares)} if difference else {}),
+            **({'ld_free': number(shares)} if shares is not None and (difference or backing) else {}),
+            **({'earn_backing': backing} if backing else {}),
+            **({'check_earn_wallet': True} if check_wallet else {}),
             **({'gap': 'PENDING_CREDIT'} if overlap or exclude_future else
                {'gap': 'RECONCILE_EARN_SHARES'} if difference else
                {'gap': 'VERIFY_REDEMPTION_AND_CREDIT_TIME'} if not verified and ceiling else {})}
