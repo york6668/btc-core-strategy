@@ -443,13 +443,32 @@ def policy_binding(status, records):
     return result
 
 
+def _review_notice(document, path, marked):
+    source = document['judgement_times'].get(path)
+    until = document.get('valid_until', {}).get(path)
+    position = path == 'allocation.' + POSITION_SUBJECT
+    title = 'BTC 保护' if position else '原判断'
+    note = '**' + title + '待复评**　标记于 ' + _display_time(marked) + '。'
+    note += '下段原文采纳于 ' + _display_time(source) if source else '下段原文的采纳时点待核'
+    if until and utc(until) <= utc(document['assessed_at']):
+        note += '，已于 ' + _display_time(until) + ' 到期'
+    note += '。'
+    if position:
+        note += '仓位与报价仅对应原时点。'
+    return note
+
+
 def render(document):
     sections = displayed_modules(document)
     moment = _display_time(document['assessed_at'])
     if document['limited']:
         heading = '公开风险更新于 ' + moment
         last_review = document['reviewed_at']
-        if last_review:
+        if document.get('pending_before_text'):
+            if last_review:
+                heading += '。组合底稿评估于 ' + _display_time(last_review)
+            heading += '。待复评的原文仅供回顾。'
+        elif last_review:
             heading += '。其余判断沿用 ' + _display_time(last_review) + ' 的组合评估。'
     else:
         heading = '评估时间 ' + moment
@@ -509,7 +528,9 @@ def render(document):
                 continue
             paragraph = _item_label(name, item) + passage
             if marked:
-                if 'judgement_times' in document:
+                if document.get('pending_before_text'):
+                    parts.append(_review_notice(document, path, marked))
+                elif 'judgement_times' in document:
                     source_at = document['judgement_times'].get(name + '.' + item)
                     origin = ('原判断采纳于 ' + _display_time(source_at) + '。'
                               if source_at else '该项原判断的采纳时点待核。')
@@ -634,6 +655,11 @@ def compose(base, changes, assessed_at, position_line=None, limited=False, *, me
                 'assessed_at': assessed_at, 'reviewed_at': (base or {}).get('reviewed_at') if limited else assessed_at,
                 'limited': limited, 'seeded': seeded or not limited, 'member_order': order,
                 'pending_review': pending, 'risk_updates': updates, 'judgement_times': judgement_times}
+    if pending:
+        # Re-render previously frozen editions with their original notice placement.
+        document['pending_before_text'] = True
+        if limited and base.get('valid_until'):
+            document['valid_until'] = dict(base['valid_until'])
     body = render(document)
     if '{{existing_position}}' in body or (position_line and body.count(position_line) != 1):
         raise ValueError('the adopted original position belongs only in its allocation item')
