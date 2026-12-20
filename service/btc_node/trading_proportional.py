@@ -49,6 +49,10 @@ def capital(funds, prior, at, additions=None):
               'pending_topups_by_currency': {u: amount_text(x) for u, x in encumbered.items()},
               'pending_topups': amount_text(pending), 'pending_monthly': pool.get('monthly_pending', '0'),
               'reservations': {k: v['reconciliation'] for k, v in issued.items()}}
+    if pool.get('observation_basis') == 'AVAILABLE_WALLETS_V2' and funds.get('cash_sources'):
+        # Part of eligible, never a second credit. Keep old decisions reproducible.
+        earn = [Decimal(s['redeemable']) for s in funds['cash_sources'].values() if s.get('redeemable') is not None]
+        result['verified_earn'] = amount_text(sum(earn) if earn else None)
     unpriced, risk = [], Decimal(0)
     for key, item in issued.items():
         row = item['reconciliation']
@@ -973,6 +977,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
     prior = prior_payload.get('result', {}).get('topup', {})
     funds = policy.get('planning_funds', {})
     cash, issued, assignments = capital(funds, prior, at, plan.get('settlements'))
+    effect = proposal.get('account_effect')
+    topup.check_conditional_funding(cash, retention, effect.get('assessment') if isinstance(effect, dict) else None)
     base = Decimal(cash['base']) if cash['base'] is not None else None
     groups = {}
     watch_ids = set()
@@ -1221,11 +1227,32 @@ def action_text(row):
 
 
 def retained_text(plan):
-    if plan['retained'] is None:
-        return '预留定投后的可留存金额待核'
-    retained = Decimal(plan['retained']).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
-    qualified = '已核最低' if not plan['cash']['complete'] else ''
-    return f"预留定投后{qualified}留存 {retained:,.2f} U"
+    cash = plan.get('cash') or {}
+    cent = Decimal('0.01')
+
+    def money(value):
+        return f"{value.quantize(cent, rounding=ROUND_DOWN):,.2f} U"
+
+    text = '预留定投后的可留存金额待核'
+    if plan['retained'] is not None:
+        qualified = '已核最低' if not cash['complete'] else ''
+        text = f"预留定投后{qualified}留存 {money(Decimal(plan['retained']))}"
+    if 'verified_earn' not in cash:
+        return text
+    if cash['eligible'] is not None:
+        eligible = Decimal(cash['eligible'])
+        earn = Decimal(cash['verified_earn'] or 0)
+        source = ''
+        if earn >= cent:
+            source = '（均为可赎理财）' if earn == eligible else f'（含可赎理财 {money(earn)}）'
+        text = f"已核可用 {money(eligible)}{source}，" + text
+    if cash.get('conditional_base') is not None:
+        limit = Decimal(cash['conditional_base'])
+        if cash['base'] is None:
+            text += f"。若待核理财可按时到账，补仓资金上限暂估 {money(limit)}"
+        elif limit - Decimal(cash['base']) >= cent:
+            text += f"。若待核理财可按时到账，补仓资金上限可再增 {money(limit - Decimal(cash['base']))}"
+    return text
 
 
 def _subset_stress_text(trial, unvalued=None):

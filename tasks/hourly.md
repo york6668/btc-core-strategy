@@ -131,6 +131,8 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
    仍缺持有风险终值时，查 research_only.break_even.risk_gap 及 no_later_fill.incremental_risk_gap。区分首档是否值得与多投一档是否值得。按已有敞口、共同压力和下一笔余力选择实际候选金额，说明哪些价格或价值变化会改变选择。上期试算百分比不自动沿用。反推门槛不充当估值，条件金额不预占资金。
 
+   按同轮 topup_comparison.cash 核对资金说明。eligible 已含 verified_earn，只有 conditional_base 高于已核 base 才有额外条件余力。账户评估及正文不沿用已核清的差额。保留系统生成的可用额和留存句，retention_reason 只说明本批和等待的投资取舍。
+
    先让系统按 books、fees、原权重、最小名义金额与步长求 trade_band、最低可投档、相邻档和深度或资金边界，结合已有敞口和共跌风险另测有意义的 sizes。沿用固定比例、是否已亏损和是否反转都不能替代估值。报价与费用齐备时先不填 sizes 看自动候选，再选 pct。verified base 只计已核资金。缺额可能改判时另试 funding_basis=CONDITIONAL，条件金额只用于复核，禁止用条件资金提交 BUY。只有一档可行就量化下一档受限原因。若缺可成交报价，按可核估值和实际费用假设比较留现、较小档及相邻档。优先按最低费用、费率变化、预算或损失余力取档，说明为何选这些金额。最低两档若同为参考价且估计总费用相同，核首档 research_only.mark_fee_boundary。它只说明这项固定费用假设下何处刚有正余量，同时比较相邻一分、压力和两批余力。不得把该边界当作可成交下限、显著折价或买入金额。
 
    每组预览顶层给 loss_capacity={lower_usd,upper_usd?,basis}，采纳时放 recovery 内。用现有仓位、已承诺风险、共同下跌、用款日期和能继续积累的余力解释可承受的合计压力损失及依据。按证据支持的下限采纳，区间上部仅作条件试算。风险金额不占现金。无法支持上限时保留条件金额或关键缺口，禁止为通过校验倒推阈值。BUY 的 recovery 还给 minimum_edge_pct、discount_basis，按整组净得数量、价差、汇率、买入费和退出费估算 net_after_exit，论证多少折价可补偿剩余风险。若有更大一档，给 scale_up_reason。若高于个别 ideal_price，给 basket_tradeoff，比较多付金额与暂留该腿后的风险，已计入的成本不重扣。硬限取正式政策和沿用的有效约束，VALUE、CONFIRMATION 都守。多组竞争用 topup_comparison.groups 按组给同一预览字段、pct、minimum_edge_pct、loss_capacity、可选 next_pct，再比较 joint_preview_only 的缩小、延后、仅一组和留存，按 retention_reason 采纳一套可行金额。

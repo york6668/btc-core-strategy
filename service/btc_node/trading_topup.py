@@ -882,6 +882,24 @@ def _current_cash_clauses(sentence, registered_rechecks):
         yield from re.split(r'[,，](?!\d{3}\b)(?!\s*(?:且|并且|而且))', current)
 
 
+def check_conditional_funding(cash, *texts):
+    """A prior conditional balance cannot outlive its shortfall in the pinned budget."""
+    if 'verified_earn' not in cash or cash.get('conditional_base') is not None:
+        return
+    for text in texts:
+        if not isinstance(text, str):
+            continue
+        for sentence in sentences(text):
+            for clause in _current_cash_clauses(sentence, ()):
+                if not re.search(r'理财|活期|赎回|条件(?:余力|资金|额度|预算)', clause):
+                    continue  # A valuation or a hypothetical trade can still be conditional.
+                if re.search(r'上轮|上期|此前|原先|不再|没有|并未|未计入条件', clause):
+                    continue
+                if re.search(r'(?:差额|净差|理财|活期|赎回款|份额)\s*[仍暂仅只另可]*'
+                             r'(?:计入?|作为?|算作|列为)\s*条件(?:余力|资金|额度|预算|测算|试算)', clause):
+                    raise Conflict('本轮没有额外的条件资金。按本轮已核可用额解释留存，去掉沿用的理财差额。')
+
+
 def check_cash_claim(text, review, *, joint=False):
     """Compare stated present-tense rankings with the signed, same-horizon calculation."""
     order = review.get('cash_order') or cash_order(review['scenarios'])

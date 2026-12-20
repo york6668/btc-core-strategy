@@ -190,6 +190,7 @@ PERSONAL_RESULT = {
                    'Monthly UNRESOLVED cites an OPEN_RISK or IMPAIRED valuation in case_basis {source,quote}, records gap and has no amount. '
                    'For TOPUP policy sizing=AVAILABLE_CASH_PERCENT read topup_comparison:{} for the common base and eligible groups. '
                    'Submit topup={groups:{basket_id:{decision,reason,reconsider_when,gap?,watch?,pct?,sizes?,comparison_pct?,observation?,basket_comparison?,exclusion_basis?}},retention_reason,settlements?}. '
+                   'Use retention_reason for the investment trade-off. Available funds include verified redeemable Earn. Only cash.conditional_base can support additional conditional funding. '
                    'For opportunity_basis=DISCOUNT_RECOVERY each group supplies recovery:{stance,basis?:{source,quote},now,wait_price,wait_evidence,condition_ids,review_ref?}. '
                    'BUY stance is VALUE or CONFIRMATION, WAIT stance is WAIT_PRICE, WAIT_EVIDENCE, PAUSED or REVALUE, and UNRESOLVED stance is UNRESOLVED. '
                    'Bind condition_ids to this personal result. BUY includes opportunity_id,tranche_id,reserve_until,size_reason,pct and executable basket_comparison with fees. Give recovery.loss_capacity={lower_usd,upper_usd?,basis}, minimum_edge_pct, discount_basis, scale_up_reason if a larger size exists and basket_tradeoff if above an ideal. Test principal after fees and joint losses including next tranche. '

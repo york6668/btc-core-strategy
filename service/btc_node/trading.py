@@ -2172,7 +2172,11 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     for subject, text in document['modules']['allocation'].items():
         trading_decisions.require_economic_reason(text, measured=subject in measured)
         if support is None and subject in measured:
-            spot = trading_accounts.adopted_spot_view(db, records[subject]['payload'])
+            member = records[subject]['payload']
+            if member['policy']['kind'] == 'TOPUP':
+                from .trading_topup import check_conditional_funding
+                check_conditional_funding(member['result']['topup'].get('cash', {}), text)
+            spot = trading_accounts.adopted_spot_view(db, member)
             asset = trading_accounts.unbacked_spot(spot, [text])
             if asset:
                 raise Conflict('attribute ' + asset + ' exposure in the allocation text to its verified spot balance or scheduled policy')
