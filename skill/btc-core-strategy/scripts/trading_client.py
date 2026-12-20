@@ -275,13 +275,21 @@ def request(config, run_id, arguments, stdin):
                 from binance_accounts import capture
                 check = binding['result']['futures_refresh']
                 totals = binding['result'].get('spot_totals_refresh', {})
-                capture(config, run, Path(config['docker_service']['fact_bridge_dir']),
-                        binding['result'].get('valuation_products', {}),
-                        local_check=check.get('local_check'),
-                        spot_ref=binding['result'].get('main_account_refresh', {}).get('spot_ref'),
-                        overview_check=(params.get('overview_check') if ordinary_personal and
-                                        totals.get('next') == 'CHECK_MAIN_WEB' else None),
-                        futures_check=params.get('futures_check') if ordinary_personal and check['next'] != 'READY' else None)
+                due = [u for u, source in totals.get('cash_sources', {}).items() if source.get('check_earn_wallet')]
+                ready = capture(
+                    config, run, Path(config['docker_service']['fact_bridge_dir']),
+                    binding['result'].get('valuation_products', {}),
+                    local_check=check.get('local_check'),
+                    spot_ref=binding['result'].get('main_account_refresh', {}).get('spot_ref'),
+                    awaiting_earn_wallet=bool(due),
+                    overview_check=(params.get('overview_check') if ordinary_personal and
+                                    totals.get('next') == 'CHECK_MAIN_WEB' else None),
+                    futures_check=params.get('futures_check') if ordinary_personal and check['next'] != 'READY' else None)
+                if not ready:
+                    return {'ok': False, 'error': 'Conflict',
+                            'message': '、'.join(due) + ' 理财可赎额高于 LD，个人快照尚未绑定。'
+                            '先按 CHECK_MAIN_WEB 补一次同轮钱包总览，回读 trading.personal_ready 再继续。'
+                            '无法补齐时用 trading.personal 的 overview_check 说明实际缺口，继续采用已核下限。'}
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
                 if not imported['ok']:
                     return imported

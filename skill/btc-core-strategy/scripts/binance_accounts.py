@@ -118,7 +118,8 @@ def collect(binary, project):
 
 
 def capture(config, run, bridge, products=None, *, futures_check=None, local_check=None,
-            preview=False, overview_check=None, spot_ref=None):
+            preview=False, overview_check=None, spot_ref=None, awaiting_earn_wallet=False):
+    """Leave the spot preview intact while waiting for the wallet read or a confirmed read gap."""
     if futures_check is not None and (not isinstance(futures_check, str) or futures_check not in WEB_GAPS):
         raise ValueError('futures_check accepts a browser read problem only, never an account value')
     if overview_check is not None and (not isinstance(overview_check, str) or overview_check not in OVERVIEW_GAPS):
@@ -132,7 +133,9 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
     with (directory / '.capture.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if path.exists() or (preview and pending.exists()):
-            return
+            return True
+        if not preview and awaiting_earn_wallet and overview_check is None:
+            return False
         if pending.exists():
             receipt = json.loads(pending.read_bytes())
             if receipt['run'] != run['run_id'] or receipt['release'] != run['commit']:
@@ -165,3 +168,4 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
                     pending.unlink(missing_ok=True)
             finally:
                 temporary.unlink(missing_ok=True)
+        return True
