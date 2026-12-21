@@ -150,6 +150,8 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
    用同轮 policy.account_view.futures_refresh.readonly_api.usdt_balance 区分 U 本位 USDT 钱包余额和可用额，独立于现货资金。按原账户 BTC 敞口、已有保护、挂单和反弹损失核算风险。保证金模式、杠杆、成本或规模条件缺失时列出限制，余额不能直接换算保护量。 按 policy.account_view.futures_refresh.btc_exposure 的分项时点与钱包核对状态，结合 protection.btc_sensitivity 看买一可增加的保护、卖一可回补的部分和剩余敞口。只报影响选择的条件差额，资金费未结、深度不足、账面总量与可卖量分别注明。
 
+   同窗现货变动无法估计时保留 null。对已核 BTC 敞口，按情景对照基差不变时单持现货与加保护的损益，再核永续减现货的价差变化会否改变取舍。采纳后可从 btc_sensitivity.scenarios 的 basis_sensitivity 复核。仅在影响决定时说明条件金额，禁止当作预测、可开规模或实收收益。
+
    原空单可能仍在且评估方向为减弱保护时，另填 result.cover_timing。NOW 表示现价先减；AT_ZONE 表示等有依据的首次回补区间，value_zone 给 lower、upper、quote_unit 和 basis {source,quote}，从已冻结的本合约判断摘取支持上下沿的价带原句；ON_SIGNAL 表示当前只给观察参考，在 reassess_when 写清应等的观察。现货失效位可以触发重评。review 标出 holdings_hedge_reassessment_required、execution_premise_to_retire 或 unit_contract_assessment_required 时，丢弃对应旧理由及条件链，用本期市场证据重新定价；其它仍适用成员按原决定继续。reprice_hedge 表示所引报价或周期依据已变，按新原件重新采用判断，动作可以相同。需要追溯一个有效经济条件时，predecessor 引本期上次有效成员与该条件；重提成员时勿复制旧版条件已有的更早来源作为本次来源。
 
    一次提交 `trading.portfolio_decision {expected_version,market,conclusion,primary,alternatives,interactions,compensation,decisions,reuse,member_reviews}`。版本取 personal.portfolio.version，初次为 0。每个新增成员给 subject、expected_version、policy_basis、market_refs、result、evidence；市场引用选实际依赖的冻结字段，result 提供 risk、opportunity_cost、valid_until 与可观察的 conditions。TOPUP 每项个人条件给 {id,review_at,criterion,review_of,market_condition?}，review_of 指向本组采用的估值。interactions 中用 {subject,depends_on,reason} 将独立现货机会连到确实影响其取舍的月度组。depends_on 是一个月度组标识，多组逐项列。组合只提交月度组与独立现货机会。compensation 对每项独立现货机会给 {primary,alternatives}，说明追加与等待的组合影响。替代路径顺序与冻结市场一致。保留现金和共同风险各计一次。

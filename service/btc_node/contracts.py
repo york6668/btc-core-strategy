@@ -222,6 +222,7 @@ PERSONAL_RESULT = {
                    'Use unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when,protection,decision_quote,switch_prices?}. Keep current_price frozen. Supply trading.book_quote source as decision_quote, or explain quote_gap instead and omit NOW. '
                    'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?,partial_cover_btc?}. For REDUCE with verified BTC exposure and order book compare a partial_cover_btc within the uncommitted short and ask depth. For the same window compare CONTINUATION below the low '
                    'and REBOUND or explain missing estimates in gap. Use role, spot_change and spot_sale_cost on these scenarios. '
+                   'Leave unknown spot_change null. With verified BTC exposure, basis_sensitivity compares unchanged perpetual-minus-spot basis and the P&L shift per unit increase. Keep it conditional. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
                    'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs. '
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',

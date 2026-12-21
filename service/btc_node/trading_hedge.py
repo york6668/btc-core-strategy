@@ -158,8 +158,17 @@ def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):
         if not role:
             continue
         row = rows[role] = {}
+        combined = row
         if case.get('spot_change') is not None:
             row['spot_change_usdt'] = dec._amount_text(spot * Decimal(case['spot_change']))
+        elif spot:
+            # Δspot = Δperpetual − Δbasis. Keep this conditional comparison
+            # separate from the forecast, sale parity and actionable limits.
+            move = Decimal(case['exit_price']) - Decimal(quote['bidPrice'])
+            combined = {'spot_change_usdt': dec._amount_text(spot * move)}
+            row['basis_sensitivity'] = {
+                'if_unchanged': combined,
+                'pnl_change_per_basis_unit_usdt': dec._amount_text(-spot)}
         # Delta versus the original short, including no change. Do not charge historical entry again.
         for label, quantity, net, partial in (
                 ('increase', sell, 'net_per_btc', 'open_before_funding_per_btc'),
@@ -180,9 +189,9 @@ def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):
                     row['reduce_minus_keep' + suffix] = dec._amount_text(-partial_cover * unit)
                 if short == cover:
                     row['exit_minus_keep' + suffix] = dec._amount_text(-effect)
-            if 'spot_change_usdt' in row and ((not short and label == 'increase')
-                                               or (short == cover and label == 'keep_minus_cover')):
-                row['spot_plus_' + label + suffix] = dec._amount_text(Decimal(row['spot_change_usdt']) + effect)
+            if 'spot_change_usdt' in combined and ((not short and label == 'increase')
+                                                    or (short == cover and label == 'keep_minus_cover')):
+                combined['spot_plus_' + label + suffix] = dec._amount_text(Decimal(combined['spot_change_usdt']) + effect)
         tariff = api.get('commission_quote') or {}
         if not tariff.get('gap') and tariff.get('taker_bps') is not None:
             fraction = Decimal(tariff['taker_bps']) / 10000

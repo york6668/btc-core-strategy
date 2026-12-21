@@ -239,6 +239,8 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 
 同轮主账户两类合约、普通与条件委托齐备，BTC 总量有独立数量和时点依据时，用 futures_refresh.btc_exposure 扣除已核 BTCUSDT 空单。总量保留 spot_as_of，钱包明细未对平时披露 wallets_reconciled=false，不能据此认定可卖量。有其他合约、待成交委托、读数冲突或缺证时查 gap，按已核范围保留每 BTC 比较。服务为 BTC 返回 protection.btc_sensitivity，新开或加保取未覆盖量与买一量的较小值，续持相对回补取已有量与卖一量的较小值。发送前按新盘口、新深度与原成本和现货假设重新计算。各情景分别核保留现货的涨跌、新增保护的差额、续持相对回补的差额。未知成本的方向不报净差，未结资金费单列。反弹代价占正可用额比例只衡量压力。以上仅为条件测算，不能用作下单量或保证金结论。
 
+现货变动缺依据时保留 spot_change=null。已核有 BTC 现货且有决策盘口时，btc_sensitivity.scenarios 各情景的 basis_sensitivity 另列条件测算。基差取永续减现货。if_unchanged 用情景退出价减当前永续买一模拟基差不变的现货变动，按敞口计算现货及可比较的组合损益。固定合约情景，基差每增加 1 USDT/BTC，现货损益减少与已核 BTC 数量等值的 USDT，变化量见 pnl_change_per_basis_unit_usdt。这项变化在组合中只计一次。资金费、成本和深度的缺口沿用原限制。该假设不补写现货预测、卖出比价、下单量或实收结果。
+
 个人阶段用 `trading.personal {performance:{from_at,to_at?,kind?,limit?,grouped?}}`，按实收区间核原件、重复、明确期限和到期缺口。到期按原 target、condition_id、evidence、explanation 和 benchmark_comparison 提交 `trading.review`。仅核收益时用 outcome=MEASURED，原经济条件保持独立。比较给 kind、clock、start_at、end_at、basis。DELIVERED 另给 report_id，按确切实收后首个可比价衡量。DECISION 按形成后算，只用于分析延迟。原研究价作参照。终点不得延长，未满期、未触发、缺成本、未送达和仅有复核时点的代理样本分列。重叠窗口、同一市场观察和同一计划日的多次复评不能当独立胜率。实收后若原触发价从未出现，保留未触发，仅作机会成本对照。均不推断个人成交。
 
 汇总看 opportunity_counts。定投按同组、日历、计划日、币种、预算和检查点归并，补仓按组内已登记的机会、批次或同一组原始条件归并，保护按同一标的、期限类型和终点归并。grouped=true 时 limit 限制展示组数，每组 revisions 保留区间内各版原件引用、实收时刻、动作与期限。不能识别的单列 unidentified，不能相加当作独立机会。比较效果按原时点逐版核验，不挑结果最好的一版。逐项取样和登记仍用默认明细。
