@@ -163,6 +163,10 @@ def capital(funds, prior, at, additions=None, *, selected=None):
         # Part of eligible, never a second credit. Keep old decisions reproducible.
         earn = [Decimal(s['redeemable']) for s in funds['cash_sources'].values() if s.get('redeemable') is not None]
         result['verified_earn'] = amount_text(sum(earn) if earn else None)
+        for key in ('spot_recheck', 'unpaired_earn'):
+            affected = [u for u, s in funds['cash_sources'].items() if s.get(key)]
+            if affected:
+                result[key] = sorted(affected)
     unpriced, risk = [], Decimal(0)
     orders, paths = open_purchase_risk(funds, selected, at) if selected is not None else ({}, {})
     if orders:
@@ -1443,12 +1447,15 @@ def retained_text(plan):
         if earn >= cent:
             source = '（均为可赎理财）' if earn == eligible else f'（含可赎理财 {money(earn)}）'
         text = f"已核可用 {money(eligible)}{source}，" + text
+    if cash.get('spot_recheck'):
+        text += f"。{'、'.join(cash['spot_recheck'])} 同轮现货可用额下降，已按较低值计算，释放未用预留前还须核对资金去向"
     if cash.get('conditional_base') is not None:
         limit = Decimal(cash['conditional_base'])
+        condition = '待核理财与现货无重叠且可按时到账' if cash.get('unpaired_earn') else '待核理财可按时到账'
         if cash['base'] is None:
-            text += f"。若待核理财可按时到账，补仓资金上限暂估 {money(limit)}"
+            text += f"。若{condition}，补仓资金上限暂估 {money(limit)}"
         elif limit - Decimal(cash['base']) >= cent:
-            text += f"。若待核理财可按时到账，补仓资金上限可再增 {money(limit - Decimal(cash['base']))}"
+            text += f"。若{condition}，补仓资金上限可再增 {money(limit - Decimal(cash['base']))}"
     return text + _order_text(cash)
 
 

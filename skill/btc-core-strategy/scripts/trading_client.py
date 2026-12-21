@@ -288,7 +288,7 @@ def request(config, run_id, arguments, stdin):
                     futures_check=params.get('futures_check') if ordinary_personal and check['next'] != 'READY' else None)
                 if not ready:
                     return {'ok': False, 'error': 'Conflict',
-                            'message': '、'.join(due) + ' 理财可赎额高于 LD，个人快照尚未绑定。'
+                            'message': '、'.join(due) + ' 需核实同轮现货和理财分项，个人快照尚未绑定。'
                             '先按 CHECK_MAIN_WEB 补一次同轮钱包总览，回读 trading.personal_ready 再继续。'
                             '无法补齐时用 trading.personal 的 overview_check 说明实际缺口，继续采用已核下限。'}
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)

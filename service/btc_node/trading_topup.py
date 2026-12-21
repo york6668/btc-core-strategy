@@ -246,7 +246,7 @@ def _release_check(funds, key, item, at, seen, disputed, unlinked):
     latest = min(millis(t) for t in (source['spot_as_of'], account['open']['as_of'], account['wallets_as_of'], at))
     if latest < end:
         return 'PRE_ADVICE_BALANCE' if latest < start else 'LIVE', pending, reflected, None
-    if account.get('in_transit', {}).get(unit) != '0':
+    if source.get('spot_recheck') or source.get('unpaired_earn') or account.get('in_transit', {}).get(unit) != '0':
         return 'FREEZE_OR_TRANSFER_PENDING', pending, reflected, None
     for pair in pairs:
         coverage = account.get('coverage', {}).get(pair, {})
