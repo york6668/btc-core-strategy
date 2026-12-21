@@ -2297,14 +2297,26 @@ def feedback(db, run, release, action, params):
     from . import trading_delivery as delivery, trading_risk_seed
     target = destination(db)
     if action == 'record_delivery':
-        material(db, run)
+        snapshot = material(db, run)
         if params['action'] == 'CONFIRM_ARCHIVED':
-            return delivery.reconcile_archived(db, destination=target,
-                                               report_id=params['report_id'], receipt=params['receipt'])
-        original = delivery.get(db, report_id=params['report_id'])
-        if original['destination']['thread_id'] != target['thread_id']:
-            raise Conflict('recover the original report using its original approved destination')
-        return delivery.record(db, **params)
+            attempt = params['receipt'].get('attempt_id')
+            prior = db.metadata(delivery._archive_confirmation_key(params['report_id'], attempt))
+            result = delivery.reconcile_archived(db, destination=target,
+                                                 report_id=params['report_id'], receipt=params['receipt'])
+        else:
+            original = delivery.get(db, report_id=params['report_id'])
+            if original['destination']['thread_id'] != target['thread_id']:
+                raise Conflict('recover the original report using its original approved destination')
+            prior = original['status'] == 'DELIVERED'
+            result = delivery.record(db, **params)
+        if result['status'] != 'DELIVERED':
+            return result
+        # Keep only pointers. A later review can replace feedback_assessment in this same run.
+        refs = snapshot.get('confirmed_reports', [])
+        ref = {'report_id': result['report_id'], 'attempt_id': result['receipt']['attempt_id']}
+        if not prior and ref not in refs:
+            db.metadata(material_key(run['ref']), {**snapshot, 'confirmed_reports': [*refs, ref]}, write=True)
+        return {**result, 'receipt_link': delivery.receipt_link(result, run['ref'], target)}
     if action == 'inherit_feedback':
         frozen_market(db, run)
         from .execution import load_methods
@@ -2316,6 +2328,11 @@ def feedback(db, run, release, action, params):
             raise Conflict('review the original personal display only after the public market stage')
         return trading_public_report.review_baseline(db, target, **params)
     if action == 'feedback':
+        if 'receipt_links' in params:
+            if set(params) != {'receipt_links'} or params['receipt_links'] is not True:
+                raise ValueError('request confirmed links separately with receipt_links=true')
+            refs = material(db, run).get('confirmed_reports', [])
+            return delivery.confirmed_links(db, refs, run['ref'], target)
         if params.get('public_writing_inputs'):
             if set(params) != {'public_writing_inputs'}:
                 raise ValueError('request public author inputs separately')

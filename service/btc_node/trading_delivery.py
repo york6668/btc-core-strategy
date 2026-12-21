@@ -124,6 +124,74 @@ def _readback_times(report):
     return {'receipt_checked_at': report['receipt']['checked_at'], **delayed_readback(report)}
 
 
+def receipt_link(report, run_ref, destination):
+    """Cite the confirmed reply itself, never its anchor, previous edition or correction target."""
+    receipt = report.get('receipt') or {}
+    reply = receipt.get('assistant') or {}
+    target = receipt.get('destination') or {}
+    thread = target.get('thread_id')
+    message = reply.get('record_ref')
+    request = receipt.get('request_ref')
+    attempt = report.get('attempt') or {}
+    archived = 'artifact_digest' in report
+    if (report.get('status') != 'DELIVERED' or report.get('text_match') not in {'EXACT', 'PLATFORM_URL_MARKUP'}
+            or not thread or thread != destination['thread_id'] or not message or not request or request == message
+            or receipt.get('schema') != 'BTC_CLOUD_READBACK_V5' or receipt.get('absence_confirmed') is not False
+            or not receipt.get('attempt_id') or reply.get('parent_request_ref') != request
+            or reply.get('role') != 'assistant' or reply.get('completed') is not True
+            or any(ref not in receipt.get('record_refs', ()) for ref in (request, message))):
+        return None
+    if archived:
+        if receipt['attempt_id'] != report['attempt_id']:
+            return None
+    else:
+        binding = attempt.get('request') or {}
+        if (not report.get('run_ref') or message == attempt.get('anchor_ref')
+                or target != report.get('destination') or binding.get('request_ref') != request
+                or any(obj.get('attempt_id') != receipt['attempt_id'] or obj.get('destination') != target
+                       for obj in (attempt, binding))):
+            return None
+    # A non-native reference can still be evidence. Never interpolate it into a URL.
+    native = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+    if not all(isinstance(ref, str) and re.fullmatch(native, ref) for ref in (thread, message)):
+        return None
+    document = report.get('document') or {}
+    scope = 'ARCHIVED' if archived else ('CURRENT' if report['run_ref'] == run_ref else 'EARLIER')
+    prefix = {'CURRENT': '本轮', 'EARLIER': '早前', 'ARCHIVED': '归档'}[scope]
+    kind = {'CORRECTION': '更正稿', 'RISK': '风险稿', 'DAILY': '日报', 'UPDATE': '更新稿'}.get(document.get('purpose'), '报告')
+    checked = receipt['checked_at']
+
+    def local(value):
+        return utc(value).astimezone(DAY).strftime('%Y-%m-%d %H:%M:%S JST')
+
+    created = '，冻结于 ' + local(report['created_at']) if report.get('created_at') else ''
+    url = f'https://chatgpt.com/c/{thread}?messageId={message}'
+    return {'report_id': report['report_id'], 'scope': scope, 'run_ref': report.get('run_ref'),
+            'request_ref': request, 'record_ref': message, 'checked_at': checked,
+            'corrects': document.get('corrects'), 'url': url,
+            'markdown': f'[{prefix}{kind}]({url}){created}，核收于 {local(checked)}'}
+
+
+def confirmed_links(db, refs, run_ref, destination):
+    """Resolve only exact attempts confirmed by this run, even when the latest edition changes."""
+    links, missing, seen = [], [], set()
+    for ref in refs:
+        key, attempt = ref['report_id'], ref['attempt_id']
+        if key.startswith(REPORT):
+            row = Entities(db).get('DELIVERY', key)
+            report = row and row['payload']
+        else:
+            report = db.metadata(_archive_confirmation_key(key, attempt))
+        if (not report or report.get('report_id') != key
+                or (report.get('receipt') or {}).get('attempt_id') != attempt
+                or not (link := receipt_link(report, run_ref, destination))):
+            missing.append(key)
+        elif link['record_ref'] not in seen:
+            links.append(link)
+            seen.add(link['record_ref'])
+    return {'receipt_links': links, 'unlinked_report_ids': missing}
+
+
 def report_base(db, destination, *, identity_only=False, stored=False):
     """The last modular edition actually displayed at this destination."""
     displayed = db.metadata(_edition_key(destination))
@@ -1891,6 +1959,7 @@ def _confirmed_display(db, value, receipt, *, body=None):
                          'and confirm this request again, using [] only if no tools were called. Do not send again.')
     if (assistant['role'] != 'assistant' or assistant['completed'] is not True
             or assistant['record_ref'] not in refs or assistant['record_ref'] == receipt['request_ref']
+            or assistant['record_ref'] == value['attempt'].get('anchor_ref')
             or assistant['parent_request_ref'] != receipt['request_ref']
             or not millis(binding['request_started_at']) <= millis(assistant['completed_at']) <= millis(receipt['checked_at'])):
         raise Conflict('display is unfinished or unrelated to the original request')

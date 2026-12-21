@@ -401,6 +401,30 @@ def repair_context(config, context, expected_commit, revision, reason):
         return bound
 
 
+def _completion_receipts(config, run):
+    """Carry confirmed message references into the assistant's existing run receipt."""
+    if not (config.get('docker_service') or {}).get('enabled'):
+        return {}
+    if config.get('codex_automations_db') and not any(
+            item.get('thread_id') == os.environ.get('CODEX_THREAD_ID') and item.get('thread_id')
+            for item in run.get('native_contexts', [])):
+        return {'receipt_links_status': 'NO_NATIVE_CONTEXT'}
+    request = {'method': 'trading.feedback', 'params': {'run_ref': run['run_id'], 'receipt_links': True}}
+    try:
+        process = subprocess.run(data_arguments(config, 'data'), input=json.dumps(request).encode(),
+                                 capture_output=True, timeout=10, check=True)
+        answer = json.loads(process.stdout)
+        result = answer['result']
+        if (answer['ok'] is True and isinstance(result, dict)
+                and set(result) == {'receipt_links', 'unlinked_report_ids'}
+                and all(isinstance(items, list) for items in result.values())):
+            return {'receipt_links_status': 'READ', **result}
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        pass
+    # Releasing a run does not require a working transport or imply delivery.
+    return {'receipt_links_status': 'UNAVAILABLE'}
+
+
 def finish(config, run_id):
     with locked(config) as root:
         path = record_path(root, 'runs', run_id)
@@ -408,10 +432,12 @@ def finish(config, run_id):
         if run.get('run_id') != run_id or run.get('status') not in ('ACTIVE', 'FINISHED'):
             raise ValueError('invalid original run identity or state')
         if run['status'] == 'ACTIVE':
+            run.update(_completion_receipts(config, run))
             run.update(status='FINISHED', finished_at=datetime.now(timezone.utc).isoformat())
             write(path, run)
         return {'run_id': run_id, 'status': 'FINISHED', 'commit': run['commit'],
-                'finished_at': run.get('finished_at')}
+                'finished_at': run.get('finished_at'),
+                **{k: run[k] for k in ('receipt_links_status', 'receipt_links', 'unlinked_report_ids') if k in run}}
 
 
 def data_arguments(config, command):

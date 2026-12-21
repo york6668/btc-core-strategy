@@ -10,7 +10,9 @@
 
 ### 跨轮核收
 
-原任务结语要让助手能把补核结果对应到原稿。用 `trading.record_delivery` 的 `CONFIRM` 实收结果逐份核对。只在 `status=DELIVERED` 时按 `run_ref` 区分本轮与早前报告。对照原请求与回执的 `attempt_id`、`request_ref`、目的地及 `receipt.assistant.parent_request_ref`，用原 `destination.thread_id` 和 `receipt.assistant.record_ref` 链接实收正文。沿原请求复核同一回复只计一次。同轮既补核又发新稿时，两条原文分别列出。
+原任务结语逐份采用 `trading.record_delivery` 核收结果的 `receipt_link.markdown`。finish 自动读取 `trading.feedback {"receipt_links":true}`，在本机运行回执保留本轮新增核收的引用。按 `receipt_links[].scope` 区分本轮原稿 CURRENT、早前稿 EARLIER 和归档稿 ARCHIVED。只用核对过的整行，保留冻结和核收时间。同一回复只计一次。多份分别列出。`receipt_links_status=READ` 仅说明清单可读。清单为空不能推定静默，`unlinked_report_ids` 或清单不可读时按原核收结果核对。
+
+链接来自同一份 DELIVERED 回执的 `destination.thread_id` 和 `receipt.assistant.record_ref`。核对 `report_id`、`attempt_id`、`request_ref` 与回复父请求。更正稿的 `corrects` 指向出错的报告，发送锚点指向先前消息，两者都不能当作本次回执。原版本缺少清单或链接不符时，按原请求回读原会话，核对回复身份、评估时刻、首段及关键结论。仅核实旧稿时说清新稿待核，不借用旧稿链接，不重发。
 
 跨日时写明原稿的 `created_at` 和全文核实的 `receipt.checked_at`，统一标注日期与时区。不能凭回复完成时间推定所属运行。归档补核沿 `CONFIRM_ARCHIVED` 的原件、原尝试和 `receipt.destination` 核对，缺少原轮依据时保留缺项。中断、释放运行或后继任务完成都不能证明前轮发过稿或已经静默。原保护已失效时，标注仅供回顾，不借补核重发或延长有效期。
 
