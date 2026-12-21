@@ -1937,8 +1937,10 @@ def overlay_review_conditions(result, policy, selected, subject):
         target = '币安实际现货的净保护价值' if short else (
             '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向')
         criterion = trigger + ' 据此重估' + target + '。'
-        if value.get('criterion', criterion) != criterion:
-            raise ValueError('the overlay review criterion is derived from its source and investment purpose')
+        supplied = value.get('criterion', criterion)
+        # A literal copy of this hedge's own trigger adds no second condition.
+        if supplied != criterion and not (short and cid is None and supplied == trigger == unit.get('reassess_when')):
+            raise ValueError('omit criterion for an overlay review and use its own trigger or market_condition')
         conditions.append({**value, 'review_of': source, 'criterion': criterion})
     return conditions
 

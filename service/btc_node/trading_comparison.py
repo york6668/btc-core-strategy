@@ -54,13 +54,12 @@ def monthly_outcomes(paths, selected, data):
             'costs': {k: dec._amount_text(v) for k, v in fees.items()}, 'selected_minus': deltas}
 
 
-def _monthly_spot_books(db, run, market, evidence, assets, unit):
+def spot_books(db, basis, at, evidence, assets, unit):
     """Use only original, post-freeze depth receipts cited by this decision."""
     import json
     import re
     from urllib.parse import parse_qs, urlsplit
     from . import trading_entry as entry
-    basis = {'market': market, 'run': run['ref']}
     pairs = {a + unit: a for a in assets}
     names = sorted({'trading.public.' + source['digest'].removeprefix('sha256:') for source in evidence
                     if source.get('type') == 'BLOB' and isinstance(source.get('digest'), str)
@@ -99,7 +98,7 @@ def _monthly_spot_books(db, run, market, evidence, assets, unit):
             quote = db.value(digest)['content']
             raw = {'source': source, 'quote': quote, 'asset': asset, 'currency': unit,
                    'price': json.loads(quote)['asks'][0][0]}
-            books[asset] = entry.ask(db, raw, {}, asset, run['known_at'], 0, execution_basis=basis)
+            books[asset] = entry.ask(db, raw, {}, asset, at, 0, execution_basis=basis)
         except (Conflict, ValueError, KeyError, IndexError, TypeError):
             gaps[asset] = 'UNUSABLE_BOOK'
     return books, gaps
@@ -199,7 +198,8 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence):
     tariffs = funds.get('spot_fees', {})
     if unit not in ('USDC', 'USDT') or not any(a + unit in tariffs for a in weights):
         return None
-    books, gaps = _monthly_spot_books(db, run, market, evidence, weights, unit)
+    basis = {'market': market, 'run': run['ref']}
+    books, gaps = spot_books(db, basis, run['known_at'], evidence, weights, unit)
     if not books and not gaps:
         return None
     at = run['known_at']

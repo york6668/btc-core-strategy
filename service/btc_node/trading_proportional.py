@@ -227,11 +227,26 @@ def value_gaps(terms, basket, at):
 def observed_books(db, raw, basket, terms, at, market, run_ref):
     if not isinstance(raw, dict) or raw.keys() - basket['weights'].keys():
         raise ValueError('quote only constituents of this basket')
+    basis = {'market': market, 'run': run_ref}
+    refs = {a: v for a, v in raw.items() if isinstance(v, dict) and v.keys() == {'type', 'digest'}
+            and v['type'] == 'BLOB' and isinstance(v['digest'], str)}
+    unit, offers = basket.get('currency'), {}
+    if refs:
+        if not market or not run_ref or unit not in STABLECOINS:
+            raise Conflict('a spot depth reference requires the frozen market, run and direct settlement pair')
+        offers, _ = trading_comparison.spot_books(db, basis, at, refs.values(), refs, unit)
     books = {}
     for asset, observation in raw.items():
+        if asset in refs:
+            # A monthly evidence list is unordered. Here each key must match its own receipt.
+            offer = offers.get(asset)
+            if not offer or offer['source']['digest'] != observation['digest'].removeprefix('sha256:'):
+                raise Conflict(f'use a fresh trading.book_quote source for {asset}{unit} from this run and market')
+            books[asset] = {'offer': offer}
+            continue
         valuation = next((v for v in terms.values() if asset in v.get('assets', ())), {})
         books[asset] = {'offer': trading_entry.ask(db, observation, valuation, asset, at, 0,
-                                                   execution_basis={'market': market, 'run': run_ref})}
+                                                   execution_basis=basis)}
     return books
 
 
