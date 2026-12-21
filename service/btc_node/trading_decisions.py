@@ -688,6 +688,46 @@ def btc_low_review(result, days):
     return [path for path, text in passages.items() if stale_btc_low(text, days)]
 
 
+_PENDING_SESSION = re.compile(
+    r'(?:(?:美东|美国|美股)(?:时间)?)?(?:(\d{4})[年/-])?(\d{1,2})[月/-](\d{1,2})日?的?'
+    r'(?:(?:基金|ETF)(?:净?申赎|流量|资金流)(?:和|与|及|、))?'
+    r'(?:美国|美股)?(?:完整)?(?:现金盘|常规盘)(?:均|都)?(?:仍|尚|还)?'
+    r'(?:待披露|待收盘|未披露|未收市|未收盘|未结束)', re.I)
+
+
+def us_session_review(result, histories):
+    """Only a dated claim about the session itself conflicts with two completed US closes.
+    The close does not establish fund flows, index levels, breadth or credit data.
+    """
+    session = histories.get('VOO', {}).get('last_session')
+    if not session or histories.get('QQQ', {}).get('last_session') != session:
+        return None
+    day = date.fromisoformat(session)
+    findings = result.get('findings')
+    if not isinstance(findings, dict):
+        return None
+    groups = {k: findings.get(k) for k in ('crosscheck', 'opportunities')}
+    markets = findings.get('markets')
+    if isinstance(markets, dict):
+        groups.update({'markets.' + k: v for k, v in markets.items()})
+    def outdated(text):
+        for sentence in re.split(r'[。;!\n]', unicodedata.normalize('NFKC', text)):
+            if re.search(r'当时|此前|截至|原文|前稿|若|假设|港股|日股|A股', sentence):
+                continue
+            for clause in sentence.split(','):
+                match = _PENDING_SESSION.fullmatch(''.join(clause.split()))
+                if (match and int(match[1] or day.year) == day.year
+                        and (int(match[2]), int(match[3])) == (day.month, day.day)):
+                    return True
+        return False
+
+    affected = ['findings.' + name + '.' + field for name, item in groups.items() if isinstance(item, dict)
+                for field, text in item.items() if isinstance(text, str) and outdated(text)]
+    if affected:
+        return {'last_session': session, 'fields': affected}
+    return None
+
+
 def check_fund_periods(result):
     findings = result.get('findings', {})
     for text in (result.get('conclusion'), result.get('primary'), result.get('crosscheck'),

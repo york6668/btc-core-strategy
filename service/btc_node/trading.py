@@ -196,6 +196,9 @@ def public_context(db, run):
     if review and not current['payload']['result'].get('findings'):
         review['investment_findings_to_adopt'] = True
     elif review and not binding:
+        session = decisions.us_session_review(current['payload']['result'], snapshot.get('fund_histories', {}))
+        if session:
+            review['us_session_to_reassess'] = session
         stale = decisions.btc_low_review(current['payload']['result'], days)
         if stale:
             review['btc_usd_lows_to_reassess'] = stale
@@ -389,6 +392,11 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent:
         proposed = result if result is not None else (current['payload']['result'] if current else None)
         if isinstance(proposed, dict):
+            session = decisions.us_session_review(proposed, snapshot.get('fund_histories', {}))
+            if session:
+                raise Conflict('Reassess ' + ', '.join(session['fields']) + ' before freezing. VOO and QQQ have '
+                               'completed closes for ' + session['last_session'] + ' in fund_histories. Submit '
+                               'the updated public result, distinguishing the close from unpublished flows or credit.')
             pair = decisions.btc_cost_review(proposed, snapshot.get('holding_inputs', {}))
             if pair:
                 raise Conflict('Recheck assessments.BTC_REALIZED_COST against holding_inputs.BTC.realized_cost. '

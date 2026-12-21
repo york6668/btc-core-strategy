@@ -45,7 +45,7 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
 `trading.open` 收集及冻结公开输入，重入读取原材料。以当轮 `trading.public` 返回的正式状态确定已采纳市场结果、应检查的原条件和公开研究，历史摘要仅用于定位原件。返回同时包含完整窗口、来源缺口和辅助附件。通过 `trading.source {digest}` 查实际冻结原文。通过节点现有 `prices.products` 和 `prices.query` 查询正式结构化市场序列，使用实际交易产品和当时可知截止。辅助采集、转述和同源观察只作线索，缺失保留未知。其他公开数据从真实公开来源获取，沿 `trading.evidence {source,url,observed_at,retrieved_at,content}` 保存实际观察、获知时间和来源正文。
 
-使用 `{"method":"trading.<操作>","params":{...},"operation_id":"<原身份>"}` 提交写操作。读操作只需 method 及必要 params。服务端从原运行解析发布与权限绑定。角色提示、报告和业务方法采用实际职责描述。
+使用 `{"method":"trading.<操作>","params":{...},"operation_id":"<原身份>"}` 提交写操作。`trading.book_quote` 会保存盘口原件，每个独立取价动作也要带 operation_id。读操作只需 method 及必要 params。服务端从原运行解析发布与权限绑定。角色提示、报告和业务方法采用实际职责描述。
 
 形成或沿用公开结果前，从 trading.public 的 review.valuations_to_compare 找出缺少买价判断的产品，优先补与本轮取舍有关的估值。上一轮只列历史倍数、收益率或待确认事项时，先沿公开研究入口补齐当时可得的分母和基准路径，再冻结估值。在 valuations 的 price_implication 写出同口径的买价、兑现要求、与竞争情景相比尚有的余量。临近政策会议时，把公开胜率与利率期货的基准一次写入市场 result.rate_expectation={assets,as_of,baseline,evidence,fed_funds?}。收到 rate_expectation_to_check 时按资产买价的已知截止形成这项公开判断。Polymarket 可 event_search 搜 Fed decision in 对应英文月份，再对同一结果取 expectation_quote:{market_slug,outcome,as_of}。从美国现金收盘前最后实际记录取赔率。CME 的 30D FED FD FUT 行给开盘、结算及变动，前结算或已交易的开盘价可核现金收盘前路径。晚公布的初步结算独立佐证。用纽约联储有效利率与美联储生效日限定 fed_funds={contract_month,effective_on,known_at,price,effr_pct}。期限仅有一次预期变动、此前日利率平稳时按月内天数反推会后基点。资料确实不足时说明影响范围。股票已按这条基准估值，再检验维持时间更长或盈利低于预期的增量损失。股票分开核宽基和成长的同期盈利，股息和黄金按自身分配、净值时点及分散作用核算。方法及公开来源见[买价与资产价值](../skill/btc-core-strategy/references/decision-design.md#标的估值来源)。
 
@@ -63,6 +63,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
    两轮重叠时，各自保留独立研判、原核仓窗口与账户版本。下一轮已采纳新市场后，旧轮不调 `trading.market` 切换版本，不按旧账户出新建议。原报告沿 `trading.record_delivery` 核收。本轮原决定的到期表现可按原窗口直接用 `trading.review` 登记 MEASURED；本轮已到期且仍待核的原条件，在成员尚未被替换且无需改判时，按事实登记最终结果。需要改判、延期、通知或已由新决定承接的事项留给新一轮，旧轮用 `trading.assess_feedback` 的 EVIDENCE_LIMITED 写明已核结果和待复评项。不得延用旧保护方向。
 
    冻结前把主情景中新陈述的事实与同期专项评估、交叉核验逐项对读。BTC 现货买盘和美国基金净申赎各有独立时钟。用 `assessments.BTC_ETF` 保留基金实际经济日、已报范围、方向、数额与缺项，核对近几期同口径原行。后一期未报不能用盘中回价替代。若同一来源支持和反证互相冲突，先回查原件、改判受影响理由及相关估值，再提交原市场判断。
+
+   沿用前核对正式正文会展示的原句。本轮已取得完整常规盘时，分开核对美股收盘、等权表现、基金流量和信用各自的日期及缺项。见 `review.us_session_to_reassess` 时按所指日期和字段核对 `fund_histories` 及各自原件。已披露的事实或现价取舍改变了原句，即便主情景和预算不变，也在核仓前用 `trading.market` 提交更新后的 result，保留仍成立的依据和原期限。单写沿用理由不会更新正文。是否通知仍按实际影响判断。
 
    `trading.public.btc_usd_day_lows` 按本轮行情截止列出最近两个已闭合 UTC 日。Coinbase、Kraken 各用本场 24 根完整小时，缺项查该场原件。跨日先核各场日低、日收和方向，再逐项对照 `BTC_DAY`、`BTC_NEXT_WINDOW`、估值的持有依据及 `findings.risks`。历史支撑可以继续使用，写明原日期和作用。当前日低、滚动 24 小时低点及永续复测位分别标明。遇到 `btc_usd_lows_to_reassess`，回到所指原判断，核对定投风险、补仓和保护各自是否改判。预览时连同保留的旧段逐项复核，导语纠正过的错误不能留在正文。保留历史预测及原期限。
 
