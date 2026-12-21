@@ -100,6 +100,30 @@ def _edition_key(destination):
     return 'trading.report.edition.' + _channel(destination)
 
 
+def delayed_readback(report):
+    """Keep the native timestamp, but do not backdate a recovered, streamed answer."""
+    pending = report.get('unconfirmed')
+    receipt = report['receipt']
+    native = receipt['assistant']['completed_at']
+    if not pending or pending['attempt_id'] != receipt['attempt_id']:
+        return {}
+    # The platform can replace its completion timestamp as a reply grows.
+    # A readback tied to this request or answer remains evidence of a gap,
+    # even if the final timestamp moved past the incomplete observation.
+    refs = pending.get('record_refs', ())
+    if (utc(pending['checked_at']) < utc(native)
+            and receipt['request_ref'] not in refs and receipt['assistant']['record_ref'] not in refs):
+        return {}
+    if utc(receipt['checked_at']) < utc(pending['checked_at']):
+        raise Conflict('the completed readback predates the last unconfirmed observation')
+    return {'native_completed_at': native, 'last_unconfirmed_at': pending['checked_at'],
+            'full_readback_at': receipt['checked_at']}
+
+
+def _readback_times(report):
+    return {'receipt_checked_at': report['receipt']['checked_at'], **delayed_readback(report)}
+
+
 def report_base(db, destination, *, identity_only=False, stored=False):
     """The last modular edition actually displayed at this destination."""
     displayed = db.metadata(_edition_key(destination))
@@ -108,7 +132,7 @@ def report_base(db, destination, *, identity_only=False, stored=False):
     if identity_only:
         return {'report_id': displayed['report_id']}
     record = _by_id(db, displayed['report_id'], REPORT)['payload']
-    base = {**record['document'], **displayed, 'decisions': record['decisions']}
+    base = {**record['document'], **displayed, **_readback_times(record), 'decisions': record['decisions']}
     if not stored and base.get('presentation', {}).get('shorten'):
         base['modules'] = trading_report.displayed_modules(base)
         base['_excerpted_items'] = list(base['presentation']['shorten'])
@@ -1179,7 +1203,8 @@ def previous_display(db, *, destination, decision_id, at, before_report_id=None)
         if best and row['last_checked_ms'] < millis(best[0]):
             break
         report = db.value(row['digest'])['payload']
-        if report['status'] != 'DELIVERED':
+        # Preserve the native ordering, but never use a later confirmation in an earlier review.
+        if report['status'] != 'DELIVERED' or utc(report['receipt']['checked_at']) > cutoff:
             continue
         assistant = report['receipt']['assistant']
         order = (utc(assistant['completed_at']), report['report_id'])
@@ -1192,7 +1217,7 @@ def previous_display(db, *, destination, decision_id, at, before_report_id=None)
         # A more recent visible position with no verifiable binding breaks the comparison.
         found = ({'report_id': report['report_id'], 'completed_at': assistant['completed_at'],
                   'receipt_ref': assistant['record_ref'], 'body': assistant['body'], 'source': 'NATIVE_READBACK',
-                  **member} if member['decision'] else None)
+                  **_readback_times(report), **member} if member['decision'] else None)
         check = report.get('hedge_readback')
         if found and check and check['decision'] == member['decision'] and utc(check['checked_at']) <= cutoff:
             found['hedge_readback'] = check
@@ -1333,7 +1358,8 @@ def context(db, *, destination, at=None):
             last = {**last, 'body': report['receipt']['assistant']['body'], 'source': 'ARCHIVED_NATIVE_READBACK'}
         else:
             report = _by_id(db, last['report_id'], REPORT)['payload']
-            last = {**last, 'body': report['receipt']['assistant']['body'], 'source': 'NATIVE_READBACK'}
+            last = ({**last, **_readback_times(report), 'body': report['receipt']['assistant']['body'],
+                     'source': 'NATIVE_READBACK'} if utc(report['receipt']['checked_at']) <= at else None)
     else:
         last = None
     obligations, pending, reconcile = [], [], []

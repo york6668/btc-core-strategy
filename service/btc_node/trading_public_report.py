@@ -138,6 +138,10 @@ def _public_display(base, approved, legacy):
     public_paths = PATHS | risk_paths
     leads = [lead for lead in trading_report.lead_excerpts(displayed) if lead['path'] in public_paths]
     result = {'modules': modules, 'lead': leads[0] if leads else None}
+    # Public review can compare the earlier judgement, never a private allocation or receipt.
+    times = {k: v for k, v in displayed.get('judgement_times', {}).items() if k in PATHS}
+    if times:
+        result['judgement_times'] = times
     if len(leads) > 1:
         result['additional_lead'] = leads[1:]
     return result

@@ -87,12 +87,16 @@ def _conditions(result):
             for item in result['conditions']]
 
 
+READBACK_FIELDS = ('completed_at', 'receipt_checked_at', 'last_unconfirmed_at', 'full_readback_at')
+
+
 def previous_display(base):
     if not base:
         return None
     from .trading_report import displayed_modules, portfolio_lead
     presentation = base.get('presentation', {})
-    display = {'modules': displayed_modules(base), 'lead': presentation.get('lead')}
+    display = {'modules': displayed_modules(base), 'lead': presentation.get('lead'),
+               **_fields(base, ('judgement_times', 'assessed_at', *READBACK_FIELDS))}
     if presentation.get('additional_lead'):
         display['additional_lead'] = presentation['additional_lead']
     if base.get('portfolio_conclusion', {}).get('placement') == 'lead':
@@ -152,7 +156,7 @@ def prior_position(db, destination, position, at):
     ref = shown['decision']
     objects = Entities(db)
     prior = objects.get(ref['kind'], ref['object_id'], version=ref['version'])
-    view = _fields(shown, ('report_id', 'completed_at', 'decision', 'position_line', 'position_pending_review',
+    view = _fields(shown, ('report_id', *READBACK_FIELDS, 'decision', 'position_line', 'position_pending_review',
                            'hedge_readback'))
     if not prior or binding(prior) != ref:
         return view

@@ -17,26 +17,6 @@ def timestamp(ms):
     return stamp(datetime.fromtimestamp(ms / 1000, timezone.utc))
 
 
-def _delayed_readback(report):
-    """Keep the native timestamp, but do not backdate a recovered, streamed answer."""
-    pending = report.get('unconfirmed')
-    receipt = report['receipt']
-    native = receipt['assistant']['completed_at']
-    if not pending or pending['attempt_id'] != receipt['attempt_id']:
-        return {}
-    # The platform can replace its completion timestamp as a reply grows.
-    # A readback tied to this request or answer remains evidence of a gap,
-    # even if the final timestamp moved past the incomplete observation.
-    refs = pending.get('record_refs', ())
-    if (utc(pending['checked_at']) < utc(native)
-            and receipt['request_ref'] not in refs and receipt['assistant']['record_ref'] not in refs):
-        return {}
-    if utc(receipt['checked_at']) < utc(pending['checked_at']):
-        raise Conflict('the completed readback predates the last unconfirmed observation')
-    return {'native_completed_at': native, 'last_unconfirmed_at': pending['checked_at'],
-            'full_readback_at': receipt['checked_at']}
-
-
 def _receipt_time(db, report, known):
     """A queued, accepted or subsequently edited decision does not establish a display."""
     from .trading import destination
@@ -48,7 +28,7 @@ def _receipt_time(db, report, known):
             or delivery._confirmed_display(db, report, receipt) == 'MISMATCH'):
         raise Conflict('use the confirmed delivery of this exact decision known by the review cutoff')
     # Exchange history has millisecond resolution. Never include a trade before the actual receipt.
-    at = utc(_delayed_readback(report).get('full_readback_at', assistant['completed_at']))
+    at = utc(delivery.delayed_readback(report).get('full_readback_at', assistant['completed_at']))
     return millis(at) + int(at.microsecond % 1000 != 0)
 
 
@@ -100,7 +80,7 @@ def _replacements(db, targets, known):
 
 def _replaced_at(times, target, report):
     replaced = times.get((entity_key(target['kind'], target['object_id']), target['version']))
-    proof = _delayed_readback(report).get('full_readback_at', report['receipt']['assistant']['completed_at'])
+    proof = delivery.delayed_readback(report).get('full_readback_at', report['receipt']['assistant']['completed_at'])
     # Ceil only when choosing eligible market trades. A replacement after
     # the original proof must not erase a valid delivered comparison.
     return timestamp(replaced) if replaced is not None and replaced <= millis(proof) else None
@@ -131,7 +111,7 @@ def evaluation_start(objects, record, data, known):
             raise Conflict('decision replaced before confirmed display, no actionable delivered comparison')
         earliest = shown
         ref.update(report_id=name, completed_at=report['payload']['receipt']['assistant']['completed_at'],
-                   **_delayed_readback(report['payload']))
+                   **delivery.delayed_readback(report['payload']))
     elif clock != 'DECISION' or data.get('report_id'):
         raise ValueError('use clock=DECISION or DELIVERED with its report_id; a frozen quote is a research reference')
     return {**ref, 'eligible_ms': _eligible(record, earliest, data.get('kind'))}
@@ -951,7 +931,7 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                 continue
             seen.add(ref['version'])
             for question, basis in _spot_questions(objects, record):
-                item = {**question, **_delayed_readback(report), 'target': ref, 'report_id': report_id,
+                item = {**question, **delivery.delayed_readback(report), 'target': ref, 'report_id': report_id,
                         'clock': 'DELIVERED', 'shown_at': timestamp(shown), 'eligible_ms': shown}
                 items.append(item)
                 identities[_key(item)] = (basis, None)
@@ -977,7 +957,7 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
             seen.add(key)
             for question in _questions(record):
                 if not kind or kind == question['kind']:
-                    item = {**question, **_delayed_readback(report),
+                    item = {**question, **delivery.delayed_readback(report),
                             'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
                             'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])}
                     items.append(item)
