@@ -1,6 +1,7 @@
 {
   "version": 2,
-  "profile_v1": ["spot.open"],
+  "profile_v1": ["spot.open", "COIN-M.balance"],
+  "conditional_v1": ["actualOrderId", "triggerTime"],
   "recent_v1": ["spot.orders", "spot.trades"],
   "columns": {
     "spot": ["asset", "free", "locked"],

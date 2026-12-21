@@ -22,6 +22,8 @@ ACCOUNT_PATHS = {'spot.account': '/api/v3/account', 'spot.open': '/api/v3/openOr
                  'earn.locked': '/sapi/v1/simple-earn/locked/position',
                  'earn.redemptions': '/sapi/v1/simple-earn/flexible/history/redemptionRecord'}
 HISTORY_PATHS = {'spot.orders': '/api/v3/allOrders', 'spot.trades': '/api/v3/myTrades'}
+# These are the two extensions of the original reader, before and after coin margin coverage.
+ORDER_PROFILES = ({'spot.open'}, {'spot.open', 'COIN-M.balance'})
 DAY = 86400000
 TARGETS = {'USD-M': 'BTCUSDT', 'COIN-M': 'BTCUSD_PERP'}
 SOURCE = 'BINANCE_API_READONLY'
@@ -141,7 +143,7 @@ def recent_pair(body):
         return None
     pair = next(iter(names)).split('.', 2)[-1]
     if (names != {name + '.' + pair for name in HISTORY_PATHS}
-            or ACCOUNT_PATHS.keys() & reads.keys() != {'spot.open'} or HISTORY_PATHS.keys() & reads.keys()):
+            or ACCOUNT_PATHS.keys() & reads.keys() not in ORDER_PROFILES or HISTORY_PATHS.keys() & reads.keys()):
         raise Conflict('match both recent spot reads to the same pair and open-order profile')
     return checked_pairs([pair])[0]
 
@@ -153,20 +155,28 @@ def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, p
     if recent and not profile_v1:
         raise Conflict('use bounded history with the current main account reader')
     if profile_v1:
-        # Only new releases opt the existing native reader into unfiltered
-        # spot orders. A pinned older release must reproduce its exact bytes.
+        # Rebuild each pinned profile from its release, including older lists
+        # without coin balances or conditional order linkage.
         extra = json.loads(extension) if extension else {}
         scopes = extra.get('profile_v1', [])
         if recent and (not scopes or extra.get('recent_v1') != list(HISTORY_PATHS)):
             raise Conflict('recent spot reads are not supported by this release')
         if scopes:
             reads = [q for q in extra['queries'] if q['name'] in scopes]
-            if (fingerprint(source) != BASE_PROFILE or scopes != ['spot.open']
-                    or reads != [{'name': 'spot.open', 'path': ACCOUNT_PATHS['spot.open'], 'columns': 'spotOrders'}]
-                    or 'spotOrders' in plan['columns']):
-                raise Conflict('invalid Binance current order coverage')
+            columns = {'spot.open': 'spotOrders', 'COIN-M.balance': 'coinBalance'}
+            links = extra.get('conditional_v1', [])
+            if (fingerprint(source) != BASE_PROFILE or set(scopes) not in ORDER_PROFILES
+                    or scopes != [name for name in columns if name in scopes]
+                    or reads != [{'name': name, 'path': ACCOUNT_PATHS[name], 'columns': columns[name]}
+                                 for name in scopes]
+                    or links not in ([], ['actualOrderId', 'triggerTime'])
+                    or ('COIN-M.balance' in scopes and extra['columns'].get('coinBalance') !=
+                        ['asset', 'balance', 'availableBalance', 'updateTime'])):
+                raise Conflict('invalid Binance original reader coverage')
             plan['queries'].extend(reads)
-            plan['columns']['spotOrders'] = extra['columns']['spotOrders']
+            plan['columns']['conditional'].extend(links)
+            for name in scopes:
+                plan['columns'][columns[name]] = extra['columns'][columns[name]]
             if recent:
                 pair = checked_pairs([recent])[0]
                 plan['columns']['spotFills'] = extra['columns']['spotFills']
@@ -237,8 +247,8 @@ def portfolio_body(body):
                 for scope in ('positions', 'open', 'conditional', 'orders', 'trades')}
     expected.update('fee.' + pair for pair in fee_pairs(body))
     account_scopes = ACCOUNT_PATHS.keys() & reads.keys()
-    if account_scopes == {'spot.open'}:
-        expected.add('spot.open')
+    if account_scopes in ORDER_PROFILES:
+        expected.update(account_scopes)
         pair = recent_pair(body)
         if pair:
             expected.update(name + '.' + pair for name in HISTORY_PATHS)
