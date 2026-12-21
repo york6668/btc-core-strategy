@@ -100,7 +100,9 @@ U 本位线性合约的闭合周期使用币安原始成交 ID、汇总平仓量
 
 钱包总览按资产表头对应列读取资产价格、成本价和浮动盈亏，保留显示货币和时点。登录的理财账户选中“活期”后用 binanceFlexible(tab) 读取 USDC、USDT 持仓总额和分档利率。在同一主账户身份下用 binanceSave 提交 {overview,flexible}，分别回读入库结果。赎回入口可点不能证明全额可赎。
 
-需要核实可调配金额时，按[币安活期详情](https://www.binance.com/en/support/faq/detail/3bd1a6eba20a445da1e94bf6cfa52e80)只查看单币种未填写的额度预览。仅当页面明确要另填数量且确认键禁用时，用 binanceFlexibleAvailable(tab) 读取“可用”、每日上限与目的地。退出预览，禁止填数量、选最高、确认或切换产品设置。无法确定是否仅预览时停在该项。用原 binanceSave 提交 flexible_available={url,rows,as_of}，rows 为同一轮同一活期页连续取得的原件，url 为该页地址，as_of 取最后一次观察时间。单币可独立记录。回读各自时间，日上限有别于剩余额度。接近限额时另核当日剩余额度和到账条件。
+需要核实可调配金额时，按[币安活期详情](https://www.binance.com/en/support/faq/detail/3bd1a6eba20a445da1e94bf6cfa52e80)只查看单币种未填写的额度预览。仅当页面明确要另填数量且确认键禁用时，用 binanceFlexibleAvailable(tab) 读取“可用”、每日上限与目的地。退出预览，禁止填数量、选最高、确认或切换产品设置。无法确定是否仅预览时停在该项。
+
+用原 binanceSave 提交同轮同页的一至两条预览原件。可直接传 `{flexible_available: rows}` 或单条原件，也兼容 `{flexible_available: {url, rows, as_of}}`，其中 url 为该页地址，as_of 为最后一次观察时间。按币种回读各自金额与时点。补查一个币种不更新另一个币种的时间，旧额度须仍满足当期核验条件才能计入。日上限有别于剩余额度，接近限额时另核当日剩余额度和到账条件。
 
 同一产品的 LD 份额、活期总量及可用量相互对照，不能相加。cash_sources 的 last_flexible_check.used 说明旧额度是否纳入本次下限。若本轮只有更新的现货及 LD 组件，按本轮能核部分做预算，先前额度只作有时点的比较。若差额会改变决定，列出两种金额和对下一批余力的影响，未重新确认部分只给条件金额。
 

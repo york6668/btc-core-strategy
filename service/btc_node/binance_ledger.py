@@ -609,6 +609,21 @@ def since_snapshot(ledger):
     return {'events': timeline, 'pending': pending, 'latest': latest}
 
 
+def _web_scopes(receipt):
+    """Accept the native redemption previews as well as the original batch envelope."""
+    for name, item in receipt['scopes'].items():
+        if name == 'flexible_available' and (isinstance(item, list) or isinstance(item, dict) and 'original' in item):
+            rows = item if isinstance(item, list) else [item]
+            if not 1 <= len(rows) <= 2 or any(
+                    not isinstance(row, dict) or set(row) != {'url', 'as_of', 'original'} for row in rows):
+                raise ValueError('supply one or two original redemption previews from the same Earn page')
+            item = {'url': rows[0]['url'], 'as_of': max((moment(r['as_of']) for r in rows), key=utc),
+                    'rows': rows}
+        if not isinstance(item, dict):
+            raise ValueError('expected a Binance observation object for ' + name)
+        yield name, item
+
+
 def flexible_available(item):
     """Use only the displayed amount available to the spot wallet, separate from product units."""
     rows = item.get('rows')
@@ -714,7 +729,7 @@ def apply(previous, receipt):
     state = copy.deepcopy(previous or {'account': account})
     changed = defaultdict(set)
     from . import binance_costs
-    for name, item in receipt['scopes'].items():
+    for name, item in _web_scopes(receipt):
         if name == 'spot_fees':
             for pair, fee in spot_fees(item).items():
                 merge_spot_fee(state, pair, fee)
@@ -762,11 +777,16 @@ def apply(previous, receipt):
                     events[key] = event
         elif name == 'flexible_available':
             sample = flexible_available(item)
-            previous_sample = state.get(name)
-            if previous_sample and utc(at) == utc(previous_sample['as_of']) and sample != previous_sample:
-                raise Conflict('conflicting flexible availability at the same time')
-            if not previous_sample or utc(at) > utc(previous_sample['as_of']):
-                state[name] = sample
+            # Each currency has its own observation clock. Never refresh the other
+            # currency's quota by updating the batch time or drop it on a partial retry.
+            balances = state.setdefault(name, {'balances': {}})['balances']
+            for unit, balance in sample['balances'].items():
+                old = balances.get(unit)
+                if old and utc(balance['as_of']) == utc(old['as_of']) and balance != old:
+                    raise Conflict('conflicting flexible availability at the same time for ' + unit)
+                if not old or utc(balance['as_of']) > utc(old['as_of']):
+                    balances[unit] = balance
+            state[name]['as_of'] = max((b['as_of'] for b in balances.values()), key=utc)
         elif name == 'flexible':
             amounts = state.setdefault('flexible', {})
             seen = set()
@@ -890,7 +910,7 @@ def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
             raise Conflict('Binance browser receipt changed')
         receipt = json.loads(data)
         state = apply(previous, receipt)
-        observed = max(utc(v['as_of']) for v in receipt['scopes'].values())
+        observed = max(utc(item['as_of']) for _, item in _web_scopes(receipt))
         method, reason = 'binance-web-v1', 'Reconcile Binance main account browser evidence'
     if prior is None or state != prior['payload']:
         now = stamp()
