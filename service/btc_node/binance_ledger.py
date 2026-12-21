@@ -912,6 +912,9 @@ def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
                 'trading_bots': trading_bots_view(stored),
                 **({'spot_open': binance_spot.scope_status(stored['spot_open']['open'], proof=True)}
                    if local and 'spot_open' in stored and local['binding'] == 'ON_DEMAND' else {}),
+                **({'recent_orders': stored['spot_open']['recent']}
+                   if local and stored.get('spot_open', {}).get('origin', {}).get('run_id') == 'local:' + digest
+                   and 'recent' in stored['spot_open'] and local['binding'] == 'ON_DEMAND' else {}),
                 'main_api': binance_spot.summary(stored, proof=bool(local and local['binding'] == 'ON_DEMAND'))}
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),

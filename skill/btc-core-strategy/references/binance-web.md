@@ -60,6 +60,8 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
 `btc-core portfolio-sync --keychain-status` 只反映后台读取和程序选择。`standalone=true` 表示选中了独立程序，`FUTURES` 只查合约，`FUTURES_AND_BOTS` 还会查机器人钱包，`FUTURES_BOTS_AND_SPOT_ORDERS` 复用已授权的独立程序，通过只读清单再查[现货当前委托](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/account)。`MAIN_ACCOUNT` 增加现货余额、历史订单及成交、理财和合约配置。实际直查覆盖看 `--refresh-keychain` 的 Docker 回执、`spot_open` 或 `main_api`、`trading_bots_refresh.confirmed` 和逐项 `gaps`。程序可读、导入成功、余额齐全和交易任务实际采用分别确认。
 
+原独立程序沿已观察到的现货挂单和仍需核对的订单，每轮在有效范围内轮查一个交易对的近期订单和成交。用 `recent_orders` 或快照 `spot_open.recent` 核实两次查询及相符笔数。只把订单、方向、成交数量和计价额逐项相符的明细用于成本和付款核对，按原币种计费。若挂单消失且缺终态或成交不符，保留待核。近期列表不提供完整的时间覆盖，达到条数上限仍须留出未查区间。不得据此推断未成交、已撤、已解冻，或补齐机器人流水。正式核销仍按批次关联和余额时点处理，释放另核完整区间和在途资金。
+
 主账户现货可用与锁定按币种分开。现货委托和余额须在同一轮公开冻结后核对。已核挂单说明锁定款用途，只有实际成交才能改变已持有数量。现货订单单项成功不能证明历史成交、解冻或在途状态。缺项优先用原主账户只读接口补核，网页只补影响决定的缺口。即使现货可用为零，也要计入已确认可按期到账的理财和其他可转资金，保留来源、时间与币种。
 
 ## 用户手动核对合约

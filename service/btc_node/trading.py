@@ -1406,22 +1406,24 @@ def import_local_futures(db, params):
         release = _collector_release(db)
         binding, earliest = params.get('mode', 'SETUP'), 0
     def resolve_local(body, previous, collector):
-        from .binance_portfolio import fee_pairs, history_request, reader_release
+        from .binance_portfolio import fee_pairs, history_request, reader_release, recent_pair
         pairs = fee_pairs(body)
         history, days = history_request(body)
-        if binding == 'ON_DEMAND' and history:
-            if pairs or not previous or not set(history) <= set(_active_pairs(db, release, previous)):
+        recent = recent_pair(body)
+        requested = [recent] if recent else history
+        if binding == 'ON_DEMAND' and requested:
+            if pairs or not previous or not set(requested) <= set(_active_pairs(db, release, previous)):
                 raise Conflict('standalone history is limited to currently tracked spot pairs')
-        elif pairs or history:
+        elif pairs or requested:
             if 'run_ref' not in params or not previous:
                 raise Conflict('spot commission checks require a trading run')
             from .binance_costs import products
             # Check eligibility, not whether a simultaneous update has since filled the gap.
             scope = run_policies(db, run, release)[0]
             eligible = trading_accounts.spot_fees_refresh({}, scope, products(previous), run['known_at'])
-            if not set(pairs + history) <= set(eligible['pairs']):
+            if not set(pairs + requested) <= set(eligible['pairs']):
                 raise Conflict('unexpected Binance commission pair for this trading run')
-        reader = reader_release(release, pairs, collector=collector, history_pairs=history, days=days)
+        reader = reader_release(release, pairs, collector=collector, history_pairs=history, days=days, recent=recent)
         return {**reader, 'binding': binding, 'earliest_ms': earliest}
 
     return binance_ledger.import_receipt(db, params['receipt'], resolve_local=resolve_local)
@@ -1435,9 +1437,11 @@ def invoke(db, method, params):
             return {'matched': bool(main and re.fullmatch('[a-f0-9]{64}', params['match_main'])
                                     and main['payload'].get('account') == params['match_main'])}
         if params.get('portfolio_reads'):
+            from .binance_spot import follow_pair
             main = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER)
             pairs = _active_pairs(db, _collector_release(db), main['payload']) if main else []
-            return {'history_pairs': pairs[:14], 'omitted': pairs[14:]}
+            return {'history_pairs': pairs[:14], 'omitted': pairs[14:],
+                    'recent_pair': follow_pair(main['payload'], pairs) if main else None}
         return binance_ledger.sync_status(db)
     if method == 'trading.import_local_futures':
         return import_local_futures(db, params)
@@ -1608,6 +1612,9 @@ def invoke(db, method, params):
             bots = {**account.get('trading_bots_refresh', {}), 'next': 'PINNED'}
             fees = {'next': 'PINNED', 'pairs': []}
             main = {'next': 'PINNED', 'coverage': (account.get('web', {}).get('main_api') or {}).get('scopes')}
+            if account.get('web', {}).get('spot_open'):
+                from .binance_spot import scope_status
+                main['spot_open'] = scope_status(account['web']['spot_open'])
             positions = account.get('cost_account', {}).get('positions', {})
             totals = {'next': 'PINNED', 'gaps': {
                 a: {'reason': p['gap'], 'total_as_of': p['quantity_as_of']}

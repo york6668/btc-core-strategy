@@ -308,8 +308,14 @@ def account_refresh(web, run, material, policies, products):
     main = binance_spot.spot_scope(payload, run['ref'], opened, run['known_at'])
     pairs = spot_fees_refresh({}, policies, products, run['known_at'])['pairs']
     result = {'next': 'READ_MAIN_API', 'history_pairs': pairs[:14], 'days': 1}
+    follow = binance_spot.follow_pair(payload, pairs)
+    if follow:
+        result['recent_pair'] = follow
     api = payload.get('main_api', {})
     if not main:
+        orders = binance_spot.current_orders(payload, run['ref'], opened, run['known_at'])
+        if orders:
+            result['spot_open'] = binance_spot.scope_status(orders)
         # Cover a longer outage only when the capped request can span all active pairs.
         previous = api.get('origin', {}).get('completed_at')
         if previous and pairs:
@@ -455,7 +461,7 @@ def import_snapshot(db, run, material):
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
         api_origin = web['payload'].get('main_api', {}).get('origin', {})
-        if web['payload'].get('main_api'):
+        if web['payload'].get('main_api') and (native_source or 'spot_open' not in web['payload']):
             from .binance_spot import merge_payments
             merge_payments(payload['web'])
         if native_source:
@@ -466,10 +472,15 @@ def import_snapshot(db, run, material):
         elif api_origin.get('binding') != fingerprint(run['ref'].encode()):
             payload['web'].pop('main_api', None)
         if not native_source and 'spot_open' in web['payload']:
-            from .binance_spot import current_orders
+            from .binance_spot import current_orders, merge_payments, settlement_view
             opened = current_orders(web['payload'], run['ref'], payload['account_window_start'], run['known_at'])
             if opened:
                 payload['web']['spot_open'] = opened
+                if web['payload'].get('spot_activity'):
+                    activity = settlement_view(web['payload'], orders_only=True)
+                    merge_payments(payload['web'], activity)
+                    if activity['unresolved']:
+                        payload['web']['spot_order_gaps'] = activity['unresolved']
         payload['trading_bots_refresh'] = trading_bots_refresh(web['payload'], material, run['known_at'],
                                                               previous=previous)
         payload['bot_holdings'] = trading_bots_holdings(payload['web'], scopes['main_spot'],
@@ -1023,7 +1034,9 @@ def planning_funds(payload, baskets, schedule=None):
             'cash_sources': cash_sources, 'pool': pool, 'spot_fees': web.get('spot_fees', {}),
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': cash_events,
-            'spot_settlement': ({'open': web['spot_open'], 'orders_only': True} if 'spot_open' in web
+            'spot_settlement': ({'open': web['spot_open'], 'orders_only': True,
+                                 **({'unresolved': web['spot_order_gaps']} if web.get('spot_order_gaps') else {})}
+                                if 'spot_open' in web
                                 else web.get('main_api', {}).get('settlement', {})),
             'cash_yield': rates,
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()},

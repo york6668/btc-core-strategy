@@ -6,7 +6,7 @@ from decimal import Decimal
 import re
 
 from .binance_ledger import dec, merge_windows, num, symbol
-from .binance_portfolio import HISTORY_PATHS, identifier, timestamp
+from .binance_portfolio import HISTORY_PATHS, identifier, recent_pair, timestamp
 from .codec import Conflict, encode, fingerprint, millis
 
 SPOT_TOOL = 'BINANCE_API_READONLY'
@@ -177,6 +177,102 @@ def merge_history(activity, body, name, item):
     return {'pair': pair, 'scope': name, 'from': start, 'until': end, **scope, 'count': len(rows)}
 
 
+def _tracked(entry):
+    return {**entry.get('awaiting', {}), **entry.get('open', {}).get('rows', {})}
+
+
+def follow_pair(ledger, pairs):
+    """Rotate only among observed orders. Leave space for the wallet and fees in the 1 MiB reader."""
+    entry = ledger.get('spot_open', {})
+    symbols = {row['symbol'] for row in _tracked(entry).values()}
+    eligible = sorted(p for p in pairs if p.replace('_', '') in symbols)
+    last = entry.get('recent', {}).get('pair', '')
+    return next((p for p in eligible if p > last), eligible[0] if eligible else None)
+
+
+def _recent_rows(body, name, pair, tracked):
+    item = body['queries'][name + '.' + pair]
+    start, end = item['request_ms'], item['as_of_ms']
+    if not body['started_ms'] <= start <= end <= body['completed_ms']:
+        raise ValueError('outside observation period')
+    if 'gap' in item:
+        if 'rows' in item or not GAP.fullmatch(item['gap']):
+            raise ValueError('ambiguous recent read')
+        return {'as_of': timestamp(end), 'gap': item['gap']}, {}
+    rows = item['rows']
+    product = pair.replace('_', '')
+    if not isinstance(rows, list) or len(rows) > 500 or any(row['symbol'] != product for row in rows):
+        raise ValueError('unexpected recent order scope')
+    selected = [row for row in rows if product + '/' + identifier(row['orderId']) in tracked]
+    parsed = unique(selected, trade if name == 'spot.trades' else lambda r: order(r, end))
+    if any(millis(row['time']) > end for row in parsed.values()):
+        raise ValueError('future execution')
+    return {'as_of': timestamp(end), 'matched': len(parsed), 'limit_reached': len(rows) == 500}, parsed
+
+
+def _follow_orders(state, body, previous, current):
+    """Accept positive matches only. A recent list is never a coverage interval or proof of release."""
+    pair = recent_pair(body)
+    active = current['open'].get('rows', {})
+    known = _tracked(previous)
+    awaiting = {ref: row for ref, row in known.items() if ref not in active}
+    if awaiting:
+        current['awaiting'] = awaiting
+    if not pair:
+        return
+    product = pair.replace('_', '')
+    tracked = {k: v for k, v in {**known, **active}.items() if v['symbol'] == product}
+    check = current['recent'] = {'pair': pair, 'tracked': len(tracked), 'verified': 0, 'fills': 0}
+    try:
+        check['orders'], orders = _recent_rows(body, 'spot.orders', pair, tracked)
+        check['trades'], fills = _recent_rows(body, 'spot.trades', pair, tracked)
+    except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
+        check['gap'] = 'INVALID_RESPONSE'
+        return
+    if any(scope.get('gap') for scope in (current['open'], check['orders'], check['trades'])):
+        check['gap'] = 'INCOMPLETE_ORDER_CHECK'
+        return
+    activity = state.setdefault('spot_activity', {})
+    book = activity.setdefault('spot.orders', {})
+    trades = activity.setdefault('spot.trades', {})
+    by_order = defaultdict(dict)
+    for key, row in fills.items():
+        by_order[product + '/' + row['order_id']][key] = row
+    prior_ids = defaultdict(set)
+    for key, row in trades.items():
+        prior_ids[row['asset'] + row['unit'] + '/' + row['order_id']].add(key)
+    for ref, observed in tracked.items():
+        row = orders.get(ref)
+        if not row:
+            check['gap'] = 'ORDER_NOT_IN_RECENT_LIST'
+            continue
+        matches = by_order[ref]
+        prior = known.get(ref) or observed
+        if (row['status'] not in OPEN | {'FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH'}
+                or (ref in active) != (row['status'] in OPEN)
+                or ref in active and any(row[k] != v for k, v in observed.items() if k != 'standalone')
+                or row['status'] == 'FILLED' and (not matches or row['type'] in ('LIMIT', 'LIMIT_MAKER')
+                                                  and row['executed'] != row['quantity'])
+                or any(row[k] != prior[k] for k in ('time', 'side', 'type', 'symbol'))
+                or matches and row['client_ref'] != prior['client_ref']
+                or millis(row['updated']) < millis(prior['updated'])
+                or Decimal(row['executed']) < Decimal(prior['executed'])
+                or not prior_ids[ref] <= matches.keys()
+                or any(fill['side'] != row['side'] or millis(fill['time']) < millis(row['time'])
+                       or trades.get(k, fill) != fill for k, fill in matches.items())
+                or sum(Decimal(f['quantity']) for f in matches.values()) != Decimal(row['executed'])
+                or sum(Decimal(f['amount']) for f in matches.values()) != Decimal(row['amount'])):
+            check['gap'] = 'ORDER_FILL_DIFFERENCE'
+            continue
+        book[ref] = row
+        trades.update(matches)
+        awaiting.pop(ref, None)
+        check['verified'] += 1
+        check['fills'] += len(matches)
+    if not awaiting:
+        current.pop('awaiting', None)
+
+
 def apply(state, body, origin):
     reads = body['queries']
     old = state.get('spot_open') or state.get('main_api', {})
@@ -185,9 +281,9 @@ def apply(state, body, origin):
             raise Conflict('conflicting main account snapshot')
         return
     if 'spot.account' not in reads:
-        # This reader certifies open orders only. Keep prior historical
-        # coverage independent, never join older balances to these orders.
-        state['spot_open'] = {'open': observation(body, reads['spot.open'], 'spot.open'), 'origin': origin}
+        current = {'open': observation(body, reads['spot.open'], 'spot.open'), 'origin': origin}
+        _follow_orders(state, body, state.get('spot_open', {}), current)
+        state['spot_open'] = current
         return
     state.pop('spot_open', None)
     current = {k: observation(body, reads[k], k) for k in SCOPES}
@@ -223,7 +319,9 @@ def current_orders(ledger, run_ref, opened, at):
             or not millis(opened) <= millis(scope['requested_at']) <= millis(scope['as_of'])
             <= millis(origin['completed_at']) <= millis(at)):
         return None
-    return {**scope, 'source': SPOT_TOOL}
+    return {**scope, 'source': SPOT_TOOL,
+            **({'recent': entry['recent']} if 'recent' in entry else {}),
+            **({'awaiting_orders': len(entry['awaiting'])} if entry.get('awaiting') else {})}
 
 
 def spot_scope(ledger, run_ref, opened, at):
@@ -277,14 +375,14 @@ def finance(ledger):
     return {**original, 'spot_trades': {**source, 'records': records}}, conflicts
 
 
-def settlement_view(ledger):
+def settlement_view(ledger, *, orders_only=False):
     """Account identity was checked on import. Keep order linkage without client text in the snapshot."""
-    api = ledger.get('main_api') or {}
+    api = ledger.get('spot_open' if orders_only else 'main_api') or {}
     if not api:
         return {}
     activity = ledger.get('spot_activity') or {}
     order_book = activity.get('spot.orders', {})
-    latest = api['spot.open']
+    latest = api['open'] if orders_only else api['spot.open']
     payments = {}
     for key, fill in activity.get('spot.trades', {}).items():
         if fill['side'] != 'BUY':
@@ -319,6 +417,8 @@ def settlement_view(ledger):
     for event in payments.values():
         if event['order_ref'] in unresolved:
             event['reconcile_gap'] = 'ORDER_FILL_DIFFERENCE'
+    if orders_only:
+        return {'cash_events': payments, 'unresolved': unresolved}
     spot = api['wallets'].get('rows', {}).get('Spot', {}).get('assets')
     locked, transfers = {}, {}
     if spot is not None:
@@ -335,10 +435,11 @@ def settlement_view(ledger):
             'wallets_as_of': api['wallets'].get('as_of'), 'checked_at': api['origin']['completed_at']}
 
 
-def merge_payments(web):
+def merge_payments(web, activity=None):
     """One debit per order or its fills. A coincident numeric ID in another market is unrelated."""
     events = web.setdefault('cash_events', {})
-    activity = web['main_api']['settlement']
+    if activity is None:
+        activity = web['main_api']['settlement']
     groups = defaultdict(dict)
     for ref, fill in activity.pop('cash_events', {}).items():
         groups[fill['order_ref']][ref] = fill

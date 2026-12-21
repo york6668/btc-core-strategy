@@ -204,7 +204,8 @@ def request(config, run_id, arguments, stdin):
             sys.path.insert(0, str(release / 'scripts'))
             from local_futures import refresh as read_main
             status = read_main(config, arguments, run_id, fee_pairs=due or (),
-                               history_pairs=main.get('history_pairs', ()), days=main.get('days', 1))
+                               history_pairs=main.get('history_pairs', ()), days=main.get('days', 1),
+                               recent=main.get('recent_pair'))
             if status in ('IMPORTED', 'IMPORT_UNCONFIRMED'):
                 binding = call('trading.personal_ready', {})
                 result = binding.get('result') or {}

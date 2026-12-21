@@ -130,7 +130,7 @@ def reader(*, prepare=False):
     return binary, digest
 
 
-def query_profile(binary, fee_pairs=(), *, history_pairs=(), days=1):
+def query_profile(binary, fee_pairs=(), *, history_pairs=(), days=1, recent=None):
     """Install data independently of the executable. Keep pinned profiles for replay."""
     try:
         current = binary.parent.name == 'reader-' + fingerprint_file(SOURCE)
@@ -139,7 +139,8 @@ def query_profile(binary, fee_pairs=(), *, history_pairs=(), days=1):
             raise Problem('INVALID_QUERY_PLAN')
         content = binance_portfolio.query_bytes(
             base, fee_pairs, extension=SOURCE.with_name('account.json').read_bytes(), profile_v1=not current,
-            history_pairs=history_pairs if current else (), days=days if current else 1)
+            history_pairs=history_pairs if current else (), days=days if current else 1,
+            recent=None if current else recent)
     except (KeyError, TypeError, ValueError):
         raise Problem('INVALID_QUERY_PLAN') from None
     digest = fingerprint(content)
@@ -260,6 +261,11 @@ def import_on_demand(command, digest, body):
             opened['spot_open'] = {'gap': 'ORDER_OBSERVATION_NOT_ADOPTED'}
         else:
             opened['spot_open'] = binance_spot.scope_status(scope)
+            pair = binance_portfolio.recent_pair(body)
+            if pair:
+                follow = result.get('recent_orders') or {}
+                opened['recent_orders'] = (follow if follow.get('pair') == pair
+                                           else {'gap': 'ORDER_OBSERVATION_NOT_ADOPTED'})
     return {'status': 'IMPORTED', 'version': result['version'], 'short': observation, 'products': products,
             'trading_bots': bots, 'main_api': main, **opened}
 
@@ -403,7 +409,7 @@ def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember
             'trading_bots': result.get('trading_bots'), 'gaps': gaps}
 
 
-def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), history_pairs=(), days=1,
+def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), history_pairs=(), days=1, recent=None,
                **options):
     upgrade = mode in ('--setup', '--authorize-reader', '--adopt-reader')
     binary, digest = reader(prepare=upgrade or candidate)
@@ -412,9 +418,10 @@ def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), hist
     # granted ACL can be verified after an interrupted activation without UI.
     action = '--status' if mode == '--adopt-reader' else mode
     standalone = current or digest == binance_portfolio.PROFILE_READER
-    if current and action == '--collect' and not options.get('run_id') and not history_pairs:
-        history_pairs = node(command, 'trading.web_sync_status', {'portfolio_reads': True})['history_pairs']
-    profile = query_profile(binary, fee_pairs, history_pairs=history_pairs, days=days) if (
+    if standalone and action == '--collect' and not options.get('run_id') and not history_pairs:
+        scope = node(command, 'trading.web_sync_status', {'portfolio_reads': True})
+        history_pairs, recent = scope['history_pairs'], scope.get('recent_pair')
+    profile = query_profile(binary, fee_pairs, history_pairs=history_pairs, days=days, recent=recent) if (
         standalone and action in ('--collect', '--setup')) else None
     command_line = [binary, action]
     if profile:
@@ -461,7 +468,7 @@ def bridge(config):
     return blobs
 
 
-def refresh(config, command, run_id, *, fee_pairs=(), history_pairs=(), days=1):
+def refresh(config, command, run_id, *, fee_pairs=(), history_pairs=(), days=1, recent=None):
     """Called only after the service authorizes an unpinned personal phase."""
     try:
         blobs = bridge(config)
@@ -486,7 +493,7 @@ def refresh(config, command, run_id, *, fee_pairs=(), history_pairs=(), days=1):
             try:
                 outcome = run_reader(command, '--collect', blobs, run_id=run_id, remember=remember,
                                      fee_pairs=fee_pairs[:binance_portfolio.MAX_FEE_PAIRS],
-                                     history_pairs=history_pairs, days=days)
+                                     history_pairs=history_pairs, days=days, recent=recent)
             except Problem as error:
                 if marker.exists():
                     raise

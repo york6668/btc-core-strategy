@@ -133,15 +133,32 @@ def history_request(body):
     return pairs, days
 
 
-def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, profile_v1=False):
+def recent_pair(body):
+    """The original reader can retrieve a pair's latest rows, never a dated spot window."""
+    reads = body.get('queries', {})
+    names = {k for k in reads if k.startswith(('spot.orders.', 'spot.trades.'))}
+    if not names:
+        return None
+    pair = next(iter(names)).split('.', 2)[-1]
+    if (names != {name + '.' + pair for name in HISTORY_PATHS}
+            or ACCOUNT_PATHS.keys() & reads.keys() != {'spot.open'} or HISTORY_PATHS.keys() & reads.keys()):
+        raise Conflict('match both recent spot reads to the same pair and open-order profile')
+    return checked_pairs([pair])[0]
+
+
+def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, profile_v1=False, recent=None):
     """Host and Docker regenerate the same plan. The original binary keeps its original base."""
     plan = json.loads(source)
     validate_coverage(plan)
+    if recent and not profile_v1:
+        raise Conflict('use bounded history with the current main account reader')
     if profile_v1:
         # Only new releases opt the existing native reader into unfiltered
         # spot orders. A pinned older release must reproduce its exact bytes.
         extra = json.loads(extension) if extension else {}
         scopes = extra.get('profile_v1', [])
+        if recent and (not scopes or extra.get('recent_v1') != list(HISTORY_PATHS)):
+            raise Conflict('recent spot reads are not supported by this release')
         if scopes:
             reads = [q for q in extra['queries'] if q['name'] in scopes]
             if (fingerprint(source) != BASE_PROFILE or scopes != ['spot.open']
@@ -150,6 +167,13 @@ def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, p
                 raise Conflict('invalid Binance current order coverage')
             plan['queries'].extend(reads)
             plan['columns']['spotOrders'] = extra['columns']['spotOrders']
+            if recent:
+                pair = checked_pairs([recent])[0]
+                plan['columns']['spotFills'] = extra['columns']['spotFills']
+                # No weeklyLimit. Spot requests with both times can span at most one day.
+                for name, columns in [('spot.orders', 'spotOrders'), ('spot.trades', 'spotFills')]:
+                    plan['queries'].append({'name': name + '.' + pair, 'path': HISTORY_PATHS[name],
+                                            'columns': columns, 'symbol': pair.replace('_', '')})
             source = encode(plan)
         extension = None
     if extension is None:
@@ -181,7 +205,7 @@ def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, p
     return encode(plan)
 
 
-def reader_release(release, pairs=(), *, collector=None, history_pairs=(), days=1):
+def reader_release(release, pairs=(), *, collector=None, history_pairs=(), days=1, recent=None):
     """Use the version pinned to the run. Older releases have no external query profile."""
     folder = release / 'binance-readonly'
     if not folder.exists():
@@ -194,7 +218,7 @@ def reader_release(release, pairs=(), *, collector=None, history_pairs=(), days=
             raise Conflict('unrecognized legacy Binance profile')
         native = PROFILE_READER
     profile = query_bytes(base, pairs, extension=extension.read_bytes() if extension.exists() else None,
-                          profile_v1=native == PROFILE_READER, history_pairs=history_pairs, days=days)
+                          profile_v1=native == PROFILE_READER, history_pairs=history_pairs, days=days, recent=recent)
     return {'collector_sha256': native,
             'profile_sha256': fingerprint(profile),
             'query_names': [item['name'] for item in json.loads(profile)['queries']]}
@@ -215,6 +239,9 @@ def portfolio_body(body):
     account_scopes = ACCOUNT_PATHS.keys() & reads.keys()
     if account_scopes == {'spot.open'}:
         expected.add('spot.open')
+        pair = recent_pair(body)
+        if pair:
+            expected.update(name + '.' + pair for name in HISTORY_PATHS)
     elif account_scopes:
         expected.update(ACCOUNT_PATHS)
         if history_request(body)[0]:
