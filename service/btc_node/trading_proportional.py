@@ -1140,13 +1140,14 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         gaps = value_gaps(terms, basket, at)
         result = {'decision': action, 'currency': basket['currency'], 'weights': basket['weights'],
                   'reason': decisions._text(row.get('reason'), 'decisive evidence for this basket'),
-                  'reconsider_when': decisions._text(row.get('reconsider_when'), 'observable condition for the next assessment'),
                   'amount': None if action == 'UNRESOLVED' else '0', 'valuation_gaps': gaps}
         if recovery:
             result['position_review'] = trading_recovery.position_review(basket['weights'], funds, at)
-            result['recovery'] = trading_recovery.assessment(
+            result['recovery'], result['reconsider_when'] = trading_recovery.assessment(
                 db, {**(row.get('recovery') or {}), 'basket': group}, terms, judgement['conditions'],
                 prior.get('groups', {}).get(group), at, action, previous)
+        else:
+            result['reconsider_when'] = decisions._text(row.get('reconsider_when'), 'observable condition for the next assessment')
         if action == 'UNRESOLVED':
             result['gap'] = decisions._text(row.get('gap'), 'missing evidence that could change this group')
         if row.get('watch'):

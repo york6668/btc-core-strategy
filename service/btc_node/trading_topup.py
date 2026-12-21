@@ -985,10 +985,30 @@ def joint_sizing_text(db, conclusion, records, prior_refs):
 
 
 def check_joint_sizing(db, conclusion, records, prior_refs):
+    from .trading_recovery import review_criteria
+
+    switches = {''.join(value.split()) for row in records.values() if row['payload']['policy']['kind'] == 'MONTHLY'
+                for field in ('comparison_at_price', 'risk_acceptance')
+                if (value := (row['payload']['result'].get(field) or {}).get('switch_when'))}
+    copied = []
     for row in records.values():
-        review = row['payload']['result'].get('size_review')
+        result = row['payload']['result']
+        review = result.get('size_review')
         if review:
             check_cash_claim(conclusion, review, joint=True)
+        for basket, group in result.get('topup', {}).get('groups', {}).items():
+            recovery = group.get('recovery')
+            if not recovery or not switches:
+                continue
+            for field in ('now', 'wait_price', 'wait_evidence'):
+                if ''.join(recovery[field].split()) in switches:
+                    copied.append(f'{basket}.recovery.{field}')
+            if any(''.join(text.split()) in switches
+                   for text in review_criteria(result['conditions'], recovery['condition_ids'])):
+                copied.append(f'{basket}.condition_ids (criterion)')
+    if copied:
+        raise Conflict('explain the extra tranche’s own price, evidence and cost of waiting independently '
+                       'of the scheduled contribution switch_when in ' + ', '.join(copied))
     if joint_sizing_text(db, conclusion, records, prior_refs) != conclusion:
         raise Conflict('the monthly choices and all compared sizes are funded. Give the joint action and the '
                        'decisive net return versus cash. Keep the routine stablecoin conversion and each '

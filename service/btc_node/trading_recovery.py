@@ -94,6 +94,21 @@ def reviewed_wait(db, record, prior, at):
     return checks
 
 
+def review_criteria(conditions, refs, *, terms=None):
+    """Keep the basket's text and subsequent review on the same registered tests."""
+    available = {c['id']: c for c in conditions}
+    if (not isinstance(refs, list) or not refs or any(not isinstance(key, str) or key not in available for key in refs)
+            or len(set(refs)) != len(refs)):
+        raise ValueError('link the next economic check to this decision’s registered condition_ids')
+    checks = [available[key] for key in refs]
+    if terms is not None:
+        for check in checks:
+            source = check['review_of']
+            if source.startswith('valuation/') and source not in terms:
+                raise ValueError('link each valuation check to an underlying of this top-up basket')
+    return list(dict.fromkeys(c['criterion'] for c in checks))
+
+
 def assessment(db, raw, terms, conditions, previous, at, action, record=None):
     if not isinstance(raw, dict):
         raise ValueError('compare participating now, waiting for price and waiting for evidence in recovery')
@@ -108,9 +123,7 @@ def assessment(db, raw, terms, conditions, previous, at, action, record=None):
     if action != 'UNRESOLVED' or raw.get('basis'):
         result['basis'] = decisions._ranking_basis(db, terms, raw.get('basis'), at)
     refs = raw.get('condition_ids')
-    available = {c['id'] for c in conditions}
-    if not isinstance(refs, list) or not refs or len(refs) != len(set(refs)) or not set(refs) <= available:
-        raise ValueError('link the next economic check to this decision’s registered condition_ids')
+    criteria = review_criteria(conditions, refs, terms=terms)
     result['condition_ids'] = refs
     prior = (previous or {}).get('recovery') or {}
     if prior.get('change_ref'):
@@ -157,7 +170,7 @@ def assessment(db, raw, terms, conditions, previous, at, action, record=None):
         elif target['kind'] != 'DECISION' or target['scope'] != 'PUBLIC':
             raise Conflict('a revised valuation requires its original public judgement')
         result['change_ref'] = ref
-    return result
+    return result, ' '.join(criteria)
 
 
 def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch, amount, issued):

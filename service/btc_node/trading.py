@@ -886,6 +886,7 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
     topup_plan = result.get('topup') or {}
     if not frozen_display and payload['policy'].get('opportunity_basis') == 'DISCOUNT_RECOVERY':
+        from .trading_recovery import review_criteria
         if topup_plan.get('decision_version') != 2:
             return {**state, 'status': 'NEEDS_REVIEW', 'review_dated_cash_and_entire_basket': True}
         if topup_plan.get('issued'):
@@ -901,6 +902,8 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
             recovery = group.get('recovery', {})
             if 'assessment' not in recovery:
                 return {**state, 'status': 'NEEDS_REVIEW', 'distinguish_missing_value_from_waiting': True}
+            if group['reconsider_when'] != ' '.join(review_criteria(result['conditions'], recovery['condition_ids'])):
+                return {**state, 'status': 'NEEDS_REVIEW', 'review_basket_conditions': True}
             if (group.get('decision') in ('BUY', 'WAIT') and recovery['assessment'] != 'IMPAIRED'
                     and 'comparison' not in recovery
                     and (group.get('cases') or (recovery.get('stance') in ('WAIT_PRICE', 'WAIT_EVIDENCE')
