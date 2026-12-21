@@ -15,6 +15,10 @@ MANUAL_PROGRAMS = {'a5230cb447b1cbc8dccb4170baf7363e60264482': 'binance-futures-
 FUTURES_READER = '77cd9008b596b06ace8594243cbc0856c4d036c1141f06a0ea7f7f38dd058e45'
 PORTFOLIO_READER = 'e5070b9a256e238a1a26cfc430dcbbc0f625db13cbac29034a6d45da86f6dcde'
 PROFILE_READER = '34e40ea0ae138f95f02f9b3f21d95b19621437a1cae416300a87325e95785399'
+ACCOUNT_READER = '826aa50524d45b481788294c7f02e66a34c8932351e79dbfe715403c2fb0e069'
+ACCOUNT_PROFILE = '7d3116e04c8a750a9addfef345d643fa6103d46436a3ca2933bb659cd361fdcd'
+EQUITY_PATH = '/sapi/v1/equity/market/exchangeInfo'
+EQUITY_COLUMNS = ('symbol', 'tradability', 'fractionable', 'stepSize', 'minQty', 'maxQty', 'minNotional', 'maxNotional')
 BASE_PROFILE = '3c42cd5c8422b33a6e19618e5bbbba19f37a2b6ef979d1e1f0db81336bcd6fc2'
 ACCOUNT_PATHS = {'spot.account': '/api/v3/account', 'spot.open': '/api/v3/openOrders',
                  'USD-M.config': '/fapi/v1/symbolConfig', 'USD-M.mode': '/fapi/v1/accountConfig',
@@ -148,7 +152,8 @@ def recent_pair(body):
     return checked_pairs([pair])[0]
 
 
-def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, profile_v1=False, recent=None):
+def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, profile_v1=False, recent=None,
+                original_account=False):
     """Host and Docker regenerate the same plan. The original binary keeps its original base."""
     plan = json.loads(source)
     validate_coverage(plan)
@@ -206,6 +211,18 @@ def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, p
         # An activated algo and the working child are a single pending instruction.
         plan['columns']['conditional'].extend(['actualOrderId', 'triggerTime'])
         plan['queries'].extend(extra['queries'])
+        if original_account and 'equity_symbols' in extra:
+            if fingerprint(encode(plan)) != ACCOUNT_PROFILE:
+                raise Conflict('unrecognized original main account profile')
+        elif 'equity_symbols' in extra:
+            tickers = extra['equity_symbols']
+            if (not isinstance(tickers, list) or not 1 <= len(tickers) <= 8
+                    or any(not isinstance(t, str) or not re.fullmatch('[A-Z][A-Z0-9.-]{0,15}', t) for t in tickers)
+                    or len(set(tickers)) != len(tickers)):
+                raise Conflict('provide distinct supported equity symbols for the rule checks')
+            plan['columns']['equity'] = list(EQUITY_COLUMNS)
+            plan['queries'].extend({'name': 'equity.' + t, 'path': EQUITY_PATH, 'symbol': t, 'columns': 'equity'}
+                                   for t in tickers)
         if history_pairs:
             symbols = [p.replace('_', '') for p in checked_pairs(history_pairs)]
             plan['queries'].extend({**q, 'symbols': symbols, 'days': days} for q in extra['history'])
@@ -223,12 +240,17 @@ def reader_release(release, pairs=(), *, collector=None, history_pairs=(), days=
     base = (folder / 'queries.json').read_bytes()
     native = fingerprint((folder / 'Reader.swift').read_bytes())
     extension = folder / 'account.json'
+    extra = extension.read_bytes() if extension.exists() else None
+    if (collector == ACCOUNT_READER and native not in (ACCOUNT_READER, PROFILE_READER)
+            and extra and 'equity_symbols' in json.loads(extra)):
+        native = ACCOUNT_READER
     if collector == PROFILE_READER and native != PROFILE_READER:
         if fingerprint(base) != BASE_PROFILE:
             raise Conflict('unrecognized legacy Binance profile')
         native = PROFILE_READER
-    profile = query_bytes(base, pairs, extension=extension.read_bytes() if extension.exists() else None,
-                          profile_v1=native == PROFILE_READER, history_pairs=history_pairs, days=days, recent=recent)
+    profile = query_bytes(base, pairs, extension=extra,
+                          profile_v1=native == PROFILE_READER, history_pairs=history_pairs, days=days, recent=recent,
+                          original_account=native == ACCOUNT_READER)
     return {'collector_sha256': native,
             'profile_sha256': fingerprint(profile),
             'query_names': [item['name'] for item in json.loads(profile)['queries']]}
@@ -254,6 +276,10 @@ def portfolio_body(body):
             expected.update(name + '.' + pair for name in HISTORY_PATHS)
     elif account_scopes:
         expected.update(ACCOUNT_PATHS)
+        equities = [name for name in reads if re.fullmatch(r'equity\.[A-Z][A-Z0-9.-]{0,15}', name)]
+        if len(equities) > 8:
+            raise Conflict('unexpected equity parameter coverage')
+        expected.update(equities)
         if history_request(body)[0]:
             expected.update(HISTORY_PATHS)
     if set(reads) - {'USD-M.commission', 'USD-M.balance'} != expected | {'trading_bots'}:

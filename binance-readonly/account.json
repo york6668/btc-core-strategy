@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "equity_symbols": ["GLD", "QQQ", "SCHD", "VOO"],
   "profile_v1": ["spot.open", "COIN-M.balance"],
   "conditional_v1": ["actualOrderId", "triggerTime"],
   "recent_v1": ["spot.orders", "spot.trades"],

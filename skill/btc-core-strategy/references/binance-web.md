@@ -66,6 +66,8 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
 主账户现货可用与锁定按币种分开。现货委托和余额须在同一轮公开冻结后核对。已核挂单说明锁定款用途，只有实际成交才能改变已持有数量。现货订单单项成功不能证明历史成交、解冻或在途状态。缺项优先用原主账户只读接口补核，网页只补影响决定的缺口。即使现货可用为零，也要计入已确认可按期到账的理财和其他可转资金，保留来源、时间与币种。
 
+扩展程序在完成账户核对后，按 `account.json` 的 `equity_symbols` 逐项向币安查询[美股交易规则](https://developers.binance.com/en/docs/catalog/advanced-trading-stocks-trading/api/rest-api/market-data)。只读请求只带原密钥请求头，无交易签名。查看 `main_api.equity_rules` 的各自时点、状态及缺项。个别规则缺失不影响已核资金、合约和机器人钱包。修改支持范围内的股票代码沿用程序授权，旧版回执不补造规则。盘口只附同轮对应证券的公开参数，不附账户信息。
+
 ## 用户手动核对合约
 
 用户主动要求核对且确认在免费额度内时，使用[私库手动入口](https://github.com/york6668/binance-portfolio/actions/workflows/read-futures.yml)。仅仓库所有者手动启动。原定时任务可读已验收的主账户版本，不触发或重跑 Actions，不读 GitHub 密钥。私库两项只读密钥留在原凭据渠道。本机用 `btc-core portfolio-sync --recipient` 创建或读回本机公开接收地址，填入 `recipient`。接收私钥留在本机用户目录，禁止进仓库、Docker、云端或对话。

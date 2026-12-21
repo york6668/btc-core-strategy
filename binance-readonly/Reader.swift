@@ -136,6 +136,7 @@ struct Query: Decodable {
     let days: Int?
     var isEarn: Bool { path.hasPrefix("/sapi/v1/simple-earn/") }
     var isSpot: Bool { path == "/api/v3/account" }
+    var isEquityInfo: Bool { path == "/sapi/v1/equity/market/exchangeInfo" }
 
     var host: String {
         if path.hasPrefix("/fapi/") { return "fapi.binance.com" }
@@ -147,6 +148,12 @@ struct Query: Decodable {
     var isFee: Bool { path.hasSuffix("/account/commission") }
 
     func validate() throws {
+        if isEquityInfo {
+            guard let ticker = symbol, matches(ticker, #"^[A-Z][A-Z0-9.-]{0,15}$"#),
+                  name == "equity." + ticker, wallet == nil, symbols == nil,
+                  days == nil, weeklyLimit == nil else { throw Failure("INVALID_QUERY_PLAN") }
+            return
+        }
         // These are read-only capabilities, not a general-purpose request signer.
         // Changes in API versions, products, pairs and projections are data.
         let futures = matches(path, #"^/(fapi|dapi)/v[1-9][0-9]?/(positionRisk|openOrders|openAlgoOrders|allOrders|userTrades|balance|income|commissionRate)$"#)
@@ -211,7 +218,9 @@ struct QueryPlan: Decodable {
               let items = object["queries"] as? [Object],
               items.allSatisfy({ Set($0.keys).isSubset(of: ["name", "path", "columns", "symbol", "weeklyLimit", "wallet", "symbols", "days"]) }),
               let plan = try? JSONDecoder().decode(QueryPlan.self, from: bytes),
-              [1, 2].contains(plan.version), !plan.queries.isEmpty, plan.queries.count <= (plan.version == 1 ? 32 : 37),
+              [1, 2].contains(plan.version), !plan.queries.isEmpty,
+              plan.queries.filter({ !$0.isEquityInfo }).count <= (plan.version == 1 ? 32 : 37),
+              plan.queries.filter({ $0.isEquityInfo }).count <= (plan.version == 1 ? 0 : 8),
               Set(plan.queries.map(\.name)).count == plan.queries.count,
               plan.queries.filter({ $0.isWallet }).count <= 1
         else { throw Failure("INVALID_QUERY_PLAN") }
@@ -219,6 +228,8 @@ struct QueryPlan: Decodable {
             try query.validate()
             guard let names = plan.columns[query.columns], !names.isEmpty, names.count <= 32,
                   Set(names).count == names.count,
+                  !query.isEquityInfo || Set(names) == ["symbol", "tradability", "fractionable", "stepSize",
+                                                        "minQty", "maxQty", "minNotional", "maxNotional"],
                   query.path != "/fapi/v1/accountConfig" || Set(names).isSubset(of: ["dualSidePosition", "multiAssetsMargin"]),
                   names.allSatisfy({ matches($0, "^[A-Za-z][a-zA-Z0-9]{0,47}$") })
             else { throw Failure("INVALID_QUERY_PLAN") }
@@ -259,7 +270,11 @@ final class Reader {
         let query = params + "recvWindow=5000&timestamp=\(now())"
         let key = SymmetricKey(data: Data(credentials.secret.utf8))
         let mac = hex(HMAC<SHA256>.authenticationCode(for: Data(query.utf8), using: key))
-        guard let url = URL(string: endpoint + "?" + query + "&signature=" + mac),
+        return try issue(endpoint + "?" + query + "&signature=" + mac)
+    }
+
+    private func issue(_ address: String) throws -> Any {
+        guard let url = URL(string: address),
               url.scheme == "https", let host = url.host,
               ["api.binance.com", "fapi.binance.com", "dapi.binance.com"].contains(host)
         else { throw Failure("READ_FAILED") }
@@ -376,7 +391,18 @@ final class Reader {
         if query.isWallet { params = "quoteAsset=BTC&needBalanceDetail=true&" }
         do {
             try check(now() < stopOptionalAt, "READ_FAILED")
-            let raw: Any = try query.isEarn ? earnRows(query, until: start) : get("https://" + query.host + query.path, params)
+            let raw: Any
+            if query.isEquityInfo, let ticker = query.symbol {
+                // This single MARKET_DATA endpoint takes an API-key header, no signature.
+                let value = try issue("https://api.binance.com/sapi/v1/equity/market/exchangeInfo?symbol=" + ticker)
+                guard let response = value as? Object, response["timezone"] as? String == "UTC",
+                      let rows = response["symbols"] as? [Object], rows.count <= 1 else {
+                    throw Failure("INVALID_RESPONSE")
+                }
+                raw = rows
+            } else {
+                raw = try query.isEarn ? earnRows(query, until: start) : get("https://" + query.host + query.path, params)
+            }
             let received = now()
             var view: Object = [:]
             if let walletName = query.wallet {
@@ -447,7 +473,9 @@ final class Reader {
         var results: Object = [:]
         var end: Int64?
         stopOptionalAt = start + 90000
-        let mandatory = plan.queries.filter { !$0.isWallet && !$0.isFee && !$0.isSpot && !$0.isEarn && $0.symbols == nil }
+        let mandatory = plan.queries.filter {
+            !$0.isWallet && !$0.isFee && !$0.isSpot && !$0.isEarn && !$0.isEquityInfo && $0.symbols == nil
+        }
         for query in mandatory.filter({ $0.weeklyLimit == nil }) + mandatory.filter({ $0.weeklyLimit != nil }) {
             let columns = Set(plan.columns[query.columns]!)
             if query.weeklyLimit == nil {
@@ -543,6 +571,10 @@ final class Reader {
                     }
                 }
             }
+        }
+        // Public parameters are optional. Complete the account and its identity checks first.
+        for query in plan.queries where query.isEquityInfo {
+            results[query.name] = read(query, keys: Set(plan.columns[query.columns]!))
         }
         return ["schema": "binance-keychain-reads-v1", "account": identity,
                 "started_ms": start, "completed_ms": now(), "queries": results, "profile_sha256": digest]

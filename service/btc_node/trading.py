@@ -1521,6 +1521,15 @@ def invoke(db, method, params):
             execution_basis = {'market': bound, 'run': run['ref']}
         content, receipt = (perpetual_book() if perpetual else equity_book(pair) if equity
                             else spot_book(pair, params.get('levels', 20)))
+        if equity and bound:
+            # Only the public market rule belongs to the book. Never copy a
+            # wallet, account identifier or the key reader's receipt here.
+            ref = trading_accounts.run_reference(db, run, require=False)
+            if ref:
+                from .binance_spot import bound_equity_rule
+                info = bound_equity_rule(trading_accounts.snapshot(db, ref), pair, receipt['requested_at'])
+                if info:
+                    receipt['equity_info'] = info
         contract = book(content, receipt) if perpetual else None
         end = receipt['received_at']
         evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',

@@ -6,7 +6,7 @@ from decimal import Decimal
 import re
 
 from .binance_ledger import dec, merge_windows, num, symbol
-from .binance_portfolio import HISTORY_PATHS, identifier, recent_pair, timestamp
+from .binance_portfolio import EQUITY_COLUMNS, EQUITY_PATH, HISTORY_PATHS, identifier, recent_pair, timestamp
 from .codec import Conflict, encode, fingerprint, millis
 
 SPOT_TOOL = 'BINANCE_API_READONLY'
@@ -122,6 +122,42 @@ def trade(row):
         'trade_id': trade_id, 'order_id': identifier(row['orderId'])}
 
 
+def equity_rule(row):
+    """Normalize one public USD stock rule. Empty lookups cannot certify tradability."""
+    ticker = row['symbol']
+    if (not re.fullmatch(r'[A-Z][A-Z0-9.-]{0,15}', ticker)
+            or row['tradability'] not in ('BUY_SELL', 'BUY', 'SELL', 'NONE')
+            or type(row['fractionable']) is not bool):
+        raise ValueError('invalid equity symbol or trading status')
+    terms = {k: dec(row[k]) for k in EQUITY_COLUMNS[3:]}
+    if (not 0 < terms['minQty'] <= terms['maxQty'] or not 0 < terms['minNotional'] <= terms['maxNotional']
+            or terms['stepSize'] <= 0):
+        raise ValueError('invalid equity order bounds')
+    return ticker, {'symbol': ticker, 'tradability': row['tradability'], 'fractionable': row['fractionable'],
+                    **{k: num(v) for k, v in terms.items()}}
+
+
+def bound_equity_rule(snapshot, asset, at):
+    api = snapshot.get('web', {}).get('main_api') or {}
+    check = api.get('equity_rules', {}).get(asset)
+    opened = snapshot.get('account_window_start')
+    if (not check or not opened or api.get('source') != SPOT_TOOL or not check.get('requested_at')
+            or not check.get('as_of') or not api.get('completed_at')
+            or not millis(opened) <= millis(check['requested_at']) <= millis(check['as_of'])
+            <= millis(api['completed_at']) <= millis(at)):
+        return None
+    url = 'https://api.binance.com' + EQUITY_PATH + '?symbol=' + asset
+    view = {'url': url, 'known_at': check['as_of']}
+    if check.get('gap') == 'SYMBOL_NOT_LISTED':
+        return {**view, 'listed': False}
+    row = check.get('rows', {}).get(asset)
+    if row and not check.get('gap'):
+        symbol, verified = equity_rule(row)
+        if symbol == asset:
+            return {**view, 'listed': True, 'symbol': verified}
+    return None
+
+
 def observation(body, item, name):
     meta = {}
     try:
@@ -138,6 +174,15 @@ def observation(body, item, name):
             if not GAP.fullmatch(item['gap']) or 'rows' in item:
                 raise ValueError('ambiguous read')
             return {**meta, 'gap': item['gap']}
+        if name.startswith('equity.'):
+            if item.get('truncated') or not isinstance(item.get('rows'), list):
+                raise ValueError('incomplete equity lookup')
+            if not item['rows']:
+                return {**meta, 'gap': 'SYMBOL_NOT_LISTED'}
+            rows = unique(item['rows'], equity_rule)
+            if set(rows) != {name.removeprefix('equity.')}:
+                raise ValueError('wrong equity rule')
+            return {**meta, 'rows': rows}
         parse = {'spot.account': balance, 'spot.open': lambda r: order(r, end, pending=True),
                  'earn.flexible': flexible, 'earn.locked': locked, 'earn.redemptions': lambda r: redemption(r, start),
                  'spot.orders': lambda r: order(r, end), 'spot.trades': trade}[name]
@@ -288,6 +333,10 @@ def apply(state, body, origin):
     state.pop('spot_open', None)
     current = {k: observation(body, reads[k], k) for k in SCOPES}
     current['wallets'] = observation(body, reads['trading_bots'], 'wallets')
+    rules = {key.removeprefix('equity.'): observation(body, item, key)
+             for key, item in reads.items() if key.startswith('equity.')}
+    if rules:
+        current['equity_rules'] = rules
     history = [merge_history(state.setdefault('spot_activity', {}), body, name, item)
                for name in HISTORY_PATHS for item in reads.get(name, [])]
     state['main_api'] = {**current, 'history': history, 'origin': origin}
@@ -307,8 +356,11 @@ def summary(ledger, *, proof=False):
     if not api:
         return None
     status = {name: scope_status(api[name], proof=proof) for name in (*SCOPES, 'wallets')}
-    return {'source': SPOT_TOOL, 'completed_at': api['origin']['completed_at'],
-            'scopes': status, 'history': api['history']}
+    result = {'source': SPOT_TOOL, 'completed_at': api['origin']['completed_at'],
+              'scopes': status, 'history': api['history']}
+    if api.get('equity_rules'):
+        result['equity_rules'] = {k: scope_status(v, proof=proof) for k, v in api['equity_rules'].items()}
+    return result
 
 
 def current_orders(ledger, run_ref, opened, at):
@@ -472,6 +524,8 @@ def personal(ledger):
     if not api:
         return {}
     summary_view = summary(ledger)
+    if api.get('equity_rules'):
+        summary_view['equity_rules'] = api['equity_rules']
     summary_view.update(flexible=api['earn.flexible'], locked=api['earn.locked'],
                         redemptions=api['earn.redemptions'],
                         wallets=api['wallets'], settlement=settlement_view(ledger))

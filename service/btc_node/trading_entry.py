@@ -35,7 +35,17 @@ def observed(db, raw, valuation, at, after, *, execution_basis=None):
     return {'source': source, 'quote': quote, **timing}
 
 
-def equity_rules(db, ref, asset, at):
+def _equity_filters(row, asset):
+    from .binance_spot import equity_rule
+    if row.get('symbol') != asset or row.get('tradability') != 'BUY_SELL':
+        raise Conflict('this listed security is not open for two-way trading')
+    _, row = equity_rule(row)
+    step = row['stepSize'] if row['fractionable'] else '1'
+    return {'LOT_SIZE': {'stepSize': step, 'minQty': row['minQty'], 'maxQty': row['maxQty']},
+            'NOTIONAL': {'minNotional': row['minNotional'], 'maxNotional': row['maxNotional']}}
+
+
+def equity_rules(db, ref, asset, at, *, funds=None):
     source = ref.get('source') or {}
     digest = source.get('digest', '').removeprefix('sha256:')
     if source.get('type') != 'BLOB' or source.get('sample') or not db.metadata('trading.public.' + digest):
@@ -43,16 +53,15 @@ def equity_rules(db, ref, asset, at):
     stored = db.value(digest)
     url = urlsplit(stored['url'])
     quote = dec._text(ref.get('quote'), 'original per-security trading rules')
-    if millis(stored['known_at']) > millis(at) or quote not in stored['content']:
+    if url.scheme != 'https' or millis(stored['known_at']) > millis(at) or quote not in stored['content']:
         raise Conflict('the cited rules must be known at the time of sizing')
     if url.hostname == 'api.binance.com' and url.path == '/sapi/v1/equity/market/exchangeInfo':
         data = json.loads(stored['content'])
-        row = next((r for r in data['symbols'] if r['symbol'] == asset), {})
-        if row.get('tradability') != 'BUY_SELL':
-            raise Conflict('this security is not open for purchases')
-        step = row['stepSize'] if row.get('fractionable') else '1'
-        return {'LOT_SIZE': {'stepSize': step, 'minQty': row['minQty'], 'maxQty': row['maxQty']},
-                'NOTIONAL': {'minNotional': row['minNotional'], 'maxNotional': row['maxNotional']}}
+        if (data.get('timezone') != 'UTC' or parse_qs(url.query).get('symbol', [asset]) != [asset]
+                or not isinstance(data.get('symbols'), list)):
+            raise Conflict('use the original UTC exchange information for this ticker')
+        row, = (r for r in data['symbols'] if r.get('symbol') == asset)
+        return _equity_filters(row, asset)
     if (url.hostname != 'www.binance.com' or not url.path.endswith('/trade-parameters')
             or parse_qs(url.query).get('biz') != ['stocks']):
         raise Conflict('use the stock trading parameters published by the execution venue')
@@ -60,8 +69,25 @@ def equity_rules(db, ref, asset, at):
     if header not in stored['content'] or not re.search(r'Min\. Order Size.*Max\. Order Size.*Min\. Price Movement.*Min\. Amount Movement', header, re.I):
         raise Conflict('bind the headings of the native stock parameters table')
     cells = quote.strip().strip('|').split('|') if '|' in quote else quote.strip().split('\t')
-    if len(cells) < 5 or not term(cells[0], asset):
+    if (len(cells) < 5 or cells[0].strip() != asset
+            or not re.search(r'^[ \t]*' + re.escape(quote) + r'[ \t]*\r?$', stored['content'], re.M)):
         raise Conflict('quote the complete row for this listed security')
+    # Some rendered stock tables express the order limits and tick in USDC
+    # while the native quote and execution are USD. Keep those bounds indicative.
+    if any(term(cell, 'USDC') for cell in cells[1:5]):
+        values = []
+        for cell, unit in zip(cells[1:5], ('USDC', 'USDC', 'USDC', asset)):
+            match = re.fullmatch(r'\s*(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?\s+' + re.escape(unit) + r'\s*', cell)
+            if not match:
+                raise Conflict('verify the USDC bounds, price tick and share step separately')
+            values.append(Decimal(match[1].replace(',', '') + (match[2] or '')))
+        low, high, tick, step = values
+        if not 0 < low <= high or min(tick, step) <= 0:
+            raise Conflict('verify positive, ordered stock parameters')
+        fx, marks = valuation_conversion(funds or {}, 'USDC', 'USD', at)
+        return {'LOT_SIZE': {'stepSize': dec._amount_text(step)},
+                'NOTIONAL': {'minNotional': dec._amount_text(low * fx), 'maxNotional': dec._amount_text(high * fx)},
+                'indicative': {'currency': 'USDC', 'tickSize': dec._amount_text(tick), 'fx': marks['USDC']}}
     filters = {}
     for cell, field in zip(cells[1:5], ('min', 'max', 'price', 'step')):
         m = re.fullmatch(r'\s*(?:\$\s*)?([\d,]+(?:\.\d+)?)\s*(USD|Shares?|'+re.escape(asset)+r')?\s*', cell, re.I)
@@ -82,7 +108,7 @@ def equity_rules(db, ref, asset, at):
     return filters
 
 
-def ask(db, raw, valuation, asset, at, after, *, execution_basis=None):
+def ask(db, raw, valuation, asset, at, after, *, execution_basis=None, funds=None):
     proof = observed(db, raw, valuation, at, after, execution_basis=execution_basis)
     if proof['source'] not in valuation.get('evidence', ()):
         proof['execution_basis'] = execution_basis
@@ -124,8 +150,18 @@ def ask(db, raw, valuation, asset, at, after, *, execution_basis=None):
                         and endpoint.path == '/equity/stream' and parse_qs(endpoint.query).get('streams') == [asset + '@quote']
                         and millis(session['open']) <= frame['T'] <= millis(at) < millis(session['close']))
         proof.update(observed_ms=frame['T'],quantity=dec._amount_text(number(frame['as'],'ask shares')),session_verified=verified)
-        if raw.get('rules'):
-            proof.update(filters=equity_rules(db, raw['rules'], asset, at), rules_source=raw['rules']['source'])
+        info = receipt.get('equity_info')
+        if info:
+            from .binance_portfolio import EQUITY_PATH
+            if (not verified or info.get('listed') is not True
+                    or info.get('url') != 'https://api.binance.com' + EQUITY_PATH + '?symbol=' + asset
+                    or not execution_basis or meta.get('execution_basis') != execution_basis
+                    or millis(info['known_at']) > millis(receipt['requested_at'])
+                    or receipt.get('received_at') != venue.get('known_at') or quote != venue['content'].strip()):
+                raise Conflict('bind this equity rule to the current native order book')
+            proof.update(filters=_equity_filters(info.get('symbol') or {}, asset), rules_source=proof['source'])
+        elif raw.get('rules'):
+            proof.update(filters=equity_rules(db, raw['rules'], asset, at, funds=funds), rules_source=raw['rules']['source'])
     elif isinstance(record, dict) and 'asks' in record:
         receipt = (db.metadata('trading.public.' + proof['source']['digest'].removeprefix('sha256:')) or {}).get('direct_book_receipt') or {}
         pair = asset + currency
@@ -426,6 +462,54 @@ def valuation_conversion(funds, source, target, at):
     return source_usd / target_usd, marks
 
 
+def _stock_schedule(db, source, at):
+    """The stock table now lists only VIP rows. Bind the ordinary tier to its dated Binance notice."""
+    digest = source.get('digest', '').removeprefix('sha256:') if isinstance(source, dict) else ''
+    if (not digest or source.get('type') != 'BLOB' or 'sample' in source
+            or not db.metadata('trading.public.' + digest)):
+        raise Conflict('cite the original published US stock fee change')
+    notice = db.value(digest)
+    url = urlsplit(notice['url'])
+    content = re.sub(r'[\s|]+', ' ', notice['content'])
+    date = re.search(r'stock trading starting from (\d{4}-\d\d-\d\d \d\d:\d\d) \(UTC\)', content, re.I)
+    rows = re.search(r'Platform Fee \(USD\) (Regular User .+?) For each order,', content, re.I)
+    if (url.scheme != 'https' or url.hostname != 'www.binance.com'
+            or not re.fullmatch('/en/support/announcement/detail/[0-9a-f]{32}', url.path)
+            or millis(notice['known_at']) > millis(at) or not date or not rows
+            or not re.search(r'U\.S\. Stock Trading Fees', content, re.I)
+            or 'whichever is higher' not in content or 'rounded up to two decimal places' not in content):
+        raise Conflict('verify the date, standard tier and charging method of the US stock tariff')
+    tiers = {}
+    row = re.compile(r'(Regular User|VIP \d+) [-–] VIP (\d+) (\d+(?:\.\d+)?)% (\d+(?:\.\d+)?)')
+    if row.sub('', rows[1]).strip():
+        raise Conflict('verify each published tier in the stock fee schedule')
+    for first, last, rate, minimum in row.findall(rows[1]):
+        start = 0 if first == 'Regular User' else int(first.split()[1])
+        if (start != len(tiers) or not start <= int(last) <= 99
+                or (first == 'Regular User') != (start == 0)):
+            raise Conflict('verify continuous stock fee tiers')
+        for n in range(start, int(last) + 1):
+            tiers[n] = Decimal(rate), Decimal(minimum)
+    if len(tiers) < 2 or any(r > tiers[0][0] or m > tiers[0][1] for r, m in tiers.values()):
+        raise Conflict('verify the ordinary stock tariff against all tiers')
+    return date[1], tiers
+
+
+def _stock_ceiling(evidence, schedule, minimum):
+    effective, tiers = schedule
+    content = re.sub(r'[\s|]+', ' ', evidence['content'])
+    table = re.search(r'Min Fee per Order (.+?) (?:\d+\. )?Currency Conversion', content, re.I)
+    if (not table or 'US Stocks Trading Fee Effective from ' + effective + ' (UTC)' not in content
+            or utc(evidence['observed_at']) < utc(effective + ':00+00:00')):
+        raise Conflict('use a current stock fee table with the same effective date as the notice')
+    row = re.compile(r'VIP (\d+) (\d+(?:\.\d+)?)% (\d+(?:\.\d+)?) USD')
+    rows = row.findall(table[1])
+    if (row.sub('', table[1]).strip() or len(rows) != len(tiers) - 1 or
+            {int(i): (Decimal(r), Decimal(m)) for i, r, m in rows} != {k: v for k, v in tiers.items() if k}):
+        raise Conflict('the stock fee table and published tiers disagree or are incomplete')
+    return tiers[0][0] if minimum == tiers[0][1] else None
+
+
 def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
     """Resolve personal spot rates and dated venue tariffs separately from the executable price."""
     if raw is None:
@@ -437,6 +521,12 @@ def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
     if funding not in ('USDC', 'USDT'):
         raise ValueError('identify the stablecoin actually used')
     model = {'funding_unit': funding, 'settlement_currency': currency, 'legs': {}}
+    schedule = None
+    if 'stock_notice' in raw:
+        if not all(item.get('currency') == 'USD' and item.get('basis') != 'MAIN' for item in legs.values()):
+            raise Conflict('the stock notice applies to direct USD equities only')
+        schedule = _stock_schedule(db, raw['stock_notice'], at)
+        model['stock_notice'] = raw['stock_notice']
     for asset, item in legs.items():
         unit = item['currency']
         if unit not in (currency, 'USD'):
@@ -454,7 +544,7 @@ def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
         evidence = db.value(digest)
         endpoint = urlsplit(evidence['url'])
         path = 'stocks' if unit == 'USD' else 'trading'
-        if (endpoint.hostname != 'www.binance.com' or not endpoint.path.endswith('/fee/' + path)
+        if (endpoint.scheme != 'https' or endpoint.hostname != 'www.binance.com' or not endpoint.path.endswith('/fee/' + path)
                 or millis(evidence['known_at']) > millis(at) or not quote or quote not in evidence['content']):
             raise Conflict('bind the original fee table for the execution venue and product')
         rate = number(item['rate_pct'], 'published fee percentage')
@@ -468,7 +558,9 @@ def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
             # Include the undiscounted tariff when the publication also shows a temporary promotion.
             standard = re.search(r'Trading spread(.*?)Account \(Opening', evidence['content'], re.I | re.S)
             table = re.search(r'Min Fee per Order(.*?)Currency Conversion', evidence['content'], re.I | re.S)
-            if standard and table:
+            if schedule:
+                ceiling = _stock_ceiling(evidence, schedule, minimum)
+            elif standard and table:
                 rates = [Decimal(v) for v in re.findall(r'(\d+(?:\.\d+)?)\s*%', standard[1] + table[1])]
                 minima = [Decimal(v) for v in re.findall(r'(\d+(?:\.\d+)?)\s+USD', table[1])]
                 if rates and minima and minimum == max(minima):
@@ -690,7 +782,7 @@ def basket_value(db, raw, weights, valuations, at, after, trigger, funds, curren
         case = value.get('holding_case') or {}
         if asset not in value.get('assets', ()) or not value.get('reference') or not case.get('observation'):
             raise Conflict('each investment leg requires its corresponding frozen holding assessment')
-        offer = ask(db, leg.get('offer'), value, asset, at, after, execution_basis=execution_basis)
+        offer = ask(db, leg.get('offer'), value, asset, at, after, execution_basis=execution_basis, funds=funds)
         if model and offer['currency'] != model['legs'][asset]['currency']:
             raise Conflict('price the tariff in the actual book currency')
         if amount is not None:

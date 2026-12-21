@@ -91,7 +91,9 @@ def reader(*, prepare=False):
     # Only changes to the independent native transport can change its identity.
     native = digest = fingerprint_file(SOURCE)
     if not prepare and not enabled(native):
-        if enabled(binance_portfolio.PROFILE_READER):
+        if enabled(binance_portfolio.ACCOUNT_READER):
+            digest = binance_portfolio.ACCOUNT_READER
+        elif enabled(binance_portfolio.PROFILE_READER):
             digest = binance_portfolio.PROFILE_READER
         elif enabled(binance_portfolio.PORTFOLIO_READER):
             digest = binance_portfolio.PORTFOLIO_READER
@@ -101,7 +103,8 @@ def reader(*, prepare=False):
             raise Problem('READER_ACCESS_REQUIRED' if (INSTALL / ('reader-' + native)).is_dir()
                           else 'READER_NOT_INSTALLED')
     folder = INSTALL / ('reader-' + digest)
-    binary = folder / ('binance-readonly' if digest in (native, binance_portfolio.PROFILE_READER) else 'read-futures')
+    profiles = (native, binance_portfolio.ACCOUNT_READER, binance_portfolio.PROFILE_READER)
+    binary = folder / ('binance-readonly' if digest in profiles else 'read-futures')
     seal = folder / 'sha256'
     if prepare:
         INSTALL.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -133,14 +136,15 @@ def reader(*, prepare=False):
 def query_profile(binary, fee_pairs=(), *, history_pairs=(), days=1, recent=None):
     """Install data independently of the executable. Keep pinned profiles for replay."""
     try:
-        current = binary.parent.name == 'reader-' + fingerprint_file(SOURCE)
+        original_account = binary.parent.name == 'reader-' + binance_portfolio.ACCOUNT_READER
+        current = original_account or binary.parent.name == 'reader-' + fingerprint_file(SOURCE)
         base = QUERIES.read_bytes()
         if not current and fingerprint(base) != binance_portfolio.BASE_PROFILE:
             raise Problem('INVALID_QUERY_PLAN')
         content = binance_portfolio.query_bytes(
             base, fee_pairs, extension=SOURCE.with_name('account.json').read_bytes(), profile_v1=not current,
             history_pairs=history_pairs if current else (), days=days if current else 1,
-            recent=None if current else recent)
+            recent=None if current else recent, original_account=original_account)
     except (KeyError, TypeError, ValueError):
         raise Problem('INVALID_QUERY_PLAN') from None
     digest = fingerprint(content)
@@ -316,6 +320,13 @@ def check_readback(result, body, tracked):
             or bot.get('assets') != expected_bots.get('assets') or bot.get('as_of') != expected_bots.get('as_of')
             or any(bot.get('assets', {}).get(name, {}).get('quantity') is None for name in tracked)):
         raise Problem('INCOMPLETE_MAIN_READ')
+    # A missing public rule limits that symbol. Its gap, like a successful
+    # observation, must survive the Docker round trip without changing scope.
+    rules = {key.removeprefix('equity.'): binance_spot.scope_status(
+                binance_spot.observation(body, item, key), proof=True)
+             for key, item in body['queries'].items() if key.startswith('equity.')}
+    if main.get('equity_rules', {}) != rules:
+        raise Problem('INCOMPLETE_MAIN_READ')
     for name in (*binance_spot.SCOPES, 'wallets'):
         scope = main['scopes'].get(name, {})
         raw = body['queries']['trading_bots' if name == 'wallets' else name]
@@ -413,7 +424,7 @@ def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), hist
                **options):
     upgrade = mode in ('--setup', '--authorize-reader', '--adopt-reader')
     binary, digest = reader(prepare=upgrade or candidate)
-    current = digest == fingerprint_file(SOURCE)
+    current = digest in (fingerprint_file(SOURCE), binance_portfolio.ACCOUNT_READER)
     # Only the owner-launched upgrade may request a Keychain dialog. A previously
     # granted ACL can be verified after an interrupted activation without UI.
     action = '--status' if mode == '--adopt-reader' else mode

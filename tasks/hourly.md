@@ -137,7 +137,11 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
    按本组结算币 USDC 或 USDT 直接买入币安现货时，预览和采纳均可在 `books[资产]` 传本轮冻结市场后对应交易对的 `trading.book_quote.source`。服务从原回执核对卖盘、时间和下单规则。换汇或使用其他报价时保留完整的原报价与费用依据。先看系统算出的最低可投额、相邻金额和限制，再决定是否补测其他档位。
 
-   美股与黄金组在美股常规盘逐项取 `trading.book_quote {symbol:"QQQ",currency:"USD"}`，替换为对应代码。`books[资产]` 传 `{asset,currency:"USD",source,quote,price,rules?}`，source、quote 用原回执，price 取原报文 data.ap，另核下单规则。时段以 Nasdaq 为先，仅在超时时用同一标的当日盘表和最新盘内成交交叉核实。报价与股数只读币安原始盘口。休市、缺报价或缺下单规则、换汇、费用依据时，对应项只作估值或条件比较。
+   美股与黄金组在绑定本轮账户后，于美股常规盘逐项取 `trading.book_quote {symbol:"QQQ",currency:"USD"}`，替换为原组各代码。`books[资产]` 传 `{asset,currency:"USD",source,quote,price,rules?}`，沿用完整回执的 source、quote 与原报文 data.ap。时段以 Nasdaq 为先，仅在超时时用同一标的当日盘表和最新盘内成交交叉核实。卖价与股数只取币安原始盘口。
+
+   先核 `receipt.equity_info`。本轮已核美元规则随盘口自动采用。明确未上市或限制交易时停止对应买入比较。接口缺项才用 `trading.evidence` 留存币安[股票交易参数](https://www.binance.com/en/trade-parameters?biz=stocks)原表，传 `rules:{source,header,quote}`，保留原表头和对应代码完整一行、分隔符及所有单位。USDC 限额按本轮汇率换算只作比较。`USD_ORDER_RULES` 仍待核，不得当作美元下单依据。
+
+   逐单费用取币安[股票费率表](https://www.binance.com/en/fee/stocks)和[普通用户公告](https://www.binance.com/en/support/announcement/detail/6c580eb861774e5aaf99d1736c8f582e)的英文原件，分别用 `trading.evidence` 留存。保留生效日期、所有档位、逐单取高、进位和换汇条款。预览与采纳用同一 `fees`，`stock_notice` 传公告的 BLOB 引用，`legs[资产]` 传 `{currency:"USD",source,quote,rate_pct,minimum}`，引用费率表及原文，按已核普通用户档测算，不假定个人折扣。休市或缺报价、规则、换汇、费用依据时，对应项只作估值或条件比较。
 
    先让系统按 books、fees、原权重、最小名义金额与步长求 trade_band、最低可投档、相邻档和深度或资金边界，结合已有敞口和共跌风险另测有意义的 sizes。沿用固定比例、是否已亏损和是否反转都不能替代估值。报价与费用齐备时先不填 sizes 看自动候选，再选 pct。verified base 只计已核资金。缺额可能改判时另试 funding_basis=CONDITIONAL，条件金额只用于复核，禁止用条件资金提交 BUY。只有一档可行就量化下一档受限原因。若缺可成交报价，按可核估值和实际费用假设比较留现、较小档及相邻档。优先按最低费用、费率变化、预算或损失余力取档，说明为何选这些金额。最低两档若同为参考价且估计总费用相同，核首档 research_only.mark_fee_boundary。它只说明这项固定费用假设下何处刚有正余量，同时比较相邻一分、压力和两批余力。不得把该边界当作可成交下限、显著折价或买入金额。
 

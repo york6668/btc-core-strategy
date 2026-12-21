@@ -224,7 +224,7 @@ def value_gaps(terms, basket, at):
     return gaps
 
 
-def observed_books(db, raw, basket, terms, at, market, run_ref):
+def observed_books(db, raw, basket, terms, at, market, run_ref, *, funds=None):
     if not isinstance(raw, dict) or raw.keys() - basket['weights'].keys():
         raise ValueError('quote only constituents of this basket')
     basis = {'market': market, 'run': run_ref}
@@ -246,7 +246,7 @@ def observed_books(db, raw, basket, terms, at, market, run_ref):
             continue
         valuation = next((v for v in terms.values() if asset in v.get('assets', ())), {})
         books[asset] = {'offer': trading_entry.ask(db, observation, valuation, asset, at, 0,
-                                                   execution_basis=basis)}
+                                                   execution_basis=basis, funds=funds)}
     return books
 
 
@@ -341,6 +341,9 @@ def trade_band(basket, quotes, model, funds, base, estimated=None):
     cent = Decimal('0.01')
     low = floor.quantize(cent, rounding=ROUND_CEILING)
     result = {'principal_floor_by_asset': details, 'visible_principal': amount_text(depth)}
+    references = [a for a, q in quotes.items() if q['offer'].get('filters', {}).get('indicative')]
+    if references:
+        result['indicative_rules'] = sorted(references)
     if not model:
         result['estimated_cost_pct'] = amount_text(estimated)
     # Fixed minimum fees and FX lots can make the gross minimum higher than the principal.
@@ -460,6 +463,8 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     band = trade_band(basket, quotes, model, funds, base, estimate) if recovery else {}
     if recovery and band.get('minimum') and not only_requested:
         basis = '按同份盘口、下单步长、实际费率和剩余资金测算' if model else '沿已给费率假设，仅供比较'
+        if band.get('indicative_rules'):
+            basis = '按美股盘口、原股步长和 USDC 限额折算，仅供比较，待核美元下单规则'
         sizes = measured_sizes(sizes, band, cash, basis)
     for item in sizes:
         if not isinstance(item, dict):
@@ -652,6 +657,8 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
                 gaps.append('DEPTH_OR_LOT')
             if leg and not leg.get('filters', {}).get('LOT_SIZE'):
                 gaps.append('ORDER_RULES')
+            if leg.get('filters', {}).get('indicative'):
+                gaps.append('USD_ORDER_RULES')
             if leg.get('currency') == 'USD' and not leg.get('session_verified'):
                 gaps.append('SESSION')
             if fee.get('scope') not in ('MAIN', 'PUBLISHED_CEILING'):
@@ -863,7 +870,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
         offer = trading_entry.basket_value(db, comparison, basket['weights'], terms, at, 0, {},
                                            funds, basket['currency'], budget(Decimal(cash['base']), offered_pct),
                                            execution_basis={'market': market, 'run': run_ref}, require_positive=False, cash_budget=True, recovery=recovery)
-    books = observed_books(db, request.get('books', {}), basket, terms, at, market, run_ref)
+    books = observed_books(db, request.get('books', {}), basket, terms, at, market, run_ref, funds=funds)
     fees = comparison_fees(db, request, basket, funds, at, books, offer, recovery, market, run_ref)
     cases = size_cases(funds, basket, terms, cash, at, request.get('sizes', []), offer=offer, offered_pct=offered_pct,
                        books=books, decision_case=request.get('decision_case'), fees=fees, recovery=recovery,
@@ -1220,7 +1227,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                                                    funds, basket['currency'], budget(sizing_base, offer_pct),
                                                    execution_basis={'market': market, 'run': run_ref}, cash_budget=True, require_positive=False, recovery=recovery)
                 result['basket_comparison'] = offer
-        books = observed_books(db, row.get('books', {}), basket, terms, at, market, run_ref)
+        books = observed_books(db, row.get('books', {}), basket, terms, at, market, run_ref, funds=funds)
         fees = comparison_fees(db, row, basket, funds, at, books, offer, recovery, market, run_ref)
         if offer and fees and offer.get('fee_terms') != fees:
             raise Conflict('bind the same funding route and fees to the chosen offer and all candidate sizes')
@@ -1264,7 +1271,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                                            and case.get('adverse_change_cash') is not None for case in cases):
                 raise Conflict('the chosen amount must have a positive measured advantage over available cash')
         if action == 'BUY':
-            if any(not leg['offer'].get('filters', {}).get('LOT_SIZE') for leg in offer['legs'].values()):
+            if any(not leg['offer'].get('filters', {}).get('LOT_SIZE') or leg['offer']['filters'].get('indicative')
+                   for leg in offer['legs'].values()):
                 raise Conflict('confirm each chosen product’s quantity increments and order limits')
             if not offer.get('fee_terms') or any(f['scope'] not in ('MAIN', 'PUBLISHED_CEILING')
                                                   for f in offer['fee_terms']['legs'].values()):
