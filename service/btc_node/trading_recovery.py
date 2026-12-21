@@ -20,7 +20,9 @@ def estimate_ranges(estimate):
             raise ValueError('give both low and high values for each estimated range')
         low = decisions._decimal(interval['low'], 'supported value range lower bound')
         high = decisions._decimal(interval['high'], 'supported value range upper bound')
-        value = decisions._decimal(estimate.get(case, low), 'supported value within the range')
+        # The bound is already a validated Decimal. Only parse an explicit
+        # point estimate as a new external amount (including an invalid null).
+        value = decisions._decimal(estimate[case], 'supported value within the range') if case in estimate else low
         if not low <= value <= high:
             raise ValueError('the supported value must be inside its own interval')
         if case == 'base':
@@ -657,6 +659,31 @@ def missing_risk_value(value, asset, at):
     estimate = value.get('holding_estimate') or {}
     return (estimate.get('asset') == asset and (value.get('holding_case') or {}).get('state') == 'OPEN_RISK'
             and estimate.get('risk_value') is None and not trading_entry.expired_value(estimate, at))
+
+
+def holding_value_review(valuations, at):
+    """Show the public analyst what is still unpriced before any account is bound."""
+    missing, residual = {}, {}
+    for name, value in valuations.items():
+        if not value.get('holding_case'):
+            continue
+        estimate = value.get('holding_estimate')
+        if not estimate:
+            missing[name] = value.get('holding_value_gap')
+        elif trading_entry.expired_value(estimate, at):
+            missing[name] = '估值有效期或原检查点已到，须按新证据重估基准和压力情景。'
+        elif estimate.get('asset') and missing_risk_value(value, estimate['asset'], at):
+            # Preserve the valuation key, product and units. A listed share
+            # and its token can be affected by the same risk at different values.
+            residual[name] = {key: estimate[key] for key in (
+                'asset', 'currency', 'horizon', 'horizon_days', 'checkpoint', 'valid_until',
+                'base', 'base_method', 'adverse', 'ranges') if key in estimate}
+    review = {}
+    if missing:
+        review['holding_values_to_assess'] = missing
+    if residual:
+        review['holding_risk_values_to_assess'] = residual
+    return review
 
 
 def validate_sizes(db, row, result, terms, cases, pct, base, at):

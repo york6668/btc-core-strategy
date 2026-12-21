@@ -1457,6 +1457,12 @@ def _subset_stress_text(trial, unvalued=None):
     return f"{effect}。单算这组，若按同价再投同额，{repeat}{room}。"
 
 
+def _research_exit_basis(trial, legacy='假设退出交易费相同'):
+    # Preserve the rendering of already frozen research. This comparison
+    # repeats a fee amount, unlike the rate applied to a full basket exit.
+    return '假设卖出交易费与买入时同额' if trial.get('exit_assumption') == 'REPEAT_ENTRY' else legacy
+
+
 def _partial_comparison_text(group, pct):
     case = next(c for c in group['cases'] if c['pct'] == pct)
     kind = group['recovery'].get('partial_comparison_kind', 'retain_unvalued')
@@ -1476,7 +1482,7 @@ def _partial_comparison_text(group, pct):
         return (f"仅作研究，不占款。按 {case['amount']} {unit} 档原数量，只买 {names} "
                 f"约用 {Decimal(trial['amount']):.2f}，含买入费约 {Decimal(trial['entry_fee']):.3g}，"
                 f"留 {Decimal(trial['cash_held']):.2f} {unit}。新增投入会集中在原占 {amount_text(weight)}% 的成分。"
-                f"假设退出费相同，基准／压力净差约 {change(effects['BASE'])}／{change(effects['ADVERSE'])} {unit}。"
+                f"{_research_exit_basis(trial, '假设退出费相同')}，基准／压力净差约 {change(effects['BASE'])}／{change(effects['ADVERSE'])} {unit}。"
                 f"若也纳入 {other}，基准净差约 {change(rest['after_same_exit_fee']['BASE'])} {unit}。"
                 "现有依据不足以确认明显折价，保留原配比。"
                 + _subset_stress_text(trial, case['research_only'].get('unvalued_stress')))
@@ -1494,7 +1500,7 @@ def _partial_comparison_text(group, pct):
             capital_label = '已估部分扣费后净敞口'
             remaining = (f"预计支出 {Decimal(trial['amount']):.2f}，余 {Decimal(trial['cash_held']):.2f}。"
                          f"买入资产中扣费折合约 {cost:.2f}")
-        basis = '假设退出交易费相同'
+        basis = _research_exit_basis(trial)
     else:
         effects = trial['gross_before_costs']
         remaining = (f"若按整组估费 {Decimal(trial['whole_entry_reserve']):.2f}，余约 "
@@ -1606,7 +1612,7 @@ def scenario_text(group):
                        if 'amount' in trial else f"本金合计 {Decimal(trial['principal']):.2f} {unit}，实际费用待核")
             if trial['status'] == 'REFERENCE':
                 amounts += '，仅用参考价'
-            effect = (f"。假设退出交易费相同，基础和压力情景约 {Decimal(costs['BASE']):+.2f} / "
+            effect = (f"。{_research_exit_basis(trial)}，基础和压力情景约 {Decimal(costs['BASE']):+.2f} / "
                       f"{Decimal(costs['ADVERSE']):+.2f} {unit}" if {'BASE', 'ADVERSE'} <= costs.keys() else '')
             gross = trial.get('gross_before_costs', {})
             if not effect and {'BASE', 'ADVERSE'} <= gross.keys():

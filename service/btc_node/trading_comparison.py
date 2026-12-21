@@ -437,7 +437,8 @@ def leave_cash(case, keep):
             'debit_by_asset': {a: dec._amount_text(v) for a, v in spend.items()},
             'conversion_cost': view['conversion_cost'], 'entry_fee': dec._amount_text(sum(charges.values())),
             'amount': dec._amount_text(debit), 'cash_held': dec._amount_text(Decimal(case['amount']) - debit),
-            'additional_cash_held': dec._amount_text(retained), 'after_same_exit_fee': net}
+            'additional_cash_held': dec._amount_text(retained),
+            'exit_assumption': 'REPEAT_ENTRY', 'after_same_exit_fee': net}
 
 
 def _no_fill_outcomes(row, trial, paired):

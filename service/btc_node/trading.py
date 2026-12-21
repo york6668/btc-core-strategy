@@ -181,6 +181,7 @@ def _btc_days(db, snapshot, packet=None):
 
 def public_context(db, run):
     from . import trading_decisions as decisions
+    from .trading_recovery import holding_value_review
     snapshot = material(db, run)
     market = db.value(snapshot['market'])
     days = _btc_days(db, snapshot, market)
@@ -238,9 +239,7 @@ def public_context(db, run):
         missing.extend(sorted(set(snapshot.get('bstocks', {}).get('underlyings', ())) - covered))
         if missing:
             review['valuations_to_compare'] = missing
-        missing_value = [name for name,v in valuations.items() if v.get('holding_case') and not v.get('holding_estimate')]
-        if missing_value:
-            review['holding_values_to_assess'] = {name:valuations[name].get('holding_value_gap') for name in missing_value}
+        review.update(holding_value_review(valuations, as_of if binding else run['known_at']))
         if nav_review:
             review['fund_price_review'] = {
                 'valuations': nav_review, 'reason': 'Check the fund NAV fixing against the market quote. Different times '
