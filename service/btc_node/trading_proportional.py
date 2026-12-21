@@ -1450,7 +1450,7 @@ def retained_text(plan):
     if cash.get('spot_recheck'):
         text += f"。{'、'.join(cash['spot_recheck'])} 同轮现货可用额下降，已按较低值计算，释放未用预留前还须核对资金去向"
     if cash.get('funding_recheck'):
-        text += f"。{'、'.join(cash['funding_recheck'])} 资金账户与其他钱包的读数有重叠风险，已剔除差额，核清后再释放相关预留"
+        text += f"。{'、'.join(cash['funding_recheck'])} 钱包分项已变化，已剔除未核清的差额，核清后再释放相关预留"
     if cash.get('conditional_base') is not None:
         limit = Decimal(cash['conditional_base'])
         condition = '待核理财与现货无重叠且可按时到账' if cash.get('unpaired_earn') else '待核理财可按时到账'
