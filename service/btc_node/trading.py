@@ -1615,7 +1615,9 @@ def invoke(db, method, params):
         else:
             web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
             account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
-            bots = trading_accounts.trading_bots_refresh(web['payload'] if web else {}, initial, run['known_at'])
+            previous = Entities(db).get('FACT_PROJECTION', trading_accounts.OWNER, as_of=run['known_at'])
+            bots = trading_accounts.trading_bots_refresh(web['payload'] if web else {}, initial, run['known_at'],
+                                                         previous=previous)
             totals = trading_accounts.spot_totals_refresh(db, run, initial, account.get('web', {}), bots)
             valuation_products = products(web['payload']) if web else {}
             scope = run_policies(db, run, release)[0] if valuation_products else {}

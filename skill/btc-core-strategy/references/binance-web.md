@@ -27,7 +27,7 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
 1. 按 `trading_bots_refresh.observations` 逐项核对来源、数量和时间。`READY` 允许同一轮混合来源，只有 `MACOS_KEYCHAIN` 计入本机直查。`web_fallback` 说明各项沿用了哪些网页核对及原因。密钥数量与稍后网页一致时保留密钥来源。发生冲突、缺项或有更新成交时，按该资产重新核对。`PINNED` 沿原版本接续。合约缺项按下节处理。
 2. `CHECK_MAIN_WEB` 时先看 gaps。沿下文原桌面浏览器和 `btc-core web-sync` 接收入口，用 `binanceWebAccess(dashboard)` 核对已登录主账户，在[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)用 `binanceOverview(wallet)` 读取完整资产和钱包分项，核[交易机器人](https://www.binance.com/zh-CN/my/wallet/account/trading-bots)对应项。以 `binanceSave(receiver, dashboard, access.identity, {overview})` 原样同步。无需为读取明细新增授权或手动工作流。登录或验证失效只说明该范围，保留已核合约和其他资产。
-3. 数量变化、已有新成交或要补历史时，在[现货机器人成交](https://www.binance.com/zh-CN/my/orders/trading-bots/tradehistory)核对日期、全部标的、双向和全部页，用 `binanceBotHistory(tab)` 读取，另用一次本机接收入口送 `{bot_history: history}`。用数量变动、净成交及费用逐项对账。若成交晚于持仓核验，须有更晚的余额才能确认当前数量。不要把净卖出当新增可调配资金。
+3. 余额与成交分开核对。即使余额 `READY`，也查 `trading_bots_refresh.trade_checks`。对 `CHECK_BOT_HISTORY` 合并各项 `from` 至 `through`，已核区间不重复查。密钥账本缺这一段时，在[现货机器人成交](https://www.binance.com/zh-CN/my/orders/trading-bots/tradehistory)按页面时区覆盖起止日期，核全部标的、双向和全部页，用 `binanceBotHistory(tab)` 读取，另用一次本机接收入口送 `{bot_history: history}`。重读后 `MATCHED` 只说明对应代币净成交扣费后与钱包变动相符。`CHECK_MOVEMENTS` 按下文核同秒边界或未解释差额。若成交晚于持仓核验，须有更晚的余额才能确认当前数量。不要把净卖出当新增可调配资金。
 4. 入库后在个人快照绑定前重读 `trading.personal_ready`。原件冲突、未能核验、只收到折算总额或缺少分项时，保留可确认数量、时间、明确缺项及其影响，按条件评估补仓和共同下跌。不能沿用上轮整组总值当本轮实核。只关闭本次打开的标签。
 
 若代币变化无法由交易解释，查[主账户资金流水总览](https://www.binance.com/zh-CN/my/wallet/history/overview)。在全部资产、同一秒完整两侧均可见的页面用 `binanceStockConversion(tab, 页面所示时间)` 读[股票和代币兑换](https://www.binance.com/en/support/faq/detail/f0d41139fadc4790bf9a4c0c7bce2e88)，以 `{stock_conversion: movement}` 同步到本机。采用两侧实际数量，不补造交易、现金或成本，不延长完整流水区间。按已核原股和代币各自的货币、时间、报价与情景分别算损益，合并同一标的风险，正式篮子的权重不变。

@@ -135,7 +135,53 @@ def spot_fees_refresh(web, policies, products, at):
     return {'next': 'CHECK_MAIN_WEB' if missing else 'READY' if pairs else 'NOT_TRACKED', 'pairs': missing}
 
 
-def trading_bots_refresh(ledger, material, at):
+def _bot_trade_checks(history, previous, selected, gaps, trades):
+    """Match changes in the bot slice only. A balance never establishes a fill or spendable cash."""
+    account = (previous or {}).get('payload', {})
+    prior = account.get('trading_bots_refresh', {}) if account.get('position_owner') == 'MAIN' else {}
+    last = {**prior.get('last_observations', {}), **prior.get('observations', {})}
+    result = {}
+    if gaps.keys() & last.keys():
+        result['last_observations'] = {a: last[a] for a in sorted(gaps) if a in last}
+    # Carry each open interval across unchanged or unavailable reads. Do not
+    # move the deadline forward each hour or net two opposite changes together.
+    checks = [dict(c) for c in prior.get('trade_checks', ()) if c['next'] == 'CHECK_BOT_HISTORY']
+    for asset, current in selected.items():
+        old = last.get(asset)
+        if not old or millis(old['as_of']) >= millis(current['as_of']):
+            continue
+        change = Decimal(current['quantity']) - Decimal(old['quantity'])
+        if change or trades.get(asset, 0) > millis(old['as_of']):
+            checks.append({'asset': asset, 'from': old['as_of'], 'through': current['as_of'],
+                           'quantity_change': number(change), 'next': 'CHECK_BOT_HISTORY'})
+    if not checks:
+        return result
+    from .binance_costs import movements
+    effects = None
+    for check in checks:
+        left, right = millis(check['from']), millis(check['through'])
+        if not any(millis(a) <= left and right <= millis(b) for a, b in history.get('windows', ())):
+            continue
+        if effects is None:
+            effects, _ = movements({'bot_trades': history}, stock_rows=[])
+        net = Decimal(0)
+        for when, quantity, _, _ in effects.get(check['asset'], ()):
+            start = millis(when)
+            # The execution page displays seconds, the verified reads have milliseconds.
+            if start <= left <= start + 999 or start <= right <= start + 999:
+                check.update(next='CHECK_MOVEMENTS', reason='OBSERVATION_OVERLAP')
+                break
+            if left < start < right:
+                net += quantity
+        else:
+            residual = Decimal(check['quantity_change']) - net
+            check.update(next='CHECK_MOVEMENTS' if residual else 'MATCHED',
+                         net_traded=number(net), unexplained=number(residual))
+    result['trade_checks'] = checks
+    return result
+
+
+def trading_bots_refresh(ledger, material, at, *, previous=None):
     """The account's futures clock says nothing about the trading-bot wallet."""
     opened = millis(material['market_review']['assessed_at'])
     end = millis(at)
@@ -155,9 +201,9 @@ def trading_bots_refresh(ledger, material, at):
                                 or a in api.get('assets', {}) or a in api.get('last_verified', {})}
     # A transaction can race with the wallet request. History does not itself prove the balance.
     trades = {}
-    for row in ledger.get('finance', {}).get('bot_trades', {}).get('records', {}).values():
-        asset = row['asset']
-        if asset in instruments:
+    history = ledger.get('finance', {}).get('bot_trades', {})
+    for row in history.get('records', {}).values():
+        for asset in instruments.intersection((row['asset'], row['unit'], row['fee_asset'])):
             tracked.add(asset)
             trades[asset] = max(trades.get(asset, 0), millis(row['time']) + 999)
     selected, gaps, fallback = {}, {}, {}
@@ -199,6 +245,7 @@ def trading_bots_refresh(ledger, material, at):
                and kinds.get(ref['symbol']) == 'EQUITY' and Decimal(rows.get(ref['symbol'], {}).get('quantity', '0')) > 0}
     return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY' if selected else 'NOT_TRACKED',
             'observations': selected, 'gaps': gaps, 'web_fallback': fallback,
+            **_bot_trade_checks(history, previous, selected, gaps, trades),
             'overview_as_of': overview.get('as_of'),
             'related_stocks': related}
 
@@ -423,7 +470,8 @@ def import_snapshot(db, run, material):
             opened = current_orders(web['payload'], run['ref'], payload['account_window_start'], run['known_at'])
             if opened:
                 payload['web']['spot_open'] = opened
-        payload['trading_bots_refresh'] = trading_bots_refresh(web['payload'], material, run['known_at'])
+        payload['trading_bots_refresh'] = trading_bots_refresh(web['payload'], material, run['known_at'],
+                                                              previous=previous)
         payload['bot_holdings'] = trading_bots_holdings(payload['web'], scopes['main_spot'],
                                                        payload['trading_bots_refresh'],
                                                        (previous or {}).get('payload', {}).get('bot_holdings'))
