@@ -418,6 +418,11 @@ def import_snapshot(db, run, material):
             scopes['main_spot']['verified_wallets'] = components(payload['web'], scopes['main_spot'])
         elif api_origin.get('binding') != fingerprint(run['ref'].encode()):
             payload['web'].pop('main_api', None)
+        if not native_source and 'spot_open' in web['payload']:
+            from .binance_spot import current_orders
+            opened = current_orders(web['payload'], run['ref'], payload['account_window_start'], run['known_at'])
+            if opened:
+                payload['web']['spot_open'] = opened
         payload['trading_bots_refresh'] = trading_bots_refresh(web['payload'], material, run['known_at'])
         payload['bot_holdings'] = trading_bots_holdings(payload['web'], scopes['main_spot'],
                                                        payload['trading_bots_refresh'],
@@ -970,7 +975,8 @@ def planning_funds(payload, baskets, schedule=None):
             'cash_sources': cash_sources, 'pool': pool, 'spot_fees': web.get('spot_fees', {}),
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': cash_events,
-            'spot_settlement': web.get('main_api', {}).get('settlement', {}),
+            'spot_settlement': ({'open': web['spot_open'], 'orders_only': True} if 'spot_open' in web
+                                else web.get('main_api', {}).get('settlement', {})),
             'cash_yield': rates,
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()},
             'floating_pnl_usd': {a: row['known_unrealized_usd'] for a,row in cost['positions'].items() if 'known_unrealized_usd' in row},

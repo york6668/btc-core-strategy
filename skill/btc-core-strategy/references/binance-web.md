@@ -58,7 +58,9 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
 已有密钥从旧程序迁移时，先执行 `btc-core portfolio-sync --prepare-keychain`。先用 `btc-core portfolio-sync --adopt-reader` 无弹窗核验已获准的程序。若系统要求本人操作，由本人打开同目录「启用币安主账户只读查询.command」或运行 `btc-core portfolio-sync --authorize-reader`。确认系统提示的程序为 `binance-readonly` 和上述钥匙串项后，可选“始终允许”。不用重新输入币安密钥。若已授权后因网络或 Docker 中断，用 `--adopt-reader` 接续，无需重复授权。后台可读、只读权限、主账户、两类合约、保证金与费率、现货、理财、机器人及 Docker 读回均通过后，才切换默认程序。切换前继续沿用原程序。定时任务不触发交互，不改钥匙串授权。
 
-`btc-core portfolio-sync --keychain-status` 只反映后台读取和程序选择。`standalone=true` 表示选中了独立程序，`FUTURES` 只查合约，`FUTURES_AND_BOTS` 还会查机器人钱包，`MAIN_ACCOUNT` 增加现货、理财及合约配置。实际直查覆盖看 `--refresh-keychain` 的 Docker 回执、`trading_bots_refresh.confirmed` 和逐项 `gaps`。程序可读、导入成功、余额齐全和交易任务实际采用分别确认。
+`btc-core portfolio-sync --keychain-status` 只反映后台读取和程序选择。`standalone=true` 表示选中了独立程序，`FUTURES` 只查合约，`FUTURES_AND_BOTS` 还会查机器人钱包，`FUTURES_BOTS_AND_SPOT_ORDERS` 复用已授权的独立程序，通过只读清单再查[现货当前委托](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/account)。`MAIN_ACCOUNT` 增加现货余额、历史订单及成交、理财和合约配置。实际直查覆盖看 `--refresh-keychain` 的 Docker 回执、`spot_open` 或 `main_api`、`trading_bots_refresh.confirmed` 和逐项 `gaps`。程序可读、导入成功、余额齐全和交易任务实际采用分别确认。
+
+主账户现货可用与锁定按币种分开。现货委托和余额须在同一轮公开冻结后核对。已核挂单说明锁定款用途，只有实际成交才能改变已持有数量。现货订单单项成功不能证明历史成交、解冻或在途状态。缺项优先用原主账户只读接口补核，网页只补影响决定的缺口。即使现货可用为零，也要计入已确认可按期到账的理财和其他可转资金，保留来源、时间与币种。
 
 ## 用户手动核对合约
 

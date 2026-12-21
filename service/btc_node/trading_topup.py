@@ -184,8 +184,10 @@ def _orders(funds, key, item, seen, unlinked=None):
     source = funds.get('cash_sources', {}).get(unit, {})
     opened = account.get('open', {})
     pending = reflected = uncertain = total = Decimal(0)
+    orders_only = account.get('orders_only') is True
+    balance_time = source.get('spot_as_of') if orders_only else account.get('wallets_as_of')
     if ('rows' not in opened or opened.get('gap') or not source.get('spot_as_of')
-            or source.get('spot_locked') is None or not account.get('wallets_as_of') or not item.get('issued_at')):
+            or source.get('spot_locked') is None or not balance_time or not item.get('issued_at')):
         return 'PENDING_CURRENT_CHECK', pending, reflected, uncertain
     start = millis(item['issued_at'])
     end = millis(item.get('reserve_until') or opened['as_of'])
@@ -201,7 +203,8 @@ def _orders(funds, key, item, seen, unlinked=None):
         if asset not in item['weights'] or millis(order['time']) < start:
             continue
         client = order.get('client_ref')
-        reflected_in_cash = (millis(order['updated']) <= min(millis(source['spot_as_of']), millis(account['wallets_as_of']))
+        reflected_in_cash = (millis(order['updated']) <= min(millis(source['spot_as_of']), millis(balance_time))
+                             and order.get('standalone') is not False
                              and order['type'] in ('LIMIT', 'LIMIT_MAKER'))
         if not payment_match({**order, 'asset': asset}, key, item) or client in seen and seen[client] != key:
             if millis(order['time']) <= end and not seen.get(client):
@@ -211,11 +214,15 @@ def _orders(funds, key, item, seen, unlinked=None):
         pending += left
         if reflected_in_cash:
             reflected += left
-    locked = account.get('locked', {}).get(unit)
+    locked = source['spot_locked'] if orders_only else account.get('locked', {}).get(unit)
     if locked is None or total != Decimal(source['spot_locked']) or total != Decimal(locked):
         return 'FREEZE_OR_TRANSFER_PENDING', pending, Decimal(0), uncertain
     if unlinked is not None:
         unlinked.update(candidates)
+    if orders_only:
+        # The named lock can already be in the balance. No assertion of
+        # historical coverage, settlement, transfer status or expiry release.
+        return 'HISTORY_GAP', pending, reflected, uncertain
     return None, pending, reflected, uncertain
 
 

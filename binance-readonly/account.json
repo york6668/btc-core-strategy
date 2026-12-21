@@ -1,8 +1,9 @@
 {
   "version": 2,
+  "profile_v1": ["spot.open"],
   "columns": {
     "spot": ["asset", "free", "locked"],
-    "spotOrders": ["symbol", "orderId", "clientOrderId", "side", "type", "status", "origQty", "origQuoteOrderQty", "executedQty", "cummulativeQuoteQty", "price", "stopPrice", "time", "updateTime"],
+    "spotOrders": ["symbol", "orderId", "orderListId", "clientOrderId", "side", "type", "status", "origQty", "origQuoteOrderQty", "executedQty", "cummulativeQuoteQty", "price", "stopPrice", "time", "updateTime"],
     "spotFills": ["symbol", "id", "orderId", "isBuyer", "price", "qty", "quoteQty", "time", "commission", "commissionAsset"],
     "redemptions": ["asset", "amount", "time", "redeemId", "projectId", "destAccount", "status"],
     "flexible": ["asset", "productId", "totalAmount", "collateralAmount", "canRedeem"],

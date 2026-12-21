@@ -316,6 +316,35 @@ def position_review(weights, funds, at):
             'combined_unrealized_usd': decisions._amount_text(total) if not gaps else None}
 
 
+def order_exposure(cash, included):
+    """Only the additional downside not in the current holdings calculation."""
+    return sum((min(Decimal(0), Decimal(path['existing_change_usd']) - Decimal(included.get(a, 0)))
+                for a, path in cash.get('order_paths', {}).items() if 'existing_change_usd' in path), Decimal(0))
+
+
+def order_sensitivity(case, cash):
+    """Keep the original return comparison. Independently size at the lower point on the path."""
+    adjustments = {}
+    for asset, path in cash.get('order_paths', {}).items():
+        if asset not in case['leg_values']:
+            continue
+        delta = Decimal(path['price_usd']) - Decimal(path['terminal_usd'])
+        if not delta:
+            continue
+        qty = case['leg_values'][asset].get('net_quantity')
+        if qty is None:
+            case['combined_forward_adverse_change_usd'] = None
+            case['adverse_change_usd'] = None
+            continue
+        adjustments[asset] = decisions._amount_text(delta * Decimal(qty))
+    if adjustments:
+        # Retain the original exit cost as a conservative sensitivity.
+        case['order_path_adjustments_usd'] = adjustments
+        for field in ('adverse_change_usd', 'combined_forward_adverse_change_usd'):
+            if case.get(field) is not None:
+                case[field] = decisions._amount_text(Decimal(case[field]) + sum(map(Decimal, adjustments.values())))
+
+
 def size_capacity(cases, cash, funds):
     """Price the next measured tranche without advising it or reserving its cash."""
     from .trading_comparison import same_horizon
@@ -328,13 +357,15 @@ def size_capacity(cases, cash, funds):
         forward = case['existing_forward_adverse']
         stress = case.get('combined_forward_adverse_change_usd')
         pending = Decimal(cash.get('committed_stress_usd', '0'))
+        extra = order_exposure(cash, forward.get('change_by_asset_usd', {}))
         if cash.get('unpriced_commitments'):
             stress = None
         elif stress is not None:
-            stress = decisions._amount_text(Decimal(stress) + pending)
+            stress = decisions._amount_text(Decimal(stress) + pending + extra)
         capacity = {'after_reserves': decisions._amount_text(room), 'existing_change_usd': forward['change_usd'],
                     'existing_gaps': forward['gaps'], 'added_change_usd': case.get('adverse_change_usd'),
                     'committed_change_usd': decisions._amount_text(pending),
+                    **({'order_path_existing_adjustment_usd': decisions._amount_text(extra)} if extra else {}),
                     'unpriced_commitments': cash.get('unpriced_commitments', []),
                     'combined_change_usd': stress, 'next_choices': []}
         if cash.get('conditional_only'):

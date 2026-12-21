@@ -133,10 +133,25 @@ def history_request(body):
     return pairs, days
 
 
-def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1):
+def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, profile_v1=False):
     """Host and Docker regenerate the same plan. The original binary keeps its original base."""
     plan = json.loads(source)
     validate_coverage(plan)
+    if profile_v1:
+        # Only new releases opt the existing native reader into unfiltered
+        # spot orders. A pinned older release must reproduce its exact bytes.
+        extra = json.loads(extension) if extension else {}
+        scopes = extra.get('profile_v1', [])
+        if scopes:
+            reads = [q for q in extra['queries'] if q['name'] in scopes]
+            if (fingerprint(source) != BASE_PROFILE or scopes != ['spot.open']
+                    or reads != [{'name': 'spot.open', 'path': ACCOUNT_PATHS['spot.open'], 'columns': 'spotOrders'}]
+                    or 'spotOrders' in plan['columns']):
+                raise Conflict('invalid Binance current order coverage')
+            plan['queries'].extend(reads)
+            plan['columns']['spotOrders'] = extra['columns']['spotOrders']
+            source = encode(plan)
+        extension = None
     if extension is None:
         if history_pairs or days != 1:
             raise Conflict('account history requires the current Binance reader')
@@ -178,8 +193,8 @@ def reader_release(release, pairs=(), *, collector=None, history_pairs=(), days=
         if fingerprint(base) != BASE_PROFILE:
             raise Conflict('unrecognized legacy Binance profile')
         native = PROFILE_READER
-    profile = query_bytes(base, pairs, extension=extension.read_bytes() if extension.exists()
-                          and native != PROFILE_READER else None, history_pairs=history_pairs, days=days)
+    profile = query_bytes(base, pairs, extension=extension.read_bytes() if extension.exists() else None,
+                          profile_v1=native == PROFILE_READER, history_pairs=history_pairs, days=days)
     return {'collector_sha256': native,
             'profile_sha256': fingerprint(profile),
             'query_names': [item['name'] for item in json.loads(profile)['queries']]}
@@ -197,7 +212,10 @@ def portfolio_body(body):
     expected = {product + '.' + scope for product in TARGETS
                 for scope in ('positions', 'open', 'conditional', 'orders', 'trades')}
     expected.update('fee.' + pair for pair in fee_pairs(body))
-    if ACCOUNT_PATHS.keys() & reads.keys():
+    account_scopes = ACCOUNT_PATHS.keys() & reads.keys()
+    if account_scopes == {'spot.open'}:
+        expected.add('spot.open')
+    elif account_scopes:
         expected.update(ACCOUNT_PATHS)
         if history_request(body)[0]:
             expected.update(HISTORY_PATHS)
@@ -247,6 +265,9 @@ def local_origin(receipt, *, collector_sha256, binding, earliest_ms, profile_sha
     if (set(receipt) != {'body', 'collector_sha256', 'binding'} or set(raw) != fields
             or raw['schema'] != schema or receipt['binding'] != binding):
         raise Conflict('unexpected local Binance collector or run')
+    if (collector != PROFILE_READER and 'spot.open' in raw.get('queries', {})
+            and 'spot.account' not in raw['queries']):
+        raise Conflict('incomplete Binance main account profile')
     body = portfolio_body(raw)
     validate_body(body)
     if body['started_ms'] < earliest_ms:
@@ -492,6 +513,10 @@ def spot_fee(body, pair):
             return None
         result = {'as_of': timestamp(at), 'scope': 'MAIN', 'source': 'MACOS_KEYCHAIN',
                   'taker_pct': ledger.num(buy * 100)}
+        if all('maker' in c for c in components):
+            maker = sum(ledger.dec(c['maker']) + ledger.dec(c['buyer']) for c in components)
+            if maker < 1:
+                result['maker_buy_pct'] = ledger.num(maker * 100)
         if no_bnb:
             result['bnb_available'] = False
         return result
@@ -511,7 +536,7 @@ def apply(previous, receipt, *, local=None):
     if not previous or previous.get('account') != body['account']:
         raise Conflict('the Binance main account identity does not match')
     state = copy.deepcopy(previous)
-    if local is not None and 'spot.account' in body.get('queries', {}):
+    if local is not None and 'spot.open' in body.get('queries', {}):
         from . import binance_spot
         binance_spot.apply(state, body, origin)
     for pair in fee_pairs(body):

@@ -883,7 +883,7 @@ def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
             reason = 'Reconcile main-account futures and Trading Bots wallet observations'
         elif local is not None and 'queries' in receipt['body']:
             method = 'binance-keychain-reads-v1'
-            reason = 'Reconcile signed main-account futures and Trading Bots by the installed query profile'
+            reason = 'Reconcile signed main-account scopes by the installed query profile'
     else:
         data = (root / 'binance-web' / (digest + '.json')).read_bytes()
         if fingerprint(data) != digest:
@@ -910,6 +910,8 @@ def import_receipt(db, digest, *, portfolio=False, resolve_local=None):
         return {'version': record['version'], 'products': product_status(stored, stamp()),
                 'short': personal_view(stored)['short'], 'applied': stored != previous,
                 'trading_bots': trading_bots_view(stored),
+                **({'spot_open': binance_spot.scope_status(stored['spot_open']['open'], proof=True)}
+                   if local and 'spot_open' in stored and local['binding'] == 'ON_DEMAND' else {}),
                 'main_api': binance_spot.summary(stored, proof=bool(local and local['binding'] == 'ON_DEMAND'))}
     return {'version': record['version'], 'assets': len(state.get('overview', {}).get('assets', {})),
             'fills': len(state.get('fills', {})), 'closed_cycles': len(state.get('history', {})),

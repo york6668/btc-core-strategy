@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
 from .codec import Conflict, encode, fingerprint, millis, utc
 from .binance_ledger import current_spot_fee
-from .trading_accounts import COMMON_EXPOSURES, STABLE_POOL, marginal_cash_yield
+from .trading_accounts import COMMON_EXPOSURES, STABLECOINS, STABLE_POOL, marginal_cash_yield
 
 BASKET_NAMES = {'basket-557f70cff0106ce45574': 'BTC／BNB 组', 'basket-bbb31e53212abf64dfd4': '美股与黄金组',
                 'basket-bstocks': '科技股票代币组'}
@@ -26,7 +26,117 @@ def budget(base, pct):
     return (base * pct / 100).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
 
 
-def capital(funds, prior, at, additions=None):
+def _buy_exposure(order, remaining, selected, funds, at):
+    """Stress a possible fill at the limit. No credit for appreciation or for an unfilled hedge."""
+    pair = order['symbol']
+    asset, unit = pair[:-4], pair[-4:]
+    value = [v['holding_estimate'] for k, v in selected.items()
+             if k.startswith('valuation/') and asset in v.get('assets', ())
+             and (v.get('holding_estimate') or {}).get('asset') == asset
+             and not trading_entry.expired_value(v['holding_estimate'], at)]
+    row = {'asset': asset, 'limit': order['price'], 'remaining': amount_text(remaining),
+           'open_quote': order['open_quote']}
+    if len(value) != 1 or value[0].get('adverse') is None:
+        return {**row, 'gap': 'ADVERSE_VALUE_REQUIRED'}
+    estimate = value[0]
+    fx = funds.get('valuation_fx', {})
+
+    def dollar(currency):
+        if currency == 'USD':
+            return Decimal(1)
+        rate = fx.get(currency) or {}
+        if rate.get('as_of') and millis(rate['as_of']) <= millis(at) and Decimal(rate['price_usd']) > 0:
+            return Decimal(rate['price_usd'])
+
+    purchase, terminal = dollar(unit), dollar(estimate.get('currency'))
+    if not purchase or not terminal:
+        return {**row, 'gap': 'VALUATION_FX_REQUIRED'}
+    debit = Decimal(row['open_quote']) * purchase
+    adverse = Decimal(estimate['adverse']) * terminal
+    change = min(Decimal(0), remaining * adverse - debit)
+    row.update(adverse_price_usd=amount_text(adverse), limit_usd=amount_text(Decimal(order['price']) * purchase),
+               price_change_usd=amount_text(change),
+               horizon=estimate.get('horizon'), horizon_days=estimate.get('horizon_days'),
+               checkpoint=estimate.get('checkpoint'))
+    fee = funds.get('spot_fees', {}).get(pair)
+    if not current_spot_fee(fee, at):
+        return {**row, 'gap': 'ENTRY_FEE_REQUIRED'}
+    # The execution role is not yet known. Use an explicit full-fee
+    # sensitivity on the limit notional, not an inferred fill or ledger fee.
+    rates = [Decimal(fee[k]) for k in ('maker_buy_pct', 'taker_pct') if k in fee]
+    charge = debit * max(rates) / 100
+    return {**row, 'buy_fee_usd': amount_text(charge), 'fee_basis': 'MAX_MAKER_TAKER' if len(rates) == 2 else 'TAKER',
+            'change_usd': amount_text(change - charge)}
+
+
+def open_purchase_risk(funds, selected, at):
+    """Compare unfilled buys to each currency's actual lock before adding their stress once."""
+    settlement = funds.get('spot_settlement', {})
+    opened = settlement.get('open') or {}
+    result = {}
+    for unit in STABLECOINS:
+        source = funds.get('cash_sources', {}).get(unit, {})
+        locked = source.get('spot_locked')
+        buys = [r for r in opened.get('rows', {}).values() if r['side'] == 'BUY' and r['symbol'].endswith(unit)]
+        if not buys and not Decimal(locked or 0):
+            continue
+        row = result[unit] = {'spot_locked': locked, 'as_of': opened.get('as_of'), 'count': len(buys)}
+        if ('rows' not in opened or opened.get('gap') or not source.get('spot_as_of') or locked is None
+                or not opened.get('as_of') or max(map(millis, (opened['as_of'], source['spot_as_of']))) > millis(at)):
+            row['gap'] = 'CHECK_OPEN_ORDERS'
+            continue
+        details, total = [], Decimal(0)
+        for order in buys:
+            remaining = Decimal(order['quantity']) - Decimal(order['executed'])
+            if (order['type'] not in ('LIMIT', 'LIMIT_MAKER') or order.get('standalone') is not True
+                    or order['status'] not in ('NEW', 'PARTIALLY_FILLED')
+                    or remaining <= 0 or not order.get('open_quote') or Decimal(order['price']) <= 0
+                    or remaining * Decimal(order['price']) != Decimal(order['open_quote'])
+                    or millis(order['updated']) > millis(source['spot_as_of'])):
+                row['gap'] = 'CHECK_ORDER_TERMS'
+                break
+            total += Decimal(order['open_quote'])
+            details.append(_buy_exposure(order, remaining, selected, funds, at))
+        if row.get('gap'):
+            continue
+        if (total != Decimal(locked) or unit in settlement.get('locked', {})
+                and total != Decimal(settlement['locked'][unit])):
+            row['gap'] = 'CHECK_LOCKS_AND_FILLS'
+            continue
+        row['orders'] = details
+        if any(d.get('gap') for d in details):
+            row['gap'] = 'CHECK_ORDER_STRESS'
+        else:
+            row['change_usd'] = amount_text(sum(Decimal(d['change_usd']) for d in details))
+    # All tranches of one asset can be outstanding together. Test the
+    # lowest limit too, even if the terminal estimate assumes a recovery.
+    paths = {}
+    for row in result.values():
+        if row.get('gap'):
+            continue
+        for leg in row['orders']:
+            asset = leg['asset']
+            floor = min(Decimal(leg['adverse_price_usd']), Decimal(leg['limit_usd']))
+            path = paths.setdefault(asset, {'terminal_usd': leg['adverse_price_usd'], 'price_usd': amount_text(floor)})
+            path['price_usd'] = amount_text(min(floor, Decimal(path['price_usd'])))
+    for asset, path in paths.items():
+        held = funds.get('cost_account', {}).get('positions', {}).get(asset, {})
+        if held.get('quantity') is not None and (held.get('price_usd') or not Decimal(held['quantity'])):
+            move = Decimal(path['price_usd']) - Decimal(held.get('price_usd') or 0)
+            path['existing_change_usd'] = amount_text(min(Decimal(0), Decimal(held['quantity']) * move))
+    for row in result.values():
+        if row.get('gap'):
+            continue
+        row['terminal_change_usd'] = row['change_usd']
+        for leg in row['orders']:
+            low = Decimal(paths[leg['asset']]['price_usd'])
+            leg['path_change_usd'] = amount_text((low - Decimal(leg['limit_usd'])) * Decimal(leg['remaining'])
+                                                 - Decimal(leg['buy_fee_usd']))
+        row['change_usd'] = amount_text(sum(Decimal(d['path_change_usd']) for d in row['orders']))
+    return result, paths
+
+
+def capital(funds, prior, at, additions=None, *, selected=None):
     issued, assignments, encumbered = topup.reservations(funds, prior, at, additions)
     pending = sum(encumbered.values(), Decimal(0))
     pool = funds.get('pool', {})
@@ -54,9 +164,26 @@ def capital(funds, prior, at, additions=None):
         earn = [Decimal(s['redeemable']) for s in funds['cash_sources'].values() if s.get('redeemable') is not None]
         result['verified_earn'] = amount_text(sum(earn) if earn else None)
     unpriced, risk = [], Decimal(0)
+    orders, paths = open_purchase_risk(funds, selected, at) if selected is not None else ({}, {})
+    if orders:
+        result['pending_buys'] = orders
+        result['order_paths'] = paths
+        unpriced.extend('holding/' + asset for asset, path in paths.items() if 'existing_change_usd' not in path)
+        for unit, entry in orders.items():
+            if entry.get('gap'):
+                unpriced.append('open/' + unit)
+            else:
+                risk += Decimal(entry['change_usd'])
     for key, item in issued.items():
         row = item['reconciliation']
         left = Decimal(row['outstanding']) - Decimal(row.get('shared_hold_elsewhere', '0'))
+        unit = item.get('funding_unit', item['currency'])
+        if 'change_usd' in orders.get(unit, {}):
+            # Only the part shown to be in the observed locks was already
+            # stressed above. Unfunded advice keeps its own risk allowance.
+            left -= Decimal(row['reflected'])
+            if left < 0:
+                raise Conflict('open order risk overlap exceeds the remaining recommendation')
         if not left:
             continue
         if item.get('adverse_change_usd') is None:
@@ -269,7 +396,8 @@ def risk_probes(cases, cash, funds, loss, band):
     if adverse >= 0:
         return []
     minimum = Decimal(band['minimum'])
-    held = Decimal(smallest['combined_forward_adverse_change_usd']) - adverse + Decimal(cash['committed_stress_usd'])
+    held = (Decimal(smallest['combined_forward_adverse_change_usd']) - adverse + Decimal(cash['committed_stress_usd'])
+            + trading_recovery.order_exposure(cash, smallest['existing_forward_adverse']['change_by_asset_usd']))
     remaining = capacity + held
     unit = smallest['charges']['funding_unit']
     available = (Decimal(funds['eligible'].get(unit) or '0')
@@ -370,6 +498,7 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
                       'group_cost_gaps': view['group_cost_gaps'], 'valuation_gaps': view['valuation_gaps']})
         if recovery:
             trading_recovery.net_cases(cases[-1], model, funds, basket['currency'])
+            trading_recovery.order_sensitivity(cases[-1], cash)
             cases[-1]['hypothetical_cost'] = trading_recovery.cost_after_purchase(
                 cases[-1], funds['cost_account']['positions'], funds, basket['currency'])
     if recovery and model and loss and not only_requested:
@@ -386,7 +515,7 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     return cases
 
 
-def _subset_stress(case, trial, currency, funds):
+def _subset_stress(case, trial, currency, funds, cash):
     """Repeat the same research purchase as a sensitivity, counting existing holdings once."""
     if not trial or 'ADVERSE' not in trial.get('after_same_exit_fee', {}):
         return
@@ -401,16 +530,30 @@ def _subset_stress(case, trial, currency, funds):
     fx = funds.get('valuation_fx', {}).get(currency) or {}
     rate = Decimal(fx.get('price_usd') or '0')
     change = Decimal(trial['after_same_exit_fee']['ADVERSE']) * rate if rate.is_finite() and rate > 0 else None
+    members = set(case['leg_values']) | set(current['covered_assets'])
+    pending = [Decimal(d['path_change_usd']) for r in cash.get('pending_buys', {}).values()
+               for d in r.get('orders', []) if 'path_change_usd' in d and d['asset'] in members]
+    if pending:
+        # This comparison only covers the selected group and retains the
+        # original quantities of each included leg. Open buys count once.
+        paths = {k: v for k, v in cash['order_paths'].items() if k in current['covered_assets']}
+        if existing is not None:
+            extra = trading_recovery.order_exposure({'order_paths': paths}, current['change_by_asset_usd'])
+            existing = amount_text(Decimal(existing) + extra)
+        if change is not None:
+            change += sum(Decimal(v) for a, v in case.get('order_path_adjustments_usd', {}).items()
+                          if a in trial['assets'])
     room = Decimal(capacity['after_reserves']) + Decimal(case['amount'])
     unit_room = capacity.get('settlement_room')
     risk = {'existing_assets': current['covered_assets'], 'existing_gaps': current['gaps'],
             'existing_known_change_usd': existing, 'added_change_usd': amount_text(change),
+            **({'pending_change_usd': amount_text(sum(pending))} if pending else {}),
             'settlement_currency': currency, 'valuation_fx': fx}
     if 'verified_base' in capacity:
         risk['conditional_funding'] = True
     for label, count in (('first', 1), ('same_size_twice', 2)):
         risk[label] = {
-            'covered_change_usd': (amount_text(Decimal(existing) + count * change)
+            'covered_change_usd': (amount_text(Decimal(existing) + sum(pending) + count * change)
                                    if existing is not None and change is not None else None),
             'after_reserves': amount_text(room - count * debit),
             'settlement_room': (amount_text(Decimal(unit_room) + Decimal(case['amount']) - count * debit)
@@ -517,7 +660,7 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
     trading_comparison.observed_wait(cases, quotes, basket, group, basis, previous)
     for case in cases:
         for comparison in ('retain_unvalued', 'positive_subset'):
-            _subset_stress(case, case.get('research_only', {}).get(comparison), basket['currency'], funds)
+            _subset_stress(case, case.get('research_only', {}).get(comparison), basket['currency'], funds, cash)
         _unvalued_stress(case, funds, at)
     research = request.get('research')
     if research is None:
@@ -546,7 +689,7 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
             if all(a not in case['valuation_gaps'] and case['leg_values'].get(a, {}).get('state') in ('OPEN_RISK', 'INTACT')
                    and Decimal(case['leg_values'][a]['base']) > Decimal(case['leg_values'][a]['entry']) for a in keep):
                 trial['discounted'] = trading_comparison.leave_cash(case, keep)
-                _subset_stress(case, trial['discounted'], basket['currency'], funds)
+                _subset_stress(case, trial['discounted'], basket['currency'], funds, cash)
         if not proposed:
             continue
         trial['reweighted'] = alternative = {'weights': proposed, 'status': 'UNPRICED'}
@@ -635,7 +778,7 @@ def _retain_partial_comparison(group, cases):
 def preview(db, policy, selected, market, previous, at, request, run_ref):
     prior = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
     funds = policy.get('planning_funds', {})
-    cash, _, _ = capital(funds, prior, at, request.get('settlements'))
+    cash, _, _ = capital(funds, prior, at, request.get('settlements'), selected=selected)
     baskets = policy['baskets']
     recovery = policy['inputs'].get('opportunity_basis') == 'DISCOUNT_RECOVERY'
     result = {'cash': cash, 'market': market, 'account_basis': policy.get('account_view', {}).get('basis'),
@@ -820,7 +963,8 @@ def combination_choices(groups, funds, cash, at):
     def pressure(x):
         return min(x, Decimal(0)) if len(horizons) > 1 else x
 
-    held = Decimal(cash.get('committed_stress_usd', '0')) + sum(pressure(x) for x in exposure.values())
+    held = (Decimal(cash.get('committed_stress_usd', '0')) + sum(pressure(x) for x in exposure.values())
+            + trading_recovery.order_exposure(cash, {a: pressure(x) for a, x in exposure.items()}))
     pending = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
     variants = [('PROPOSED', selected), ('REDUCED', smallest)]
     if len(selected) > 1:
@@ -976,7 +1120,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
     prior_payload = (previous or {}).get('payload', {})
     prior = prior_payload.get('result', {}).get('topup', {})
     funds = policy.get('planning_funds', {})
-    cash, issued, assignments = capital(funds, prior, at, plan.get('settlements'))
+    cash, issued, assignments = capital(funds, prior, at, plan.get('settlements'), selected=selected)
     effect = proposal.get('account_effect')
     topup.check_conditional_funding(cash, retention, effect.get('assessment') if isinstance(effect, dict) else None)
     base = Decimal(cash['base']) if cash['base'] is not None else None
@@ -1226,6 +1370,35 @@ def action_text(row):
     return f"{group} 补 0 {row['currency']}"
 
 
+def _order_text(cash):
+    lines = []
+    for unit, row in cash.get('pending_buys', {}).items():
+        locked = Decimal(row.get('spot_locked') or 0)
+        if not row.get('orders'):
+            balance = f"现货另锁 {locked:,f} {unit}，已从可用额排除，" if locked else ''
+            lines.append(balance + f"{unit} 买单与余额待核，暂不能确定新增风险")
+            continue
+        amounts = {}
+        for leg in row['orders']:
+            asset = leg['asset']
+            amounts[asset] = amounts.get(asset, Decimal(0)) + Decimal(leg['remaining'])
+        size = '、'.join(f"{amount_text(q)} {a}" for a, q in sorted(amounts.items()))
+        text = f"{row['count']} 笔现货买单另锁 {locked:,f} {unit}，未计入可用额。余单若全成，扣费前将增加 {size}"
+        if row.get('gap'):
+            text += '，压力损失待核'
+        else:
+            loss = -Decimal(row['change_usd'])
+            if len(amounts) == 1:
+                asset = next(iter(amounts))
+                path = cash['order_paths'][asset]
+                low = next((d['limit'] for d in row['orders'] if d['limit_usd'] == path['price_usd']), None)
+                price = f"{Decimal(low):,f} {unit}" if low else f"{Decimal(path['price_usd']):,f} USD"
+                text += f"。按 {asset} 跌至 {price} 测算"
+            text += f"，挂单部分含估计买费的新增压力损失约 {loss:,.2f} USD"
+        lines.append(text)
+    return ''.join('。' + line for line in lines)
+
+
 def retained_text(plan):
     cash = plan.get('cash') or {}
     cent = Decimal('0.01')
@@ -1238,7 +1411,7 @@ def retained_text(plan):
         qualified = '已核最低' if not cash['complete'] else ''
         text = f"预留定投后{qualified}留存 {money(Decimal(plan['retained']))}"
     if 'verified_earn' not in cash:
-        return text
+        return text + _order_text(cash)
     if cash['eligible'] is not None:
         eligible = Decimal(cash['eligible'])
         earn = Decimal(cash['verified_earn'] or 0)
@@ -1252,7 +1425,7 @@ def retained_text(plan):
             text += f"。若待核理财可按时到账，补仓资金上限暂估 {money(limit)}"
         elif limit - Decimal(cash['base']) >= cent:
             text += f"。若待核理财可按时到账，补仓资金上限可再增 {money(limit - Decimal(cash['base']))}"
-    return text
+    return text + _order_text(cash)
 
 
 def _subset_stress_text(trial, unvalued=None):
@@ -1260,8 +1433,9 @@ def _subset_stress_text(trial, unvalued=None):
     if not stress:
         return ''
     combined = stress['first']['covered_change_usd']
+    covered = '本组可估存量和假设成交的挂单' if 'pending_change_usd' in stress else '本组可估存量'
     effect = ('存量与这笔合计的压力变动待核' if combined is None else
-              f"计入本组可估存量，压力变动约 {Decimal(combined):+.2f} 美元")
+              f"计入{covered}，压力变动约 {Decimal(combined):+.2f} 美元")
     if stress['existing_gaps']:
         effect += '，未含 ' + '、'.join(stress['existing_gaps']) + ' 存量'
         if unvalued:

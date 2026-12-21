@@ -102,6 +102,7 @@ def order(row, now, *, pending=False):
             left = num((qty - done) * price)
     tag = row.get('clientOrderId')
     return key, {'symbol': pair, 'side': side, 'type': symbol(row['type']), 'status': symbol(row['status']),
+                 **({'standalone': row['orderListId'] == -1} if pending and 'orderListId' in row else {}),
                  'quantity': num(qty), 'executed': num(done), 'amount': num(debit), 'price': num(price),
                  'time': timestamp(at), 'updated': timestamp(updated), 'open_quote': left,
                  'client_ref': fingerprint(tag.encode()) if isinstance(tag, str) and tag else None}
@@ -178,11 +179,17 @@ def merge_history(activity, body, name, item):
 
 def apply(state, body, origin):
     reads = body['queries']
-    old = state.get('main_api', {})
+    old = state.get('spot_open') or state.get('main_api', {})
     if old and millis(old['origin']['completed_at']) >= body['completed_ms']:
         if old['origin'] != origin and millis(old['origin']['completed_at']) == body['completed_ms']:
             raise Conflict('conflicting main account snapshot')
         return
+    if 'spot.account' not in reads:
+        # This reader certifies open orders only. Keep prior historical
+        # coverage independent, never join older balances to these orders.
+        state['spot_open'] = {'open': observation(body, reads['spot.open'], 'spot.open'), 'origin': origin}
+        return
+    state.pop('spot_open', None)
     current = {k: observation(body, reads[k], k) for k in SCOPES}
     current['wallets'] = observation(body, reads['trading_bots'], 'wallets')
     history = [merge_history(state.setdefault('spot_activity', {}), body, name, item)
@@ -190,20 +197,33 @@ def apply(state, body, origin):
     state['main_api'] = {**current, 'history': history, 'origin': origin}
 
 
+def scope_status(scope, *, proof=False):
+    result = {k: v for k, v in scope.items() if k != 'rows'}
+    if 'rows' in scope:
+        result['count'] = len(scope['rows'])
+        if proof:
+            result['observed_digest'] = fingerprint(encode(scope['rows']))
+    return result
+
+
 def summary(ledger, *, proof=False):
     api = ledger.get('main_api')
     if not api:
         return None
-    status = {}
-    for name in (*SCOPES, 'wallets'):
-        scope = api[name]
-        status[name] = {k: v for k, v in scope.items() if k != 'rows'}
-        if 'rows' in scope:
-            status[name]['count'] = len(scope['rows'])
-            if proof:
-                status[name]['observed_digest'] = fingerprint(encode(scope['rows']))
+    status = {name: scope_status(api[name], proof=proof) for name in (*SCOPES, 'wallets')}
     return {'source': SPOT_TOOL, 'completed_at': api['origin']['completed_at'],
             'scopes': status, 'history': api['history']}
+
+
+def current_orders(ledger, run_ref, opened, at):
+    """A narrower read is only usable within its own frozen account phase."""
+    entry = ledger.get('spot_open', {})
+    origin, scope = entry.get('origin', {}), entry.get('open', {})
+    if (origin.get('binding') != fingerprint(run_ref.encode()) or not scope.get('requested_at')
+            or not millis(opened) <= millis(scope['requested_at']) <= millis(scope['as_of'])
+            <= millis(origin['completed_at']) <= millis(at)):
+        return None
+    return {**scope, 'source': SPOT_TOOL}
 
 
 def spot_scope(ledger, run_ref, opened, at):

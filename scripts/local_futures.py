@@ -138,7 +138,7 @@ def query_profile(binary, fee_pairs=(), *, history_pairs=(), days=1):
         if not current and fingerprint(base) != binance_portfolio.BASE_PROFILE:
             raise Problem('INVALID_QUERY_PLAN')
         content = binance_portfolio.query_bytes(
-            base, fee_pairs, extension=SOURCE.with_name('account.json').read_bytes() if current else None,
+            base, fee_pairs, extension=SOURCE.with_name('account.json').read_bytes(), profile_v1=not current,
             history_pairs=history_pairs if current else (), days=days if current else 1)
     except (KeyError, TypeError, ValueError):
         raise Problem('INVALID_QUERY_PLAN') from None
@@ -252,8 +252,16 @@ def import_on_demand(command, digest, body):
     main = result.get('main_api')
     if not main or millis(main['completed_at']) != body['completed_ms'] or 'spot.account' not in body.get('queries', {}):
         main = None
+    opened = {}
+    if 'spot.open' in body.get('queries', {}) and 'spot.account' not in body['queries']:
+        from btc_node import binance_spot
+        scope = binance_spot.observation(body, body['queries']['spot.open'], 'spot.open')
+        if result.get('spot_open') != binance_spot.scope_status(scope, proof=True):
+            opened['spot_open'] = {'gap': 'ORDER_OBSERVATION_NOT_ADOPTED'}
+        else:
+            opened['spot_open'] = binance_spot.scope_status(scope)
     return {'status': 'IMPORTED', 'version': result['version'], 'short': observation, 'products': products,
-            'trading_bots': bots, 'main_api': main}
+            'trading_bots': bots, 'main_api': main, **opened}
 
 
 def candidate_coverage(body, tracked):
@@ -418,7 +426,8 @@ def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), hist
                 if receive(proc, 900 if action == '--authorize-reader' else 8) != {'status': 'AVAILABLE'}:
                     raise Problem('KEYCHAIN_UNAVAILABLE')
                 result = {'status': 'AVAILABLE', 'scope': 'FUTURES' if digest == binance_portfolio.FUTURES_READER
-                          else 'MAIN_ACCOUNT' if current else 'FUTURES_AND_BOTS',
+                          else 'MAIN_ACCOUNT' if current else 'FUTURES_BOTS_AND_SPOT_ORDERS' if standalone
+                          else 'FUTURES_AND_BOTS',
                           'reader': digest, 'standalone': standalone,
                           'profile_sha256': query_profile(binary) if standalone else None}
             else:

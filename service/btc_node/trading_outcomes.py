@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import binance_prices, trading_decisions as dec, trading_delivery as delivery, trading_hedge, trading_portfolio
 from .codec import Conflict, encode, millis, stamp, utc
-from .entities import Entities
+from .entities import Entities, key as entity_key
 
 
 def timestamp(ms):
@@ -83,6 +83,29 @@ def _eligible(record, shown, kind):
     return shown
 
 
+def _replacements(db, targets, known):
+    """Resolve the next registered decision, never today's latest plan or a later review."""
+    keys = sorted({(entity_key(t['kind'], t['object_id']), t['version'] + 1) for t in targets})
+    result = {}
+    for offset in range(0, len(keys), 100):
+        batch = keys[offset:offset + 100]
+        rows = db.rows('SELECT entity_key,version,known_ms,recorded_ms FROM entity_versions '
+                       'WHERE (entity_key,version) IN (' + ','.join(['(%s,%s)'] * len(batch))
+                       + ') AND known_ms<=%s AND recorded_ms<=%s',
+                       (*[v for pair in batch for v in pair], known, known))
+        for row in rows:
+            result[row['entity_key'], row['version'] - 1] = max(row['known_ms'], row['recorded_ms'])
+    return result
+
+
+def _replaced_at(times, target, report):
+    replaced = times.get((entity_key(target['kind'], target['object_id']), target['version']))
+    proof = _delayed_readback(report).get('full_readback_at', report['receipt']['assistant']['completed_at'])
+    # Ceil only when choosing eligible market trades. A replacement after
+    # the original proof must not erase a valid delivered comparison.
+    return timestamp(replaced) if replaced is not None and replaced <= millis(proof) else None
+
+
 def evaluation_start(objects, record, data, known):
     clock = data.get('clock')
     earliest = max(record['known_ms'], record['recorded_ms'])
@@ -102,6 +125,10 @@ def evaluation_start(objects, record, data, known):
                 raise Conflict('bind the actual displayed holding decision of this same portfolio')
         if shown < earliest:
             raise Conflict('delivery predates the decision')
+        target = (data.get('portfolio') if data.get('kind') == 'SPOT'
+                  and record['object_id'] != trading_portfolio.OBJECT_ID else record)
+        if _replaced_at(_replacements(objects.db, [target], known), target, report['payload']):
+            raise Conflict('decision replaced before confirmed display, no actionable delivered comparison')
         earliest = shown
         ref.update(report_id=name, completed_at=report['payload']['receipt']['assistant']['completed_at'],
                    **_delayed_readback(report['payload']))
@@ -640,6 +667,8 @@ def _hedge_observations(item, view, report):
 
 
 def _status(item, view, known):
+    if item.get('replaced_before_readback_at'):
+        return 'NO_ACTIONABLE_WINDOW'
     if not item['condition_id'] or not item['due_ms']:
         return 'NO_FIXED_WINDOW'
     if item['eligible_ms'] >= item.get('entry_until_ms', item['due_ms']):
@@ -956,9 +985,13 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                     group = topup.get('groups', {}).get(question.get('basket'), {})
                     identities[_key(item)] = (_opportunity(record, question), group.get('tranche_id'))
     results = _observations(db, sorted({item['target']['digest'] for item in items}), known)
+    replacements = _replacements(db, (i['target'] for i in items), known)
+    reports = {name: report for _, name, report in receipts}
     counts = defaultdict(Counter)
     occupied = {}
     for item in items:
+        if replaced := _replaced_at(replacements, item['target'], reports[item['report_id']]):
+            item['replaced_before_readback_at'] = replaced
         item['status'] = _status(item, results.get(_key(item)), known)
         totals = counts[item['kind']]
         totals[item['status']] += 1
@@ -981,7 +1014,6 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
     if grouped:
         return {**base, 'version_counts': version_counts, 'version_total': len(items),
                 'group_total': sum(n['identified'] + n['unidentified'] for n in summary.values()), 'groups': groups}
-    reports = {name: report for _, name, report in receipts}
     for item in items[:limit]:
         if item['kind'] == 'HEDGE' and 'observed' in item:
             _hedge_observations(item, results[_key(item)], reports[item['report_id']])
