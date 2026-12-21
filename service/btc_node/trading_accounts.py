@@ -426,7 +426,8 @@ def spot_totals_refresh(db, run, material, web, bots):
                           'changed_as_of': sources[unit]['earn_as_of']}
     return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY', 'gaps': gaps,
             'funding_next': 'CHECK_REDEMPTION_LIMIT' if verify else 'CHECK_TRANSFER' if any(
-                s.get('gap') == 'PENDING_CREDIT' or s.get('spot_recheck') for s in sources.values()) else (
+                s.get('gap') == 'PENDING_CREDIT' or s.get('spot_recheck') or s.get('funding_recheck')
+                for s in sources.values()) else (
                     'RECONCILE_EARN_SHARES' if differences else 'USE_VERIFIED_COMPONENTS'),
             'main_spot': spot['status'], 'as_of': spot['as_of'], 'cash_sources': sources,
             'verify_flexible': verify, 'reconcile_flexible': differences}
@@ -777,7 +778,7 @@ def marginal_cash_yield(funds, amount):
     return {**best, 'routes': routes}
 
 
-def _cash_wallet_split(web, unit, native, opened, at):
+def _cash_wallet_split(web, unit, native, opened, at, shares):
     """Corroborate simultaneous spot and Earn slices. Never add another wallet total."""
     free = Decimal(native.get('free', '0'))
     locked = sum((Decimal(native.get(k) or 0) for k in SPOT_FIELDS if k != 'free'), Decimal(0))
@@ -811,7 +812,7 @@ def _cash_wallet_split(web, unit, native, opened, at):
         cuts.append((row['as_of'], 'EARN_WALLET', cap, bound))
     restricted = backing = None
     for seen, source, cap, bound in sorted(cuts, key=lambda c: millis(c[0])):
-        if millis(seen) < millis(at) and cap != free:
+        if millis(seen) < millis(at) and (cap != free or (bound is not None and (shares or 0) > bound)):
             continue
         if cap < free:
             restricted = {'source': source, 'as_of': seen, 'original_free': native['free']}
@@ -821,6 +822,67 @@ def _cash_wallet_split(web, unit, native, opened, at):
     if any(Decimal(native.get(k) or 0) for k in ('freeze', 'withdrawing', 'ipoable')):
         backing = None
     return free, restricted, backing
+
+
+def _funding_statement(web, unit, opened):
+    """A partial list cannot show which wallet now holds a transferred amount."""
+    row = web.get('overview', {}).get('assets', {}).get(unit, {})
+    parts = row.get('wallets', {})
+    at = row.get('as_of')
+    names = parts.keys() & {'资金账户', 'Funding'}
+    if (not opened or not at or millis(at) < millis(opened) or not row.get('wallets_complete')
+            or len(names) != 1 or row.get('quantity') is None
+            or any(p.get('as_of') != at or p.get('quantity') is None for p in parts.values())):
+        return None
+    funding = parts[names.pop()]
+    return (row, funding) if Decimal(funding['quantity']) else None
+
+
+def _funding_cash(statement, wallets, unit, opened, spot, shares, redeemable, planning):
+    """Only add an independently transferable Funding slice. Reconcile both directions of a move."""
+    if not statement:
+        return {}, redeemable, planning, None
+    row, funding = statement
+    at, parts = row['as_of'], row['wallets']
+    transferable = min(Decimal(funding['quantity']), Decimal(funding.get('transferable', '0')),
+                       Decimal(funding.get('available', funding['quantity'])))
+    # Use the simultaneous wallet amounts, not the remaining redemption quota.
+    # A later credit can move into locked spot or LD as well as free spot.
+    old_spot = parts.get('现货账户', parts.get('Spot', {}))
+    old_earn = parts.get('理财账户', parts.get('Earn', {}))
+    earn = Decimal(old_earn.get('quantity', '0'))
+    total = sum(Decimal(p['quantity']) for p in parts.values())
+    room = max(Decimal(0), earn + transferable - max(Decimal(0), total - Decimal(row['quantity'])))
+    movable = min(transferable, room)
+    checked_at = at
+    if spot.get('status') == 'CURRENT' and spot.get('view') and millis(spot['as_of']) > millis(at):
+        native = spot['view']['balances'].get(unit, {})
+        observed = sum(Decimal(native.get(k) or 0) for k in SPOT_FIELDS)
+        credited = max(Decimal(0), observed - Decimal(old_spot.get('quantity', '0')))
+        ld = shares or Decimal(0)
+        movable = max(Decimal(0), movable - credited - max(Decimal(0), ld - earn))
+        checked_at = spot['as_of']
+        # Later spot and LD on one receipt are disjoint even when an external credit
+        # makes their total larger than the older wallet observation.
+        room = max(ld + movable, room - credited)
+    remainder = min(max(earn, shares or 0), room - movable)
+    signed = wallets.get('rows', {}).get('Funding', {})
+    if (wallets.get('requested_at') and wallets.get('as_of') and not wallets.get('gap')
+            and millis(opened) <= millis(wallets['requested_at']) <= millis(wallets['as_of'])
+            and 'assets' in signed):
+        signed_free = signed['assets'].get(unit, {}).get('free', '0') if signed.get('active') else '0'
+        if Decimal(signed_free) < movable:
+            movable = Decimal(signed_free)
+            checked_at = max(checked_at, wallets['as_of'], key=millis)
+    checked = min(redeemable, remainder) if redeemable is not None else None
+    projection = min(planning, remainder) if planning is not None else None
+    transfers = ({'资金账户': {'quantity': number(movable), 'as_of': at}}
+                 if 'transferable' in funding else {})
+    excluded = transferable - movable + (planning or 0) - (projection or 0)
+    conflict = None
+    if excluded >= Decimal('0.01') or checked != redeemable or movable < transferable:
+        conflict = {'as_of': checked_at, 'excluded': number(excluded)}
+    return transfers, checked, projection, conflict
 
 
 def cash_observation(payload):
@@ -838,11 +900,11 @@ def cash_observation(payload):
     for unit in STABLECOINS:
         native = balances.get(unit, {})
         free = Decimal(native.get('free', '0')) if current else None
-        wallet_change = wallet = None
-        if current and opened and millis(spot['as_of']) >= millis(opened):
-            free, wallet_change, wallet = _cash_wallet_split(web, unit, native, opened, spot['as_of'])
         certificate = balances.get('LD' + unit)
         shares = Decimal(certificate['free']) if certificate else None
+        wallet_change = wallet = None
+        if current and opened and millis(spot['as_of']) >= millis(opened):
+            free, wallet_change, wallet = _cash_wallet_split(web, unit, native, opened, spot['as_of'], shares)
         plans = [r for r in flexible.get('rows', {}).values() if r['asset'] == unit]
         fresh = bool(opened and 'rows' in flexible and millis(flexible['requested_at']) >= millis(opened))
         product = sum((Decimal(r['planning_limit']) for r in plans), Decimal(0)) if fresh else None
@@ -855,15 +917,26 @@ def cash_observation(payload):
         # prior 24 hours of debits. A product subscription quota is not a redemption limit.
         checked = bool(opened and 'rows' in redemptions and millis(redemptions['requested_at']) >= millis(opened))
         records = {key: r for key, r in redemptions.get('rows', {}).items() if r['asset'] == unit} if checked else {}
+        funding = _funding_statement(web, unit, opened)
         same_day = bool(fresh and checked and detail and current and utc(detail['as_of']).date() == utc(spot['as_of']).date()
                         and millis(spot['as_of']) - millis(detail['as_of']) < 86400000
                         and shares is not None and all(r.get('collateral') is not None for r in plans))
         used = sum((Decimal(r['amount']) for r in records.values() if r['status'] != 'FAILED'), Decimal(0))
         # A transfer can appear in both the redemption log and the dated
         # statement. Withhold its principal, not the entire currency balance.
+        # For a paid redemption to Funding the spot read may predate the payment.
+        # Only a subsequent position, quota and simultaneous wallet split establish
+        # a new balance. The debit still consumes quota, but not the principal twice.
+        paid_seen = redemptions.get('as_of') if checked else None
+        funding_refreshed = bool(funding and paid_seen and fresh and same_check
+                                 and 'transferable' in funding[1]
+                                 and all(r.get('collateral') is not None for r in plans)
+                                 and millis(paid_seen) <= min(millis(flexible['requested_at']),
+                                                             millis(detail['as_of']), millis(funding[0]['as_of'])))
         in_flight = {key: Decimal(r['amount']) for key, r in records.items()
                      if r['status'] == 'CREATED' or (r['status'] == 'PAID' and current
-                         and millis(r['time']) >= millis(spot['requested_at']))}
+                         and millis(r['time']) >= millis(spot['requested_at'])
+                         and not (r.get('destination') == 'FUNDING' and funding_refreshed))}
         reference = spot.get('as_of') or opened
         exclude_future = []
         for key, event in web.get('cash_events', {}).items():
@@ -942,17 +1015,13 @@ def cash_observation(payload):
                      else spot.get('as_of') if certificate else None)
         # Funding wallet is separate from both spot and margin. A wallet total,
         # free collateral or a bot's balance is never proof of transferability.
-        transfers = {}
-        overview = web.get('overview', {}).get('assets', {}).get(unit, {})
-        for name, part in overview.get('wallets', {}).items():
-            if (name not in ('资金账户', 'Funding') or 'transferable' not in part or not opened
-                    or not overview.get('wallets_complete') or millis(part['as_of']) < millis(opened)):
-                continue
-            funding = api.get('wallets', {}).get('rows', {}).get('Funding', {}).get('assets')
-            verified_transfer = Decimal(part['transferable'])
-            if funding is not None:
-                verified_transfer = min(verified_transfer, Decimal(funding.get(unit, {}).get('free', '0')))
-            transfers['资金账户'] = {'quantity': number(verified_transfer), 'as_of': part['as_of']}
+        transfers, redeemable, planning, funding_change = _funding_cash(
+            funding, api.get('wallets', {}), unit, opened, spot, shares, redeemable, planning)
+        if redeemable is not None:
+            difference = planning - redeemable
+            unpaired = min(unpaired, difference)
+            if funding_change and not difference:
+                check_wallet = False
         movable = sum((Decimal(r['quantity']) for r in transfers.values()), Decimal(0))
         known = current or redeemable is not None or bool(transfers)
         usable = (free or Decimal(0)) + movable + (redeemable or Decimal(0))
@@ -961,6 +1030,8 @@ def cash_observation(payload):
             dates.append(backing['as_of'])
         if wallet_change:
             dates.append(wallet_change['as_of'])
+        if funding_change:
+            dates.append(funding_change['as_of'])
         times.extend(dates)
         out[unit] = {
             'spot_free': number(free) if current else None, 'spot_as_of': spot.get('as_of') if current else None,
@@ -979,11 +1050,13 @@ def cash_observation(payload):
             **({'ld_free': number(shares)} if shares is not None and (difference or backing) else {}),
             **({'earn_backing': backing} if backing else {}),
             **({'spot_recheck': wallet_change} if wallet_change else {}),
+            **({'funding_recheck': funding_change} if funding_change else {}),
             **({'unpaired_earn': number(unpaired)} if unpaired else {}),
             **({'check_earn_wallet': True} if check_wallet else {}),
             **({'gap': 'PENDING_CREDIT'} if overlap or exclude_future else
                {'gap': 'RECONCILE_EARN_SHARES'} if difference else
-               {'gap': 'VERIFY_REDEMPTION_AND_CREDIT_TIME'} if not verified and ceiling else {})}
+               {'gap': 'VERIFY_REDEMPTION_AND_CREDIT_TIME'} if not verified and planning else
+               {'gap': 'CHECK_TRANSFER'} if funding_change else {})}
     return out, max(times, key=millis) if times else None
 
 

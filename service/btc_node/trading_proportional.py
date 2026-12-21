@@ -163,7 +163,7 @@ def capital(funds, prior, at, additions=None, *, selected=None):
         # Part of eligible, never a second credit. Keep old decisions reproducible.
         earn = [Decimal(s['redeemable']) for s in funds['cash_sources'].values() if s.get('redeemable') is not None]
         result['verified_earn'] = amount_text(sum(earn) if earn else None)
-        for key in ('spot_recheck', 'unpaired_earn'):
+        for key in ('spot_recheck', 'unpaired_earn', 'funding_recheck'):
             affected = [u for u, s in funds['cash_sources'].items() if s.get(key)]
             if affected:
                 result[key] = sorted(affected)
@@ -1449,6 +1449,8 @@ def retained_text(plan):
         text = f"已核可用 {money(eligible)}{source}，" + text
     if cash.get('spot_recheck'):
         text += f"。{'、'.join(cash['spot_recheck'])} 同轮现货可用额下降，已按较低值计算，释放未用预留前还须核对资金去向"
+    if cash.get('funding_recheck'):
+        text += f"。{'、'.join(cash['funding_recheck'])} 资金账户与其他钱包的读数有重叠风险，已剔除差额，核清后再释放相关预留"
     if cash.get('conditional_base') is not None:
         limit = Decimal(cash['conditional_base'])
         condition = '待核理财与现货无重叠且可按时到账' if cash.get('unpaired_earn') else '待核理财可按时到账'

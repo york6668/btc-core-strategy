@@ -18,6 +18,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
 同轮现货先读、理财后读时，先核两笔金额能否同时成立。`spot_recheck` 保留较早的现货可用额和复核时间，已按较低可用额计算，核清变动再释放未用预留。`unpaired_earn` 是可能与现货重叠的部分，已包含在 `planning_extra`，只作条件测算。其余已核现货、可按期到账的理财与可转资金照计。仅当差额影响取舍才说明两档余力及核实条件，不为尾差重复查网页。
 
+资金账户按同币种完整分项中明确可转的金额计入。`funding_recheck` 表示划转前后的读数不能同时相加，已从可用和条件额度中剔除重叠部分。先核同轮现货、理财和资金账户，再释放相关未用预留。赎回到资金账户时，核 `PAID` 后的理财净额、可赎额度和钱包分项。已扣的本金不能再从剩余可赎额里扣一次，当日已用额度仍照计。
+
 公开判断冻结后，`trading.personal_ready` 先核对主账户现货和 LD 理财分项。部分产品没有包含在 LD 余额中。按 `spot_totals_refresh` 判断哪些旧总量已被新的分项变化推翻。账本保留总量观察时间和变动时间。每次绑定沿用同轮原件，不因补核重复请求现货。
 
 1. 仅在 `CHECK_MAIN_WEB` 时补总览。按下文 `binanceWebAccess(dashboard)` 核已登录主账户。用 `binanceOverview(wallet)` 读取[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)全部资产及钱包明细，确认小额资产未隐藏。若本轮也需机器人钱包核对，复用同一份总览。经原 `btc-core web-sync` 与 `binanceSave(receiver, dashboard, access.identity, {overview})` 送入 Docker。重读上述入口，以各资产实际观察时间核对 `gaps`。

@@ -16,6 +16,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
 同轮现货先读、理财后读时，先核两笔金额能否同时成立。`spot_recheck` 保留较早的现货可用额和复核时间，已按较低可用额计算，核清变动再释放未用预留。`unpaired_earn` 是可能与现货重叠的部分，已包含在 `planning_extra`，只作条件测算。其余已核现货、可按期到账的理财与可转资金照计。仅当差额影响取舍才说明两档余力及核实条件，不为尾差重复查网页。
 
+资金账户按同币种完整分项中明确可转的金额计入。`funding_recheck` 表示划转前后的读数不能同时相加，已从可用和条件额度中剔除重叠部分。先核同轮现货、理财和资金账户，再释放相关未用预留。赎回到资金账户时，核 `PAID` 后的理财净额、可赎额度和钱包分项。已扣的本金不能再从剩余可赎额里扣一次，当日已用额度仍照计。
+
 若 `spot_totals_refresh.next=CHECK_MAIN_WEB`，在首次 `trading.personal` 前按[底层持仓合计](../skill/btc-core-strategy/references/binance-web.md#底层持仓合计)补查主账户完整总览。与机器人需要的总览合并一次。赎回预览同步后也要检查新返回的 `next`。同步总览并重读 `trading.personal_ready` 后，才调用会绑定快照的个人入口。看到“个人快照尚未绑定”时，保留现货预览，先完成上述核对。补查失败按实际情况用 `trading.personal` 带 `overview_check` 继续本轮，不等用户登录或反复查网页。用已核分项说明最低敞口和待核范围，别把上次总量当现量或把理财再加一次。
 
 按 `trading_bots_refresh.observations` 的来源、数量和时点逐项采用。只有 `MACOS_KEYCHAIN` 算本机直查。`web_fallback` 列明网页补查及原因。首次 `trading.personal` 前按[机器人钱包核对](../skill/btc-core-strategy/references/binance-web.md#机器人钱包核对)处理 `CHECK_MAIN_WEB` 的余额缺项。余额 `READY` 也要看 `trade_checks`。将 `CHECK_BOT_HISTORY` 的区间合并补查全部机器人成交，`CHECK_MOVEMENTS` 核资金流水，入库后重读上述入口。未核清时保留已核余额、上次实核和具体缺口，不把未知当零，不推定成本或利润。机器人资金不进可用现金池，钱包分项和账户总量只计一次。`PINNED` 沿已绑定版本，晚到资料留给下轮。

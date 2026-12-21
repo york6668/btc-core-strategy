@@ -181,8 +181,10 @@ def account_statement_text(statement, pool):
                 parts = [f"现货可用 {money(source['spot_free'])}"] if source.get('spot_free') is not None else []
                 if source.get('spot_recheck'):
                     parts.append(f"同轮较早读到现货可用 {money(source['spot_recheck']['original_free'])}，已取较低值，待核资金变动")
+                if source.get('funding_recheck'):
+                    parts.append("资金账户与其他钱包可能重叠，已从可用额和条件试算中排除未核清部分")
                 if source.get('redeemable') is not None:
-                    label = '活期可赎中计入' if source.get('unpaired_earn') else '活期可赎'
+                    label = '活期可赎中计入' if source.get('unpaired_earn') or source.get('funding_recheck') else '活期可赎'
                     parts.append(f"{label} {money(source['redeemable'])}，按当日到账计，支付前核到账与报价")
                 if source.get('earn_overlap_held'):
                     parts.append(f"活期中可能与在途或到期款重合的 {money(source['earn_overlap_held'])} 已留出")
