@@ -60,6 +60,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
    公开研究完成入账后，冻结前重读 `trading.public` 的 review.valuation_research_to_compare。用 evidence 的 object_id、version、digest 读 `trading.research_result`。对照同一标的原条件、持有与减持价值，说明采信与保留意见。市场 evidence 和本轮涉及该标的的各项估值 evidence 都引用确切 RESEARCH 实体。沿用原市场时在 evidence 引用，给出判断仍成立的理由。若改变判断，随新结果在 condition_reviews 复评原条件。不得把原股的研究结论直接用于代币。未完成的研究照常保留，不阻塞其他有据判断。
 3. 冻结前先查 trading.public 的 review、review_targets 和原条件。涉及本轮新市场判断的公开条件复评随 trading.market 的新 result 一起给 condition_reviews 数组。每项按 trading.review 给 target、condition_id、outcome、explanation、evidence 和适用的 impact、judgement_change、next_review_at。服务先按原证据登记复评，再在同一事务冻结新判断，返回复评引用。已逐项登记的无需重交。沿用旧判断前单独完成应有的复评，原判断已需修改就采纳新 result。上一轮冻结后才出现的改判，先沿原条件和原版本重新裁决，继承同一测试或用 predecessor 准确承接。冻结后才进入个人复评和账户阶段。此后出现的新反证仍须登记，若令冻结失效，保留真实风险并在下一公开阶段重评，禁止用 KEEP 掩盖改判。
 
+   两轮重叠时，各自保留独立研判、原核仓窗口与账户版本。下一轮已采纳新市场后，旧轮不调 `trading.market` 切换版本，不按旧账户出新建议。原报告沿 `trading.record_delivery` 核收。本轮原决定的到期表现可按原窗口直接用 `trading.review` 登记 MEASURED；本轮已到期且仍待核的原条件，在成员尚未被替换且无需改判时，按事实登记最终结果。需要改判、延期、通知或已由新决定承接的事项留给新一轮，旧轮用 `trading.assess_feedback` 的 EVIDENCE_LIMITED 写明已核结果和待复评项。不得延用旧保护方向。
+
    冻结前把主情景中新陈述的事实与同期专项评估、交叉核验逐项对读。BTC 现货买盘和美国基金净申赎各有独立时钟。用 `assessments.BTC_ETF` 保留基金实际经济日、已报范围、方向、数额与缺项，核对近几期同口径原行。后一期未报不能用盘中回价替代。若同一来源支持和反证互相冲突，先回查原件、改判受影响理由及相关估值，再提交原市场判断。
 
    `trading.public.btc_usd_day_lows` 按本轮行情截止列出最近两个已闭合 UTC 日。Coinbase、Kraken 各用本场 24 根完整小时，缺项查该场原件。跨日先核各场日低、日收和方向，再逐项对照 `BTC_DAY`、`BTC_NEXT_WINDOW`、估值的持有依据及 `findings.risks`。历史支撑可以继续使用，写明原日期和作用。当前日低、滚动 24 小时低点及永续复测位分别标明。遇到 `btc_usd_lows_to_reassess`，回到所指原判断，核对定投风险、补仓和保护各自是否改判。预览时连同保留的旧段逐项复核，导语纠正过的错误不能留在正文。保留历史预测及原期限。

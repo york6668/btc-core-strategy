@@ -330,11 +330,24 @@ def _review_before_market(db, run, current, rows):
     return accepted
 
 
+def _assessment_binding(snapshot):
+    bound = snapshot.get('market_binding')
+    review = snapshot.get('market_review') or {}
+    if bound and (review.get('public_market') != bound or not review.get('assessed_at')):
+        raise Conflict('the independent market assessment is incomplete. Preserve original receipts and defer '
+                       'new personal work to the next independent run')
+    return bound
+
+
 def market_ready(db, run, *, evidence, market=None, expected_version=None, result=None, reason=None, notification=None,
                  public_copy=None, thesis_reviews=None, forecast_comparisons=None, condition_reviews=None):
     from . import trading_decisions as decisions
     snapshot = material(db, run)
-    independent = not snapshot.get('market_binding')
+    original_binding = _assessment_binding(snapshot)
+    independent = not original_binding
+    if original_binding and market != original_binding:
+        raise Conflict('this run cannot switch its frozen market. Use trading.review for its own expired conditions '
+                       'or measurements and trading.record_delivery for receipts. Leave new decisions to the next run')
     refs = public_evidence(db, evidence)
     if not deep_gate.check_scope(db, scope='btc/market')['allowed']:
         raise Conflict('known market defect limits new market conclusions')
@@ -415,18 +428,15 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         if decisions.decision_state(db, record, at=run['known_at'])['status'] != 'CURRENT':
             raise Conflict('market judgment has expired; review the original conditions')
     bound = reference(record)
-    review = {'reason': reason, 'evidence': refs}
     if independent:
+        review = {'reason': reason, 'evidence': refs}
         if comparisons:
             trading_forecasts.save_decisions(db, run, bound, comparisons)
             review['event_comparisons'] = comparisons
         review.update(public_market=bound, assessed_at=run['known_at'], mode='ADOPT' if result is not None else 'REUSE')
         trading_theses.hourly(db, original, trading_theses.bindings(record), checks, refs, run,
                               opened_at=snapshot['public_known_at'])
-    elif snapshot.get('market_review', {}).get('public_market') == bound:
-        # A later portfolio-side copy request cannot replace the independent assessment for its public author.
-        review = snapshot['market_review']
-    db.metadata(material_key(run['ref']), {**snapshot, 'market_binding': bound, 'market_review': review}, write=True)
+        db.metadata(material_key(run['ref']), {**snapshot, 'market_binding': bound, 'market_review': review}, write=True)
     copy_id = None
     if public_copy is not None:
         copy_id = trading_public_report.freeze(db, run, destination(db), record, public_copy, independent=independent)
@@ -441,8 +451,11 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
 
 def frozen_market(db, run):
     from . import trading_decisions as decisions
-    bound = material(db, run).get('market_binding')
+    bound = _assessment_binding(material(db, run))
     current = decisions.current_market(db, MARKET)
+    if bound and current and reference(current) != bound:
+        raise Conflict('a later run has replaced this frozen market. Do not rebind this account. Finish original '
+                       'receipts and due historical reviews only. Use EVIDENCE_LIMITED for outstanding work')
     if not current or reference(current) != bound:
         raise Conflict('establish the independent current market result before personal work')
     status = decisions.decision_state(db, current, at=run['known_at'])['status']
@@ -1334,6 +1347,33 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
     return entities.get('RESEARCH', issue)
 
 
+def _finishing_review(db, run, snapshot, record, condition_id, outcome, notification, updates):
+    """An overlapping run may settle its original window without taking over the successor's decisions."""
+    bound = _assessment_binding(snapshot)
+    plan = record['payload']
+    account = snapshot.get('account_snapshot')
+    if (not bound or not account or record['source_ref'] != run['ref'] or plan.get('market') != bound
+            or (plan.get('account_basis') or {}).get('snapshot') != account or notification is not None
+            or updates.get('impact', 'KEEP') != 'KEEP' or updates.get('also_due') is not None
+            or updates.get('next_review_at') is not None or outcome in ('UNKNOWN', 'PARTIAL')):
+        return False
+    current = trading_decisions.current_market(db, MARKET)
+    if not current or current['version'] <= bound['version']:
+        return False
+    if outcome == 'MEASURED':
+        # record_review verifies the original benchmark, receipt, evidence and measurement clock.
+        return True
+    end = plan['result'].get('valid_until')
+    if not end or millis(end) > millis(run['known_at']):
+        return False
+    latest = Entities(db).get(record['kind'], record['object_id'])
+    if not latest or reference(latest) != reference(record):
+        return False
+    detail = trading_decisions.condition_detail(db, target=reference(record), condition_id=condition_id,
+                                                scope='PERSONAL', at=run['known_at'])
+    return detail['condition']['due']
+
+
 def review(db, run, *, target, condition_id, outcome, explanation, evidence, notification=None, **updates):
     from . import trading_decisions as decisions
     if notification is not None and (outcome == 'MEASURED' or updates.get('also_due') is not None):
@@ -1341,7 +1381,8 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
     snapshot = material(db, run)
     record = decisions.review_target(Entities(db), target, outcome, updates.get('benchmark_comparison'))
     if record['scope'] == 'PERSONAL':
-        frozen_market(db, run)
+        if not _finishing_review(db, run, snapshot, record, condition_id, outcome, notification, updates):
+            frozen_market(db, run)
         if outcome != 'MEASURED' and not decisions.assessment_gap(record['payload']):
             decisions.require_economic_reason(explanation, measured=bool(record['payload'].get('account_basis')))
     if notification is not None:
@@ -2271,7 +2312,8 @@ def feedback(db, run, release, action, params):
             if set(params) != {'public_writing_inputs'}:
                 raise ValueError('request public author inputs separately')
             snapshot = material(db, run)
-            market = trading_decisions.current_market(db, MARKET)
+            market = (frozen_market(db, run) if snapshot.get('market_binding')
+                      else trading_decisions.current_market(db, MARKET))
             base = delivery.report_base(db, target)
             return trading_public_report.context(db, target, market, base, run=run, snapshot=snapshot) if market else {
                 'market': None, 'base_report_id': (base or {}).get('report_id'), 'copy_ready': False}
