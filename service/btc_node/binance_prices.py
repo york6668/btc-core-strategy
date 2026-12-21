@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from .codec import utc, stamp
+from .codec import millis, utc, stamp
 
 SPOT = 'https://api.binance.com/api/v3/'
 BTC_PERPETUAL_BOOK = 'https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=BTCUSDT'
@@ -218,23 +218,60 @@ def spot_book(pair, limit=20):
     return data, {**receipt, 'exchange_info': {'content': info, **info_receipt}}
 
 
+def _equity_session(asset):
+    """Only a timeout permits using the listed instrument's clock. Neither clock supplies execution prices."""
+    zone = ZoneInfo('America/New_York')
+    primary = 'https://api.nasdaq.com/api/market-info'
+    try:
+        clock, evidence = get(primary, timeout=2)
+    except (TimeoutError, URLError) as exc:
+        if hasattr(exc, 'code') or not isinstance(getattr(exc, 'reason', exc), TimeoutError):
+            raise
+        try:
+            clock, evidence = get('https://query1.finance.yahoo.com/v8/finance/chart/' + asset + '?range=1d&interval=1m')
+            chart = json.loads(clock)['chart']
+            row, = chart['result']
+            meta = row['meta']
+            period = meta['currentTradingPeriod']['regular']
+            trade = meta['regularMarketTime']
+            times, prices = row['timestamp'], row['indicators']['quote'][0]['close']
+            start, end = period['start'], period['end']
+            known = utc(evidence['received_at']).astimezone(zone)
+            if (chart.get('error') or meta['symbol'] != asset or meta['currency'] != 'USD'
+                    or meta['instrumentType'] not in ('EQUITY', 'ETF') or meta['exchangeTimezoneName'] != zone.key
+                    or meta['dataGranularity'] != '1m' or meta['range'] != '1d'
+                    or not all(type(t) is int for t in (start, end, trade, times[-1]))
+                    or not start <= trade <= known.timestamp() < end or known.timestamp() - trade > 60
+                    or len(times) != len(prices) or not start <= times[-1] <= trade or times[-1] // 60 != trade // 60
+                    or type(prices[-1]) not in (float, int) or not 0 < prices[-1] < float('inf')):
+                raise ValueError('missing current regular trade')
+            opens, closes = (datetime.fromtimestamp(t, zone) for t in (start, end))
+        except ERRORS as gap:
+            raise ValueError('Nasdaq timed out and no current regular-session trade was verified for ' + asset) from gap
+        source = {'primary': primary, 'primary_gap': 'NASDAQ_TIMEOUT', 'trade_at': timestamp(trade)}
+    else:
+        data = json.loads(clock)['data']
+        if data['mrktStatus'].casefold() not in ('open', 'u.s. trading session'):
+            raise ValueError('US regular market is closed; keep its last price for valuation only')
+        opens, closes = (datetime.strptime(data[key], '%b %d, %Y %I:%M %p ET').replace(tzinfo=zone)
+                         for key in ('marketOpeningTime', 'marketClosingTime'))
+        source = {}
+    now = utc().astimezone(zone)
+    if (now.weekday() >= 5 or not opens.date() == now.date() == closes.date()
+            or not opens <= utc(evidence['received_at']) <= now < closes
+            or opens < now.replace(hour=9, minute=30, second=0, microsecond=0)
+            or closes > now.replace(hour=16, minute=0, second=0, microsecond=0)):
+        raise ValueError('US regular market is closed; keep its last price for valuation only')
+    return {'open': stamp(opens), 'close': stamp(closes), 'source': evidence['url'],
+            'known_at': evidence['received_at'], 'original': clock, **source}
+
+
 def equity_book(asset):
-    from zoneinfo import ZoneInfo
     from websocket import create_connection, WebSocketException
 
     if not re.fullmatch('[A-Z][A-Z0-9.-]{0,15}', asset):
         raise ValueError('invalid listed security')
-    clock, evidence = get('https://api.nasdaq.com/api/market-info')
-    data = json.loads(clock)['data']
-
-    def session(key):
-        t = datetime.strptime(data[key], '%b %d, %Y %I:%M %p ET')
-        return stamp(t.replace(tzinfo=ZoneInfo('America/New_York')))
-
-    opens, closes = session('marketOpeningTime'), session('marketClosingTime')
-    regular = data['mrktStatus'].casefold() in ('open', 'u.s. trading session')
-    if not regular or not utc(opens) <= utc() < utc(closes):
-        raise ValueError('US regular market is closed; keep its last price for valuation only')
+    session = _equity_session(asset)
     route = 'nbstream.binance.com/equity/stream?streams=' + asset + '@quote'
     start = stamp()
     try:
@@ -243,24 +280,32 @@ def equity_book(asset):
             raw = ws.recv()
         finally:
             ws.close()
-    except WebSocketException as exc:
+    except (WebSocketException, TimeoutError) as exc:
         raise ValueError('native equity order book unavailable') from exc
     received = stamp()
     frame = json.loads(raw)
-    if frame.get('stream') != asset + '@quote' or frame.get('data', {}).get('s') != asset:
-        raise ValueError('wait for this security’s native BBO')
+    quote = frame.get('data') if isinstance(frame, dict) else None
+
+    def positive(value):
+        try:
+            amount = Decimal(str(value))
+            return amount.is_finite() and amount > 0
+        except ArithmeticError:
+            return False
+
+    if (not isinstance(quote, dict) or frame.get('stream') != asset + '@quote'
+            or quote.get('s') != asset or quote.get('e') != 'quote'
+            or quote.get('src') not in ('BBO', 'NBBO') or type(quote.get('T')) != int or type(quote.get('E')) != int
+            or not millis(session['open']) <= quote['T'] <= quote['E'] <= millis(received) < millis(session['close'])
+            or millis(received) - quote['T'] > 60_000
+            or not positive(quote.get('ap')) or not positive(quote.get('as'))):
+        raise ValueError('wait for this security’s live regular-session native BBO and ask size')
     return raw, {
         'url': 'https://' + route,
         'transport': 'wss',
         'requested_at': start,
         'received_at': received,
-        'regular_session': {
-            'open': opens,
-            'close': closes,
-            'source': evidence['url'],
-            'known_at': evidence['received_at'],
-            'original': clock,
-        },
+        'regular_session': session,
     }
 
 

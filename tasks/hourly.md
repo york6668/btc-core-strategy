@@ -137,6 +137,8 @@ LD 可能只覆盖部分理财。`earn_backing` 记录用于交叉核定可赎�
 
    按本组结算币 USDC 或 USDT 直接买入币安现货时，预览和采纳均可在 `books[资产]` 传本轮冻结市场后对应交易对的 `trading.book_quote.source`。服务从原回执核对卖盘、时间和下单规则。换汇或使用其他报价时保留完整的原报价与费用依据。先看系统算出的最低可投额、相邻金额和限制，再决定是否补测其他档位。
 
+   美股与黄金组在美股常规盘逐项取 `trading.book_quote {symbol:"QQQ",currency:"USD"}`，替换为对应代码。`books[资产]` 传 `{asset,currency:"USD",source,quote,price,rules?}`，source、quote 用原回执，price 取原报文 data.ap，另核下单规则。时段以 Nasdaq 为先，仅在超时时用同一标的当日盘表和最新盘内成交交叉核实。报价与股数只读币安原始盘口。休市、缺报价或缺下单规则、换汇、费用依据时，对应项只作估值或条件比较。
+
    先让系统按 books、fees、原权重、最小名义金额与步长求 trade_band、最低可投档、相邻档和深度或资金边界，结合已有敞口和共跌风险另测有意义的 sizes。沿用固定比例、是否已亏损和是否反转都不能替代估值。报价与费用齐备时先不填 sizes 看自动候选，再选 pct。verified base 只计已核资金。缺额可能改判时另试 funding_basis=CONDITIONAL，条件金额只用于复核，禁止用条件资金提交 BUY。只有一档可行就量化下一档受限原因。若缺可成交报价，按可核估值和实际费用假设比较留现、较小档及相邻档。优先按最低费用、费率变化、预算或损失余力取档，说明为何选这些金额。最低两档若同为参考价且估计总费用相同，核首档 research_only.mark_fee_boundary。它只说明这项固定费用假设下何处刚有正余量，同时比较相邻一分、压力和两批余力。不得把该边界当作可成交下限、显著折价或买入金额。
 
    每组预览顶层给 loss_capacity={lower_usd,upper_usd?,basis}，采纳时放 recovery 内。用现有仓位、已承诺风险、共同下跌、用款日期和能继续积累的余力解释可承受的合计压力损失及依据。按证据支持的下限采纳，区间上部仅作条件试算。风险金额不占现金。无法支持上限时保留条件金额或关键缺口，禁止为通过校验倒推阈值。BUY 的 recovery 还给 minimum_edge_pct、discount_basis，按整组净得数量、价差、汇率、买入费和退出费估算 net_after_exit，论证多少折价可补偿剩余风险。若有更大一档，给 scale_up_reason。若高于个别 ideal_price，给 basket_tradeoff，比较多付金额与暂留该腿后的风险，已计入的成本不重扣。硬限取正式政策和沿用的有效约束，VALUE、CONFIRMATION 都守。多组竞争用 topup_comparison.groups 按组给同一预览字段、pct、minimum_edge_pct、loss_capacity、可选 next_pct，再比较 joint_preview_only 的缩小、延后、仅一组和留存，按 retention_reason 采纳一套可行金额。
