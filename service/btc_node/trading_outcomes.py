@@ -508,6 +508,61 @@ def spot_condition(objects, record, condition_id):
     raise Conflict('use the exact portfolio holding and its original, independently dated valuation')
 
 
+def _subset_review(group, report):
+    """Keep the exact subset displayed at the time, separate from an order or a change of mandate."""
+    from .trading_proportional import scenario_text
+    recovery = group.get('recovery') or {}
+    study = group.get('research_only') or {}
+    pct = study.get('pct') or recovery.get('partial_comparison_pct')
+    if not pct:
+        return
+    case = next((c for c in group.get('cases', ()) if c['pct'] == pct), None)
+    if not case or study and study.get('comparison_budget') != case['amount']:
+        return
+    kind = 'discounted' if study else recovery.get('partial_comparison_kind', 'retain_unvalued')
+    trial = study.get('candidate') if study else case.get('research_only', {}).get(kind)
+    if not trial:
+        return
+    terms = report['document'].get('allocation_terms', {}).get('basket-topup', {})
+    clause = scenario_text(group)
+    body = delivery._restore_links(report['receipt']['assistant']['body'])
+    if not clause or clause not in terms.get('required_details', ()) or clause not in body:
+        return
+    fields = ('assets', 'status', 'principal_by_asset', 'amount', 'entry_fee', 'conversion_cost', 'cash_held',
+              'retained_before_exit', 'whole_entry_reserve', 'after_same_exit_fee', 'gross_before_costs')
+    result = {'kind': kind, 'pct': pct, 'comparison_budget': case['amount'], 'price_basis': case['price_basis'],
+              **{k: trial[k] for k in fields if k in trial}}
+    if study:
+        result['rule_review'] = study['rule_review']
+    if kind == 'positive_subset':
+        # The same comparison also mentions the cost of keeping all priced legs. Count the edition once.
+        result['all_valued'] = {k: v for k, v in case['research_only']['retain_unvalued'].items() if k in fields}
+    return result
+
+
+def _subset_outcome(item, view):
+    """Revalue only the original legs, holding cash on the same basis as the full comparison."""
+    study = item['subset_review']
+    if (study['pct'] != view.get('pct') or view.get('currency') != item['currency']
+            or study['comparison_budget'] != view.get('compared_amount')
+            or view.get('cash_pct') is None or not view.get('end_at') or millis(view['end_at']) != item['due_ms']):
+        return
+    rates = view.get('returns_pct') or {}
+    for trial in (study, study.get('all_valued')):
+        legs = (trial or {}).get('principal_by_asset')
+        if not legs or set(legs) != set(trial['assets']) or not legs.keys() <= rates.keys():
+            continue
+        gross = sum(Decimal(p) * dec._return_percent(rates[a]) / 100 for a, p in legs.items())
+        result = {'gross_before_costs': dec._amount_text(gross), 'price_basis': view['price_basis']}
+        if trial.get('after_same_exit_fee') and trial.get('amount') and trial.get('entry_fee') is not None:
+            # The retained part earns the same cash return either way. Never prorate whole-basket costs.
+            spent = Decimal(trial['amount'])
+            fees = spent - sum(map(Decimal, legs.values())) + Decimal(trial['entry_fee'])
+            result['minus_cash_same_exit_fee'] = dec._amount_text(
+                gross - fees - spent * dec._return_percent(view['cash_pct']) / 100)
+        trial['sensitivity'] = result
+
+
 def _questions(record):
     """Use the original preferred alternative, never select the best performer after the fact."""
     payload = record['payload']
@@ -673,6 +728,9 @@ def _status(item, view, known):
             'price', 'sale_cost', 'cash_pct', 'hold_per_unit', 'reduce_per_unit', 'reduce_minus_hold_per_unit',
             'selected_minus_alternative_per_unit', 'avoided_loss_per_unit', 'missed_gain_per_unit', 'cost_gap')
             if k in view})
+    if (item.get('subset_review') and view.get('condition_id') == item['condition_id']
+            and millis(view['start_at']) == item['eligible_ms']):
+        _subset_outcome(item, view)
     if view.get('sampling'):
         item['observed'].update(sampling=view['sampling'], cost_basis=view['cost_basis'],
                                 sample_times={a: {k: leg[k].get('at') or leg[k]['session_date'] for k in ('entry', 'exit')}
@@ -754,7 +812,7 @@ def _group_revisions(items, identities, limit):
                         'eligible_ms', 'due_ms', 'entry_until_ms', 'status', 'decision', 'amount',
                         'alternative', 'pct', 'position_status', 'branches', 'assessment', 'timing', 'overlaps',
                         'asset', 'held_quantity', 'reduction', 'currency', 'gap', 'method_version', 'stage',
-                        'condition_amount', 'research_budget',
+                        'condition_amount', 'research_budget', 'subset_review',
                         'cover_timing', 'native_completed_at', 'last_unconfirmed_at', 'full_readback_at') if k in item}
             if tranche:
                 revision['tranche_id'] = tranche
@@ -815,6 +873,8 @@ def _coverage(items, identities, results, known):
         for field in ('condition_amount', 'research_budget'):
             if item.get(field) is not None:
                 summary['separate_reviews'][field] += 1
+        if item.get('subset_review') and item['subset_review']['kind'] != 'discounted':
+            summary['separate_reviews']['partial_comparison'] += 1
         excluded = summary['excluded']
         if not item.get('due_ms') or item['due_ms'] > known or status in ('NO_ACTIONABLE_WINDOW', 'NO_FIXED_WINDOW'):
             excluded[status] += 1
@@ -963,6 +1023,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                     items.append(item)
                     topup = record['payload']['result'].get('topup') or {}
                     group = topup.get('groups', {}).get(question.get('basket'), {})
+                    if group and (study := _subset_review(group, report)):
+                        item['subset_review'] = study
                     identities[_key(item)] = (_opportunity(record, question), group.get('tranche_id'))
     results = _observations(db, sorted({item['target']['digest'] for item in items}), known)
     replacements = _replacements(db, (i['target'] for i in items), known)
