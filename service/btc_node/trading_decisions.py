@@ -2248,10 +2248,6 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             if result.get('cover_timing') == 'NOW':
                 raise Conflict('do not use a research quote to recommend covering now')
         measured['current_price'] = _amount_text(price)
-        switches = unit.get('switch_prices', [])
-        if not isinstance(switches, list) or any(_decimal(v, 'hedge switch price') <= 0 for v in switches):
-            raise ValueError('give positive prices that would reverse this decision')
-        measured['switch_prices'] = [_amount_text(Decimal(str(v))) for v in switches]
         if 'scenarios' in unit:
             measured['scenarios'] = hedge_scenarios(price, unit['scenarios'])
         from .trading_comparison import protection
@@ -2272,6 +2268,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             if any(s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])
                    for s in measured.get('scenarios', [])):
                 raise Conflict('price the rebound above the current ask')
+        measured['switch_prices'] = trading_hedge.switch_prices(unit.get('switch_prices', []), measured)
         if observed and 'BTC' in judgement['hedged_assets']:
             trading_hedge.validate_direction(choice, view.get('futures_refresh'), measured, partial_cover)
         if can_cover:

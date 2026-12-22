@@ -366,6 +366,37 @@ def scenario_limits(scenarios):
     return {s['role']: s['exit_price'] for s in scenarios if s.get('role') in ('CONTINUATION', 'REBOUND')}
 
 
+def switch_prices(levels, assessment):
+    """Validate future crossings at adoption, before the decision book becomes the dispatch baseline."""
+    if not isinstance(levels, list):
+        raise ValueError('give a list of hedge switch prices')
+    quote = assessment.get('decision_quote')
+    if quote:
+        bid, ask = Decimal(quote['bidPrice']), Decimal(quote['askPrice'])
+        research = Decimal(assessment['research_price'])
+        # The continuation and rebound scenarios already specify their direction against this book.
+        priced = {Decimal(x) for x in assessment['readback_limits'].values()}
+    result = []
+    for level in levels:
+        direction = None
+        if isinstance(level, dict):
+            if set(level) != {'price', 'direction'} or level['direction'] not in ('UP', 'DOWN'):
+                raise ValueError('use a hedge price or {price, direction: UP or DOWN}')
+            direction, level = level['direction'], level['price']
+        value = dec._decimal(level, 'hedge switch price')
+        if value <= 0:
+            raise ValueError('give positive prices that would reverse this decision')
+        if quote:
+            if bid <= value <= ask or (direction == 'UP' and value <= ask) or (direction == 'DOWN' and value >= bid):
+                raise Conflict(f'hedge switch {value} already reached at {bid}/{ask}; reassess the trigger and its wording')
+            if direction is None and value not in priced and min(research, bid) <= value <= max(research, ask):
+                raise Conflict(f'hedge switch {value} lies between research and the decision book {bid}/{ask}; '
+                               'reassess now or specify the next crossing as UP above ask or DOWN below bid')
+        # Outside the spread the book determines the next side. Keep the original numeric wire format.
+        result.append(dec._amount_text(value))
+    return result
+
+
 def reached_scenario(limits, bid, ask):
     if 'CONTINUATION' in limits and Decimal(bid) <= Decimal(limits['CONTINUATION']):
         return {'reason': 'CONTINUATION', 'limit': limits['CONTINUATION'], 'side': 'bidPrice'}

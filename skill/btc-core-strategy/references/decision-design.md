@@ -236,7 +236,7 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 
 保护空单在 `result.conditions` 给 `id`、`review_of` 和 `review_at`。引用原公开条件时另给 `market_condition`。省略 `criterion`，服务从该公开条件或本次 `unit_assessment.reassess_when` 生成保护复评条件。额外补仓的条件仍按该组单独填写。
 
-公开冻结后取 trading.book_quote 的 symbol=BTCUSDT-PERP。unit_assessment.basis、current_price 保留冻结合约研究价，decision_quote 传本轮返回的 source。按买一比较新开、卖一比较现有空单继续相对现在回补。scenarios 每项用 exit_price、fees_slippage、funding 和有符号的 hold_cost_difference（未来回补成本减现在回补成本），未知为 null。拿不到盘口时用 quote_gap 替代 decision_quote，给条件方向、不报 NOW。会反转理由的价格填 switch_prices。发出前服务重核最新盘口，跨过价带、判断界线、盈亏符号或已过期时，按本轮原市场重新报价、重评及替换尚未送出的版本。已发或 UNKNOWN 沿原投递核实。
+公开冻结后取 trading.book_quote 的 symbol=BTCUSDT-PERP。unit_assessment.basis、current_price 保留冻结合约研究价，decision_quote 传本轮返回的 source。按买一比较新开、卖一比较现有空单继续相对现在回补。scenarios 每项用 exit_price、fees_slippage、funding 和有符号的 hold_cost_difference（未来回补成本减现在回补成本），未知为 null。拿不到盘口时用 quote_gap 替代 decision_quote，给条件方向、不报 NOW。会反转理由的价格填 switch_prices。对照本次 decision_quote 逐项给 `{price,direction}`，UP 高于卖一，DOWN 低于买一。研究后已触及的条件先复核，重新评估方向和价位。若仍需跟踪同一价格，说明下一次回踩或收复，保持 reassess_when、risk、report_focus 一致。原数字数组仍可用于已按该盘口核过方向的续跌和反弹情景，或研究价与盘口都在同侧的价位。盘口缺失时仅保留条件意见。发出前服务重核最新盘口，跨过价带、判断界线、盈亏符号或已过期时，按本轮原市场重新报价、重评及替换尚未送出的版本。已发或 UNKNOWN 沿原投递核实。
 
 核收全文后，原报告的 hedge_readback 只核当时仍适用的主账户保护决定。IN_RANGE 仅表示所取盘口未触发原条件，不能证明期间一直未越界。REASSESS 记录触及的情景、价位或成本敏感性变化，EXPIRED 表示原时限已过，UNVERIFIED 表示缺可靠的核收后盘口。后三者沿原决定重评，核最新盘口、账户时点、风险及期限，说明原来的取舍是否仍成立。若当前决定的旧回执为 IN_RANGE，但按同一账户费率和该份回执中的盘口补算发生翻转，复评返回 taker_reassessment_required，先重评保护。原回执、原测算与复评各自保留。到期结果的 observed.entry_reached_scenario 单独标明起算成交已到达的情景价，成交记录不能替代当时可交易深度。
 
