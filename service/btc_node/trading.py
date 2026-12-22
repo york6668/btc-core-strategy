@@ -959,7 +959,10 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
     selected = before
     if state.get('market_changed') or live_conditions:
         if market_inputs is None:
-            market = decisions.current_market(db, MARKET)
+            # Use the same knowledge cutoff as decision_state, including after a newer market is adopted.
+            market = decisions.current_market(db, MARKET, as_of=run['known_at'])
+            if market is None:
+                return {**state, 'status': 'NEEDS_REVIEW', 'missing_market_inputs': sorted(before)}
             market_inputs = decisions.market_inputs(db, market, at=run['known_at'])
         selected = {key: market_inputs[key] for key in before if key in market_inputs}
     subject = payload['subject']
