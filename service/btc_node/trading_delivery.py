@@ -701,9 +701,25 @@ def _hedge_tradeoff(unit, status):
     active = [(label, net, subtotal) for state, label, net, subtotal in legs if status in ('UNKNOWN', 'LAST_VERIFIED', state)]
     if not active:
         return '保护净额待核。'
-    if 'RETEST' in roles and any(roles['RETEST'].get(subtotal) is not None for _, _, subtotal in active):
+    reference = ((unit.get('protection') or {}).get('btc_sensitivity') or {}).get('taker_reference_per_btc', {})
+    estimate = reference.get({'ABSENT': 'open', 'PRESENT': 'hold'}.get(status), {})
+    if 'RETEST' in roles and ('RETEST' in estimate or any(
+            roles['RETEST'].get(subtotal) is not None for _, _, subtotal in active)):
         paths.insert(0, ('复测', roles['RETEST']))
     prices = '／'.join(label + ' ' + s['exit_price'] for label, s in paths)
+    if estimate:
+        label, net, subtotal = active[0]
+        values = []
+        for _, s in paths:
+            value = next((v for v in (s.get(net), s.get(subtotal), estimate.get(s['role'])) if v is not None), None)
+            values.append(f"{Decimal(value):+.2f}" if value is not None else '待核')
+        missing = [s.get('funding') is None for _, s in paths]
+        costs = '未计滑点和资金费'
+        if not all(missing):
+            costs = '仅计已知情景资金费，未计滑点' if any(missing) else '含情景资金费，未计滑点'
+        basis = '按主账户吃单费率估算' if all(s['role'] in estimate for _, s in paths) else '缺成本的情景按主账户吃单费率估算'
+        return (f"{prices} 时，每 BTC {label}约 {'／'.join(values)} USDT。"
+                f"{basis}，{costs}，实际净额待核。")
     effects = []
     before_funding = all(s.get(subtotal) is not None for _, _, subtotal in active for _, s in paths)
     for label, net, subtotal in active:
@@ -1317,6 +1333,8 @@ def direction_change(previous, record):
 
     if (pending_effect(earlier) != pending_effect(current) or any(
             earlier[k] != current[k] for k in ('instrument', 'product', 'leg') if k in earlier and k in current)):
+        return 'CHANGED'
+    if trading_hedge.taker_reversal(old, lp, successor=right):
         return 'CHANGED'
     if (trading_hedge.sensitivities(old.get('scenarios', []), policy=lp)
             == trading_hedge.sensitivities(new.get('scenarios', []), policy=rp)):

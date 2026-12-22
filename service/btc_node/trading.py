@@ -825,8 +825,17 @@ def personal_state(db, record, policy, run, *, market_inputs=None, portfolio=Non
         from .trading_delivery import previous_display
         previous = previous_display(db, destination=destination(db), decision_id=record['object_id'], at=run['known_at'])
         check = (previous or {}).get('hedge_readback')
-        if check and check['decision'] == reference(record) and check['status'] != 'IN_RANGE':
-            return {**state, 'status': 'NEEDS_REVIEW', 'hedge_readback': check}
+        if check and check['decision'] == reference(record):
+            if check['status'] != 'IN_RANGE':
+                return {**state, 'status': 'NEEDS_REVIEW', 'hedge_readback': check}
+            # A still-current decision may have been checked before signed-fee comparisons were available.
+            if not frozen_display and check.get('quote'):
+                from .trading_hedge import taker_reversal
+                payload = record['payload']
+                unit = payload['result'].get('unit_assessment') or {}
+                if taker_reversal(unit, payload['policy'], dispatch_quote=check['quote']):
+                    return {**state, 'status': 'NEEDS_REVIEW', 'hedge_readback': check,
+                            'taker_reassessment_required': True}
     return state
 
 

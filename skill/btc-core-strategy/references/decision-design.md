@@ -236,7 +236,7 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 
 公开冻结后取 trading.book_quote 的 symbol=BTCUSDT-PERP。unit_assessment.basis、current_price 保留冻结合约研究价，decision_quote 传本轮返回的 source。按买一比较新开、卖一比较现有空单继续相对现在回补。scenarios 每项用 exit_price、fees_slippage、funding 和有符号的 hold_cost_difference（未来回补成本减现在回补成本），未知为 null。拿不到盘口时用 quote_gap 替代 decision_quote，给条件方向、不报 NOW。会反转理由的价格填 switch_prices。发出前服务重核最新盘口，跨过价带、判断界线、盈亏符号或已过期时，按本轮原市场重新报价、重评及替换尚未送出的版本。已发或 UNKNOWN 沿原投递核实。
 
-核收全文后，原报告的 hedge_readback 只核当时仍适用的主账户保护决定。IN_RANGE 仅表示所取盘口未触发原条件，不能证明期间一直未越界。REASSESS 记录触及的情景、价位或成本敏感性变化，EXPIRED 表示原时限已过，UNVERIFIED 表示缺可靠的核收后盘口。后三者沿原决定重评，核最新盘口、账户时点、风险及期限，说明原来的取舍是否仍成立。原回执、原测算与复评各自保留。到期结果的 observed.entry_reached_scenario 单独标明起算成交已到达的情景价，成交记录不能替代当时可交易深度。
+核收全文后，原报告的 hedge_readback 只核当时仍适用的主账户保护决定。IN_RANGE 仅表示所取盘口未触发原条件，不能证明期间一直未越界。REASSESS 记录触及的情景、价位或成本敏感性变化，EXPIRED 表示原时限已过，UNVERIFIED 表示缺可靠的核收后盘口。后三者沿原决定重评，核最新盘口、账户时点、风险及期限，说明原来的取舍是否仍成立。若当前决定的旧回执为 IN_RANGE，但按同一账户费率和该份回执中的盘口补算发生翻转，复评返回 taker_reassessment_required，先重评保护。原回执、原测算与复评各自保留。到期结果的 observed.entry_reached_scenario 单独标明起算成交已到达的情景价，成交记录不能替代当时可交易深度。
 
 资金费尚不能定额时保留 funding=null。在有交易成本情景的一侧，服务按每 BTC 单列新开或续持的未计资金费差额，完整净额留空。送前按同一成本假设检查复测、续跌和反弹的差额是否变号。续跌与反弹只在同一费用口径下比较合计符号。若资金费的不确定性足以改变首选，说明翻转所需的有符号金额及复核时点。结算后核原期限内的真实资金费，不能用此前估算代填。
 
@@ -245,6 +245,8 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 可行方向给 unit_assessment.protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?}。until 取保护的经济终点，与定时复核分开。alternative 为另一可行方向，后三种取舍写同一期限的风险和净效果，scale 说明保护范围及规模依据，release 说明减保或退出条件。scenarios 的同期限比较增加 role、spot_change、spot_sale_cost。CONTINUATION 跌破同合约 recent_low 且低于现价，REBOUND 回到现价以上，RETEST 仅重试前低。更远期情景不填 role。各值均为每 BTC 的 USDT，spot_change 是保留现货的有符号变动，spot_sale_cost 是立即卖出单位成本。资金费有符号，未知成本或现货变动给 null。合约毛额与净额分开，有依据才计算一单位现货配一单位空单的情景净值。缺同期限破位或反弹估计时用 gap 解释影响并给能改判的观察。续跌幅度参照同窗波动、订单深度或历史相似破位，轻微跌破不能代替重大损失估算。给定一条净盈利的延续路径和一条净亏损的反弹路径时，two_case_break_even_pct 表示只在这两个结果中保护净值持平所需的延续概率。实际概率及更深风险另核。
 
 同轮主账户两类合约、普通与条件委托齐备，BTC 总量有独立数量和时点依据时，用 futures_refresh.btc_exposure 扣除已核 BTCUSDT 空单。总量保留 spot_as_of，钱包明细未对平时披露 wallets_reconciled=false，不能据此认定可卖量。有其他合约、待成交委托、读数冲突或缺证时查 gap，按已核范围保留每 BTC 比较。服务为 BTC 返回 protection.btc_sensitivity，新开或加保取未覆盖量与买一量的较小值，续持相对回补取已有量与卖一量的较小值。发送前按新盘口、新深度与原成本和现货假设重新计算。各情景分别核保留现货的涨跌、新增保护的差额、续持相对回补的差额。未知成本的方向不报净差，未结资金费单列。反弹代价占正可用额比例只衡量压力。以上仅为条件测算，不能用作下单量或保证金结论。
+
+主账户合约费率已由本轮本机只读回执核实，但滑点或实际费用缺证时，缺少的 fees_slippage 或 hold_cost_difference 继续填 null。服务在 btc_sensitivity.taker_reference_per_btc 单列每 BTC 参考差额。open 按买一开空并按情景价回补，扣两次吃单费。hold 比较按情景价回补与现在按卖一回补，只计两次回补选择的费差。资金费只计已知情景值。报告写清未计的成本，不把参考差额当作已知净收益、建议数量或成交结果。发前与核收后用新盘口重算该参考差额。续跌、反弹、两项合计或复测差额变号时复评，复测单项变化仍不单独触发跨轮方向通知。
 
 现货变动缺依据时保留 spot_change=null。已核有 BTC 现货且有决策盘口时，btc_sensitivity.scenarios 各情景的 basis_sensitivity 另列条件测算。基差取永续减现货。if_unchanged 用情景退出价减当前永续买一模拟基差不变的现货变动，按敞口计算现货及可比较的组合损益。固定合约情景，基差每增加 1 USDT/BTC，现货损益减少与已核 BTC 数量等值的 USDT，变化量见 pnl_change_per_basis_unit_usdt。这项变化在组合中只计一次。资金费、成本和深度的缺口沿用原限制。该假设不补写现货预测、卖出比价、下单量或实收结果。
 

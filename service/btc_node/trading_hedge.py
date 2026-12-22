@@ -133,6 +133,70 @@ def _short_limit(api, quote, exposure, sell):
             'basis': 'INITIAL_MARGIN_AND_ENTRY_FEE_ONLY'}
 
 
+def _taker_reference(refresh, quote, scenarios):
+    """Per BTC, price only missing cost legs. Leave the forecast and sale parity untouched."""
+    api = refresh.get('readonly_api') or {}
+    fee = api.get('commission_quote') or {}
+    state = refresh.get('confirmed_status')
+    exposure = refresh.get('btc_exposure') or {}
+    if (not quote or quote.get('instrument') != 'BTCUSDT-PERP' or not exposure or exposure.get('gap')
+            or refresh.get('gap') or refresh.get('product') != 'USD-M' or refresh.get('instrument') != 'BTCUSDT'
+            or state not in ('ABSENT', 'PRESENT') or refresh.get('confirmed_source') != 'BINANCE_API_READONLY'
+            or not refresh.get('confirmed_as_of') or refresh['confirmed_as_of'] != (api.get('positions') or {}).get('as_of')
+            or api.get('channel') != 'MACOS_KEYCHAIN' or api.get('symbol') != 'BTCUSDT'
+            or fee.get('symbol') != 'BTCUSDT' or 'gap' in fee or fee.get('taker_bps') is None
+            or not fee.get('as_of') or not api.get('completed_at') or not quote.get('received_at')
+            or not millis(fee['as_of']) <= millis(api['completed_at']) <= millis(quote['received_at'])):
+        return {}
+    rate = Decimal(fee['taker_bps']) / 10000
+    bid, ask = Decimal(quote['bidPrice']), Decimal(quote['askPrice'])
+    opening = Decimal(exposure.get('additional_ceiling_btc', '0')) > 0
+    holding = state == 'PRESENT' and Decimal(exposure.get('coverable_btc', '0')) > 0
+    result = {}
+    for case in scenarios:
+        role = case.get('role')
+        if not role:
+            continue
+        close = Decimal(case['exit_price'])
+        # A missing funding observation stays missing in the scenario and in the report.
+        funding = Decimal(case['funding']) if case.get('funding') is not None else Decimal(0)
+        if opening and case.get('fees_slippage') is None:
+            change = bid - close - (bid + close) * rate + funding
+            result.setdefault('open', {})[role] = dec._amount_text(change)
+        if holding and case.get('hold_cost_difference') is None:
+            # The original opening cost is sunk. Compare two possible cover dates.
+            change = ask - close - (close - ask) * rate + funding
+            result.setdefault('hold', {})[role] = dec._amount_text(change)
+    return result
+
+
+def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None):
+    """Use comparable signed-fee estimates when full costs were unknown on both sides."""
+    def reference(unit, policy, book=None):
+        if not (unit.get('protection') or {}).get('btc_sensitivity'):
+            return {}
+        return _taker_reference((policy or {}).get('futures_refresh') or {}, book or unit.get('decision_quote'),
+                                unit.get('scenarios', []))
+
+    left = reference(unit, policy)
+    if not left:
+        return False
+    if successor is not None:
+        unit = successor['result'].get('unit_assessment') or {}
+        policy = successor['policy']
+    right = reference(unit, policy, dispatch_quote)
+    roles = {'CONTINUATION', 'REBOUND'}
+    compared = roles | {'RETEST'} if dispatch_quote else roles
+    for side in left.keys() & right.keys():
+        a, b = left[side], right[side]
+        shared = a.keys() & b.keys()
+        if roles <= shared and _sign(sum(Decimal(a[k]) for k in roles)) != _sign(sum(Decimal(b[k]) for k in roles)):
+            return True
+        if any(_sign(a[k]) != _sign(b[k]) for k in shared & compared):
+            return True
+    return False
+
+
 def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):
     """Compare from now versus closing now. Use current depth only once per mutually exclusive route."""
     exposure = (refresh or {}).get('btc_exposure') or {}
@@ -198,7 +262,9 @@ def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):
             close = Decimal(case['exit_price']) * fraction
             row['open_and_cover_taker_per_btc'] = dec._amount_text(Decimal(quote['bidPrice']) * fraction + close)
             row['later_minus_now_cover_fee_per_btc'] = dec._amount_text(close - Decimal(quote['askPrice']) * fraction)
+    estimates = _taker_reference(refresh, quote, scenarios)
     return {'btc_sensitivity': {'conditional_only': True, 'bid_limited_btc': dec._amount_text(sell),
+                                **({'taker_reference_per_btc': estimates} if estimates else {}),
                                 'uncovered_after_bid_btc': dec._amount_text(unprotected - sell),
                                 'ask_limited_btc': dec._amount_text(cover),
                                 'opening_limit': limit, 'exit_depth_covers_short': bool(short and cover == short),
@@ -347,7 +413,8 @@ def _reprice(result, quote, policy):
             if _sign(Decimal(prior[side]) - Decimal(limit)) != _sign(Decimal(quote[side]) - Decimal(limit)):
                 return revised, {'reason': 'PRICE_LEVEL', 'limit': limit, 'side': side}
     # Older decisions did not persist pre-funding amounts. Compare both books on the same cost basis.
-    if sensitivities(priced(prior), dispatch=True, policy=policy) != sensitivities(revised, dispatch=True, policy=policy):
+    if (sensitivities(priced(prior), dispatch=True, policy=policy) != sensitivities(revised, dispatch=True, policy=policy)
+            or taker_reversal(unit, policy, dispatch_quote=quote)):
         return revised, {'reason': 'SENSITIVITY'}
     return revised, None
 
