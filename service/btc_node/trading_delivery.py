@@ -210,6 +210,68 @@ def report_base(db, destination, *, identity_only=False, stored=False):
     return base
 
 
+def _carried_plans(db, destination, base):
+    """Risk-only editions adopt no personal decisions. Follow their actual displayed source."""
+    seen = set()
+    while not base.get('decisions'):
+        seed = base.get('seed_sources')
+        if seed:
+            refs = []
+            if seed.get('portfolio'):
+                portfolio = trading_portfolio.bound(Entities(db), seed['portfolio'])
+                refs.extend(portfolio['payload']['decisions'].values())
+            if seed.get('hedge_advice'):
+                refs.append(seed['hedge_advice'])
+            return refs
+        key = base.get('base_report_id')
+        if not base.get('limited') or not key or key in seen:
+            return ()
+        seen.add(key)
+        prior = _by_id(db, key, REPORT)['payload']
+        if prior['status'] != 'DELIVERED' or prior['destination'] != destination:
+            return ()
+        base = {**prior['document'], 'decisions': prior['decisions']}
+    return base['decisions']
+
+
+def revised_allocations(db, destination, base, review_ref, at):
+    """Find retained passages that used the earlier version of this exact valuation condition."""
+    objects = Entities(db)
+    review = objects.get('REVIEW', review_ref['object_id'], version=review_ref['version'])
+    if (not review or trading_decisions.binding(review) != review_ref or review['scope'] != 'PUBLIC'
+            or review['known_ms'] > millis(at)):
+        raise Conflict('bind the public risk to its original review at the assessment time')
+    changed = review['payload']
+    if changed.get('impact') != 'REVISE' or not changed.get('revision_required'):
+        return []
+    paths = []
+    for ref in _carried_plans(db, destination, base):
+        if ref['kind'] != 'PLAN' or not ref['object_id'].startswith(trading_decisions.PERSONAL_PREFIX):
+            continue
+        subject = ref['object_id'].removeprefix(trading_decisions.PERSONAL_PREFIX)
+        path = 'allocation.' + subject
+        if subject not in base['modules']['allocation'] or path in base['pending_review']:
+            continue
+        adopted = base.get('judgement_times', {}).get(path)
+        if adopted and millis(adopted) >= review['known_ms']:
+            continue
+        plan = trading_decisions._bound_record(objects, ref)
+        if plan['known_ms'] >= review['known_ms']:
+            continue
+        for name, terms in plan['payload'].get('market_inputs', {}).items():
+            if not name.startswith('valuation/') or not isinstance(terms, dict):
+                continue
+            condition = terms.get('conditions', {}).get(changed['condition_id'])
+            if not condition or condition.get('origin') != changed['subject']:
+                continue
+            previous = condition.get('review_ref')
+            if not previous or (previous['object_id'] == review_ref['object_id']
+                                and previous['version'] < review_ref['version']):
+                paths.append(path)
+                break
+    return paths
+
+
 def _check_report_base(db, destination, expected):
     latest = report_base(db, destination, identity_only=True)
     if (latest and latest['report_id']) != expected:
@@ -1562,10 +1624,12 @@ def risk_note(db, destination, event_ref):
         return record['payload']['public_risk']
 
 
-def defer_public_risk(db, destination, support, params, missing):
+def defer_public_risk(db, destination, support, params, missing, *, review_ref=None):
     event = support['event_ref']
     note = {'event_ref': event, 'valid_until': support['valid_until'], 'assessed_at': params['assessed_at'],
             'text': params['changes']['risks']['conditions'], 'pending_review': params.get('pending_review', [])}
+    if review_ref:
+        note['review_ref'] = review_ref
     if not isinstance(note['text'], str) or not note['text'].strip() or SECRET.search(note['text']):
         raise ValueError('provide the verified public risk text to retain it until a complete edition is available')
     if not isinstance(note['pending_review'], list) or not all(isinstance(p, str) and p for p in note['pending_review']):

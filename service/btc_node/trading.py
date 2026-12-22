@@ -2076,7 +2076,8 @@ def report_judgement_times(market, records, portfolio):
     return times
 
 
-def compose_report(db, run, release, target, refs, support, complete, params, *, purpose, position_quotes=()):
+def compose_report(db, run, release, target, refs, support, complete, params, *, purpose, position_quotes=(),
+                   risk_review=None):
     from . import trading_delivery as delivery, trading_risk_seed
     base = delivery.report_base(db, target)
     if params.pop('base_report_id') != (base['report_id'] if base else None):
@@ -2122,6 +2123,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         applicable = {name + '.' + item for name, section in base['modules'].items() for item in section}
         pending_review = list(dict.fromkeys([*pending_review, *(path for path in original_risk['pending_review']
                                                                if path in applicable)]))
+        risk_review = risk_review or original_risk.get('review_ref')
     reviewed = set(params.pop('reviewed_unchanged', []))
     chosen = dict((base or {}).get('market_sources', {}))
     updated_sources = params.pop('market_sources', {})
@@ -2189,13 +2191,18 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     elif base:
         expired = [path for path, end in expiries.items()
                    if millis(end) <= millis(assessed_at) and path not in base['pending_review']]
-        pending_review = list(dict.fromkeys([*pending_review, *expired]))
+        revised = delivery.revised_allocations(db, target, base, risk_review, assessed_at) if risk_review else []
+        pending_review = list(dict.fromkeys([*pending_review, *expired, *revised]))
     body, document = trading_report.compose(base, changes, assessed_at, line, limited=support is not None,
                                             members=members, pending_review=pending_review,
                                             event_ref=params.get('event_ref'), position_reviewed=position_reviewed,
                                             risk_valid_until=support['valid_until'] if support else None,
                                             source_times=source_times, reviewed_unchanged=reviewed,
                                             risk_event_at=original_risk['assessed_at'] if original_risk else None)
+    if support and risk_review:
+        document['risk_updates'] = [{**row, 'review_ref': risk_review}
+                                    if row['event_ref'] == support['event_ref'] else row
+                                    for row in document['risk_updates']]
     if support is None and base and base['seeded']:
         affected = {path for path, digest in basis.items() if base.get('basis', {}).get(path) != digest}
         edited = {section + '.' + key for section, items in changes.items() for key in items}
@@ -2523,22 +2530,21 @@ def feedback(db, run, release, action, params):
         if support and expected_copy is not None:
             raise ValueError('the public event uses its own evidence and edition')
         recovery = dict(params) if support else None
+        risk_review = risk_source.get('review_ref') if isinstance(risk_source, dict) else None
         try:
             body, document, position_line, base = compose_report(db, run, release, target, refs, support, complete,
-                                                                 params, purpose=purpose, position_quotes=position_quotes)
+                                                                 params, purpose=purpose, position_quotes=position_quotes,
+                                                                 risk_review=risk_review)
         except (trading_risk_seed.SeedPending, trading_public_report.LegacyReviewRequired) as gap:
             if support is None:
                 raise
             if action == 'preview_report':
                 return {'status': 'AWAITING_REPORT_BASIS', 'missing': str(gap)}
-            return delivery.defer_public_risk(db, target, support, recovery, str(gap))
+            return delivery.defer_public_risk(db, target, support, recovery, str(gap), review_ref=risk_review)
         if support is None and ((action == 'report' or expected_copy is not None)
                                 and expected_copy != document['public_copy_id']):
             raise Conflict('preview the current public copy, then submit its public_copy_id')
         document['purpose'] = purpose
-        if support and isinstance(risk_source, dict) and 'review_ref' in risk_source:
-            note = next(row for row in document['risk_updates'] if row['event_ref'] == event)
-            note['review_ref'] = risk_source['review_ref']
         if support is None and base and purpose != 'RISK':
             due = delivery.allocation_correction(db, base, trading_portfolio.current(db), document['public_market'])
             if due and (not displayed_correction or event != due['report_id']):
