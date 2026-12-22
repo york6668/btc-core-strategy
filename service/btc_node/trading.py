@@ -2325,6 +2325,8 @@ def feedback(db, run, release, action, params):
         ref = {'report_id': result['report_id'], 'attempt_id': result['receipt']['attempt_id']}
         if not prior and ref not in refs:
             db.metadata(material_key(run['ref']), {**snapshot, 'confirmed_reports': [*refs, ref]}, write=True)
+        if not prior and params['action'] == 'CONFIRM':
+            delivery.reconcile_direction_updates(db, target, result['receipt']['checked_at'], confirmed=result)
         return {**result, 'receipt_link': delivery.receipt_link(result, run['ref'], target)}
     if action == 'inherit_feedback':
         frozen_market(db, run)
@@ -2769,6 +2771,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
                 raise
         else:
             delivery.reconcile_daily_updates(db, target, run['known_at'])
+            delivery.reconcile_direction_updates(db, target, run['known_at'])
     if outcome != 'EVIDENCE_LIMITED' and target:
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
         if unchanged_spot_risk is not None:

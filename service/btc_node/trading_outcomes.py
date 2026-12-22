@@ -639,6 +639,40 @@ def _key(item):
             item.get('basket'), item.get('pct'), item.get('asset'), item['eligible_ms'], item['due_ms'])
 
 
+def _hedge_quote_review(record, report):
+    """Recheck the original two books using only evidence bound to this advice."""
+    ref = dec.binding(record)
+    sent = (report.get('attempt') or {}).get('hedge_check') or {}
+    read = report.get('hedge_readback') or {}
+    if read.get('decision') != ref or read.get('status') not in ('IN_RANGE', 'REASSESS', 'EXPIRED'):
+        return {'status': 'UNVERIFIED'}
+    if read['status'] != 'IN_RANGE':
+        return {'status': read['status']}
+    if sent.get('decision') != ref:
+        return {'status': 'UNVERIFIED'}
+    payload = record['payload']
+    unit = payload['result'].get('unit_assessment') or {}
+    changed = []
+    try:
+        confirmed = millis(report['receipt']['checked_at'])
+        if (millis(read['confirmed_at']) != confirmed
+                or millis(sent['checked_at']) > millis(report['attempt']['started_at'])):
+            return {'status': 'UNVERIFIED'}
+        for stage, check, start in (('DISPATCH', sent, record['known_ms']), ('READBACK', read, confirmed)):
+            quote = check['quote']
+            observed, received = millis(quote['observed_at']), millis(quote['received_at'])
+            checked = millis(check['checked_at'])
+            if (quote['instrument'] != 'BTCUSDT-PERP' or not start <= observed <= received <= checked <= observed + 60_000
+                    or checked >= millis(trading_hedge.advice_deadline(payload['result']))
+                    or not 0 < dec._decimal(quote['bidPrice'], 'bid') <= dec._decimal(quote['askPrice'], 'ask')):
+                return {'status': 'UNVERIFIED'}
+            if trading_hedge.taker_reversal(unit, payload['policy'], dispatch_quote=quote):
+                changed.append(stage)
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+        return {'status': 'UNVERIFIED'}
+    return {'status': 'REASSESS', 'taker_reversal_at': changed} if changed else {'status': 'IN_RANGE'}
+
+
 def _hedge_observations(item, view, report):
     """Show the delivered result first. Earlier clocks explain price drift at the same exit."""
     observed = item['observed']
@@ -812,7 +846,7 @@ def _group_revisions(items, identities, limit):
                         'eligible_ms', 'due_ms', 'entry_until_ms', 'status', 'decision', 'amount',
                         'alternative', 'pct', 'position_status', 'branches', 'assessment', 'timing', 'overlaps',
                         'asset', 'held_quantity', 'reduction', 'currency', 'gap', 'method_version', 'stage',
-                        'condition_amount', 'research_budget', 'subset_review',
+                        'condition_amount', 'research_budget', 'subset_review', 'quote_review',
                         'cover_timing', 'native_completed_at', 'last_unconfirmed_at', 'full_readback_at') if k in item}
             if tranche:
                 revision['tranche_id'] = tranche
@@ -837,7 +871,8 @@ def _indicator_metrics(summary, item, view):
         spot = view.get('spot_comparison') or {}
         candidates = {'gross_per_btc': view.get('gross_per_btc'),
                       'spot_change': spot.get('spot_change'), 'net_per_btc': view.get('net_per_btc'),
-                      'hold_minus_cover': view.get('hold_minus_cover')}
+                      'hold_minus_cover': view.get('hold_minus_cover'),
+                      'before_slippage_per_btc': (view.get('taker_fee_sensitivity') or {}).get('before_slippage_per_btc')}
         if spot.get('spot_with_hedge') is not None and spot.get('spot_change') is not None:
             plain, protected = Decimal(spot['spot_change']), Decimal(spot['spot_with_hedge'])
             basis = spot['hedge_basis']
@@ -850,6 +885,8 @@ def _indicator_metrics(summary, item, view):
     for field, value in candidates.items():
         if value is not None:
             summary['proxy_metrics'][field].append(Decimal(value))
+            if item.get('quote_review', {}).get('status') == 'IN_RANGE':
+                summary['in_range_proxy_metrics'][field].append(Decimal(value))
 
 
 def _coverage(items, identities, results, known):
@@ -870,6 +907,9 @@ def _coverage(items, identities, results, known):
                                            'excluded': Counter(), 'metrics': defaultdict(list),
                                            'proxy_metrics': defaultdict(list), 'separate_reviews': Counter()})
         summary['observations'] += 1
+        if kind == 'HEDGE':
+            summary.setdefault('quote_review_counts', Counter())
+            summary.setdefault('in_range_proxy_metrics', defaultdict(list))
         for field in ('condition_amount', 'research_budget'):
             if item.get(field) is not None:
                 summary['separate_reviews'][field] += 1
@@ -895,6 +935,8 @@ def _coverage(items, identities, results, known):
             continue
         occupied[series] = item['due_ms']
         view = results.get(key) or {}
+        if kind == 'HEDGE':
+            summary['quote_review_counts'][item['quote_review']['status']] += 1
         if status in ('PRICE_PROXY', 'INCOMPLETE_COSTS') and view:
             _indicator_metrics(summary, item, view)
         if status != 'MEASURED':
@@ -905,6 +947,9 @@ def _coverage(items, identities, results, known):
             excluded['CONDITIONAL_ONLY'] += 1
             continue
         if kind == 'HEDGE':
+            if item['quote_review']['status'] != 'IN_RANGE':
+                excluded['HEDGE_QUOTE_' + item['quote_review']['status']] += 1
+                continue
             if view.get('price_basis') == 'PUBLIC_TRADE_PROXY' or item.get('trigger') == 'NOT_VERIFIED':
                 excluded['HEDGE_TRADE_PROXY_OR_TRIGGER'] += 1
                 continue
@@ -940,7 +985,11 @@ def _coverage(items, identities, results, known):
     for summary in totals.values():
         summary['excluded'] = dict(summary['excluded'])
         summary['separate_reviews'] = dict(summary['separate_reviews'])
-        for field in ('metrics', 'proxy_metrics'):
+        if 'quote_review_counts' in summary:
+            summary['quote_review_counts'] = dict(summary['quote_review_counts'])
+        for field in ('metrics', 'proxy_metrics', 'in_range_proxy_metrics'):
+            if field not in summary:
+                continue
             summary[field] = {k: _distribution(v) for k, v in summary[field].items()}
     return list(totals.values())
 
@@ -1020,6 +1069,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                     item = {**question, **delivery.delayed_readback(report),
                             'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
                             'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])}
+                    if question['kind'] == 'HEDGE':
+                        item['quote_review'] = _hedge_quote_review(record, report)
                     items.append(item)
                     topup = record['payload']['result'].get('topup') or {}
                     group = topup.get('groups', {}).get(question.get('basket'), {})

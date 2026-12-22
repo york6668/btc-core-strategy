@@ -183,6 +183,7 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
    个人阶段用 `trading.personal {performance:{from_at,kind?,limit?}}` 核实收与待评窗口。小时轮承接最近实收的到期保护，日报按原期限回查补仓与定投。较早的保护若因实收时间冲突暂留 DUE_UNASSESSED，起点可核实后沿原回执和原截止补核，不能用较晚建议代替。处理 DUE_UNASSESSED 时按“保护、减持与事后收益”取样并以 `trading.review` 的 outcome=MEASURED 单独记账。汇总时核 opportunity_counts，按需以 grouped=true 展开同一计划、机会或保护期限内的修订。复核样本时保留原截止，费用不明留缺，重复、未到期或仅研究价的记录不能算作有效胜率。复盘不改旧条件、不触发补发，不阻塞有时效的现价判断。
    日报另用同一 performance 指定 kind=SPOT，逐项核实收中存量续持与减持的原期限，按原组合 target 和 condition_id 登记已到期的每单位对照。缺独立估值、只有相关产品、未到期或费用不全的分开说。价格代理和未核实可卖数量不作已实现净回报。
    保护到期取样后，传回同一取样的全部 evidence，由服务核同窗 BTCUSDT 现货变动。入账后按原实收区间回查 performance。用 observed 比较实收后毛差、资金费和成本，用 price_comparison 定位取价时差。合约已核空仓时只比较新开和不开。有仓时另核续持相对回补。用 spot_comparison 核现货续持、减持和保留现货做保护的差额，区分基差、可卖量和卖出成本。taker_fee_sensitivity 只按原吃单费率估算，未扣滑点。缺证时保留已核分项，不能凭门槛认定减持可执行。仅在影响当前取舍时概述原因。
+   历史保护核价看 quote_review，原 hedge_readback 仅保留当时的记录。对照全部代理观察和其中核价仍有效的窗口。taker_reversal_at 表示原决策与发出或核收时的费率测算已跨过判断边界，不以这条标记修改实收、触发重发或推定成交。
    若检查点休市或没有恰好同刻成交，按决策方法核对基金完整交易时段或原币对首尾成交。PRICE_PROXY 单列时差、成本假设和缺项，不计入完整净效果。下一交易日只可用来确认历史覆盖，不能用其价格延长原窗口。
 
    在 trading.personal 逐项核 review 的 changed_valuation_theses、scenario_review.changed_findings、spot_holdings 及独立 hedge_advice.review。服务把相关 valuation 的 thesis_refs 与 thesis/<键> 一并冻结进决定。论点改版、增删依赖时按受影响成员重作选择，不能用旧决定加一条沿用说明代替。按原条件分别重比定投、额外补仓、存量与保护。即使价格或方向不变，也要处理旧等待、减额、保护失效与新依据，只有实质影响读者选择时更新原报告相应句子。
@@ -221,6 +222,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 预览和终稿都给 `purpose,base_report_id,assessed_at,changes,decisions,reason,obligation_ids`。原样传回底稿身份，`assessed_at` 取本轮实际形成判断的时刻。重评合约或组合后更新时点。常规预览会把评估时间对齐至所用决定及其复评均已可知的最早时刻，已给出更晚的真实评估时间则保留。核对预览返回的 `assessed_at`，沿用原期限。`decisions` 引用冻结市场、已采纳组合 `PLAN` 和全部适用配置成员；服务另绑定已采纳的独立对冲建议。用常规 `trading.feedback` 的 `daily_due` 和实际交付义务选版：当日完整日报已核收且本次是盘中变化，`purpose=UPDATE` 传 `complete=false`，仅在实际要履行完整日报义务时给 `complete=true`。盘中稿同样审读全部成员与六模块。非日报另给真实 `event_ref`。预览返回实际将显示的 `body` 和 `public_copy_id`；审读通过后用相同参数和该 `public_copy_id` 提交 `trading.report`。公开稿或实收底稿有变化时，读回并在最新稿上重核。成稿的各子项如下。
 
 完整日报冻结时，服务会一并绑定同一底稿、同一决定版本、在对应配置项完整展示原句且尚未分配的变化。发送后仍须核收。若当日日报已实收但原配置事项仍显示待反馈，先用 `trading.assess_feedback` 按本轮实际判断评估，再读 `trading.feedback`。服务核验原回执和相应原句后才补记遗漏的关联。未核实的事项继续保留，不因这项核对重复发送。
+
+同轮反复计价时，仍按实际待反馈事项填写 `obligation_ids` 和 `decision_coverage`。市场更新稿已经完整展示最终保护方向、却遗漏同轮普通自动提醒的关联时，服务在核收和后续 `trading.assess_feedback` 核对原回执。核准后仅补关联，沿用实际展示的最终版本。另有计价翻转、条件变化或须更正的风险时独立重评，不用补关联代替重评，也不为补关联重发原稿。
 
 | 模块 | 子项与正文内容 |
 | --- | --- |

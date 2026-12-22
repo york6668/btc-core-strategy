@@ -1345,6 +1345,20 @@ def direction_change(previous, record):
     return 'CHANGED'
 
 
+def _unassigned_direction(item):
+    ref = item.get('decision') or {}
+    return (item.get('kind') == 'UPDATE' and item.get('scope') == 'DIRECTION'
+            and item.get('subject') == trading_policy.POSITION_SUBJECT
+            and item.get('status') == 'OPEN' and item.get('reason') == DEFAULT_DIRECTION_REASON
+            and item.get('report_id') is None and item.get('due_at') is None
+            and not any(k in item for k in ('change', 'legacy', 'public_risk', 'destination'))
+            and ref.get('kind') == 'PLAN'
+            and ref.get('object_id') == trading_decisions.PERSONAL_PREFIX + trading_policy.POSITION_SUBJECT
+            and type(ref.get('version')) is int and ref['version'] > 0
+            and bool(ref.get('digest')) and item.get('trigger_ref') == ref['digest']
+            and item.get('obligation_id') == _obligation_id(item))
+
+
 def reconcile_direction_basis(db, destination, previous, prior, record):
     """Retire an unassigned automatic notice only after its own round corrected the basis."""
     if (previous.get('source') != 'NATIVE_READBACK' or not previous.get('position_line')
@@ -1359,14 +1373,8 @@ def reconcile_direction_basis(db, destination, previous, prior, record):
     objects = Entities(db)
     for item in active:
         ref = item.get('decision') or {}
-        if (item.get('kind') != 'UPDATE' or item.get('scope') != 'DIRECTION'
-                or item.get('subject') != trading_policy.POSITION_SUBJECT
-                or item.get('status') != 'OPEN' or item.get('reason') != DEFAULT_DIRECTION_REASON
-                or item.get('report_id') is not None or item.get('due_at') is not None
-                or 'change' in item or 'legacy' in item or 'public_risk' in item or 'destination' in item
-                or ref.get('kind') != 'PLAN' or ref.get('object_id') != record['object_id']
-                or not prior['version'] < ref.get('version', 0) < record['version']
-                or item['trigger_ref'] != ref['digest'] or item['obligation_id'] != _obligation_id(item)):
+        if (not _unassigned_direction(item) or ref['object_id'] != record['object_id']
+                or not prior['version'] < ref['version'] < record['version']):
             continue
         origin = objects.get('PLAN', ref['object_id'], version=ref['version'])
         revised = objects.get('PLAN', ref['object_id'], version=ref['version'] + 1)
@@ -2051,6 +2059,118 @@ def _close_obligation(db, obligation, completed_at, report_id, *, coverage=None)
          {**payload, 'report_id': report_id, 'status': 'DELIVERED', 'completed_at': completed_at,
           'delivered_after_due': late, **({'display_coverage': coverage} if coverage else {})},
          'Close feedback from actual displayed report', active=False)
+
+
+def _confirmed_direction(db, report, destination, at):
+    """Only a complete readback of the adopted personal passage can cover its direction."""
+    document = report.get('document') or {}
+    receipt = report.get('receipt') or {}
+    attempt = report.get('attempt') or {}
+    if (report.get('destination') != destination or report.get('superseded_by')
+            or document.get('limited') is not False or document.get('purpose') not in {'DAILY', 'UPDATE', 'CORRECTION'}
+            or not receipt_link(report, report['run_ref'], destination)
+            or not (utc(report['created_at']) <= utc(attempt['started_at']) <= utc(attempt['request']['request_started_at'])
+                    <= utc(receipt['assistant']['completed_at']) <= utc(receipt['checked_at']) <= utc(at))
+            or _confirmed_display(db, report, receipt) != report['text_match']):
+        return None
+    key = trading_decisions.PERSONAL_PREFIX + trading_policy.POSITION_SUBJECT
+    shown = _displayed_member(db, report, key) or {}
+    ref = shown.get('decision')
+    explanation = shown.get('position_explanation')
+    if (not ref or not explanation or shown.get('position_pending_review')
+            or not shown.get('position_line') or shown['position_line'] != report.get('position_line')):
+        return None
+    record = Entities(db).get('PLAN', key, version=ref['version'])
+    if (not record or trading_decisions.binding(record) != ref or record['source_ref'] != report['run_ref']
+            or record['known_ms'] > millis(report['created_at'])
+            or record['payload']['market'] != document['public_market']
+            or explanation.get('market') != document['public_market']
+            or explained_position(record, explanation) != shown['position_line']):
+        return None
+    return record
+
+
+def _same_direction_basis(origin, adopted):
+    # Quotes and their comparisons can move within a single round. Do not extend
+    # this to a different trade, position, pending order, condition or risk.
+    def terms(result):
+        unit = result.get('unit_assessment') or {}
+        contract = (unit.get('decision_quote') or {}).get('instrument')
+        scenarios = [[row.get(k) for k in ('role', 'case', 'exit_price', 'funding', 'fees_slippage')]
+                     for row in unit.get('scenarios') or ()]
+        protection = {k: v for k, v in (unit.get('protection') or {}).items()
+                      if k not in ('hedge', 'btc_sensitivity')}
+        basis = {k: v for k, v in unit.items() if k not in ('current_price', 'decision_quote', 'scenarios', 'protection')}
+        action = {k: v for k, v in result.items()
+                  if k not in ('reason', 'report_focus', 'direction_comparison', 'unit_assessment')}
+        return action, basis, contract, scenarios, protection
+
+    left, right = origin['payload'], adopted['payload']
+    policy = left['policy']
+    position = policy.get('position_confirmation') or {}
+    return (origin['source_ref'] == adopted['source_ref'] and origin['version'] <= adopted['version']
+            and left['market'] == right['market'] and policy == right['policy']
+            and policy.get('position_account') == 'MAIN' and policy.get('position_status') in {'ABSENT', 'PRESENT'}
+            and position.get('status') == policy['position_status']
+            and position.get('source') in trading_decisions.MAIN_POSITION_SOURCES
+            and bool((left.get('account_basis') or {}).get('snapshot'))
+            and left['account_basis'] == right.get('account_basis')
+            and terms(left['result']) == terms(right['result']))
+
+
+def reconcile_direction_updates(db, destination, at, *, confirmed=None):
+    """Link unassigned automatic notices to their own round's verified final direction."""
+    from .trading import material_key
+    active = list(_records(db, destination))
+    if any('obligation_id' not in item for item in active):
+        return  # An unresolved attempt, draft or correction can still own the passage.
+    objects = Entities(db)
+    groups = {}
+    for item in active:
+        if not _unassigned_direction(item):
+            continue
+        ref = item['decision']
+        origin = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if (origin and trading_decisions.binding(origin) == ref and origin.get('source_ref')
+                and (confirmed is None or confirmed.get('run_ref') == origin['source_ref'])
+                and origin['known_ms'] <= millis(item['created_at'])):
+            groups.setdefault(origin['source_ref'], []).append((item, origin))
+    for run_ref, group in groups.items():
+        if confirmed is not None:
+            refs = [{'report_id': confirmed['report_id'], 'attempt_id': confirmed['receipt']['attempt_id']}]
+        else:
+            refs = (db.metadata(material_key(run_ref)) or {}).get('confirmed_reports', ())
+        for pointer in refs:
+            key = pointer['report_id']
+            if not key.startswith(REPORT):
+                continue
+            row = objects.get('DELIVERY', key)
+            report = (row or {}).get('payload') or {}
+            if (report.get('run_ref') != run_ref or report.get('report_id') != key or row['active']
+                    or (report.get('receipt') or {}).get('attempt_id') != pointer['attempt_id']):
+                continue
+            try:
+                adopted = _confirmed_direction(db, report, destination, at)
+            except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+                continue  # Incomplete historical evidence cannot discharge an obligation.
+            if not adopted:
+                continue
+            receipt = report['receipt']
+            assistant = receipt['assistant']
+            line = report['position_line']
+            for item, origin in group:
+                identifier = item['obligation_id']
+                if (identifier in report['obligation_ids'] or utc(item['created_at']) > utc(report['created_at'])
+                        or not _same_direction_basis(origin, adopted)):
+                    continue
+                notice = _by_id(db, identifier, OBLIGATION)
+                if not notice['active'] or notice['version'] != 1 or notice['payload'] != item:
+                    continue
+                _check_decision_coverage(db, item, report['decisions'], _restore_links(assistant['body']),
+                                         {'excerpt': line}, line, report['document'])
+                proof = {'source': 'CONFIRMED_DIRECTION', 'decision': trading_decisions.binding(adopted),
+                         'receipt_ref': assistant['record_ref'], 'checked_at': receipt['checked_at']}
+                _close_obligation(db, notice, assistant['completed_at'], key, coverage=proof)
 
 
 def reconcile_daily_updates(db, destination, at):

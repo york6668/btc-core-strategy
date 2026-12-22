@@ -136,6 +136,8 @@ current_spot.paths 逐腿按可见卖盘、限价规则和数量步长核支出�
 
 ## 最后表达与验收
 
+同轮多次保护测算可以共用最终方向的一次实收。只补记同一市场、账户、持仓、保护动作和条件下，尚未分配且原文确已覆盖的普通自动提醒。保留各次测算和实际展示版本。跨轮、专门风险、另有期限、在途稿、未复核段落及继承的有限风险稿不自动核销。实收证明曾经展示，当下是否可用仍按报价、时限与最新证据另判。
+
 日报首屏给出正式组合的当前选择和决定性理由。盘中先说明改变的风险、净补偿、适用条件或行动。公开作者把跨市场传导和分歧综合成该情景在现价的投资判断，逐组依据在 cross_market 回查。各组引用采纳的决定和原币金额。对冲单列实际现货敞口、加强或减弱保护的得失以及改判依据，主账户数量未知时使用有依据的条件判断。完整比较留在个人决定；语义复核逐项核对正文与其引用的确切处理及依据。
 
 现行 `trading.personal` 返回已采纳的组合及其成员，`trading.report` 引用确切市场、组合和所用成员版本。旧版 `decision_results`、`priorities` 和 `allocation_choice.exposure_decisions` 用于原结果查证。正文先交付独立市场判断，再表达组合选择、适用条件和改判依据。事实变化先重评依赖它的个人决定。
@@ -253,6 +255,8 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 个人阶段用 `trading.personal {performance:{from_at,to_at?,kind?,limit?,grouped?}}`，按实收区间核原件、重复、明确期限和到期缺口。到期按原 target、condition_id、evidence、explanation 和 benchmark_comparison 提交 `trading.review`。仅核收益时用 outcome=MEASURED，原经济条件保持独立。比较给 kind、clock、start_at、end_at、basis。DELIVERED 另给 report_id，按确切实收后首个可比价衡量。DECISION 按形成后算，只用于分析延迟。原研究价作参照。终点不得延长，未满期、未触发、缺成本、未送达和仅有复核时点的代理样本分列。重叠窗口、同一市场观察和同一计划日的多次复评不能当独立胜率。实收后若原触发价从未出现，保留未触发，仅作机会成本对照。均不推断个人成交。
 
 汇总看 opportunity_counts。定投按同组、日历、计划日、币种、预算和检查点归并，补仓按组内已登记的机会、批次或同一组原始条件归并，保护按同一标的、期限类型和终点归并。grouped=true 时 limit 限制展示组数，每组 revisions 保留区间内各版原件引用、实收时刻、动作与期限。不能识别的单列 unidentified，不能相加当作独立机会。比较效果按原时点逐版核验，不挑结果最好的一版。逐项取样和登记仍用默认明细。
+
+按原决定、主账户费率及原发送和回读盘口重核保护。quote_review 保留核价结论，taker_reversal_at 标明 DISPATCH 或 READBACK。原时钟未核实的继续列 UNVERIFIED。reliability 中 quote_review_counts 只统计已到期且去重、不重叠的窗口。proxy_metrics 保留所有符合取样条件的代理对照，in_range_proxy_metrics 单列其中核价仍在范围内的子集。before_slippage_per_btc 按每 BTC 两边吃单费和已核资金费比较新开与不开。缺真实滑点仍为测算，不能计入已核净收益。
 
 - MONTHLY、TOPUP、SPOT 用 price_paths，按原资产列 {unit,entry,exit,distribution?,distribution_basis?}。entry 与 exit 各用 {source,quote,price}，引用本次 evidence 的原行情及标时，核实同一资产、权利、复权、汇率和成交方向。若分配另计要注明依据，避免重复。服务据此复算收益。MONTHLY 起点不早于政策日，另给 cash_pct 与各比较档的 costs、cost_basis，或有依据的 net_returns=true。原 checkpoint 缺失不事后补造。
 - 定投和补仓若无法在原截止时刻取得可比报价，按以下方法在原期限内核价格代理。benchmark_comparison 的 start_at、end_at 分别用 performance 返回的 eligible_ms、due_ms 转成带时区的时刻，不移动截止、不把采集时间写成收市时间。保留 cash_pct、原各档的 costs 或补仓的 entry_cost 和 exit_cost，另用 cost_basis 写明费用、单位、分配、折算、空档资金及适用限制。不可宣称 net_returns、提交端点推测的回撤或用假设费用报真实净收益。以 MEASURED 单独提交，performance 单列 PRICE_PROXY，后续有更完整的同窗观察优先采用。缺原期限、权利不明足以翻转结论或无有效样本时按缺口处理。
