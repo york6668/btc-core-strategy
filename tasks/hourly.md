@@ -4,6 +4,15 @@
 
 公开研判用本轮 `holding_inputs.BTC.realized_cost` 同日完整的价格和 MVRV 核对已实现成本。若有 `review.btc_realized_cost_to_reassess`，复核最新日期、数值及估值影响。可省略重复的 `assessments.BTC_REALIZED_COST`，保留时写本轮隐含成本美元值。历史比较注明日期放在估值依据中，不把已补齐的数值继续写成缺失。
 
+## 同轮取证和等待
+
+从本轮物理发布目录一次读取 `scripts/native_exec.js`，用 `const io = eval(source)({tools, load, store})` 在原生工具单元内复用。首次调用根据本轮任务和闭环方法定位所需章节，合并读取相关正文。不要每次查询都重新打印全部方法、源码、账户快照或报告。
+
+- 对可在当前会话保留回执的本机命令，用 `await io.run({key, argv, workdir, max_output_tokens})`。key 区分运行、动作和取样批次，同一尝试保持原键。外层工具等待设为 60 秒。仍为 RUNNING 时用 `io.poll(key, {yield_time_ms:30000})` 续读原进程。按 `io.read(key).history` 顺序拼接各段 output，检查退出码及截断。结果不明、异常或中断先核原回执，不重新发起。不得将密钥、受保护正文或发送载荷写入参数或会话存储。
+- 同一阶段相互独立的只读请求用一个工具单元 `await Promise.allSettled(requests.map(r => io.run(r)))`，逐项核对结果。需节点内处理的材料在原节点合并计算，只返回获准的决定性字段。交易写入、可能落库的取价、账户刷新和投递仍按原顺序与身份执行。
+- 首读完整核对。在同轮、同来源、同方法和参数、同公开或个人范围内复查完整 JSON 对象，用 `io.changes(previous, current)` 取 changed 和 removed，结合原件检查变更及删除的影响。缺页、截断、错误或来源不一致时不能按无变化处理。只有在已核同一版本且无需新取样时才直接复用。每次写入后重读受影响状态。
+- 用正式 review 和前后差异定位需要重算的对象，沿用仍有效的原依据。另核时效、到期条件、跨产品传导、未决事项和本轮交付义务。无变化时省去反复解释和重复试算，仍完成规定的取证、独立判断、采纳、反馈、报告及核收。不得由字段相同直接推断静默。
+
 ## 公开冻结后核对主账户
 
 先调原生入口 `trading.personal_ready`。首次绑定前由宿主用 Mac 独立只读程序按需核主账户现货、理财、合约、机器人钱包和到期的现货费率，写回 Docker。主账户现货回执也在此时核对，同轮重复进入和绑定时复用。分别核 `futures_refresh.next`、`trading_bots_refresh.next`、`spot_fees_refresh.next`、`spot_totals_refresh.next`。以回读结果确定是否补查网页。`local_check` 仅说明本机读取结果。不要自行启动设置、读取密钥、运行其他任务或拿代理账户代替。

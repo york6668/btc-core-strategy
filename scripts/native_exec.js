@@ -84,5 +84,27 @@
         max_output_tokens:options.max_output_tokens ?? 2000}));
     } catch (error) { return unknown(value, error); }
   }
-  return {submit, poll, read:key => copy(load(prefix + key) ?? null)};
+  // One native invocation. Never replay a write, even after a lost reply.
+  async function run(request) {
+    let result = await submit({...request, yield_time_ms:request.yield_time_ms ?? 20000});
+    if (result.state === 'RUNNING') {
+      result = await poll(request.key, {yield_time_ms:30000,
+        max_output_tokens:request.max_output_tokens});
+    }
+    return result;
+  }
+  // Compare already decoded JSON from the same run and operation scope.
+  // Arrays and changed sections stay intact. Absence is distinct from null.
+  function changes(before, after) {
+    for (const item of [before, after]) {
+      if (!item || typeof item !== 'object' || Array.isArray(item))
+        throw Error('two JSON objects required');
+    }
+    const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+    const removed = Object.keys(before).filter(key => !has(after, key));
+    const changed = Object.fromEntries(Object.entries(after).filter(([key, value]) =>
+      !has(before, key) || JSON.stringify(before[key]) !== JSON.stringify(value)));
+    return {changed, removed};
+  }
+  return {submit, poll, run, changes, read:key => copy(load(prefix + key) ?? null)};
 })
