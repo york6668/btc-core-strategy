@@ -15,27 +15,54 @@ def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
 
 
-def cloud_reviews(previous, updates, run):
+def _review_identity(source):
+    if set(source) == {'channel', 'partial', 'run_id', 'completed_at'}:
+        return ('run', decisions._text(source['run_id'], 'original cloud result'))
+    if (source.get('channel') in ('HOURLY', 'DAILY')
+            and set(source) == {'channel', 'partial', 'report_id', 'record_ref', 'activity_minute'}):
+        return ('activity', source['channel'], source['report_id'])
+    raise ValueError('cite one native run or one private assistant activity linked to a confirmed reply')
+
+
+def _check_activity(db, source, run, previous):
+    """Validate the cited local reply and time bounds. The author verifies the actual private activity."""
+    from datetime import timedelta
+    from . import trading, trading_delivery
+    moment = utc(source['activity_minute'])
+    if moment.astimezone(trading_delivery.DAY).isoformat(timespec='minutes') != source['activity_minute']:
+        raise ValueError('use the original displayed activity minute in Japan time without invented seconds')
+    receipt = trading.assistant_receipt(db, run, source['report_id']) if db is not None else None
+    if not receipt or receipt['record_ref'] != source['record_ref']:
+        raise Conflict('the assistant activity must identify the exact confirmed reply at this destination')
+    if moment > utc(run['known_at']) or utc(receipt['checked_at']) >= moment + timedelta(minutes=1):
+        raise Conflict('the activity minute is outside the confirmed reply and decision window')
+    if previous and (source['record_ref'] != previous['record_ref'] or moment < utc(previous['activity_minute'])):
+        raise Conflict('the assistant review regressed or the confirmed reply changed')
+
+
+def cloud_reviews(previous, updates, run, *, db=None):
     """Repricing retains this run's assessment. Only open issues cross runs."""
     from .contracts import CLOUD_REVIEW
     at = run['known_at']
     same_run = previous and previous['source_ref'] == run['ref']
     rows = previous['payload'].get('cloud_reviews', ()) if previous else ()
-    prior = {row['source']['run_id']: row for row in rows}
+    prior = {_review_identity(row['source']): row for row in rows}
     retained = {key: row for key, row in prior.items() if same_run or row['disposition'] == 'PENDING'}
     seen = set()
     for row in updates or ():
         source = row['source']
-        key = decisions._text(source['run_id'], 'original cloud result')
-        if key != source['run_id'] or key in seen:
+        key = _review_identity(source)
+        if key in seen or (key[0] == 'run' and key[1] != source['run_id']):
             raise ValueError('use each original cloud result once')
         seen.add(key)
-        completed = utc(source['completed_at'])
-        if completed > utc(at):
-            raise Conflict('the cited review was not available at this decision time')
-        if key in prior:
-            old = prior[key]['source']
-            if source['channel'] != old['channel'] or completed != utc(old['completed_at']):
+        old = prior[key]['source'] if key in prior else None
+        if key[0] == 'activity':
+            _check_activity(db, source, run, old)
+        else:
+            completed = utc(source['completed_at'])
+            if completed > utc(at):
+                raise Conflict('the cited review was not available at this decision time')
+            if old and (source['channel'] != old['channel'] or completed != utc(old['completed_at'])):
                 raise Conflict('the original review identity or completion time changed')
         fields = {k: decisions._text(row[k], 'cloud review ' + k) for k in CLOUD_REVIEW['required'] if k != 'source'}
         retained[key] = {'source': source, **fields, 'reviewed_at': at}

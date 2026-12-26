@@ -255,9 +255,14 @@ PERSONAL_DECISION_FIELDS = (
     ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
 )
 CLOUD_REVIEW = obj({
-    'source': obj({'channel': {'type': 'string', 'enum': ['RISK', 'WEEKLY', 'ASIA', 'HOURLY', 'DAILY']},
-                   'run_id': TEXT, 'completed_at': TIME, 'partial': {'type': 'boolean'}},
-                  ['channel', 'run_id', 'completed_at', 'partial']),
+    'source': {**obj({'channel': {'type': 'string', 'enum': ['RISK', 'WEEKLY', 'ASIA', 'HOURLY', 'DAILY']},
+                      'run_id': TEXT, 'completed_at': TIME, 'partial': {'type': 'boolean'},
+                      'report_id': TEXT, 'record_ref': TEXT, 'activity_minute': TEXT}, ['channel', 'partial']),
+               'oneOf': [{'required': ['run_id', 'completed_at']},
+                         {'required': ['report_id', 'record_ref', 'activity_minute'],
+                          'properties': {'channel': {'enum': ['HOURLY', 'DAILY']}}}],
+               'description': 'Use the native run and completion time, or the actual linked receipt and displayed '
+                              'JST minute (YYYY-MM-DDTHH:MM+09:00) for a private activity lacking native run details.'},
     'difference': TEXT, 'preference': TEXT,
     'disposition': {'type': 'string', 'enum': ['ADOPT', 'MAINTAIN', 'PENDING']},
     'basis': TEXT, 'recheck_when': TEXT,

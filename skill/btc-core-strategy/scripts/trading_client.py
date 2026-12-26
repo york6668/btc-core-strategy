@@ -171,7 +171,8 @@ def _assistant_review_source(config, response):
     result = response.get('result') or {}
     if (not response.get('ok') or not result.get('market')
             or not (result.get('account_snapshot') or {}).get('reference')
-            or not any(r.get('disposition') == 'PENDING' for r in result.get('cloud_reviews', ()))):
+            or not (result.get('assistant_review_receipt') or
+                    any(r.get('disposition') == 'PENDING' for r in result.get('cloud_reviews', ())))):
         return response
     # A scheduled run can have a different working directory from the bound project.
     try:

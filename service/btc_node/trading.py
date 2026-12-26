@@ -782,6 +782,26 @@ def holding_risk_basis(view, inputs, at):
     return fingerprint(encode(risks))
 
 
+def assistant_receipt(db, run, report_id=None):
+    """Return only a confirmed reply at the bound destination, never an inferred assistant run."""
+    from . import trading_delivery as delivery
+    try:
+        target = destination(db)
+        if report_id is None:
+            latest = delivery.report_base(db, target, identity_only=True)
+            if not latest:
+                return
+            report_id = latest['report_id']
+        record = delivery._by_id(db, report_id, delivery.REPORT)
+        if record['recorded_ms'] > millis(run['known_at']):
+            return
+        link = delivery.receipt_link(record['payload'], run['ref'], target)
+        if link and link['report_id'] == report_id and utc(link['checked_at']) <= utc(run['known_at']):
+            return {k: link[k] for k in ('report_id', 'record_ref', 'run_ref', 'checked_at')}
+    except (Conflict, ValueError):
+        return
+
+
 def personal_context(db, run, release):
     from . import trading_decisions as decisions, trading_outcomes
     market = frozen_market(db, run)
@@ -842,13 +862,23 @@ def personal_context(db, run, release):
                 monthly.append({'subject': subject, **c, 'public_review': matched[c['id']]})
             else:
                 targets.append({'subject': subject, **c})
+    reviews = portfolio['payload'].get('cloud_reviews', []) if portfolio else []
+    receipt = assistant_receipt(db, run) if account_ref else None
+    # An acknowledged warning can still leave an unresolved allocation exposed to open buys.
+    exposed = any((prior.get('cash') or {}).get('pending_buys')
+                  and any(g['decision'] == 'UNRESOLVED' for g in prior.get('groups', {}).values())
+                  for policy in scope.values() if (prior := policy.get('prior_topup')))
+    if (receipt and portfolio and portfolio['recorded_ms'] >= millis(receipt['checked_at'])
+            and not exposed and not any(r['disposition'] == 'PENDING' for r in reviews)):
+        receipt = None
     return {'market': reference(market), 'market_inputs': inputs,
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
                                  if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
-            'cloud_reviews': portfolio['payload'].get('cloud_reviews', []) if portfolio else [],
+            'cloud_reviews': reviews,
+            **({'assistant_review_receipt': receipt} if receipt else {}),
             'scenario_review': trading_portfolio.scenario_review(db, active, market),
             'protection_due': trading_outcomes.due_protection(db, run['known_at']) if account_ref else None,
             'review': review, 'review_targets': targets, 'monthly_rechecks': monthly}
@@ -1134,7 +1164,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
     assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
-    differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run)
+    differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run, db=db)
     if differences:
         assessed['cloud_reviews'] = differences
     submitted = {proposal['subject']: proposal for proposal in decisions}
