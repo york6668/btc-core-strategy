@@ -1397,11 +1397,18 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
         assets = sorted(assets)
         if assets != [subject]:
             topic.append(assets)
+        else:
+            assets = None
     issue = 'trading/research/' + identity(*topic)
-    refs = public_evidence(db, evidence)
+    refs = sorted(public_evidence(db, evidence), key=encode)
     entities = Entities(db)
     previous = entities.get('RESEARCH', issue)
-    input_digest = 'sha256:' + identity(*topic, sorted(refs, key=encode))
+    input_digest = 'sha256:' + identity(*topic, refs)
+    if previous and previous['payload']['input_digest'] == input_digest:
+        # Preserve an existing spelling and order when replaying an unchanged question.
+        assets = previous['payload'].get('assets')
+        if sorted(previous['dependencies'], key=encode) == refs:
+            refs = previous['dependencies']
     claim_scope = ('btc/market/' if scope == 'PUBLIC' else 'btc/portfolio/') + issue.rsplit('/', 1)[-1]
     phase = 'PUBLIC' if scope == 'PUBLIC' else 'PORTFOLIO'
     if outcome is not None and (not isinstance(outcome, dict) or not outcome.get('conclusion')
