@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -165,6 +166,24 @@ def read_native_result(config, root, outcome, *, receiving_run=None):
                for key in ('started_at', 'completed_at')}}
 
 
+def _assistant_review_source(config, response):
+    """Locate the project's private review thread only for an open, post-freeze comparison."""
+    result = response.get('result') or {}
+    if (not response.get('ok') or not result.get('market')
+            or not (result.get('account_snapshot') or {}).get('reference')
+            or not any(r.get('disposition') == 'PENDING' for r in result.get('cloud_reviews', ()))):
+        return response
+    # A scheduled run can have a different working directory from the bound project.
+    try:
+        entry = (Path(config['project_dir']) / 'AGENTS.md').read_text(encoding='utf-8')
+    except (OSError, UnicodeError):
+        return response
+    matches = re.findall(r'\[原助手活动与私聊\]\((https://chatgpt\.com/dots/[a-zA-Z0-9~-]+\?roomId=[a-zA-Z0-9-]+)\)', entry)
+    if len(matches) != 1:
+        return response
+    return {**response, 'result': {**result, 'assistant_review_source': matches[0]}}
+
+
 def request(config, run_id, arguments, stdin):
     key = hashlib.sha256(run_id.encode()).hexdigest()
     root = Path(config['release_root']).resolve()
@@ -312,4 +331,7 @@ def request(config, run_id, arguments, stdin):
         params = {**params, 'expected_destination': config['report_destination']}
     if method == 'trading.research' and params.get('outcome') is not None:
         params = {**params, 'outcome': read_native_result(config, root, params['outcome'], receiving_run=run)}
-    return call(method, params, value.get('operation_id'))
+    response = call(method, params, value.get('operation_id'))
+    if method == 'trading.personal' and not params.keys() & {'operation_records', 'monthly_comparison', 'topup_comparison'}:
+        return _assistant_review_source(config, response)
+    return response

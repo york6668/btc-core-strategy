@@ -1775,9 +1775,19 @@ def invoke(db, method, params):
     if action == 'source':
         material(db, run)
         digest = params['digest'].removeprefix('sha256:')
-        if not db.metadata('trading.public.' + digest):
+        meta = db.metadata('trading.public.' + digest)
+        if not meta:
             raise ValueError('public source identity not found')
-        return db.value(digest)
+        original = db.value(digest)
+        if 'spot_utc_day' in params:
+            from .binance_prices import spot_day_flow
+            if (meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest
+                    or any(meta.get(k) != original.get(k) for k in ('observed_at', 'known_at'))
+                    or not millis(original['observed_at']) <= millis(original['known_at']) <= millis(run['known_at'])):
+                raise ValueError('select a registered public spot original available by this cutoff')
+            return {'source': {'type': 'BLOB', 'digest': digest},
+                    **spot_day_flow(original, params['spot_utc_day'])}
+        return original
     if action == 'research_archive':
         material(db, run)
         if params['scope'] == 'PERSONAL':

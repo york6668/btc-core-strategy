@@ -16,7 +16,7 @@ import re
 import tempfile
 from time import monotonic
 from urllib.error import URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from zoneinfo import ZoneInfo
@@ -154,6 +154,41 @@ def _spot_days(rows, end):
     if not days:
         raise ValueError('no completed daily spot observations')
     return days
+
+
+def spot_day_flow(source, day):
+    """Reconcile one closed UTC day in an original spot kline receipt, in the pair's quote units."""
+    url = urlsplit(source.get('url', ''))
+    args = parse_qsl(url.query, keep_blank_values=True)
+    fields = dict(args)
+    symbol = fields.get('symbol', '')
+    if (url.scheme != 'https' or url.netloc not in ('api.binance.com', 'data-api.binance.vision')
+            or url.path != '/api/v3/klines' or url.fragment or len(args) != len(fields)
+            or fields.get('interval') != '1d' or fields.get('timeZone', '0') != '0'
+            or not re.fullmatch('[A-Z0-9]+', symbol)):
+        raise ValueError('select an original Binance spot UTC daily kline source for a single symbol')
+    if not isinstance(day, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day):
+        raise ValueError('specify the exact UTC date YYYY-MM-DD')
+    target = date.fromisoformat(day)
+    opened = millis(day + 'T00:00:00Z')
+    if (('startTime' in fields and int(fields['startTime']) > opened)
+            or ('endTime' in fields and int(fields['endTime']) < opened)):
+        raise ValueError('requested day lies outside the registered spot query')
+    rows = json.loads(source['content'], parse_float=Decimal)
+    if not isinstance(rows, list):
+        raise ValueError('expected an array of original spot candles')
+    # The exchange close is an inclusive millisecond. Never take a later retrieval
+    # as proof that a partial observation was complete at its original cutoff.
+    end = min(millis(source['known_at']), millis(source['observed_at']) + 1)
+    try:
+        values = _spot_days(rows, end).get(target)
+    except (ArithmeticError, OSError) as exc:
+        raise ValueError('invalid spot candle amounts or timestamps') from exc
+    if not values:
+        raise ValueError('the requested complete UTC day is absent from this source')
+    price, turnover, net = values
+    return {'symbol': symbol, 'day': day, 'close': str(price), 'turnover_quote': str(turnover),
+            'net_taker_buy_quote': str(net), 'observed_at': source['observed_at'], 'known_at': source['known_at']}
 
 
 def _spot_history(symbol, rows, end):

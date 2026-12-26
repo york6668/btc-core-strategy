@@ -311,7 +311,9 @@ TRADING_FIELDS = {
                          'unchanged_spot_risk': obj({'base_report_id': TEXT, 'portfolio': OBJECT, 'reason': TEXT},
                                                     ['base_report_id','portfolio','reason'])},
                         ['outcome','reason','evidence']),
-    'source': ({'digest': TEXT}, ['digest']),
+    'source': ({'digest': TEXT, 'spot_utc_day': {**TEXT, 'description':
+                'For a registered Binance spot daily kline, calculate turnover and net taker buying in quote units '
+                'for one closed UTC day (YYYY-MM-DD). Omit for the unchanged original.'}}, ['digest']),
     'research_archive': ({'scope': SCOPE, 'request_id': TEXT, 'phase': TEXT, 'evidence_id':TEXT},
                          ['scope','request_id','phase']),
     'research_result': ({'object_id': TEXT, 'version': BUSINESS_VERSION, 'digest': TEXT}, ['object_id','version','digest']),
