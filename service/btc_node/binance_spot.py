@@ -179,6 +179,11 @@ def observation(body, item, name):
                 raise ValueError('incomplete equity lookup')
             if not item['rows']:
                 return {**meta, 'gap': 'SYMBOL_NOT_LISTED'}
+            if (len(item['rows']) == 1 and isinstance(item['rows'][0], dict)
+                    and item['rows'][0].get('symbol') == name.removeprefix('equity.')
+                    and set(EQUITY_COLUMNS) - item['rows'][0].keys() == {'minQty'}):
+                # A valid balance and a quantity step are not a minimum order size.
+                return {**meta, 'gap': 'MISSING_MIN_QTY'}
             rows = unique(item['rows'], equity_rule)
             if set(rows) != {name.removeprefix('equity.')}:
                 raise ValueError('wrong equity rule')
@@ -360,6 +365,8 @@ def summary(ledger, *, proof=False):
               'scopes': status, 'history': api['history']}
     if api.get('equity_rules'):
         result['equity_rules'] = {k: scope_status(v, proof=proof) for k, v in api['equity_rules'].items()}
+    if proof and api['origin'].get('channel') == 'MACOS_KEYCHAIN':
+        result['inventory'] = signed_inventory(ledger)
     return result
 
 
@@ -538,56 +545,118 @@ WALLETS = {'Spot': '现货账户', 'Funding': '资金账户', 'Earn': '理财账
            'USDⓈ-M Futures': '合约账户（U本位）', 'COIN-M Futures': '合约账户（币本位）'}
 
 
-def components(web, scope):
+def funding_equities(wallets):
+    """Funding carries stock settlement codes. Keep the raw code in the signed receipt."""
+    funding = wallets.get('rows', {}).get('Funding', {}).get('assets', {})
+    return {code: code[3:] for code in funding if re.fullmatch(r'EQ_[A-Z][A-Z0-9.-]{0,15}', code)}
+
+
+def signed_inventory(ledger):
+    """On-demand readback from this receipt only, without a website valuation or a run binding."""
+    from .binance_ledger import trading_bots_view
+    api = ledger['main_api']
+    spot, wallets = api['spot.account'], api['wallets']
+    result = {'as_of': wallets.get('as_of'), 'assets': {}, 'gaps': {}}
+    if (api['origin'].get('channel') != 'MACOS_KEYCHAIN'
+            or ledger.get('trading_bots', {}).get('origin') != api['origin']):
+        result['gaps']['wallets'] = 'WALLET_RECEIPT_MISMATCH'
+    elif 'rows' not in spot:
+        result['gaps']['spot.account'] = spot.get('gap', 'MISSING_DETAIL')
+    else:
+        result['wallets'] = {name: {'active': row['active'], 'count': len(row['assets'])}
+                             for name, row in wallets.get('rows', {}).items() if 'assets' in row}
+        bots = trading_bots_view(ledger)
+        if 'assets' in bots:
+            result['wallets']['Trading Bots'] = {'active': True, 'count': len(bots['assets'])}
+        view = {'main_api': {'wallets': wallets, 'flexible': api['earn.flexible']},
+                'trading_bots': bots}
+        scope = {'tool': SPOT_TOOL, 'status': 'CURRENT', 'as_of': spot['as_of'],
+                 'view': {'balances': spot['rows']}}
+        result['assets'] = components(view, scope, gaps=result['gaps'])
+    return result
+
+
+def components(web, scope, *, gaps=None):
+    gaps = {} if gaps is None else gaps
     api = web.get('main_api') or {}
     wallets = api.get('wallets') or {}
     bots = web.get('trading_bots') or {}
-    if (scope.get('tool') != SPOT_TOOL or 'rows' not in wallets or not wallets['rows']
+    observed = api.get('scopes', {}).get('spot.account', {})
+    if (scope.get('tool') != SPOT_TOOL or scope.get('status') != 'CURRENT'
+            or (observed and observed.get('as_of') != scope.get('as_of'))
+            or 'rows' not in wallets or not wallets['rows']
             or bots.get('gap') or bots.get('as_of') != wallets['as_of']
             or bots.get('channel') != 'MACOS_KEYCHAIN'):
+        gaps['wallets'] = wallets.get('gap') or bots.get('gap') or 'INCOMPLETE_WALLET_READ'
         return {}
     parts = {}
     for name, row in wallets['rows'].items():
         if row.get('gap'):
             if not row['active'] and not Decimal(row['btc_equivalent']):
                 continue
+            gaps[name] = row['gap']
             return {}
         key = WALLETS.get(name, name)
         if key in parts or key == '交易机器人':
+            gaps[name] = 'DUPLICATE_WALLET'
             return {}
         parts[key] = row['assets']
     if '现货账户' not in parts:
+        gaps['Spot'] = 'MISSING_DETAIL'
         return {}
     parts['交易机器人'] = bots.get('assets', {})
-    if any('quantity' not in r for r in parts['交易机器人'].values()):
-        return {}
+    for asset, entry in parts['交易机器人'].items():
+        if 'quantity' not in entry:
+            gaps[asset] = entry.get('gap', 'BOT_DETAIL_INCOMPLETE')
     result = {}
     spot = scope['view']['balances']
-    subjects = set(spot).union(web.get('overview', {}).get('assets', {}), *parts.values())
+    funding = dict(parts.get('资金账户', {}))
+    for code, ticker in funding_equities(wallets).items():
+        row = funding.pop(code)
+        if (ticker in spot or any(ticker in group for group in parts.values())
+                or any(code in group for key, group in parts.items() if key != '资金账户')):
+            gaps[ticker] = gaps[code] = 'AMBIGUOUS_EQUITY_SYMBOL'
+            continue
+        funding[ticker] = {**row, 'wallet_asset': code}
+    if '资金账户' in parts:
+        parts['资金账户'] = funding
     earn = api.get('flexible', {})
-    for asset in subjects:
-        if asset.startswith('LD') or not asset:
+    flex = defaultdict(Decimal)
+    for row in earn.get('rows', {}).values():
+        flex[row['asset']] += Decimal(row['quantity'])
+    subjects = set(spot).union(web.get('overview', {}).get('assets', {}), flex, *parts.values())
+    for asset in sorted(subjects):
+        if not asset or asset in gaps:
+            continue
+        if asset.startswith('LD') and asset[2:] in subjects and asset in spot:
+            if any(asset in group for group in parts.values()):
+                gaps[asset] = 'AMBIGUOUS_EARN_COMPONENT'
             continue
         current = spot.get(asset, {})
         native = Decimal(current.get('free', '0')) + Decimal(current.get('locked', '0'))
         if native != Decimal(parts['现货账户'].get(asset, {}).get('quantity', '0')):
+            gaps[asset] = 'SPOT_WALLET_DIFFERENCE'
             continue
         # LD and Simple Earn represent a claim on the same units. Either may be
         # incomplete. The wallet summary alone replaces the aggregate only once.
         certificate = spot.get('LD' + asset, {})
         shares = Decimal(certificate.get('free', '0')) + Decimal(certificate.get('locked', '0'))
-        flex = sum((Decimal(v['quantity']) for v in earn.get('rows', {}).values() if v['asset'] == asset), ZERO)
         wallet_earn = Decimal(parts.get('理财账户', {}).get(asset, {}).get('quantity', '0'))
-        if max(flex, shares) > wallet_earn or shares and 'rows' in earn and shares != flex:
+        if max(flex[asset], shares) > wallet_earn:
+            gaps[asset] = 'EARN_EXCEEDS_WALLET'
             continue
         prior = web.get('overview', {}).get('assets', {}).get(asset, {})
         if set(prior.get('wallets', {})) - set(parts):
+            gaps[asset] = 'WALLET_SCOPE_MISSING'
             continue
         if any('LD' + asset in balances for balances in parts.values()):
+            gaps[asset] = 'AMBIGUOUS_EARN_COMPONENT'
             continue
-        series = {k: {'quantity': r[asset]['quantity'], 'as_of': wallets['as_of']}
+        series = {k: {'quantity': r[asset]['quantity'], 'as_of': wallets['as_of'],
+                      **({'wallet_asset': r[asset]['wallet_asset']} if 'wallet_asset' in r[asset] else {})}
                   for k, r in parts.items() if asset in r}
         if not series and prior and Decimal(prior['quantity']):
+            gaps[asset] = 'WALLET_BALANCE_MISSING'
             continue
         if '现货账户' in series:
             series['现货账户']['available'] = current.get('free', '0')

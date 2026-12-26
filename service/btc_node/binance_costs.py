@@ -655,8 +655,17 @@ def finance_status(state):
 
 
 def products(ledger):
+    from .binance_spot import funding_equities
     rows = ledger.get('overview', {}).get('assets', {})
     result = dict.fromkeys(rows, 'SPOT')
+    wallets = ledger.get('main_api', {}).get('wallets', {})
+    equities = funding_equities(wallets)
+    for name, wallet in wallets.get('rows', {}).items():
+        for code in wallet.get('assets', {}):
+            if name == 'Funding' and code in equities:
+                result[equities[code]] = 'EQUITY'
+            else:
+                result.setdefault(code, 'SPOT')
     for key in ledger.get('main_api', {}).get('spot.account', {}).get('rows', {}):
         from .trading_accounts import SPOT_EARN_ASSETS
         result.setdefault(SPOT_EARN_ASSETS.get(key, key), 'SPOT')
@@ -1061,6 +1070,8 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
     overview = ledger.get('overview', {})
     assets = overview.get('assets', {})
     subjects = set(assets) | set(moves)
+    verified = (spot or {}).get('verified_wallets', {})
+    subjects.update(verified)
     subjects.update(bot_holdings or {})
     if connector:
         subjects.update(connector)
@@ -1089,6 +1100,15 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
             qty, end = Decimal(tracked['quantity']), tracked['as_of']
             # A newer signed quantity has no new displayed cost price. Keep the web observation unmodified.
             row = {'quantity_quantum': '0'}
+        elif a in verified and (not row or utc(verified[a]['as_of']) >= utc(row['as_of'])):
+            qty, end = Decimal(verified[a]['quantity']), verified[a]['as_of']
+            # The Funding wallet displays rounded shares. Never use the stock
+            # order step or an integer/trailing-zero balance as its precision.
+            funding = verified[a]['wallets'].get('资金账户', {})
+            scale = qty.as_tuple().exponent
+            quantum = (str(Decimal(1).scaleb(scale)) if scale <= -8 and funding.get('wallet_asset') == 'EQ_' + a
+                       else '0')
+            row = {**(row if row and Decimal(row['quantity']) == qty else {}), 'quantity_quantum': quantum}
         elif row:
             qty = Decimal(row['quantity'])
             end = row['as_of']
@@ -1133,7 +1153,12 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
         entry = {'quantity': num(qty), 'quantity_as_of': end, 'history_coverage': covered,
                  'quantity_quantum': (row or {}).get('quantity_quantum')}
         previous = (prior or {}).get('positions', {}).get(a, {})
-        check = _balance_check(moves.get(a, ()), end, qty, entry['quantity_quantum'], previous)
+        precision = entry['quantity_quantum']
+        if (a in verified and verified[a]['as_of'] == end and precision == previous.get('quantity_quantum')
+                and verified[a]['wallets'].get('资金账户', {}).get('wallet_asset') == 'EQ_' + a):
+            # A full tick between two readings at the same precision is a change.
+            precision = '0'
+        check = _balance_check(moves.get(a, ()), end, qty, precision, previous)
         movement_gap = a in disputed_trades or check is not None and check['status'] == 'UNRECONCILED'
         if check:
             entry['balance_reconciliation'] = check

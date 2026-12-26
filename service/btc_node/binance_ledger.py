@@ -1048,6 +1048,14 @@ def component_changes(overview, current, previous):
 def portfolio_holding(asset, row, spot):
     # The overview is one total; current connector balances replace matching wallet slices.
     # Never add a reported aggregate to its own constituents.
+    verified = spot.get('verified_wallets', {}).get(asset)
+    if verified and not row:
+        return {'status': 'NONZERO' if dec(verified['quantity']) else 'ZERO_IN_SCOPE',
+                'source': 'BINANCE_API_READONLY', 'quantity_basis': 'VERIFIED_WALLETS',
+                **verified, 'last_verified_quantity': verified['quantity'], 'current_components': {},
+                'newer_component_change': False, 'wallets_reconciled_at_web_capture': False,
+                'quantity_reconciliation': {'status': 'DIRECT_WALLET_COMPONENTS'},
+                'mixed_times': False, 'quantity_changed_since_valuation': None}
     wallets = copy.deepcopy(row['wallets'])
     original_total = dec(row['quantity'])
     quantity = original_total
@@ -1077,12 +1085,12 @@ def portfolio_holding(asset, row, spot):
         # A component alone can disprove an older aggregate. It cannot establish a new total.
         minimum = sum((dec(v['quantity']) for v in components.values()), Decimal(0))
         changed |= minimum > original_total + Decimal(row.get('quantity_quantum') or '0') / 2
-    verified = spot.get('verified_wallets', {}).get(asset)
     if verified and millis(verified['as_of']) >= millis(row['as_of']):
         return {'status': 'NONZERO' if dec(verified['quantity']) else 'ZERO_IN_SCOPE',
                 'source': 'BINANCE_API_READONLY', 'quantity_basis': 'VERIFIED_WALLETS',
                 **verified, 'last_verified_quantity': verified['quantity'], 'current_components': components,
-                'newer_component_change': changed, 'wallets_reconciled_at_web_capture': reconciled,
+                'newer_component_change': changed and millis(spot['as_of']) > millis(verified['as_of']),
+                'wallets_reconciled_at_web_capture': reconciled,
                 'quantity_reconciliation': {'status': 'DIRECT_WALLET_COMPONENTS'},
                 'web_quantity': row['quantity'], 'valuation_as_of': row['as_of'],
                 'last_web_value_usd': row['value_usd'], 'mixed_times': True,
