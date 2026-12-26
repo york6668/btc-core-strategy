@@ -214,6 +214,12 @@ def public_context(db, run):
         due = _open_market_checks(review)
         if due:
             review['unchecked_market_conditions'] = due
+            if not binding:
+                updates, missing = _updated_review_sources(db, current, review)
+                if updates:
+                    review['updated_sources'] = updates
+                if missing:
+                    review['unreadable_source_digests'] = sorted(missing)
     if review and not current['payload']['result'].get('findings'):
         review['investment_findings_to_adopt'] = True
     elif review and not binding:
@@ -446,8 +452,12 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                                     proposed.get('valuations', {}), research, snapshot.get('holding_inputs', {}))
     reviewed = []
     if condition_reviews is not None:
-        if not independent or result is None:
-            raise Conflict('submit condition_reviews only with a new independent public result, before freezing')
+        if not independent:
+            raise Conflict('submit condition_reviews only during the independent assessment, before freezing')
+        if result is None and (not current or market != reference(current)
+                               or any(not isinstance(row, dict) or row.get('impact', 'KEEP') != 'KEEP'
+                                      or row.get('judgement_change') is not None for row in condition_reviews)):
+            raise Conflict('a changed judgement needs a new result. Reuse only the exact current market with KEEP reviews')
         reviewed = _review_before_market(db, run, current, condition_reviews)
         # Persist the original review references with the freeze in this same transaction.
         prior = snapshot.get('independent_condition_reviews', [])
@@ -2852,7 +2862,7 @@ def _unchecked_due(state):
                     yield check
 
 
-def _open_market_checks(state):
+def _distinct_market_checks(state):
     """Multiple successors can still point at the exact same unresolved original review."""
     pending = {}
     for check in _unchecked_due(state):
@@ -2860,9 +2870,80 @@ def _open_market_checks(state):
         key = (source['kind'], source['object_id'], source['version'], source['digest'], check['id'])
         # Use the latest exact target of a continued test. Never join different original checks by name.
         if key not in pending or pending[key]['target']['version'] < check['target']['version']:
-            pending[key] = {'target': check['target'], 'condition_id': check['id'],
-                            'next_review_at': check['next_review_at']}
+            pending[key] = check
     return list(pending.values())
+
+
+def _open_market_checks(state):
+    return [{'target': c['target'], 'condition_id': c['id'], 'next_review_at': c['next_review_at']}
+            for c in _distinct_market_checks(state)]
+
+
+def _updated_review_sources(db, market, state):
+    """Locate later public material. A common URL does not determine any condition's outcome."""
+    def direct(dependencies):
+        return {r['digest'].removeprefix('sha256:') for r in dependencies
+                if r['type'] == 'BLOB' and r.get('relation', 'EVIDENCE') == 'EVIDENCE'}
+
+    missing = set()
+
+    def read(digest):
+        # Failure to read an optional historical source must not discard other live research.
+        try:
+            return db.value(digest)
+        except (OSError, Conflict, ValueError):
+            missing.add(digest)
+            return None
+
+    earlier = {}
+    for index, check in enumerate(_distinct_market_checks(state)):
+        if not check.get('review_ref'):
+            continue
+        old = read(check['review_ref']['digest'])
+        for digest in direct(old['dependencies'] if old else []):
+            earlier.setdefault(digest, []).append((index, check))
+    if not earlier:
+        return [], missing
+
+    def registered(digests, after):
+        names = sorted('trading.public.' + d for d in digests)
+        for pos in range(0, len(names), 500):
+            part = names[pos:pos + 500]
+            rows = db.rows('SELECT name,digest FROM node_metadata WHERE name IN (' +
+                           ','.join(['%s'] * len(part)) + ')', tuple(part))
+            for row in rows:
+                meta = read(row['digest'])
+                if (not meta or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
+                        or row['name'] != 'trading.public.' + meta['digest']
+                        or not after < millis(meta['known_at']) <= market['known_ms']):
+                    continue
+                doc = read(meta['digest'])
+                if (not doc or doc['known_at'] != meta['known_at'] or doc['observed_at'] != meta['observed_at']
+                        or millis(doc['observed_at']) > millis(doc['known_at'])):
+                    missing.add(meta['digest'])
+                    continue
+                yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
+
+    by_url = {}
+    for url, ref, doc in registered(earlier, -1):
+        by_url.setdefault(url, []).append((ref, fingerprint(doc['content'].encode())))
+    if not by_url:
+        return [], missing
+    first = min(c['review_known_ms'] for group in earlier.values() for _, c in group)
+    updates = []
+    for url, ref, doc in registered(direct(market['dependencies']), first):
+        for old, content in by_url.get(url, ()):
+            observed = millis(ref['observed_at'])
+            if observed < millis(old['observed_at']) or content == fingerprint(doc['content'].encode()):
+                continue
+            indices = [i for i, c in earlier[old['digest']]
+                       if millis(old['known_at']) <= c['review_known_ms'] < millis(ref['known_at'])
+                       and (not c.get('observation_end') or observed <= millis(c['observation_end']))]
+            if indices:
+                updates.append({'earlier': old, 'later': ref, 'source': doc['source'], 'unchecked_indices': indices})
+    updates.sort(key=lambda x: (x['unchecked_indices'][0], x['later']['known_at'],
+                                x['earlier']['digest'], x['later']['digest']))
+    return updates, missing
 
 
 def _unchecked_due_condition(state):

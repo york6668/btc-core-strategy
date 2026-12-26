@@ -324,7 +324,8 @@ TRADING_FIELDS = {
                 'result': MARKET_RESULT, 'expected_version': BUSINESS_VERSION,
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'See review.unchecked_market_conditions for distinct due '
-                    'targets. Submit individually evidenced public trading.review entries with a new result. '
+                    'targets. Use review.updated_sources to locate later originals. Submit individually evidenced '
+                    'public reviews with a new result or KEEP reviews with the exact reused market. '
                     'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '
                     'or next_review_at. Reviews are applied before adoption and share its transaction.'},
                 'forecast_comparisons': {'type': 'object', 'description': 'Per market slug give conclusion, reason, '
