@@ -217,6 +217,7 @@ def _reprice(previous, offer, basket, funds):
     actual = trading_entry.quoted_charges(charges, model, fills, amount)
     matched = _execution(amount, actual, fills)
     return {'previous_debit': original['debit'], 'current_debit': matched['debit'],
+            'net_units': original['net_units'],
             'saving': decisions._amount_text(Decimal(original['debit']) - Decimal(matched['debit'])),
             'funding_unit': matched['funding_unit'], 'previous_funding_unit': original['funding_unit']}
 
@@ -290,13 +291,16 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
         if same_thesis and latest.get('opportunity_id') and latest['opportunity_id'] != opportunity:
             raise Conflict('keep the same opportunity_id while accumulating the unchanged thesis')
         period_status = ('UNKNOWN' if not latest.get('period') else
-                         'SAME' if latest['period'] == period else 'CHANGED')
+                         'CHANGED' if latest['period'] != period else
+                         'ROLLED' if 'rolling_days' in period else 'SAME')
         matched = _reprice(latest, offer, basket, funds) if same_thesis else None
+        if period_status == 'ROLLED' and same_thesis and not matched:
+            raise Conflict('align the previous net quantities and costs at the current rolling horizon before adding')
         if same_thesis and matched and Decimal(matched['saving']) <= 0:
             raise Conflict('the same net quantities must cost less on the current executable book')
         if same_thesis and not matched and not any(v['price'] < 0 for v in changes.values()):
             raise Conflict('a new timestamp, tranche name or budget alone is not a better entry')
-        if not same_thesis or period_status != 'SAME':
+        if not same_thesis or period_status in ('CHANGED', 'UNKNOWN'):
             if not row.get('revaluation') or increment == latest.get('increment_basis', latest.get('basis')):
                 raise Conflict('support a revised value or a non-comparable horizon with new evidence and revaluation')
     record = {'basket': group, 'opportunity_id': opportunity, 'currency': basket['currency'],
@@ -307,7 +311,7 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
         record.update(previous_signal=latest['signal'], same_thesis=same_thesis,
                       period_status=period_status, matched_execution=matched, previous_period=latest.get('period'),
                       prior_edge_pct=latest.get('edge_pct') if period_status == 'SAME' else None, previous_amount=latest['amount'])
-        if not same_thesis or period_status != 'SAME':
+        if not same_thesis or period_status in ('CHANGED', 'UNKNOWN'):
             record['revaluation'] = decisions._text(row['revaluation'], 'effect of the revised holding value or horizon')
     if watch:
         record.update(entry=watch['entry'], valid_through=watch['valid_through'])
@@ -612,6 +616,21 @@ def exit_cost(terms, proceeds):
             fee = fee.quantize(Decimal('0.01'), rounding=ROUND_CEILING)
         total += fee / fx
     return total
+
+
+def rolled_discount(case, previous_amount, matched):
+    """Use the same net units, new exit date, current FX and exit fees on both sides of the price comparison."""
+    proceeds = {}
+    scenario = case['supported_case'].lower()
+    for asset, units in matched['net_units'].items():
+        leg = case['leg_values'][asset]
+        fx = Decimal(case['fills'][asset]['vwap']) / Decimal(leg['entry'])
+        settlement = Decimal(case['exit_terms'][asset]['quote_units_per_settlement'])
+        proceeds[asset] = Decimal(units) * Decimal(leg[scenario]) * fx / settlement
+    net = sum(proceeds.values()) - exit_cost(case['exit_terms'], proceeds)
+    return {side + '_edge_pct': decisions._amount_text(
+            100 * (net - Decimal(matched[side + '_debit'])) / Decimal(previous_amount))
+            for side in ('previous', 'current')}
 
 
 def net_cases(case, fees, funds, currency):

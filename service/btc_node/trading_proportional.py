@@ -1314,7 +1314,12 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                             net_after_exit=selected_case['net_after_exit'])
                 if item.get('previous_signal'):
                     prior_edge = item.get('prior_edge_pct')
-                    if (item.get('same_thesis') and item['period_status'] == 'SAME'
+                    if item.get('same_thesis') and item['period_status'] == 'ROLLED':
+                        matched = item['matched_execution']
+                        matched.update(trading_recovery.rolled_discount(selected_case, item['previous_amount'], matched),
+                                       rolling_days=item['period']['rolling_days'])
+                        prior_edge = item['prior_edge_pct'] = matched['previous_edge_pct']
+                    if (item.get('same_thesis') and item['period_status'] in ('SAME', 'ROLLED')
                             and (prior_edge is None or Decimal(item['edge_pct']) <= Decimal(prior_edge))):
                         raise Conflict('the new price must improve the comparable after-cost discount')
                     result['increment_review'] = {
@@ -1597,12 +1602,17 @@ def entry_text(group):
     if missing:
         words.append('、'.join(missing) + ' 的合并成本待核。')
     inc = group.get('increment_review') or {}
-    if inc.get('prior_edge_pct') is not None:
+    match = inc.get('matched_execution')
+    if match and match.get('rolling_days'):
+        words.append(f"两批起算时点不同。把上批净数量统一放到本次 {match['rolling_days']} 天期末，"
+                     f"按原成本和现成本估算的扣费回报分别为 {Decimal(match['previous_edge_pct']):.2f}% "
+                     f"和 {Decimal(match['current_edge_pct']):.2f}%。")
+    elif inc.get('revaluation'):
+        words.append(('两批估值期限无法直接比较。' if inc.get('period_status') in ('CHANGED', 'UNKNOWN')
+                      else '估值依据已变。') + inc['revaluation'])
+    elif inc.get('prior_edge_pct') is not None:
         words.append(f"上批同口径为 {Decimal(inc['prior_edge_pct']):.2f}%。")
-    elif inc.get('period_status') in ('CHANGED', 'UNKNOWN'):
-        words.append('两批估值期限无法直接比较。' + inc['revaluation'])
-    if inc.get('matched_execution'):
-        match = inc['matched_execution']
+    if match:
         words.append(f"按上批净得数量复算，本次入场少用约 {Decimal(match['saving']):.4g} U。")
     larger = review.get('scale_up') or {}
     if larger.get('amount') and larger.get('reason'):

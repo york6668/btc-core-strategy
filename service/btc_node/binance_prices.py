@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import html
@@ -169,6 +169,9 @@ def _spot_history(symbol, rows, end):
                                     'turnover_quote': str(sum(days[d][1] for d in dates)),
                                     'net_taker_buy_quote': str(sum(days[d][2] for d in dates))})
     if symbol in ('BNBBTC', 'BTCUSDT'):
+        previous = last - timedelta(days=30)
+        if previous in days:
+            result['preceding_30d_pct'] = str(100 * (days[last][0] / days[previous][0] - 1))
         # Align independent feeds by calendar dates, never by row index or a nearest available day.
         periods = []
         finish = last
@@ -186,7 +189,31 @@ def _spot_history(symbol, rows, end):
     return result
 
 
-def relative_observations(inputs):
+def _prior_fee_windows(comparisons, fees, receipt):
+    """A historical reconstruction at this retrieval. Never include the start day or a missing day's fees."""
+    # Only use the original chart that passed the BSC check in holding_observations.
+    chart = json.loads(receipt['content'])['totalDataChart']
+    days = {}
+    for ts, amount in chart:
+        day = datetime.fromtimestamp(ts, timezone.utc).date()
+        if day.isoformat() > fees['day']:
+            continue
+        try:
+            value = Decimal(str(amount))
+            if not value.is_finite() or value < 0 or day in days and days[day] != value:
+                value = None
+        except ArithmeticError:
+            value = None
+        days[day] = value
+    for item in comparisons:
+        start = date.fromisoformat(item['from'])
+        series = [days.get(start - timedelta(days=i)) for i in range(1, 61)]
+        if None not in series:
+            item['prior_30d_fees_usd'] = str(sum(series[:30]))
+            item['previous_30d_fees_usd'] = str(sum(series[30:]))
+
+
+def relative_observations(inputs, fee_receipt=None):
     """Pair non-overlapping completed windows by both endpoints. These are observations, not estimates."""
     pair = inputs.get('BNB', {}).get('BNBBTC', {})
     anchor = inputs.get('BTC', {}).get('BTCUSDT', {})
@@ -204,7 +231,22 @@ def relative_observations(inputs):
         pairs.append(period)
     if not pairs:
         return {}
-    return {'horizon_days': 90, 'windows': pairs, 'sources': [pair['source'], anchor['source']]}
+    result = {'horizon_days': 90, 'windows': pairs, 'sources': [pair['source'], anchor['source']]}
+    comparisons = list(pairs)
+    if pair.get('day') and pair['day'] == anchor.get('day'):
+        current = {'from': pair['day']}
+        for key, source in (('ratio', pair), ('btc', anchor)):
+            if 'preceding_30d_pct' in source:
+                current[key + '_preceding_30d_pct'] = source['preceding_30d_pct']
+        result['current'] = current
+        comparisons.append(current)
+    fees = inputs.get('BNB', {}).get('dailyFees')
+    if fees and fee_receipt:
+        _prior_fee_windows(comparisons, fees, fee_receipt)
+        if any('prior_30d_fees_usd' in c for c in comparisons):
+            result['sources'].append(fees['source'])
+            result['fee_history'] = 'RECONSTRUCTED_AT_RETRIEVAL'
+    return result
 
 
 def staking_snapshot(receipt):
@@ -225,7 +267,7 @@ def staking_snapshot(receipt):
 def _perpetual_history(spec, rows, end):
     funding = spec['series'] == 'funding'
     time_key, key = ('fundingTime', 'fundingRate') if funding else ('timestamp', 'sumOpenInterest')
-    observations = {}
+    observations, supply = {}, {}
     for row in rows:
         ts = row[time_key]
         if row['symbol'] != spec['symbol'] or type(ts) is not int or ts <= 0:
@@ -236,10 +278,22 @@ def _perpetual_history(spec, rows, end):
         if not value.is_finite() or not funding and value < 0 or ts in observations:
             raise ValueError('invalid or duplicate perpetual observation')
         observations[ts] = str(value)
+        # The optional CMC estimate is distinct from contract size, unlocks and net selling.
+        if not funding and row.get('CMCCirculatingSupply') is not None:
+            try:
+                quantity = Decimal(str(row['CMCCirculatingSupply']))
+                if quantity.is_finite() and quantity > 0:
+                    supply[ts] = str(quantity)
+            except ArithmeticError:
+                continue
     if not observations:
         raise ValueError('no perpetual observation by the cutoff')
-    return {'symbol': spec['symbol'], 'metric': key, 'unit': 'fraction' if funding else 'BNB',
-            'observations': [[ts, observations[ts]] for ts in sorted(observations)]}
+    result = {'symbol': spec['symbol'], 'metric': key, 'unit': 'fraction' if funding else 'BNB',
+              'observations': [[ts, observations[ts]] for ts in sorted(observations)]}
+    if supply:
+        result['circulating_supply'] = {'metric': 'CMCCirculatingSupply', 'unit': 'BNB',
+                                        'observations': [[ts, supply[ts]] for ts in sorted(supply)]}
+    return result
 
 
 def holding_observations(spec, receipt, cutoff):

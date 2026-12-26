@@ -9,7 +9,7 @@ description: 为配置指定的交易系统项目维护独立市场研判、资�
 
 ## 市场与组合
 
-公开冻结前逐项解决 `review.valuation_questions`。沿[从证据推到每单位价值](references/decision-design.md#从证据推到每单位价值)复用研究、核反例和情景估值。山寨币按实际持币需求和供给判断，财报不是前提。公开判断独立于私人预算。保护到期记录从已绑定账户的 `trading.personal.protection_due` 接续，优先处理当前有时效的决定。
+公开冻结前逐项解决 `review.valuation_questions`。先处理 `unresearched_assets`，核新观察对单位价值的传导。仍无可靠界限且影响选择时，按主任务第 2 项用 `trading.research` 登记真实问题并由原生研究作者核实。已有工作沿原题接续。沿[从证据推到每单位价值](references/decision-design.md#从证据推到每单位价值)复用研究、核反例和情景估值。山寨币按实际持币需求和供给判断，财报不是前提。公开判断独立于私人预算。保护到期记录从已绑定账户的 `trading.personal.protection_due` 接续，优先处理当前有时效的决定。
 
 业务版本引用使用对象名与日本自然日编号 `vYYYYMMDD-NN`。列表和详情查 `business_version`，跨轮引用在 `version_labels` 里按原对象和原版本查找。任务修订和故障处理各自按原对象计数。签收原文、证据摘要、政策指纹、技术键和原操作身份保持不变。
 

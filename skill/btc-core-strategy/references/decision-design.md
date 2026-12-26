@@ -83,7 +83,9 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 
 BNB 逐期核 BNB 原币实付、交易数和笔均实付，区分调费、应用结构变化与真实需求流失。另看 [BNB Chain 质押](https://www.bnbchain.org/en/bnb-staking) 和[供应机制](https://www.bnbchain.org/en/what-is-bnb)。`staking` 只记录展示总量及抓取时点，前后差可能含奖励或口径变化，净流入需另证。美元计费受币价影响。[DefiLlama 的 BSC 计算方法](https://github.com/DefiLlama/dimension-adapters/blob/master/fees/bsc.ts)中由链费推算的销毁与费用同源。另核逐块实际销毁、季度自动销毁和流通变化，算已减少的供应只扣一次。
 
-按供需推导单位价值，或在同一检查点按相对价值复算。用 `holding_inputs.BNB.relative_history` 的完整 90 天样本时，按当时可知的持币用途、流通、平台事件、BTC 环境和杠杆筛选。对比期初条件与期末比价，说明剔除旧机制的依据。替换参照期、剔除单个事件、复核供需，说明结论对样本的敏感度。其他期限另取对应样本。历史均价和当前比价均不能直接充当合理比价。缺少完整原币序列可用其他独立证据约束。参考 [Coinbase 的资金轮动分析](https://www.coinbase.com/institutional/research-insights/research/weekly-market-commentary/weekly-2025-07-25)，对照 BNBUSDT 与 BNBBTC 的主动成交差、合约持仓量、资金费率和深度，区分杠杆出清、杠杆追涨与现货需求。时机变化单独影响风险和可成交成本。
+`open_interest.circulating_supply` 来自[币安持仓量原件](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)内的 [CMC 流通量估计](https://support.coinmarketcap.com/hc/en-us/articles/360043396252-Supply-Circulating-Total-Max)。时点取该笔观察。与 BNB 数量计的未平仓量分开看，流通变化不能直接解释成解锁、卖出或质押赎回。
+
+按供需推导单位价值，或在同一检查点按相对价值复算。用 `holding_inputs.BNB.relative_history` 的完整 90 天样本时，按当时可知的持币用途、流通、平台事件、BTC 环境和杠杆筛选。先对照 current 和各窗口起点前 30 日 BTC 及比价变化，费用比较取起点前 30 日和再前 30 日的完整美元费。历史费用由本轮原件重建，核当时可知性和后续修订，不能充当当时已披露的独立原币证据。再看期末比价，说明剔除旧机制的依据。替换参照期、剔除单个事件、复核供需，说明结论对样本的敏感度。其他期限另取对应样本。历史均价和当前比价均不能直接充当合理比价。缺少完整原币序列可用其他独立证据约束。参考 [Coinbase 的资金轮动分析](https://www.coinbase.com/institutional/research-insights/research/weekly-market-commentary/weekly-2025-07-25)，对照 BNBUSDT 与 BNBBTC 的主动成交差、合约持仓量、资金费率和深度，区分杠杆出清、杠杆追涨与现货需求。时机变化单独影响风险和可成交成本。
 
 `holding_estimate.relative_terms` 提供 anchor、unit、source、quote、basis 及 base、adverse、适用的 risk_value 和 delayed 比价。anchor 是同一份 valuations 中独立估值的键。以 BNB 为例，unit 用 `BTC/BNB`，代表每枚 BNB 值多少 BTC。基准、压力和风险持续分别用对应的 BTC 单位价值乘对应比价。币种、持有期或检查点要一致。给原文引据，说明比价方向和幅度、最强反例及风险传导。若 BTC 的风险被抵消，给 offset_basis 和风险时比价，若有剩余损失则用 OPEN_RISK 和 risk_basis。由服务计算终值，避免重复计入共同冲击。
 
@@ -192,7 +194,7 @@ current_spot.paths 逐腿按可见卖盘、限价规则和数量步长核支出�
 
 缺项按 `attribution.missing_exit_break_even` 查相同情景下打平需收回的退出净额。整组含费实际支出减去已估部分净退出值，缺一项再除以其净得数量。留存现金按原币保留，另有可核等待收益时看 required_net_vs_wait。缺多项只能约束合计。打平条件用于定位证据，不能作为持有价值或改变原配比。局部试算、条件金额、正式预留分开。
 
-追加时沿用未变论据的 opportunity_id。用新深度、数量步长、费率和支付路径复算购得上批净量的支出，另核同口径整组扣费折价是否扩大。仅时间、订单大小、批次名或措辞变化都不能重复占款。期限改变或旧期限不明时给可比重估或明确说明不可比，引用新经济证据说明 revaluation。价值下修时重算两批及存量风险，持有依据受损时停新增并复评存量。
+追加时沿用未变论据的 opportunity_id。用新深度、数量步长、费率和支付路径复算购得上批净量的支出，另核同口径整组扣费折价是否扩大。同为滚动天数但起算点变化时，`increment_review.matched_execution` 用本批终值、汇率及退出费率，按上批净量和原预算分别扣原成本及当前成本，另列新选金额自身的扣费回报。仅时间、订单大小、批次名或措辞变化都不能重复占款。期限改变或旧期限不明时给可比重估或明确说明不可比，引用新经济证据说明 revaluation。价值下修时重算两批及存量风险，持有依据受损时停新增并复评存量。
 
 按 `cash.pending_buys` 说明已从现货可用剔除的锁定额、未成交部分和压力代价。只给实际持有的头寸配保护。挂单不归为已买入，不凭价格或金额相近认领旧建议。对已核的独立限价买单，在 `order_paths` 按同一资产的最低买入限价与压力终值中较低者测算存量、剩余挂单和新批次。压力情景保留估计买费，不抵预期盈利，不改基准折价与原配比。首批、下一批、局部对照和跨组汇总均只算一次已有敞口。同一笔已反映的冻结只扣一次。数量、币种、时间或费用对不上时说明影响，保留有依据的条件试算。
 

@@ -170,7 +170,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         burn = binance_prices.bnb_burn_share(inputs.get('BNB', {}))
         if burn:
             inputs['BNB']['fee_burn'] = burn
-        paired = binance_prices.relative_observations(inputs)
+        paired = binance_prices.relative_observations(inputs, holding_histories.get('BNB_fees'))
         if paired:
             inputs['BNB']['relative_history'] = paired
         staking = inputs.get('BNB', {}).get('staking')
@@ -425,8 +425,12 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                                + '. Use the latest complete UTC day from trading.public.btc_usd_day_lows '
                                + 'or identify the older support by date. Latest: ' + str(days['latest']))
         # A result can arrive after the author's first trading.public read. Check before writing even one review.
-        completed = valuation_research(research_records(db, 'PUBLIC'), current, run['known_at'], result, db=db)
+        research = research_records(db, 'PUBLIC')
+        completed = valuation_research(research, current, run['known_at'], result, db=db)
         require_valuation_research(db, completed, result, refs)
+        if current and isinstance(proposed, dict):
+            check_unresearched_gaps(current['payload']['result'].get('valuations', {}),
+                                    proposed.get('valuations', {}), research, snapshot.get('holding_inputs', {}))
     reviewed = []
     if condition_reviews is not None:
         if not independent or result is None:
@@ -1303,6 +1307,47 @@ def _research_assets(payload):
     return set(payload.get('assets') or [payload['subject']])
 
 
+def _unresearched(name, value, records, inputs):
+    """An unbounded holding question with a live condition, available inputs and no product research."""
+    if (not value.get('holding_value_gap') or value.get('holding_estimate') or value.get('holding_bounds')
+            or not value.get('condition_ids') or (value.get('holding_case') or {}).get('state') not in ('INTACT', 'OPEN_RISK')):
+        return []
+    uncovered = {a for a in value.get('assets', [name]) if inputs.get(a)}
+    for row in records:
+        if row['scope'] == 'PUBLIC' and row['object_id'].startswith('trading/research/'):
+            uncovered.difference_update(_research_assets(row['payload']))
+    return sorted(uncovered)
+
+
+def check_unresearched_gaps(previous, proposed, records, inputs):
+    """Do not silently copy an unresolved valuation while leaving its evidence unused and its question unowned."""
+    missing = set()
+    for name, value in previous.items():
+        assets = _unresearched(name, value, records, inputs)
+        if not assets:
+            continue
+        for key, candidate in proposed.items():
+            if not isinstance(candidate, dict) or not candidate.get('holding_value_gap') or candidate.get('holding_bounds'):
+                continue
+            overlap = set(assets).intersection(candidate.get('assets', [key]))
+            case = candidate.get('holding_case') or {}
+            if not overlap or case.get('state') == 'IMPAIRED':
+                continue
+            # A primary assessment can address the question directly. A new market quote in the
+            # general evidence list or an edit to the wording of the gap alone does not do so.
+            before = value['holding_case']
+            if (case.get('observation') and case['observation'] != before.get('observation')
+                    and case.get('transmission') != before.get('transmission')):
+                continue
+            missing.update(overlap)
+    if missing:
+        raise Conflict('Unassessed holding evidence for ' + ', '.join(sorted(missing))
+                       + '. Read trading.public.review.valuation_questions and holding_inputs. Compare the actual '
+                       'observation and economic transmission in holding_case. Supply only supported values or bounds. '
+                       'If the material gap remains, open its exact PUBLIC question with trading.research and the '
+                       'original public evidence before freezing. Pending work permits independent decisions.')
+
+
 def valuation_questions(valuations, review, records, inputs):
     """Connect each open economic question to its evidence and existing work before opening another request."""
     missing = review.get('holding_values_to_assess', {})
@@ -1324,6 +1369,9 @@ def valuation_questions(valuations, review, records, inputs):
                            'countercase': value['holding_case'].get('countercase'),
                            'available_inputs': {a: sorted(inputs.get(a, {})) for a in assets},
                            'research': work}
+        unassessed = _unresearched(name, value, records, inputs)
+        if unassessed:
+            questions[name]['unresearched_assets'] = unassessed
     return questions
 
 
