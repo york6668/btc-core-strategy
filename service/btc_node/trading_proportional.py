@@ -792,12 +792,25 @@ def _compare_relative_history(db, result, cases, market, run_ref):
     if not checks or not series.get('horizon_days'):
         return
     values = {w['from']: Decimal(w['end_btc_per_bnb']) for w in series['windows']}
+    shifted = [row.get('start_sensitivity', {}) for row in checks]
     for days, pair in pairs:
-        if days != series['horizon_days'] or 'required_ratio' not in pair:
+        if days != series['horizon_days']:
             continue
-        threshold = Decimal(pair['required_ratio'])
-        # The samples overlap. Each count is for one filter only, never an estimated probability.
-        pair['observations_at_or_above'] = [sum(values[d] >= threshold for d in row['starts']) for row in checks]
+        if 'required_ratio' in pair:
+            threshold = Decimal(pair['required_ratio'])
+            # The samples overlap. Each count is for one filter only, never an estimated probability.
+            pair['observations_at_or_above'] = [sum(values[d] >= threshold for d in row['starts']) for row in checks]
+        if any(shifted):
+            for key, label in (('required_ratio', 'at_or_above'), ('required_ratio_vs_wait', 'at_or_above_vs_wait')):
+                if key not in pair:
+                    continue
+                threshold = Decimal(pair[key])
+                # No eligible observations is different from none of the observations reaching the hurdle.
+                pair['sensitivity_' + label] = [
+                    {k: Decimal(row[k]) >= threshold for k in ('highest_high', 'high_without_peak_overlap') if k in row}
+                    for row in shifted]
+        if 'required_ratio' not in pair and 'sensitivity_at_or_above_vs_wait' not in pair:
+            continue
         if 'relative_history' not in result:
             result['relative_history'] = {k: series[k] for k in
                                           ('current', 'horizon_days', 'direction_checks', 'sources', 'fee_history')

@@ -191,7 +191,7 @@ def spot_day_flow(source, day):
             'net_taker_buy_quote': str(net), 'observed_at': source['observed_at'], 'known_at': source['known_at']}
 
 
-def _spot_history(symbol, rows, end):
+def _spot_history(symbol, rows, end, *, closes=None):
     days = _spot_days(rows, end)
     last = max(days)
     result = {'symbol': symbol, 'quote': 'BTC' if symbol == 'BNBBTC' else 'USDT',
@@ -224,6 +224,8 @@ def _spot_history(symbol, rows, end):
                 periods.append(period)
             finish = start
         result['periods'] = periods
+        if closes is not None:
+            closes[symbol] = {day: row[0] for day, row in days.items()}
     return result
 
 
@@ -251,7 +253,46 @@ def _prior_fee_windows(comparisons, fees, receipt):
             item['previous_30d_fees_usd'] = str(sum(series[30:]))
 
 
-def _direction_checks(current, periods):
+def _rolling_pairs(closes, last):
+    """Use the same closed candles as the fixed sample. Neither endpoint may be substituted."""
+    btc, ratio = closes.get('BTCUSDT', {}), closes.get('BNBBTC', {})
+    common = btc.keys() & ratio.keys()
+    rows = []
+    for finish in sorted(common):
+        start = finish - timedelta(days=90)
+        if finish > last or start not in common:
+            continue
+        row = {'from': str(start), 'to': str(finish), 'end_btc_per_bnb': ratio[finish]}
+        previous = start - timedelta(days=30)
+        for key, prices in (('ratio', ratio), ('btc', btc)):
+            if previous in prices:
+                row[key + '_preceding_30d_pct'] = 100 * (prices[start] / prices[previous] - 1)
+        rows.append(row)
+    return rows
+
+
+def _start_sensitivity(sample, last):
+    # Each alignment has disjoint 90-day returns. Different alignments overlap
+    # and cannot be pooled as independent opportunities or probabilities.
+    buckets = [[] for _ in range(90)]
+    for period in sample:
+        end = date.fromisoformat(period['to'])
+        buckets[(last - end).days % 90].append(period['end_btc_per_bnb'])
+    populated = [max(b) for b in buckets if b]
+    result = {'alignments': len(buckets), 'with_sample': len(populated),
+              'min_count': min(map(len, buckets)), 'max_count': max(map(len, buckets))}
+    if sample:
+        peak = max(sample, key=lambda p: p['end_btc_per_bnb'])
+        result.update(peak_from=peak['from'], peak_to=peak['to'],
+                      lowest_high=str(min(populated)), highest_high=str(max(populated)))
+        outside = [p['end_btc_per_bnb'] for p in sample
+                   if p['to'] <= peak['from'] or p['from'] >= peak['to']]
+        if outside:
+            result['high_without_peak_overlap'] = str(max(outside))
+    return result
+
+
+def _direction_checks(current, periods, rolling=()):
     """Show how the sample changes under different starting conditions, before looking at terminal prices."""
     def directions(item):
         values = {k: Decimal(item[k + '_preceding_30d_pct']) for k in ('btc', 'ratio')
@@ -262,6 +303,7 @@ def _direction_checks(current, periods):
 
     now = directions(current)
     history = [(p, directions(p)) for p in periods if p['to'] <= current['from']]
+    shifted = [(p, directions(p)) for p in rolling if p['to'] <= current['from']]
     result = []
     for keys in (('btc',), ('btc', 'ratio'), ('btc', 'fees_usd'), ('btc', 'ratio', 'fees_usd')):
         if not all(k in now for k in keys):
@@ -271,11 +313,14 @@ def _direction_checks(current, periods):
         if sample:
             values = [Decimal(p['end_btc_per_bnb']) for p in sample]
             row.update(low_btc_per_bnb=str(min(values)), high_btc_per_bnb=str(max(values)))
+        if shifted:
+            matched = [p for p, prior in shifted if all(prior.get(k) == now[k] for k in keys)]
+            row['start_sensitivity'] = _start_sensitivity(matched, date.fromisoformat(current['from']))
         result.append(row)
     return result
 
 
-def relative_observations(inputs, fee_receipt=None):
+def relative_observations(inputs, fee_receipt=None, *, closes=None):
     """Pair non-overlapping completed windows by both endpoints. These are observations, not estimates."""
     pair = inputs.get('BNB', {}).get('BNBBTC', {})
     anchor = inputs.get('BTC', {}).get('BTCUSDT', {})
@@ -295,6 +340,7 @@ def relative_observations(inputs, fee_receipt=None):
         return {}
     result = {'horizon_days': 90, 'windows': pairs, 'sources': [pair['source'], anchor['source']]}
     comparisons = list(pairs)
+    rolling = []
     if (pair.get('day') and pair['day'] == anchor.get('day')
             and not pair.get('missing_complete_through') and not anchor.get('missing_complete_through')):
         current = {'from': pair['day']}
@@ -303,6 +349,9 @@ def relative_observations(inputs, fee_receipt=None):
                 current[key + '_preceding_30d_pct'] = source['preceding_30d_pct']
         result['current'] = current
         comparisons.append(current)
+        if closes:
+            rolling = _rolling_pairs(closes, date.fromisoformat(pair['day']))
+            comparisons.extend(rolling)
     fees = inputs.get('BNB', {}).get('dailyFees')
     if fees and fee_receipt:
         _prior_fee_windows(comparisons, fees, fee_receipt)
@@ -310,7 +359,7 @@ def relative_observations(inputs, fee_receipt=None):
             result['sources'].append(fees['source'])
             result['fee_history'] = 'RECONSTRUCTED_AT_RETRIEVAL'
     if 'current' in result:
-        result['direction_checks'] = _direction_checks(result['current'], pairs)
+        result['direction_checks'] = _direction_checks(result['current'], pairs, rolling)
     return result
 
 
@@ -361,7 +410,7 @@ def _perpetual_history(spec, rows, end):
     return result
 
 
-def holding_observations(spec, receipt, cutoff):
+def holding_observations(spec, receipt, cutoff, *, closes=None):
     if receipt['url'] != spec['url']:
         raise ValueError('the history must come from the documented product series')
     if spec['series'] == 'underlying':
@@ -373,7 +422,7 @@ def holding_observations(spec, receipt, cutoff):
     first = day - timedelta(days=90)
     raw = json.loads(receipt['content'])
     if spec['series'] in ('BNBBTC', 'BTCUSDT', 'BNBUSDT'):
-        return _spot_history(spec['symbol'], raw, min(millis(cutoff), millis(receipt['retrieved_at'])))
+        return _spot_history(spec['symbol'], raw, min(millis(cutoff), millis(receipt['retrieved_at'])), closes=closes)
     if spec['series'] in ('open_interest', 'funding'):
         return _perpetual_history(spec, raw, min(millis(cutoff), millis(receipt['retrieved_at'])))
     if spec['series'] == 'realized_cost':

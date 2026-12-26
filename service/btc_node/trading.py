@@ -159,14 +159,14 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         db.metadata(identity_key, value, write=True)
     if holding_histories is not None:
         from . import binance_prices
-        inputs = {}
+        inputs, closes = {}, {}
         sources = binance_prices.holding_sources((bstocks or {}).get('underlyings', {}))
         for key, spec in sources.items():
             receipt = holding_histories.get(key)
             if not receipt:
                 continue
             try:
-                facts = binance_prices.holding_observations(spec, receipt, market['cutoff'])
+                facts = binance_prices.holding_observations(spec, receipt, market['cutoff'], closes=closes)
             except binance_prices.ERRORS:
                 continue
             proof = register_evidence(db, run, source=spec['asset'] + ' ' + spec['series'], url=spec['url'],
@@ -175,7 +175,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         burn = binance_prices.bnb_burn_share(inputs.get('BNB', {}))
         if burn:
             inputs['BNB']['fee_burn'] = burn
-        paired = binance_prices.relative_observations(inputs, holding_histories.get('BNB_fees'))
+        paired = binance_prices.relative_observations(inputs, holding_histories.get('BNB_fees'), closes=closes)
         if paired:
             inputs['BNB']['relative_history'] = paired
         staking = inputs.get('BNB', {}).get('staking')
