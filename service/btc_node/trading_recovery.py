@@ -33,7 +33,7 @@ def estimate_ranges(estimate):
                 result['base_method'] = 'SUPPORTED_CENTRAL'
             else:
                 result['base_method'] = 'LEGACY_LOWER_BOUND'
-        if case == 'risk_value' and 'risk_value' not in estimate:
+        if case == 'risk_value' and value == low:
             result['risk_method'] = 'SUPPORTED_LOWER_BOUND'
         if case == 'adverse' and value != low:
             raise ValueError('keep the lower adverse endpoint for the loss budget')
@@ -175,6 +175,52 @@ def assessment(db, raw, terms, conditions, previous, at, action, record=None):
     return result, ' '.join(criteria)
 
 
+def _period(offer, terms):
+    first = next(iter(offer['legs'].values()))
+    estimate = terms[first['valuation']]['holding_estimate']
+    if estimate.get('checkpoint'):
+        return {'checkpoint_ms': millis(estimate['checkpoint'])}
+    if offer.get('horizon_days'):
+        return {'rolling_days': offer['horizon_days']}
+    return {'horizon': offer['horizon']}
+
+
+def _execution(amount, charges, fills):
+    if not charges or 'settlement_unspent' not in charges:
+        return None
+    idle = Decimal(charges['settlement_unspent']) + Decimal((charges.get('conversion') or {}).get('unspent', 0))
+    return {'debit': decisions._amount_text(amount - idle), 'funding_unit': charges['funding_unit'],
+            'net_units': {a: decisions._amount_text(Decimal(f['quantity']) * trading_entry.received_fraction(charges, a))
+                          for a, f in fills.items()}}
+
+
+def _reprice(previous, offer, basket, funds):
+    """Buy the previous NET units on the new book. A smaller order alone cannot improve this test."""
+    from decimal import ROUND_CEILING
+    original, model = previous.get('execution'), offer.get('fee_terms')
+    if not original or not model:
+        return None
+    amount = Decimal(previous['amount'])
+    charges = trading_entry.size_cost(model, amount, basket['weights'], funds)
+    fills = {}
+    for asset, units in original['net_units'].items():
+        book = offer['legs'][asset]['offer']
+        levels = [(Decimal(p), Decimal(q)) for p, q in book.get('asks', [(book['price'], book['quantity'])])]
+        lot = Decimal(book.get('filters', {}).get('LOT_SIZE', {}).get('stepSize', 0))
+        gross = Decimal(units) / trading_entry.received_fraction(charges, asset)
+        if lot:
+            gross = (gross / lot).to_integral_value(rounding=ROUND_CEILING) * lot
+        fill = trading_entry.quantity_fill(book.get('filters', {}), levels, gross)
+        if not fill['covered']:
+            raise Conflict('the new book cannot price the previous net units for a comparable increment')
+        fills[asset] = {**fill, 'quantity': decisions._amount_text(gross)}
+    actual = trading_entry.quoted_charges(charges, model, fills, amount)
+    matched = _execution(amount, actual, fills)
+    return {'previous_debit': original['debit'], 'current_debit': matched['debit'],
+            'saving': decisions._amount_text(Decimal(original['debit']) - Decimal(matched['debit'])),
+            'funding_unit': matched['funding_unit'], 'previous_funding_unit': original['funding_unit']}
+
+
 def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch, amount, issued):
     tranche = decisions._text(row.get('tranche_id'), 'unique recommendation tranche_id')
     opportunity = decisions._text(row.get('opportunity_id') or (watch or {}).get('id'), 'ongoing opportunity_id')
@@ -213,9 +259,14 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
         estimate = terms[leg['valuation']]['holding_estimate']
         thesis[asset] = {'value': estimate['base'], 'unit': estimate['currency'],
                          'risk': estimate.get('risk_value'), 'state': economics[asset]['state']}
+    period = _period(offer, terms)
+    execution_cost = _execution(amount, offer.get('charges'), {a: l['fill'] for a, l in offer['legs'].items()})
     signal = fingerprint(encode([group, economics]))
-    if any(v.get('signal') == signal for v in issued.values()):
-        raise Conflict('the same observed opportunity already has a recommendation')
+    for existing in prior:
+        if existing.get('signal') == signal:
+            match = _reprice(existing, offer, basket, funds)
+            if not match or Decimal(match['saving']) <= 0:
+                raise Conflict('the same observed opportunity already has a recommendation')
     if prior:
         before = latest.get('economics') or {}
         # Compare like units before looking at a new ID, offered depth or order size.
@@ -233,29 +284,31 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
                               and Decimal(old['value']) == Decimal(thesis[a]['value'])
                               and Decimal(old.get('risk') or old['value']) ==
                               Decimal(thesis[a].get('risk') or thesis[a]['value']) for a, old in original.items())
-            lower_value = any(Decimal(v['value']) < Decimal(original[a]['value'])
-                              or Decimal(v.get('risk') or v['value']) <
-                                 Decimal(original[a].get('risk') or original[a]['value']) for a, v in thesis.items())
         else:
-            lower_value = any(v['value'] < 0 for v in changes.values())
             same_thesis = all(v['value'] == 0 and before[a].get('risk') == economics[a].get('risk')
                               and before[a].get('state') == economics[a]['state'] for a, v in changes.items())
         if same_thesis and latest.get('opportunity_id') and latest['opportunity_id'] != opportunity:
             raise Conflict('keep the same opportunity_id while accumulating the unchanged thesis')
-        if lower_value and (not row.get('revaluation') or increment == latest.get('increment_basis', latest.get('basis'))):
-            raise Conflict('support a changed holding value with fresh economic evidence before adding')
-        if same_thesis and not any(v['price'] < 0 for v in changes.values()):
+        period_status = ('UNKNOWN' if not latest.get('period') else
+                         'SAME' if latest['period'] == period else 'CHANGED')
+        matched = _reprice(latest, offer, basket, funds) if same_thesis else None
+        if same_thesis and matched and Decimal(matched['saving']) <= 0:
+            raise Conflict('the same net quantities must cost less on the current executable book')
+        if same_thesis and not matched and not any(v['price'] < 0 for v in changes.values()):
             raise Conflict('a new timestamp, tranche name or budget alone is not a better entry')
-        if not same_thesis and increment == latest.get('increment_basis', latest.get('basis')):
-            raise Conflict('bind changed valuation assumptions to the new evidence behind them')
+        if not same_thesis or period_status != 'SAME':
+            if not row.get('revaluation') or increment == latest.get('increment_basis', latest.get('basis')):
+                raise Conflict('support a revised value or a non-comparable horizon with new evidence and revaluation')
     record = {'basket': group, 'opportunity_id': opportunity, 'currency': basket['currency'],
               'weights': basket['weights'], 'amount': decisions._amount_text(amount), 'issued_at': at,
+              'period': period, 'execution': execution_cost,
               'signal': signal, 'economics': economics, 'thesis': thesis, 'basis': basis, 'increment_basis': increment or basis}
     if prior:
         record.update(previous_signal=latest['signal'], same_thesis=same_thesis,
-                      prior_edge_pct=latest.get('edge_pct'), previous_amount=latest['amount'])
-        if lower_value:
-            record['revaluation'] = decisions._text(row['revaluation'], 'effect of the revised holding value')
+                      period_status=period_status, matched_execution=matched, previous_period=latest.get('period'),
+                      prior_edge_pct=latest.get('edge_pct') if period_status == 'SAME' else None, previous_amount=latest['amount'])
+        if not same_thesis or period_status != 'SAME':
+            record['revaluation'] = decisions._text(row['revaluation'], 'effect of the revised holding value or horizon')
     if watch:
         record.update(entry=watch['entry'], valid_through=watch['valid_through'])
     return offer, observed, record
@@ -427,6 +480,42 @@ def size_capacity(cases, cash, funds):
         case['capacity'] = capacity
 
 
+def range_assessment(case):
+    """Vary only unsupported centres. Keep independently derived point estimates fixed."""
+    from .trading_comparison import principal
+    legs = case['leg_values']
+    name = 'HOLDING_RISK' if any(l.get('state') == 'OPEN_RISK' for l in legs.values()) else 'BASE'
+    if name not in case['outcomes']:
+        return None
+    low, high, uncertain = {}, {}, []
+    for asset, capital in principal(case).items():
+        leg = legs[asset]
+        risk = leg.get('state') == 'OPEN_RISK'
+        key = 'risk_value' if risk else 'base'
+        band = leg.get('ranges', {}).get(key, {})
+        value = Decimal(leg['holding_risk'] if risk else leg['base'])
+        low[asset] = high[asset] = capital * value / Decimal(leg['entry'])
+        method = leg.get('risk_method' if risk else 'base_method')
+        if method in ('LEGACY_LOWER_BOUND', 'SUPPORTED_LOWER_BOUND') and Decimal(band.get('high', value)) > value:
+            high[asset] = capital * Decimal(band['high']) / Decimal(leg['entry'])
+            uncertain.append(asset)
+    if not uncertain:
+        return None
+    priced = name in case.get('net_after_exit', {})
+    lower = Decimal(case['net_after_exit'][name] if priced else case['outcomes'][name])
+    upper = lower + sum(high.values()) - sum(low.values())
+    if priced:
+        upper += exit_cost(case['exit_terms'], low) - exit_cost(case['exit_terms'], high)
+    return {'assets': sorted(uncertain), 'case': name, 'after_exit': priced,
+            'low': decisions._amount_text(lower), 'high': decisions._amount_text(upper),
+            'status': 'CROSSES_COST' if lower <= 0 < upper else 'BELOW_COST' if upper <= 0 else 'ABOVE_COST'}
+
+
+def _open_interval(cases):
+    return any(c.get('range_assessment', {}).get('status') == 'CROSSES_COST'
+               and not any(v['kind'] != 'IDEAL' for v in c.get('price_gaps', {}).values()) for c in cases)
+
+
 def _classify(row, result, terms, cases, base):
     action, raw, review = result['decision'], row['recovery'], result['recovery']
     impaired = sorted({a for v in terms.values() if (v.get('holding_case') or {}).get('state') == 'IMPAIRED'
@@ -451,6 +540,8 @@ def _classify(row, result, terms, cases, base):
             return 'VALUATION_UNKNOWN'
         if not cases:
             return 'COMPARISON_UNKNOWN'
+        if _open_interval(cases):
+            return 'RANGE_CROSSES_COST'
         if all(c['capacity']['combined_change_usd'] is None for c in cases):
             return 'EXPOSURE_UNKNOWN'
         if all(c.get('risk_value_gaps') for c in cases):
@@ -463,6 +554,8 @@ def _classify(row, result, terms, cases, base):
             bounds = [c['attribution'].get('bounded_base_change') for c in cases]
             if not bounds or not all(b and Decimal(b['high']) <= 0 for b in bounds):
                 raise Conflict('missing values leave the decision open; choose UNRESOLVED unless independent bounds rule out entry')
+        elif _open_interval(cases) and not row.get('exclusion_basis'):
+            raise Conflict('the interval crosses cost without a supported centre; identify an independent exclusion or use UNRESOLVED')
         elif not any(c.get('entry_paths') for c in cases):
             review['path_gap'] = decisions._text(raw.get('path_gap'),
                 'identify the missing trigger price or repricing assumption and the threshold that would change waiting')
@@ -730,7 +823,7 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at):
         if not cases and result['recovery']['stance'] in ('WAIT_PRICE', 'WAIT_EVIDENCE'):
             raise Conflict('measure a small alternative before waiting, or identify the unresolved comparison')
         incomplete = result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases))
-        if incomplete:
+        if incomplete or _open_interval(cases):
             result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
             result['recovery']['gap_effect'] = decisions._text(
                 raw.get('gap_effect'), 'bound the missing contribution or show why it cannot change this choice')
@@ -746,6 +839,18 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at):
                       'tradeoff': decisions._text(raw.get('tradeoff'), 'risk capacity and value of the next-best size'),
                       'staged': decisions._text(raw.get('staged'), 'compare staged participation and the cost of missing a recovery'),
                       'report_tradeoff': raw.get('report_tradeoff') is True}
+        selected = next((c for c in cases if action == 'BUY' and Decimal(c['pct']) == pct), None)
+        if selected and other and (selected['horizon'], selected.get('horizon_days')) != (other['horizon'], other.get('horizon_days')):
+            raise Conflict('use the same horizon when comparing the best two allocations')
+        # Both legs start with the same budget. Idle cash stays at par and any carry is shown separately.
+        chosen_net = (selected or {}).get('net_after_exit', {})
+        other_net = (other or {}).get('net_after_exit', {})
+        common = chosen_net.keys() if not other else other_net.keys() if not selected else chosen_net.keys() & other_net.keys()
+        if common:
+            comparison['net_advantage_by_case'] = {
+                name: decisions._amount_text(Decimal(chosen_net.get(name, 0)) - Decimal(other_net.get(name, 0)))
+                for name in sorted(common)}
+            comparison['horizon'] = (selected or other)['horizon']
         result['recovery']['comparison'] = comparison
     if action == 'BUY':
         selected = next((c for c in cases if Decimal(c['pct']) == pct), None)

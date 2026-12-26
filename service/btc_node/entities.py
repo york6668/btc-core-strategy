@@ -26,6 +26,9 @@ class Entities:
         if row is None:
             return None
         if version is not None:
+            if isinstance(version, str):
+                from .business_versions import resolve
+                version = resolve(self.db, kind, object_id, version)
             revision = self.db.one('SELECT * FROM entity_versions WHERE entity_key=%s AND version=%s',
                                    (entity_key, version))
         elif as_of is not None:
@@ -49,6 +52,9 @@ class Entities:
         kind, object_id = spec['kind'], spec['object_id']
         entity_key = key(kind, object_id)
         scope = spec['scope']
+        if isinstance(expected_version, str):
+            from .business_versions import resolve
+            expected_version = resolve(self.db, kind, object_id, expected_version)
         if scope not in {'PUBLIC', 'PERSONAL'} or (kind in PERSONAL and scope != 'PERSONAL'):
             raise ValueError('invalid object scope')
         if kind in {'FACT_PROJECTION', 'PROFILE'} and not trusted_projection:
@@ -62,7 +68,13 @@ class Entities:
         current = self.db.one('SELECT * FROM entities WHERE entity_key=%s FOR UPDATE', (entity_key,))
         actual_version = current['current_version'] if current else 0
         if expected_version != actual_version:
-            raise Conflict('stale object version: expected %s, current %s' % (expected_version, actual_version))
+            from .business_versions import display
+            wanted = display(self.db, kind, object_id, expected_version) if expected_version else 'initial'
+            present = display(self.db, kind, object_id, actual_version) if actual_version else 'absent'
+            raise Conflict('stale object version: expected %s, current %s' % (wanted, present))
+        if isinstance(spec.get('correction_of'), str):
+            from .business_versions import resolve
+            spec = {**spec, 'correction_of': resolve(self.db, kind, object_id, spec['correction_of'])}
         if current and (current['scope'] != scope or current['product'] != spec.get('product')):
             raise Conflict('object scope or product identity cannot be rewritten')
         previous = self.get(kind, object_id) if current else None
@@ -216,6 +228,9 @@ class Entities:
         return {'objects': rows, 'next': cursor}
 
     def history(self, kind, object_id, *, after=0, limit=100):
+        if isinstance(after, str):
+            from .business_versions import resolve
+            after = resolve(self.db, kind, object_id, after)
         if not 1 <= limit <= 500:
             raise ValueError('bounded history limit required')
         rows = self.db.rows('SELECT version,observed_ms,known_ms,recorded_ms,change_reason,source_ref,digest '

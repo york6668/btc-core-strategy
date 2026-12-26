@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
+import html
 from io import BufferedReader
 import json
 import os
@@ -98,7 +99,16 @@ def holding_sources(underlyings):
         'BTC': {'asset': 'BTC', 'series': 'realized_cost', 'url': 'https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=btc&metrics=PriceUSD,CapMVRVCur,SplyCur&frequency=1d&page_size=110&paging_from=end'},
         'BNB_fees': {'asset': 'BNB', 'series': 'dailyFees', 'url': fee_url + 'dailyFees'},
         'BNB_burn': {'asset': 'BNB', 'series': 'dailyRevenue', 'url': fee_url + 'dailyRevenue'},
+        'BNB_staked': {'asset': 'BNB', 'series': 'staking', 'url': 'https://www.bnbchain.org/en/bnb-staking'},
+        'BNB_open_interest': {'asset': 'BNB', 'series': 'open_interest', 'symbol': 'BNBUSDT',
+                              'url': 'https://fapi.binance.com/futures/data/openInterestHist?symbol=BNBUSDT&period=1d&limit=30'},
+        'BNB_funding': {'asset': 'BNB', 'series': 'funding', 'symbol': 'BNBUSDT',
+                        'url': 'https://fapi.binance.com/fapi/v1/fundingRate?symbol=BNBUSDT&limit=30'},
     }
+    for symbol, limit in (('BNBBTC', 1000), ('BTCUSDT', 1000), ('BNBUSDT', 31)):
+        sources['spot_' + symbol] = {'asset': 'BTC' if symbol == 'BTCUSDT' else 'BNB',
+                                    'series': symbol, 'symbol': symbol,
+                                    'url': SPOT + f'klines?symbol={symbol}&interval=1d&limit={limit}'}
     for asset, listing in underlyings.items():
         sym = listing['symbol']
         if listing['market'] == 'HK' and re.fullmatch('[0-9]{1,5}', sym):
@@ -115,12 +125,121 @@ def holding_histories(underlyings):
     def read(item):
         key, spec = item
         try:
-            content, receipt = get(spec['url'], dated_history=True)
+            content, receipt = get(spec['url'], dated_history=spec['series'] != 'staking')
             return key, {'content': content, 'url': receipt['url'], 'retrieved_at': receipt['received_at']}
         except ERRORS:
             return key, None
     with ThreadPoolExecutor(max_workers=5) as pool:
         return {k: v for k, v in pool.map(read, holding_sources(underlyings).items()) if v is not None}
+
+
+def _spot_days(rows, end):
+    """Keep only closed UTC days. A partial day must not displace the last complete observation."""
+    days = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 11:
+            raise ValueError('incomplete public daily candle')
+        start, close = row[0], row[6]
+        if type(start) is not int or type(close) is not int or start < 0 or start % 86400000 or close != start + 86399999:
+            raise ValueError('expected UTC daily candles in milliseconds')
+        if close >= end:
+            continue
+        price, turnover, bought = (Decimal(str(row[i])) for i in (4, 7, 10))
+        if not all(x.is_finite() for x in (price, turnover, bought)) or price <= 0 or not 0 <= bought <= turnover:
+            raise ValueError('invalid daily spot price or taker volume')
+        day = datetime.fromtimestamp(start / 1000, timezone.utc).date()
+        if day in days:
+            raise ValueError('duplicate spot day')
+        days[day] = price, turnover, 2 * bought - turnover
+    if not days:
+        raise ValueError('no completed daily spot observations')
+    return days
+
+
+def _spot_history(symbol, rows, end):
+    days = _spot_days(rows, end)
+    last = max(days)
+    result = {'symbol': symbol, 'quote': 'BTC' if symbol == 'BNBBTC' else 'USDT',
+              'day': str(last), 'close': str(days[last][0]), 'observations': len(days), 'flows': []}
+    for offset in (0, 7):
+        finish = last - timedelta(days=offset)
+        dates = [finish - timedelta(days=i) for i in range(7)]
+        if all(d in days for d in dates):
+            result['flows'].append({'from': str(dates[-1]), 'to': str(finish),
+                                    'turnover_quote': str(sum(days[d][1] for d in dates)),
+                                    'net_taker_buy_quote': str(sum(days[d][2] for d in dates))})
+    if symbol in ('BNBBTC', 'BTCUSDT'):
+        # Align independent feeds by calendar dates, never by row index or a nearest available day.
+        periods = []
+        finish = last
+        while finish - timedelta(days=90) >= min(days):
+            start = finish - timedelta(days=90)
+            previous = start - timedelta(days=30)
+            if start in days and finish in days:
+                period = {'from': str(start), 'to': str(finish), 'start': str(days[start][0]),
+                          'end': str(days[finish][0])}
+                if previous in days:
+                    period['preceding_30d_pct'] = str(100 * (days[start][0] / days[previous][0] - 1))
+                periods.append(period)
+            finish = start
+        result['periods'] = periods
+    return result
+
+
+def relative_observations(inputs):
+    """Pair non-overlapping completed windows by both endpoints. These are observations, not estimates."""
+    pair = inputs.get('BNB', {}).get('BNBBTC', {})
+    anchor = inputs.get('BTC', {}).get('BTCUSDT', {})
+    history = {(p['from'], p['to']): p for p in anchor.get('periods', ())}
+    pairs = []
+    for ratio in pair.get('periods', ()):
+        btc = history.get((ratio['from'], ratio['to']))
+        if not btc:
+            continue
+        period = {'from': ratio['from'], 'to': ratio['to'], 'start_btc_per_bnb': ratio['start'],
+                  'end_btc_per_bnb': ratio['end'], 'btc_start_usdt': btc['start'], 'btc_end_usdt': btc['end']}
+        for key, source in (('ratio', ratio), ('btc', btc)):
+            if 'preceding_30d_pct' in source:
+                period[key + '_preceding_30d_pct'] = source['preceding_30d_pct']
+        pairs.append(period)
+    if not pairs:
+        return {}
+    return {'horizon_days': 90, 'windows': pairs, 'sources': [pair['source'], anchor['source']]}
+
+
+def staking_snapshot(receipt):
+    # The page quotes a balance, not a timestamped chain state or a series of deposits/withdrawals.
+    raw = re.sub(r'<(style|script)\b[^>]*>.*?</\1>', ' ', receipt['content'], flags=re.S | re.I)
+    visible = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', raw)).split())
+    matches = set(re.findall(r'\bTotal BNB Staked ([0-9][0-9,]*(?:\.[0-9]+)?) BNB\b', visible))
+    if len(matches) != 1:
+        raise ValueError('no unambiguous total on the official staking page')
+    quote = matches.pop()
+    balance = Decimal(quote.replace(',', ''))
+    if balance <= 0 or quote not in receipt['content']:
+        raise ValueError('missing original BNB staking total')
+    return {'balance_bnb': str(balance), 'quote': quote, 'retrieved_at': receipt['retrieved_at'],
+            'clock': 'RETRIEVAL_ONLY', 'chain_as_of': None}
+
+
+def _perpetual_history(spec, rows, end):
+    funding = spec['series'] == 'funding'
+    time_key, key = ('fundingTime', 'fundingRate') if funding else ('timestamp', 'sumOpenInterest')
+    observations = {}
+    for row in rows:
+        ts = row[time_key]
+        if row['symbol'] != spec['symbol'] or type(ts) is not int or ts <= 0:
+            raise ValueError('invalid perpetual observation identity')
+        if ts > end:
+            continue
+        value = Decimal(str(row[key]))
+        if not value.is_finite() or not funding and value < 0 or ts in observations:
+            raise ValueError('invalid or duplicate perpetual observation')
+        observations[ts] = str(value)
+    if not observations:
+        raise ValueError('no perpetual observation by the cutoff')
+    return {'symbol': spec['symbol'], 'metric': key, 'unit': 'fraction' if funding else 'BNB',
+            'observations': [[ts, observations[ts]] for ts in sorted(observations)]}
 
 
 def holding_observations(spec, receipt, cutoff):
@@ -129,9 +248,15 @@ def holding_observations(spec, receipt, cutoff):
     if spec['series'] == 'underlying':
         facts = fund_observations(spec['symbol'], receipt, cutoff, currency=spec['currency'], instrument='EQUITY')
         return {**facts, 'symbol': spec['symbol'], 'currency': spec['currency']}
+    if spec['series'] == 'staking':
+        return staking_snapshot(receipt)
     day = min(utc(cutoff), utc(receipt['retrieved_at'])).date()
     first = day - timedelta(days=90)
     raw = json.loads(receipt['content'])
+    if spec['series'] in ('BNBBTC', 'BTCUSDT', 'BNBUSDT'):
+        return _spot_history(spec['symbol'], raw, min(millis(cutoff), millis(receipt['retrieved_at'])))
+    if spec['series'] in ('open_interest', 'funding'):
+        return _perpetual_history(spec, raw, min(millis(cutoff), millis(receipt['retrieved_at'])))
     if spec['series'] == 'realized_cost':
         rows = sorted((r for r in raw['data'] if r['asset'] == 'btc' and first.isoformat() <= r['time'][:10] < day.isoformat()
                        and r.get('CapMVRVCur') and r.get('PriceUSD') and min(Decimal(r['CapMVRVCur']), Decimal(r['PriceUSD'])) > 0),
@@ -144,7 +269,7 @@ def holding_observations(spec, receipt, cutoff):
                 'implied_realized_price_usd': str(Decimal(recent['PriceUSD']) / Decimal(recent['CapMVRVCur'])),
                 'supply_btc': recent.get('SplyCur'), 'first_day': rows[0]['time'][:10], 'observations': len(rows),
                 'observed_mvrv_range': [str(ratios[0]), str(ratios[-1])]}
-    if raw.get('module') != 'bsc' or raw.get('name') != 'BSC':
+    if not isinstance(raw, dict) or raw.get('module') != 'bsc' or raw.get('name') != 'BSC':
         raise ValueError('the economic flow must identify the BSC chain')
     values = {}
     for ts, amount in raw['totalDataChart']:
@@ -160,6 +285,9 @@ def holding_observations(spec, receipt, cutoff):
     definition = raw['methodology']['Fees' if spec['series'] == 'dailyFees' else 'Revenue']
     result = {'day': last.isoformat(), 'value_usd': str(values[last]), 'definition': definition,
               'first_day': min(values).isoformat(), 'observations': len(values)}
+    if spec['series'] == 'dailyRevenue':
+        result.update(derived_from='dailyFees', independent_observation=False,
+                      methodology_url='https://github.com/DefiLlama/dimension-adapters/blob/master/fees/bsc.ts')
     for n in (7, 90):
         dates = [last - timedelta(days=i) for i in range(n)]
         if all(d in values for d in dates):
@@ -178,7 +306,8 @@ def bnb_burn_share(inputs):
             continue
         windows[str(n)] = {'fees_usd': fees[key], 'burn_usd': burn[key],
                            'burn_share_pct': str(100 * Decimal(burn[key]) / Decimal(fees[key]))}
-    return {'end_date': fees['day'], 'windows': windows, 'sources': [fees['source'], burn['source']]} if windows else {}
+    return {'end_date': fees['day'], 'windows': windows, 'sources': [fees['source'], burn['source']],
+            'derived_from': 'dailyFees', 'independent_observation': False} if windows else {}
 
 
 def get(url, *, dated_history=False, timeout=6):
@@ -187,10 +316,10 @@ def get(url, *, dated_history=False, timeout=6):
     with urlopen(request, timeout=timeout) as response:
         if response.geturl() != url or (not dated_history and int(response.headers.get('Age') or 0) > 60):
             raise ValueError('public market response was redirected or cached')
-        content = response.read(2_000_001).decode()
+        content = response.read(2_000_001)
     if len(content) > 2_000_000:
         raise ValueError('market response too large')
-    return content, {'url': url, 'requested_at': start, 'received_at': stamp()}
+    return content.decode(), {'url': url, 'requested_at': start, 'received_at': stamp()}
 
 
 def _daily_perpetual(day, ranges):

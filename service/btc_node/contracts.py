@@ -10,14 +10,17 @@ TEXT = {'type': 'string', 'minLength': 1}
 TIME = {'type': 'string', 'format': 'date-time', 'description': 'Explicit ISO 8601 timestamp with timezone.'}
 SCOPE = {'type': 'string', 'enum': ['PUBLIC', 'PERSONAL']}
 VERSION = {'type': 'integer', 'minimum': 0}
-MARKET_BINDING = obj({'object_id':TEXT,'version':VERSION,'digest':TEXT}, ['object_id','version','digest'])
+BUSINESS_VERSION = {'type': ['integer', 'string'], 'minimum': 0,
+                    'pattern': r'^v([1-9][0-9]*|[0-9]{8}-(0[1-9]|[1-9][0-9]+))$',
+                    'description': 'Use the original object and its vYYYYMMDD-NN edition (Japan time), or the exact stored integer. Use 0 for creation.'}
+MARKET_BINDING = obj({'object_id':TEXT,'version':BUSINESS_VERSION,'digest':TEXT}, ['object_id','version','digest'])
 LEAD_EXCERPT = obj({'path': TEXT, 'quote': TEXT}, ['path', 'quote'])
 SPEC = obj({'kind': TEXT, 'object_id': TEXT, 'scope': SCOPE, 'product': {'type': ['string','null']},
     'observed_at': TIME, 'known_at': TIME, 'identified_at': TIME,
     'change_reason': TEXT, 'source_ref': TEXT, 'method_version': TEXT,
     'payload': {'type': 'object', 'description': 'Original typed business fields: region/history, hypothesis/forward window, plan/conditions, research/progress, or review/subject. No program inference of confirmation or fills.'},
     'active': {'type': 'boolean'}, 'review_at': {'type': ['string','null']},
-    'valid_until': {'type': ['string','null']}, 'correction_of': VERSION, 'outcome_review': TEXT,
+    'valid_until': {'type': ['string','null']}, 'correction_of': BUSINESS_VERSION, 'outcome_review': TEXT,
     'dependencies': {'type': 'array', 'items': {'type': 'object', 'description':
         'ENTITY: type,kind,object_id,relation; BLOB: type,digest,relation; OBSERVATION: type,product,series,item_key,relation.'}}},
     ['kind','object_id','scope','observed_at','known_at','change_reason','source_ref','method_version','payload','dependencies'])
@@ -27,7 +30,7 @@ PARAMETERS = {
     'schedule.window': obj({}),
     'schedule.tick': obj({}),
     'schedule.claim': obj({'attempt_id':TEXT}, ['attempt_id']),
-    'task.status': obj({'task_id':TEXT}),
+    'task.status': obj({'task_id':TEXT, 'revision': BUSINESS_VERSION}),
     'task.submit': obj({'task_id':TEXT,'issue_id':TEXT,'kind':TEXT,'phase':TEXT,
         'input_digest':TEXT,'release_id':TEXT,'evidence_ref':TEXT,'reason':TEXT,
         'reason_kind':TEXT,'scope':TEXT,'due_ms':VERSION,'namespace':TEXT},
@@ -62,9 +65,9 @@ PARAMETERS = {
     'model.defect.resolve': obj({'fault_id':TEXT,'repair_digest':TEXT,'verification_ref':TEXT,'verification_status':TEXT,
                                  'correction_ref':TEXT},
                                  ['fault_id','repair_digest','verification_ref','verification_status']),
-    'failure.get': obj({'document_key':TEXT}, ['document_key']),
+    'failure.get': obj({'document_key':TEXT, 'version': BUSINESS_VERSION}, ['document_key']),
     'failure.list': obj({'after':TEXT,'limit':{'type':'integer','minimum':1,'maximum':500}}),
-    'failure.resolve': obj({'document_key':TEXT,'expected_digest':TEXT,'expected_version':VERSION,
+    'failure.resolve': obj({'document_key':TEXT,'expected_digest':TEXT,'expected_version':BUSINESS_VERSION,
         'resolution_operation_id':TEXT,'reason':TEXT},
         ['document_key','expected_digest','expected_version','resolution_operation_id','reason']),
     'acceptance.start': obj({'release':TEXT}, ['release']),
@@ -79,13 +82,13 @@ PARAMETERS = {
         'remaining_scope':{'type':'array','items':TEXT,'description':'Named portions of the original defect not yet verified. They remain open under the same defect index.'}},
         ['defect_index','release','reason','evidence_refs']),
     'status': obj({}), 'storage.status': obj({}),
-    'object.get': obj({'kind': TEXT, 'object_id': TEXT, 'scope': SCOPE, 'version': VERSION, 'as_of': TIME,
+    'object.get': obj({'kind': TEXT, 'object_id': TEXT, 'scope': SCOPE, 'version': BUSINESS_VERSION, 'as_of': TIME,
                        'market_binding':MARKET_BINDING}, ['kind','object_id','scope']),
-    'object.put': obj({'spec': SPEC, 'expected_version': VERSION}, ['spec','expected_version']),
-    'market.freeze': obj({'spec': SPEC, 'expected_version': VERSION}, ['spec','expected_version']),
+    'object.put': obj({'spec': SPEC, 'expected_version': BUSINESS_VERSION}, ['spec','expected_version']),
+    'market.freeze': obj({'spec': SPEC, 'expected_version': BUSINESS_VERSION}, ['spec','expected_version']),
     'object.list': obj({'scope': SCOPE, 'kind': TEXT, 'product': TEXT, 'active': {'type': ['boolean','null']},
                         'market_binding':MARKET_BINDING,'limit': {'type':'integer','minimum':1,'maximum':500}, 'after': TEXT}, ['scope']),
-    'object.history': obj({'kind': TEXT,'object_id': TEXT,'after': VERSION,'market_binding':MARKET_BINDING,
+    'object.history': obj({'kind': TEXT,'object_id': TEXT,'after': BUSINESS_VERSION,'market_binding':MARKET_BINDING,
                            'limit': {'type':'integer','minimum':1,'maximum':500}}, ['kind','object_id']),
     'conditions.due': obj({'scope': SCOPE,'at': TIME,'after': TEXT,'market_binding':MARKET_BINDING,
                            'limit': {'type':'integer','minimum':1,'maximum':500}}, ['scope']),
@@ -103,9 +106,9 @@ PARAMETERS = {
     'prices.repair_seller_references': obj({'after':TEXT,'limit':{'type':'integer','minimum':1,'maximum':500}}),
     'prices.repair_seller_knowledge': obj({'source_digest':TEXT}, ['source_digest']),
     'context.public': obj({'kind':TEXT,'product':TEXT,'limit':{'type':'integer','minimum':1,'maximum':500},'after':TEXT}),
-    'context.personal': obj({'market_binding':obj({'object_id':TEXT,'version':VERSION,'digest':TEXT}, ['object_id','version','digest'])}, ['market_binding']),
+    'context.personal': obj({'market_binding':obj({'object_id':TEXT,'version':BUSINESS_VERSION,'digest':TEXT}, ['object_id','version','digest'])}, ['market_binding']),
     'evidence.put': obj({'base64':TEXT}, ['base64']),
-    'facts.project': obj({'market_binding':obj({'object_id':TEXT,'version':VERSION,'digest':TEXT}, ['object_id','version','digest']),
+    'facts.project': obj({'market_binding':obj({'object_id':TEXT,'version':BUSINESS_VERSION,'digest':TEXT}, ['object_id','version','digest']),
         'fact_version':{'type':'object','description':'Exact sha256 mapping for all three confirmed local files.'},
         'items':{'type':'array','minItems':1,'maxItems':500,'items':obj({'object_id':TEXT,
             'category':{'type':'string','enum':['POSITIONS','OPERATIONS','TARGETS','PREFERENCES','CONSTRAINTS']},
@@ -167,11 +170,19 @@ MARKET_RESULT = {
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
                    'Review holding_values_to_assess for missing or expired values and holding_risk_values_to_assess for current estimates missing residual value. Recheck the original evidence and countercase. Keep unsupported residuals unpriced and explain what would resolve them in the premise or reuse reason. '
                    'Use public holding_inputs and the issuer or network disclosures to estimate the holding values of crypto and the tokenized equity underlyings. For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,horizon_days?,base,adverse,premise} in the public valuation. Give horizon_days for a measured calendar-day horizon, with estimated per-unit total values over the stated horizon and actual observed holding evidence. State residual OPEN_RISK value with risk_value and risk_basis, distinct from adverse. For a research target give ideal_price, ideal_basis and valid_until. Preserve existing discount_ceiling as binding. Without a valuation give holding_value_gap and, only with independent bounds, holding_bounds={asset,currency,horizon_days,low,high,premise,valid_until}. For a common dated checkpoint replace horizon_days with checkpoint. Both entry paths respect policy hard limits and binding legacy ceilings. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
+                   'Use review.valuation_questions to reuse original work or pursue decisive gaps. Financial statements are optional. '
+                   'For a relative estimate supply holding_estimate.relative_terms={anchor,unit,source,quote,basis,base,adverse,risk_value?,delayed?,offset_basis?}. '
+                   'Use an independent valuation key in this judgement, anchor/product units, one ratio per scenario and the same currency and horizon. '
+                   'Omit calculated terminal amounts. Explain the matched history, supply and demand, sensitivity and risk transmission. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
                    'holding_estimate may supply ranges:{base:{low,high},adverse:{low,high},delayed?:{low,high},risk_value?:{low,high}}. '
                    'Support a central base inside its range with base_basis. Omitted scalar uses the lower bound only. Keep adverse at its lower bound. Delayed needs delay_basis. '
                    'share_terms may supply ranges in the underlying unit using the same observed rights and FX. '
+                   'Optional share_terms.capital_cases keyed by base, adverse, risk_value?, delayed? uses '
+                   '{enterprise_value,cash,debt,shares,convertibles,basis,source,quote} per case in common units. '
+                   'Exclude separately modelled convertibles from debt and shares. Map each obligation ID to '
+                   '{repayment} or {new_shares}, once. Use {} when none. Omit calculated per-share and per-token amounts. '
                    'checkpoint is an optional ISO timestamp specifying when these values apply, separate from holding_case.horizon for economic maturation. '
                    'Use a common checkpoint for basket aggregation, with explicit assumptions about value still unrealized at that point. '
                    'Use reference=null when a product comparison cannot be established. Spot decisions cite valuations covering their products. Propose substantive changes to named independent '
@@ -234,7 +245,7 @@ PERSONAL_RESULT = {
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',
 }
 PERSONAL_DECISION_FIELDS = (
-    {'subject': TEXT, 'expected_version': VERSION, 'policy_basis': TEXT,
+    {'subject': TEXT, 'expected_version': BUSINESS_VERSION, 'policy_basis': TEXT,
      'result': PERSONAL_RESULT, 'evidence': OBJECTS,
      'market_refs': STRINGS, 'entry_reference': TEXT,
      'notification': {'type': 'object', 'description': 'Use scope=DIRECTION only for an ordinary update of the '
@@ -245,9 +256,9 @@ TRADING_FIELDS = {
     'book_quote': ({'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, ['symbol']),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
-    'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
+    'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'thesis_history': obj(
-        {'key': TEXT, 'version': VERSION, 'as_of': TIME, 'after': VERSION,
+        {'key': TEXT, 'version': BUSINESS_VERSION, 'as_of': TIME, 'after': BUSINESS_VERSION,
          'stream': {'type': 'string', 'enum': ['THESES', 'REVIEWS', 'RECAPS']},
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['key'])}, []),
     'personal_ready': ({}, []),
@@ -276,7 +287,7 @@ TRADING_FIELDS = {
                                            'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
     'seed_policy': ({}, []),
-    'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':VERSION,
+    'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':BUSINESS_VERSION,
                 'active':{'type':'boolean'}}, ['subject','kind','fields','refs','expected_version']),
     'feedback': ({'decision_id': TEXT, 'before_report_id': TEXT, 'writing_inputs': {'type': 'boolean'},
                   'receipt_links': {'type': 'boolean', 'description': 'Read only this run’s confirmed displays, including earlier reports reconciled here. Request separately.'},
@@ -292,14 +303,14 @@ TRADING_FIELDS = {
     'source': ({'digest': TEXT}, ['digest']),
     'research_archive': ({'scope': SCOPE, 'request_id': TEXT, 'phase': TEXT, 'evidence_id':TEXT},
                          ['scope','request_id','phase']),
-    'research_result': ({'object_id': TEXT, 'version': VERSION, 'digest': TEXT}, ['object_id','version','digest']),
+    'research_result': ({'object_id': TEXT, 'version': BUSINESS_VERSION, 'digest': TEXT}, ['object_id','version','digest']),
     'evidence': ({'source': TEXT, 'url': TEXT, 'observed_at': TIME, 'retrieved_at': TIME, 'content': TEXT},
                  ['source', 'url', 'observed_at', 'retrieved_at', 'content']),
     'market': ({'evidence': {**OBJECTS, 'description': 'After public research finishes, check trading.public '
                     'review.valuation_research_to_compare before freezing. Compare the original conditions and '
                     'cite the exact RESEARCH entity here and in each affected product valuation. On reuse, cite '
                     'it here and explain why the judgement holds.'},
-                'result': MARKET_RESULT, 'expected_version': VERSION,
+                'result': MARKET_RESULT, 'expected_version': BUSINESS_VERSION,
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'Submit public trading.review entries with a new result. '
                     'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '
@@ -314,7 +325,7 @@ TRADING_FIELDS = {
     'forecast_quote': ({'forecast': OBJECT, 'receipt': OBJECT, 'failure': TEXT}, ['forecast']),
     'forecast_settle': ({'forecast': OBJECT, 'receipt': OBJECT, 'official_receipt': OBJECT, 'evidence': OBJECT, 'observed_value': TEXT,
                          'official_outcome': TEXT, 'reason': TEXT}, ['forecast', 'receipt']),
-    'thesis_recap': ({'target': OBJECT, 'expected_version': VERSION, 'direction': THESIS_TEST,
+    'thesis_recap': ({'target': OBJECT, 'expected_version': BUSINESS_VERSION, 'direction': THESIS_TEST,
                       'mechanism': THESIS_TEST, 'timing': THESIS_TEST, 'lesson': TEXT, 'evidence': OBJECTS},
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
     'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT,
@@ -323,7 +334,7 @@ TRADING_FIELDS = {
                                                          'when present. Otherwise omit this field or use null.'}},
                      PERSONAL_DECISION_FIELDS[1]),
     'portfolio_decision': (
-        {'expected_version': VERSION, 'market': OBJECT,
+        {'expected_version': BUSINESS_VERSION, 'market': OBJECT,
          'conclusion': {**TEXT, 'description': 'Reader-facing joint choice and decisive economic rationale. With a basket reserve this paragraph is the complete headline. Keep its entry levels and review schedule in the internal watch.'},
          'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, all contributions and the shared stablecoin reserve. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
          'alternatives': STRINGS,
@@ -367,7 +378,8 @@ TRADING_FIELDS = {
                      'Use alternative_exit_cost to compare different sizes. See decision-design.'}},
                ['target', 'condition_id', 'outcome', 'explanation', 'evidence']),
     'research': ({'scope': SCOPE, 'subject': TEXT, 'question': TEXT, 'evidence': OBJECTS,
-                  'expected_version': VERSION, 'outcome': OBJECT},
+                  'assets': {**STRINGS, 'description': 'Exact affected PUBLIC product codes for an alias or multiple products. Keep the same assets on completion.'},
+                  'expected_version': BUSINESS_VERSION, 'outcome': OBJECT},
                  ['scope', 'subject', 'question', 'evidence', 'expected_version']),
     'report': ({'purpose': TEXT, 'event_ref': TEXT, 'change': OBJECT,
                 'base_report_id': {'type': ['string', 'null'], 'description': 'The structured baseline from trading.feedback, or null on first use.'},
@@ -441,7 +453,7 @@ def validate_object_read(method, params):
             properties = schema['properties']
             for name in schema['required']:
                 if name not in value:
-                    raise ValueError(path + '.' + name + ': required ' + properties[name]['type'])
+                    raise ValueError(path + '.' + name + ': required ' + str(properties[name]['type']))
             for name, field in value.items():
                 if name not in properties:
                     raise ValueError(path + '.' + name + ': unsupported field; allowed: ' + ', '.join(properties))

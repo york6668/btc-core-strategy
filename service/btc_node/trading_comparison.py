@@ -334,7 +334,46 @@ def principal(case):
             for a, leg in case['leg_values'].items()}
 
 
-def contributions(case, weights):
+def _missing_exit(case, missing, capital, gross, funds, currency):
+    """Solve for the unknown NET proceeds. Idle lots cancel against retaining the same budget."""
+    from .trading_accounts import marginal_cash_yield
+    from .trading_recovery import exit_cost
+    fees, terms = case.get('charges') or {}, case.get('exit_terms') or {}
+    if ('settlement_unspent' not in fees or terms.keys() != capital.keys()
+            or not all(case['leg_values'][a].get('net_quantity') for a in missing)):
+        return {}
+    idle = Decimal(fees['settlement_unspent']) + Decimal((fees.get('conversion') or {}).get('unspent', '0'))
+    debit = Decimal(case['amount']) - idle
+    qty = Decimal(case['leg_values'][missing[0]]['net_quantity']) if len(missing) == 1 else None
+    days = case.get('horizon_days')
+    # Carry is a separate sensitivity, only on capital actually displaced. It never gates entry.
+    routes = (marginal_cash_yield(funds, debit) or {}).get('routes', []) if days and funds else []
+    waiting = max((r for r in routes if r['rate_type'] == 'MARGINAL'),
+                  key=lambda r: Decimal(r['annual_pct']), default=None)
+    result = {}
+    for name, gains in gross.items():
+        if gains.keys() != capital.keys() - set(missing):
+            continue
+        proceeds = {a: capital[a] * Decimal(case['leg_values'][a][name.lower()]) /
+                    Decimal(case['leg_values'][a]['entry']) for a in gains}
+        net = sum(proceeds.values()) - exit_cost(terms, proceeds)
+        required = debit - net
+        row = {'currency': currency, 'debit': dec._amount_text(debit), 'unspent': dec._amount_text(idle),
+               'known_net_exit': dec._amount_text(net), 'required_net_exit': dec._amount_text(required)}
+        if qty:
+            row.update(asset=missing[0], net_quantity=dec._amount_text(qty),
+                       required_net_per_unit=dec._amount_text(required / qty))
+        if waiting:
+            interest = debit * Decimal(waiting['annual_pct']) * days / 36500
+            row.update(wait_route=waiting, wait_gain=dec._amount_text(interest),
+                       required_net_vs_wait=dec._amount_text(required + interest))
+            if qty:
+                row['required_net_per_unit_vs_wait'] = dec._amount_text((required + interest) / qty)
+        result[name] = row
+    return result
+
+
+def contributions(case, weights, funds=None, currency=None):
     """Attribute original quantities, with no credit for cash left idle or missing estimates."""
     capital = principal(case)
     fees = case.get('charges') or {}
@@ -355,6 +394,10 @@ def contributions(case, weights):
         if values:
             gross[name.upper()] = values
     if result['missing']:
+        if quoted and currency:
+            hurdle = _missing_exit(case, result['missing'], capital, gross, funds, currency)
+            if hurdle:
+                result['missing_exit_break_even'] = hurdle
         missing = sum(capital[a] for a in result['missing'])
         if missing:
             result['missing_break_even_pct'] = {

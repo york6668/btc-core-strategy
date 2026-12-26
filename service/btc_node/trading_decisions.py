@@ -383,6 +383,9 @@ def _plan_period(payload):
 
 
 def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_version, reason):
+    if isinstance(expected_version, str):
+        from .business_versions import resolve
+        expected_version = resolve(objects.db, kind, object_id, expected_version)
     previous = objects.get(kind, object_id)
     version = previous['version'] if previous else 0
     if type(expected_version) is not int or expected_version != version:
@@ -974,8 +977,7 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         evidence = [*evidence, *({'type': 'ENTITY', **ref} for ref in theses.values())]
     if valuations:
         condition_ids = {condition['id'] for condition in judgement['conditions']}
-        judgement['valuations'] = {_text(name, 'valuation subject'): _valuation(database, name, terms, condition_ids, evidence, theses)
-                                   for name, terms in valuations.items()}
+        judgement['valuations'] = _market_valuations(database, valuations, condition_ids, evidence, theses, run['known_at'])
         from . import trading_theses
         unrelated = result.get('unlinked_theses', {})
         if not isinstance(unrelated, dict) or unrelated.keys() - set(unscoped_theses(judgement)):
@@ -1582,7 +1584,138 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
     return timing if with_time else None
 
 
-def _valuation(database, name, terms, condition_ids, evidence, theses=None):
+def _market_valuations(database, valuations, condition_ids, evidence, theses, at):
+    """Resolve denominators in this judgement only, independent of the order supplied by the analyst."""
+    checked, relative = {}, {}
+    for name, terms in valuations.items():
+        key = _text(name, 'valuation subject')
+        estimate = terms.get('holding_estimate') if isinstance(terms, dict) else None
+        if isinstance(estimate, dict) and 'relative_terms' in estimate:
+            relative[key] = terms
+        else:
+            checked[key] = _valuation(database, key, terms, condition_ids, evidence, theses)
+    anchors = checked.copy()
+    for key, terms in relative.items():
+        checked[key] = _valuation(database, key, terms, condition_ids, evidence, theses, anchors=anchors, at=at)
+    return checked
+
+
+def _relative_estimate(database, estimate, state, sources, anchors, at):
+    """Convert an evidenced ratio (anchor units per product) using matched economic cases, never spot."""
+    from .trading_entry import expired_value
+    spec = estimate['relative_terms']
+    cases = {'base', 'adverse', 'risk_value', 'delayed'}
+    if (not isinstance(spec, dict) or not {'anchor', 'unit', 'source', 'quote', 'basis', 'base', 'adverse'} <= spec.keys()
+            or spec.keys() - cases - {'anchor', 'unit', 'source', 'quote', 'basis', 'offset_basis'}
+            or 'share_terms' in estimate or 'linear_driver' in estimate):
+        raise ValueError('use one relative valuation with anchor, unit, source, quote, basis and matched ratios')
+    anchor = (anchors or {}).get(_text(spec['anchor'], 'anchor valuation key')) or {}
+    parent = anchor.get('holding_estimate') or {}
+    if (not parent or parent['asset'] == estimate['asset'] or parent['currency'] != estimate['currency']
+            or spec['unit'] != parent['asset'] + '/' + estimate['asset'] or expired_value(parent, at)):
+        raise ValueError('use a current independent anchor in the same currency with anchor/product units')
+    if (estimate.get('checkpoint') or parent.get('checkpoint')):
+        aligned = (estimate.get('checkpoint') and parent.get('checkpoint')
+                   and utc(estimate['checkpoint']) == utc(parent['checkpoint'])
+                   and not estimate.get('horizon_days') and not parent.get('horizon_days'))
+    else:
+        aligned = parent.get('horizon_days') and parent['horizon_days'] == estimate.get('horizon_days')
+    if not aligned:
+        raise ValueError('match the frozen valuation checkpoint or the explicit holding period')
+    _text(spec['basis'], 'why this relative value follows from product economics and comparable periods')
+    if spec['source'] not in sources:
+        raise ValueError('cite original evidence for the relative valuation')
+    _quoted_observation(database, spec['source'], _text(spec['quote'], 'relative evidence'), valuation=True)
+    result = dict(estimate)
+    if parent.get('valid_until') and (not result.get('valid_until')
+            or utc(parent['valid_until']) < utc(result['valid_until'])):
+        result['valid_until'] = parent['valid_until']
+    parent_state = anchor.get('holding_case', {}).get('state')
+    if parent_state not in ('INTACT', 'OPEN_RISK'):
+        raise ValueError('the anchor must have a supported holding thesis')
+    if parent_state == 'OPEN_RISK' and state == 'INTACT':
+        _text(spec.get('offset_basis'), 'explain how the shared unresolved risk is offset for this product')
+        if 'risk_value' not in spec:
+            raise ValueError('show the ratio under the anchor risk before treating the product as intact')
+    if (cases.intersection(result) | set(result.get('ranges') or {})) - spec.keys():
+        raise ValueError('each relative scenario needs its own ratio')
+    if state == 'INTACT' and parent_state == 'INTACT' and 'risk_value' in spec:
+        raise ValueError('identify the open risk before adding a residual ratio')
+    bands = {}
+    for case in sorted(cases.intersection(spec)):
+        anchor_case = 'base' if case == 'risk_value' and parent_state == 'INTACT' else case
+        if anchor_case not in parent:
+            raise ValueError('missing matched anchor scenario: ' + case)
+        ratio = _decimal(spec[case], 'anchor units per product')
+        if case == 'base' and not ratio:
+            raise ValueError('use a positive base ratio')
+        value = Decimal(parent[anchor_case]) * ratio
+        if case == 'risk_value' and state == 'INTACT':
+            floor = parent.get('ranges', {}).get('risk_value', {}).get('low', parent['risk_value'])
+            if Decimal(floor) * ratio < Decimal(result['base']) or 'risk_value' in estimate:
+                raise ValueError('a residual loss needs OPEN_RISK and a supported risk value')
+            continue
+        if case in result and _decimal(result[case], 'relative unit value') != value:
+            raise ValueError('use the calculated value from the matching anchor scenario: ' + case)
+        result[case] = _amount_text(value)
+        if anchor_case in parent.get('ranges', {}):
+            bands[case] = {k: _amount_text(Decimal(v) * ratio) for k, v in parent['ranges'][anchor_case].items()}
+    if result.get('ranges') and result['ranges'] != bands:
+        raise ValueError('propagate the anchor range or use separately justified direct estimates')
+    if bands:
+        result['ranges'] = bands
+        if parent.get('base_method') == 'LEGACY_LOWER_BOUND':
+            result.pop('base_basis', None)
+        elif 'base' in bands:
+            result['base_basis'] = spec['basis']
+        if parent.get('risk_method') == 'SUPPORTED_LOWER_BOUND' and 'risk_value' in bands:
+            result['risk_method'] = 'SUPPORTED_LOWER_BOUND'
+    return result
+
+
+def _share_scenarios(database, terms, sources):
+    """Optional enterprise-to-equity bridge. Base shares and debt exclude the instruments itemised below."""
+    if not isinstance(terms, dict):
+        raise ValueError('supply the underlying share terms')
+    if 'capital_cases' not in terms:
+        return terms
+    rows = terms['capital_cases']
+    cases = {'base', 'adverse', 'risk_value', 'delayed'}
+    bounds = terms.get('ranges', {})
+    if (not isinstance(rows, dict) or not isinstance(bounds, dict) or not {'base', 'adverse'} <= rows.keys() <= cases
+            or ((terms.keys() & cases) | bounds.keys()) - rows.keys()):
+        raise ValueError('supply enterprise scenarios for every estimated share value')
+    result, instruments = dict(terms), None
+    for scenario, row in rows.items():
+        fields = {'enterprise_value', 'cash', 'debt', 'shares', 'convertibles', 'basis', 'source', 'quote'}
+        if (not isinstance(row, dict) or row.keys() != fields or not isinstance(row['convertibles'], dict)
+                or row['source'] not in sources):
+            raise ValueError('bind each enterprise case, cash, debt, share count and convertible treatment to evidence')
+        _text(row['basis'], 'drivers, costs, capital requirements and dilution for this issuer')
+        _quoted_observation(database, row['source'], _text(row['quote'], 'original operating evidence'), valuation=True)
+        ev, cash, debt, shares = (_decimal(row[k], k) for k in ('enterprise_value', 'cash', 'debt', 'shares'))
+        if not shares:
+            raise ValueError('use a positive outstanding share count before the specified conversions')
+        if instruments is not None and instruments != row['convertibles'].keys():
+            raise ValueError('account for the same convertible obligations in each case')
+        instruments = row['convertibles'].keys()
+        for name, treatment in row['convertibles'].items():
+            _text(name, 'distinct convertible obligation')
+            if not isinstance(treatment, dict) or set(treatment) not in ({'repayment'}, {'new_shares'}):
+                raise ValueError('model each convertible as either repayment or dilution exactly once')
+            if 'repayment' in treatment:
+                debt += _decimal(treatment['repayment'], 'cash repayment')
+            else:
+                shares += _decimal(treatment['new_shares'], 'new shares on conversion')
+        value = max(Decimal(0), ev + cash - debt) / shares
+        if scenario in terms and _decimal(terms[scenario], 'share value') != value:
+            raise ValueError('use the calculated equity value per diluted share')
+        result[scenario] = _amount_text(value)
+    result['base_basis'] = rows['base']['basis']
+    return result
+
+
+def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, anchors=None, at=None):
     allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'thesis_keys',
                'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap', 'holding_bounds'}
     if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
@@ -1650,16 +1783,20 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
                 or estimate.get('asset') not in item['assets'] or not (item.get('holding_case') or {}).get('observation')):
             raise ValueError('bind the projected holding value to the actual public product, unit and economic evidence')
         from .trading_recovery import estimate_ranges
+        if 'relative_terms' in estimate:
+            estimate = _relative_estimate(database, estimate, item['holding_case']['state'], sources, anchors, at)
         estimate = estimate_ranges(estimate)
         share_terms = estimate.get('share_terms')
         if share_terms is not None:
-            share_terms = estimate_ranges(share_terms)
+            share_terms = estimate_ranges(_share_scenarios(database, share_terms, sources))
             # The issuer's unit and its conversion to token value belong to valuation, not trade expenses.
             share_unit = _text(share_terms.get('currency'), 'underlying reporting currency')
             target_unit = estimate['currency']
             underlying = _text(share_terms.get('underlying'), 'listed underlying share class')
-            rights = share_terms['rights']
+            rights = share_terms.get('rights')
             def observed_ratio(item):
+                if not isinstance(item, dict) or type(item.get('inverse', False)) is not bool:
+                    raise ValueError('provide actual per-token rights and the direction of each observed ratio')
                 ref = item.get('source')
                 quote = _text(item.get('quote'), 'original conversion or rights observation')
                 ratio = _decimal(item.get('value'), 'observed units per input unit')
@@ -1672,8 +1809,11 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
             factor = observed_ratio(rights)
             unit = share_unit
             conversions = share_terms.get('fx', [])
+            if not isinstance(conversions, list):
+                raise ValueError('give the actual sequence of exchange rates')
             for leg in conversions:
-                if leg['from'] != unit or leg['to'] == unit:
+                if (not isinstance(leg, dict) or leg.get('from') != unit or leg.get('to') == unit
+                        or not isinstance(leg.get('to'), str)):
                     raise ValueError('match each consecutive underlying valuation currency')
                 factor *= observed_ratio(leg)
                 unit = leg['to']
@@ -1681,6 +1821,8 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
                 raise ValueError('finish the valuation conversion in the quoted token unit')
             estimate = dict(estimate)
             cases = ['base', 'adverse'] + [k for k in ('delayed', 'risk_value') if k in share_terms]
+            if (estimate.keys() & {'delayed', 'risk_value'}) - set(cases):
+                raise ValueError('derive the token cases from the same underlying share and rights')
             for k in ('base_method', 'base_basis', 'risk_method', 'risk_basis', 'delay_basis'):
                 if k in share_terms:
                     estimate[k] = share_terms[k]
@@ -1742,6 +1884,8 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None):
                 estimate.get('delay_basis'), 'what delays recovery and how it changes value at that checkpoint'))
         if share_terms is not None:
             item['holding_estimate']['share_terms'] = share_terms
+        if 'relative_terms' in estimate:
+            item['holding_estimate']['relative_terms'] = estimate['relative_terms']
         driver = estimate.get('linear_driver')
         if driver is not None:
             # A price-implied operating threshold is meaningful only for an explicitly linear scenario bridge.

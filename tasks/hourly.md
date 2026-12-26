@@ -45,6 +45,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
 ## 使用统一入口
 
+引用业务变更时使用对象名和 `business_version`，嵌套引用从 `version_labels` 按 kind、object_id 和原 version 精确匹配。例如“保护 v20261223-19”。每个对象按日本自然日首次写入该版的时间计数。跨日投递仍引原号，更正另引新号和被更正原件。正文仅在影响辨认时列出。旧号可查，缺原时间就明示缺口。保留原始绑定中的 version、digest、目标和原操作身份，勿把展示字段并进证据。政策指纹、运行提交、价格游标和次数各按原义使用。
+
 将以下 JSON 写到标准输入。命令使用 `enter` 返回的物理发布目录。读取完整结构化回执和实际退出码。每次写入使用与同一动作及同一输入绑定的 operation_id。传输结果不明时核原状态或重用同一身份，同一已占用发送尝试只读回。
 
 ```text
@@ -63,7 +65,7 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 ## 研判与个人决定
 
 1. 公开阶段区分原项目和同业证据、事件首次披露和重复确认。原风险缓解就按产品重估价值与受损区间、折价成因和修复期限，给出改变原结论的幅度。单一历史估值或链上成本不能代替独立价值判断。从 `trading.public` 读取当前综合判断及 `theses` 中对应市场问题的原论点、未决反证和已有复盘。比较原驱动应产生的反应与实际反应。旧版尚无独立论点时，从可核实的原判断、条件和公开序列形成首条当期论点。沿用旧市场判断的依据时，引用该笔公开判断的确切版本，分别保留旧判断形成时点和本轮首次独立登记时点。检验原条件以外的新驱动，把尚未解决的反证沿独立事件累计，核实所引证据并排除已经重复计算的观察。即使尚在同一价带也要裁决原解释是否仍占优。相对上次冻结的判断指出新发生的事实，并说明本轮证据影响的是日内观察、中期判断还是现价参与价值，以及参与相对等待的净补偿。从上下文的 `review_targets` 取得可核验的原条件，用 `trading.review` 核查出现相关新事实或已到期的条件。提交返回的 `target {kind,object_id,version,digest}`、原 `condition_id`、`outcome`、`explanation`、`evidence` 和实际影响 `impact=KEEP/REVISE`。结果使用 SUPPORTED、PARTIAL、REFUTED、NOT_TRIGGERED 或 UNKNOWN。没有固定日期的条件按相关新事实核查。后置事实须带确切来源，证据不足和未兑现沿原条件保留。
-2. 有重要反证、缺失或明确重评要求时，用 `trading.research` 承接实际问题及来源，参数包括 `scope,subject,question,evidence,expected_version`。公开研究只交公开问题及证据。已有研究从原状态继续。新的原生研究调用通过节点 MCP 的 `model_deep_claim` 或 `btc-core data` 的 `model.deep.claim`，提交 `{claim_id,issue_id,scope,phase,input_digest}`。由 `trading.research` 的 `result.object_id` 取得 `issue_id`，由 `result.payload` 取得 `claim_scope`、`phase` 和 `input_digest`，将 `claim_scope` 传给 `scope`。为本次实际尝试固定 `claim_id`，接续同一尝试时沿用。领取的新尝试按 `CLAIMED_NEW` 启动，`REUSE` 沿原结果核对。
+2. 有重要反证、缺失或明确重评要求时，用 `trading.research` 承接实际问题及来源，参数包括 `scope,subject,question,evidence,expected_version`。公开研究只交公开问题及证据。主体为发行人、别名或涉及多个产品时，同时给 assets 精确列出实际覆盖的公开产品代码，研究回收沿用同一组代码。一个产品有多项估值时逐项对照。已有研究从原状态继续。新的原生研究调用通过节点 MCP 的 `model_deep_claim` 或 `btc-core data` 的 `model.deep.claim`，提交 `{claim_id,issue_id,scope,phase,input_digest}`。由 `trading.research` 的 `result.object_id` 取得 `issue_id`，由 `result.payload` 取得 `claim_scope`、`phase` 和 `input_digest`，将 `claim_scope` 传给 `scope`。为本次实际尝试固定 `claim_id`，接续同一尝试时沿用。领取的新尝试按 `CLAIMED_NEW` 启动，`REUSE` 沿原结果核对。
 
    取得真实完成正文后，计算其 UTF-8 字节的 `result_ref=sha256:<64 位十六进制摘要>`。用节点 `model.deep.finish`（MCP 中为 `model_deep_finish`）提交 `{claim_id,outcome:"COMPLETE",result_ref}`，再用 `trading.research` 追加 `outcome {claim_id,result_ref,conclusion,origin_run,agent_id,turn_id}`。 `origin_run` 取发起研究记录的 `source_ref`，`agent_id`、`turn_id` 取产生确切正文的原生子任务与完成回合。后续从 `trading.research_result` 读取确切原文。原生完成来源无法核实时保留原请求。主轮可在研究待办期间继续有依据的独立工作。
    公开研究完成入账后，冻结前重读 `trading.public` 的 review.valuation_research_to_compare。用 evidence 的 object_id、version、digest 读 `trading.research_result`。对照同一标的原条件、持有与减持价值，说明采信与保留意见。市场 evidence 和本轮涉及该标的的各项估值 evidence 都引用确切 RESEARCH 实体。沿用原市场时在 evidence 引用，给出判断仍成立的理由。若改变判断，随新结果在 condition_reviews 复评原条件。不得把原股的研究结论直接用于代币。未完成的研究照常保留，不阻塞其他有据判断。
@@ -89,7 +91,11 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
    先取标的本身的经济资料，再看盘面。股票基金可用发行人同一披露期的估值倍数、收益率与成分盈利，和有意义的可比组合或历史比较，交代与现价的时间差。BTC 用跨周期供需、链上持有人成本或可比需求的量级检验现价；BNB 用实际发生的网络使用与供应变化。黄金先判断金价本身，再用底层金价、每份含金量或净值比较载体。具体公开入口见[标的估值来源](../skill/btc-core-strategy/references/decision-design.md#标的估值来源)。当轮只补缺失或过时的资料，旧的可用观察继续引用。开闭市、手续费、前高前低与日内涨跌各服务其原问题。
 
-   在 trading.public 读取 holding_inputs 与 review。按 holding_values_to_assess 复核缺失或过期的单位估值。用 BTC 的链上成本及历史 MVRV 范围检验需求情景。用 BNB 的 holding_inputs.BNB.fee_burn 核已完成 7 天和 90 天的付费、销毁和占比，另核季度销毁与供给，再判断未来用量与供给如何影响每枚价值。已有估值缺项时逐项核对本轮新资料，分清已知成本与未来盈利、需求及风险。股票代币逐项读取其底层上市证券的原币收盘、已公告分配及已完成的 90 天历史情景，再查发行人财报、港交所披露或 SEC 的 EDGAR。分开写已披露的经营现金、资本开支、每股分配，以及仍待估算的收入增速、现金转换、融资稀释和终值倍数。盈利企业可以反推现价要求的利润或自由现金流；经营现金净流出的企业结合消耗、现金跑道和稀释情景。证据支持区间时把假设换算到每枚代币。历史波动用于检验估值假设的幅度。原持有期到期后对照原价、分配与费用，用实际结果复核基础和不利情景。重要估值假设在已有研究论点或原条件登记其观察期，保留起算时点和冻结依据。BTC 与 BNB 分别估算同期限基础、不利两种单位持有价值，列清供需、使用量、供给或估值倍数与区间的数量关系。五只 bStocks 各自用原股价格、实际权益换算率、同期汇率和估值假设换成每枚代币的 USDT 持有价值，核对当地交易时段与代币盘口的时差。公开证据能支持估计时提交 holding_estimate；若决定性输入无法取得，holding_value_gap 写明产品、原始缺项和下次可观测事实。按当时可知事实估计，未来价格和财报用于复核。先检验跌价与价值变化的差额。按同一持有期估计正常波动、风险持续、压力受损各自影响。区间用 ranges。另给独立推导的 base 和 base_basis，只有区间时保留边界，禁止机械取中点。研究理想买价给 ideal_price、ideal_basis 和 valid_until。旧 discount_ceiling 沿原约束解释。关键输入确实缺失时保留缺口，能独立限定上下界则给 holding_bounds。
+   先看 `trading.public.review.valuation_questions`，分别处理 holding_values_to_assess 和 holding_risk_values_to_assess。对持续缺值且会影响取舍的产品，先取已有原件，主动完成可被反驳的单位估算。重要疑问尚无结论时按第 2 项开展对应专项研究，把问题、最强反例、证据和实际结论接回本次适用判断。已完成结论仍适用就复用。冻结后才取得的结果留给下一次适用评估。严禁仅因缺新财报、单项指标或某段完整历史而逐轮复制缺口。
+
+   按[从证据推到每单位价值](../skill/btc-core-strategy/references/decision-design.md#从证据推到每单位价值)处理。BTC 用链上成本、历史 MVRV 与真实吸收核需求。BNB 用当期持币用途、原币付费、可售供给和平台变化，先尝试同期限供需估算或 `relative_terms`，对照 holding_inputs.BNB.relative_history、staking、现货承接与杠杆。按链费推算的销毁只算同一条证据。逐项说明可比期选择、替代解释和改判界限。股票代币核每份权益、汇率、原股与代币报价时差、历史分配和持有期。MINIMAXB 和 ZHIPUB 分别测算付费与推理成本、部署结构与回款，以及资本消耗和摊薄。公开经营证据足够就作情景估值，财报可用来交叉核对。
+
+   在 valuations 里用 holding_estimate 冻结同一期间的基准、压力及风险持续时的每单位价值。检查跌价与价值变化的差额。支持独立中枢才给 base 和 base_basis，仅有区间用 ranges，避免机械取中点。研究理想价用 ideal_price、ideal_basis 和 valid_until，旧 discount_ceiling 仍受约束。只能独立限定局部上下界时保留 holding_value_gap 和 holding_bounds。仍不可判断时写清产品、哪个变量的多大变化会改变结论、为何现有资料不足、下个可查事实。用原条件跟踪，在原持有期末对照实际价格、分配和费用复评。
 
    逐项回看 review.holding_risk_values_to_assess。沿原估值、原经济观察与最强反证，判断风险已获补偿、仍在持续，还是已经损害持有依据。若仍为 OPEN_RISK，按同一产品、币种和检查点，估算风险持续时的单位价值，在 holding_estimate 给 risk_value 和 risk_basis。只有可信区间时给 ranges.risk_value 和 risk_basis。先核新增证据与原假设，不用压力值、插值或保本价代替估值。缺证据时保留缺口，在估值依据或沿用理由中交代影响结论的缺项和下一项可核事实。没有实质变化可复用原判断，不重复发布。
 
@@ -148,6 +154,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY，按固定方法“整组低点补仓的投资判断”处理。用 `trading.personal {topup_comparison:{}}` 取余款、原批次、spot_fees 与 resolved_tests。同交易对且费用条件仍适用时按各腿 MAIN 费率测算。以预览返回的 fee_basis、charges 和 execution_gaps 判定各腿费用覆盖。按净得数量计敞口，另核换币和未覆盖的税费。按各组本轮实际报价预览并以同口径采纳。先比较跌价但价值仍稳、同价出现新证据和价值同步下修。用 sizes、paths 或说明 path_gap，分别看首批、整笔、等价格、等证据与未等到修复。独立价值给有依据的区间或明确缺口。看 attribution、capacity、execution_gaps、risk_value_gaps 和共跌后下一批余力。估值、库存或成交依据缺失可能改判，填 UNRESOLVED，写明缺口和条件。经济上支持左侧参与、只有成交或风险敞口等条件待核时，用已试算的 recovery.conditional_pct、recovery.basis 和组内 size_reason 说明首批金额及核实条件，不把缺盘口写成看空。可主动等待时才填 WAIT。受损暂停并重评存量。按金额而非次数核对两期预留与已有占用。
 
+   缺值时读 attribution.missing_exit_break_even，分别核风险持续和压力下原配比整组打平所需的退出净额。单项可按净得数量换算，缺多项只列合计。打平值不回填估值。区间跨过成本且缺乏独立中枢时按 UNRESOLVED 说明待核因素，若另有决定性排除依据，给 exclusion_basis 与 recovery.gap_effect。用 recovery.comparison.net_advantage_by_case 看首选相对备选的扣费金额差。追加复算上批净得数量的当前成本，核总压力和下一批余力。估值或期限改变时给新 increment_basis 和 revaluation，不能把期限变动写成价格优势。
+
    仍缺持有风险终值时，查 research_only.break_even.risk_gap 及 no_later_fill.incremental_risk_gap。区分首档是否值得与多投一档是否值得。按已有敞口、共同压力和下一笔余力选择实际候选金额，说明哪些价格或价值变化会改变选择。上期试算百分比不自动沿用。反推门槛不充当估值，条件金额不预占资金。
 
    按同轮 topup_comparison.cash 核对资金说明。eligible 已含 verified_earn，只有 conditional_base 高于已核 base 才有额外条件余力。账户评估及正文不沿用已核清的差额。保留系统生成的可用额和留存句，retention_reason 只说明本批和等待的投资取舍。
@@ -190,7 +198,7 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
    个人条件复核用 `trading.review` 对照原事前条件和后来可知的公开证据。公开条件按前述顺序在冻结前处理。outcome 记录条件实际走到哪一步。补到同一窗口的成交、未平仓量、修订数值，或进一步印证已采用的解释，用 impact:KEEP 登记结果与证据。原投资判断确有变化时，提交 impact:REVISE 和 judgement_change {source,after}。source 选原决定的 conclusion、primary、alternative/<编号>、value、valuation/<标的>、valuation/<标的>/price_implication 或 thesis/<键>/<字段>；公开交叉裁决与失效判断可选 crosscheck、invalidation。个人决定可选 reason、risk、opportunity_cost。after 写出在相应期限上需要取代原判断的新结论，explanation 解释实际观察怎样导致这一变化。系统从确切决定取得原经济判断，并将改判交回原研判职责。对经济含义发生变化的部分，用 PLAN、RISK 或 VALUE 与同一目的地上次实际展示的条目比较。金额相同但关键依据变化照常反馈。操作记录只在用户明确查询具体历史事实时单独读取。
 
    个人阶段用 `trading.personal {performance:{from_at,kind?,limit?}}` 核实收与待评窗口。小时轮承接最近实收的到期保护，日报按原期限回查补仓与定投。较早的保护若因实收时间冲突暂留 DUE_UNASSESSED，起点可核实后沿原回执和原截止补核，不能用较晚建议代替。处理 DUE_UNASSESSED 时按“保护、减持与事后收益”取样并以 `trading.review` 的 outcome=MEASURED 单独记账。汇总时核 opportunity_counts，按需以 grouped=true 展开同一计划、机会或保护期限内的修订。复核样本时保留原截止，费用不明留缺，重复、未到期或仅研究价的记录不能算作有效胜率。复盘不改旧条件、不触发补发，不阻塞有时效的现价判断。
-   小时轮另核保护遗留缺口。用 `trading.personal {performance:{kind:"HEDGE",timing:"PROTECTION",from_at}}` 从现行保护政策生效日开始查，若有更早待核的原实收则从该处查起。查 counts 和 items 中的 DUE_UNASSESSED，包括停机前、曾截断和超出接口查询期的窗口。现价判断先行，沿原 book_quote comparison 和 MEASURED 逐版补核。到期数多于明细时按实收时间分段；取样失败保留原窗口和原因，下轮续核。旧的 REVIEW_PROXY 单列。不要用新版本覆盖旧的缺口，也不因补核重发交易建议。
+   现价判断先行。读取 `trading.personal` 的 protection_due，逐条把 items[].comparison 原样交给 `trading.book_quote` 的 comparison，symbol 用 BTCUSDT-PERP。按原实收时点和截止逐版取样，交 `trading.review` 的 MEASURED，再查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
    日报另用同一 performance 指定 kind=SPOT，逐项核实收中存量续持与减持的原期限，按原组合 target 和 condition_id 登记已到期的每单位对照。缺独立估值、只有相关产品、未到期或费用不全的分开说。价格代理和未核实可卖数量不作已实现净回报。
    保护到期取样后，传回同一取样的全部 evidence，由服务核同窗 BTCUSDT 现货变动。入账后按原实收区间回查 performance。用 observed 比较实收后毛差、资金费和成本，用 price_comparison 定位取价时差。合约已核空仓时只比较新开和不开。有仓时另核续持相对回补。用 spot_comparison 核现货续持、减持和保留现货做保护的差额，区分基差、可卖量和卖出成本。taker_fee_sensitivity 只按原吃单费率估算，未扣滑点。缺证时保留已核分项，不能凭门槛认定减持可执行。仅在影响当前取舍时概述原因。
    历史保护核价看 quote_review，原 hedge_readback 仅保留当时的记录。对照全部代理观察和其中核价仍有效的窗口。taker_reversal_at 表示原决策与发出或核收时的费率测算已跨过判断边界，不以这条标记修改实收、触发重发或推定成交。

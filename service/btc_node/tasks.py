@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .codec import Conflict, encode, fingerprint, millis
 from . import deep_gate
+from .business_versions import day_of, label
 from .model_identity import valid_selection
 
 
@@ -109,8 +110,32 @@ def _verified_completion(db, task, completion_ref):
             raise Conflict('delivery task requires the original verified native receipt')
 
 
-def status(db, *, task_id=None):
+def _edition(task):
+    # updated_ms changes on each attempt. Only creation of a real revision fixes its date.
+    ms = task['updated_ms']
+    date = day_of(ms)
+    ordinal = 1 + sum(1 for row in task['history'] if row.get('revision_ms') is not None
+                      and day_of(row['revision_ms']) == date)
+    task.update(revision_ms=ms, business_version=label(ms, ordinal))
+
+
+def status(db, *, task_id=None, revision=None):
     value = _state(db)
+    # Older attempts kept only the latest state-change time. It is not a revision clock.
+    for task in value['tasks'].values():
+        for index, row in enumerate([*task['history'], task], 1):
+            row.setdefault('revision', index)
+            if row.get('revision_ms') is None:
+                row.update(business_version=None, version_gap='REVISION_TIME_UNAVAILABLE')
+    if revision is not None:
+        task = value['tasks'].get(_text(task_id, 'task_id'))
+        if task:
+            for index, row in enumerate([*task['history'], task], 1):
+                number = row.get('revision', index)
+                if ((type(revision) is int and revision == number)
+                        or revision == f'v{number}' or revision == row.get('business_version')):
+                    return {**row, 'task_id': task_id, 'revision': number}
+        raise Conflict('unknown task revision')
     if task_id is not None:
         return value['tasks'].get(_text(task_id, 'task_id'))
     return {'schema': SCHEMA, 'tasks': sorted(value['tasks'].values(),
@@ -152,7 +177,8 @@ def submit(db, *, task_id, issue_id, kind, phase, input_digest, release_id,
                 'UNKNOWN_OUTCOME', 'DELIVERY_UNKNOWN', 'ATTEMPTS_EXHAUSTED'}:
             raise Conflict('blocked original attempt requires reconciliation or verified repair')
         history = prior['history'] + [{key: prior[key] for key in
-            ('input_digest','state','blocker','completion_ref','updated_ms','attempts')}]
+            ('input_digest','state','blocker','completion_ref','updated_ms','attempts',
+             'revision','revision_ms','business_version') if key in prior}]
         revision = prior['revision'] + 1
     else:
         history, revision = [], 1
@@ -163,6 +189,7 @@ def submit(db, *, task_id, issue_id, kind, phase, input_digest, release_id,
               'state': 'NEEDED', 'blocker': None, 'attempts': 0,
               'attempt_id': None, 'claim_id': None, 'completion_ref': None,
               'updated_ms': millis(), 'started_ms': None, 'history': history}
+    _edition(record)
     state['tasks'][task_id] = record
     _save(db, state)
     return {'action': 'REGISTERED', 'task': record}
@@ -381,12 +408,13 @@ def repair(db, *, task_id, input_digest, release_id, evidence_ref,
         raise Conflict('repair requires a changed input or release')
     task['history'].append({key: task.get(key) for key in
         ('input_digest','release_id','state','blocker','completion_ref','updated_ms','attempts',
-         'attempt_id','claim_id','failure_ref','started_ms')})
+         'attempt_id','claim_id','failure_ref','started_ms','revision','revision_ms','business_version')})
     task.update(input_digest=input_digest, release_id=release_id,
                 evidence_ref=evidence_ref, repair_ref=verification_ref,
                 repair_reason=reason, revision=task['revision'] + 1,
                 state='NEEDED', blocker=None, attempts=0, attempt_id=None,
                 claim_id=None, completion_ref=None, failure_ref=None, started_ms=None,
                 updated_ms=millis())
+    _edition(task)
     _save(db, state)
     return {'action': 'REPAIRED_NEEDS_ASSESSMENT', 'task': task}

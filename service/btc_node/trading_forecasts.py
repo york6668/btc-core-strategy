@@ -156,6 +156,9 @@ def detail(db, snapshot, ref, at, comparison_version=None):
     row = forecast_record(db, ref)
     if row['known_ms'] > millis(at):
         raise Conflict('this prediction was not yet known at the assessment time')
+    if isinstance(comparison_version, str):
+        from .business_versions import resolve
+        comparison_version = resolve(db, 'REVIEW', row['object_id'] + '/comparison', comparison_version)
     if comparison_version is not None and (type(comparison_version) is not int or comparison_version < 1):
         raise ValueError('comparison_version must be a positive version number')
     selected = comparison_at(db, row, at=at, version=comparison_version)

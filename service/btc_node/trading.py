@@ -16,7 +16,8 @@ from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
 MARKET = 'allocation'
-SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
+SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business_versions.py', 'entities.py', 'tasks.py',
+                   'failures.py', 'fact_views.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
                    'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
@@ -169,6 +170,17 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         burn = binance_prices.bnb_burn_share(inputs.get('BNB', {}))
         if burn:
             inputs['BNB']['fee_burn'] = burn
+        paired = binance_prices.relative_observations(inputs)
+        if paired:
+            inputs['BNB']['relative_history'] = paired
+        staking = inputs.get('BNB', {}).get('staking')
+        if staking:
+            prior = trading_decisions.current_market(db, MARKET, as_of=run['known_at'])
+            before = (db.metadata(material_key(prior['source_ref'])) or {}) if prior else {}
+            last = before.get('holding_inputs', {}).get('BNB', {}).get('staking')
+            if last and millis(last['retrieved_at']) < millis(staking['retrieved_at']):
+                staking['prior_display'] = {k: last[k] for k in ('balance_bnb', 'retrieved_at', 'source')}
+                staking['change_in_display_bnb'] = str(Decimal(staking['balance_bnb']) - Decimal(last['balance_bnb']))
         value['holding_inputs'] = inputs
         db.metadata(identity_key, value, write=True)
     trading_archive.capture(db, release=release, as_of=run['known_at'])
@@ -218,7 +230,7 @@ def public_context(db, run):
     if current:
         valuations = current['payload']['result'].get('valuations', {})
         if not binding:
-            completed = valuation_research(research, current, run['known_at'])
+            completed = valuation_research(research, current, run['known_at'], db=db)
             if completed:
                 review['valuation_research_to_compare'] = completed
             try:
@@ -243,6 +255,10 @@ def public_context(db, run):
         if missing:
             review['valuations_to_compare'] = missing
         review.update(holding_value_review(valuations, as_of if binding else run['known_at']))
+        if not binding:
+            questions = valuation_questions(valuations, review, research, snapshot.get('holding_inputs', {}))
+            if questions:
+                review['valuation_questions'] = questions
         if nav_review:
             review['fund_price_review'] = {
                 'valuations': nav_review, 'reason': 'Check the fund NAV fixing against the market quote. Different times '
@@ -409,8 +425,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                                + '. Use the latest complete UTC day from trading.public.btc_usd_day_lows '
                                + 'or identify the older support by date. Latest: ' + str(days['latest']))
         # A result can arrive after the author's first trading.public read. Check before writing even one review.
-        completed = valuation_research(research_records(db, 'PUBLIC'), current, run['known_at'], result)
-        require_valuation_research(completed, result, refs)
+        completed = valuation_research(research_records(db, 'PUBLIC'), current, run['known_at'], result, db=db)
+        require_valuation_research(db, completed, result, refs)
     reviewed = []
     if condition_reviews is not None:
         if not independent or result is None:
@@ -468,7 +484,9 @@ def frozen_market(db, run):
         raise Conflict('establish the independent current market result before personal work')
     status = decisions.decision_state(db, current, at=run['known_at'])['status']
     if status != 'CURRENT':
-        raise Conflict(f'frozen market v{current["version"]} is {status}. Preserve the public risk and reassess '
+        from .business_versions import display
+        edition = display(db, current['kind'], current['object_id'], current['version'])
+        raise Conflict(f'frozen market {edition} is {status}. Preserve the public risk and reassess '
                        'it in the next independent market phase before personal work')
     return current
 
@@ -736,7 +754,7 @@ def holding_risk_basis(view, inputs, at):
 
 
 def personal_context(db, run, release):
-    from . import trading_decisions as decisions
+    from . import trading_decisions as decisions, trading_outcomes
     market = frozen_market(db, run)
     account_ref = trading_accounts.run_reference(db, run)
     scope, status = run_policies(db, run, release, account_ref=account_ref)
@@ -802,6 +820,7 @@ def personal_context(db, run, release):
                                  if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
             'scenario_review': trading_portfolio.scenario_review(db, active, market),
+            'protection_due': trading_outcomes.due_protection(db, run['known_at']) if account_ref else None,
             'review': review, 'review_targets': targets, 'monthly_rechecks': monthly}
 
 
@@ -1079,6 +1098,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     scope, policy_status = run_policies(db, run, release, account_ref=account_ref)
     scope, policy_status = allocation_scope(scope, policy_status)
     previous = trading_portfolio.current(db)
+    if isinstance(expected_version, str):
+        from .business_versions import resolve
+        expected_version = resolve(db, 'PLAN', trading_portfolio.OBJECT_ID, expected_version)
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
     assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
@@ -1276,13 +1298,55 @@ def research_records(db, scope):
             return records
 
 
-def valuation_research(records, current, at, result=None):
+def _research_assets(payload):
+    # Historical questions identified one product by subject. Never infer a token from its issuer's name.
+    return set(payload.get('assets') or [payload['subject']])
+
+
+def valuation_questions(valuations, review, records, inputs):
+    """Connect each open economic question to its evidence and existing work before opening another request."""
+    missing = review.get('holding_values_to_assess', {})
+    risk = review.get('holding_risk_values_to_assess', {})
+    questions = {}
+    for name in sorted(missing.keys() | risk.keys()):
+        value = valuations[name]
+        assets = [risk[name]['asset']] if name in risk else value.get('assets', [name])
+        work = []
+        for row in records:
+            payload = row['payload']
+            if (row['scope'] != 'PUBLIC' or not row['object_id'].startswith('trading/research/')
+                    or not _research_assets(payload).intersection(assets)):
+                continue
+            work.append({'request': reference(row), 'question': payload['question'],
+                         'completed': bool(payload.get('result')), 'known_ms': row['known_ms']})
+        questions[name] = {'assets': assets, 'condition_ids': value.get('condition_ids', []),
+                           'gap': missing.get(name) if name in missing else 'OPEN_RISK',
+                           'countercase': value['holding_case'].get('countercase'),
+                           'available_inputs': {a: sorted(inputs.get(a, {})) for a in assets},
+                           'research': work}
+    return questions
+
+
+def valuation_research(records, current, at, result=None, *, db=None):
     """Match newly received public findings to the product actually valued, including its original conditions."""
     previous = current['payload']['result'].get('valuations', {}) if current else {}
     proposed = previous if result is None else result.get('valuations') or {}
     if not isinstance(proposed, dict):
         raise ValueError('supply product valuations by name')
-    since, cutoff = current['recorded_ms'] if current else -1, millis(at)
+    # A result committed after the preceding knowledge cutoff but before its transaction
+    # committed could not have been compared then. Include it on the next independent read.
+    since = min(current.get('known_ms', current['recorded_ms']), current['recorded_ms']) if current else -1
+    cutoff = millis(at)
+    if db is not None:
+        # A corrected question can already be open again. Retain each result received in this interval.
+        earlier = db.rows("SELECT e.object_id,v.version FROM entities e JOIN entity_versions v ON v.entity_key=e.entity_key "
+                          "WHERE e.kind='RESEARCH' AND e.scope='PUBLIC' AND e.active=1 "
+                          "AND e.object_id LIKE 'trading/research/%%' AND v.version<e.current_version "
+                          "AND v.recorded_ms>%s AND v.recorded_ms<=%s AND v.known_ms<=%s "
+                          "ORDER BY v.recorded_ms,v.version", (since, cutoff, cutoff))
+        if earlier:
+            owners = Entities(db)
+            records = [owners.get('RESEARCH', r['object_id'], version=r['version']) for r in earlier] + records
     comparisons = []
     for row in records:
         payload = row['payload']
@@ -1290,24 +1354,27 @@ def valuation_research(records, current, at, result=None):
                 or not payload.get('result') or not since < row['recorded_ms'] <= cutoff or row['known_ms'] > cutoff):
             continue
         subject = payload['subject']
-        prior = [v for name, v in previous.items() if subject in v.get('assets', [name])]
+        products = _research_assets(payload)
+        prior = [v for name, v in previous.items() if products.intersection(v.get('assets', [name]))]
         affected = [name for name, v in proposed.items()
                     if isinstance(v, dict) and isinstance(v.get('assets', [name]), list)
-                    and subject in v.get('assets', [name])]
+                    and products.intersection(v.get('assets', [name]))]
         if prior or affected:
-            comparisons.append({'subject': subject, 'evidence': {'type': 'ENTITY', **reference(row)},
+            comparisons.append({'subject': subject, 'assets': sorted(products), 'question': payload['question'],
+                                'evidence': {'type': 'ENTITY', **reference(row)},
                                 'condition_ids': sorted({k for v in prior for k in v.get('condition_ids', [])}),
                                 'valuations': affected, 'conclusion': payload['result']['conclusion']})
     return comparisons
 
 
-def require_valuation_research(completed, result, refs):
+def require_valuation_research(db, completed, result, refs):
+    from .business_versions import display
     missing = []
     for item in completed:
         ref = item['evidence']
         if ref not in refs or (result is not None and any(
                 ref not in (result['valuations'][name].get('evidence') or []) for name in item['valuations'])):
-            missing.append(f"{item['subject']} v{ref['version']}")
+            missing.append(item['subject'] + ' ' + display(db, ref['kind'], ref['object_id'], ref['version']))
     if missing:
         raise Conflict('before freezing, compare completed public research for ' + ', '.join(missing)
                        + ' with the original conditions. Read trading.public and trading.research_result, '
@@ -1315,17 +1382,26 @@ def require_valuation_research(completed, result, refs):
                        'changed judgements with condition_reviews. For reuse explain why the result still holds.')
 
 
-def research(db, run, *, scope, subject, question, evidence, expected_version, outcome=None):
+def research(db, run, *, scope, subject, question, evidence, expected_version, outcome=None, assets=None):
     material(db, run)
     if scope == 'PERSONAL':
         frozen_market(db, run)
     if scope not in ('PUBLIC', 'PERSONAL'):
         raise ValueError('research scope must match the actual question')
-    issue = 'trading/research/' + identity(scope, plain(subject, 'research subject'), plain(question, 'question'))
+    topic = [scope, plain(subject, 'research subject'), plain(question, 'question')]
+    if assets is not None:
+        if (scope != 'PUBLIC' or not isinstance(assets, list) or not assets
+                or any(not isinstance(a, str) or not a.strip() or a != a.strip() for a in assets)
+                or len(set(assets)) != len(assets)):
+            raise ValueError('bind public research to distinct exact public product identifiers')
+        assets = sorted(assets)
+        if assets != [subject]:
+            topic.append(assets)
+    issue = 'trading/research/' + identity(*topic)
     refs = public_evidence(db, evidence)
     entities = Entities(db)
     previous = entities.get('RESEARCH', issue)
-    input_digest = 'sha256:' + identity(scope, subject, question, sorted(refs, key=encode))
+    input_digest = 'sha256:' + identity(*topic, sorted(refs, key=encode))
     claim_scope = ('btc/market/' if scope == 'PUBLIC' else 'btc/portfolio/') + issue.rsplit('/', 1)[-1]
     phase = 'PUBLIC' if scope == 'PUBLIC' else 'PORTFOLIO'
     if outcome is not None and (not isinstance(outcome, dict) or not outcome.get('conclusion')
@@ -1360,6 +1436,7 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
         raise Conflict('retained independent result must preserve its original evidence')
     entities.put({'kind': 'RESEARCH', 'object_id': issue, 'scope': scope,
                   'active': True, 'payload': {'question': question, 'subject': subject,
+                  **({'assets': assets} if assets is not None else {}),
                   'input_digest': input_digest, 'claim_scope': claim_scope, 'phase': phase,
                   'result': outcome}, 'dependencies': refs, 'observed_at': run['known_at'],
                   'known_at': run['known_at'], 'source_ref': run['ref'], 'method_version': run['method_version'],

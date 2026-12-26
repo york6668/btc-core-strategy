@@ -654,7 +654,10 @@ def compare_entries(request, cases, funds, basket, terms, cash, at, books, fees,
     model = fees or (offer or {}).get('fee_terms')
     quotes = {**books, **(offer or {}).get('legs', {})}
     for case in cases:
-        case['attribution'] = trading_comparison.contributions(case, weights)
+        case['attribution'] = trading_comparison.contributions(case, weights, funds, basket['currency'])
+        uncertainty = trading_recovery.range_assessment(case)
+        if uncertainty:
+            case['range_assessment'] = uncertainty
         # A priced economic alternative is useful even if its order cannot yet be verified.
         limits = {}
         for asset in weights:
@@ -776,6 +779,18 @@ def research_choice(row, cases):
 def _retain_partial_comparison(group, cases):
     """Expose an existing sensitivity to the reviewer, without declaring a discount or changing the action."""
     review = group['recovery']
+    if group['decision'] == 'UNRESOLVED' and review.get('assessment') == 'VALUATION_UNKNOWN':
+        for case in sorted(cases, key=lambda c: Decimal(c['amount'])):
+            hurdle = case.get('attribution', {}).get('missing_exit_break_even', {})
+            if not hurdle or case.get('execution_gaps') or any(
+                    p['kind'] != 'IDEAL' for p in case.get('price_gaps', {}).values()):
+                continue
+            risk = any(leg.get('state') == 'OPEN_RISK' for leg in case['leg_values'].values())
+            scenario = 'HOLDING_RISK' if risk else 'BASE'
+            if scenario in hurdle:
+                review['missing_exit'] = {'amount': case['amount'], 'case': scenario,
+                                          'assets': case['attribution']['missing'], **hurdle[scenario]}
+                break
     if (not cases or group['decision'] != 'UNRESOLVED' or review.get('assessment') != 'VALUATION_UNKNOWN'
             or review.get('conditional') or group.get('research_only')):
         return
@@ -1299,10 +1314,12 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                             net_after_exit=selected_case['net_after_exit'])
                 if item.get('previous_signal'):
                     prior_edge = item.get('prior_edge_pct')
-                    if item.get('same_thesis') and (prior_edge is None or Decimal(item['edge_pct']) <= Decimal(prior_edge)):
+                    if (item.get('same_thesis') and item['period_status'] == 'SAME'
+                            and (prior_edge is None or Decimal(item['edge_pct']) <= Decimal(prior_edge))):
                         raise Conflict('the new price must improve the comparable after-cost discount')
                     result['increment_review'] = {
                         'previous_amount': item['previous_amount'], 'prior_edge_pct': prior_edge,
+                        'period_status': item['period_status'], 'matched_execution': item['matched_execution'],
                         'edge_pct': item['edge_pct'], 'remaining_earlier_commitment': cash['pending_topups'],
                         'same_thesis': item['same_thesis'], 'revaluation': item.get('revaluation')}
                 item['client_tags'] = {a: 'tb-' + fingerprint(encode([group, issue_id, a]))[:28]
@@ -1582,6 +1599,11 @@ def entry_text(group):
     inc = group.get('increment_review') or {}
     if inc.get('prior_edge_pct') is not None:
         words.append(f"上批同口径为 {Decimal(inc['prior_edge_pct']):.2f}%。")
+    elif inc.get('period_status') in ('CHANGED', 'UNKNOWN'):
+        words.append('两批估值期限无法直接比较。' + inc['revaluation'])
+    if inc.get('matched_execution'):
+        match = inc['matched_execution']
+        words.append(f"按上批净得数量复算，本次入场少用约 {Decimal(match['saving']):.4g} U。")
     larger = review.get('scale_up') or {}
     if larger.get('amount') and larger.get('reason'):
         words.append(f"放弃更大一档 {larger['amount']} {unit}，" + larger['reason'])
@@ -1597,7 +1619,8 @@ def required_details(plan):
             continue
         review = group['recovery']
         if (review.get('edge_pct') or review.get('conditional') or group.get('research_only')
-                or review.get('partial_comparison_pct') or review.get('assessment') == 'IMPAIRED'):
+                or review.get('partial_comparison_pct') or review.get('missing_exit')
+                or review.get('assessment') in ('IMPAIRED', 'RANGE_CROSSES_COST')):
             detail = scenario_text(group)
             if detail:
                 clauses.append(detail)
@@ -1639,6 +1662,29 @@ def scenario_text(group):
         if comparison and comparison.get('report_tradeoff'):
             lines.append('与' + ('暂留资金' if comparison['alternative_amount'] == '0' else
                          f"另投 {comparison['alternative_amount']} {group['currency']}") + '相比，' + comparison['tradeoff'])
+            diff = comparison.get('net_advantage_by_case') or {}
+            support = 'HOLDING_RISK' if diff.get('HOLDING_RISK', diff.get('BASE')) != diff.get('BASE') else 'BASE'
+            if support in diff and 'ADVERSE' in diff:
+                label = '风险持续' if support == 'HOLDING_RISK' else '基准'
+                lines.append(f"同预算下，{label}和压力情景中首选相对备选的净差额分别为 "
+                             f"{Decimal(diff[support]):+.2f}、{Decimal(diff['ADVERSE']):+.2f} {group['currency']}，留存按本金计。")
+        if group['recovery'].get('assessment') == 'RANGE_CROSSES_COST':
+            measured = next(c for c in group['cases'] if c.get('range_assessment', {}).get('status') == 'CROSSES_COST'
+                            and not any(p['kind'] != 'IDEAL' for p in c.get('price_gaps', {}).values()))
+            band = measured['range_assessment']
+            fees = '扣买卖费后' if band['after_exit'] else '暂未计退出费'
+            lines.append(f"按 {measured['amount']} {group['currency']} 档试算，{fees}相对本金约 "
+                         f"{Decimal(band['low']):+.3g} 至 {Decimal(band['high']):+.3g} {group['currency']}，"
+                         f"{'、'.join(band['assets'])} 缺少可信中枢，尚难区分买入与等待。")
+        hurdle = group['recovery'].get('missing_exit')
+        if hurdle:
+            scenario = '风险持续' if hurdle['case'] == 'HOLDING_RISK' else '基准'
+            units = '、'.join(hurdle['assets']) + (' 每单位' if hurdle.get('asset') else ' 合计')
+            required = Decimal(hurdle.get('required_net_per_unit', hurdle['required_net_exit']))
+            condition = (f"{units}退出净值约需 {required:.5g} {hurdle['currency']}" if required > 0
+                         else "已估部分的退出净值就可覆盖整组支出")
+            lines.append(f"原配比 {hurdle['amount']} {hurdle['currency']} 档，按已估部分的{scenario}情景，"
+                         f"整组打平时{condition}。这只是打平条件，未给缺项定价。")
         study = group.get('research_only')
         if study:
             trial, unit = study['candidate'], group['currency']

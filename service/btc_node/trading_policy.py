@@ -315,6 +315,9 @@ def _store(db, *, subject, kind, policy, refs, files, expected_version, run, act
     objects = Entities(db)
     object_id = PREFIX + subject
     previous = objects.get('PROFILE', object_id)
+    if isinstance(expected_version, str):
+        from .business_versions import resolve
+        expected_version = resolve(db, 'PROFILE', object_id, expected_version)
     if previous and previous['payload']['kind'] != kind:
         raise Conflict('a confirmed subject cannot change investment purpose by relabeling')
     held = previous['version'] if previous else 0

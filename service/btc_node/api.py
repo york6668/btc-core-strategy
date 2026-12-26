@@ -26,6 +26,14 @@ HOST_METHODS = {'core.execute', 'core.recover', 'reader.status', 'host.capacity'
 
 def invoke(database, method, params):
     validate_object_read(method, params)
+    from . import business_versions as versions
+    if method.startswith(('object.', 'trading.', 'context.')) or method in ('market.freeze', 'facts.project', 'conditions.due'):
+        params = versions.resolve_references(database, params)
+    result = _invoke(database, method, params)
+    return versions.present(database, method, params, result)
+
+
+def _invoke(database, method, params):
     if method in trading.READS | trading.WRITES:
         return trading.invoke(database, method, params)
     objects, series = Entities(database), Series(database)

@@ -629,6 +629,15 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             fraction *= received
             leg_values[asset]['net_fraction'] = decisions._amount_text(fraction)
         share *= fraction
+        if recovery:
+            # Quantity, limit and paid price belong to the order, even when its terminal value is unknown.
+            if fill:
+                leg_values[asset]['worst_entry'] = decisions._amount_text(Decimal(fill['worst_ask']) * offer_to_value)
+                leg_values[asset]['net_quantity'] = decisions._amount_text(Decimal(fill['quantity']) * received)
+            limit = funds.get('hard_limits', {}).get(asset)
+            if limit:
+                rate, _ = trading_entry.valuation_conversion(funds, limit['currency'], unit, at)
+                leg_values[asset]['user_limit'] = decisions._amount_text(Decimal(limit['max']) * rate)
         if recovery and measured and trading_entry.expired_value(estimate, at):
             gaps[asset] = '估值依据或检查点已过期，需重新估值'
             continue
@@ -647,13 +656,6 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             for key in ('discount_ceiling', 'ideal_price', 'base_method', 'risk_method'):
                 if estimate.get(key):
                     leg_values[asset][key] = estimate[key]
-            if fill:
-                leg_values[asset]['worst_entry'] = decisions._amount_text(Decimal(fill['worst_ask']) * offer_to_value)
-                leg_values[asset]['net_quantity'] = decisions._amount_text(Decimal(fill['quantity']) * received)
-            limit = funds.get('hard_limits', {}).get(asset)
-            if limit:
-                rate, _ = trading_entry.valuation_conversion(funds, limit['currency'], unit, at)
-                leg_values[asset]['user_limit'] = decisions._amount_text(Decimal(limit['max']) * rate)
         if estimate.get('linear_driver'):
             leg_values[asset]['linear_driver'] = estimate['linear_driver']
         if recovery and 'delayed' in estimate:

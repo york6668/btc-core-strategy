@@ -26,6 +26,7 @@
     "service/btc_node/acceptance.py",
     "service/btc_node/admin.py",
     "service/btc_node/api.py",
+    "service/btc_node/business_versions.py",
     "service/btc_node/backup.py",
     "service/btc_node/catalog.py",
     "service/btc_node/codec.py",

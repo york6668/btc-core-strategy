@@ -48,7 +48,8 @@ def project(db, *, fact_version, items):
                 'payload': {**item, 'fact_version': actual, 'status': 'EXTRACTED_VIEW',
                             'authority': 'CONFIRMED_LOCAL_FILES', 'derived_values': False},
                 'dependencies': dependencies}
-        results.append(objects.put(spec, expected_version=previous['version'] if previous else 0, trusted_projection=True))
+        saved = objects.put(spec, expected_version=previous['version'] if previous else 0, trusted_projection=True)
+        results.append({'kind': kind, **saved})
     if any((root / name).read_bytes() != raw for name, raw in content.items()):
         raise Conflict('local fact generation changed during extraction')
     return {'objects': results, 'fact_version': actual,

@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from .codec import Conflict, millis
+from .business_versions import day_of, label
 
 
 def is_receipt(path, value):
@@ -11,7 +12,24 @@ def is_receipt(path, value):
                                     value.get('ok') is False and bool(value.get('error'))))
 
 
-def get(db, *, document_key):
+def _editions(saved):
+    chain = []
+    while saved:
+        chain.append(saved)
+        saved = saved.get('prior_resolution')
+    counts = {}
+    for record in reversed(chain):
+        ms = record.get('closed_ms')
+        if ms is not None:
+            day = day_of(ms)
+            counts[day] = counts.get(day, 0) + 1
+            record['business_version'] = label(ms, counts[day])
+        else:
+            record.update(business_version=None, version_gap='RESOLUTION_TIME_UNAVAILABLE')
+    return chain
+
+
+def get(db, *, document_key, version=None):
     row = db.one('SELECT namespace,path,digest,retention_class,expires_ms FROM documents WHERE document_key=%s', (document_key,))
     saved = db.metadata('failure:' + document_key)
     if not row and not saved:
@@ -19,7 +37,18 @@ def get(db, *, document_key):
     if row and not is_receipt(row['path'], db.value(row['digest'])):
         raise ValueError('document is not a recognized fault receipt')
     same = saved and (not row or row['digest'] == saved['digest'])
+    editions = _editions(saved)
+    if version is not None:
+        for record in editions:
+            number = record['version']
+            if ((type(version) is int and version == number)
+                    or version == f'v{number}' or version == record.get('business_version')):
+                return {'document_key': document_key, 'version': number, 'state': 'CLOSED',
+                        'business_version': record.get('business_version'), 'resolution': record,
+                        'document': row if row and record['digest'] == row['digest'] else None}
+        raise Conflict('unknown fault resolution')
     return {'document_key':document_key, 'version':saved['version'] if saved else 0,
+            'business_version': saved.get('business_version') if saved and same else None,
             'state':'CLOSED' if same else 'OPEN', 'document':row,
             'resolution':saved if same else None, 'prior_resolution':saved if saved and not same else None}
 
@@ -40,6 +69,8 @@ def listing(db, *, after=None, limit=100):
 
 
 def resolve(db, *, document_key, expected_digest, expected_version, resolution_operation_id, reason):
+    if isinstance(expected_version, str):
+        expected_version = get(db, document_key=document_key, version=expected_version)['version']
     if type(expected_version) is not int or expected_version < 0:
         raise ValueError('expected_version must be a nonnegative integer')
     current = get(db, document_key=document_key)
@@ -62,7 +93,7 @@ def resolve(db, *, document_key, expected_digest, expected_version, resolution_o
     saved = {'document_key':document_key, 'namespace':row['namespace'], 'path':row['path'],
              'digest':expected_digest, 'version':expected_version+1, 'closed_ms':closed_ms,
              'reason':reason, 'resolution_operation_id':resolution_operation_id,
-             'resolution_digest':operation['result_digest'], 'prior_resolution':current['prior_resolution']}
+             'resolution_digest':operation['result_digest'], 'prior_resolution':db.metadata('failure:' + document_key)}
     db.metadata('failure:' + document_key, saved, write=True)
     db.execute("UPDATE documents SET retention_class='FAILURE_CLOSED',expires_ms=%s WHERE document_key=%s",
                (closed_ms+14*86400000, document_key))

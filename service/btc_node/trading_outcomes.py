@@ -1032,6 +1032,30 @@ def _coverage(items, identities, results, known):
     return list(totals.values())
 
 
+def due_protection(db, at):
+    """Surface unmeasured delivered windows, including superseded versions. No sampling or review here."""
+    from .trading import destination
+    start = db.one("SELECT MIN(first_identified_ms) AS first_ms FROM entities WHERE kind='DELIVERY' "
+                   "AND scope='PERSONAL' AND product=%s AND object_id LIKE %s",
+                   (delivery._channel(destination(db)), delivery.REPORT + '%'))['first_ms']
+    if start is None or start >= millis(at):
+        return {'as_of': at, 'due': 0, 'items': []}
+    since = timestamp(start - 1)
+    try:
+        history = performance(db, at, from_at=since, kind='HEDGE', timing='PROTECTION', limit=100)
+    except (ValueError, Conflict, KeyError, OSError) as error:
+        # An unavailable old receipt must not suppress today's time-sensitive decision.
+        return {'as_of': at, 'from_at': since, 'due': None, 'items': [], 'history_gap': type(error).__name__}
+    due = history['counts'].get('HEDGE', {}).get('DUE_UNASSESSED', 0)
+    pending = sorted((i for i in history['items'] if i['status'] == 'DUE_UNASSESSED'),
+                     key=lambda i: (i['due_ms'], i['eligible_ms']))
+    items = [{'comparison': {k: item[k] for k in ('target', 'condition_id', 'report_id', 'clock')},
+              'eligible_at': timestamp(item['eligible_ms']), 'due_at': timestamp(item['due_ms'])}
+             for item in pending[:12]]
+    return {'as_of': at, 'from_at': since, 'due': due, 'items': items, 'truncated': len(items) < due,
+            'unverified_receipts': history['excluded'].get('unverified_receipts', 0)}
+
+
 def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False, timing=None):
     """Coverage by delivered recommendation. A group or a window is not an independent trial."""
     from .trading import destination

@@ -292,20 +292,27 @@ def recap(db, run, *, target, expected_version, direction, mechanism, timing, le
 
 
 def history(db, at, *, key, version=None, stream='REVIEWS', after=0, limit=20):
+    from .business_versions import resolve
     object_id = subject_id(key)
     objects = Entities(db)
+    if isinstance(version, str):
+        version = resolve(db, 'HYPOTHESIS', object_id, version)
     if version is not None and (type(version) is not int or version < 1):
         raise ValueError('positive original cycle thesis version required')
     original = objects.get('HYPOTHESIS', object_id, version=version, as_of=at)
     if not original or original['scope'] != 'PUBLIC' or original['known_ms'] > millis(at):
         raise Conflict('no such public cycle thesis at the requested knowledge time')
-    if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
+    if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError('bounded cycle history range required')
     names = {'REVIEWS': ('REVIEW', object_id + '/hourly'), 'THESES': ('HYPOTHESIS', object_id),
              'RECAPS': ('REVIEW', recap_id(original))}
     if stream not in names:
         raise ValueError('unknown cycle history stream')
     kind, name = names[stream]
+    if isinstance(after, str):
+        after = resolve(db, kind, name, after)
+    if type(after) is not int or after < 0:
+        raise ValueError('invalid cycle history cursor')
     lower, upper = 0, millis(at)
     if stream == 'REVIEWS' and version is not None:
         lower = original['known_ms']

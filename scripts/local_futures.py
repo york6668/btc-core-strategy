@@ -270,7 +270,8 @@ def import_on_demand(command, digest, body):
                 follow = result.get('recent_orders') or {}
                 opened['recent_orders'] = (follow if follow.get('pair') == pair
                                            else {'gap': 'ORDER_OBSERVATION_NOT_ADOPTED'})
-    return {'status': 'IMPORTED', 'version': result['version'], 'short': observation, 'products': products,
+    return {'status': 'IMPORTED', 'version': result['version'], 'business_version': result.get('business_version'),
+            'short': observation, 'products': products,
             'trading_bots': bots, 'main_api': main, **opened}
 
 
@@ -416,7 +417,8 @@ def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember
             missing.append('history')
         if missing:
             gaps[product] = missing
-    return {'status': 'SAVED', 'version': result['version'], 'as_of': api['positions']['as_of'],
+    return {'status': 'SAVED', 'version': result['version'], 'business_version': result.get('business_version'),
+            'as_of': api['positions']['as_of'],
             'trading_bots': result.get('trading_bots'), 'gaps': gaps}
 
 
@@ -542,7 +544,8 @@ def manage(args, config, command):
             status = f"密钥直查现货、理财和合约已核，机器人钱包已核 {len(check['confirmed'])} 项。"
             if missing:
                 status += '需网页补查 ' + missing + '。'
-            return f"独立只读程序已启用，主账户核验通过，Docker 账本版本 {result['version']}。" + status
+            edition = result.get('business_version') or f"v{result['version']}（原回执未标日期号）"
+            return f"独立只读程序已启用，主账户核验通过，Docker 账本版本 {edition}。" + status
         elif args.keychain_status:
             result = run_reader(None, '--status')
         elif args.refresh_keychain:
