@@ -74,9 +74,12 @@ def redemption(row, end):
     if (not end - DAY <= row['time'] < end or row['status'] not in ('CREATED', 'PAID', 'FAILED')
             or row['destAccount'] not in ('SPOT', 'FUNDING')):
         raise ValueError('invalid redemption record')
-    return identifier(row['redeemId']), {'asset': symbol(row['asset']), 'amount': num(dec(row['amount'])),
-                                         'time': timestamp(row['time']), 'status': row['status'],
-                                         'destination': row['destAccount'], 'product': earn_product(row['projectId'])}
+    # The redemption ID identifies the debit. A flexible receipt can omit its product.
+    detail = {'asset': symbol(row['asset']), 'amount': num(dec(row['amount'])),
+              'time': timestamp(row['time']), 'status': row['status'], 'destination': row['destAccount']}
+    if 'projectId' in row:
+        detail['product'] = earn_product(row['projectId'])
+    return identifier(row['redeemId']), detail
 
 
 def locked(row):

@@ -16,6 +16,8 @@
 
 将现货可用、理财已核可赎且可在用款前到账部分、其他已核可转资金合计。USDC 和 USDT 按面额联合规划，付款前逐币核实。LD 与同份活期权益只计一次，先扣抵押、冻结、在途和已用额度。已核未来到期款只在相应日期生效。对比 `included`、`redeemable` 与 `planning_extra`。同日上限可用当期签名活期分项、LD 与完整赎回记录复核。若 `spot_totals_refresh.verify_flexible` 非空且差额影响定投、补仓或次批，绑定前只补核列出的币种可赎额度和到账条件，再读 `trading.personal_ready`。不能取得时留条件金额及需核差额，不能把未核份额当零或直接全额计入。合约保证金、未解冻款和机器人余额另列。
 
+按[活期赎回历史](https://developers.binance.com/en/docs/catalog/investment-and-services-simple-earn/api/rest-api/flexible-locked)的 `redeemId` 识别赎回，逐笔核币种、金额、时间、状态与目标钱包。签名回执可能没有 `projectId`。此时保留可核对的赎回和额度扣减，具体产品未知，不按币种猜测产品。跨轮读到同一笔不能再计入资金，`PAID` 也不能替代到账钱包的可用额。定期持仓另核。
+
 LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额、赎回记录与钱包分项核对。`earn_backing` 标明分项来源、上限与时间。出现 `CHECK_MAIN_WEB` 的 `RECONCILE_EARN_SHARES` 时，沿同一次主账户总览补核两币的钱包分项。取理财分项、总量扣除其他钱包后的余量、可赎额及剩余额度的较小值。读回 `included`，不再加 LD 或总量。补核不表示资金新流入。
 
 同轮现货先读、理财后读时，先核两笔金额能否同时成立。`spot_recheck` 保留较早的现货可用额和复核时间，已按较低可用额计算，核清变动再释放未用预留。`unpaired_earn` 是可能与现货重叠的部分，已包含在 `planning_extra`，只作条件测算。其余已核现货、可按期到账的理财与可转资金照计。仅当差额影响取舍才说明两档余力及核实条件，不为尾差重复查网页。
