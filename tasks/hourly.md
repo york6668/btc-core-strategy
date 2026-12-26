@@ -77,7 +77,9 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
    先核 `review.updated_sources` 所指的后到原件。每条的 `unchecked_indices` 只定位同一次读取中 `unchecked_market_conditions` 从零起的下标，写入仍逐项用原 target 和 condition_id。沿 `trading.source` 分别取 earlier 和 later 的 digest 对照正文。相同网址只是定位线索。核产品、经济日、更新范围、观察期和知识时点，分开处理新增数据与旧数据更正。原表已报齐后，对照每条原价位、原先已核的部分和仍缺的后续条件，把能判定的项目随本轮办理，不用一条结论覆盖不同条件，不用后来的数值替代指定窗口。原件读不到时查 `unreadable_source_digests`，没有匹配仍按原条件核实。
 
-   原价位复评缺少指定窗口时，先用原条件的 review_at 定位当时窗口，不能用延期复核时间替代。用 object.history 查该窗口闭合后形成的市场版本，再用 `trading.public {source_history:{version,host:"api.kraken.com"}}` 按实际来源域名找同场原件。version 用所查市场的日期号。逐份以 trading.source 读取 digest，核对原交易对、间隔、起止、知悉时点和是否已闭合。Kraken OHLC 末行仍在形成，用不到的行剔除。原件缺失才按原场成交分页、游标与成交编号补查。其他计价、基金、日线等各按原条件逐项核实。查到目录本身不能认定条件成立或解除。
+   再看 `review.undated_market_followups`。这些原条件已实核过，到期时只解决了部分问题或证据仍缺，未另约日期。沿 target、condition_id 定位原条件，按 origin 和 review_ref 读原问题与最近解释。有新资料或发现当时漏核的原件时，仅补未完成的部分。复评只写与该原件相符的结论，不按清单逐轮重复登记。已知后续披露时点且仍需复查时给有根据的 next_review_at。没有新事实不虚设期限，也不因清单非空改变本轮通知判断。
+
+   原价位复评缺少指定窗口时，先用原条件的 review_at 定位当时窗口，不能用延期复核时间替代。用 object.history 查该窗口闭合后形成的市场版本，再用 `trading.public {source_history:{version,host:"api.kraken.com"}}` 按实际来源域名找同场原件。version 用所查市场的日期号。逐份以 trading.source 读取 digest，核对原交易对、间隔、起止、知悉时点和是否已闭合。Kraken OHLC 末行仍在形成，用不到的行剔除。原件缺失才按原场成交分页、游标与成交编号补查。同一条件还有日线、链费、资金费或基金分项时，分别核经济日。最近一次复评只引了部分材料时，按原市场和后续市场分别查各自的 source_history。现货日线沿 spot_utc_day，资金费按合约实际结算时间，BSC 原币费用和笔数按完整 UTC 日。基金分项的未披露值不能作零，待分项齐后复算，发行方投资账按其自身日期另核。查到目录本身不能认定条件成立或解除。
 
    两轮重叠时，各自保留独立研判、原核仓窗口与账户版本。下一轮已采纳新市场后，旧轮不调 `trading.market` 切换版本，不按旧账户出新建议。原报告沿 `trading.record_delivery` 核收。本轮原决定的到期表现可按原窗口直接用 `trading.review` 登记 MEASURED；本轮已到期且仍待核的原条件，在成员尚未被替换且无需改判时，按事实登记最终结果。需要改判、延期、通知或已由新决定承接的事项留给新一轮，旧轮用 `trading.assess_feedback` 的 EVIDENCE_LIMITED 写明已核结果和待复评项。不得延用旧保护方向。
 

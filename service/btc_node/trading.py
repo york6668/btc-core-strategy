@@ -212,6 +212,10 @@ def public_context(db, run):
     review = decisions.decision_state(db, current, at=run['known_at']) if current else None
     if review:
         due = _open_market_checks(review)
+        if not binding:
+            followups = _undated_market_followups(review)
+            if followups:
+                review['undated_market_followups'] = followups
         if due:
             review['unchecked_market_conditions'] = due
             if not binding:
@@ -2952,19 +2956,24 @@ def risk_support(db, run, event_ref, valid_until, assessed_at=None):
     return {'event_ref': event_ref, 'valid_until': valid_until}
 
 
-def _unchecked_due(state):
+def _due_checks(state):
     for condition in state['conditions']:
         for check in (condition, condition.get('prior_check')):
             if check and check['due']:
-                checked = check['review_known_ms']
-                if checked is None or checked < millis(check['next_review_at']):
-                    yield check
+                yield check
 
 
-def _distinct_market_checks(state):
+def _unchecked_due(state):
+    for check in _due_checks(state):
+        checked = check['review_known_ms']
+        if checked is None or checked < millis(check['next_review_at']):
+            yield check
+
+
+def _latest_by_origin(checks):
     """Multiple successors can still point at the exact same unresolved original review."""
     pending = {}
-    for check in _unchecked_due(state):
+    for check in checks:
         source = check['origin']
         key = (source['kind'], source['object_id'], source['version'], source['digest'], check['id'])
         # Use the latest exact target of a continued test. Never join different original checks by name.
@@ -2973,9 +2982,24 @@ def _distinct_market_checks(state):
     return list(pending.values())
 
 
+def _distinct_market_checks(state):
+    return _latest_by_origin(_unchecked_due(state))
+
+
 def _open_market_checks(state):
     return [{'target': c['target'], 'condition_id': c['id'], 'next_review_at': c['next_review_at']}
             for c in _distinct_market_checks(state)]
+
+
+def _undated_market_followups(state):
+    """Show partial work after its original check without creating a new deadline or blocking silence."""
+    incomplete = (c for c in _due_checks(state)
+                  if c.get('pending') and c.get('review_ref') and c.get('review_known_ms') is not None
+                  and c['review_known_ms'] >= millis(c['next_review_at'])
+                  and (c.get('review') or {}).get('outcome') in ('PARTIAL', 'UNKNOWN')
+                  and not c['review'].get('next_review_at'))
+    return [{'target': c['target'], 'condition_id': c['id'], 'origin': c['origin'], 'review_ref': c['review_ref']}
+            for c in _latest_by_origin(incomplete)]
 
 
 def _direct_sources(dependencies):
