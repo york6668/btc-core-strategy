@@ -1371,6 +1371,13 @@ def previous_display(db, *, destination, decision_id, at, before_report_id=None)
 
 
 DEFAULT_DIRECTION_REASON = '本轮实际币安现货所需的保护方向有更新。'
+DEFAULT_TOPUP_REASON = '整组低点补仓安排已更新。'
+TOPUP_TERMS = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
+
+
+def topup_trigger(base_id, subject, record):
+    terms = trading_portfolio._choice(record)
+    return identity(base_id, subject, {k: terms.get(k) for k in TOPUP_TERMS})
 
 
 def direction_change(previous, record):
@@ -1804,6 +1811,24 @@ def daily_updates(notices, destination, decisions, document, body):
             yield item
 
 
+def _frozen_id(destination, body_hash, document, obligation_ids, decisions, complete, support,
+               supersedes, decision_coverage, position_line):
+    parts = [destination, body_hash, document, sorted(obligation_ids), decisions, complete, support,
+             supersedes['report_id'] if supersedes else None]
+    if decision_coverage:
+        parts.append(decision_coverage)
+    if position_line:
+        parts.append(position_line)
+    return REPORT + identity(*parts)
+
+
+def _intact_edition(db, report):
+    key = _frozen_id(report['destination'], report['body_hash'], report['document'], report['obligation_ids'],
+                     report['decisions'], report['complete'], report.get('support'), report.get('supersedes'),
+                     report.get('decision_coverage'), report.get('position_line'))
+    return key == report['report_id'] and trading_report.render(report['document']) == _body(db, report)
+
+
 def prepare(db, *, destination, body, document, decisions, obligation_ids, reason, run_ref, complete,
             supersedes=None, support=None, legacy_coverage=None, decision_coverage=None, position_line=None,
             feedback_assessment=None):
@@ -1842,13 +1867,8 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
     if (not isinstance(decision_coverage, dict) or not decision_coverage.keys() <= set(obligation_ids)
             or any(not isinstance(value, dict) for value in decision_coverage.values())):
         raise ValueError('decision coverage requires an original obligation and its exact displayed explanation')
-    identity_parts = [destination, body_hash, document, sorted(obligation_ids), decisions, complete, support,
-                      supersedes['report_id'] if supersedes else None]
-    if decision_coverage:
-        identity_parts.append(decision_coverage)
-    if position_line:
-        identity_parts.append(position_line)
-    key = REPORT + identity(*identity_parts)
+    key = _frozen_id(destination, body_hash, document, obligation_ids, decisions, complete, support,
+                     supersedes, decision_coverage, position_line)
     prior = Entities(db).get('DELIVERY', key)
     if prior:
         return {**prior['payload'], 'body': body}
@@ -2125,17 +2145,21 @@ def _close_obligation(db, obligation, completed_at, report_id, *, coverage=None)
          'Close feedback from actual displayed report', active=False)
 
 
+def _confirmed_edition(db, report, destination, at):
+    receipt = report.get('receipt') or {}
+    attempt = report.get('attempt') or {}
+    return (report.get('destination') == destination and not report.get('superseded_by')
+            and receipt_link(report, report['run_ref'], destination)
+            and utc(report['created_at']) <= utc(attempt['started_at']) <= utc(attempt['request']['request_started_at'])
+            <= utc(receipt['assistant']['completed_at']) <= utc(receipt['checked_at']) <= utc(at)
+            and _confirmed_display(db, report, receipt) == report['text_match'])
+
+
 def _confirmed_direction(db, report, destination, at):
     """Only a complete readback of the adopted personal passage can cover its direction."""
     document = report.get('document') or {}
-    receipt = report.get('receipt') or {}
-    attempt = report.get('attempt') or {}
-    if (report.get('destination') != destination or report.get('superseded_by')
-            or document.get('limited') is not False or document.get('purpose') not in {'DAILY', 'UPDATE', 'CORRECTION'}
-            or not receipt_link(report, report['run_ref'], destination)
-            or not (utc(report['created_at']) <= utc(attempt['started_at']) <= utc(attempt['request']['request_started_at'])
-                    <= utc(receipt['assistant']['completed_at']) <= utc(receipt['checked_at']) <= utc(at))
-            or _confirmed_display(db, report, receipt) != report['text_match']):
+    if (document.get('limited') is not False or document.get('purpose') not in {'DAILY', 'UPDATE', 'CORRECTION'}
+            or not _confirmed_edition(db, report, destination, at)):
         return None
     key = trading_decisions.PERSONAL_PREFIX + trading_policy.POSITION_SUBJECT
     shown = _displayed_member(db, report, key) or {}
@@ -2235,6 +2259,226 @@ def reconcile_direction_updates(db, destination, at, *, confirmed=None):
                 proof = {'source': 'CONFIRMED_DIRECTION', 'decision': trading_decisions.binding(adopted),
                          'receipt_ref': assistant['record_ref'], 'checked_at': receipt['checked_at']}
                 _close_obligation(db, notice, assistant['completed_at'], key, coverage=proof)
+
+
+def _reviewed_edition(db, market, destination, base_id, purposes, at):
+    """Follow the deciding run's own confirmations, never a later body found by text search."""
+    from .trading import material_key
+    snapshot = db.metadata(material_key(market['source_ref'])) or {}
+    if snapshot.get('market_binding') != trading_decisions.binding(market):
+        raise Conflict('market was not adopted by the reporting run')
+    reports = []
+    for pointer in snapshot.get('confirmed_reports', ()):
+        row = _by_id(db, pointer['report_id'], REPORT)
+        report = row['payload']
+        doc = report.get('document') or {}
+        if doc.get('base_report_id') != base_id or doc.get('purpose') not in purposes:
+            continue
+        if (row['active'] or report['report_id'] != row['object_id'] or report['run_ref'] != market['source_ref']
+                or report['receipt']['attempt_id'] != pointer['attempt_id']
+                or not _confirmed_edition(db, report, destination, at) or not _intact_edition(db, report)):
+            raise Conflict('incomplete review readback')
+        reports.append(report)
+    report, = reports
+    return report, snapshot
+
+
+def _revision(db, ref, market, run_ref):
+    review = Entities(db).get('REVIEW', ref['object_id'], version=ref['version'])
+    if (not review or review['scope'] != 'PUBLIC' or trading_decisions.binding(review) != ref
+            or review['source_ref'] != run_ref):
+        raise Conflict('missing original public review')
+    result = review['payload']
+    change = result['judgement_change']
+    if (result['impact'] != 'REVISE' or result['revision_required'] is not True
+            or result['subject'] != trading_decisions.binding(market) or change['target'] != result['subject']
+            or change['source'] != 'conclusion' or change['before'] != market['payload']['result']['conclusion']
+            or not change['after'] or change['after'] == change['before']):
+        raise Conflict('review did not replace this conclusion')
+    return review
+
+
+def _revised_market(db, item, destination, at):
+    """Prove a withdrawn risk judgement and its independent re-assessment in the next market."""
+    from . import trading_public_report as public
+    ref, change = item['decision'], item['change']
+    path = change['path']
+    asset = path.split('.', 1)[1]
+    source = 'assessment/' + asset
+    objects = Entities(db)
+    origin = objects.get('DECISION', ref['object_id'], version=ref['version'])
+    successor = objects.get('DECISION', ref['object_id'], version=ref['version'] + 1)
+    if (not origin or not successor or trading_decisions.binding(origin) != ref or ref['digest'] != item['trigger_ref']
+            or origin['scope'] != 'PUBLIC' or origin['payload']['subject'] != item['subject']
+            or origin['source_ref'] == successor['source_ref']
+            or not origin['known_ms'] <= millis(item['created_at']) < successor['known_ms'] <= millis(at)
+            or change['after'] not in public.public_sources(db, origin)[source]):
+        return
+    risk, _ = _reviewed_edition(db, origin, destination, change['base_report_id'], {'RISK'}, at)
+    doc = risk['document']
+    note, = (n for n in doc['risk_updates'] if n['event_ref'] == risk['support']['event_ref'])
+    review = _revision(db, note['review_ref'], origin, risk['run_ref'])
+    quote = public.reviewed_risk(db, {'ref': risk['run_ref'], 'known_at': note['at']}, note['event_ref'], note['at'],
+                                 {'review_ref': note['review_ref'], 'quote': review['payload']['explanation']})
+    if (doc['limited'] is not True or doc['pending_review'].get(path) != note['at'] or doc['assessed_at'] != note['at']
+            or note['text'] != quote or quote not in _restore_links(risk['receipt']['assistant']['body'])
+            or note['valid_until'] != risk['support']['valid_until']
+            or millis(risk['receipt']['assistant']['completed_at']) > millis(note['valid_until'])
+            or change['before'] not in trading_report.displayed_modules(doc)['market'][asset]
+            or not millis(item['created_at']) <= review['known_ms'] <= millis(note['at']) <= millis(risk['created_at'])
+            or not millis(risk['receipt']['checked_at']) < successor['known_ms']):
+        return
+    report, snapshot = _reviewed_edition(db, successor, destination, risk['report_id'], {'UPDATE', 'DAILY'}, at)
+    follow, = (r for r in snapshot['independent_condition_reviews'] if r['object_id'] == review['object_id'])
+    revised = _revision(db, follow, origin, report['run_ref'])
+    doc = report['document']
+    current = trading_decisions.binding(successor)
+    passage = public.public_sources(db, successor)[source]
+    if (follow['version'] <= review['version'] or revised['payload']['condition_id'] != review['payload']['condition_id']
+            or revised['known_ms'] != successor['known_ms']
+            or revised['payload']['judgement_change']['after'] != successor['payload']['result']['conclusion']
+            or doc['limited'] is not False or doc['public_market'] != current or current not in report['decisions']
+            or path in doc['pending_review'] or source not in doc['market_sources'][path]
+            or not successor['known_ms'] <= millis(doc['judgement_times'][path]) <= millis(report['created_at'])
+            or not passage or change['after'] in passage
+            or passage != trading_report.displayed_modules(doc)['market'][asset]
+            or passage not in _restore_links(report['receipt']['assistant']['body'])):
+        return
+    proof = {'source': 'REVISED_BEFORE_DELIVERY', 'risk_report_id': risk['report_id'],
+             'risk_receipt_ref': risk['receipt']['assistant']['record_ref'], 'review': note['review_ref'],
+             'successor_review': follow, 'decision': current, 'report_id': report['report_id'],
+             'receipt_ref': report['receipt']['assistant']['record_ref'], 'checked_at': report['receipt']['checked_at']}
+    return risk, review, report, proof
+
+
+def _unattempted_draft(db, notice, risk, review):
+    """A replacement chain cannot be retired while any original attempt might have reached the reader."""
+    key = notice['report_id']
+    if key is None:
+        return None
+    row = _by_id(db, key, REPORT)
+    current = row
+    replaced_by = None
+    deadline = review['known_ms']
+    while True:
+        draft = current['payload']
+        doc = draft['document']
+        if (current['active'] != (replaced_by is None) or current['version'] != (1 if replaced_by is None else 2)
+                or draft['status'] != ('PENDING' if replaced_by is None else 'SUPERSEDED')
+                or draft.get('superseded_by') != replaced_by or current['object_id'] != draft['report_id']
+                or draft['destination'] != risk['destination'] or draft['run_ref'] != risk['run_ref']
+                or draft['attempt_count'] != 0 or draft['attempt'] is not None or draft.get('receipt')
+                or doc['purpose'] != 'UPDATE' or doc['limited'] is not False or draft['complete']
+                or notice['decision'] not in draft['decisions'] or draft.get('legacy_coverage')
+                or doc['public_market'] != notice['decision'] or doc['base_report_id'] != notice['change']['base_report_id']
+                or not millis(notice['created_at']) <= millis(draft['created_at']) < deadline
+                or draft['obligation_ids'] != row['payload']['obligation_ids'] or not _intact_edition(db, draft)):
+            raise Conflict('draft may already have been sent or covers other feedback')
+        _check_decision_coverage(db, notice, draft['decisions'], _body(db, draft), None, document=doc)
+        if not draft['supersedes']:
+            return row
+        replaced_by, deadline = current['object_id'], millis(draft['created_at'])
+        current = _by_id(db, draft['supersedes']['report_id'], REPORT)
+
+
+def _carried_allocation(db, item, draft, report):
+    """Only the very same displayed change, or the same zero top-up with its original excerpt."""
+    ref, subject = item['decision'], item['subject']
+    path = 'allocation.' + subject
+    doc = report['document']
+    adopted, = (r for r in report['decisions'] if r['object_id'] == ref['object_id'])
+    origin = Entities(db).get('PLAN', ref['object_id'], version=ref['version'])
+    successor = Entities(db).get('PLAN', adopted['object_id'], version=adopted['version'])
+    if (not origin or not successor or trading_decisions.binding(origin) != ref or trading_decisions.binding(successor) != adopted
+            or origin['source_ref'] != draft['run_ref'] or successor['source_ref'] != report['run_ref']
+            or origin['known_ms'] > millis(item['created_at']) or successor['known_ms'] > millis(report['created_at'])
+            or origin['payload']['market'] != draft['document']['public_market']
+            or successor['payload']['market'] != doc['public_market'] or path in doc['pending_review']
+            or not allocation_shown(report, subject)):
+        return
+    coverage = draft['decision_coverage'].get(item['obligation_id'])
+    base_id = draft['document']['base_report_id']
+    change = item.get('change')
+    if change:
+        if (item.get('destination') != report['destination'] or item['trigger_ref'] != ref['digest']
+                or change['base_report_id'] != base_id or change['path'] != path
+                or change['impact'] not in {'RISK', 'PLAN', 'VALUE'} or 'review' in change):
+            return
+        excerpt = change['after']
+    else:
+        if (item.get('destination') is not None or item['reason'] != DEFAULT_TOPUP_REASON
+                or origin['payload']['policy']['kind'] != 'TOPUP'
+                or origin['payload']['subject'] != subject or origin['payload']['policy'] != successor['payload']['policy']
+                or item['trigger_ref'] != topup_trigger(base_id, subject, origin)):
+            return
+        terms = trading_portfolio._choice(origin)
+        if terms.get('decision') != 'WAIT' or terms.get('amount') != '0' or terms != trading_portfolio._choice(successor):
+            return
+        excerpt = coverage['excerpt']
+    body = _restore_links(report['receipt']['assistant']['body'])
+    if not excerpt or excerpt not in body or excerpt not in trading_report.displayed_modules(doc)['allocation'][subject]:
+        return
+    _check_decision_coverage(db, item, draft['decisions'], _body(db, draft), coverage, document=draft['document'])
+    _check_decision_coverage(db, item, report['decisions'], body, coverage, document=doc)
+    return {'source': 'CONFIRMED_SUCCESSOR', 'original_report_id': draft['report_id'], 'decision': adopted,
+            'excerpt': excerpt, 'receipt_ref': report['receipt']['assistant']['record_ref'],
+            'checked_at': report['receipt']['checked_at']}
+
+
+def _revision_coverage(db, notice, destination, at):
+    pair = _revised_market(db, notice, destination, at)
+    if not pair:
+        return
+    risk, review, report, proof = pair
+    draft = _unattempted_draft(db, notice, risk, review)
+    identifiers = draft['payload']['obligation_ids'] if draft else [notice['obligation_id']]
+    if (notice['obligation_id'] not in identifiers or len(set(identifiers)) != len(identifiers)
+            or set(identifiers).intersection(risk['obligation_ids'] + report['obligation_ids'])):
+        return
+    allocations = []
+    for key in identifiers:
+        row = _by_id(db, key, OBLIGATION)
+        item = row['payload']
+        if (not row['active'] or item['status'] != 'OPEN' or item['kind'] != 'UPDATE' or item.get('due_at') is not None
+                or item['report_id'] != notice['report_id'] or item['obligation_id'] != key or key != _obligation_id(item)
+                or any(k in item for k in ('legacy', 'scope', 'public_risk'))):
+            return
+        if key == notice['obligation_id']:
+            if item != notice or (not draft and row['version'] != 1):
+                return
+            original = row
+        else:
+            if item['decision']['kind'] != 'PLAN' or millis(item['created_at']) > millis(draft['payload']['created_at']):
+                return
+            coverage = _carried_allocation(db, item, draft['payload'], report)
+            if not coverage:
+                return
+            allocations.append((row, coverage))
+    return original, draft, report, proof, allocations
+
+
+def reconcile_revised_updates(db, destination, at):
+    """Resolve a withdrawn update only with both readbacks and proof for every draft member."""
+    for item in _records(db, destination):
+        change = item.get('change') or {}
+        if (item.get('kind') != 'UPDATE' or item.get('destination') != destination or item.get('status') != 'OPEN'
+                or (item.get('decision') or {}).get('kind') != 'DECISION' or change.get('impact') != 'RISK'
+                or not isinstance(change.get('path'), str) or not change['path'].startswith('market.') or 'review' in change):
+            continue
+        try:
+            resolved = _revision_coverage(db, item, destination, at)
+        except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+            continue  # Incomplete evidence keeps every member of the draft open.
+        if not resolved:
+            continue
+        original, draft, report, proof, allocations = resolved
+        reason = 'Risk revised before dispatch and independently reassessed in the next confirmed edition'
+        _put(db, original['object_id'], original, {**item, 'status': 'SUPERSEDED', 'resolution': proof}, reason, active=False)
+        for row, coverage in allocations:
+            _close_obligation(db, row, report['receipt']['assistant']['completed_at'], report['report_id'], coverage=coverage)
+        if draft:
+            value = {**draft['payload'], 'status': 'SUPERSEDED', 'superseded_by': report['report_id'], 'resolution': proof}
+            _put(db, draft['object_id'], draft, value, reason, active=False, dependencies=_body_dependency(value))
 
 
 def reconcile_daily_updates(db, destination, at):

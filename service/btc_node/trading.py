@@ -1069,6 +1069,7 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
 def portfolio_decision(db, run, release, *, expected_version, market, conclusion, primary, alternatives, interactions,
                        decisions, reuse, compensation, member_reviews=None, spot_discipline=None):
     from . import trading_decisions
+    from .trading_delivery import DEFAULT_TOPUP_REASON
 
     frozen = frozen_market(db, run)
     if reference(frozen) != market:
@@ -1128,7 +1129,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         records[subject] = record
     for subject, proposal in submitted.items():
         if scope[subject]['kind'] == 'TOPUP':
-            proposal = {'notification': {'reason': '整组低点补仓安排已更新。'}, **proposal}
+            proposal = {'notification': {'reason': DEFAULT_TOPUP_REASON}, **proposal}
         if previous and subject not in prior_refs and scope[subject]['kind'] == 'MONTHLY':
             proposal = {'notification': {'reason': '本期新增一组已确认的月度配置。'}, **proposal}
         records[subject] = adopt_personal(db, run, frozen, scope, **proposal)
@@ -1821,9 +1822,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                 raise
         base = delivery.report_base(db, target) if target else None
         if record['payload'].get('policy', {}).get('kind') == 'TOPUP' and change is None:
-            terms = trading_portfolio._choice(record)
-            trigger_ref = trigger_ref or identity((base or {}).get('report_id'), subject,
-                                                  {k: terms.get(k) for k in ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')})
+            trigger_ref = trigger_ref or delivery.topup_trigger((base or {}).get('report_id'), subject, record)
         if change is not None:
             if condition_review is not None:
                 key = delivery._obligation_id({'subject': subject, 'kind': 'UPDATE', 'trigger_ref': trigger_ref,
@@ -1856,7 +1855,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                         before, after = trading_portfolio._choice(prior), trading_portfolio._choice(record)
                         compared = ('decision', 'amount', 'currency', 'conditional_actions')
                         if record['payload']['policy']['kind'] == 'TOPUP':
-                            compared = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
+                            compared = delivery.TOPUP_TERMS
                         if all(before.get(k) == after.get(k) for k in compared):
                             return 'ASSESSMENT_ONLY'
     elif change is not None:
@@ -2336,6 +2335,8 @@ def feedback(db, run, release, action, params):
         if not prior and ref not in refs:
             db.metadata(material_key(run['ref']), {**snapshot, 'confirmed_reports': [*refs, ref]}, write=True)
         if not prior and params['action'] == 'CONFIRM':
+            if result.get('document', {}).get('purpose') in {'UPDATE', 'DAILY'}:
+                delivery.reconcile_revised_updates(db, target, result['receipt']['checked_at'])
             delivery.reconcile_direction_updates(db, target, result['receipt']['checked_at'], confirmed=result)
         return {**result, 'receipt_link': delivery.receipt_link(result, run['ref'], target)}
     if action == 'inherit_feedback':
@@ -2779,6 +2780,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
             if outcome != 'EVIDENCE_LIMITED':
                 raise
         else:
+            delivery.reconcile_revised_updates(db, target, run['known_at'])
             delivery.reconcile_daily_updates(db, target, run['known_at'])
             delivery.reconcile_direction_updates(db, target, run['known_at'])
     if outcome != 'EVIDENCE_LIMITED' and target:

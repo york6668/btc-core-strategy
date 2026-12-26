@@ -199,6 +199,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
 ## 报告、投递和下一轮
 
+盘中判断在派发前被风险复评撤回时，按[跨轮核收](../skill/btc-core-strategy/references/market-reporting.md#跨轮核收)核实。后续完整稿核收或 `trading.assess_feedback` 后重读 `trading.feedback`，区分原判断已被替代、配置原句已在后稿实收和仍待处理的事项。不要重发旧稿，也不要把原判断说成已送达。
+
 补仓机会按有效 DISCOUNT_RECOVERY 政策比较现价参与和两种等待。各组用 recovery.condition_ids 关联本组追加的复评条件，正文按已登记的 criterion 写。等证据要说明针对本批的缺项和等待代价，定投调整金额和 switch_when 只用于当期定投。理财实际收益按原账本保留。其他成员需要比较持币时，沿其独立政策与用途计算适用金额的真实档位，明确利率、余额及假设的时点。
 
 复评按 trading.personal 的 performance.reliability 分方法、组别、首批／追加或实仓状态统计实际送达样本。用原预算及原期限核实扣费首选减备选，更大或更小的备选补 alternative_exit_cost。later 只对原条件提供 trigger_review，未到条件保留现金，事后挑选的报价仅为假设。检查到期、可比、不完整和排除原因。临近两版盘口的 previous_budgets、代理成交价和假设成本不能证明实际净收益。正式、条件和局部研究分列。
