@@ -481,7 +481,13 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
         charges = trading_entry.size_cost(model, amount, basket['weights'], funds) if model else None
         cost = Decimal(charges['cost_pct']) if charges else decisions._decimal(item.get('cost_pct'), 'cost percentage at this size')
         sensitivity = None
-        if model and model.get('from_books'):
+        # Preview infers the direct fees from books. Adoption revalidates them
+        # on the explicit offer and need not ask for a second textual basis.
+        received = (charges or {}).get('received_fees', {})
+        direct = (recovery and bool(received) and received.keys() == basket['weights'].keys() == quotes.keys()
+                  and item.get('cost_pct') is None and 'cost_basis' not in item
+                  and all(current_spot_fee(rate, at) for rate in received.values()))
+        if direct or (model and model.get('from_books')):
             if item.get('cost_pct') is not None:
                 estimate = decisions._decimal(item['cost_pct'], 'alternative cost percentage')
                 sensitivity = {'cost_pct': amount_text(estimate), 'cost': amount_text(amount * estimate / 100),
