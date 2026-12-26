@@ -273,6 +273,9 @@ TRADING_FIELDS = {
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, ['symbol']),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
+                'source_history': obj({'version': BUSINESS_VERSION, 'host': {**TEXT, 'description':
+                    'Exact source hostname, e.g. api.kraken.com. List original public retrievals cited by one market version.'}},
+                    ['version', 'host']),
                 'thesis_history': obj(
         {'key': TEXT, 'version': BUSINESS_VERSION, 'as_of': TIME, 'after': BUSINESS_VERSION,
          'stream': {'type': 'string', 'enum': ['THESES', 'REVIEWS', 'RECAPS']},

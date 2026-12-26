@@ -1713,6 +1713,13 @@ def invoke(db, method, params):
     action = method.removeprefix('trading.')
     if action == 'open':
         return open_run(db, run, release, **params)
+    if action == 'public' and 'source_history' in params:
+        query = params['source_history']
+        if set(params) != {'source_history'} or not isinstance(query, dict) or set(query) != {'version', 'host'}:
+            raise ValueError('look up the original market sources separately by version and host')
+        snapshot = material(db, run)
+        at = snapshot.get('market_review', {}).get('assessed_at') or run['known_at']
+        return _market_source_history(db, at=at, **query)
     if action in {'public', 'personal'} and 'condition' in params:
         from .trading_decisions import condition_detail
         if action == 'personal':
@@ -2927,59 +2934,94 @@ def _open_market_checks(state):
             for c in _distinct_market_checks(state)]
 
 
+def _direct_sources(dependencies):
+    return {r['digest'].removeprefix('sha256:') for r in dependencies
+            if r['type'] == 'BLOB' and r.get('relation', 'EVIDENCE') == 'EVIDENCE'}
+
+
+def _read_source(db, digest, missing):
+    # One missing original must not prevent other independent checks.
+    try:
+        return db.value(digest)
+    except (OSError, Conflict, ValueError):
+        missing.add(digest)
+        return None
+
+
+def _registered_sources(db, digests, until, missing, *, after=-1):
+    names = sorted('trading.public.' + d for d in digests)
+    for pos in range(0, len(names), 500):
+        part = names[pos:pos + 500]
+        rows = db.rows('SELECT name,digest FROM node_metadata WHERE name IN (' +
+                       ','.join(['%s'] * len(part)) + ')', tuple(part))
+        for row in rows:
+            meta = _read_source(db, row['digest'], missing)
+            if not isinstance(meta, dict) or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL':
+                continue
+            digest = row['name'].removeprefix('trading.public.')
+            if meta.get('digest') != digest or not all(isinstance(meta.get(k), str) for k in ('known_at', 'observed_at')):
+                missing.add(digest)
+                continue
+            try:
+                known, observed = millis(meta['known_at']), millis(meta['observed_at'])
+            except (ValueError, OverflowError, OSError):
+                missing.add(digest)
+                continue
+            if not after < known <= until:
+                continue
+            doc = _read_source(db, digest, missing)
+            if (not isinstance(doc, dict) or doc.get('known_at') != meta['known_at']
+                    or doc.get('observed_at') != meta['observed_at'] or observed > known
+                    or not all(isinstance(doc.get(k), str) for k in ('url', 'source', 'content'))):
+                missing.add(digest)
+                continue
+            yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
+
+
+def _market_source_history(db, *, version, host, at):
+    """Locate exact originals, including historical bars no longer in a venue's rolling feed."""
+    from .business_versions import resolve
+    if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9.-]{1,253}', host):
+        raise ValueError('use the exact public hostname without a scheme, port or path')
+    name = trading_decisions.MARKET_PREFIX + MARKET
+    number = resolve(db, 'DECISION', name, version)
+    if not 0 < number < 2 ** 63:
+        raise ValueError('use an existing market version')
+    market = Entities(db).get('DECISION', name, version=number)
+    if (not market or market['scope'] != 'PUBLIC' or max(market['known_ms'], market['recorded_ms']) > millis(at)):
+        raise ValueError('select a public market version already recorded by this assessment')
+    missing = set()
+    sources = []
+    for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), market['known_ms'], missing):
+        if urlsplit(url).hostname == host.lower():
+            sources.append({**ref, 'source': doc['source'], 'url': url})
+    sources.sort(key=lambda r: (millis(r['known_at']), r['digest']))
+    return {'market': trading_decisions.binding(market), 'sources': sources,
+            'unreadable_source_digests': sorted(missing)}
+
+
 def _updated_review_sources(db, market, state):
     """Locate later public material. A common URL does not determine any condition's outcome."""
-    def direct(dependencies):
-        return {r['digest'].removeprefix('sha256:') for r in dependencies
-                if r['type'] == 'BLOB' and r.get('relation', 'EVIDENCE') == 'EVIDENCE'}
-
     missing = set()
-
-    def read(digest):
-        # Failure to read an optional historical source must not discard other live research.
-        try:
-            return db.value(digest)
-        except (OSError, Conflict, ValueError):
-            missing.add(digest)
-            return None
-
     earlier = {}
     for index, check in enumerate(_distinct_market_checks(state)):
         if not check.get('review_ref'):
             continue
-        old = read(check['review_ref']['digest'])
-        for digest in direct(old['dependencies'] if old else []):
+        old = _read_source(db, check['review_ref']['digest'], missing)
+        for digest in _direct_sources(old['dependencies'] if old else []):
             earlier.setdefault(digest, []).append((index, check))
     if not earlier:
         return [], missing
 
-    def registered(digests, after):
-        names = sorted('trading.public.' + d for d in digests)
-        for pos in range(0, len(names), 500):
-            part = names[pos:pos + 500]
-            rows = db.rows('SELECT name,digest FROM node_metadata WHERE name IN (' +
-                           ','.join(['%s'] * len(part)) + ')', tuple(part))
-            for row in rows:
-                meta = read(row['digest'])
-                if (not meta or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
-                        or row['name'] != 'trading.public.' + meta['digest']
-                        or not after < millis(meta['known_at']) <= market['known_ms']):
-                    continue
-                doc = read(meta['digest'])
-                if (not doc or doc['known_at'] != meta['known_at'] or doc['observed_at'] != meta['observed_at']
-                        or millis(doc['observed_at']) > millis(doc['known_at'])):
-                    missing.add(meta['digest'])
-                    continue
-                yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
-
     by_url = {}
-    for url, ref, doc in registered(earlier, -1):
+    for url, ref, doc in _registered_sources(db, earlier, market['known_ms'], missing):
         by_url.setdefault(url, []).append((ref, fingerprint(doc['content'].encode())))
     if not by_url:
         return [], missing
     first = min(c['review_known_ms'] for group in earlier.values() for _, c in group)
     updates = []
-    for url, ref, doc in registered(direct(market['dependencies']), first):
+    direct = _direct_sources(market['dependencies'])
+    for url, ref, doc in _registered_sources(db, direct, market['known_ms'], missing, after=first):
         for old, content in by_url.get(url, ()):
             observed = millis(ref['observed_at'])
             if observed < millis(old['observed_at']) or content == fingerprint(doc['content'].encode()):

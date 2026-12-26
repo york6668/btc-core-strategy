@@ -77,6 +77,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
    先核 `review.updated_sources` 所指的后到原件。每条的 `unchecked_indices` 只定位同一次读取中 `unchecked_market_conditions` 从零起的下标，写入仍逐项用原 target 和 condition_id。沿 `trading.source` 分别取 earlier 和 later 的 digest 对照正文。相同网址只是定位线索。核产品、经济日、更新范围、观察期和知识时点，分开处理新增数据与旧数据更正。原表已报齐后，对照每条原价位、原先已核的部分和仍缺的后续条件，把能判定的项目随本轮办理，不用一条结论覆盖不同条件，不用后来的数值替代指定窗口。原件读不到时查 `unreadable_source_digests`，没有匹配仍按原条件核实。
 
+   原价位复评缺少指定窗口时，先用原条件的 review_at 定位当时窗口，不能用延期复核时间替代。用 object.history 查该窗口闭合后形成的市场版本，再用 `trading.public {source_history:{version,host:"api.kraken.com"}}` 按实际来源域名找同场原件。version 用所查市场的日期号。逐份以 trading.source 读取 digest，核对原交易对、间隔、起止、知悉时点和是否已闭合。Kraken OHLC 末行仍在形成，用不到的行剔除。原件缺失才按原场成交分页、游标与成交编号补查。其他计价、基金、日线等各按原条件逐项核实。查到目录本身不能认定条件成立或解除。
+
    两轮重叠时，各自保留独立研判、原核仓窗口与账户版本。下一轮已采纳新市场后，旧轮不调 `trading.market` 切换版本，不按旧账户出新建议。原报告沿 `trading.record_delivery` 核收。本轮原决定的到期表现可按原窗口直接用 `trading.review` 登记 MEASURED；本轮已到期且仍待核的原条件，在成员尚未被替换且无需改判时，按事实登记最终结果。需要改判、延期、通知或已由新决定承接的事项留给新一轮，旧轮用 `trading.assess_feedback` 的 EVIDENCE_LIMITED 写明已核结果和待复评项。不得延用旧保护方向。
 
    冻结前把主情景中新陈述的事实与同期专项评估、交叉核验逐项对读。BTC 现货买盘和美国基金净申赎各有独立时钟。用 `assessments.BTC_ETF` 保留基金实际经济日、已报范围、方向、数额与缺项，核对近几期同口径原行。后一期未报不能用盘中回价替代。若同一来源支持和反证互相冲突，先回查原件、改判受影响理由及相关估值，再提交原市场判断。
@@ -169,6 +171,8 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
    预览有 research_only.observed_wait 时，先核前次同额试算到本轮之间，等低价是否真省钱，分批改变了多少，原缺估值是否补齐。按原条件和新证据重新判断。只在影响选择时写入正文，注明是两次决策盘口试算。不能代替实收后的复评，也不能替代未来的分批与等待比较。
 
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY，按固定方法“整组低点补仓的投资判断”处理。用 `trading.personal {topup_comparison:{}}` 取余款、原批次、spot_fees 与 resolved_tests。同交易对且费用条件仍适用时按各腿 MAIN 费率测算。以预览返回的 fee_basis、charges 和 execution_gaps 判定各腿费用覆盖。按净得数量计敞口，另核换币和未覆盖的税费。按各组本轮实际报价预览并以同口径采纳。先比较跌价但价值仍稳、同价出现新证据和价值同步下修。用 sizes、paths 或说明 path_gap，分别看首批、整笔、等价格、等证据与未等到修复。独立价值给有依据的区间或明确缺口。看 attribution、capacity、execution_gaps、risk_value_gaps 和共跌后下一批余力。估值、库存或成交依据缺失可能改判，填 UNRESOLVED，写明缺口和条件。经济上支持左侧参与、只有成交或风险敞口等条件待核时，用已试算的 recovery.conditional_pct、recovery.basis 和组内 size_reason 说明首批金额及核实条件，不把缺盘口写成看空。可主动等待时才填 WAIT。受损暂停并重评存量。按金额而非次数核对两期预留与已有占用。
+
+   即使因账户风险暂缓新增，有可比较资金且持有依据未受损时，也要逐组用本轮输入比较留现和投入。把预览已用的 books、fees、sizes 等原输入带到正式提交。不要把 previous_groups 的 recovery 计算结果当作新输入。预览 cases 为空时先看 trade_band.gap，补当轮报价或用有依据的 sizes（pct、cost_pct、cost_basis）试算参考档。连参考档也无法核算时，写明 recovery.path_gap 中的具体缺失及其影响，now 只陈述已核结果。没有实际档位不引用上次金额、打平值或档间差额。估值缺口、渠道风险和本轮没有金额试算分别说明。
 
    缺值时读 attribution.missing_exit_break_even，分别核风险持续和压力下原配比整组打平所需的退出净额。单项可按净得数量换算，缺多项只列合计。两项组合有 relative_exit 时，在同情景下将 required_ratio 与公开研究的同期限比价对照，另查有依据的等待收益。核对哪些历史条件仍适用。打平值和样本极值不回填估值。区间跨过成本且缺乏独立中枢时按 UNRESOLVED 说明待核因素，若另有决定性排除依据，给 exclusion_basis 与 recovery.gap_effect。用 recovery.comparison.net_advantage_by_case 看首选相对备选的扣费金额差。追加复算上批净得数量的当前成本，核总压力和下一批余力。估值或期限改变时给新 increment_basis 和 revaluation，不能把期限变动写成价格优势。
 
