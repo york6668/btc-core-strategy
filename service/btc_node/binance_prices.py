@@ -6,14 +6,18 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
+from io import BufferedReader
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+from time import monotonic
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from zoneinfo import ZoneInfo
 
 from .codec import millis, utc, stamp
@@ -187,6 +191,95 @@ def get(url, *, dated_history=False, timeout=6):
     if len(content) > 2_000_000:
         raise ValueError('market response too large')
     return content, {'url': url, 'requested_at': start, 'received_at': stamp()}
+
+
+def _daily_perpetual(day, ranges):
+    """Verify one UTC file in full, retaining only requested BTCUSDT aggregate trade edges."""
+    name = 'BTCUSDT-aggTrades-' + str(day)
+    url = 'https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDT/' + name + '.zip'
+    checksum, _ = get(url + '.CHECKSUM', dated_history=True)
+    parts = checksum.split()
+    if len(parts) != 2 or parts[1] != name + '.zip' or not re.fullmatch('[a-f0-9]{64}', parts[0]):
+        raise ValueError('missing or mismatched Binance daily archive checksum')
+    digest = hashlib.sha256()
+    deadline = monotonic() + 30
+    with tempfile.TemporaryFile() as tmp:
+        with urlopen(url, timeout=10) as response:
+            if response.geturl() != url or response.status != 200:
+                raise ValueError('unexpected Binance daily archive response')
+            for block in iter(lambda: response.read(262144), b''):
+                if tmp.tell() + len(block) > 128 * 1024 ** 2 or monotonic() > deadline:
+                    raise ValueError('daily archive exceeds the bounded retrieval')
+                digest.update(block)
+                tmp.write(block)
+        if digest.hexdigest() != parts[0]:
+            raise ValueError('Binance daily archive failed its published checksum')
+        try:
+            with ZipFile(tmp) as archive:
+                files = archive.infolist()
+                if (len(files) != 1 or files[0].filename != name + '.csv'
+                        or files[0].compress_type != ZIP_DEFLATED or files[0].file_size > 1024 ** 3):
+                    raise ValueError('unexpected Binance daily archive member')
+                with BufferedReader(archive.open(files[0])) as rows:
+                    matches, proof = _perpetual_edges(rows, day, ranges)
+        except BadZipFile as exc:
+            raise ValueError('incomplete Binance daily archive') from exc
+    return matches, {**proof, 'url': url, 'checksum_url': url + '.CHECKSUM', 'sha256': parts[0]}
+
+
+def _perpetual_edges(rows, day, ranges):
+    header = b'agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker'
+    if rows.readline(256).rstrip(b'\r\n') != header:
+        raise ValueError('unrecognized USD-M aggregate trade columns')
+    start = millis(str(day) + 'T00:00:00Z')
+    stop = start + 86_400_000
+    first_id = previous = None
+    last_ms = start
+    matches = {}
+    for raw in iter(lambda: rows.readline(257), b''):
+        fields = raw.split(b',')
+        if len(fields) != 7 or len(raw) > 256 or not fields[0].isdigit() or not fields[5].isdigit():
+            raise ValueError('malformed aggregate trade record')
+        number, at = int(fields[0]), int(fields[5])
+        if not last_ms <= at < stop or (previous is not None and number != previous + 1):
+            raise ValueError('incomplete or unordered USD-M archive')
+        if first_id is None:
+            first_id = number
+        previous, last_ms = number, at
+        for edge, (left, right) in ranges.items():
+            if left <= at <= right and (edge == 'exit' or edge not in matches):
+                matches[edge] = raw.rstrip(b'\r\n').decode('ascii')
+    if first_id is None:
+        raise ValueError('empty USD-M archive')
+    return matches, {'first_id': first_id, 'last_id': previous, 'columns': header.decode()}
+
+
+def archived_perpetual(ranges):
+    """Use the exchange's daily copy of the same USD-M stream beyond REST retention."""
+    days = defaultdict(dict)
+    for edge, (left, right) in ranges.items():
+        if edge not in ('entry', 'exit') or not 0 <= right - left <= 60_000:
+            raise ValueError('select only bounded edges of the original hedge window')
+        for boundary in (left, right):
+            days[datetime.fromtimestamp(boundary / 1000, timezone.utc).date()][edge] = (left, right)
+    found, files = {}, defaultdict(list)
+    for day in sorted(days):
+        matches, proof = _daily_perpetual(day, days[day])
+        for edge in days[day]:
+            if files[edge] and files[edge][-1]['last_id'] + 1 != proof['first_id']:
+                raise ValueError('USD-M sequence gap across midnight')
+            files[edge].append(proof)
+            if edge in matches and (edge == 'exit' or edge not in found):
+                found[edge] = matches[edge], proof['url']
+    if found.keys() != ranges.keys():
+        raise ValueError('no archived trade near an original hedge boundary')
+    result = {}
+    for edge, (line, url) in found.items():
+        number, price, qty, _, _, at, _ = line.split(',')
+        row = {'a': int(number), 'T': int(at), 'p': price, 'q': qty}
+        content = json.dumps({'files': files[edge], 'edge': edge, 'range_ms': ranges[edge], 'row': line})
+        result[edge] = row, content, {'url': url, 'received_at': stamp()}
+    return result
 
 
 def ticker(pair):

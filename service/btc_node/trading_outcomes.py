@@ -307,24 +307,44 @@ def _history(path, start, end):
     return rows, content, receipt
 
 
+def _aggregate_page(a, b, spot):
+    if not spot:
+        return _history('aggTrades', a, b)
+    url = binance_prices.SPOT + 'aggTrades?' + urlencode(
+        {'symbol': 'BTCUSDT', 'startTime': a, 'endTime': b, 'limit': 1000})
+    content, receipt = binance_prices.get(url, dated_history=True, timeout=2)
+    rows = json.loads(content, parse_float=Decimal)
+    if not isinstance(rows, list) or receipt['url'] != url or millis(receipt['received_at']) < b:
+        raise ValueError('unconfirmed BTCUSDT spot history')
+    return rows, content, receipt
+
+
 def trade_sample(start, end, *, first, spot=False):
     """Use a bounded, complete exchange slice; reject an ambiguous tail, never use a later close."""
     for width in (1000, 10_000, 60_000):
         a, b = (start, min(end, start + width)) if first else (max(start, end - width), end)
-        if spot:
-            url = binance_prices.SPOT + 'aggTrades?' + urlencode(
-                {'symbol': 'BTCUSDT', 'startTime': a, 'endTime': b, 'limit': 1000})
-            content, receipt = binance_prices.get(url, dated_history=True, timeout=2)
-            rows = json.loads(content, parse_float=Decimal)
-            if not isinstance(rows, list) or receipt['url'] != url or millis(receipt['received_at']) < b:
-                raise ValueError('unconfirmed BTCUSDT spot history')
-        else:
-            rows, content, receipt = _history('aggTrades', a, b)
-        if not rows:
-            if a == start and b == end:
+        prior = None
+        for _ in range(4):
+            rows, content, receipt = _aggregate_page(a, b, spot)
+            if not rows:
                 break
-            continue
-        return _trade_point(rows, a, b, first=first), content, receipt
+            full_tail = not first and len(rows) == 1000
+            point = _trade_point(rows, a, b, first=first or full_tail)
+            if prior and (prior['T'] == a and prior not in rows
+                          or prior['T'] < a and prior['a'] >= rows[0]['a']):
+                raise Conflict('inconsistent aggregate trades across truncated pages')
+            if not full_tail:
+                return point, content, receipt
+            # Keep the deadline fixed. Include the previous page's final
+            # timestamp unless that millisecond alone already fills a page.
+            prior = rows[-1]
+            if a == b:
+                break
+            a = max(a + 1, prior['T'])
+        if prior:
+            raise Conflict('truncated tail cannot establish the final aggregate trade')
+        if a == start and b == end:
+            break
     raise Conflict('no nearby trade inside the original window; retain the price gap')
 
 
@@ -340,6 +360,23 @@ def _trade_point(rows, a, b, *, first):
         raise ValueError('use a positive trade price and quantity')
     return {'at': timestamp(sample['T']), 'price': dec._amount_text(price),
             'trade_id': sample['a'], 'quantity': sample['q']}
+
+
+def _perpetual_samples(start, entry_end, end):
+    # USD-M aggTrades accepts only the last 48 hours. Older samples keep
+    # exactly the same 60-second search limit and the original entry expiry.
+    bounds = {'entry': (start, min(entry_end - 1, start + 60_000)), 'exit': (max(start, end - 60_000), end)}
+    cutoff = millis() - 48 * 3_600_000
+    old = {k: v for k, v in bounds.items() if v[0] < cutoff}
+    samples = {}
+    if old:
+        for key, (row, content, receipt) in binance_prices.archived_perpetual(old).items():
+            point = _trade_point([row], *old[key], first=key == 'entry')
+            samples[key] = point, content, receipt
+    for key in bounds:
+        if key not in old:
+            samples[key] = trade_sample(start, entry_end - 1 if key == 'entry' else end, first=key == 'entry')
+    return samples
 
 
 def _paired_spot(db, run, samples, refs, start, entry_end, end):
@@ -383,8 +420,9 @@ def hedge_history(db, run, request):
         raise Conflict('no matured actionable interval before the original deadline')
     samples = {}
     refs = []
+    reads = _perpetual_samples(start, entry_end, end)
     for key in ('entry', 'exit'):
-        point, content, receipt = trade_sample(start, entry_end - 1 if key == 'entry' else end, first=key == 'entry')
+        point, content, receipt = reads[key]
         samples[key] = point
         refs.append(register_evidence(db, {**run, 'known_at': receipt['received_at']}, source='Binance BTCUSDT perpetual aggTrades',
                                       url=receipt['url'], observed_at=point['at'], retrieved_at=receipt['received_at'], content=content))
@@ -994,7 +1032,7 @@ def _coverage(items, identities, results, known):
     return list(totals.values())
 
 
-def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False):
+def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False, timing=None):
     """Coverage by delivered recommendation. A group or a window is not an independent trial."""
     from .trading import destination
     since, until, known = millis(from_at), millis(to_at or at), millis(at)
@@ -1002,6 +1040,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
         raise ValueError('use a past receipt interval, and limit between 1 and 100')
     if kind not in (None, 'HEDGE', 'MONTHLY', 'TOPUP', 'SPOT'):
         raise ValueError('select a measurable recommendation type')
+    if timing is not None and (kind != 'HEDGE' or timing not in ('PROTECTION', 'REVIEW_PROXY')):
+        raise ValueError('only HEDGE has PROTECTION and REVIEW_PROXY clocks')
     if type(grouped) is not bool:
         raise ValueError('grouped must be a boolean')
     rows = db.rows('SELECT e.object_id,v.digest FROM entities e JOIN entity_versions v '
@@ -1066,6 +1106,9 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
             seen.add(key)
             for question in _questions(record):
                 if not kind or kind == question['kind']:
+                    if timing and question['timing'] != timing:
+                        excluded['other_timing'] += 1
+                        continue
                     item = {**question, **delivery.delayed_readback(report),
                             'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
                             'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])}
@@ -1103,6 +1146,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
     summary, groups = _group_revisions(items, identities, limit if grouped else 0)
     base = {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
             'excluded': dict(excluded), 'opportunity_counts': summary, 'hypothetical': True, 'reliability': coverage}
+    if timing:
+        base['timing'] = timing
     version_counts = {k: dict(v) for k, v in counts.items()}
     if grouped:
         return {**base, 'version_counts': version_counts, 'version_total': len(items),

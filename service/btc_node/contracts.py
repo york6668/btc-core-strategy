@@ -263,6 +263,8 @@ TRADING_FIELDS = {
                                    'Include the same sources in the monthly decision.'}}, ['subject', 'evidence']),
                   'performance': obj({'from_at': TIME, 'to_at': TIME, 'grouped': {'type': 'boolean',
                       'description': 'Group related delivered revisions, retaining each original reference and deadline.'},
+                      'timing': {'type': 'string', 'enum': ['PROTECTION', 'REVIEW_PROXY'],
+                          'description': 'HEDGE only. Separate explicit protection horizons from legacy review clocks.'},
                       'kind': {'type': 'string',
                       'enum': ['MONTHLY', 'TOPUP', 'HEDGE', 'SPOT'],
                       'description': 'Use SPOT separately for delivered holdings. The default covers the three member types.'},
