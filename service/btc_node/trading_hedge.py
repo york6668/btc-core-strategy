@@ -483,7 +483,8 @@ def readback_check(record, confirmed_at):
         # event, without extending the read budget or the decision window.
         stop = monotonic() + 2
         timeout = min(2, (deadline - utc(at)).total_seconds())
-        for sample in range(2):
+        previous = None
+        for sample in range(3):
             content, receipt = binance_prices.perpetual_book(timeout=timeout)
             quote = book(content, receipt)
             at = stamp()
@@ -495,17 +496,20 @@ def readback_check(record, confirmed_at):
             if (remaining < 0 or utc(receipt['requested_at']) < utc(confirmed_at) or utc(quote['received_at']) > utc(at)
                     or millis(at) - millis(quote['observed_at']) > 60_000):
                 return invalid
-            if sample:
-                first = evidence['earlier_book']['quote']
-                if (utc(receipt['requested_at']) < utc(first['received_at'])
-                        or quote['update_id'] <= first['update_id']):
-                    return invalid
+            if previous and (utc(receipt['requested_at']) < utc(previous['received_at'])
+                             or quote['update_id'] <= previous['update_id']
+                             or utc(quote['observed_at']) < utc(previous['observed_at'])):
+                return invalid
             _, boundary = _reprice(result, quote, payload['policy'])
             if utc(quote['observed_at']) >= utc(confirmed_at):
                 break
-            if sample or boundary or remaining <= 0:
+            if sample == 2 or boundary or remaining <= 0:
                 return invalid
-            evidence['earlier_book'] = {'quote': quote, 'receipt': receipt, 'checked_at': at, 'reason': 'BOOK_TIME'}
+            # The feed can advance twice but still be short of the receipt clock.
+            # Preserve both early observations and never look past a crossed boundary.
+            previous = quote
+            evidence['intermediate_book' if sample else 'earlier_book'] = {
+                'quote': quote, 'receipt': receipt, 'checked_at': at, 'reason': 'BOOK_TIME'}
             # Give the feed time to advance. Reserve at least half of the
             # remaining window for the request and recheck both clocks.
             lag = (utc(quote['received_at']) - utc(quote['observed_at'])).total_seconds()

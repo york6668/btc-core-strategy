@@ -2465,7 +2465,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     body = trading_report.render(document)
     if seed_sources:
         document['seed_sources'] = seed_sources
-    return body, document, line, base
+    return body, document, line, base, records if support is None else {}
 
 
 def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, base, event, obligations, decisions):
@@ -2714,9 +2714,9 @@ def feedback(db, run, release, action, params):
         recovery = dict(params) if support else None
         risk_review = risk_source.get('review_ref') if isinstance(risk_source, dict) else None
         try:
-            body, document, position_line, base = compose_report(db, run, release, target, refs, support, complete,
-                                                                 params, purpose=purpose, position_quotes=position_quotes,
-                                                                 risk_review=risk_review)
+            body, document, position_line, base, records = compose_report(
+                db, run, release, target, refs, support, complete, params, purpose=purpose,
+                position_quotes=position_quotes, risk_review=risk_review)
         except (trading_risk_seed.SeedPending, trading_public_report.LegacyReviewRequired) as gap:
             if support is None:
                 raise
@@ -2771,6 +2771,11 @@ def feedback(db, run, release, action, params):
                 intraday_presentation(db, document, base, changed_notices, frozen_market(db, run), other_subjects,
                                       reason=summary)
                 body = trading_report.render(document)
+        if support is None:
+            from .trading_report_inputs import consolidate_allocation
+            if consolidate_allocation(document, records, changed_notices, params.get('decision_coverage') or {}):
+                body = trading_report.render(document)
+        if purpose == 'UPDATE':
             for notice in changed_notices:
                 if notice['change']['impact'] == 'PLAN_READY':
                     continue

@@ -348,6 +348,116 @@ def intraday_presentation(db, document, base, notices, market, other_subjects, *
         document['presentation'] = {**document.get('presentation', {}), 'shorten': cuts}
 
 
+def _shared_limit(document, records):
+    """Return display edits only for one common constraint on the same unresolved baskets."""
+    from .trading_report import exact_passage, sentences
+    terms = document['allocation_terms']
+    monthly = {s for s, t in terms.items() if t.get('kind') == 'MONTHLY'}
+    extra = [s for s, t in terms.items() if t.get('kind') == 'TOPUP']
+    if len(monthly) < 2 or len(extra) != 1:
+        return
+    topup = extra[0]
+    scope = monthly | {topup}
+    order = [s for s in document['member_order'] if s in scope]
+    dates = {terms[s].get('planned_date') for s in monthly}
+    if (set(order) != scope or order[0] == topup or not scope <= records.keys()
+            or len(dates) != 1 or None in dates or any(terms[s].get('unavailable') for s in scope)):
+        return
+    source = document['modules']['allocation']
+    results = {s: records[s]['payload']['result'] for s in scope}
+    if any(results[s]['decision'] != 'UNRESOLVED' or terms[s].get('decision') != 'UNRESOLVED'
+           or source.get(s) != allocation_decision_text(records[s]['payload']) for s in scope):
+        return
+    groups = results[topup]['topup'].get('groups', {})
+    risk = results[topup].get('risk')
+    if not risk or not risk.endswith('。') or groups.keys() != monthly:
+        return
+    review = groups[order[0]]['reconsider_when']
+    if (not review.startswith(risk) or not review[len(risk):].strip() or not exact_passage(review, risk)
+            or source[topup].count(' ' + review) != len(groups) or source[topup].count(risk) != 2 * len(groups)):
+        return
+    condition = review[len(risk):]
+    cuts = {}
+    for s, group in groups.items():
+        result = results[s]
+        gap = group.get('gap', '')
+        if (group['decision'] != 'UNRESOLVED' or group['reconsider_when'] != review
+                or not gap.startswith(risk) or not gap[len(risk):].strip() or not exact_passage(gap, risk)
+                or result.get('material_risk') != risk or source[s].count(risk) != 1 or not exact_passage(source[s], risk)):
+            return
+        # The authored reason may already contain the entire appended opportunity cost.
+        text = source[s].replace(risk, '', 1)
+        cost = result.get('opportunity_cost')
+        if cost and text.endswith(' ' + cost) and exact_passage(text[:-(len(cost) + 1)], cost):
+            text = text[:-(len(cost) + 1)]
+        cuts['allocation.' + s] = [text]
+    # Keep each action, distinct gap, scenario and cash disposition at its own source.
+    extra_text = source[topup].replace(' ' + review, '').replace(risk, '')
+    cuts['allocation.' + topup] = [extra_text]
+    shared = risk
+    if all(results[s].get('gap', '').endswith(condition) and exact_passage(cuts['allocation.' + s][0], condition)
+           for s in monthly):
+        for s in monthly:
+            cuts['allocation.' + s][0] = cuts['allocation.' + s][0].replace(condition, '', 1)
+        shared += condition
+    else:
+        cuts['allocation.' + topup].append('各组额外补仓的复评条件　' + condition)
+    joint = document.get('portfolio_conclusion') or {}
+    summary = document.get('change_summary', '')
+    headline = joint.get('text', '')
+    facts, lead = sentences(risk), sentences(headline)
+    if (joint.get('placement') == 'lead' and facts and lead and lead[0].endswith('。')
+            and risk.startswith(facts[0]) and headline.startswith(lead[0]) and lead[0] in (facts[0], '你' + facts[0])):
+        shared = shared[len(facts[0]):].lstrip()
+        if summary.startswith(lead[0][:-1] + '，') and len(lead) > 1:
+            headline = headline[len(lead[0]):].lstrip()
+            for passage in sentences(summary)[1:]:
+                if summary.count(passage) == 1 and exact_passage(headline, passage):
+                    summary = summary.replace(passage, '', 1)
+    if shared:
+        cuts['allocation.' + order[0]].insert(0, '各组定投与额外补仓的共同限制　' + shared)
+    return cuts, headline, summary
+
+
+def consolidate_allocation(document, records, notices, coverage):
+    """Preserve the full frozen copy, explicit excerpts and historical rendering."""
+    from .trading_report import check_allocation_amounts, lead_excerpts
+    if (document.get('purpose') not in ('DAILY', 'UPDATE') or document['limited']
+            or document.get('pending_review') or document.get('arrangement_lead')):
+        return
+    result = _shared_limit(document, records)
+    if not result:
+        return
+    cuts, headline, summary = result
+    presentation = document.get('presentation', {})
+    others = presentation.get('shorten', {})
+    if (cuts.keys() & others.keys() or not isinstance(coverage, dict)
+            or any(not isinstance(c, dict) or not isinstance(c.get('excerpt', ''), str) for c in coverage.values())):
+        return
+    protected = [(lead['path'], lead['quote']) for lead in
+                 [*lead_excerpts(presentation), *document.get('change_leads', ())]]
+    protected.extend((n['change']['path'], n['change']['after']) for n in notices
+                     if n['change']['impact'] != 'PLAN_READY')
+    for path, parts in cuts.items():
+        subject = path.split('.', 1)[1]
+        text = '\n\n'.join(parts)
+        if any(p == path and quote not in text for p, quote in protected):
+            return
+        original = document['modules']['allocation'][subject]
+        if any(c.get('excerpt') and c['excerpt'] in original and c['excerpt'] not in text for c in coverage.values()):
+            return
+        try:
+            check_allocation_amounts(subject, text, document['allocation_terms'][subject])
+        except Conflict:
+            return
+    document['presentation'] = {**presentation, 'shorten': {**others, **cuts}}
+    if headline:
+        document['portfolio_conclusion'] = {**document['portfolio_conclusion'], 'text': headline}
+    if summary:
+        document['change_summary'] = summary
+    return True
+
+
 def writing_inputs(market, portfolio, records, position_line, previous_position=None, *, hedge=None):
     """Project public analysis once and expose only choices adopted by the matching portfolio."""
     public = public_inputs(market)
