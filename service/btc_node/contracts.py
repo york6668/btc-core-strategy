@@ -362,7 +362,9 @@ TRADING_FIELDS = {
                             'description': 'For a newly assessed monthly member, compare the actual dated amount. '
                              'CONTINUE or REPRICE with the same holding risk and amount can apply individual '
                              'monthly_rechecks from trading.personal. Verify applied_public_reviews on that member. '
-                             'Handle any remaining due conditions separately.',
+                             'Handle any remaining due conditions separately. review_basis is only for an exact '
+                             'reuse. A fresh or repriced member already binds its inputs. public_review_basis '
+                             'still belongs to the applicable public change.',
                             'additionalProperties': obj({
              'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',
                                                     'READY', 'ADDITIONAL']},
@@ -397,7 +399,10 @@ TRADING_FIELDS = {
                   'assets': {**STRINGS, 'description': 'Exact affected PUBLIC product codes for an alias or multiple products. Keep the same assets on completion.'},
                   'expected_version': BUSINESS_VERSION, 'outcome': OBJECT},
                  ['scope', 'subject', 'question', 'evidence', 'expected_version']),
-    'report': ({'purpose': TEXT, 'event_ref': TEXT, 'change': OBJECT,
+    'report': ({'purpose': TEXT, 'event_ref': TEXT,
+                'change': {**OBJECT, 'description': 'For UPDATE without a matching obligation, bind event_ref to the '
+                           'adopted decision digest. Give base_report_id, path, before from the actual display, '
+                           'after from that decision and impact. Use allocation.spot for the joint holding judgement.'},
                 'base_report_id': {'type': ['string', 'null'], 'description': 'The structured baseline from trading.feedback, or null on first use.'},
                 'assessed_at': TIME, 'public_copy_id': TEXT,
                 'changes': {'type': 'object', 'description': 'Regular reports edit allocation only. For existing-position '

@@ -2076,7 +2076,9 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
                 record['payload']['policy'].get('review_focus') != trading_decisions.SHORT_REVIEW):
             raise Conflict('use the independent holdings-based hedge assessment')
         if state['status'] not in {'CURRENT', 'UNRESOLVED'}:
-            raise Conflict('reassess this decision against its actual evidence before reporting it')
+            from .business_versions import display
+            edition = display(db, record['kind'], record['object_id'], record['version'])
+            raise Conflict(f'reassess {subject} {edition} ({state["status"]}) against its actual evidence before reporting it')
         subjects[subject] = ref
         records[subject] = record
     if reference(market) not in refs:
@@ -2742,8 +2744,9 @@ def feedback(db, run, release, action, params):
                 if subject == trading_policy.POSITION_SUBJECT:
                     direct_notice['scope'] = 'DIRECTION'
             if not obligations and direct_notice is None and not daily_update:
-                raise Conflict('no material feedback is due; an ordinary update needs the changed judgement '
-                               'or the original verified plan execution obligation')
+                raise Conflict('no material feedback is due. For an actual change use event_ref of the adopted '
+                               'decision digest and change {base_report_id,path,before,after,impact}, '
+                               'or cite the original verified plan execution obligation')
             if direct_notice:
                 notice_id = delivery._obligation_id({**direct_notice, 'kind': purpose, 'destination': target})
                 changed_notices.append({**direct_notice, 'obligation_id': notice_id})
