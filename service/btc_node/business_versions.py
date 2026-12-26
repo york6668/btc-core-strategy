@@ -146,6 +146,18 @@ def present(db, method, params, result):
     # Certificate-shaped dictionaries are used verbatim by consumers. Return a separate lookup.
     changes = {}
     owners = set(_references(result, changes))
+    prior_indices = defaultdict(list)
+    if (method == 'object.get' and result.get('kind') in ('DECISION', 'PLAN')
+            and isinstance(result.get('payload'), dict)
+            and isinstance(result['payload'].get('open_prior_conditions'), list)):
+        from .trading_decisions import legacy_review_owners
+        recovered, missing = legacy_review_owners(db, result)
+        for index, owner in recovered.items():
+            number = result['payload']['open_prior_conditions'][index]['review_version']
+            prior_indices['REVIEW', owner, number].append(index)
+        owners.update(prior_indices)
+        if missing:
+            result = {**result, 'prior_review_gaps': missing}
     if method == 'trading.personal_ready':
         from .binance_ledger import OWNER
         spot = (result.get('main_account_refresh') or {}).get('spot_ref')
@@ -172,7 +184,8 @@ def present(db, method, params, result):
     if method == 'facts.project':
         result = {**result, 'objects': [{**r, 'business_version': names[key(r['kind'], r['object_id']), r['version']]}
                                         for r in result['objects']]}
-    versions = [{'kind': k, 'object_id': n, 'version': v, 'business_version': names[key(k, n), v]}
+    versions = [{'kind': k, 'object_id': n, 'version': v, 'business_version': names[key(k, n), v],
+                 **({'open_prior_indices': prior_indices[k, n, v]} if (k, n, v) in prior_indices else {})}
                 for k, n, v in ids if (key(k, n), v) in names]
     return {**result, 'version_labels': versions} if versions else result
 

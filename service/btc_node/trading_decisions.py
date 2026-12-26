@@ -2716,7 +2716,7 @@ def _condition_lineage(objects, record, condition, versions):
     return lineage
 
 
-def _condition_history(objects, record, condition, *, at, versions):
+def _condition_review_sources(objects, record, condition, versions):
     condition_id = condition['id']
     source = record['payload'].get('condition_sources', {}).get(condition_id)
     if source:
@@ -2724,18 +2724,20 @@ def _condition_history(objects, record, condition, *, at, versions):
         if (origin['kind'] != record['kind'] or origin['object_id'] != record['object_id']
                 or origin['version'] >= record['version']):
             raise Conflict('a carried condition must refer to the original scope')
-        reviews = [objects.get('REVIEW', _review_id(origin, condition_id), as_of=at)]
-        archived = source.get('prior_review')
-        if archived:
-            prior = objects.get('REVIEW', archived['object_id'], version=archived['version'])
-            if not prior or binding(prior) != archived:
-                raise Conflict('the recovered review does not match its exact recorded result')
-            if prior['known_ms'] <= millis(at):
-                reviews.append(prior)
-    else:
-        lineage = _condition_lineage(objects, record, condition, versions)
-        origin = lineage[-1]
-        reviews = [objects.get('REVIEW', _review_id(item, condition_id), as_of=at) for item in lineage]
+        return origin, [_review_id(origin, condition_id)], source.get('prior_review')
+    lineage = _condition_lineage(objects, record, condition, versions)
+    return lineage[-1], [_review_id(item, condition_id) for item in lineage], None
+
+
+def _condition_history(objects, record, condition, *, at, versions):
+    origin, names, archived = _condition_review_sources(objects, record, condition, versions)
+    reviews = [objects.get('REVIEW', name, as_of=at) for name in names]
+    if archived:
+        prior = objects.get('REVIEW', archived['object_id'], version=archived['version'])
+        if not prior or binding(prior) != archived:
+            raise Conflict('the recovered review does not match its exact recorded result')
+        if prior['known_ms'] <= millis(at):
+            reviews.append(prior)
     latest = max((review for review in reviews if review),
                  key=lambda r: (r['known_ms'], r['recorded_ms']), default=None)
     return origin, latest
@@ -2751,6 +2753,54 @@ def _linked_condition(objects, ref, *, owner, max_version, versions):
     if condition is None:
         raise ValueError('the prior condition does not exist in its referenced decision')
     return record, condition
+
+
+def legacy_review_owners(database, record):
+    """Recover old review counters only from the exact original condition at adoption."""
+    from .entities import key
+    refs = record['payload'].get('open_prior_conditions', ())
+    objects, versions, candidates, matched = Entities(database), {}, {}, {}
+    pending = {i for i, ref in enumerate(refs) if isinstance(ref, dict)
+               and type(ref.get('review_version')) is int and ref['review_version'] > 0
+               and 'review_at_adoption' not in ref}
+    for index in sorted(pending):
+        ref = refs[index]
+        target = ref.get('target')
+        if (not isinstance(target, dict) or type(target.get('version')) is not int
+                or not 0 < target['version'] < record['version']
+                or target.get('kind') != record['kind'] or target.get('object_id') != record['object_id']
+                or not isinstance(ref.get('condition_id'), str)):
+            continue
+        try:
+            prior, condition = _linked_condition(objects, ref, owner=record, max_version=record['version'] - 1,
+                                                 versions=versions)
+            origin, names, archived = _condition_review_sources(objects, prior, condition, versions)
+            if any(r['known_ms'] > record['known_ms'] or r['recorded_ms'] > record['recorded_ms']
+                   for r in (prior, origin)):
+                continue
+            if len(names) == 1 and not archived:
+                candidates.setdefault(key('REVIEW', names[0]), []).append((index, names[0]))
+                continue
+            # Earlier formats can have concurrent lineages or an archived alternative.
+            at = datetime.fromtimestamp(record['known_ms'] / 1000, ZoneInfo('UTC'))
+            _, review = _condition_history(objects, prior, condition, at=at, versions=versions)
+            if (review and review['version'] == ref['review_version']
+                    and review['recorded_ms'] <= record['recorded_ms']):
+                matched[index] = review['object_id']
+        except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+            continue
+    # REVIEW versions advance in knowledge order. Avoid loading the full review bodies.
+    keys = sorted(candidates)
+    for offset in range(0, len(keys), 500):
+        group = keys[offset:offset + 500]
+        rows = database.rows('SELECT entity_key,MAX(version) AS version FROM entity_versions WHERE entity_key IN ('
+                             + ','.join(['%s'] * len(group)) + ') AND known_ms<=%s AND recorded_ms<=%s GROUP BY entity_key',
+                             (*group, record['known_ms'], record['recorded_ms']))
+        for row in rows:
+            for index, name in candidates[row['entity_key']]:
+                if refs[index]['review_version'] == row['version']:
+                    matched[index] = name
+    return matched, sorted(pending - matched.keys())
 
 
 def _condition_transitions(objects, previous, result, prior, *, at, monthly_risks=None, proposal=None):
@@ -2828,8 +2878,10 @@ def _condition_transitions(objects, previous, result, prior, *, at, monthly_risk
             if follow and (follow['object_id'], follow['version'], follow['digest']) in continuing:
                 continue
             if check['pending'] and key not in handled and key not in retired:
+                review = check.get('review_ref')
                 open_refs.append({'target': check['target'], 'condition_id': check['id'],
-                                  'review_version': (check['review_ref'] or {}).get('version', 0)})
+                                  'review_version': review['version'] if review else 0,
+                                  **({'review_at_adoption': review} if review else {})})
         if open_refs:
             derived['open_prior_conditions'] = open_refs
     return derived

@@ -45,7 +45,7 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
 ## 使用统一入口
 
-引用业务变更时使用对象名和 `business_version`，嵌套引用从 `version_labels` 按 kind、object_id 和原 version 精确匹配。例如“保护 v20261223-19”。复评项的上次改判和最近核对可能相隔多日。引用改判时，用同一 review_ref 的对象和 review.revision_review_version 查日期号，核对原件及知悉时间。每个对象按日本自然日首次写入该版的时间计数。跨日投递仍引原号，更正另引新号和被更正原件。正文仅在影响辨认时列出。旧号可查，缺原时间就明示缺口。保留原始绑定中的 version、digest、目标和原操作身份，勿把展示字段并进证据。政策指纹、运行提交、价格游标和次数各按原义使用。
+引用业务变更时使用对象名和 `business_version`，嵌套引用从 `version_labels` 按 kind、object_id 和原 version 精确匹配。例如“保护 v20261223-19”。复评项的上次改判和最近核对可能相隔多日。引用改判时，用同一 review_ref 的对象和 review.revision_review_version 查日期号，核对原件及知悉时间。对已移出但仍待核的条件，用 open_prior_conditions 内的 review_at_adoption 定位采纳当时的复评。旧对象详情用 version_labels 的 open_prior_indices（从 0 起）对照原数组，prior_review_gaps 仅表示无法准确定位的项。零表示当时没有复评，不按后来的结果补号。每个对象按日本自然日首次写入该版的时间计数。跨日投递仍引原号，更正另引新号和被更正原件。正文仅在影响辨认时列出。旧号可查，缺原时间就明示缺口。保留原始绑定中的 version、digest、目标和原操作身份，勿把展示字段并进证据。政策指纹、运行提交、价格游标和次数各按原义使用。
 
 在同轮读取个人对象时，若 `object.get`、`object.history`、`object.list` 或 `conditions.due` 需要 `market_binding`，从本轮冻结市场只取 `{object_id,version,digest}`。version 可用该市场的日期号或原号。kind 留给对象请求和原引用，勿将整个 `personal.market` 或附带的日期号表传入 market_binding。
 
