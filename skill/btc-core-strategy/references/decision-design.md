@@ -293,6 +293,8 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 
 汇总看 opportunity_counts。定投按同组、日历、计划日、币种、预算和检查点归并，补仓按组内已登记的机会、批次或同一组原始条件归并，保护按同一标的、期限类型和终点归并。grouped=true 时 limit 限制展示组数，每组 revisions 保留区间内各版原件引用、实收时刻、动作与期限。不能识别的单列 unidentified，不能相加当作独立机会。比较效果按原时点逐版核验，不挑结果最好的一版。逐项取样和登记仍用默认明细。
 
+补仓和保护的汇总不受 limit 影响。reliability 每行的 observations、due 按实收决定版本计。行内 opportunities 的 identified、due 按该方法、组别和阶段或仓位状态内的原机会去重，unidentified_versions 为无法确认原机会的版数。同一机会可经历等待、首批和追加，保护也可能变更仓位状态，各行去重数不能相加。按实收顺序，跨行只归给首个有效到期版本一次，计入 first_due。再按同组或同保护标的排除重叠窗口，计入 nonoverlapping_due。即使首个到期版本缺成本也不改选后来的版本。opportunity_counts 下的 due、nonoverlapping_due、complete 给出全体去重到期、排除重叠和可比数。只有 complete 可用于本口径扣费比较，真实成交另核。
+
 按原决定、主账户费率及原发送和回读盘口重核保护。quote_review 保留核价结论，taker_reversal_at 标明 DISPATCH 或 READBACK。原时钟未核实的继续列 UNVERIFIED。reliability 中 quote_review_counts 只统计已到期且去重、不重叠的窗口。proxy_metrics 保留所有符合取样条件的代理对照，in_range_proxy_metrics 单列其中核价仍在范围内的子集。before_slippage_per_btc 按每 BTC 两边吃单费和已核资金费比较新开与不开。缺真实滑点仍为测算，不能计入已核净收益。
 
 - MONTHLY、TOPUP、SPOT 用 price_paths，按原资产列 {unit,entry,exit,distribution?,distribution_basis?}。entry 与 exit 各用 {source,quote,price}，引用本次 evidence 的原行情及标时，核实同一资产、权利、复权、汇率和成交方向。若分配另计要注明依据，避免重复。服务据此复算收益。MONTHLY 起点不早于政策日，另给 cash_pct 与各比较档的 costs、cost_basis，或有依据的 net_returns=true。原 checkpoint 缺失不事后补造。

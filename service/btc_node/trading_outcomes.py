@@ -930,6 +930,7 @@ def _indicator_metrics(summary, item, view):
 def _coverage(items, identities, results, known):
     """First eligible edition by receipt order. Never replace an unmeasured window with a winner."""
     totals, occupied, opportunities = {}, {}, set()
+    seen_by_group, due_by_group = defaultdict(set), defaultdict(set)
     for item in items:
         kind = item['kind']
         if kind not in ('HEDGE', 'TOPUP'):
@@ -942,9 +943,20 @@ def _coverage(items, identities, results, known):
         summary = totals.setdefault(group, {'kind': kind, 'subject': name, 'stage': stage,
                                            'method_version': item['method_version'], 'unit': unit,
                                            'observations': 0, 'due': 0, 'complete': 0,
+                                           'opportunities': {'unidentified_versions': 0, 'first_due': 0,
+                                                             'nonoverlapping_due': 0},
                                            'excluded': Counter(), 'metrics': defaultdict(list),
                                            'proxy_metrics': defaultdict(list), 'separate_reviews': Counter()})
         summary['observations'] += 1
+        # A condition can progress from waiting to a first purchase and an addition,
+        # or a hedge window can span different position states. Show each stage's
+        # denominators without promoting the same original window to another trial.
+        identity = identities[key][0]
+        fingerprint = (kind, encode(identity)) if identity else None
+        if fingerprint:
+            seen_by_group[group].add(fingerprint)
+        else:
+            summary['opportunities']['unidentified_versions'] += 1
         if kind == 'HEDGE':
             summary.setdefault('quote_review_counts', Counter())
             summary.setdefault('in_range_proxy_metrics', defaultdict(list))
@@ -958,20 +970,21 @@ def _coverage(items, identities, results, known):
             excluded[status] += 1
             continue
         summary['due'] += 1
-        identity = identities[key][0]
-        if not identity:
+        if not fingerprint:
             excluded['NO_ORIGINAL_OPPORTUNITY'] += 1
             continue
-        fingerprint = (kind, encode(identity))
+        due_by_group[group].add(fingerprint)
         if fingerprint in opportunities:
             excluded['SAME_OPPORTUNITY'] += 1
             continue
         opportunities.add(fingerprint)
+        summary['opportunities']['first_due'] += 1
         series = kind, name
         if occupied.get(series, 0) > item['eligible_ms']:
             excluded['OVERLAPPING_HORIZON'] += 1
             continue
         occupied[series] = item['due_ms']
+        summary['opportunities']['nonoverlapping_due'] += 1
         view = results.get(key) or {}
         if kind == 'HEDGE':
             summary['quote_review_counts'][item['quote_review']['status']] += 1
@@ -1020,7 +1033,8 @@ def _coverage(items, identities, results, known):
                     metrics[asset + '/' + pair['unit'] + '/' + field].append(Decimal(pair[field]))
         for path, value in view.get('observed_drawdown_pct', {}).items():
             metrics['observed_drawdown_pct/' + path].append(Decimal(value))
-    for summary in totals.values():
+    for group, summary in totals.items():
+        summary['opportunities'].update(identified=len(seen_by_group[group]), due=len(due_by_group[group]))
         summary['excluded'] = dict(summary['excluded'])
         summary['separate_reviews'] = dict(summary['separate_reviews'])
         if 'quote_review_counts' in summary:
@@ -1168,6 +1182,13 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                 'MEASURED': 3, 'NOT_DUE': 4}
     items.sort(key=lambda item: (priority.get(item['status'], 4), -(item['due_ms'] or 0)))
     summary, groups = _group_revisions(items, identities, limit if grouped else 0)
+    for category in ('TOPUP', 'HEDGE'):
+        if category in summary:
+            by_stage = [row for row in coverage if row['kind'] == category]
+            summary[category].update(
+                due=sum(r['opportunities']['first_due'] for r in by_stage),
+                nonoverlapping_due=sum(r['opportunities']['nonoverlapping_due'] for r in by_stage),
+                complete=sum(r['complete'] for r in by_stage))
     base = {'as_of': at, 'from_at': from_at, 'to_at': to_at or at, 'confirmed_reports': len(receipts),
             'excluded': dict(excluded), 'opportunity_counts': summary, 'hypothetical': True, 'reliability': coverage}
     if timing:
