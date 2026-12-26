@@ -50,7 +50,7 @@ def resolve(db, kind, object_id, value):
     return row['version']
 
 
-def labels(db, revisions):
+def labels(db, revisions, *, expected_known=None):
     """Rank the actual writes, including revisions omitted by pagination and previous inactive editions."""
     wanted = {(key(kind, name), version) for kind, name, version in revisions}
     result = {}
@@ -58,10 +58,15 @@ def labels(db, revisions):
     pairs = sorted(wanted)
     for offset in range(0, len(pairs), 500):
         batch = pairs[offset:offset + 500]
-        query = 'SELECT entity_key,version,recorded_ms FROM entity_versions WHERE (entity_key,version) IN ('
+        query = 'SELECT entity_key,version,recorded_ms,known_ms FROM entity_versions WHERE (entity_key,version) IN ('
         for row in db.rows(query + ','.join(['(%s,%s)'] * len(batch)) + ')',
                            tuple(v for pair in batch for v in pair)):
             owner, version, ms = row['entity_key'], row['version'], row['recorded_ms']
+            if expected_known and (owner, version) in expected_known and row['known_ms'] != expected_known[owner, version]:
+                # A restored review can carry a change from an older lineage. Do not attach
+                # the coincidentally equal revision of a different object to that change.
+                wanted.discard((owner, version))
+                continue
             if version == 1:
                 result[owner, version] = label(ms, 1)
             else:
@@ -87,19 +92,31 @@ def display(db, kind, name, version):
     return labels(db, [(kind, name, version)]).get((key(kind, name), version), f'v{version}')
 
 
-def _references(value):
+def _references(value, changes=None):
     if isinstance(value, dict):
         name, kind = value.get('object_id'), value.get('kind')
         version = value.get('version', value.get('current_version'))
         if (isinstance(name, str) and 0 < len(name) <= 512 and isinstance(kind, str) and kind in KINDS
                 and type(version) is int and 0 < version < 2 ** 63):
             yield kind, name, version
+        if changes is not None and (kind == 'REVIEW' or 'review_ref' in value):
+            # Both a REVIEW detail and an open condition may refer to the last change
+            # in judgement. Later KEEP observations advance the latest review only.
+            ref, body = ((value, value.get('payload')) if kind == 'REVIEW'
+                         else (value.get('review_ref'), value.get('review')))
+            if isinstance(ref, dict) and isinstance(body, dict) and ref.get('kind') == 'REVIEW':
+                owner = ref.get('object_id')
+                number, known = body.get('revision_review_version'), body.get('revision_reviewed_ms')
+                if (isinstance(owner, str) and 0 < len(owner) <= 512 and type(known) is int
+                        and type(number) is int and type(ref.get('version')) is int
+                        and 0 < number < ref['version'] < 2 ** 63):
+                    changes['REVIEW', owner, number] = known
         for child in value.values():
             if isinstance(child, (dict, list, tuple)):
-                yield from _references(child)
+                yield from _references(child, changes)
     elif isinstance(value, (list, tuple)):
         for child in value:
-            yield from _references(child)
+            yield from _references(child, changes)
 
 
 def present(db, method, params, result):
@@ -127,7 +144,8 @@ def present(db, method, params, result):
     if method != 'object.get' and not method.startswith(('trading.', 'context.', 'facts.')):
         return result
     # Certificate-shaped dictionaries are used verbatim by consumers. Return a separate lookup.
-    owners = set(_references(result))
+    changes = {}
+    owners = set(_references(result, changes))
     if method == 'trading.personal_ready':
         from .binance_ledger import OWNER
         spot = (result.get('main_account_refresh') or {}).get('spot_ref')
@@ -142,8 +160,9 @@ def present(db, method, params, result):
                       for subject, request in requests.items() if request.get('expected_version'))
     if not owners:
         return result
-    ids = sorted(owners)
-    names = labels(db, ids)
+    ids = sorted(owners | changes.keys())
+    expected = {(key(k, n), v): changes[k, n, v] for k, n, v in changes.keys() - owners}
+    names = labels(db, ids, expected_known=expected)
     if (isinstance(result.get('kind'), str) and result['kind'] in KINDS
             and isinstance(result.get('object_id'), str) and 0 < len(result['object_id']) <= 512
             and type(result.get('version')) is int):
