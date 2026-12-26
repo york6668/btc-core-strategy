@@ -39,10 +39,15 @@ def plain(value, field):
     return value
 
 
-def run_record(db, run_ref):
+def _registered_run(db, run_ref):
     key = fingerprint(plain(run_ref, 'original run identity').encode())
     root = Path(db.settings['release_root']).resolve()
-    record = json.loads((root.parent / 'runs' / (key + '.json')).read_bytes())
+    return json.loads((root.parent / 'runs' / (key + '.json')).read_bytes())
+
+
+def run_record(db, run_ref):
+    record = _registered_run(db, run_ref)
+    root = Path(db.settings['release_root']).resolve()
     commit = record.get('commit', '')
     if (record.get('run_id') != run_ref or record.get('status') != 'ACTIVE' or len(commit) != 40
             or any(c not in '0123456789abcdef' for c in commit)):
@@ -205,6 +210,10 @@ def public_context(db, run):
     else:
         current = decisions.current_market(db, MARKET, as_of=as_of)
     review = decisions.decision_state(db, current, at=run['known_at']) if current else None
+    if review:
+        due = _open_market_checks(review)
+        if due:
+            review['unchecked_market_conditions'] = due
     if review and not current['payload']['result'].get('findings'):
         review['investment_findings_to_adopt'] = True
     elif review and not binding:
@@ -333,15 +342,19 @@ def _review_before_market(db, run, current, rows):
     required = {'target', 'condition_id', 'outcome', 'explanation', 'evidence'}
     seen = set()
     accepted = []
+    latest = reference(current)
     for row in rows:
         if (not isinstance(row, dict) or not required <= row.keys()
                 or row.keys() - required - {'impact', 'next_review_at', 'judgement_change'}):
             raise ValueError('supply original public condition reviews without personal actions')
-        target = trading_decisions._bound_record(Entities(db), row['target'])
+        # The current market can be large. Only reuse its already loaded, exact immutable binding.
+        target = (current if row['target'] == latest and type(row['target']['version']) is int else
+                  trading_decisions._bound_record(Entities(db), row['target']))
         if (target['kind'] != 'DECISION' or target['scope'] != 'PUBLIC'
                 or target['object_id'] != current['object_id'] or target['version'] > current['version']):
             raise Conflict('review this market’s earlier public decisions before adopting its replacement')
-        checked = review(db, run, **row)
+        evidence = public_evidence(db, row['evidence'], required=row['outcome'] != 'UNKNOWN')
+        checked = trading_decisions._review_bound(db, target, current, run=run, **{**row, 'evidence': evidence})
         if checked['object_id'] in seen:
             raise ValueError('assess each original condition once per adoption')
         seen.add(checked['object_id'])
@@ -436,7 +449,9 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         if not independent or result is None:
             raise Conflict('submit condition_reviews only with a new independent public result, before freezing')
         reviewed = _review_before_market(db, run, current, condition_reviews)
-        snapshot = material(db, run)
+        # Persist the original review references with the freeze in this same transaction.
+        prior = snapshot.get('independent_condition_reviews', [])
+        snapshot = {**snapshot, 'independent_condition_reviews': prior + [ref for ref in reviewed if ref not in prior]}
     comparisons, extra_refs = ({}, [])
     if independent:
         comparisons, extra_refs = trading_forecasts.adjudicate(db, run, snapshot, forecast_comparisons or {}, refs)
@@ -1466,13 +1481,21 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
     if outcome is not None:
         claims = deep_gate.status(db)['claims']
         claim = claims.get(outcome['claim_id'])
+        retained = (previous['payload'].get('result') or {}) if previous else {}
         if (not claim or claim.get('issue_id') != issue or claim.get('state') != 'COMPLETE'
                 or claim.get('input_digest') != input_digest or claim.get('phase') != phase
                 or claim.get('scope') != claim_scope or not previous
                 or previous['payload']['input_digest'] != input_digest
                 or claim.get('result_ref') != outcome['result_ref']
-                or outcome['origin_run'] != previous['source_ref']):
+                or outcome['origin_run'] != retained.get('origin_run', previous['source_ref'])):
             raise Conflict('original research call has no completed bound result')
+        if outcome.get('author_run') and not retained:
+            author = _registered_run(db, run['ref'])
+            if (outcome['author_run'] != run['ref'] or author.get('run_id') != run['ref']
+                    or author.get('status') != 'ACTIVE' or author.get('commit') != run['method_version']
+                    or outcome.get('native_parent') not in {v['thread_id'] for v in author.get('native_contexts', [])}
+                    or millis(outcome['started_at']) < max(millis(author['started_at']), previous['recorded_ms'])):
+                raise Conflict('confirm the active author and the original pending research before accepting a handoff')
         raw = outcome['body'].encode()
         if ('sha256:' + fingerprint(raw) != outcome['result_ref']
                 or not claim['claimed_at_ms'] <= millis(outcome['started_at']) <= millis(outcome['completed_at'])
@@ -2816,21 +2839,38 @@ def risk_support(db, run, event_ref, valid_until, assessed_at=None):
     return {'event_ref': event_ref, 'valid_until': valid_until}
 
 
-def _unchecked_due_condition(state):
+def _unchecked_due(state):
     for condition in state['conditions']:
         for check in (condition, condition.get('prior_check')):
             if check and check['due']:
                 checked = check['review_known_ms']
                 if checked is None or checked < millis(check['next_review_at']):
-                    return check['id']
-    return None
+                    yield check
+
+
+def _open_market_checks(state):
+    """Multiple successors can still point at the exact same unresolved original review."""
+    pending = {}
+    for check in _unchecked_due(state):
+        source = check['origin']
+        key = (source['kind'], source['object_id'], source['version'], source['digest'], check['id'])
+        # Use the latest exact target of a continued test. Never join different original checks by name.
+        if key not in pending or pending[key]['target']['version'] < check['target']['version']:
+            pending[key] = {'target': check['target'], 'condition_id': check['id'],
+                            'next_review_at': check['next_review_at']}
+    return list(pending.values())
+
+
+def _unchecked_due_condition(state):
+    return next((check['id'] for check in _unchecked_due(state)), None)
 
 
 def _require_current_feedback_review(db, run, release, market):
     from . import trading_decisions as decisions
-    due = _unchecked_due_condition(decisions.decision_state(db, market, at=run['known_at']))
+    due = _open_market_checks(decisions.decision_state(db, market, at=run['known_at']))
     if due:
-        raise Conflict('check the due market condition before choosing silence: ' + due)
+        raise Conflict('check the due market condition before choosing silence: ' + due[0]['condition_id']
+                       + f'. {len(due)} distinct checks in trading.public.review.unchecked_market_conditions')
     scope, scope_status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
     hedge = hedge_context(db, run, scope, scope_status, market)
     if hedge.get('policy'):

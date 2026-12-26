@@ -314,7 +314,8 @@ TRADING_FIELDS = {
                     'it here and explain why the judgement holds.'},
                 'result': MARKET_RESULT, 'expected_version': BUSINESS_VERSION,
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
-                'condition_reviews': {**OBJECTS, 'description': 'Submit public trading.review entries with a new result. '
+                'condition_reviews': {**OBJECTS, 'description': 'See review.unchecked_market_conditions for distinct due '
+                    'targets. Submit individually evidenced public trading.review entries with a new result. '
                     'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '
                     'or next_review_at. Reviews are applied before adoption and share its transaction.'},
                 'forecast_comparisons': {'type': 'object', 'description': 'Per market slug give conclusion, reason, '

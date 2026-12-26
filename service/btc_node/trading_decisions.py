@@ -3061,9 +3061,17 @@ def review_target(objects, target, outcome, comparison):
 
 def record_review(database, *, target, condition_id, outcome, explanation, evidence, run,
                   impact='KEEP', next_review_at=None, benchmark_comparison=None, judgement_change=None, also_due=None):
+    selected = review_target(Entities(database), target, outcome, benchmark_comparison)
+    return _review_bound(database, selected, None, target=target, condition_id=condition_id, outcome=outcome,
+                         explanation=explanation, evidence=evidence, run=run, impact=impact, next_review_at=next_review_at,
+                         benchmark_comparison=benchmark_comparison, judgement_change=judgement_change, also_due=also_due)
+
+
+def _review_bound(database, selected, current, /, *, target, condition_id, outcome, explanation, evidence, run,
+                  impact='KEEP', next_review_at=None, benchmark_comparison=None, judgement_change=None, also_due=None):
+    """Apply the same evidence and revision rules to a single check and each public check bundled with adoption."""
     from . import trading_outcomes, trading_portfolio
     objects = Entities(database)
-    selected = review_target(objects, target, outcome, benchmark_comparison)
     if selected['object_id'] == trading_portfolio.OBJECT_ID:
         # A measurement is separate from the member's next economic review. Never borrow its deadline.
         condition = trading_outcomes.spot_condition(objects, selected, condition_id)
@@ -3105,7 +3113,8 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
         change = _review_change(database, selected, judgement_change, run['known_at'])
     known = _time(run.get('known_at'), 'review knowledge cutoff')
     original, last = _condition_history(objects, selected, condition, at=run['known_at'], versions={})
-    current = objects.get(selected['kind'], selected['object_id'], as_of=run['known_at'])
+    if current is None or current['known_ms'] > known:
+        current = objects.get(selected['kind'], selected['object_id'], as_of=run['known_at'])
     if current and current['version'] > selected['version']:
         for item in current['payload']['result']['conditions']:
             if _condition_basis(item) == _condition_basis(condition):

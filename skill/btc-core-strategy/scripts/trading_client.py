@@ -126,19 +126,24 @@ def event_request(release, method, params, operation, call, run_key):
     return call(method, {**params, 'receipt': source}, operation)
 
 
-def read_native_result(config, root, outcome):
-    """Bind the completed answer to an actual child of the originating native run."""
+def read_native_result(config, root, outcome, *, receiving_run=None):
+    """A retained request can be researched by its original run or the active run receiving the result."""
     import run_usage
     from v4.research import _completed_turn
 
     origin_id = outcome['origin_run']
     key = hashlib.sha256(origin_id.encode()).hexdigest()
     origin = json.loads((root / 'runs' / (key + '.json')).read_bytes())
-    allowed = {row['thread_id'] for row in origin.get('native_contexts', [])}
+    original = {row['thread_id'] for row in origin.get('native_contexts', [])}
+    # Only request() supplies an admitted run. An outcome cannot nominate a third execution tree.
+    receiving = set()
+    if receiving_run and receiving_run['status'] == 'ACTIVE' and receiving_run['run_id'] != origin_id:
+        receiving = {row['thread_id'] for row in receiving_run.get('native_contexts', [])}
+    allowed = original | receiving
     agent = outcome['agent_id']
     database = run_usage.usage_database(configured=config.get('codex_state_db'))
     threads, parents = run_usage.native_threads(database)
-    if origin.get('run_id') != origin_id or not allowed or agent not in threads or agent in allowed:
+    if origin.get('run_id') != origin_id or not original or agent not in threads or agent in allowed:
         raise ValueError('a completed independent native research identity is required')
     seen, parent = {agent}, parents.get(agent)
     while parent and parent not in allowed and parent not in seen:
@@ -150,7 +155,12 @@ def read_native_result(config, root, outcome):
     body = result['last_agent_message']
     if 'sha256:' + hashlib.sha256(body.encode()).hexdigest() != outcome['result_ref']:
         raise ValueError('the admitted result must reference the actual completed output')
-    return {**outcome, 'body': body, 'native_parent': parent,
+    bound = {k: v for k, v in outcome.items() if k != 'author_run'}
+    if parent not in original:
+        if result['started_at'] < datetime.fromisoformat(receiving_run['started_at']).timestamp():
+            raise ValueError('the research predates the receiving native run')
+        bound['author_run'] = receiving_run['run_id']
+    return {**bound, 'body': body, 'native_parent': parent,
             **{key: datetime.fromtimestamp(result[key], timezone.utc).isoformat()
                for key in ('started_at', 'completed_at')}}
 
@@ -301,5 +311,5 @@ def request(config, run_id, arguments, stdin):
     if method == 'trading.begin_delivery':
         params = {**params, 'expected_destination': config['report_destination']}
     if method == 'trading.research' and params.get('outcome') is not None:
-        params = {**params, 'outcome': read_native_result(config, root, params['outcome'])}
+        params = {**params, 'outcome': read_native_result(config, root, params['outcome'], receiving_run=run)}
     return call(method, params, value.get('operation_id'))
