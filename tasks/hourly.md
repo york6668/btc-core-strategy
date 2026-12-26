@@ -93,7 +93,7 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
    先看 `trading.public.review.valuation_questions`，分别处理 holding_values_to_assess 和 holding_risk_values_to_assess。`unresearched_assets` 对应已有复评条件和公开输入、未定价且没有匹配研究的产品。先在公开阶段读原件，逐产品复核 holding_case.observation 与 transmission，争取推导独立单位价值或有据界限。仅更新报价、改写缺口或复用原件清单，均未解决单位价值。无法限定价值且影响判断时，冻结前按第 2 项向原生研究子任务交付对应问题和公开证据。主轮保留原题并回收真实结果，把问题、最强反例、证据和实际结论接回本次适用判断。已完成结论仍适用就复用。冻结后才取得的结果留给下一次适用评估。严禁仅因缺新财报、单项指标或某段完整历史而逐轮复制缺口。
 
-   按[从证据推到每单位价值](../skill/btc-core-strategy/references/decision-design.md#从证据推到每单位价值)处理。BTC 用链上成本、历史 MVRV 与真实吸收核需求。BNB 用当期持币用途、原币付费、可售供给和平台变化，先尝试同期限供需估算或 `relative_terms`，对照 holding_inputs.BNB.relative_history、staking、现货承接与杠杆。按链费推算的销毁只算同一条证据。逐项说明可比期选择、替代解释和改判界限。股票代币核每份权益、汇率、原股与代币报价时差、历史分配和持有期。MINIMAXB 和 ZHIPUB 分别测算付费与推理成本、部署结构与回款，以及资本消耗和摊薄。公开经营证据足够就作情景估值，财报可用来交叉核对。
+   按[从证据推到每单位价值](../skill/btc-core-strategy/references/decision-design.md#从证据推到每单位价值)处理。BTC 用链上成本、历史 MVRV 与真实吸收核需求。BNB 用当期持币用途、原币付费、可售供给和平台变化，先尝试同期限供需估算或 `relative_terms`，对照 holding_inputs.BNB.relative_history、staking、现货承接与杠杆。按链费推算的销毁只算同一条证据。用 direction_checks 对照更换筛选条件后样本数和期末比价的变化，逐项说明可比期选择、替代解释和改判界限。股票代币核每份权益、汇率、原股与代币报价时差、历史分配和持有期。MINIMAXB 和 ZHIPUB 分别测算付费与推理成本、部署结构与回款，以及资本消耗和摊薄。公开经营证据足够就作情景估值，财报可用来交叉核对。
 
    在 valuations 里用 holding_estimate 冻结同一期间的基准、压力及风险持续时的每单位价值。检查跌价与价值变化的差额。支持独立中枢才给 base 和 base_basis，仅有区间用 ranges，避免机械取中点。研究理想价用 ideal_price、ideal_basis 和 valid_until，旧 discount_ceiling 仍受约束。只能独立限定局部上下界时保留 holding_value_gap 和 holding_bounds。仍不可判断时写清产品、哪个变量的多大变化会改变结论、为何现有资料不足、下个可查事实。用原条件跟踪，在原持有期末对照实际价格、分配和费用复评。
 
@@ -154,7 +154,7 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY，按固定方法“整组低点补仓的投资判断”处理。用 `trading.personal {topup_comparison:{}}` 取余款、原批次、spot_fees 与 resolved_tests。同交易对且费用条件仍适用时按各腿 MAIN 费率测算。以预览返回的 fee_basis、charges 和 execution_gaps 判定各腿费用覆盖。按净得数量计敞口，另核换币和未覆盖的税费。按各组本轮实际报价预览并以同口径采纳。先比较跌价但价值仍稳、同价出现新证据和价值同步下修。用 sizes、paths 或说明 path_gap，分别看首批、整笔、等价格、等证据与未等到修复。独立价值给有依据的区间或明确缺口。看 attribution、capacity、execution_gaps、risk_value_gaps 和共跌后下一批余力。估值、库存或成交依据缺失可能改判，填 UNRESOLVED，写明缺口和条件。经济上支持左侧参与、只有成交或风险敞口等条件待核时，用已试算的 recovery.conditional_pct、recovery.basis 和组内 size_reason 说明首批金额及核实条件，不把缺盘口写成看空。可主动等待时才填 WAIT。受损暂停并重评存量。按金额而非次数核对两期预留与已有占用。
 
-   缺值时读 attribution.missing_exit_break_even，分别核风险持续和压力下原配比整组打平所需的退出净额。单项可按净得数量换算，缺多项只列合计。打平值不回填估值。区间跨过成本且缺乏独立中枢时按 UNRESOLVED 说明待核因素，若另有决定性排除依据，给 exclusion_basis 与 recovery.gap_effect。用 recovery.comparison.net_advantage_by_case 看首选相对备选的扣费金额差。追加复算上批净得数量的当前成本，核总压力和下一批余力。估值或期限改变时给新 increment_basis 和 revaluation，不能把期限变动写成价格优势。
+   缺值时读 attribution.missing_exit_break_even，分别核风险持续和压力下原配比整组打平所需的退出净额。单项可按净得数量换算，缺多项只列合计。两项组合有 relative_exit 时，在同情景下将 required_ratio 与公开研究的同期限比价对照，另查有依据的等待收益。核对哪些历史条件仍适用。打平值和样本极值不回填估值。区间跨过成本且缺乏独立中枢时按 UNRESOLVED 说明待核因素，若另有决定性排除依据，给 exclusion_basis 与 recovery.gap_effect。用 recovery.comparison.net_advantage_by_case 看首选相对备选的扣费金额差。追加复算上批净得数量的当前成本，核总压力和下一批余力。估值或期限改变时给新 increment_basis 和 revaluation，不能把期限变动写成价格优势。
 
    仍缺持有风险终值时，查 research_only.break_even.risk_gap 及 no_later_fill.incremental_risk_gap。区分首档是否值得与多投一档是否值得。按已有敞口、共同压力和下一笔余力选择实际候选金额，说明哪些价格或价值变化会改变选择。上期试算百分比不自动沿用。反推门槛不充当估值，条件金额不预占资金。
 

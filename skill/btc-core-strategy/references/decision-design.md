@@ -87,7 +87,11 @@ BNB 逐期核 BNB 原币实付、交易数和笔均实付，区分调费、应�
 
 按供需推导单位价值，或在同一检查点按相对价值复算。用 `holding_inputs.BNB.relative_history` 的完整 90 天样本时，按当时可知的持币用途、流通、平台事件、BTC 环境和杠杆筛选。先对照 current 和各窗口起点前 30 日 BTC 及比价变化，费用比较取起点前 30 日和再前 30 日的完整美元费。历史费用由本轮原件重建，核当时可知性和后续修订，不能充当当时已披露的独立原币证据。再看期末比价，说明剔除旧机制的依据。替换参照期、剔除单个事件、复核供需，说明结论对样本的敏感度。其他期限另取对应样本。历史均价和当前比价均不能直接充当合理比价。缺少完整原币序列可用其他独立证据约束。参考 [Coinbase 的资金轮动分析](https://www.coinbase.com/institutional/research-insights/research/weekly-market-commentary/weekly-2025-07-25)，对照 BNBUSDT 与 BNBBTC 的主动成交差、合约持仓量、资金费率和深度，区分杠杆出清、杠杆追涨与现货需求。时机变化单独影响风险和可成交成本。
 
+`direction_checks` 列出与当前起点同向的完整窗口。依次对照 BTC、再加比价、改加美元费、三者同向。每组沿 starts 查原窗口。组间会重叠，缺少某项观察时不把它当作零。需另外核持币用途、可售供给、制度和杠杆变化。样本频数不能直接当作概率，历史最高值不能自动当作未来上界。
+
 `holding_estimate.relative_terms` 提供 anchor、unit、source、quote、basis 及 base、adverse、适用的 risk_value 和 delayed 比价。anchor 是同一份 valuations 中独立估值的键。以 BNB 为例，unit 用 `BTC/BNB`，代表每枚 BNB 值多少 BTC。基准、压力和风险持续分别用对应的 BTC 单位价值乘对应比价。币种、持有期或检查点要一致。给原文引据，说明比价方向和幅度、最强反例及风险传导。若 BTC 的风险被抵消，给 offset_basis 和风险时比价，若有剩余损失则用 OPEN_RISK 和 risk_basis。由服务计算终值，避免重复计入共同冲击。
+
+到个人阶段，若两项组合只有一项缺值，可用 `missing_exit_break_even` 中各情景的 `relative_exit` 反推打平比价。用已估成分同情景的每单位毛价作分母，以现有汇率和已核费率把缺项的整笔所需净额还原为毛额，再除以净得数量与分母。required_ratio 对照留存本金，required_ratio_vs_wait 另含已核的边际等待收益。在相同期限定价时，observations_at_or_above 按本组 relative_history.direction_checks 顺序列出达到本金打平比价的窗口数。另查实际获得报价的条件、可用数量和共同压力。该试算不改变公开估值和正式预留。
 
 ### 原股与代币
 

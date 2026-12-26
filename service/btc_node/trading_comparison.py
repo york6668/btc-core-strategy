@@ -334,6 +334,39 @@ def principal(case):
             for a, leg in case['leg_values'].items()}
 
 
+def _relative_exit(case, proceeds, row):
+    """Express a two-asset break-even in the public ratio's units, at the same terminal date."""
+    from .trading_recovery import exit_cost
+    if len(proceeds) != 1 or not row.get('asset') or not case.get('horizon'):
+        return
+    anchor, asset = next(iter(proceeds)), row['asset']
+    units = case['leg_values'][anchor].get('net_quantity')
+    if not units or Decimal(units) <= 0 or proceeds[anchor] <= 0:
+        return
+    terms = case['exit_terms']
+    rate = Decimal(terms[asset]['rate_pct']) / 100
+    if not 0 <= rate < 1 or Decimal(row['net_quantity']) <= 0:
+        return
+    # Both sides are gross prices in the same settlement currency. The anchor's
+    # fee has already reduced known_net_exit. Invert only the missing leg's fee.
+    price = proceeds[anchor] / Decimal(units)
+    quantity = Decimal(row['net_quantity'])
+    pair = {'unit': anchor + '/' + asset, 'anchor_price': dec._amount_text(price),
+            'assumption': 'SAME_VERIFIED_RATE_AND_FX'}
+    for source, key in (('required_net_exit', 'required_ratio'), ('required_net_vs_wait', 'required_ratio_vs_wait')):
+        if source not in row or (net := Decimal(row[source])) <= 0:
+            continue
+        # Applying the tariff to the unrounded proportional solution also
+        # handles a minimum charge or a commission rounded up in quote units.
+        fee = exit_cost(terms, {asset: net / (1 - rate)})
+        gross = net + fee
+        if terms[asset]['currency'] == 'USD' and exit_cost(terms, {asset: gross}) != fee:
+            continue  # No stable cent on the rounding boundary.
+        pair[key] = dec._amount_text(gross / quantity / price)
+    if 'required_ratio' in pair or 'required_ratio_vs_wait' in pair:
+        row['relative_exit'] = pair
+
+
 def _missing_exit(case, missing, capital, gross, funds, currency):
     """Solve for the unknown NET proceeds. Idle lots cancel against retaining the same budget."""
     from .trading_accounts import marginal_cash_yield
@@ -369,6 +402,7 @@ def _missing_exit(case, missing, capital, gross, funds, currency):
                        required_net_vs_wait=dec._amount_text(required + interest))
             if qty:
                 row['required_net_per_unit_vs_wait'] = dec._amount_text((required + interest) / qty)
+        _relative_exit(case, proceeds, row)
         result[name] = row
     return result
 

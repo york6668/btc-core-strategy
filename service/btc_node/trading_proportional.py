@@ -776,6 +776,34 @@ def research_choice(row, cases):
             'tradeoff': decisions._text(raw.get('tradeoff'), 'cost, concentration and case for retaining or reviewing the rule')}
 
 
+def _compare_relative_history(db, result, cases, market, run_ref):
+    """Compare like horizons against the bound public observations without setting a valuation or an action."""
+    from .trading import material_key
+    pairs = [(c.get('horizon_days'), row['relative_exit']) for c in cases
+             for row in c['attribution'].get('missing_exit_break_even', {}).values()
+             if (row.get('relative_exit') or {}).get('unit') == 'BTC/BNB']
+    if not pairs or not run_ref:
+        return
+    snapshot = db.metadata(material_key(run_ref)) or {}
+    if not market or snapshot.get('market_binding') != market:
+        return
+    series = snapshot.get('holding_inputs', {}).get('BNB', {}).get('relative_history', {})
+    checks = series.get('direction_checks')
+    if not checks or not series.get('horizon_days'):
+        return
+    values = {w['from']: Decimal(w['end_btc_per_bnb']) for w in series['windows']}
+    for days, pair in pairs:
+        if days != series['horizon_days'] or 'required_ratio' not in pair:
+            continue
+        threshold = Decimal(pair['required_ratio'])
+        # The samples overlap. Each count is for one filter only, never an estimated probability.
+        pair['observations_at_or_above'] = [sum(values[d] >= threshold for d in row['starts']) for row in checks]
+        if 'relative_history' not in result:
+            result['relative_history'] = {k: series[k] for k in
+                                          ('current', 'horizon_days', 'direction_checks', 'sources', 'fee_history')
+                                          if k in series}
+
+
 def _retain_partial_comparison(group, cases):
     """Expose an existing sensitivity to the reviewer, without declaring a discount or changing the action."""
     review = group['recovery']
@@ -907,6 +935,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
             raise Conflict('use the same fees for preview and adoption')
         compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer,
                         group=group, basis=policy.get('basis'), previous=previous)
+        _compare_relative_history(db, result, cases, market, run_ref)
         result['loss_comparison'] = trading_recovery.loss_comparison(cases, request)
     if offered_pct and not any(Decimal(c['pct']) == offered_pct for c in cases):
         raise ValueError('include the quoted percentage in the size comparison')
@@ -1266,6 +1295,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                           comparison_base=sizing_cash['base'])
             compare_entries(row, cases, funds, basket, terms, sizing_cash, at, books, fees, offer,
                             group=group, basis=policy.get('basis'), previous=previous)
+            _compare_relative_history(db, result, cases, market, run_ref)
             candidate = research_choice(row, cases)
             if candidate:
                 result['research_only'] = candidate
@@ -1693,6 +1723,10 @@ def scenario_text(group):
             required = Decimal(hurdle.get('required_net_per_unit', hurdle['required_net_exit']))
             condition = (f"{units}退出净值约需 {required:.5g} {hurdle['currency']}" if required > 0
                          else "已估部分的退出净值就可覆盖整组支出")
+            pair = hurdle.get('relative_exit', {})
+            if pair.get('required_ratio'):
+                condition += (f"。按相同费率与汇率折算，期末比价约需 "
+                              f"{Decimal(pair['required_ratio']):.6g} {pair['unit']}")
             lines.append(f"原配比 {hurdle['amount']} {hurdle['currency']} 档，按已估部分的{scenario}情景，"
                          f"整组打平时{condition}。这只是打平条件，未给缺项定价。")
         study = group.get('research_only')

@@ -161,6 +161,9 @@ def _spot_history(symbol, rows, end):
     last = max(days)
     result = {'symbol': symbol, 'quote': 'BTC' if symbol == 'BNBBTC' else 'USDT',
               'day': str(last), 'close': str(days[last][0]), 'observations': len(days), 'flows': []}
+    expected = datetime.fromtimestamp(end // 1000, timezone.utc).date() - timedelta(days=1)
+    if last < expected:
+        result['missing_complete_through'] = str(expected)
     for offset in (0, 7):
         finish = last - timedelta(days=offset)
         dates = [finish - timedelta(days=i) for i in range(7)]
@@ -213,6 +216,30 @@ def _prior_fee_windows(comparisons, fees, receipt):
             item['previous_30d_fees_usd'] = str(sum(series[30:]))
 
 
+def _direction_checks(current, periods):
+    """Show how the sample changes under different starting conditions, before looking at terminal prices."""
+    def directions(item):
+        values = {k: Decimal(item[k + '_preceding_30d_pct']) for k in ('btc', 'ratio')
+                  if k + '_preceding_30d_pct' in item}
+        if 'prior_30d_fees_usd' in item and 'previous_30d_fees_usd' in item:
+            values['fees_usd'] = Decimal(item['prior_30d_fees_usd']) - Decimal(item['previous_30d_fees_usd'])
+        return {k: v.compare(0) for k, v in values.items()}
+
+    now = directions(current)
+    history = [(p, directions(p)) for p in periods if p['to'] <= current['from']]
+    result = []
+    for keys in (('btc',), ('btc', 'ratio'), ('btc', 'fees_usd'), ('btc', 'ratio', 'fees_usd')):
+        if not all(k in now for k in keys):
+            continue
+        sample = [p for p, prior in history if all(prior.get(k) == now[k] for k in keys)]
+        row = {'same_direction': list(keys), 'starts': [p['from'] for p in sample], 'count': len(sample)}
+        if sample:
+            values = [Decimal(p['end_btc_per_bnb']) for p in sample]
+            row.update(low_btc_per_bnb=str(min(values)), high_btc_per_bnb=str(max(values)))
+        result.append(row)
+    return result
+
+
 def relative_observations(inputs, fee_receipt=None):
     """Pair non-overlapping completed windows by both endpoints. These are observations, not estimates."""
     pair = inputs.get('BNB', {}).get('BNBBTC', {})
@@ -233,7 +260,8 @@ def relative_observations(inputs, fee_receipt=None):
         return {}
     result = {'horizon_days': 90, 'windows': pairs, 'sources': [pair['source'], anchor['source']]}
     comparisons = list(pairs)
-    if pair.get('day') and pair['day'] == anchor.get('day'):
+    if (pair.get('day') and pair['day'] == anchor.get('day')
+            and not pair.get('missing_complete_through') and not anchor.get('missing_complete_through')):
         current = {'from': pair['day']}
         for key, source in (('ratio', pair), ('btc', anchor)):
             if 'preceding_30d_pct' in source:
@@ -246,6 +274,8 @@ def relative_observations(inputs, fee_receipt=None):
         if any('prior_30d_fees_usd' in c for c in comparisons):
             result['sources'].append(fees['source'])
             result['fee_history'] = 'RECONSTRUCTED_AT_RETRIEVAL'
+    if 'current' in result:
+        result['direction_checks'] = _direction_checks(result['current'], pairs)
     return result
 
 
