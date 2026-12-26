@@ -838,6 +838,7 @@ def personal_context(db, run, release):
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
                                  if account_ref else None),
             'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
+            'cloud_reviews': portfolio['payload'].get('cloud_reviews', []) if portfolio else [],
             'scenario_review': trading_portfolio.scenario_review(db, active, market),
             'protection_due': trading_outcomes.due_protection(db, run['known_at']) if account_ref else None,
             'review': review, 'review_targets': targets, 'monthly_rechecks': monthly}
@@ -1105,7 +1106,7 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
 
 
 def portfolio_decision(db, run, release, *, expected_version, market, conclusion, primary, alternatives, interactions,
-                       decisions, reuse, compensation, member_reviews=None, spot_discipline=None):
+                       decisions, reuse, compensation, member_reviews=None, spot_discipline=None, cloud_reviews=None):
     from . import trading_decisions
     from .trading_delivery import DEFAULT_TOPUP_REASON
 
@@ -1123,6 +1124,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
     assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
+    differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run)
+    if differences:
+        assessed['cloud_reviews'] = differences
     submitted = {proposal['subject']: proposal for proposal in decisions}
     if (len(submitted) != len(decisions) or submitted.keys() & reuse.keys()
             or submitted.keys() | reuse.keys() != scope.keys()):

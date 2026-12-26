@@ -254,6 +254,15 @@ PERSONAL_DECISION_FIELDS = (
                       'original short direction. Ordinary original-short updates default to that projection.'}},
     ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
 )
+CLOUD_REVIEW = obj({
+    'source': obj({'channel': {'type': 'string', 'enum': ['RISK', 'WEEKLY', 'ASIA', 'HOURLY', 'DAILY']},
+                   'run_id': TEXT, 'completed_at': TIME, 'partial': {'type': 'boolean'}},
+                  ['channel', 'run_id', 'completed_at', 'partial']),
+    'difference': TEXT, 'preference': TEXT,
+    'disposition': {'type': 'string', 'enum': ['ADOPT', 'MAINTAIN', 'PENDING']},
+    'basis': TEXT, 'recheck_when': TEXT,
+}, ['source', 'difference', 'preference', 'disposition', 'basis', 'recheck_when'])
+
 TRADING_FIELDS = {
     'book_quote': ({'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, ['symbol']),
@@ -338,6 +347,9 @@ TRADING_FIELDS = {
                      PERSONAL_DECISION_FIELDS[1]),
     'portfolio_decision': (
         {'expected_version': BUSINESS_VERSION, 'market': OBJECT,
+         'cloud_reviews': {'type': 'array', 'items': CLOUD_REVIEW,
+                           'description': 'Material differences only. Cite the original result once. Give the independent '
+                           'choice, verified evidence, limits, impact and reversal condition. No raw messages or account data.'},
          'conclusion': {**TEXT, 'description': 'Reader-facing joint choice and decisive economic rationale. With a basket reserve this paragraph is the complete headline. Keep its entry levels and review schedule in the internal watch.'},
          'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, all contributions and the shared stablecoin reserve. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
          'alternatives': STRINGS,

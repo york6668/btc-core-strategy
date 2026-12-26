@@ -106,5 +106,65 @@
       !has(before, key) || JSON.stringify(before[key]) !== JSON.stringify(value)));
     return {changed, removed};
   }
-  return {submit, poll, run, changes, read:key => copy(load(prefix + key) ?? null)};
+  // Read only after the caller has obtained this run's private context. Neither
+  // account references nor policy contents go to the connector or the receipt store.
+  async function cloudReviews(personal, publication, channels) {
+    const bound = (ref, kind, id) => ref?.kind === kind && ref.object_id === id
+      && Number.isInteger(ref.version) && ref.version > 0 && /^[a-f0-9]{64}$/.test(ref.digest);
+    if (!bound(personal?.market, 'DECISION', 'trading/market/allocation')
+        || !bound(personal?.account_snapshot?.reference, 'FACT_PROJECTION', 'trading/accounts/binance'))
+      throw Error('use the frozen market and bound account from trading.personal');
+    const roles = {RISK:/跨资产.*风险预警/, WEEKLY:/风险资产.*周度研究/, ASIA:/亚洲股市.*收盘/,
+                   HOURLY:/交易报告.*小时复盘/, DAILY:/整体项目.*主线日报/};
+    const requested = [...new Set(channels ?? Object.keys(roles))];
+    if (!requested.every(k => Object.hasOwn(roles, k))) throw Error('unknown review source');
+    const policy = ['repository', 'branch', 'path'].map(k => publication?.[k]);
+    const items = [], gaps = {};
+    const peek = async args => {
+      const result = await tools.mcp__codex_apps__automations_peek(args);
+      let data = result?.structuredContent;
+      while (data?.structuredContent) data = data.structuredContent;
+      if (result?.isError || data?.status === 'ERROR' || data?.cursor || !Array.isArray(data?.automations))
+        throw Error('incomplete task lookup');
+      return data.automations;
+    };
+    let list;
+    if (policy.every(x => typeof x === 'string' && x.trim())) {
+      try { list = await peek({}); } catch { /* keep other personal inputs available */ }
+    }
+    for (const channel of requested) {
+      if (!list) { gaps[channel] = 'LOOKUP_UNAVAILABLE'; continue; }
+      const relevant = t => t?.is_enabled && t.schedule_status === 'active' && roles[channel].test(t.title)
+        && policy.every(x => t.prompt?.includes(x));
+      const matches = list.filter(relevant);
+      if (matches.length !== 1 || !matches[0].id || !matches[0].conversation_id) {
+        gaps[channel] = matches.length > 1 ? 'AMBIGUOUS' : 'SOURCE_UNAVAILABLE';
+        continue;
+      }
+      const task = matches[0];
+      try {
+        const detail = await peek({jawbone_id:task.id, include_recent_runs:true});
+        const current = detail[0];
+        if (detail.length !== 1 || !relevant(current) || current.id !== task.id
+            || current.conversation_id !== task.conversation_id) throw Error('source changed');
+        const runs = current.run_details, r = runs?.latest_result;
+        const record = runs?.last_run?.id === r?.run_id ? runs?.last_run
+          : runs?.run_history?.runs?.find(row => row.id === r?.run_id);
+        if (!r?.run_id?.trim() || r.is_failure_message !== false || !r.content_text?.trim()
+            || typeof r.content_truncated !== 'boolean' || r.chat_ref?.id !== task.conversation_id
+            || !/(?:Z|[+-]\d\d:\d\d)$/.test(r.completed_at)
+            || record?.recorded_status !== 'completed' || record.completed_at !== r.completed_at
+            || !(Date.parse(record.started_at) <= Date.parse(r.completed_at)
+                 && Date.parse(r.completed_at) <= Date.now())) {
+          gaps[channel] = 'RESULT_UNVERIFIED';
+          continue;
+        }
+        const source = {channel, run_id:r.run_id, completed_at:r.completed_at, partial:r.content_truncated};
+        if (runs.last_run?.id !== r.run_id) gaps[channel] = 'OLDER_RESULT';
+        items.push({source, text:r.content_text});
+      } catch { gaps[channel] = 'DETAIL_UNAVAILABLE'; }
+    }
+    return {items, gaps};
+  }
+  return {submit, poll, run, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};
 })

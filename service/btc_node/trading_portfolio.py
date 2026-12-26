@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from . import trading_accounts, trading_decisions as decisions
-from .codec import Conflict, identity, millis
+from .codec import Conflict, identity, millis, utc
 from .entities import Entities, key
 
 
@@ -13,6 +13,33 @@ OBJECT_ID = 'trading/portfolio/allocation'
 
 def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
+
+
+def cloud_reviews(previous, updates, run):
+    """Repricing retains this run's assessment. Only open issues cross runs."""
+    from .contracts import CLOUD_REVIEW
+    at = run['known_at']
+    same_run = previous and previous['source_ref'] == run['ref']
+    rows = previous['payload'].get('cloud_reviews', ()) if previous else ()
+    prior = {row['source']['run_id']: row for row in rows}
+    retained = {key: row for key, row in prior.items() if same_run or row['disposition'] == 'PENDING'}
+    seen = set()
+    for row in updates or ():
+        source = row['source']
+        key = decisions._text(source['run_id'], 'original cloud result')
+        if key != source['run_id'] or key in seen:
+            raise ValueError('use each original cloud result once')
+        seen.add(key)
+        completed = utc(source['completed_at'])
+        if completed > utc(at):
+            raise Conflict('the cited review was not available at this decision time')
+        if key in prior:
+            old = prior[key]['source']
+            if source['channel'] != old['channel'] or completed != utc(old['completed_at']):
+                raise Conflict('the original review identity or completion time changed')
+        fields = {k: decisions._text(row[k], 'cloud review ' + k) for k in CLOUD_REVIEW['required'] if k != 'source'}
+        retained[key] = {'source': source, **fields, 'reviewed_at': at}
+    return list(retained.values())
 
 
 def bound(objects, ref):
