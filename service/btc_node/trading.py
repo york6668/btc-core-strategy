@@ -803,7 +803,7 @@ def assistant_receipt(db, run, report_id=None):
 
 
 def personal_context(db, run, release):
-    from . import trading_decisions as decisions, trading_outcomes
+    from . import trading_decisions as decisions, trading_outcomes, trading_proportional
     market = frozen_market(db, run)
     account_ref = trading_accounts.run_reference(db, run)
     scope, status = run_policies(db, run, release, account_ref=account_ref)
@@ -872,6 +872,7 @@ def personal_context(db, run, release):
             and not exposed and not any(r['disposition'] == 'PENDING' for r in reviews)):
         receipt = None
     return {'market': reference(market), 'market_inputs': inputs,
+            'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
@@ -1689,6 +1690,51 @@ def import_local_futures(db, params):
     return binance_ledger.import_receipt(db, params['receipt'], resolve_local=resolve_local)
 
 
+def _record_book(db, run, content, receipt, execution_basis, contract=None):
+    end = receipt['received_at']
+    evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',
+                                 url=receipt['url'], observed_at=contract['observed_at'] if contract else receipt['requested_at'],
+                                 retrieved_at=end, content=content)
+    key = 'trading.public.' + evidence['digest']
+    meta = {**db.metadata(key), 'direct_book_receipt': receipt}
+    if execution_basis:
+        meta['execution_basis'] = execution_basis
+    db.metadata(key, meta, write=True)
+    return evidence
+
+
+def _basket_books(db, run, release, basket):
+    """Request public depth only. Keep account terms and the basket out of individual source records."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import binance_prices, trading_proportional
+    market = frozen_market(db, run)
+    account = trading_accounts.run_reference(db, run)
+    if not account:
+        raise Conflict('bind the account before comparing an active spot basket')
+    scope, _ = run_policies(db, run, release, account_ref=account)
+    inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
+    groups = trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at'])
+    if basket not in groups:
+        raise Conflict('use an active direct basket from trading.personal.spot_comparisons or quote individual symbols')
+    pairs = groups[basket]['pairs']
+    basis = {'market': reference(market), 'run': run['ref']}
+    books, gaps = {}, {}
+    # Only independent HTTPS reads may overlap. Register each original receipt on the writer thread.
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        fetches = {a: pool.submit(binance_prices.spot_book, pair) for a, pair in pairs.items()}
+        for asset, fetch in fetches.items():
+            try:
+                content, receipt = fetch.result()
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                gaps[asset] = {'pair': pairs[asset], 'error': type(exc).__name__, 'reason': str(exc)[:240]}
+                continue
+            books[asset] = _record_book(db, run, content, receipt, basis)
+    result = {'basket': basket, 'books': books, 'gaps': gaps}
+    if not gaps:
+        result['topup_comparison'] = {'basket': basket, 'books': books}
+    return result
+
+
 def invoke(db, method, params):
     params = dict(params)
     if method == 'trading.web_sync_status':
@@ -1761,6 +1807,12 @@ def invoke(db, method, params):
     if action == 'book_quote':
         from .binance_prices import spot_book, equity_book, perpetual_book
         from .trading_hedge import book
+        if 'basket' in params:
+            if params.keys() != {'basket'}:
+                raise ValueError('request a direct basket separately from individual symbols and historical comparisons')
+            return _basket_books(db, run, release, params['basket'])
+        if 'symbol' not in params:
+            raise ValueError('name a symbol or a direct spot basket')
         bound = material(db, run).get('market_binding')
         pair = params['symbol']
         perpetual = pair == 'BTCUSDT-PERP'
@@ -1799,15 +1851,7 @@ def invoke(db, method, params):
                 if info:
                     receipt['equity_info'] = info
         contract = book(content, receipt) if perpetual else None
-        end = receipt['received_at']
-        evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',
-                                     url=receipt['url'], observed_at=contract['observed_at'] if contract else receipt['requested_at'], retrieved_at=end,
-                                     content=content)
-        key = 'trading.public.' + evidence['digest']
-        meta = {**db.metadata(key), 'direct_book_receipt': receipt}
-        if execution_basis:
-            meta['execution_basis'] = execution_basis
-        db.metadata(key, meta, write=True)
+        evidence = _record_book(db, run, content, receipt, execution_basis, contract)
         return {'source': evidence, 'quote': content, 'receipt': receipt, **({'contract': contract} if contract else {})}
     if action == 'source':
         material(db, run)

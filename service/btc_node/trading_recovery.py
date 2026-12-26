@@ -817,13 +817,16 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at):
         # old result copied into recovery does not measure today's budget.
         derived = {'missing_exit', 'partial_comparison_pct', 'benchmark_pct', 'conditional', 'comparison', 'sizing'}
         if derived.intersection(raw):
-            raise Conflict('recalculate the current basket from books or sizes; omit previous recovery outputs')
+            raise Conflict('recalculate the current basket from books or sizes; omit previous recovery outputs. '
+                           'For spot_comparisons use trading.book_quote {basket} then preview with its topup_comparison')
         if any(any((v.get('holding_estimate') or {}).get(k) for k in ('discount_ceiling', 'ideal_price'))
                for v in terms.values()):
             raise Conflict('test a measured conditional amount or account for the missing prices on the candidate')
         result['recovery']['path_gap'] = decisions._text(
-            raw.get('path_gap'), 'compare this funded basket with current books or sizes (pct, cost_pct, cost_basis), '
-            'or explain in recovery.path_gap why even a reference amount cannot be measured')
+            raw.get('path_gap'), 'compare this funded basket with current books or sizes (pct, cost_pct, cost_basis). '
+            'For spot_comparisons use trading.book_quote {basket} then preview with its topup_comparison. '
+            'A pause or missing terminal value still allows a break-even test. If pricing itself is unavailable, '
+            'a specific recovery.path_gap explaining why even a reference size cannot be measured')
     if 'conditional_pct' in raw:
         trial = decisions._decimal(raw['conditional_pct'], 'economically preferred size awaiting execution evidence')
         candidate = next((c for c in cases if Decimal(c['pct']) == trial), None)

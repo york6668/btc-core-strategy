@@ -254,20 +254,51 @@ def observed_books(db, raw, basket, terms, at, market, run_ref, *, funds=None):
     return books
 
 
+def direct_pairs(basket, funds, at):
+    """Pairs eligible for the same direct, received-asset fee calculation in both comparisons."""
+    unit = basket['currency']
+    if unit not in ('USDT', 'USDC'):
+        return {}
+    pairs = {a: a + unit for a in basket['weights']}
+    for pair in pairs.values():
+        fee = funds.get('spot_fees', {}).get(pair)
+        if not current_spot_fee(fee, at) or fee.get('bnb_available') is not False:
+            return {}
+    return pairs
+
+
+def spot_comparisons(policy, selected, at):
+    """A missing terminal value can still be priced in reverse at current spot depth."""
+    if (not policy or policy['inputs'].get('opportunity_basis') != 'DISCOUNT_RECOVERY'
+            or policy['inputs'].get('sizing') != 'AVAILABLE_CASH_PERCENT'):
+        return {}
+    funds = policy.get('planning_funds') or {}
+    groups = {}
+    for key, basket in policy['baskets'].items():
+        pairs = direct_pairs(basket, funds, at)
+        if not pairs:
+            continue
+        terms = topup.basket_valuations(selected, basket)
+        covered = {a for value in terms.values() for a in value.get('assets', ())}
+        if not pairs.keys() <= covered:
+            continue
+        groups[key] = {'pairs': pairs, 'book_quote': {'basket': key},
+                       'missing_values': sorted(value_gaps(terms, basket, at))}
+    return groups
+
+
 def comparison_fees(db, request, basket, funds, at, books, offer, recovery, market, run_ref):
     """Price a direct spot comparison from the bound account. Orders still need an explicit route."""
     weights, unit = basket['weights'], basket['currency']
     if request.get('fees') is not None:
         return trading_entry.fee_terms(db, request['fees'], weights, funds, unit, at,
                                        execution_basis={'market': market, 'run': run_ref})
-    if not recovery or offer or not weights or books.keys() != weights.keys() or unit not in ('USDT', 'USDC'):
+    if not recovery or offer or books.keys() != weights.keys() or not direct_pairs(basket, funds, at):
         return None
     for asset in weights:
         book = books[asset]['offer']
-        fee = funds.get('spot_fees', {}).get(asset + unit, {})
         if (book.get('currency') != unit or book.get('asset') != asset
-                or not book.get('asks') or not book.get('filters', {}).get('LOT_SIZE')
-                or not current_spot_fee(fee, at) or fee.get('bnb_available') is not False):
+                or not book.get('asks') or not book.get('filters', {}).get('LOT_SIZE')):
             return None
     legs = {a: {'currency': unit, 'basis': 'MAIN'} for a in weights}
     return {**trading_entry.fee_terms(db, {'legs': legs}, weights, funds, unit, at), 'from_books': True}
@@ -881,7 +912,8 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     if recovery:
         for basket in result['baskets'].values():
             basket['position_review'] = trading_recovery.position_review(basket['weights'], funds, at)
-        result.update(opportunity_basis='DISCOUNT_RECOVERY', previous_groups=prior.get('groups', {}),
+        result.update(opportunity_basis='DISCOUNT_RECOVERY', spot_comparisons=spot_comparisons(policy, selected, at),
+                      previous_groups=prior.get('groups', {}),
                       resolved_tests={k: trading_recovery.reviewed_wait(db, previous, g.get('recovery', {}), at)
                                       for k, g in prior.get('groups', {}).items()})
     if recovery and 'groups' in request:

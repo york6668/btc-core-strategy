@@ -172,7 +172,9 @@ LD 可能只覆盖部分理财。优先用同轮密钥的现货、活期净额�
 
    当 TOPUP.opportunity_basis=DISCOUNT_RECOVERY，按固定方法“整组低点补仓的投资判断”处理。用 `trading.personal {topup_comparison:{}}` 取余款、原批次、spot_fees 与 resolved_tests。同交易对且费用条件仍适用时按各腿 MAIN 费率测算。以预览返回的 fee_basis、charges 和 execution_gaps 判定各腿费用覆盖。按净得数量计敞口，另核换币和未覆盖的税费。按各组本轮实际报价预览并以同口径采纳。先比较跌价但价值仍稳、同价出现新证据和价值同步下修。用 sizes、paths 或说明 path_gap，分别看首批、整笔、等价格、等证据与未等到修复。独立价值给有依据的区间或明确缺口。看 attribution、capacity、execution_gaps、risk_value_gaps 和共跌后下一批余力。估值、库存或成交依据缺失可能改判，填 UNRESOLVED，写明缺口和条件。经济上支持左侧参与、只有成交或风险敞口等条件待核时，用已试算的 recovery.conditional_pct、recovery.basis 和组内 size_reason 说明首批金额及核实条件，不把缺盘口写成看空。可主动等待时才填 WAIT。受损暂停并重评存量。按金额而非次数核对两期预留与已有占用。
 
-   即使因账户风险暂缓新增，有可比较资金且持有依据未受损时，也要逐组用本轮输入比较留现和投入。把预览已用的 books、fees、sizes 等原输入带到正式提交。不要把 previous_groups 的 recovery 计算结果当作新输入。预览 cases 为空时先看 trade_band.gap，补当轮报价或用有依据的 sizes（pct、cost_pct、cost_basis）试算参考档。连参考档也无法核算时，写明 recovery.path_gap 中的具体缺失及其影响，now 只陈述已核结果。没有实际档位不引用上次金额、打平值或档间差额。估值缺口、渠道风险和本轮没有金额试算分别说明。
+   账户暂缓新增或部分成分缺终值时，仍要查原配比的打平要求。绑定账户后看 `trading.personal` 的 `spot_comparisons`。有比较资金、持有依据未受损时，逐组将其中的 `book_quote` 作为 `trading.book_quote` 的参数。返回 `gaps` 为空时，把返回的 `topup_comparison` 作为同名参数交给 `trading.personal` 核 `cases`。先不填 sizes，服务按原配比、步长、深度和本轮费率计算可比较的最低档、相邻档和上限。采纳时把同一组 `books` 放回 `topup.groups[组名]`，定投需要同一时点参考时也可引用对应原件。已逐项取得有效盘口就直接使用。
+
+   预览和正式判断使用同一份 books、fees、sizes 等原输入。不要把 previous_groups 的 recovery 计算结果当作新输入。预览 cases 为空时先看报价 gaps 和 trade_band.gap，补当轮报价或用有依据的 sizes（pct、cost_pct、cost_basis）试算参考档。连参考档也无法核算时，写明 recovery.path_gap 中的具体报价、数量、费率或资金缺口及影响，now 只陈述已核结果。没有实际档位不引用上次金额、打平值或档间差额。估值缺口、渠道风险和本轮没有金额试算分别说明。
 
    缺值时读 attribution.missing_exit_break_even，分别核风险持续和压力下原配比整组打平所需的退出净额。单项可按净得数量换算，缺多项只列合计。两项组合有 relative_exit 时，在同情景下将 required_ratio 与公开研究的同期限比价对照，另查有依据的等待收益。按 direction_checks 原顺序核对 sensitivity_at_or_above 与有等待收益依据时的 sensitivity_at_or_above_vs_wait。highest_high 指有无任一排列达到门槛，high_without_peak_overlap 再剔除最高窗口和全部重叠期，缺字段是缺对照。若结论依赖同一波行情，指出支撑重现的独立理由或保留缺口。核对哪些历史条件仍适用。打平值和样本极值不回填估值。区间跨过成本且缺乏独立中枢时按 UNRESOLVED 说明待核因素，若另有决定性排除依据，给 exclusion_basis 与 recovery.gap_effect。用 recovery.comparison.net_advantage_by_case 看首选相对备选的扣费金额差。追加复算上批净得数量的当前成本，核总压力和下一批余力。估值或期限改变时给新 increment_basis 和 revaluation，不能把期限变动写成价格优势。
 

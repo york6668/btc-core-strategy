@@ -219,7 +219,7 @@ PERSONAL_RESULT = {
                    'Read research_only.retain_unvalued, positive_subset, leave_out and no_later_fill. Positive contributions alone do not establish a discount. REFERENCE is indicative only. The service never allocates research cash. '
                    'For missing holding-risk values compare break_even.risk_gap with no_later_fill.incremental_risk_gap. These thresholds are sensitivities only. '
                    'Read attribution, entry_paths, research_only, outcomes, return_ranges_pct and combined exposure. Judge current participation versus waiting for price and waiting for evidence. '
-                   'For direct USDC or USDT spot purchases set books[asset] to the exact trading.book_quote.source for that pair and run in preview and adoption. Omit sizes first for automatically sized offers. '
+                   'Read trading.personal.spot_comparisons. Use trading.book_quote {basket} for direct spot depth, including when missing_values prevents a terminal estimate. Pass the returned topup_comparison to trading.personal and the same books to adoption. Inspect attribution.missing_exit_break_even. Individual trading.book_quote sources for each direct USDC or USDT pair and run also work as books[asset]. Omit sizes first for automatically sized offers. '
                    'For direct US equities use books[asset] {asset,currency:USD,source,quote,price,rules?} after account binding. Native equity_info takes priority. Rendered USDC limits are indicative only. '
                    'For the published US equity ceiling cite fees.stock_notice and the matching dated fee table in fees.legs[asset] {currency:USD,source,quote,rate_pct,minimum}. '
                    'With books and fees inspect trade_band, net_after_exit and computed sizes first. Request funding_basis=CONDITIONAL to study unverified funding only. Use topup_comparison.groups with per-group pct,next_pct?,minimum_edge_pct,loss_capacity and the same books and fees for concurrent candidates. Cash yields are outside this mandate’s entry and size ranking. Unknown decisive value or funding is UNRESOLVED. '
@@ -270,7 +270,9 @@ CLOUD_REVIEW = obj({
 
 TRADING_FIELDS = {
     'book_quote': ({'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
-                    'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, ['symbol']),
+                    'basket': {**TEXT, 'description': 'Instead of symbol, supply one active spot_comparisons key alone. '
+                               'Check gaps before passing topup_comparison to trading.personal.'},
+                    'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, []),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'source_history': obj({'version': BUSINESS_VERSION, 'host': {**TEXT, 'description':
