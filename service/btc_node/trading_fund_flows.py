@@ -53,6 +53,8 @@ def _coverage_table(content):
     """A structured daily export can locate evidence, but cannot certify an exact streak."""
     if content.lstrip().startswith('{'):
         export = json.loads(content, parse_float=Decimal)
+        if 'unit' in export and export['unit'] != 'US$m':
+            raise ValueError('unexpected flow table unit')
         if export.get('unit') == 'US$m':
             fields, rows = export.get('columns'), export.get('rows')
             if (not isinstance(fields, list) or not fields or not all(isinstance(k, str) for k in fields)
@@ -68,31 +70,107 @@ def _coverage_table(content):
                     raise ValueError('ambiguous daily export row')
                 result[dt] = dict(zip(fields, map(str, values)))
             return result
+    # An older Farside export put the amounts unit above its dated column.
+    # Keep strict row dates, ticker uniqueness and width checks in the same parser.
+    header, sep, body = content.partition('|')
+    if sep and header.strip() == 'US$m':
+        lines = body.rstrip().splitlines()
+        if lines and re.fullmatch(r'Source page dated \d{1,2} [A-Za-z]+ \d{4}\.[^|]*', lines[-1]):
+            lines.pop()  # Dated source note, never a data row or proof of completeness.
+        content = 'Date|' + '\n'.join(lines)
     return _columns(content)
 
 
-def _same_amounts(left, right):
-    def normalize(row):
-        return {('TOTAL' if k == 'TOTAL (USD MILLIONS)' else k): _amount(value)
-                for k, value in row.items()}
-    return normalize(left) == normalize(right)
+def _amounts(row):
+    return {('TOTAL' if k == 'TOTAL (USD MILLIONS)' else k): _amount(value) for k, value in row.items()}
 
 
-def prior_basis(sources, histories):
+def _is_flow_source(url):
+    link = urlsplit(url)
+    return link.hostname == 'farside.co.uk' and link.path in ('/btc/', '/bitcoin-etf-flow-all-data/')
+
+
+def _dated_table(ref, doc):
+    table = _coverage_table(doc['content'])
+    if max(table) > utc(ref['known_at']).astimezone(ZoneInfo('America/New_York')).date():
+        raise ValueError('future row')
+    return table
+
+
+def _table_for_read(ref, doc, tables):
+    # Request-local only. A revised source has a different immutable receipt.
+    if tables is None or not ref.get('digest'):
+        return _dated_table(ref, doc)
+    key = ref['digest']
+    if key not in tables:
+        try:
+            tables[key] = _dated_table(ref, doc)
+        except (TypeError, ValueError, OverflowError):
+            tables[key] = None
+            raise
+    if tables[key] is None:
+        raise ValueError('unreadable fund table')
+    return tables[key]
+
+
+def comparison_rows(url, ref, doc, *, tables=None):
+    """Read each admitted table once per public read. Never infer a missing or withdrawn value."""
+    if not _is_flow_source(url):
+        return None
+    try:
+        rows = {}
+        for day, source in _table_for_read(ref, doc, tables).items():
+            amounts = _amounts(source)
+            if (len(amounts) != len(source) or 'TOTAL' not in amounts or len(amounts) < 2
+                    or any(not re.fullmatch('[A-Z][A-Z0-9.-]*', k) for k in amounts)):
+                raise ValueError('ambiguous fund identity or total')
+            rows[day.isoformat()] = amounts
+        return rows
+    except (TypeError, ValueError, OverflowError):
+        return {}
+
+
+def edition_changes(earlier, later):
+    """Report only comparable economic days. A new edition cannot decide any individual market condition."""
+    if not earlier or not later:
+        return {'status': 'CHECK_ORIGINAL'}
+    def cell(row, key):
+        return str(row[key]) if row.get(key) is not None else None
+
+    changes = {}
+    for day in sorted(earlier.keys() & later.keys()):
+        old, new = earlier[day], later[day]
+        if old == new:
+            continue
+        cells = {k: {'before': cell(old, k), 'after': cell(new, k)}
+                 for k in sorted(old.keys() | new.keys()) if k not in old or k not in new or old[k] != new[k]}
+        missing = sorted(k for k, amount in new.items() if amount is None)
+        if old.keys() != new.keys():
+            status = 'CHECK_COLUMNS'
+        elif missing:
+            status = 'INCOMPLETE'
+        elif sum(v for k, v in new.items() if k != 'TOTAL') != new['TOTAL']:
+            status = 'CHECK_TOTAL'
+        else:
+            status = 'RECONCILED'
+        changes[day] = {'status': status, 'cells': cells, 'missing': missing,
+                        'removed': sorted(old.keys() - new.keys()), 'added': sorted(new.keys() - old.keys())}
+    return {'status': 'COMPARED', 'unit': 'US$m', 'changed_rows': changes,
+            'new_dates': sorted(later.keys() - earlier.keys()), 'prior_only_dates': sorted(earlier.keys() - later.keys())}
+
+
+def prior_basis(sources, histories, *, tables=None):
     """Reuse the last registered edition only for the dates and tickers it actually covers."""
     sessions = {k: h['last_session'] for k, h in histories.items() if h.get('last_session')}
     result = {'next': 'READ_NATIVE', 'comparison_sessions': sessions, 'scope': 'REPORTED_US_BTC_ETF_FLOWS'}
     editions = []
     unreadable = []
     for url, ref, doc in sources:
-        link = urlsplit(url)
-        if link.hostname != 'farside.co.uk' or link.path not in ('/btc/', '/bitcoin-etf-flow-all-data/'):
+        if not _is_flow_source(url):
             continue
         try:
-            table = _coverage_table(doc['content'])
+            table = _table_for_read(ref, doc, tables)
             end = max(table)
-            if end > utc(ref['known_at']).astimezone(ZoneInfo('America/New_York')).date():
-                raise ValueError('future row')
         except (TypeError, ValueError, OverflowError):
             unreadable.append(ref)
             continue
@@ -109,7 +187,7 @@ def prior_basis(sources, histories):
                   funds=fields, missing=missing)
     if any(utc(r['known_at']) >= known for r in unreadable):
         return {**result, 'reason': 'UNREAD_LATER_EDITION'}
-    if any(day == end and not _same_amounts(t[end], row) for day, _, _, t in editions):
+    if any(day == end and _amounts(t[end]) != _amounts(row) for day, _, _, t in editions):
         return {**result, 'reason': 'CHECK_REVISED_EDITION'}
     comparisons = [{'source': {'type': 'BLOB', 'digest': original['digest']},
                     'known_at': original['known_at'], 'dates': sorted(d.isoformat() for d in other)[-5:]}

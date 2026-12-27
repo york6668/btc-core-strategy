@@ -111,7 +111,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
    用 `review.shared_observations` 的 `unchecked_indices` 对照这一次读取的原条件。共同原表和同一组已闭合成交只取一次，先对照原表版本、各单元格、已用成交及交易所，再分别判断原价位、实际窗口、未披露项和撤销条件。一个基金未报只限制依赖它的判断，不能用同表批量销项。会改变当期决定、存量风险和已发建议的先处理，其次核已有新原件的旧项，同级按原期限先后办理。没有新证据时保留真实缺口和原时钟。收尾核同一批已解决、部分解决、无明确日期继续跟进和仍待核的原记录。
 
-   先核 `review.updated_sources` 所指的后到原件。每条的 `unchecked_indices` 只定位同一次读取中 `unchecked_market_conditions` 从零起的下标，写入仍逐项用原 target 和 condition_id。沿 `trading.source` 分别取 earlier 和 later 的 digest 对照正文。相同网址只是定位线索。核产品、经济日、更新范围、观察期和知识时点，分开处理新增数据与旧数据更正。原表已报齐后，对照每条原价位、原先已核的部分和仍缺的后续条件，把能判定的项目随本轮办理，不用一条结论覆盖不同条件，不用后来的数值替代指定窗口。原件读不到时查 `unreadable_source_digests`，没有匹配仍按原条件核实。
+   先核 `review.updated_sources` 所指的后到原件。每条的 `unchecked_indices` 只定位同一次读取中 `unchecked_market_conditions` 从零起的下标，写入仍逐项用原 target 和 condition_id。沿 `trading.source` 分别取 earlier 和 later 的 digest 对照正文。同一份基金表的 `fund_flow_changes.changed_rows` 按美国经济日列出两版变化单元格，null 表示无可核数值，0 表示已报零。新日期、原表独有日期、新列和移除列分别处理。`RECONCILED` 只说明该日新表的基金列一致、数字完整且与合计相符。核准后复用这一行，仍按各原题分别检验窗口、价位、持续性及反证。日期、列、合计或版本有冲突时查原表，不能拼两版补空或据此改写当时已知事实。相同网址只是定位线索。核产品、经济日、更新范围、观察期和知识时点，分开处理新增数据与旧数据更正。原表已报齐后，对照每条原价位、原先已核的部分和仍缺的后续条件，把能判定的项目随本轮办理，不用一条结论覆盖不同条件，不用后来的数值替代指定窗口。原件读不到时查 `unreadable_source_digests`，没有匹配仍按原条件核实。
 
    再看 `review.undated_market_followups`。这些原条件已实核过，到期时只解决了部分问题或证据仍缺，未另约日期。沿 target、condition_id 定位原条件，按 origin 和 review_ref 读原问题与最近解释。有新资料或发现当时漏核的原件时，仅补未完成的部分。复评只写与该原件相符的结论，不按清单逐轮重复登记。已知后续披露时点且仍需复查时给有根据的 next_review_at。没有新事实不虚设期限，也不因清单非空改变本轮通知判断。
 

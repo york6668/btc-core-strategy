@@ -367,7 +367,8 @@ TRADING_FIELDS = {
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'See review.unchecked_market_conditions for distinct due '
                     'targets and market_review_progress for prior outcomes. Use review.updated_sources to locate '
-                    'later originals. Submit individually evidenced '
+                    'later originals. fund_flow_changes compares shared ETF rows by economic date, not outcomes. '
+                    'Submit individually evidenced '
                     'public reviews with a new result or KEEP reviews with the exact reused market. '
                     'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '
                     'or next_review_at. Reviews are applied before adoption and share its transaction.'},

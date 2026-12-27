@@ -286,6 +286,7 @@ def public_context(db, run):
     else:
         current = decisions.current_market(db, MARKET, as_of=as_of)
     review = decisions.decision_state(db, current, at=run['known_at']) if current else None
+    flow_tables = {}
     if review:
         due = _open_market_checks(review)
         if not binding:
@@ -296,7 +297,7 @@ def public_context(db, run):
         if due:
             review['unchecked_market_conditions'] = due
             if not binding:
-                updates, missing, shared = _updated_review_sources(db, current, review)
+                updates, missing, shared = _updated_review_sources(db, current, review, flow_tables=flow_tables)
                 if shared:
                     review['shared_observations'] = shared
                 if updates:
@@ -382,7 +383,7 @@ def public_context(db, run):
         targets.extend({'subject': current['payload']['subject'], **condition} for condition in review['conditions'])
     # Resolve existing editions inside the original public binding before any
     # search. Financial calendars and an issuer book have separate cutoffs.
-    originals = _source_index(db, current, snapshot) if current and not binding else {}
+    originals = _source_index(db, current, snapshot, flow_tables=flow_tables) if current and not binding else {}
     missing = set()
     supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing)
     if supplements or missing:
@@ -3419,7 +3420,7 @@ def _issuer_source(url):
             return {'cik': fact[1], 'kind': 'CONCEPT', 'concept': fact[2]}
 
 
-def _source_index(db, market, snapshot=None):
+def _source_index(db, market, snapshot=None, *, flow_tables=None):
     """Index only the passed public decision. Keep bodies behind their registered digests."""
     hosts, paths, issuers, funds, missing = {}, {}, {}, [], set()
     by_issuer, cited = {}, set()
@@ -3454,7 +3455,8 @@ def _source_index(db, market, snapshot=None):
              'issuer_filings': issuers, 'issuer_sources': by_issuer, 'unreadable_source_digests': sorted(missing)}
     result = {'source_index': index}
     if snapshot:
-        result['fund_flow_basis'] = trading_fund_flows.prior_basis(funds, snapshot.get('fund_histories', {}))
+        result['fund_flow_basis'] = trading_fund_flows.prior_basis(
+            funds, snapshot.get('fund_histories', {}), tables=flow_tables)
     return result
 
 
@@ -3601,7 +3603,7 @@ def _review_inputs(db, checks, missing):
         yield tuple(sorted(inputs))
 
 
-def _updated_review_sources(db, market, state):
+def _updated_review_sources(db, market, state, *, flow_tables=None):
     """Locate later public material. A common URL does not determine any condition's outcome."""
     missing, earlier = set(), {}
     checks = _distinct_market_checks(state)
@@ -3612,8 +3614,11 @@ def _updated_review_sources(db, market, state):
         return [], missing, []
 
     by_url, shared, receipts = {}, {}, []
+    if flow_tables is None:
+        flow_tables = {}
     for url, ref, doc in _registered_sources(db, earlier, market['known_ms'], missing, market_receipts=receipts):
-        by_url.setdefault(url, []).append((ref, fingerprint(doc['content'].encode())))
+        rows = trading_fund_flows.comparison_rows(url, ref, doc, tables=flow_tables)
+        by_url.setdefault(url, []).append((ref, fingerprint(doc['content'].encode()), rows))
         receipts.append({**ref, 'source': doc['source'], 'url': url})
     for ref in receipts:
         indices = tuple(i for i, c in earlier[ref['digest']] if millis(ref['known_at']) <= c['review_known_ms'])
@@ -3623,15 +3628,22 @@ def _updated_review_sources(db, market, state):
     updates = []
     direct = _direct_sources(market['dependencies']) if by_url else set()
     for url, ref, doc in _registered_sources(db, direct, market['known_ms'], missing, after=first):
-        for old, content in by_url.get(url, ()):
-            observed = millis(ref['observed_at'])
-            if observed < millis(old['observed_at']) or content == fingerprint(doc['content'].encode()):
+        if url not in by_url:
+            continue
+        later_rows = trading_fund_flows.comparison_rows(url, ref, doc, tables=flow_tables)
+        observed = millis(ref['observed_at'])
+        digest = fingerprint(doc['content'].encode())
+        for old, content, earlier_rows in by_url[url]:
+            if observed < millis(old['observed_at']) or content == digest:
                 continue
             indices = [i for i, c in earlier[old['digest']]
                        if millis(old['known_at']) <= c['review_known_ms'] < millis(ref['known_at'])
                        and (not c.get('observation_end') or observed <= millis(c['observation_end']))]
             if indices:
-                updates.append({'earlier': old, 'later': ref, 'source': doc['source'], 'unchecked_indices': indices})
+                entry = {'earlier': old, 'later': ref, 'source': doc['source'], 'unchecked_indices': indices}
+                if earlier_rows is not None:
+                    entry['fund_flow_changes'] = trading_fund_flows.edition_changes(earlier_rows, later_rows)
+                updates.append(entry)
     updates.sort(key=lambda x: (x['unchecked_indices'][0], x['later']['known_at'],
                                 x['earlier']['digest'], x['later']['digest']))
     shared_rows = [{'unchecked_indices': list(indices), 'sources': sorted(rows, key=lambda r: r['digest'])}
