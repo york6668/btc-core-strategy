@@ -159,18 +159,28 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         db.metadata(identity_key, value, write=True)
     if holding_histories is not None:
         from . import binance_prices
-        inputs, closes = {}, {}
+        inputs, closes, gaps = {}, {}, {}
         sources = binance_prices.holding_sources((bstocks or {}).get('underlyings', {}))
         for key, spec in sources.items():
             receipt = holding_histories.get(key)
             if not receipt:
+                gaps[key] = {'reason': 'NO_RECEIPT', 'url': spec['url']}
+                continue
+            if receipt.get('gap') == 'NATIVE_READ_FAILED' and receipt.get('url') == spec['url']:
+                if millis(receipt['checked_at']) > millis(run['known_at']):
+                    raise ValueError('valuation source attempt is later than its knowledge time')
+                gaps[key] = {'reason': receipt['gap'], 'url': spec['url'], 'checked_at': receipt['checked_at'],
+                             'error': receipt.get('error')}
                 continue
             try:
                 facts = binance_prices.holding_observations(spec, receipt, market['cutoff'], closes=closes)
-            except binance_prices.ERRORS:
+            except binance_prices.ERRORS as error:
+                gaps[key] = {'reason': 'UNUSABLE_RECEIPT', 'url': spec['url'],
+                             'error': type(error).__name__, 'checked_at': receipt.get('retrieved_at')}
                 continue
             proof = register_evidence(db, run, source=spec['asset'] + ' ' + spec['series'], url=spec['url'],
-                                      observed_at=receipt['retrieved_at'], retrieved_at=receipt['retrieved_at'], content=receipt['content'])
+                                      observed_at=facts.get('chain_as_of') or receipt['retrieved_at'],
+                                      retrieved_at=receipt['retrieved_at'], content=receipt['content'])
             inputs.setdefault(spec['asset'], {})[spec['series']] = {**facts, 'source': proof}
         burn = binance_prices.bnb_burn_share(inputs.get('BNB', {}))
         if burn:
@@ -183,10 +193,12 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
             prior = trading_decisions.current_market(db, MARKET, as_of=run['known_at'])
             before = (db.metadata(material_key(prior['source_ref'])) or {}) if prior else {}
             last = before.get('holding_inputs', {}).get('BNB', {}).get('staking')
-            if last and millis(last['retrieved_at']) < millis(staking['retrieved_at']):
-                staking['prior_display'] = {k: last[k] for k in ('balance_bnb', 'retrieved_at', 'source')}
-                staking['change_in_display_bnb'] = str(Decimal(staking['balance_bnb']) - Decimal(last['balance_bnb']))
+            if (last and last.get('metric') == staking['metric'] and last.get('clock') == staking['clock']
+                    and millis(last['chain_as_of']) < millis(staking['chain_as_of'])):
+                staking['prior'] = {k: last[k] for k in ('balance_bnb', 'pools', 'chain_as_of', 'block', 'source')}
+                staking['balance_change_bnb'] = str(Decimal(staking['balance_bnb']) - Decimal(last['balance_bnb']))
         value['holding_inputs'] = inputs
+        value['holding_input_gaps'] = gaps
         db.metadata(identity_key, value, write=True)
     trading_archive.capture(db, release=release, as_of=run['known_at'])
     return {'prepared': True, **value}
@@ -245,7 +257,7 @@ def public_context(db, run):
         review['economic_scenarios_to_bind'] = True
     archive = trading_archive.context(db, scope='PUBLIC', at=run['known_at'])
     targets = archive.pop('review_targets', [])
-    research = research_records(db, 'PUBLIC')
+    research = research_records(db, 'PUBLIC', at=as_of if binding else run['known_at'])
     if current:
         valuations = current['payload']['result'].get('valuations', {})
         if not binding:
@@ -300,6 +312,7 @@ def public_context(db, run):
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
             'holding_inputs': snapshot.get('holding_inputs', {}),
+            'holding_input_gaps': snapshot.get('holding_input_gaps', {}),
             'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
             'limitations': market['limitations'], 'current_market': current,
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
@@ -448,7 +461,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                                + '. Use the latest complete UTC day from trading.public.btc_usd_day_lows '
                                + 'or identify the older support by date. Latest: ' + str(days['latest']))
         # A result can arrive after the author's first trading.public read. Check before writing even one review.
-        research = research_records(db, 'PUBLIC')
+        research = research_records(db, 'PUBLIC', at=run['known_at'])
         completed = valuation_research(research, current, run['known_at'], result, db=db)
         require_valuation_research(db, completed, result, refs)
         if current and isinstance(proposed, dict):
@@ -560,7 +573,7 @@ def monthly_commitments(carried, records):
     return commitments
 
 
-def reconcile_monthly_cash(funds, commitments, topups=()):
+def reconcile_monthly_cash(funds, commitments, topups=(), *, remaining=None):
     from .trading_topup import settlement_refs, _checked_debits, _orders
     refs = settlement_refs(funds, commitments, {})
     claims = {r for values in refs.values() for r in values}
@@ -590,6 +603,10 @@ def reconcile_monthly_cash(funds, commitments, topups=()):
         covered = paid[key] + locked[key]
         if day in dates:
             dates[day] = trading_accounts.number(max(Decimal(0), Decimal(dates[day]) - covered))
+            if remaining is not None:
+                by_unit = remaining.get(entry['currency'], {})
+                if day in by_unit:
+                    by_unit[day] = trading_accounts.number(max(Decimal(0), Decimal(by_unit[day]) - covered))
         elif entry['due_advice']:
             amount = max(Decimal(0), Decimal(entry.get('current_amount', entry['amount'])) - covered)
             pending += amount
@@ -602,6 +619,50 @@ def reconcile_monthly_cash(funds, commitments, topups=()):
     pool['monthly_frozen'] = {key: trading_accounts.number(amount) for key, amount in locked.items() if amount}
     pool['monthly_disputed'] = {key: values for key, values in disputed.items() if values}
     return pending
+
+
+def reserved_funds(db, scope, baskets, payload, at):
+    """Same dated budget, existing fills and outstanding commitments for preview and final adoption."""
+    schedule = {}
+    last_monthly = {}
+    if at:
+        for subject, basket in baskets.items():
+            policy = scope[subject]
+            if not policy.get('day_of_month'):
+                continue
+            last_monthly[subject] = trading_decisions.current_decision(db, subject, as_of=at)
+            target = trading_decisions.planned_date(policy, at, last_monthly[subject])
+            following = trading_decisions._next_month(date.fromisoformat(target))
+            next_date = following.replace(day=min(policy['day_of_month'], monthrange(following.year, following.month)[1]))
+            for day in (target, next_date.isoformat()):
+                by_day = schedule.setdefault(basket['currency'], {})
+                by_day[day] = trading_accounts.number(Decimal(by_day.get(day, '0')) + Decimal(basket['budget']))
+    funds = trading_accounts.planning_funds(payload, baskets, schedule)
+    # All monthly plans see the same unsettled capital as the top-up review.
+    portfolio = trading_portfolio.current(db)
+    carried = (portfolio or {}).get('payload', {}).get('monthly_commitments', {})
+    plans = {}
+    for subject, policy in scope.items():
+        if policy['kind'] == 'TOPUP':
+            previous = trading_decisions.current_decision(db, subject, as_of=at)
+            plans[subject] = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
+    remaining = {unit: dict(dates) for unit, dates in schedule.items()}
+    pending = reconcile_monthly_cash(funds, monthly_commitments(carried, last_monthly), plans.values(),
+                                     remaining=remaining)
+    for subject, carried in plans.items():
+        from . import trading_topup
+        policy = scope[subject]
+        if carried.get('issued'):
+            if policy['inputs'].get('sizing') == 'AVAILABLE_CASH_PERCENT':
+                _, _, pending_units = trading_topup.reservations(funds, carried, at)
+                pending += sum(pending_units.values(), Decimal(0))
+            else:
+                issued = carried['issued']
+                refs = trading_topup.settlement_refs(funds, issued, carried.get('settlements', {}))
+                paid = trading_topup.settled_amounts(funds, issued, refs)
+                pending += sum(Decimal(item['amount']) - paid[key] for key, item in issued.items())
+    funds['pool']['outstanding'] = trading_accounts.number(pending)
+    return funds, plans, remaining
 
 
 def run_policies(db, run, release, *, account_ref=None):
@@ -648,43 +709,7 @@ def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_c
             p['baskets'] = baskets
     if account_ref:
         payload = trading_accounts.snapshot(db, account_ref)
-        schedule = {}
-        last_monthly = {}
-        if at:
-            for subject, basket in baskets.items():
-                policy = scope[subject]
-                if not policy.get('day_of_month'):
-                    continue
-                last_monthly[subject] = trading_decisions.current_decision(db, subject, as_of=at)
-                target = trading_decisions.planned_date(policy, at, last_monthly[subject])
-                following = trading_decisions._next_month(date.fromisoformat(target))
-                next_date = following.replace(day=min(policy['day_of_month'], monthrange(following.year, following.month)[1]))
-                for day in (target, next_date.isoformat()):
-                    by_day = schedule.setdefault(basket['currency'], {})
-                    by_day[day] = trading_accounts.number(Decimal(by_day.get(day, '0')) + Decimal(basket['budget']))
-        funds = trading_accounts.planning_funds(payload, baskets, schedule)
-        # All monthly plans see the same unsettled capital as the top-up review.
-        portfolio = trading_portfolio.current(db)
-        carried = (portfolio or {}).get('payload', {}).get('monthly_commitments', {})
-        plans = {}
-        for subject, policy in scope.items():
-            if policy['kind'] == 'TOPUP':
-                previous = trading_decisions.current_decision(db, subject, as_of=at)
-                plans[subject] = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
-        pending = reconcile_monthly_cash(funds, monthly_commitments(carried, last_monthly), plans.values())
-        for subject, carried in plans.items():
-            from . import trading_topup
-            policy = scope[subject]
-            if carried.get('issued'):
-                if policy['inputs'].get('sizing') == 'AVAILABLE_CASH_PERCENT':
-                    _, _, pending_units = trading_topup.reservations(funds, carried, at)
-                    pending += sum(pending_units.values(), Decimal(0))
-                else:
-                    issued = carried['issued']
-                    refs = trading_topup.settlement_refs(funds, issued, carried.get('settlements', {}))
-                    paid = trading_topup.settled_amounts(funds, issued, refs)
-                    pending += sum(Decimal(item['amount']) - paid[key] for key, item in issued.items())
-        funds['pool']['outstanding'] = trading_accounts.number(pending)
+        funds, _, _ = reserved_funds(db, scope, baskets, payload, at)
         for subject, policy in scope.items():
             if policy['kind'] in ('TOPUP', 'MONTHLY'):
                 policy['planning_funds'] = ({**funds, 'hard_limits': policy['inputs']['hard_limits']}
@@ -804,6 +829,58 @@ def assistant_receipt(db, run, report_id=None):
             return {k: link[k] for k in ('report_id', 'record_ref', 'run_ref', 'checked_at')}
     except (Conflict, ValueError):
         return
+
+
+def account_readiness(db, run, release):
+    market = frozen_market(db, run)
+    binding = reference(market)
+    floor = None
+    from .binance_costs import products
+    initial = material(db, run)
+    ref = initial.get('account_snapshot')
+    if ref:
+        account = trading_accounts.snapshot(db, ref)
+        bots = {**account.get('trading_bots_refresh', {}), 'next': 'PINNED'}
+        fees = {'next': 'PINNED', 'pairs': []}
+        main = {'next': 'PINNED', 'coverage': (account.get('web', {}).get('main_api') or {}).get('scopes')}
+        if account.get('web', {}).get('spot_open'):
+            from .binance_spot import scope_status
+            main['spot_open'] = scope_status(account['web']['spot_open'])
+        positions = account.get('cost_account', {}).get('positions', {})
+        totals = {'next': 'PINNED', 'gaps': {
+            a: {'reason': p['gap'], 'total_as_of': p['quantity_as_of']}
+            for a, p in positions.items() if p.get('gap') == 'WALLET_CHANGE_REQUIRES_RECONCILIATION'}}
+        if account.get('overview_check'):
+            totals['browser_gap'] = account['overview_check']
+        valuation_products = {}
+    else:
+        web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
+        account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
+        previous = Entities(db).get('FACT_PROJECTION', trading_accounts.OWNER, as_of=run['known_at'])
+        bots = trading_accounts.trading_bots_refresh(web['payload'] if web else {}, initial, run['known_at'],
+                                                     previous=previous)
+        totals = trading_accounts.spot_totals_refresh(db, run, initial, account.get('web', {}), bots)
+        valuation_products = products(web['payload']) if web else {}
+        scope, policy_status = run_policies(db, run, release) if valuation_products else ({}, {})
+        if (scope and not policy_status.get('unavailable')
+                and any(s.get('check_earn_wallet') or s.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME'
+                        for s in totals.get('cash_sources', {}).values())):
+            floor = trading_accounts._cash_floor(db, run, initial, scope, market, account.get('web', {}))
+        main = trading_accounts.account_refresh(web, run, initial, scope, valuation_products)
+        fees = trading_accounts.spot_fees_refresh(account.get('web', {}), scope, valuation_products,
+                                                   run['known_at'])
+    refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
+                                               run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
+                                               local_check=account.get('local_check'))
+    checks = trading_accounts.evidence_checks(main, totals, refresh, bots, fees, pinned=bool(ref), floor=floor)
+    if floor:
+        totals['verified_floor'] = floor
+    if ref and account.get('evidence_checks'):
+        totals['bound_checks'] = account['evidence_checks']
+    return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh, 'spot_totals_refresh': totals,
+            'evidence_checks': checks,
+            'main_account_refresh': main, 'trading_bots_refresh': bots,
+            'spot_fees_refresh': fees, 'valuation_products': valuation_products}
 
 
 def personal_context(db, run, release):
@@ -1354,13 +1431,24 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     return {**portfolio, 'notification_status': notices} if notices else portfolio
 
 
-def research_records(db, scope):
+def research_records(db, scope, *, at=None):
     owners = Entities(db)
     records, cursor = [], None
     while True:
         page = owners.list(scope=scope, kind='RESEARCH', active=True, after=cursor)
-        records.extend(owners.get('RESEARCH', row['object_id']) for row in page['objects']
-                       if row['object_id'].startswith('trading/'))
+        for row in page['objects']:
+            if not row['object_id'].startswith('trading/'):
+                continue
+            record = owners.get('RESEARCH', row['object_id'], as_of=at)
+            if record and at and record['recorded_ms'] > millis(at):
+                # A result may have been registered after the sealed judgement even with earlier data.
+                from .entities import key
+                revision = db.one('SELECT version FROM entity_versions WHERE entity_key=%s AND known_ms<=%s '
+                                  'AND recorded_ms<=%s ORDER BY known_ms DESC,version DESC LIMIT 1',
+                                  (key('RESEARCH', row['object_id']), millis(at), millis(at)))
+                record = owners.get('RESEARCH', row['object_id'], version=revision['version']) if revision else None
+            if record:
+                records.append(record)
         cursor = page['next']
         if not cursor:
             return records
@@ -1426,10 +1514,20 @@ def valuation_questions(valuations, review, records, inputs):
             if (row['scope'] != 'PUBLIC' or not row['object_id'].startswith('trading/research/')
                     or not _research_assets(payload).intersection(assets)):
                 continue
-            work.append({'request': reference(row), 'question': payload['question'],
-                         'completed': bool(payload.get('result')), 'known_ms': row['known_ms']})
+            ref = reference(row)
+            cited = {'type': 'ENTITY', **ref} in value.get('evidence', ())
+            work.append({'request': ref, 'subject': payload['subject'], 'question': payload['question'],
+                         'assets': sorted(_research_assets(payload).intersection(assets)),
+                         'completed': bool(payload.get('result')), 'known_ms': row['known_ms'],
+                         'recorded_ms': row['recorded_ms'], 'cited_in_valuation': cited})
+        kind = ('OPEN_RISK_UNPRICED' if name in risk else
+                'EXPIRED' if value.get('holding_estimate') else 'MISSING_VALUE')
         questions[name] = {'assets': assets, 'condition_ids': value.get('condition_ids', []),
-                           'gap': missing.get(name) if name in missing else 'OPEN_RISK',
+                           'gap': missing.get(name) if name in missing else 'OPEN_RISK', 'gap_kind': kind,
+                           'by_asset': {a: ('CONTINUE_REQUEST' if any(not w['completed'] and a in w['assets'] for w in work)
+                                            else 'COMPARE_RESULT' if any(not w['cited_in_valuation'] and a in w['assets'] for w in work)
+                                            else 'RECHECK_ASSUMPTIONS' if any(a in w['assets'] for w in work)
+                                            else 'CHECK_EVIDENCE') for a in assets},
                            'countercase': value['holding_case'].get('countercase'),
                            'available_inputs': {a: sorted(inputs.get(a, {})) for a in assets},
                            'research': work}
@@ -1557,10 +1655,11 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
         held = deep_gate.status(db)['claims'].values()
         if any(item.get('issue_id') == issue and item['state'] in {'CLAIMED', 'UNKNOWN'} for item in held):
             raise Conflict('resolve the original research attempt before changing its actual inputs')
-    if previous and previous['payload'].get('result') is not None and previous['payload']['input_digest'] == input_digest:
-        if outcome is None or outcome == previous['payload']['result']:
+    if previous and previous['payload']['input_digest'] == input_digest:
+        if outcome is None or outcome == previous['payload'].get('result'):
             return previous
-        raise Conflict('retained independent result must preserve its original evidence')
+        if previous['payload'].get('result') is not None:
+            raise Conflict('retained independent result must preserve its original evidence')
     entities.put({'kind': 'RESEARCH', 'object_id': issue, 'scope': scope,
                   'active': True, 'payload': {'question': question, 'subject': subject,
                   **({'assets': assets} if assets is not None else {}),
@@ -1937,46 +2036,10 @@ def invoke(db, method, params):
             return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs}
         return personal_context(db, run, release)
     if action == 'personal_ready':
-        binding = reference(frozen_market(db, run))
-        from .binance_costs import products
-        initial = material(db, run)
-        ref = initial.get('account_snapshot')
-        if ref:
-            account = trading_accounts.snapshot(db, ref)
-            bots = {**account.get('trading_bots_refresh', {}), 'next': 'PINNED'}
-            fees = {'next': 'PINNED', 'pairs': []}
-            main = {'next': 'PINNED', 'coverage': (account.get('web', {}).get('main_api') or {}).get('scopes')}
-            if account.get('web', {}).get('spot_open'):
-                from .binance_spot import scope_status
-                main['spot_open'] = scope_status(account['web']['spot_open'])
-            positions = account.get('cost_account', {}).get('positions', {})
-            totals = {'next': 'PINNED', 'gaps': {
-                a: {'reason': p['gap'], 'total_as_of': p['quantity_as_of']}
-                for a, p in positions.items() if p.get('gap') == 'WALLET_CHANGE_REQUIRES_RECONCILIATION'}}
-            if account.get('overview_check'):
-                totals['browser_gap'] = account['overview_check']
-            valuation_products = {}
-        else:
-            web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
-            account = {'web': binance_ledger.personal_view(web['payload'])} if web else {}
-            previous = Entities(db).get('FACT_PROJECTION', trading_accounts.OWNER, as_of=run['known_at'])
-            bots = trading_accounts.trading_bots_refresh(web['payload'] if web else {}, initial, run['known_at'],
-                                                         previous=previous)
-            totals = trading_accounts.spot_totals_refresh(db, run, initial, account.get('web', {}), bots)
-            valuation_products = products(web['payload']) if web else {}
-            scope = run_policies(db, run, release)[0] if valuation_products else {}
-            main = trading_accounts.account_refresh(web, run, initial, scope, valuation_products)
-            fees = trading_accounts.spot_fees_refresh(account.get('web', {}), scope, valuation_products,
-                                                       run['known_at'])
-        refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
-                                                   run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
-                                                   local_check=account.get('local_check'))
-        return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh, 'spot_totals_refresh': totals,
-                'main_account_refresh': main, 'trading_bots_refresh': bots,
-                'spot_fees_refresh': fees, 'valuation_products': valuation_products}
+        return account_readiness(db, run, release)
     if action == 'import_accounts':
-        frozen_market(db, run)
-        return trading_accounts.import_snapshot(db, run, material(db, run))
+        ready = account_readiness(db, run, release)
+        return trading_accounts.import_snapshot(db, run, material(db, run), checks=ready['evidence_checks'])
     if action == 'seed_policy':
         frozen_market(db, run)
         trading_policy.seed(db, release, run)
@@ -2220,7 +2283,7 @@ def report_allocation(records, status, base, edits):
             if 'groups' in plan:
                 from . import trading_proportional
                 terms[subject].update(groups=trading_proportional.actions(plan), retained=plan['retained'],
-                                      retained_text=trading_proportional.retained_text(plan))
+                                      required_clauses=trading_proportional.required_clauses(plan))
                 if plan.get('decision_version') == 2:
                     terms[subject]['required_details'] = trading_proportional.required_details(plan)
             else:

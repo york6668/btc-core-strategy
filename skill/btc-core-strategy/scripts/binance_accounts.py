@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 # Share the scope definitions and response decoding with the installed service.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'service'))
-from btc_node.trading_accounts import OVERVIEW_GAPS, READS, WEB_GAPS, read_scope
+from btc_node.trading_accounts import OVERVIEW_GAPS, PREVIEW_CHANGED, READS, WEB_GAPS, native_blocked, read_scope, review_scopes
 
 
 def now():
@@ -117,8 +117,31 @@ def collect(binary, project):
     return result
 
 
+def restore_preview(run, bridge, response):
+    """Only a confirmed transaction rejection can return this final capture to preview."""
+    if (response.get('ok') is not False or response.get('error') != 'Conflict'
+            or response.get('message') != PREVIEW_CHANGED):
+        return
+    directory = bridge / 'accounts'
+    path = directory / (hashlib.sha256(run['run_id'].encode()).hexdigest() + '.json')
+    with (directory / '.capture.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not path.exists():
+            return
+        receipt = json.loads(path.read_bytes())
+        if (receipt.get('run') != run['run_id'] or receipt.get('release') != run['commit']
+                or receipt.get('overview_check') is not None):
+            return
+        pending = path.with_suffix('.spot')
+        if pending.exists():
+            original = json.loads(pending.read_bytes())
+            if any(original.get(k) != receipt.get(k) for k in ('run', 'release', 'scopes')):
+                raise ValueError('reconcile the two original account receipts')
+        os.replace(path, pending)
+
+
 def capture(config, run, bridge, products=None, *, futures_check=None, local_check=None,
-            preview=False, overview_check=None, spot_ref=None, awaiting_earn_wallet=False):
+            preview=False, overview_check=None, spot_ref=None, evidence_checks=None):
     """Leave the spot preview intact while waiting for the wallet read or a confirmed read gap."""
     if futures_check is not None and (not isinstance(futures_check, str) or futures_check not in WEB_GAPS):
         raise ValueError('futures_check accepts a browser read problem only, never an account value')
@@ -133,16 +156,30 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
     with (directory / '.capture.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if path.exists() or (preview and pending.exists()):
+            existing = json.loads((path if path.exists() else pending).read_bytes())
+            if existing.get('run') != run['run_id'] or existing.get('release') != run['commit']:
+                raise ValueError('account receipt belongs to a different run or release')
             return True
-        if not preview and awaiting_earn_wallet and overview_check is None:
-            return False
+        if not preview:
+            if not evidence_checks or evidence_checks['account']['next'] in ('RECONCILE', 'READ_NATIVE'):
+                raise ValueError('read the current account evidence checks before binding')
+            if overview_check is None and any(k.startswith(('earn.', 'redemption.'))
+                                              for k in review_scopes(evidence_checks, 'overview_check')):
+                return False
         if pending.exists():
             receipt = json.loads(pending.read_bytes())
             if receipt['run'] != run['run_id'] or receipt['release'] != run['commit']:
                 raise ValueError('spot preview belongs to a different run or release')
         else:
-            scopes = ({'main_spot': spot_ref} if spot_ref else
-                      collect(config['binance_account']['codex_cli'], config['project_dir']))
+            if native_blocked(local_check):
+                # Record non-coverage, without switching identities or trying another account endpoint.
+                at = now()
+                scopes = {key: {'tool': tool, 'arguments': args, 'status': 'UNAVAILABLE', 'error': local_check,
+                                'not_requested': True, 'requested_at': at, 'as_of': at}
+                          for key, (tool, args) in READS.items()}
+            else:
+                scopes = ({'main_spot': spot_ref} if spot_ref else
+                          collect(config['binance_account']['codex_cli'], config['project_dir']))
             receipt = {'run': run['run_id'], 'release': run['commit'], 'scopes': scopes}
         if local_check is not None:
             receipt['local_check'] = local_check
@@ -152,7 +189,8 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
             symbols = dict(products or {})
             for name in receipt['scopes']['main_spot'].get('view', {}).get('balances', {}):
                 symbols.setdefault(SPOT_EARN_ASSETS.get(name, name), 'SPOT')
-            receipt['valuation_marks'] = binance_prices.marks(symbols)
+            if 'valuation_marks' not in receipt:
+                receipt['valuation_marks'] = binance_prices.marks(symbols)
             if futures_check is not None:
                 receipt['futures_check'] = futures_check
             if overview_check is not None:

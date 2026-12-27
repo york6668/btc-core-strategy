@@ -353,7 +353,7 @@ def _account_sources(db, run, material, *, preview=False):
     """Read the same original main-spot evidence at preview and at binding."""
     bridge = Path(db.settings.get('native_facts_dir', '/run/btc/facts'))
     path = bridge / 'accounts' / (fingerprint(run['ref'].encode()) + '.json')
-    if preview:
+    if preview and not path.exists():
         try:
             receipt = json.loads(path.with_suffix('.spot').read_bytes())
         except FileNotFoundError:
@@ -361,6 +361,7 @@ def _account_sources(db, run, material, *, preview=False):
                 return None
             receipt = json.loads(path.read_bytes())
     else:
+        # A completed capture takes precedence if interruption left both files.
         receipt = json.loads(path.read_bytes())
     if (receipt['run'] != run['ref'] or receipt['release'] != run['method_version']
             or receipt['scopes'].keys() not in (READS.keys(), LEGACY_SCOPES)):
@@ -408,7 +409,7 @@ def spot_totals_refresh(db, run, material, web, bots):
     sources = _account_sources(db, run, material, preview=True)
     if not sources:
         return {'next': 'READ_MAIN_SPOT', 'gaps': {}}
-    _, previous, scopes = sources
+    receipt, previous, scopes = sources
     spot = scopes['main_spot']
     overview = web.get('overview', {})
     from .binance_spot import SPOT_TOOL, components
@@ -436,7 +437,7 @@ def spot_totals_refresh(db, run, material, web, bots):
                                             and millis(overview['as_of']) >= millis(spot['as_of'])):
         # A total can be recovered from the web. It cannot establish spendable spot cash.
         return {'next': 'CHECK_MAIN_WEB', 'gaps': gaps, 'reason': 'MAIN_SPOT_UNAVAILABLE',
-                'main_spot': spot['status'], 'as_of': spot['as_of']}
+                'main_spot': spot['status'], 'as_of': spot['as_of'], 'local_check': receipt.get('local_check')}
     sources, _ = cash_observation({'scopes': scopes, 'web': web,
                                    'account_window_start': material['market_review']['assessed_at']})
     verify = [u for u, row in sources.items() if row.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME']
@@ -451,10 +452,202 @@ def spot_totals_refresh(db, run, material, web, bots):
                 for s in sources.values()) else (
                     'RECONCILE_EARN_SHARES' if differences else 'USE_VERIFIED_COMPONENTS'),
             'main_spot': spot['status'], 'as_of': spot['as_of'], 'cash_sources': sources,
+            'local_check': receipt.get('local_check'),
             'verify_flexible': verify, 'reconcile_flexible': differences}
 
 
-def import_snapshot(db, run, material):
+def _cash_floor(db, run, material, scope, market, web):
+    """Prove a positive-only increment cannot change payment or size, without binding the account."""
+    from . import trading, trading_entry, trading_proportional, trading_recovery
+    from .binance_costs import products
+    from .binance_spot import merge_payments
+    _, _, scopes = _account_sources(db, run, material, preview=True)
+    spot = scopes['main_spot']
+    if spot.get('status') != 'CURRENT' or (web.get('main_api') and spot.get('tool') != 'BINANCE_API_READONLY'):
+        return None
+    # The preview and final calculation must see the same wallet components and fills.
+    from .binance_spot import SPOT_TOOL, components
+    if spot.get('tool') == SPOT_TOOL:
+        spot['verified_wallets'] = components(web, spot, gaps={})
+    ledger = dict(web)
+    if ledger.get('main_api') and (spot.get('tool') == SPOT_TOOL or 'spot_open' not in ledger):
+        merge_payments(ledger)
+    payload = {'web': ledger, 'scopes': scopes, 'account_window_start': material['market_review']['assessed_at']}
+    policies = [p for p in scope.values() if p['kind'] == 'TOPUP']
+    if len(policies) != 1 or policies[0]['inputs'].get('opportunity_basis') != 'DISCOUNT_RECOVERY':
+        return None
+    baskets = policies[0]['baskets']
+    if not baskets or any(not scope.get(k, {}).get('day_of_month') for k in baskets):
+        return None
+    funds, plans, schedule = trading.reserved_funds(db, scope, baskets, payload, run['known_at'])
+    pool = funds['pool']
+    if pool.get('monthly_disputed') or funds.get('disputed_refs'):
+        return None
+    cash, _, _ = trading_proportional.capital(funds, next(iter(plans.values())), run['known_at'])
+    # A missing mandatory leg independently excludes this basket from funded entry.
+    # A policy price, a previous order or a mark is never a new executable quote.
+    terms = market['payload']['result'].get('valuations', {})
+    if not terms:
+        return None
+    instruments = products(web)
+    closed = not trading_entry.equity_hours(run['known_at'])
+    open_baskets = []
+    for name, basket in baskets.items():
+        if (trading_proportional.value_gaps(terms, basket, run['known_at'])
+                or trading_recovery.impaired_assets(terms, basket['weights'])):
+            continue
+        if any(all(trading_recovery.missing_risk_value(v, asset, run['known_at'])
+                   for v in terms.values() if (v.get('holding_estimate') or {}).get('asset') == asset
+                   and not trading_entry.expired_value(v['holding_estimate'], run['known_at']))
+               for asset in basket['weights']):
+            continue
+        if closed and any(instruments.get(a) == 'EQUITY' for a in basket['weights']):
+            continue
+        open_baskets.append(name)
+    return verified_floor(funds, cash, schedule, open_baskets)
+
+
+def verified_floor(funds, cash, schedule, open_baskets):
+    """No cent threshold. A lower bound needs a proof for all affected dates and currencies."""
+    sources = funds['cash_sources']
+    if (cash.get('base') is None or not schedule or not cash.get('after_contributions')
+            or any(Decimal(row['balance']) < 0 for row in cash['after_contributions'])
+            or any(src.get('funding_recheck') or src.get('spot_recheck') or src.get('gap') == 'PENDING_CREDIT'
+                   for src in sources.values())):
+        return None
+    by_unit = {}
+    pending = funds['pool'].get('monthly_pending_by_currency', {})
+    outstanding = cash.get('pending_topups_by_currency', {})
+    for unit in schedule.keys() | pending.keys() | outstanding.keys():
+        included = sources.get(unit, {}).get('included')
+        dates = schedule.get(unit, {})
+        if included is None or (dates and len(dates) < 2):
+            return None
+        # Deliberately ignore unconfirmed conversions, future income and disputed releases.
+        required = (sum(map(Decimal, dates.values()), Decimal(0))
+                    + Decimal(pending.get(unit, 0)) + Decimal(outstanding.get(unit, 0)))
+        if Decimal(included) < required:
+            return None
+        by_unit[unit] = number(Decimal(included) - required)
+    # Before the size comparison, a discretionary percentage can still land on
+    # another lot or fee tier. Never extrapolate from last round's order size.
+    if open_baskets:
+        return None
+    return {'reason': 'RESERVES_COVERED_NO_FUNDABLE_BASKET', 'after_reserves': by_unit,
+            'remaining_by_date': schedule}
+
+
+def native_blocked(status):
+    return status in ('ACCOUNT_MISMATCH', 'IDENTITY_CHANGED', 'IDENTITY_UNAVAILABLE', 'READ_ONLY_NOT_VERIFIED',
+                      'READER_ACCESS_REQUIRED', 'HTTP_401', 'HTTP_403', 'BINANCE_-2015', 'UNSAFE_PATH')
+
+
+def evidence_checks(main, totals, futures, bots, fees, *, pinned=False, floor=None):
+    """One proposed next step per scope. Refresh hints and prior web sources are not browser requests."""
+    checks = {}
+    status = totals.get('local_check') or futures.get('local_check')
+    preview = totals.get('next') != 'READ_MAIN_SPOT'
+    signed = bool(main.get('spot_ref'))
+    def check(name, action, reason, affects, missing=None):
+        item = {'next': action, 'reason': reason, 'affects': affects}
+        if missing:
+            item['missing'] = missing
+        checks[name] = item
+
+    if pinned:
+        check('account', 'USE', 'PINNED', 'ORIGINAL_SNAPSHOT')
+        return checks
+    if status == 'IMPORT_UNCONFIRMED' and not signed:
+        check('account', 'RECONCILE', status, 'ORIGINAL_IMPORT')
+        return checks
+    if native_blocked(status):
+        check('account', 'LIMITED', status, 'MAIN_ACCOUNT')
+        return checks
+    if not preview:
+        if not signed and not status and main.get('next') == 'READ_MAIN_API':
+            check('account', 'READ_NATIVE', 'READ_MAIN_API', 'MAIN_ACCOUNT')
+        else:
+            check('account', 'READ_NATIVE', 'READ_MAIN_SPOT', 'SPOT_PREVIEW')
+        return checks
+
+    check('account', 'USE' if signed or totals.get('main_spot') == 'CURRENT' else 'LIMITED',
+          'SIGNED_RECEIPT' if signed else totals.get('main_spot') or 'UNAVAILABLE', 'SPOT_CASH')
+    for key, reason in main.get('gaps', {}).items():
+        check('main.' + key, 'LIMITED', reason, 'SCOPED_ACCOUNT_HISTORY', [key])
+    for asset, reason in bots.get('gaps', {}).items():
+        check('bot.' + asset, 'RECONCILE' if reason == 'BOT_WALLET_CONFLICT' else 'REVIEW_WEB',
+              reason, 'HOLDING', [asset])
+    for row in bots.get('trade_checks', ()):
+        if row['next'] == 'MATCHED':
+            continue
+        key = 'bot_history.' + row['asset'] + '.' + row['from']
+        check(key, 'REVIEW_WEB' if row['next'] == 'CHECK_BOT_HISTORY' else 'RECONCILE',
+              row.get('reason', row['next']), 'COST', [row['asset'], row['from'], row['through']])
+    for pair in fees.get('pairs', ()):
+        check('fee.' + pair, 'REVIEW_WEB', 'FEE_UNAVAILABLE', 'EXECUTABLE_COST', [pair])
+    position_current = (futures.get('coverage') in ('MAIN_API_AS_OF', 'MAIN_WEB_AS_OF', 'MAIN_WEB_CONTINUOUS')
+                        and futures.get('confirmed_status') in ('ABSENT', 'PRESENT'))
+    if not position_current:
+        gap = futures.get('gap') or 'POSITION_UNVERIFIED'
+        check('futures', 'RECONCILE' if gap == 'POSITION_CONFLICT' else 'REVIEW_WEB',
+              gap, 'PROTECTION_SIZE', ['BTCUSDT', 'SHORT'])
+    else:
+        check('futures', 'USE', 'VERIFIED_POSITION', 'PROTECTION_SIZE')
+    for field in ('open', 'conditional'):
+        data = (futures.get('readonly_api') or {}).get(field, {})
+        if data.get('gap'):
+            check('futures.' + field, 'LIMITED', data['gap'], 'PENDING_ORDERS', [field])
+    if totals.get('reason') == 'MAIN_SPOT_UNAVAILABLE':
+        check('overview', 'REVIEW_WEB', totals['reason'], 'HOLDING_ONLY', ['main_spot'])
+    for asset, item in totals.get('gaps', {}).items():
+        if item['reason'] != 'RECONCILE_EARN_SHARES':
+            check('total.' + asset, 'REVIEW_WEB', item['reason'], 'HOLDING', [asset])
+    for unit, src in totals.get('cash_sources', {}).items():
+        gap = src.get('gap')
+        if gap == 'RECONCILE_EARN_SHARES' and src.get('check_earn_wallet'):
+            if floor:
+                check('earn.' + unit, 'USE_LOWER_BOUND', floor['reason'], 'SETTLEMENT', [unit])
+            else:
+                check('earn.' + unit, 'REVIEW_WEB', gap, 'SETTLEMENT', [unit])
+        elif gap == 'VERIFY_REDEMPTION_AND_CREDIT_TIME':
+            check('redemption.' + unit, 'USE_LOWER_BOUND' if floor else 'REVIEW_WEB',
+                  floor['reason'] if floor else gap, 'SETTLEMENT', [unit])
+        elif gap:
+            check('funding.' + unit, 'LIMITED', gap, 'SETTLEMENT', [unit])
+    return checks
+
+
+def review_scopes(checks, field):
+    # Only the two existing, read-only failure fields have browser outcomes.
+    scopes = {'overview_check': ('earn.', 'overview', 'total.', 'bot.', 'redemption.'),
+              'futures_check': ('futures',)}[field]
+    return [key for key, item in checks.items() if key.startswith(scopes) and item['next'] == 'REVIEW_WEB']
+
+
+PREVIEW_CHANGED = 'the wallet preview changed; reconcile only the affected wallet before binding'
+
+
+def final_checks(checks, receipt):
+    checks = {key: dict(item) for key, item in checks.items()}
+    if checks['account']['next'] in ('READ_NATIVE', 'RECONCILE'):
+        raise Conflict('resolve the original native account read before binding')
+    for field in ('overview_check', 'futures_check'):
+        awaiting = review_scopes(checks, field)
+        failure = receipt.get(field)
+        if failure and not awaiting:
+            raise Conflict('a browser outcome must belong to an outstanding review scope')
+        if not failure and any(key.startswith(('earn.', 'redemption.')) for key in awaiting):
+            raise Conflict(PREVIEW_CHANGED)
+        if failure:
+            for key in awaiting:
+                checks[key].update(next='LIMITED', browser_gap=failure)
+    for entry in checks.values():
+        if entry['next'] in ('REVIEW_WEB', 'RECONCILE'):
+            entry.update(next='LIMITED', unresolved=True)
+    return checks
+
+
+def import_snapshot(db, run, material, *, checks):
     from .trading import material_key, reference
     if material.get('account_snapshot'):
         return material['account_snapshot']
@@ -464,6 +657,9 @@ def import_snapshot(db, run, material):
     payload = {'connector': 'BINANCE_API_READONLY' if native_source else 'Binance Account',
                'position_owner': 'MAIN', 'scopes': scopes,
                'account_window_start': material['market_review']['assessed_at']}
+    # Recompute at import. A client cannot mark an unverified delta safe by
+    # omitting it from the preview or by claiming a successful browser read.
+    payload['evidence_checks'] = final_checks(checks, receipt)
     if 'overview_check' in receipt:
         if receipt['overview_check'] not in OVERVIEW_GAPS:
             raise ValueError('invalid outcome of main account overview check')
@@ -1041,7 +1237,7 @@ def cash_observation(payload):
                     covered = available
                 elif can_extend and not fresh and same_check:
                     seen = overview.get('assets', {}).get(unit, {}).get('as_of')
-                    check_wallet = not wallet and (not seen or millis(seen) < millis(opened)) and extra >= Decimal('0.01')
+                    check_wallet = not wallet and (not seen or millis(seen) < millis(opened)) and extra > 0
                     if wallet:
                         backing, covered = wallet, available
                 # A smaller observed wallet also limits the estimate when LD is
@@ -1065,7 +1261,7 @@ def cash_observation(payload):
                     redeemable -= unpaired
                     difference += unpaired
                     seen = web.get('overview', {}).get('assets', {}).get(unit, {}).get('as_of')
-                    check_wallet = (not seen or millis(seen) < millis(opened)) and unpaired >= Decimal('0.01')
+                    check_wallet = (not seen or millis(seen) < millis(opened)) and unpaired > 0
         elif ceiling is not None:
             # A signed wallet split corroborates principal beyond LD even before
             # today's redemption limit is known. This remains conditional only.

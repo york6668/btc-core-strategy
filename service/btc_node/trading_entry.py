@@ -108,6 +108,34 @@ def equity_rules(db, ref, asset, at, *, funds=None):
     return filters
 
 
+def _spot_limit_filters(rows):
+    """Match the order simulated by order_fill. MARKET_LOT_SIZE is only for market orders."""
+    filters = {row['filterType']: row for row in rows}
+    if (len(filters) != len(rows) or not {'LOT_SIZE', 'PRICE_FILTER'} <= filters.keys()
+            or not {'NOTIONAL', 'MIN_NOTIONAL'} & filters.keys()):
+        raise Conflict('incomplete or ambiguous rules for a spot limit order')
+    lot, price = filters['LOT_SIZE'], filters['PRICE_FILTER']
+    if not (0 < number(lot.get('minQty'), 'minimum quantity') <= number(lot.get('maxQty'), 'maximum quantity')
+            and number(lot.get('stepSize'), 'quantity step') > 0):
+        raise Conflict('a spot limit order requires its actual lot bounds and step')
+    low, high = (number(price.get(k), k) for k in ('minPrice', 'maxPrice'))
+    number(price.get('tickSize'), 'price tick')  # Explicit zero disables this price rule.
+    if high and low > high:
+        raise Conflict('inconsistent price bounds')
+    for key in ('MIN_NOTIONAL', 'NOTIONAL'):
+        if key in filters:
+            floor = number(filters[key].get('minNotional'), 'minimum notional')
+            if key == 'NOTIONAL' and number(filters[key].get('maxNotional'), 'maximum notional') < floor:
+                raise Conflict('inconsistent notional bounds')
+    return filters
+
+
+def equity_hours(at):
+    # A necessary condition only. A real session receipt is still required for execution.
+    local = utc(at).astimezone(ZoneInfo('America/New_York'))
+    return local.weekday() < 5 and time(9, 30) <= local.time() < time(16)
+
+
 def ask(db, raw, valuation, asset, at, after, *, execution_basis=None, funds=None):
     proof = observed(db, raw, valuation, at, after, execution_basis=execution_basis)
     if proof['source'] not in valuation.get('evidence', ()):
@@ -140,8 +168,8 @@ def ask(db, raw, valuation, asset, at, after, *, execution_basis=None, funds=Non
             raise Conflict('use the native equity BBO, its shares and original source quote time')
         offer_at = datetime.fromtimestamp(frame['T']/1000,timezone.utc).astimezone(ZoneInfo('America/New_York'))
         assess_at = utc(at).astimezone(offer_at.tzinfo)
-        if (offer_at.date()!=assess_at.date() or assess_at.weekday()>=5 or
-                not time(9,30)<=offer_at.time()<time(16) or not time(9,30)<=assess_at.time()<time(16)):
+        if (offer_at.date() != assess_at.date() or not equity_hours(at)
+                or not time(9, 30) <= offer_at.time() < time(16)):
             raise Conflict('use a fresh native equity quote from the current regular session')
         meta=db.metadata('trading.public.'+proof['source']['digest'].removeprefix('sha256:')) or {}
         session=(meta.get('direct_book_receipt') or {}).get('regular_session') or {}
@@ -184,7 +212,7 @@ def ask(db, raw, valuation, asset, at, after, *, execution_basis=None, funds=Non
                 or any(number(level[1], 'native ask quantity') <= 0 for level in asks)):
             raise Conflict('use the ordered price and quantity levels from the native book')
         proof.update(observed_ms=millis(receipt['requested_at']), quantity=asks[0][1], asks=asks,
-                     filters={f['filterType']: f for f in rows[0]['filters']}, bids=record.get('bids', []),
+                     filters=_spot_limit_filters(rows[0]['filters']), bids=record.get('bids', []),
                      update_id=record['lastUpdateId'])
     elif isinstance(record, dict):
         pair = record.get('symbol', record.get('asset'))
@@ -399,7 +427,9 @@ def order_fill(offer, principal, weight, funds, currency):
             affordable = max(affordable, min(quantity, target / price))
         if not remaining:
             break
-    if remaining and (not step or remaining >= step * price):
+    # Only a further whole lot affordable at the last limit requires deeper offers.
+    # Better fills release cash after execution, not while the limit is reserved.
+    if remaining and (not step or target >= (quantity // step + 1) * step * price):
         return {'covered': False, 'gap': '可见卖盘不足', 'visible_notional': dec._amount_text(target - remaining)}
     if step:
         quantity = (affordable // step) * step

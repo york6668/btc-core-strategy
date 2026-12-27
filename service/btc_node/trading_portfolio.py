@@ -56,6 +56,10 @@ def cloud_reviews(previous, updates, run, *, db=None):
             raise ValueError('use each original cloud result once')
         seen.add(key)
         old = prior[key]['source'] if key in prior else None
+        if old and source['partial'] and not old['partial']:
+            raise Conflict('retain the previously verified full review under its original identity')
+        if old and prior[key]['disposition'] == 'PENDING' and source['partial'] and row['disposition'] != 'PENDING':
+            raise Conflict('a truncated original cannot close a pending review')
         if key[0] == 'activity':
             _check_activity(db, source, run, old)
         else:
@@ -261,8 +265,9 @@ def _choice(record):
     result = payload['result']
     choice = {key: result[key] for key in ('decision', 'amount', 'month', 'planned_date', 'defer_until', 'cover_timing') if key in result}
     if 'groups' in result.get('topup', {}):
-        from .trading_proportional import actions, decision_terms
+        from .trading_proportional import actions, decision_terms, payment_terms
         choice['groups'] = decision_terms(actions(result['topup']))
+        choice['payment'] = payment_terms(result['topup'])
     elif 'topup' in result:
         plan = result['topup']
         watch = plan.get('watch') or {}
@@ -323,7 +328,7 @@ def compare_members(database, prior_refs, records, reuse, reviews):
             if relation in ('CONTINUE', 'READY') and prior_choice != current_choice:
                 raise ValueError('changed action, amount, month or established price terms need a revised assessment')
             if relation == 'REPRICE' and any(prior_choice.get(k) != current_choice.get(k)
-                                             for k in ('decision', 'amount', 'currency', 'month', 'conditional_actions', 'plan_steps', 'groups')):
+                                             for k in ('decision', 'amount', 'currency', 'month', 'conditional_actions', 'plan_steps', 'groups', 'payment')):
                 raise ValueError('repricing the same arrangement must preserve its action and size')
             if relation == 'ADDITIONAL' and decisions.binding(current_record) == previous:
                 raise ValueError('an additional action must be a separately assessed choice')

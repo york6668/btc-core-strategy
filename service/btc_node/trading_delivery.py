@@ -617,13 +617,18 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         risk_explained = bool(previous and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and
                               any(result.get(k) and not previous.get(k) for k in ('risk_acceptance', 'case_basis', 'unit_assessment')))
         value_changed = entry_changed = False
+        payment_change = False
+        if previous.get('topup', {}).get('groups') and result.get('topup', {}).get('groups'):
+            from .trading_proportional import payment_terms
+            payment_change = payment_terms(previous['topup']) != payment_terms(result['topup'])
+            risk_explained = risk_explained or payment_change
         if previous and member['payload']['policy']['kind'] == 'MONTHLY':
             value_changed = _monthly_premise(previous) != _monthly_premise(result)
         if prior_size and size:
             from .trading_topup import cash_order, funding_paths
             value_changed = list(cash_order(prior_size['scenarios']).values()) != list(cash_order(size['scenarios']).values())
             old_risk, new_risk = prior_size.get('risk_tradeoff') or {}, size.get('risk_tradeoff') or {}
-            risk_explained = (funding_paths(prior_size) != funding_paths(size)
+            risk_explained = (risk_explained or funding_paths(prior_size) != funding_paths(size)
                               or any(old_risk.get(k) != new_risk.get(k) for k in ('source', 'quote'))
                               or bool(prior_size.get('decisive_factor') and size.get('decisive_factor') and
                                       prior_size['decisive_factor'] != size['decisive_factor']))
@@ -646,6 +651,15 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
             elif entry_changed:
                 focus = size['reconsider_when']
         after = next((s for s in trading_report.sentences(focus) if s not in comparison), None)
+        if payment_change:
+            from .trading_proportional import required_clauses
+            clauses = required_clauses(result['topup'])
+            prior_clauses = required_clauses(previous['topup'])
+            new_clause = next((line for line in clauses if line not in prior_clauses and line not in before), None)
+            if new_clause:
+                after = new_clause
+            elif not after:
+                raise Conflict('explain the change in payment constraints or outstanding order exposure')
         if not after and size and (value_changed or risk_explained or entry_changed or changed):
             raise Conflict('revise the basket sizing reason or entry condition to explain what changed for the reader')
         if after:
@@ -882,7 +896,7 @@ def _futures_observation(policy, *, brief=False):
         issue = trading_accounts.WEB_GAPS.get(check.get('browser_gap'))
         return text + local_issue + reason + ('，' + issue if issue else '') + '，需重核当前仓位。'
     if gap == 'UNRESOLVED_FILLS':
-        return text + local_issue + '后续成交无法唯一还原仓位，需重核主账户仓位页。'
+        return text + local_issue + '后续成交无法唯一还原仓位，需重核主账户实仓与成交截止时间。'
     issue = trading_accounts.WEB_GAPS.get(gap, '本轮没有新的主账户仓位核对记录')
     if policy['position_status'] == 'LAST_VERIFIED' and observation:
         prior = check.get('prior_readonly_api') or {}
@@ -902,7 +916,7 @@ def _futures_observation(policy, *, brief=False):
                 text += '同次核对' + '、'.join(counts) + '。'
         return text + local_issue + '此后变化待核，' + issue + '。'
     recovery = ('验证后同步仓位与成交' if gap in ('LOGIN_REQUIRED', 'VERIFICATION_REQUIRED')
-                else '需从主账户网页补核仓位与成交')
+                else '需补核主账户实仓与成交')
     return text + local_issue + issue + '，' + recovery + '。'
 
 

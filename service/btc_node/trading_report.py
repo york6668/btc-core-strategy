@@ -296,8 +296,13 @@ def check_allocation_amounts(item, text, terms):
         return
     if terms.get('kind') == 'TOPUP' and 'groups' in terms:
         from .trading_proportional import action_text
-        if any(action_text(group) not in text for group in terms['groups'].values()) or terms['retained_text'] not in text:
-            raise Conflict('show each adopted basket action and the retained available cash')
+        if any(action_text(group) not in text for group in terms['groups'].values()):
+            raise Conflict('show each adopted basket action')
+        # A previously frozen edition retains its original, exact cash clause.
+        required = terms['required_clauses'] if 'required_clauses' in terms else [terms.get('retained_text')]
+        if not isinstance(required, list) or any(not isinstance(line, str) or not line.strip() or line not in text
+                                                 for line in required):
+            raise Conflict('preserve the adopted payment constraints and outstanding order exposure')
         if any(clause not in text for clause in terms.get('required_details', ())):
             raise Conflict('preserve first or further entry terms, conditional limits and off-policy research separately')
         return

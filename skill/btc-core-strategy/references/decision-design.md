@@ -81,7 +81,11 @@ BTC 的链上已实现市值与供应量可估计持有人上次转移的成本�
 
 先说明谁在什么条件下必须持有、需要持有多久、怎样减少持币量。把实际用途、可流通与可售供给、持有成本和平台风险连到边际需求。可参照 [Multicoin 对 BNB 的早期分析](https://multicoin.capital/2019/02/19/binance-coin-analysis-and-valuation/)和 [Hayes 对 HYPE 的情景研究](https://cryptohayes.substack.com/p/hype-man)，先核当前机制和持币人实际取得的利益。项目收入不能直接当作持币人现金流。
 
-BNB 逐期核 BNB 原币实付、交易数和笔均实付，区分调费、应用结构变化与真实需求流失。另看 [BNB Chain 质押](https://www.bnbchain.org/en/bnb-staking) 和[供应机制](https://www.bnbchain.org/en/what-is-bnb)。`staking` 只记录展示总量及抓取时点，前后差可能含奖励或口径变化，净流入需另证。美元计费受币价影响。[DefiLlama 的 BSC 计算方法](https://github.com/DefiLlama/dimension-adapters/blob/master/fees/bsc.ts)中由链费推算的销毁与费用同源。另核逐块实际销毁、季度自动销毁和流通变化，算已减少的供应只扣一次。
+先定位同产品、同用途和同期限的原题。`review.valuation_questions` 区分 `MISSING_VALUE`、`EXPIRED` 和 `OPEN_RISK_UNPRICED`。按 `by_asset` 查看原请求、结论和估值实际引用。`CONTINUE_REQUEST` 接续原题，`COMPARE_RESULT` 读回正式结果并与原条件逐项比较，`RECHECK_ASSUMPTIONS` 检验新事实能否推翻旧推导，`CHECK_EVIDENCE` 核缺失的原件。名称相近不证明同一权益。多产品研究列出受影响的产品代码。沿用有效结论时写下仍成立的理由和下次能改判的事实。没有新证据或新问题，不换措辞重复立题。迟于本轮冻结的成果只在下次适用时消费。
+
+把持币需求分成支付周转、资格门槛和长期持有，按实际付费、补充周期及参与者范围去重。供给按同一时间窗核流通、释放、锁定及净销毁。只有可用外部计价证明的需求金额与同口径可用供给才能相除。只有链上币数时，先求边界或使用独立的相对价值。季度自动销毁含价格输入，不能据其循环证明价格合理。费用折扣、链上消耗、回购和交易所利润分别检验归属。没有财报不阻止研究。
+
+BNB 逐期核 BNB 原币实付、交易数和笔均实付，区分调费、应用结构变化与真实需求流失。`holding_inputs.BNB.staking` 采用 BSC 已确认区块。同高度按 [StakeHub](https://github.com/bnb-chain/bsc-genesis-contract/blob/master/contracts/StakeHub.sol) 的验证者顺序核池数和投票权，零投票权另读对应 [StakeCredit](https://github.com/bnb-chain/bsc-genesis-contract/blob/master/contracts/StakeCredit.sol) 的 `totalPooledBNB`。余额含奖励。`chain_as_of` 是观测时点，`retrieved_at` 是可知时点。`after_market_cutoff` 的观察只能影响其后判断，不回填整点。只对同口径原件求差，单列池数变化，不能据此推定解锁卖出。旧网页展示只保留当时抓取时间。美元计费受币价影响。[DefiLlama 的 BSC 计算方法](https://github.com/DefiLlama/dimension-adapters/blob/master/fees/bsc.ts)中由链费推算的销毁与费用同源。另核逐块实际销毁、季度自动销毁和流通变化，算已减少的供应只扣一次。
 
 `open_interest.circulating_supply` 来自[币安持仓量原件](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data)内的 [CMC 流通量估计](https://support.coinmarketcap.com/hc/en-us/articles/360043396252-Supply-Circulating-Total-Max)。时点取该笔观察。与 BNB 数量计的未平仓量分开看，流通变化不能直接解释成解锁、卖出或质押赎回。
 
@@ -91,11 +95,17 @@ BNB 逐期核 BNB 原币实付、交易数和笔均实付，区分调费、应�
 
 `holding_estimate.relative_terms` 提供 anchor、unit、source、quote、basis 及 base、adverse、适用的 risk_value 和 delayed 比价。anchor 是同一份 valuations 中独立估值的键。以 BNB 为例，unit 用 `BTC/BNB`，代表每枚 BNB 值多少 BTC。基准、压力和风险持续分别用对应的 BTC 单位价值乘对应比价。币种、持有期或检查点要一致。给原文引据，说明比价方向和幅度、最强反例及风险传导。若 BTC 的风险被抵消，给 offset_basis 和风险时比价，若有剩余损失则用 OPEN_RISK 和 risk_basis。由服务计算终值，避免重复计入共同冲击。
 
+只有同情景双边界限时，保留 `holding_value_gap`。`holding_bounds` 给出 asset、currency、premise、valid_until 和同一 horizon_days 或 checkpoint。用 `relative_terms={anchor,unit,source,quote,basis,pairs}` 提交有独立支撑的配对，各项为 `{anchor_value,ratio,basis}`。需覆盖所选基准币情景的两端。基准币风险未解除时用该风险下的价值。共同冲击只计一次。逐项说明参照事件和排除理由，不能把互不相容的高低端交叉相乘。系统推导 low 与 high。只有单边证据就只写缺口与单边门槛，不填双边值。
+
+在 `topup_comparison` 与正式组合按实际净数量、闲置资金和退出费核 `attribution.paired_net_exits`。跨过成本且没有独立理由排除一侧时留待核。最有利情景仍不能打平时可据此等待。仅凭下界为正也不增加预算或改配。证据到期、错币种、错期限、缺盘口时，保留可核事实和对应限制。
+
 到个人阶段，若两项组合只有一项缺值，可用 `missing_exit_break_even` 中各情景的 `relative_exit` 反推打平比价。用已估成分同情景的每单位毛价作分母，以现有汇率和已核费率把缺项的整笔所需净额还原为毛额，再除以净得数量与分母。required_ratio 对照留存本金，required_ratio_vs_wait 另含已核的边际等待收益。在相同期限定价时，observations_at_or_above 按本组 relative_history.direction_checks 顺序列出达到本金打平比价的窗口数。另查实际获得报价的条件、可用数量和共同压力。该试算不改变公开估值和正式预留。
 
 ### 原股与代币
 
 按公司分别建立经营情景。MiniMax 核付费用户、实际单价、推理支出和现金回收。智谱区分云端 API 与本地部署的交付、毛利和回款期。用能核实的当期产品、客户、合同、经营数据约束增长和资本开支，区分局部样本与整体，标价、调用量、订单和收款分别核对。无需等待下一份财报。把当前估值隐含的经营要求与能支持的范围对照。说明什么证据会推翻估计。
+
+MiniMax 分开计付费订阅、开放平台及企业收入，用实际留存、付费转化和已实现单价。固定套餐调用增加先进入推理成本。智谱把云端按实付用量、部署按交付验收和回款期计算，产品与部署口径对到同一收入总额。分别形成按期、延后及压力路径。按同一检查点扣推理履约、经营费和税，计净再投资和营运资金。以有依据的销售资本比估净再投资时不得重复扣同一扩产。算企业价值后沿 `share_terms.capital_cases` 对账净债务、每笔可转债的偿还或转股、稀释股数、每枚权益、汇率和净退出成本。锁定期未过时不能假定现在可转股。经营依据、原股价值和代币交易障碍分开。
 
 原股单价已有依据时沿用 share_terms。若从企业价值出发，按同一币种和数量单位，在 `share_terms.capital_cases` 按 base、adverse 及适用的 risk_value、delayed 分列 enterprise_value、cash、debt、shares、convertibles、basis、source、quote。用经营假设推导企业价值和检查点可用现金。债务与摊薄份额先剔除单列的可转债。convertibles 按同一债项标识在每种情景下选 repayment 或 new_shares 之一，无债项时用空对象。按企业价值加现金、减债务及偿还额，除以含转股的份额，再按 rights 及 fx 的原始数值、方向和时间换成每枚代币价值。核清同窗报价、每枚权利和实际可得分配，退出费用在个人比较中计算。
 
@@ -231,6 +241,7 @@ current_spot.paths 逐腿按可见卖盘、限价规则和数量步长核支出�
 - 先核 `receipt.equity_info`。本轮已核美元规则随盘口自动采用。明确未上市或限制交易时停止对应买入比较。接口缺项才用 `trading.evidence` 留存币安[股票交易参数](https://www.binance.com/en/trade-parameters?biz=stocks)原表，传 `rules:{source,header,quote}`，保留原表头和对应代码完整一行、分隔符及所有单位。USDC 限额按本轮汇率换算只作比较。`USD_ORDER_RULES` 仍待核，不得当作美元下单依据。
 - 逐单费用取币安[股票费率表](https://www.binance.com/en/fee/stocks)和[普通用户公告](https://www.binance.com/en/support/announcement/detail/6c580eb861774e5aaf99d1736c8f582e)的英文原件，分别用 `trading.evidence` 留存。保留生效日期、所有档位、逐单取高、进位和换汇条款。预览与采纳用同一 `fees`，`stock_notice` 传公告的 BLOB 引用，`legs[资产]` 传 `{currency:"USD",source,quote,rate_pct,minimum}`，引用费率表及原文，按已核普通用户档测算，不假定个人折扣。休市或缺报价、规则、换汇、费用依据时，对应项只作估值或条件比较。
 - 数量预览用 sizes、books 和费用来源。按本组风险选择有意义的候选比例，查看 outcomes、return_ranges_pct、追加本金及共同下行。报告只选改变决定的数字。波动、相关性和压力情景供判断风险承受能力，金额由配置作者解释。有可用资金的 WAIT_PRICE、WAIT_EVIDENCE 至少测一档小额。给 sizes 的 BUY、WAIT 同时给 recovery.alternative_pct、tradeoff、staged。前者选已测不同档位或相对买入的留存 0，后两项写明为何优于该金额及分批节奏与错失代价。report_tradeoff=true 仅用于取舍影响正文时，tradeoff 接在“与…相比，”之后。无资金或独立受损暂停时，允许说明实际约束。 BUY 比较可成交档位和现金，只有一档时标明相邻档限制。对拟买和有依据的条件金额，核对 capacity 中原敞口、追加、共同下行损失、当期支付币种与未来两期预留后的余力。选择能在进一步下跌后仍保留合理下一批的金额。默认试算再来同一档，采用另一可负担档位用 recovery.next_pct 和 next_size_reason 解释。试算不预先分配下一批。组合汇总后按结算币核实际占用并列下一批可能的换币需要。新价格跨过含费折价或经济证据改变就重算。首笔与后续金额都由风险和价格决定，不预设比例、天数或单次亏损限额。
+- 现货盘口按能立即成交的限价单试算，按 `LOT_SIZE` 取整，按末档限价核 `PRICE_FILTER` 和 `MIN_NOTIONAL` 或 `NOTIONAL`，按逐档实际价格计成本。低价成交节余不能预先用于抬高本单限价。`MARKET_LOT_SIZE` 只适用于市价单。缺少限价规则时不确认可成交量。股票代币按本产品的最小股数和步长分别验证。
 - 先让系统按 books、fees、原权重、最小名义金额与步长求 trade_band、最低可投档、相邻档和深度或资金边界，结合已有敞口和共跌风险另测有意义的 sizes。沿用固定比例、是否已亏损和是否反转都不能替代估值。报价与费用齐备时先不填 sizes 看自动候选，再选 pct。verified base 只计已核资金。缺额可能改判时另试 funding_basis=CONDITIONAL，条件金额只用于复核，禁止用条件资金提交 BUY。只有一档可行就量化下一档受限原因。
 - 对直接用同币种买入的现货组合，若每腿都有同轮报价、有效主账户吃单费率且手续费从收到的资产扣取，预览和正式采纳都可只给档位 `pct`。正式买入仍须在 `basket_comparison` 绑定原盘口和各腿费用。另给 `cost_pct` 测其他费用假设，或有换汇、公开费率等其他条件时，逐档写明 `cost_basis`。
 - 每组预览顶层给 loss_capacity={lower_usd,upper_usd?,basis}，采纳时放 recovery 内。用现有仓位、已承诺风险、共同下跌、用款日期和能继续积累的余力解释可承受的合计压力损失及依据。按证据支持的下限采纳，区间上部仅作条件试算。风险金额不占现金。无法支持上限时保留条件金额或关键缺口，禁止为通过校验倒推阈值。BUY 的 recovery 还给 minimum_edge_pct、discount_basis，按整组净得数量、价差、汇率、买入费和退出费估算 net_after_exit，论证多少折价可补偿剩余风险。若有更大一档，给 scale_up_reason。若高于个别 ideal_price，给 basket_tradeoff，比较多付金额与暂留该腿后的风险，已计入的成本不重扣。硬限取正式政策和沿用的有效约束，VALUE、CONFIRMATION 都守。多组竞争用 topup_comparison.groups 按组给同一预览字段、pct、minimum_edge_pct、loss_capacity、可选 next_pct，再比较 joint_preview_only 的缩小、延后、仅一组和留存，按 retention_reason 采纳一套可行金额。
@@ -254,11 +265,13 @@ current_spot.paths 逐腿按可见卖盘、限价规则和数量步长核支出�
 
 早前政策的决定继续依其原绑定读取。当前补仓的机会与定额依上述折价和修复判断，账户理财收益沿账本核算。市场实际利率通过资产估值及融资条件影响风险回报。
 
+完整记录利息、奖励、分红和费用。先在同一报价、政策和付款时点排除尾差复算，再与上次正式决定和最近实收分别比较。检查累计是否触及最小可成交档、同日支付、整组压力、下一批、原理由或解除条件。先按交易类型及实际深度核整组步长、名义金额和费用，非单调成本需逐档复算。原生盘口试算用可立即成交的限价单，不能套用纯市价单过滤条件。未核的增量不支持支出，缩减已计资金时须重判。不要为收益归因补网页或提高小数精度。若只改变流水就留在账本。限制改变即使投入仍为零也要复评。维持且无新风险、纠正、到期或日报义务时按原规则静默。
+
 ## 保护、减持与事后收益
 
 按 pending_short 核委托尚未成交的余量、已触发子单、仅减仓和全平。互斥关系只按可核关联处理，成交归属不清就限制规模。已有空单加可能新增量后的缺口为 additional_ceiling_btc，已挂回补后的可平上限为 coverable_btc。普通与条件挂单都不算实仓。实核空仓只比较继续空仓和新开。持仓要分清保留、增加、首次减保和退出。REDUCE 有实仓、已核 BTC 敞口及当轮盘口时，在 protection 给 partial_cover_btc，说明首次规模依据及余仓改判条件。该比较受卖一深度与可平量限制。opening_limit 只作名义上界，保证金模式、杠杆、联合抵押状态、深度、费率或资金费未明时逐项限制，现货科技组及定投计划不换算为 BTC。
 
-每轮先从原生 `trading.personal_ready` 查本轮主账户实核。宿主按需自动刷新合约，仍缺失时在绑定前[核对网页并更新 Docker](binance-web.md)。按 `account_view.futures_refresh` 区分实际仓位、已核时点、来源、委托和成交截止。网页和本机已验收的只读接口都能证明各自时点的主账户仓位。历史委托的 NEW、挂单数、已撤委托或其他产品的仓位均不能代替 BTCUSDT 空单。直接核到空单时按该时点的数量、开仓均价与实际受保护敞口比较。存在未结普通或条件委托时，按 `readonly_api` 里各自的 `pending` 方向、剩余量、触发价及是否仅减仓逐笔考虑成交后的保护，避免重复调整。全平指令按可平余量判断，不累计互斥委托。实仓未核时说明实际原因、恢复条件和两种仓位下的首选。
+每轮先从原生 `trading.personal_ready` 查本轮主账户实核。宿主按需自动刷新合约，仅 `evidence_checks.futures.next` 为 `REVIEW_WEB` 时在绑定前[核对网页并更新 Docker](binance-web.md)。按 `account_view.futures_refresh` 区分实际仓位、已核时点、来源、委托和成交截止。网页和本机已验收的只读接口都能证明各自时点的主账户仓位。历史委托的 NEW、挂单数、已撤委托或其他产品的仓位均不能代替 BTCUSDT 空单。直接核到空单时按该时点的数量、开仓均价与实际受保护敞口比较。存在未结普通或条件委托时，按 `readonly_api` 里各自的 `pending` 方向、剩余量、触发价及是否仅减仓逐笔考虑成交后的保护，避免重复调整。全平指令按可平余量判断，不累计互斥委托。实仓未核时说明实际原因、恢复条件和两种仓位下的首选。
 
 按同一风险窗口看承受回撤、减少现货和保护后的组合净效果。保护用于重大损失风险，依据持续性、剩余敞口及保护净值裁决，风险消退或成本超过剩余价值时减弱或退出。空仓比较维持零与新开，有仓比较加强、保留、减弱和退出，仓位未知给每 BTC 条件方向并说明核实范围。核实时间只证明当次状态。
 

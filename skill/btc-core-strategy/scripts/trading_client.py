@@ -218,16 +218,21 @@ def request(config, run_id, arguments, stdin):
     def personal_ready(*, refresh):
         binding = call('trading.personal_ready', {})
         result = binding.get('result') or {}
-        check = result.get('futures_refresh') or {}
-        bots = result.get('trading_bots_refresh') or {}
+        checks = result.get('evidence_checks') or {}
+        task = checks.get('account') or {}
         fees = result.get('spot_fees_refresh') or {}
-        due = fees.get('pairs') if fees.get('next') == 'CHECK_MAIN_WEB' else []
+        due = fees.get('pairs') or []
         main = result.get('main_account_refresh') or {}
-        needs_local = (main.get('next') == 'READ_MAIN_API' or 'CHECK_MAIN_WEB' in (check.get('next'), bots.get('next'))
-                       or bool(bots.get('web_fallback')) or bool(due))
+        # Old services can complete their original native reads. No legacy UI hint
+        # grants permission to browse or to bind an unevaluated preview.
+        needs_local = (task.get('next') == 'READ_NATIVE' and task.get('reason') == 'READ_MAIN_API'
+                       if task else main.get('next') == 'READ_MAIN_API' and not main.get('spot_ref')
+                       and (result.get('spot_totals_refresh') or {}).get('next') == 'READ_MAIN_SPOT')
         if (not refresh or not config.get('binance_account') or not binding.get('ok')
                 or result.get('account_snapshot')):
             return binding
+        if task.get('next') == 'RECONCILE':
+            return {'ok': False, 'error': 'Conflict', 'message': '先核收同一主账户操作，不能改道或重复读取。'}
         status = None
         if needs_local:
             sys.path.insert(0, str(release / 'service'))
@@ -245,12 +250,13 @@ def request(config, run_id, arguments, stdin):
                 if status == 'IMPORT_UNCONFIRMED' and not main.get('spot_ref'):
                     # Resume the original operation on re-entry. Never pin a failed fallback over an unknown import.
                     raise ValueError('核对原只读回执的 Docker 导入结果后再绑定个人快照')
-        preview = (result.get('spot_totals_refresh') or {}).get('next') == 'READ_MAIN_SPOT'
+        step = (result.get('evidence_checks') or {}).get('account')
+        preview = (step.get('next') == 'READ_NATIVE' if step else
+                   (result.get('spot_totals_refresh') or {}).get('next') == 'READ_MAIN_SPOT')
         if preview:
             from binance_accounts import capture
             capture(config, run, Path(config['docker_service']['fact_bridge_dir']), preview=True,
                     local_check=status, spot_ref=main.get('spot_ref'))
-        if preview:
             # Only the service readback can establish an actionable position.
             binding = call('trading.personal_ready', {})
         if status and binding.get('ok') and not binding['result'].get('account_snapshot'):
@@ -303,26 +309,31 @@ def request(config, run_id, arguments, stdin):
             sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
                        policy_only=not (method == 'trading.personal' and params.get('operation_records')))
             if config.get('binance_account') and not binding['result'].get('account_snapshot') and capture_account:
-                from binance_accounts import capture
+                from binance_accounts import capture, restore_preview, review_scopes
                 check = binding['result']['futures_refresh']
                 totals = binding['result'].get('spot_totals_refresh', {})
-                due = [u for u, source in totals.get('cash_sources', {}).items() if source.get('check_earn_wallet')]
+                checks = binding['result'].get('evidence_checks') or {}
+                due = [k.split('.', 1)[1] for k in review_scopes(checks, 'overview_check')
+                       if k.startswith(('earn.', 'redemption.'))]
+                for field in ('overview_check', 'futures_check'):
+                    if field in params and not review_scopes(checks, field):
+                        raise ValueError('仅在对应账户范围确需网页复查且实际未补齐时提供失败原因')
                 ready = capture(
                     config, run, Path(config['docker_service']['fact_bridge_dir']),
                     binding['result'].get('valuation_products', {}),
-                    local_check=check.get('local_check'),
+                    local_check=totals.get('local_check') or check.get('local_check'),
                     spot_ref=binding['result'].get('main_account_refresh', {}).get('spot_ref'),
-                    awaiting_earn_wallet=bool(due),
-                    overview_check=(params.get('overview_check') if ordinary_personal and
-                                    totals.get('next') == 'CHECK_MAIN_WEB' else None),
-                    futures_check=params.get('futures_check') if ordinary_personal and check['next'] != 'READY' else None)
+                    evidence_checks=checks,
+                    overview_check=params.get('overview_check') if ordinary_personal else None,
+                    futures_check=params.get('futures_check') if ordinary_personal else None)
                 if not ready:
                     return {'ok': False, 'error': 'Conflict',
                             'message': '、'.join(due) + ' 需核实同轮现货和理财分项，个人快照尚未绑定。'
-                            '先按 CHECK_MAIN_WEB 补一次同轮钱包总览，回读 trading.personal_ready 再继续。'
+                            '按 evidence_checks 中 REVIEW_WEB 的具体缺项复查一次，回读 trading.personal_ready。'
                             '无法补齐时用 trading.personal 的 overview_check 说明实际缺口，继续采用已核下限。'}
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
                 if not imported['ok']:
+                    restore_preview(run, Path(config['docker_service']['fact_bridge_dir']), imported)
                     return imported
     if method == 'trading.personal':
         seeded = call('trading.seed_policy', {}, 'trading-policy:' + key)

@@ -1590,7 +1590,8 @@ def _market_valuations(database, valuations, condition_ids, evidence, theses, at
     for name, terms in valuations.items():
         key = _text(name, 'valuation subject')
         estimate = terms.get('holding_estimate') if isinstance(terms, dict) else None
-        if isinstance(estimate, dict) and 'relative_terms' in estimate:
+        bounds = terms.get('holding_bounds') if isinstance(terms, dict) else None
+        if any(isinstance(value, dict) and 'relative_terms' in value for value in (estimate, bounds)):
             relative[key] = terms
         else:
             checked[key] = _valuation(database, key, terms, condition_ids, evidence, theses)
@@ -1670,6 +1671,60 @@ def _relative_estimate(database, estimate, state, sources, anchors, at):
             result['base_basis'] = spec['basis']
         if parent.get('risk_method') == 'SUPPORTED_LOWER_BOUND' and 'risk_value' in bands:
             result['risk_method'] = 'SUPPORTED_LOWER_BOUND'
+    return result
+
+
+def _relative_bounds(database, bounds, state, sources, anchors, at):
+    """Use complete, jointly supported endpoints without promoting them to a central estimate."""
+    from .trading_entry import expired_value
+    spec = bounds['relative_terms']
+    if (not isinstance(spec, dict) or set(spec) != {'anchor', 'unit', 'source', 'quote', 'basis', 'pairs'}
+            or not isinstance(spec['pairs'], list) or len(spec['pairs']) < 2):
+        raise ValueError('give jointly supported anchor and ratio pairs and evidence for both limits')
+    anchor = (anchors or {}).get(_text(spec['anchor'], 'independent anchor')) or {}
+    parent = anchor.get('holding_estimate') or {}
+    parent_state = (anchor.get('holding_case') or {}).get('state')
+    if (not parent or parent['asset'] == bounds['asset'] or parent['currency'] != bounds['currency']
+            or spec['unit'] != parent['asset'] + '/' + bounds['asset']
+            or state not in ('INTACT', 'OPEN_RISK') or parent_state not in ('INTACT', 'OPEN_RISK')
+            or expired_value(parent, at) or expired_value(bounds, at)):
+        raise ValueError('bind supported products, common currency and current anchor/product units')
+    if parent.get('checkpoint') or bounds.get('checkpoint'):
+        aligned = (parent.get('checkpoint') and bounds.get('checkpoint')
+                   and utc(parent['checkpoint']) == utc(bounds['checkpoint'])
+                   and not parent.get('horizon_days') and not bounds.get('horizon_days'))
+    else:
+        aligned = parent.get('horizon_days') and parent['horizon_days'] == bounds.get('horizon_days')
+    if not aligned or spec['source'] not in sources:
+        raise ValueError('bind the original evidence and same expiry or explicit holding period')
+    _text(spec['basis'], 'why the paired scenarios cover both limits')
+    _quoted_observation(database, spec['source'], _text(spec['quote'], 'observed relative evidence'), valuation=True)
+    key = 'risk_value' if parent_state == 'OPEN_RISK' else 'base'
+    if key not in parent:
+        raise ValueError('a shared open risk requires a priced anchor under that risk')
+    band = parent.get('ranges', {}).get(key, {})
+    lo, hi = (Decimal(band.get(side, parent[key])) for side in ('low', 'high'))
+    pairs, seen, values = [], set(), []
+    for row in spec['pairs']:
+        if not isinstance(row, dict) or set(row) != {'anchor_value', 'ratio', 'basis'}:
+            raise ValueError('bind each ratio to its own anchor value and economic basis')
+        amount = _decimal(row['anchor_value'], 'supported anchor value')
+        ratio = _decimal(row['ratio'], 'anchor units per product')
+        if not lo <= amount <= hi or (amount, ratio) in seen:
+            raise ValueError('use distinct pairs inside the same supported anchor case')
+        seen.add((amount, ratio))
+        values.append(amount * ratio)
+        pairs.append({'anchor_value': _amount_text(amount), 'ratio': _amount_text(ratio),
+                      'basis': _text(row['basis'], 'paired economic assumption')})
+    if not {lo, hi} <= {v for v, _ in seen}:
+        raise ValueError('cover both ends of the matching anchor range')
+    result = {**bounds, 'relative_terms': {**spec, 'pairs': pairs}}
+    for side, value in (('low', min(values)), ('high', max(values))):
+        if side in bounds and _decimal(bounds[side], 'derived endpoint') != value:
+            raise ValueError('do not cross anchor and ratio endpoints')
+        result[side] = _amount_text(value)
+    if parent.get('valid_until') and utc(result['valid_until']) > utc(parent['valid_until']):
+        result['valid_until'] = parent['valid_until']
     return result
 
 
@@ -1916,6 +1971,9 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
                 or not (item.get('holding_case') or {}).get('observation') or bounds.get('asset') not in item['assets']
                 or not re.fullmatch('[A-Z][A-Z0-9]{1,9}', _text(bounds.get('currency'), 'bound currency'))):
             raise ValueError('bind partial value bounds to the product, observation and unresolved economic input')
+        if 'relative_terms' in bounds:
+            _text(bounds.get('valid_until'), 'expiry of the bounds')
+            bounds = _relative_bounds(database, bounds, item['holding_case']['state'], sources, anchors, at)
         low, high = (_decimal(bounds.get(k), 'supported partial valuation bound') for k in ('low', 'high'))
         days = bounds.get('horizon_days')
         checkpoint = bounds.get('checkpoint')
@@ -1927,6 +1985,8 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
                                   'valid_until': utc(_text(bounds.get('valid_until'), 'expiry of the bounds')).isoformat()}
         if checkpoint:
             item['holding_bounds']['checkpoint'] = utc(checkpoint).isoformat()
+        if 'relative_terms' in bounds:
+            item['holding_bounds']['relative_terms'] = bounds['relative_terms']
     if 'price_implication' in terms:
         item['price_implication'] = _text(terms['price_implication'], 'what this price requires and what remains at risk')
     if 'nav_comparison' in terms:

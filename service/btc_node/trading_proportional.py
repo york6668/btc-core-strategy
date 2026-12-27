@@ -69,7 +69,7 @@ def _buy_exposure(order, remaining, selected, funds, at):
             'change_usd': amount_text(change - charge)}
 
 
-def open_purchase_risk(funds, selected, at):
+def open_purchase_risk(funds, selected, at, prior=None):
     """Compare unfilled buys to each currency's actual lock before adding their stress once."""
     settlement = funds.get('spot_settlement', {})
     opened = settlement.get('open') or {}
@@ -79,6 +79,14 @@ def open_purchase_risk(funds, selected, at):
         locked = source.get('spot_locked')
         buys = [r for r in opened.get('rows', {}).values() if r['side'] == 'BUY' and r['symbol'].endswith(unit)]
         if not buys and not Decimal(locked or 0):
+            # A missing order list cannot retire previously observed risk.
+            previously_open = unit in ((prior or {}).get('cash') or {}).get('pending_buys', {})
+            if not previously_open or (
+                    isinstance(opened.get('rows'), dict) and not opened.get('gap') and opened.get('as_of')
+                    and source.get('spot_as_of') and locked is not None
+                    and max(millis(opened['as_of']), millis(source['spot_as_of'])) <= millis(at)):
+                continue
+            result[unit] = {'gap': 'CHECK_OPEN_ORDERS', 'spot_locked': locked, 'as_of': opened.get('as_of')}
             continue
         row = result[unit] = {'spot_locked': locked, 'as_of': opened.get('as_of'), 'count': len(buys)}
         if ('rows' not in opened or opened.get('gap') or not source.get('spot_as_of') or locked is None
@@ -168,7 +176,7 @@ def capital(funds, prior, at, additions=None, *, selected=None):
             if affected:
                 result[key] = sorted(affected)
     unpriced, risk = [], Decimal(0)
-    orders, paths = open_purchase_risk(funds, selected, at) if selected is not None else ({}, {})
+    orders, paths = open_purchase_risk(funds, selected, at, prior) if selected is not None else ({}, {})
     if orders:
         result['pending_buys'] = orders
         result['order_paths'] = paths
@@ -860,6 +868,9 @@ def _retain_partial_comparison(group, cases):
             risk = any(leg.get('state') == 'OPEN_RISK' for leg in case['leg_values'].values())
             scenario = 'HOLDING_RISK' if risk else 'BASE'
             if scenario in hurdle:
+                paired = case['attribution'].get('paired_net_exits')
+                if paired and paired['case'] == scenario:
+                    review['paired_net_exits'] = {**paired, 'amount': case['amount']}
                 review['missing_exit'] = {'amount': case['amount'], 'case': scenario,
                                           'assets': case['attribution']['missing'], **hurdle[scenario]}
                 break
@@ -1432,6 +1443,10 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                             'outstanding': {STABLE_POOL: amount_text(outstanding)}, 'total_pct': amount_text(total_pct),
                             'retained': amount_text(base - total) if base is not None else None,
                             'retention_reason': retention, 'combined': combined_allocation(groups, funds, cash, total, at, recovery=recovery)})
+    if prior.get('groups'):
+        explanation = payment_transitions(prior, judgement['topup'])
+        if explanation:
+            judgement['topup']['payment_review'] = explanation
 
 
 def actions(plan):
@@ -1501,7 +1516,29 @@ def action_text(row):
     return f"{group} 补 0 {row['currency']}"
 
 
-def _order_text(cash):
+def payment_transitions(prior, current):
+    """Keep a material release explainable even if every basket still chooses zero."""
+    before, after = payment_terms(prior), payment_terms(current)
+    lines = []
+    removed = sorted(before['orders'].keys() - after['orders'].keys())
+    if removed:
+        lines.append('、'.join(removed) + ' 未见剩余现货买单和对应锁款，按本轮持仓重估敞口。')
+    if before['shortfall_dates'] and not after['shortfall_dates'] and not after['unknown']:
+        lines.append('按本轮已核资金和支付日，原先的定投预留缺口已补足。')
+    if before['unknown'] and not after['unknown']:
+        lines.append('本轮已能按到账时间核算可用资金，仍先扣除定投和未结占用。')
+    for field in ('spot_recheck', 'funding_recheck'):
+        cleared = sorted(set(before[field]) - set(after[field]))
+        if cleared and not after['unknown']:
+            lines.append('、'.join(cleared) + ' 按新核实的可用下限计算，未核款项仍不计入。')
+    if before['conditional'] and not after['conditional']:
+        lines.append('本轮不再以待核到账款测算条件金额。')
+    if before['conversion'] and not after['conversion']:
+        lines.append('本轮安排不再以额外换币作为下一批的付款条件。')
+    return list(dict.fromkeys(lines))
+
+
+def _order_clauses(cash):
     lines = []
     for unit, row in cash.get('pending_buys', {}).items():
         locked = Decimal(row.get('spot_locked') or 0)
@@ -1527,41 +1564,56 @@ def _order_text(cash):
                 text += f"。按 {asset} 跌至 {price} 测算"
             text += f"，挂单部分含估计买费的新增压力损失约 {loss:,.2f} USD"
         lines.append(text)
-    return ''.join('。' + line for line in lines)
+    return [line + '。' for line in lines]
 
 
-def retained_text(plan):
+def payment_terms(plan):
+    """Changes that alter capacity, settlement or exposure, independent of the cash ticker."""
     cash = plan.get('cash') or {}
-    cent = Decimal('0.01')
+    orders = {}
+    for unit, item in cash.get('pending_buys', {}).items():
+        # A read time or a moving mark isn't a new order. Preserve exact quantities and prices.
+        legs = sorted([r['asset'], amount_text(Decimal(r['remaining'])), amount_text(Decimal(r['limit']))]
+                      for r in item.get('orders', ()))
+        locked = item.get('spot_locked')
+        orders[unit] = {'gap': item.get('gap'), 'count': item.get('count'), 'legs': legs,
+                        'locked': amount_text(Decimal(locked)) if locked is not None else None}
+    short = [row['date'] for row in cash.get('after_contributions') or () if Decimal(row['balance']) < 0]
+    conditional = any(row.get('sizing_basis') == 'CONDITIONAL' and (row.get('recovery') or {}).get('conditional')
+                      for row in plan['groups'].values())
+    return {'orders': orders, 'shortfall_dates': short, 'spot_recheck': sorted(cash.get('spot_recheck', ())),
+            'funding_recheck': sorted(cash.get('funding_recheck', ())), 'unknown': cash.get('base') is None,
+            'conditional': ('UNPAIRED' if cash.get('unpaired_earn') else 'REDEMPTION') if conditional else None,
+            'conversion': bool((plan.get('combined') or {}).get('next_conversion_needed'))}
 
-    def money(value):
-        return f"{value.quantize(cent, rounding=ROUND_DOWN):,.2f} U"
 
-    text = '预留定投后的可留存金额待核'
-    if plan['retained'] is not None:
-        qualified = '已核最低' if not cash['complete'] else ''
-        text = f"预留定投后{qualified}留存 {money(Decimal(plan['retained']))}"
-    if 'verified_earn' not in cash:
-        return text + _order_text(cash)
-    if cash['eligible'] is not None:
-        eligible = Decimal(cash['eligible'])
-        earn = Decimal(cash['verified_earn'] or 0)
-        source = ''
-        if earn >= cent:
-            source = '（均为可赎理财）' if earn == eligible else f'（含可赎理财 {money(earn)}）'
-        text = f"已核可用 {money(eligible)}{source}，" + text
+def required_clauses(plan):
+    """Use the same independent payment and order clauses for drafting and final validation."""
+    cash = plan.get('cash') or {}
+    clauses = []
+    if any(row['decision'] == 'BUY' for row in plan['groups'].values()):
+        if plan.get('retained') is None:
+            raise Conflict('verify the retained budget before recommending a purchase')
+        retained = Decimal(plan['retained']).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
+        floor = '' if cash.get('complete') else '至少'
+        clauses.append(f'扣除本批和两期定投预留后{floor}留存 {retained:,.2f} U。')
+    elif cash.get('base') is None:
+        clauses.append('可按期支付的补仓金额待核，未核资金不计入可用额。')
+    short = [row for row in cash.get('after_contributions') or () if Decimal(row['balance']) < 0]
+    if short:
+        first = short[0]
+        clauses.append(f"按已核资金，{first['date']} 定投仍缺 {amount_text(-Decimal(first['balance']))} U，先核到账。")
     if cash.get('spot_recheck'):
-        text += f"。{'、'.join(cash['spot_recheck'])} 同轮现货可用额下降，已按较低值计算，释放未用预留前还须核对资金去向"
+        clauses.append('、'.join(cash['spot_recheck']) + ' 同轮现货可用额下降，按较低值计算，核清去向再释放预留。')
     if cash.get('funding_recheck'):
-        text += f"。{'、'.join(cash['funding_recheck'])} 钱包分项已变化，已剔除未核清的差额，核清后再释放相关预留"
-    if cash.get('conditional_base') is not None:
-        limit = Decimal(cash['conditional_base'])
-        condition = '待核理财与现货无重叠且可按时到账' if cash.get('unpaired_earn') else '待核理财可按时到账'
-        if cash['base'] is None:
-            text += f"。若{condition}，补仓资金上限暂估 {money(limit)}"
-        elif limit - Decimal(cash['base']) >= cent:
-            text += f"。若{condition}，补仓资金上限可再增 {money(limit - Decimal(cash['base']))}"
-    return text + _order_text(cash)
+        clauses.append('、'.join(cash['funding_recheck']) + ' 钱包分项已变化，剔除未核差额，核清后再释放预留。')
+    if any(row.get('sizing_basis') == 'CONDITIONAL' and (row.get('recovery') or {}).get('conditional')
+           for row in plan['groups'].values()):
+        condition = '核实与现货没有重叠且能按期到账' if cash.get('unpaired_earn') else '核实可赎金额及到账时间'
+        clauses.append(f'条件金额须先{condition}，未计入正式占用。')
+    if (plan.get('combined') or {}).get('next_conversion_needed'):
+        clauses.append('下一批需先核换币成本和实际到账。')
+    return clauses + _order_clauses(cash) + list(plan.get('payment_review', ()))
 
 
 def _subset_stress_text(trial, unvalued=None):
@@ -1774,6 +1826,13 @@ def scenario_text(group):
                               f"{Decimal(pair['required_ratio']):.6g} {pair['unit']}")
             lines.append(f"原配比 {hurdle['amount']} {hurdle['currency']} 档，按已估部分的{scenario}情景，"
                          f"整组打平时{condition}。这只是打平条件，未给缺项定价。")
+        paired = group['recovery'].get('paired_net_exits')
+        if paired:
+            decision = {'CROSSES_COST': '跨过打平线，暂不能判断折价是否足够',
+                        'ABOVE_COST': '可覆盖成本，仍要核独立价值和整组下行',
+                        'BELOW_COST': '最有利一组也未超过成本'}[paired['status']]
+            lines.append(f"按同情景的 {paired['unit']} 比价和对应基准币价值配对，"
+                         f"扣费后整组净变化为 {paired['low']} 至 {paired['high']} {paired['currency']}，{decision}。")
         study = group.get('research_only')
         if study:
             trial, unit = study['candidate'], group['currency']
@@ -1844,6 +1903,6 @@ def summary(choice):
         lines.append(f"按各组同时再补的情景，两币合计余 {Decimal(combined['room_after_next']):.2f} U。")
         if combined.get('loss_room_usd') is not None:
             lines.append(f"合并存量及未结风险后，两批压力情景尚余 {Decimal(combined['loss_room_usd']):.2f} USD 风险余力。")
-    if combined.get('next_conversion_needed'):
-        lines.append('下一批需先核换币成本和实际到账。')
-    return ' '.join([*lines, retained_text(plan) + '。' + plan['retention_reason']])
+    lines.extend(required_clauses(plan))
+    lines.append(plan['retention_reason'])
+    return ' '.join(line for line in lines if line)

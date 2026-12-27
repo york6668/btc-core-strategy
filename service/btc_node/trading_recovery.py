@@ -520,10 +520,14 @@ def _open_interval(cases):
                and not any(v['kind'] != 'IDEAL' for v in c.get('price_gaps', {}).values()) for c in cases)
 
 
+def impaired_assets(terms, weights):
+    return sorted({a for v in terms.values() if (v.get('holding_case') or {}).get('state') == 'IMPAIRED'
+                   for a in v.get('assets', ()) if a in weights})
+
+
 def _classify(row, result, terms, cases, base):
     action, raw, review = result['decision'], row['recovery'], result['recovery']
-    impaired = sorted({a for v in terms.values() if (v.get('holding_case') or {}).get('state') == 'IMPAIRED'
-                       for a in v.get('assets', ()) if a in result['weights']})
+    impaired = impaired_assets(terms, result['weights'])
     if impaired:
         result['review_existing'] = impaired
         if action == 'BUY' or action == 'WAIT' and review['stance'] != 'PAUSED':
@@ -555,7 +559,8 @@ def _classify(row, result, terms, cases, base):
         return 'COMPARISON_UNKNOWN'
     if review['stance'] in ('WAIT_PRICE', 'WAIT_EVIDENCE', 'REVALUE'):
         if result['valuation_gaps'] or not any(c['outcomes'] for c in cases):
-            bounds = [c['attribution'].get('bounded_base_change') for c in cases]
+            bounds = [c['attribution'].get('paired_net_exits') or c['attribution'].get('bounded_base_change')
+                      for c in cases]
             if not bounds or not all(b and Decimal(b['high']) <= 0 for b in bounds):
                 raise Conflict('missing values leave the decision open; choose UNRESOLVED unless independent bounds rule out entry')
         elif _open_interval(cases) and not row.get('exclusion_basis'):

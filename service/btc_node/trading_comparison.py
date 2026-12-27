@@ -407,6 +407,49 @@ def _missing_exit(case, missing, capital, gross, funds, currency):
     return result
 
 
+def _joint_exits(case, missing, currency):
+    """Reprice only the actual two legs. Do not combine unrelated high/low values."""
+    from .trading_recovery import exit_cost
+    legs, terms = case['leg_values'], case.get('exit_terms') or {}
+    if len(missing) != 1 or len(legs) != 2 or legs.keys() != terms.keys():
+        return None
+    asset = missing[0]
+    anchor = next(k for k in legs if k != asset)
+    spec = legs[asset]['bounds']['relative_terms']
+    if (spec['unit'] != anchor + '/' + asset or legs[anchor]['currency'] != legs[asset]['currency']
+            or any(leg.get('state') not in ('INTACT', 'OPEN_RISK') for leg in legs.values())
+            or 'settlement_unspent' not in case['charges']):
+        return None
+    factors = {}
+    for key, leg in legs.items():
+        fill = case.get('fills', {}).get(key) or {}
+        if not fill.get('vwap') or not leg.get('net_quantity') or Decimal(leg['net_quantity']) <= 0:
+            return None
+        factors[key] = (Decimal(leg['net_quantity']) * Decimal(fill['vwap']) / Decimal(leg['entry'])
+                        / Decimal(terms[key]['quote_units_per_settlement']))
+    idle = Decimal(case['charges']['settlement_unspent']) + Decimal(
+        (case['charges'].get('conversion') or {}).get('unspent', '0'))
+    debit = Decimal(case['amount']) - idle
+    if debit <= 0:
+        return None
+    rows, changes = [], []
+    for pair in spec['pairs']:
+        price = Decimal(pair['anchor_value'])
+        value = price * Decimal(pair['ratio'])
+        proceeds = {anchor: factors[anchor] * price, asset: factors[asset] * value}
+        fee = exit_cost(terms, proceeds)
+        net = sum(proceeds.values()) - fee - debit
+        changes.append(net)
+        rows.append({'anchor_value': pair['anchor_value'], 'ratio': pair['ratio'], 'value': dec._amount_text(value),
+                     'exit_fee': dec._amount_text(fee), 'net_change': dec._amount_text(net)})
+    low, high = min(changes), max(changes)
+    return {'unit': spec['unit'], 'currency': currency, 'debit': dec._amount_text(debit),
+            'case': 'HOLDING_RISK' if any(l['state'] == 'OPEN_RISK' for l in legs.values()) else 'BASE',
+            'pairs': rows, 'low': dec._amount_text(low), 'high': dec._amount_text(high),
+            'status': 'CROSSES_COST' if low <= 0 < high else 'BELOW_COST' if high <= 0 else 'ABOVE_COST',
+            'assumption': 'SAME_VERIFIED_RATE_AND_FX'}
+
+
 def contributions(case, weights, funds=None, currency=None):
     """Attribute original quantities, with no credit for cash left idle or missing estimates."""
     capital = principal(case)
@@ -443,7 +486,13 @@ def contributions(case, weights, funds=None, currency=None):
             if bound.get('checkpoint'):
                 return case['horizon'] == '检查点 ' + bound['checkpoint']
             return bool(bound.get('horizon_days')) and bound['horizon_days'] == case.get('horizon_days')
-        if all(aligned(legs[a].get('bounds', {})) for a in result['missing']):
+        aligned_bounds = all(aligned(legs[a].get('bounds', {})) for a in result['missing'])
+        if any(legs[a].get('bounds', {}).get('relative_terms') for a in result['missing']):
+            if aligned_bounds and quoted and currency:
+                paired = _joint_exits(case, result['missing'], currency)
+                if paired:
+                    result['paired_net_exits'] = paired
+        elif aligned_bounds:
             bounds = {}
             for side in ('low', 'high'):
                 total = -entry

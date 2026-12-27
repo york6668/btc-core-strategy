@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
-import html
 from io import BufferedReader
 import json
 import os
@@ -24,6 +23,12 @@ from zoneinfo import ZoneInfo
 from .codec import millis, utc, stamp
 
 SPOT = 'https://api.binance.com/api/v3/'
+BSC_RPC = 'https://bsc-dataseed.bnbchain.org'
+STAKE_HUB = '0x' + '0' * 36 + '2002'
+# BSC genesis contracts: getValidators(uint256,uint256) and totalPooledBNB().
+VALIDATORS = '0xbff02e20' + format(0, '064x') + format(128, '064x')
+ELECTION = '0x63a036b5' + VALIDATORS[10:]  # getValidatorElectionInfo(uint256,uint256)
+POOLED_BNB = '0x15d1f898'
 BTC_PERPETUAL_BOOK = 'https://fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=BTCUSDT'
 COINBASE = 'https://api.exchange.coinbase.com/products/USDT-USD/'
 RWUSD_TERMS = 'https://www.binance.com/en/support/announcement/detail/b7b32965fc1e4c94a8bd290e5db56a82'
@@ -99,7 +104,7 @@ def holding_sources(underlyings):
         'BTC': {'asset': 'BTC', 'series': 'realized_cost', 'url': 'https://community-api.coinmetrics.io/v4/timeseries/asset-metrics?assets=btc&metrics=PriceUSD,CapMVRVCur,SplyCur&frequency=1d&page_size=110&paging_from=end'},
         'BNB_fees': {'asset': 'BNB', 'series': 'dailyFees', 'url': fee_url + 'dailyFees'},
         'BNB_burn': {'asset': 'BNB', 'series': 'dailyRevenue', 'url': fee_url + 'dailyRevenue'},
-        'BNB_staked': {'asset': 'BNB', 'series': 'staking', 'url': 'https://www.bnbchain.org/en/bnb-staking'},
+        'BNB_staked': {'asset': 'BNB', 'series': 'staking', 'url': BSC_RPC},
         'BNB_open_interest': {'asset': 'BNB', 'series': 'open_interest', 'symbol': 'BNBUSDT',
                               'url': 'https://fapi.binance.com/futures/data/openInterestHist?symbol=BNBUSDT&period=1d&limit=30'},
         'BNB_funding': {'asset': 'BNB', 'series': 'funding', 'symbol': 'BNBUSDT',
@@ -125,12 +130,15 @@ def holding_histories(underlyings):
     def read(item):
         key, spec = item
         try:
-            content, receipt = get(spec['url'], dated_history=spec['series'] != 'staking')
+            if spec['series'] == 'staking':
+                return key, staking_receipt()
+            content, receipt = get(spec['url'], dated_history=True)
             return key, {'content': content, 'url': receipt['url'], 'retrieved_at': receipt['received_at']}
-        except ERRORS:
-            return key, None
+        except ERRORS as error:
+            return key, {'gap': 'NATIVE_READ_FAILED', 'error': type(error).__name__,
+                         'url': spec['url'], 'checked_at': stamp()}
     with ThreadPoolExecutor(max_workers=5) as pool:
-        return {k: v for k, v in pool.map(read, holding_sources(underlyings).items()) if v is not None}
+        return dict(pool.map(read, holding_sources(underlyings).items()))
 
 
 def _spot_days(rows, end):
@@ -363,19 +371,118 @@ def relative_observations(inputs, fee_receipt=None, *, closes=None):
     return result
 
 
-def staking_snapshot(receipt):
-    # The page quotes a balance, not a timestamped chain state or a series of deposits/withdrawals.
-    raw = re.sub(r'<(style|script)\b[^>]*>.*?</\1>', ' ', receipt['content'], flags=re.S | re.I)
-    visible = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', raw)).split())
-    matches = set(re.findall(r'\bTotal BNB Staked ([0-9][0-9,]*(?:\.[0-9]+)?) BNB\b', visible))
-    if len(matches) != 1:
-        raise ValueError('no unambiguous total on the official staking page')
-    quote = matches.pop()
-    balance = Decimal(quote.replace(',', ''))
-    if balance <= 0 or quote not in receipt['content']:
-        raise ValueError('missing original BNB staking total')
-    return {'balance_bnb': str(balance), 'quote': quote, 'retrieved_at': receipt['retrieved_at'],
-            'clock': 'RETRIEVAL_ONLY', 'chain_as_of': None}
+def _bsc_batch(calls, deadline):
+    """Only read public BSC state. A failed or incomplete batch cannot establish a zero."""
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ValueError('staking read exceeded its source deadline')
+    batch = [{'jsonrpc': '2.0', 'method': method, 'params': args, 'id': i}
+             for i, (method, args) in enumerate(calls, 1)]
+    request = Request(BSC_RPC, json.dumps(batch).encode(), headers={'Content-Type': 'application/json'})
+    with urlopen(request, timeout=min(6, remaining)) as response:
+        if response.geturl() != BSC_RPC or response.status != 200:
+            raise ValueError('unverified chain response')
+        raw = response.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise ValueError('staking response too large')
+    rows = json.loads(raw)
+    if (not isinstance(rows, list) or len(rows) != len(batch) or any(
+            not isinstance(r, dict) or r.get('jsonrpc') != '2.0' or type(r.get('id')) is not int
+            or 'error' in r or r.get('result') is None for r in rows)
+            or {r['id'] for r in rows} != set(range(1, len(batch) + 1))):
+        raise ValueError('incomplete staking read')
+    return [r['result'] for r in sorted(rows, key=lambda row: row['id'])]
+
+
+def _credit_addresses(data):
+    if not isinstance(data, str) or not re.fullmatch('0x(?:[0-9a-fA-F]{64})+', data):
+        raise ValueError('invalid StakeHub response')
+    words = [data[i:i + 64].lower() for i in range(2, len(data), 64)]
+    n = int(words[2], 16)
+    if (not 0 < n <= 128 or len(words) != 5 + 2 * n or int(words[0], 16) != 96
+            or int(words[1], 16) != (4 + n) * 32 or int(words[3], 16) != n or int(words[4 + n], 16) != n):
+        raise ValueError('partial StakeHub validator set')
+    operators, credits = words[4:4 + n], words[5 + n:]
+    for group in (operators, credits):
+        if len(set(group)) != n or any(int(addr[:24], 16) or not int(addr, 16) for addr in group):
+            raise ValueError('invalid or repeated validator or credit address')
+    return ['0x' + word[24:] for word in credits]
+
+
+def _stake_pools(validators, election):
+    # Both StakeHub views iterate _validatorSet in the same order at this height.
+    # Power equals totalPooledBNB except for jailed validators, whose power is zero.
+    credits = _credit_addresses(validators)
+    n = len(credits)
+    if not isinstance(election, str) or not re.fullmatch('0x(?:[0-9a-fA-F]{64})+', election):
+        raise ValueError('invalid StakeHub election result')
+    fields = [int(election[i:i + 64], 16) for i in range(2, len(election), 64)]
+    if (fields[:5] != [128, 32 * (5 + n), 32 * (6 + 2 * n), n, n] or fields[5 + n] != n
+            or fields[6 + 2 * n] != n or len(set(fields[5:5 + n])) != n
+            or any(not 0 < addr < 2**160 for addr in fields[5:5 + n])):
+        raise ValueError('inconsistent validator or voting power coverage')
+    offset = 7 + 2 * n
+    cursor = offset + n
+    for i in range(n):
+        if fields[offset + i] != 32 * (cursor - offset):
+            raise ValueError('invalid validator vote offset')
+        cursor += 1 + (fields[cursor] + 31) // 32
+    if cursor != len(fields):
+        raise ValueError('truncated election data')
+    return dict(zip(credits, fields[6 + n:6 + 2 * n]))
+
+
+def staking_receipt():
+    """Read the current finalized height once, independently of the earlier bar cutoff."""
+    deadline = monotonic() + 18
+
+    def header(tag):
+        block, = _bsc_batch([('eth_getHeaderByNumber', [tag])], deadline)
+        if tag != 'finalized' and tag != block['number']:
+            raise ValueError('wrong BSC height')
+        return {k: block[k] for k in ('number', 'timestamp', 'hash')}
+
+    chain, = _bsc_batch([('eth_chainId', [])], deadline)
+    if chain != '0x38':
+        raise ValueError('expected BSC mainnet')
+    block = header('finalized')
+    height = block['number']
+    validators, election = _bsc_batch([('eth_call', [{'to': STAKE_HUB, 'data': data}, height])
+                                        for data in (VALIDATORS, ELECTION)], deadline)
+    powers = _stake_pools(validators, election)
+    missing = [address for address, power in powers.items() if not power]
+    amounts = _bsc_batch([('eth_call', [{'to': a, 'data': POOLED_BNB}, height]) for a in missing],
+                          deadline) if missing else []
+    if header(height) != block:
+        raise ValueError('staking block changed during the read')
+    receipt = {'chain': chain, 'tag': 'finalized', 'block': block, 'hub': STAKE_HUB, 'query': VALIDATORS,
+               'validators': validators, 'election_query': ELECTION, 'election': election,
+               'method': POOLED_BNB, 'pools': dict(zip(missing, amounts))}
+    return {'url': BSC_RPC, 'retrieved_at': stamp(), 'content': json.dumps(receipt, separators=(',', ':'))}
+
+
+def staking_snapshot(receipt, cutoff):
+    raw = json.loads(receipt['content'])
+    block = raw['block']
+    if (raw['chain'] != '0x38' or raw['hub'] != STAKE_HUB or raw['query'] != VALIDATORS
+            or raw['method'] != POOLED_BNB or raw['tag'] != 'finalized'
+            or int(block['number'], 16) <= 0 or not re.fullmatch(r'0x[0-9a-fA-F]{64}', block['hash'])
+            or not 0 < int(block['timestamp'], 16) * 1000 <= millis(receipt['retrieved_at'])):
+        raise ValueError('invalid chain or observation time')
+    if raw['election_query'] != ELECTION:
+        raise ValueError('mismatched election view')
+    powers = _stake_pools(raw['validators'], raw['election'])
+    pools = raw['pools']
+    if (not isinstance(pools, dict) or {a for a, v in powers.items() if not v} != pools.keys()
+            or not all(re.fullmatch(r'0x[0-9a-fA-F]{64}', v) for v in pools.values())):
+        raise ValueError('missing or invalid credit balance')
+    wei = sum(powers.values()) + sum(int(v, 16) for v in pools.values())
+    return {'balance_bnb': str(wei // 10**18) + '.' + format(wei % 10**18, '018d'), 'pools': len(powers), 'direct_pool_checks': len(pools),
+            'after_market_cutoff': int(block['timestamp'], 16) * 1000 > millis(cutoff),
+            'block': block['number'], 'block_hash': block['hash'], 'quote': block['hash'],
+            'clock': 'BSC_FINALIZED', 'metric': 'TOTAL_POOLED_BNB_INCLUDING_REWARDS',
+            'chain_as_of': stamp(datetime.fromtimestamp(int(block['timestamp'], 16), timezone.utc)),
+            'retrieved_at': receipt['retrieved_at']}
 
 
 def _perpetual_history(spec, rows, end):
@@ -417,7 +524,7 @@ def holding_observations(spec, receipt, cutoff, *, closes=None):
         facts = fund_observations(spec['symbol'], receipt, cutoff, currency=spec['currency'], instrument='EQUITY')
         return {**facts, 'symbol': spec['symbol'], 'currency': spec['currency']}
     if spec['series'] == 'staking':
-        return staking_snapshot(receipt)
+        return staking_snapshot(receipt, cutoff)
     day = min(utc(cutoff), utc(receipt['retrieved_at'])).date()
     first = day - timedelta(days=90)
     raw = json.loads(receipt['content'])

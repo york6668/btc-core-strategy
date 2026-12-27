@@ -170,12 +170,19 @@ MARKET_RESULT = {
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
                    'Review holding_values_to_assess for missing or expired values and holding_risk_values_to_assess for current estimates missing residual value. Recheck the original evidence and countercase. Keep unsupported residuals unpriced and explain what would resolve them in the premise or reuse reason. '
                    'Use public holding_inputs and the issuer or network disclosures to estimate the holding values of crypto and the tokenized equity underlyings. For basket holdings freeze a common-horizon holding_estimate {asset,currency,horizon,horizon_days?,base,adverse,premise} in the public valuation. Give horizon_days for a measured calendar-day horizon, with estimated per-unit total values over the stated horizon and actual observed holding evidence. State residual OPEN_RISK value with risk_value and risk_basis, distinct from adverse. For a research target give ideal_price, ideal_basis and valid_until. Preserve existing discount_ceiling as binding. Without a valuation give holding_value_gap and, only with independent bounds, holding_bounds={asset,currency,horizon_days,low,high,premise,valid_until}. For a common dated checkpoint replace horizon_days with checkpoint. Both entry paths respect policy hard limits and binding legacy ceilings. Use trading.book_quote for native offers; refresh an expired offer on the same frozen market immediately before sizing. '
-                   'Use review.valuation_questions to reuse original work. For unresearched_assets, revisit the observation '
+                   'Use review.valuation_questions.gap_kind to distinguish MISSING_VALUE, EXPIRED and OPEN_RISK_UNPRICED. '
+                   'Read by_asset and the exact request, condition IDs and cited result before commissioning more work. '
+                   'Preserve existing work unless a new observation, horizon or decision assumption would change the result. '
+                   'For unresearched_assets, revisit the observation '
                    'and transmission in holding_case, derive supported estimates or bounds, or open the material '
                    'unresolved question via trading.research before freezing. Financial statements are optional. '
                    'For a relative estimate supply holding_estimate.relative_terms={anchor,unit,source,quote,basis,base,adverse,risk_value?,delayed?,offset_basis?}. '
                    'Use an independent valuation key in this judgement, anchor/product units, one ratio per scenario and the same currency and horizon. '
                    'Omit calculated terminal amounts. Explain the matched history, supply and demand, sensitivity and risk transmission. '
+                   'When only joint bounds are defensible use holding_value_gap and holding_bounds={asset,currency,valid_until,'
+                   'premise,horizon_days or checkpoint,relative_terms:{anchor,unit,source,quote,basis,pairs:[{anchor_value,ratio,basis}]}}. '
+                   'Cover both ends of the independent anchor range, under any open risk. Omit calculated low/high. '
+                   'Joint after-fee outcomes are sensitivities and cannot fund a purchase. '
                    'For fund NAV comparisons give nav_comparison={market_at,nav_at} using the underlying valuation fixings, '
                    'or null when no same-time premium can be established. Do not price an asynchronous difference as a cost. '
                    'holding_estimate may supply ranges:{base:{low,high},adverse:{low,high},delayed?:{low,high},risk_value?:{low,high}}. '
@@ -287,10 +294,11 @@ TRADING_FIELDS = {
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
                   'overview_check': {'type': 'string', 'enum': sorted(OVERVIEW_GAPS),
-                      'description': 'Only the reason a needed wallet overview could not be reconciled before binding.'},
+                      'description': 'Only an actual failed wallet review requested by personal_ready.evidence_checks '
+                                     'with REVIEW_WEB. Do not report a failure for an unattempted read or USE_LOWER_BOUND.'},
                   'futures_check': {'type': 'string', 'enum': list(WEB_GAPS),
-                      'description': 'Only a failed main-account read before the first snapshot. '
-                          'Use personal_ready first. Positions come from verified web-sync or portfolio-sync receipts.'},
+                      'description': 'Only a failed REVIEW_WEB for futures before binding. Read personal_ready first. '
+                          'Use signed main-account positions before any authorized review.'},
                   'monthly_comparison': obj({'subject': TEXT, 'amounts': STRINGS, 'research_amounts': OBJECT,
                       'evidence': {**OBJECTS, 'description': 'Direct spot book sources for this market and run. '
                                    'Include the same sources in the monthly decision.'}}, ['subject', 'evidence']),

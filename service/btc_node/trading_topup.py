@@ -642,6 +642,8 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
             gaps[asset] = '估值依据或检查点已过期，需重新估值'
             continue
         if not measured:
+            if recovery:
+                leg_values[asset]['state'] = (value.get('holding_case') or {}).get('state')
             if bound and recovery:
                 leg_values[asset]['bounds'] = bound
             gaps[asset] = value.get('holding_value_gap') or '缺少该标的有依据的同期限单位持有价值'

@@ -116,31 +116,81 @@
         || !history.some(r => r.id === last.id) || !history.some(r => r.recorded_status === 'completed')
         || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
         || (last.chat_ref && (last.chat_ref.type !== 'chatgpt' || last.chat_ref.id !== id))) return;
-    const limit = 20000;
-    const reply = await tools.mcp__codex_app__read_thread({threadId:id, turnLimit:1, maxOutputCharsPerItem:limit});
-    if (reply.isError || reply.content?.length !== 1 || reply.content[0].type !== 'text') return;
-    const data = JSON.parse(reply.content[0].text);
-    const turn = data.turns?.[0], item = turn?.items?.at(-1);
-    if (data.thread?.kind !== 'chatgpt' || data.thread.id !== id || data.page?.order !== 'newest_first'
-        || turn?.status !== 'completed' || turn.error || !Number.isFinite(turn.completedAt)
-        || turn.nextItemCursor || item?.type !== 'agentMessage' || !item.id?.trim()
-        || !item.text?.trim()) return;
-    const at = turn.completedAt * 1000;
+    const limit = 20000, seen = new Set();
     const time = v => /(?:Z|[+-]\d\d:\d\d)$/.test(v) ? Date.parse(v) : NaN;
-    const matches = history.filter(row => {
-      const start = time(row.started_at), end = time(row.completed_at);
-      return !(start > at || end < at);
-    });
-    const row = matches[0];
-    if (matches.length !== 1 || !row.id?.trim() || row.recorded_status !== 'completed'
-        || !(time(row.started_at) <= at && at <= time(row.completed_at) && time(row.completed_at) <= Date.now())
-        || history.filter(r => r.id === row.id).length !== 1) return;
     const original = runs.latest_result;
-    if (original && (row.id !== original.run_id || row.completed_at !== original.completed_at)) return;
-    const partial = Boolean(item.truncated) || item.text.length >= limit;
-    if (partial && item.text.length <= (original?.content_text?.length || 0)) return;
-    return {source:{channel, run_id:row.id, completed_at:row.completed_at, partial},
-            text:item.text, message_id:item.id};
+    const excerpt = original?.content_text?.trim();
+    // peek stores Markdown soft breaks and alignment, read_thread may render
+    // the same table without them. Never normalize words, amounts or links.
+    const comparable = value => value.trim().split(/\r?\n/).map(line => {
+      const s = line.trimEnd().replace(/\\([+._*\-])/g, '$1')
+        .replace(/\[([^\]\n]+)\]\((https?:\/\/[^()\s]+)\)/g, '\uE200url\uE202$1\uE202$2\uE201')
+        .replace(/<Link ref="([A-Za-z0-9_-]+)" title="([^"]*)"\s*\/>/g, '\uE200url\uE202$2\uE202$1\uE201')
+        .replace(/<[Cc]ite ref="([A-Za-z0-9_-]+)"\s*\/>/g, '\uE200cite\uE202$1\uE201')
+        .replace(/<[Cc]ite refs=\{(\["[A-Za-z0-9_-]+"(?:,\s*"[A-Za-z0-9_-]+")*\])\}\s*\/>/g,
+          (_, refs) => '\uE200cite\uE202' + JSON.parse(refs).join('\uE202') + '\uE201');
+      return /^\s*\|(?:\s*:?-+:?\s*\|)+$/.test(s) ? s.replace(/:?-+:?/g, '---') : s;
+    }).join('\n');
+    // A fragment can be completed only from the same run. A later empty
+    // publication can reveal an older item, which keeps its own identity.
+    const eligible = history.filter(r => r.recorded_status === 'completed'
+      && (!excerpt || r.id === original.run_id));
+    if (!eligible.length || history.some(r => !Number.isFinite(time(r.started_at))
+        || (r.completed_at && !(time(r.completed_at) >= time(r.started_at))))) return;
+    if (original && !history.some(r => r.id === original.run_id && r.completed_at === original.completed_at
+        && r.recorded_status === 'completed')) return;
+    const earliest = Math.min(...eligible.map(r => time(r.started_at)));
+    const read = async params => {
+      const reply = await tools.mcp__codex_app__read_thread({
+        threadId:id, itemLimit:100, maxOutputCharsPerItem:limit, ...params
+      });
+      if (reply.isError || reply.content?.length !== 1 || reply.content[0].type !== 'text')
+        throw Error('incomplete original conversation');
+      return JSON.parse(reply.content[0].text);
+    };
+    // Bound traversal by the actual run window. A single message truncated at
+    // the host limit cannot be completed by fetching a neighbouring message.
+    let cursor, newer = Infinity;
+    for (let n = 0; n < history.length; n++) {
+      if (seen.has(cursor)) return;
+      seen.add(cursor);
+      const data = await read({turnLimit:1, ...(cursor ? {cursor} : {})});
+      const turn = data.turns?.[0];
+      if (data.thread?.kind !== 'chatgpt' || data.thread.id !== id || data.page?.order !== 'newest_first'
+          || data.turns?.length !== 1 || turn?.status !== 'completed' || turn.error
+          || !Number.isFinite(turn.completedAt) || !Array.isArray(turn.items)) return;
+      const at = turn.completedAt * 1000;
+      if (at < earliest || at > newer) return;
+      newer = at;
+      const matches = history.filter(r => time(r.started_at) <= at && !(time(r.completed_at) < at));
+      if (matches.length > 1) return;
+      const row = matches[0];
+      if (row && eligible.includes(row)) {
+        if (!row.id?.trim() || !(at <= time(row.completed_at) && time(row.completed_at) <= Date.now())
+            || history.filter(r => r.id === row.id).length !== 1
+            || (row.chat_ref && (row.chat_ref.type !== 'chatgpt' || row.chat_ref.id !== id))) return;
+        let item = turn.items.at(-1), itemCursor = turn.nextItemCursor;
+        while (itemCursor) {
+          if (!turn.id || seen.has(itemCursor) || seen.size > 2 * history.length + 1) return;
+          seen.add(itemCursor);
+          const page = await read({itemCursor});
+          if (page.threadId !== id || page.turnId !== turn.id || !Array.isArray(page.items)
+              || !page.items.length) return;
+          item = page.items.at(-1);
+          itemCursor = page.nextItemCursor;
+        }
+        if (item?.type === 'agentMessage' && item.id?.trim() && item.text?.trim()) {
+          const partial = Boolean(item.truncated) || item.text.length >= limit;
+          if (excerpt && (!comparable(item.text).startsWith(comparable(excerpt))
+              || comparable(item.text).length <= comparable(excerpt).length))
+            return;
+          return {source:{channel, run_id:row.id, completed_at:row.completed_at, partial},
+                  text:item.text, message_id:item.id};
+        }
+      }
+      cursor = data.page.nextCursor;
+      if (!cursor) return;
+    }
   }
   // Read only after the caller has obtained this run's private context. Neither
   // account references nor policy contents go to the connector or the receipt store.
@@ -184,13 +234,15 @@
         if (detail.length !== 1 || !relevant(current) || current.id !== task.id
             || current.conversation_id !== task.conversation_id) throw Error('source changed');
         const runs = current.run_details, r = runs?.latest_result;
-        if (r === null || (r?.content_truncated === true && r.is_failure_message === false
-            && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === task.conversation_id)) {
+        const empty = r && (r.content_text == null || (typeof r.content_text === 'string' && !r.content_text.trim()));
+        if (r === null || ((empty || r?.content_truncated === true) && r?.is_failure_message === false
+            && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === task.conversation_id
+            && r.run_id?.trim() && /(?:Z|[+-]\d\d:\d\d)$/.test(r.completed_at))) {
           let recovered;
           try { recovered = await reviewFromThread(current, channel); }
           catch { /* preserve any verified excerpt and the original coverage gap */ }
           if (recovered) {
-            if (runs.last_run.id !== recovered.source.run_id) gaps[channel] = 'OLDER_RESULT';
+            if (runs.last_run?.id !== recovered.source.run_id) gaps[channel] = 'OLDER_RESULT';
             items.push(recovered);
             continue;
           }
@@ -198,7 +250,9 @@
         const record = runs?.last_run?.id === r?.run_id ? runs?.last_run
           : runs?.run_history?.runs?.find(row => row.id === r?.run_id);
         if (!r?.run_id?.trim() || r.is_failure_message !== false || !r.content_text?.trim()
-            || typeof r.content_truncated !== 'boolean' || r.chat_ref?.id !== task.conversation_id
+            || typeof r.content_truncated !== 'boolean' || r.chat_ref?.type !== 'chatgpt' || r.chat_ref.id !== task.conversation_id
+            || (runs.run_history?.runs || []).filter(row => row.id === r.run_id).length > 1
+            || !/(?:Z|[+-]\d\d:\d\d)$/.test(record?.started_at)
             || !/(?:Z|[+-]\d\d:\d\d)$/.test(r.completed_at)
             || record?.recorded_status !== 'completed' || record.completed_at !== r.completed_at
             || !(Date.parse(record.started_at) <= Date.parse(r.completed_at)
