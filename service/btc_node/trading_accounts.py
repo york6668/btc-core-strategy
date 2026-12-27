@@ -404,6 +404,59 @@ def _spot_changes(overview, spot, previous):
     return binance_ledger.component_changes(overview, spot, prior)
 
 
+def _earn_increment(unit, web, spot, previous, src, opened):
+    """An asynchronous, positive difference can bound spending, never prove an exact total."""
+    from .binance_spot import SPOT_TOOL
+    prior = (previous or {}).get('payload', {})
+    before = prior.get('scopes', {}).get('main_spot', {})
+    api = web.get('main_api', {})
+    wallets, flex = api.get('wallets', {}), api.get('flexible', {})
+    old = prior.get('web', {}).get('main_api', {}).get('wallets', {})
+    backing = src.get('earn_backing', {})
+    if (unit not in STABLECOINS or spot.get('tool') != SPOT_TOOL or before.get('tool') != SPOT_TOOL
+            or before.get('status') != 'CURRENT' or spot.get('status') != 'CURRENT'
+            or api.get('scopes', {}).get('spot.account', {}).get('as_of') != spot.get('as_of')
+            or any(r.get('gap') or not r.get('rows') or not r.get('as_of') for r in (wallets, old, flex))
+            or not flex.get('requested_at') or not wallets.get('requested_at')
+            or not (millis(old['as_of']) < millis(opened) <= millis(spot['as_of'])
+                    <= millis(wallets['requested_at']) <= millis(wallets['as_of'])
+                    <= millis(flex['requested_at']) <= millis(flex['as_of']))
+            or src.get('included') is None or src.get('gap') not in (None, 'RECONCILE_EARN_SHARES')
+            or src.get('spot_recheck') or src.get('funding_recheck') or src.get('unpaired_earn')
+            or backing.get('source') != 'SIGNED_WALLETS' or backing.get('as_of') != wallets['as_of']):
+        return None
+    # Compare signed wallet slices, not changes from an older overview. A credit
+    # to spot cannot conceal a withdrawal, a new lock or a reduction elsewhere.
+    for code in (unit, 'LD' + unit):
+        now = spot['view']['balances'].get(code, {})
+        was = before['view']['balances'].get(code, {})
+        if (Decimal(now.get('free', '0')) < Decimal(was.get('free', '0'))
+                or any(Decimal(now.get(k, '0')) != Decimal(was.get(k, '0')) for k in SPOT_FIELDS[1:])):
+            return None
+    for name in old['rows'].keys() | wallets['rows'].keys():
+        left, right = old['rows'].get(name, {}), wallets['rows'].get(name, {})
+        if any((r.get('active') or Decimal(r.get('btc_equivalent', '0'))) and
+               (r.get('gap') or 'assets' not in r) for r in (left, right)):
+            return None
+        def amount(r):
+            return Decimal(r.get('assets', {}).get(unit, {}).get('quantity', '0'))
+        if amount(right) < amount(left):
+            return None
+    plans = [r for r in flex['rows'].values() if r['asset'] == unit]
+    if not plans or any(not r.get('can_redeem') or r.get('collateral') is None
+                        or Decimal(r['collateral']) or Decimal(r['planning_limit']) != Decimal(r['quantity'])
+                        for r in plans):
+        return None
+    limit = Decimal(backing['limit'])
+    claim = sum(Decimal(r['quantity']) for r in plans)
+    cert = spot['view']['balances'].get('LD' + unit, {})
+    if (not 0 < limit < claim or Decimal(src.get('redeemable') or 0) > limit
+            or Decimal(cert.get('free', '0')) > limit or any(Decimal(cert.get(k, '0')) for k in SPOT_FIELDS[1:])):
+        return None
+    return {'wallet_as_of': wallets['as_of'], 'flexible_as_of': flex['as_of'],
+            'unverified_increase': number(claim - limit)}
+
+
 def spot_totals_refresh(db, run, material, web, bots):
     """Only a newer aggregate can settle a changed component of an older total."""
     sources = _account_sources(db, run, material, preview=True)
@@ -430,9 +483,9 @@ def spot_totals_refresh(db, run, material, web, bots):
             continue
         holding = binance_ledger.portfolio_holding(asset, row, current)
         if holding['quantity_changed_since_valuation'] and holding['quantity_basis'] != 'VERIFIED_WALLETS':
-            gaps[asset] = {'reason': 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
-                           'total_as_of': row['as_of'],
-                           'changed_as_of': (holding.get('component_change') or current)['as_of']}
+            item = gaps.setdefault(asset, {'reason': 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
+                                           'changed_as_of': (holding.get('component_change') or current)['as_of']})
+            item['total_as_of'] = row['as_of']
     if spot['status'] != 'CURRENT' and not (overview.get('complete') and overview.get('unfiltered')
                                             and millis(overview['as_of']) >= millis(spot['as_of'])):
         # A total can be recovered from the web. It cannot establish spendable spot cash.
@@ -440,6 +493,11 @@ def spot_totals_refresh(db, run, material, web, bots):
                 'main_spot': spot['status'], 'as_of': spot['as_of'], 'local_check': receipt.get('local_check')}
     sources, _ = cash_observation({'scopes': scopes, 'web': web,
                                    'account_window_start': material['market_review']['assessed_at']})
+    for unit, item in gaps.items():
+        if item['reason'] == 'EARN_EXCEEDS_WALLET' and unit in sources:
+            increase = _earn_increment(unit, web, spot, previous, sources[unit], material['market_review']['assessed_at'])
+            if increase:
+                item['earn_increment'] = increase
     verify = [u for u, row in sources.items() if row.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME']
     differences = [u for u, row in sources.items() if row.get('gap') == 'RECONCILE_EARN_SHARES']
     for unit in differences:
@@ -600,7 +658,10 @@ def evidence_checks(main, totals, futures, bots, fees, *, pinned=False, floor=No
     if totals.get('reason') == 'MAIN_SPOT_UNAVAILABLE':
         check('overview', 'REVIEW_WEB', totals['reason'], 'HOLDING_ONLY', ['main_spot'])
     for asset, item in totals.get('gaps', {}).items():
-        if item['reason'] != 'RECONCILE_EARN_SHARES':
+        if item.get('earn_increment') and signed and floor:
+            check('total.' + asset, 'USE_LOWER_BOUND', floor['reason'], 'SETTLEMENT', [asset])
+            checks['total.' + asset].update(total_gap=item['reason'], **item['earn_increment'])
+        elif item['reason'] != 'RECONCILE_EARN_SHARES':
             check('total.' + asset, 'REVIEW_WEB', item['reason'], 'HOLDING', [asset])
     for unit, src in totals.get('cash_sources', {}).items():
         gap = src.get('gap')
@@ -612,7 +673,8 @@ def evidence_checks(main, totals, futures, bots, fees, *, pinned=False, floor=No
         elif gap == 'VERIFY_REDEMPTION_AND_CREDIT_TIME':
             check('redemption.' + unit, 'USE_LOWER_BOUND' if floor else 'REVIEW_WEB',
                   floor['reason'] if floor else gap, 'SETTLEMENT', [unit])
-        elif gap:
+        elif gap and not (gap == 'RECONCILE_EARN_SHARES' and
+                          totals.get('gaps', {}).get(unit, {}).get('earn_increment')):
             check('funding.' + unit, 'LIMITED', gap, 'SETTLEMENT', [unit])
     return checks
 
@@ -624,6 +686,12 @@ def review_scopes(checks, field):
     return [key for key, item in checks.items() if key.startswith(scopes) and item['next'] == 'REVIEW_WEB']
 
 
+def pending_reviews(checks, outcomes):
+    """Only original overview and futures reads have a browser failure field."""
+    return {field: keys for field in ('overview_check', 'futures_check')
+            if not outcomes.get(field) and (keys := review_scopes(checks, field))}
+
+
 PREVIEW_CHANGED = 'the wallet preview changed; reconcile only the affected wallet before binding'
 
 
@@ -631,13 +699,13 @@ def final_checks(checks, receipt):
     checks = {key: dict(item) for key, item in checks.items()}
     if checks['account']['next'] in ('READ_NATIVE', 'RECONCILE'):
         raise Conflict('resolve the original native account read before binding')
+    if pending_reviews(checks, receipt):
+        raise Conflict(PREVIEW_CHANGED)
     for field in ('overview_check', 'futures_check'):
         awaiting = review_scopes(checks, field)
         failure = receipt.get(field)
         if failure and not awaiting:
             raise Conflict('a browser outcome must belong to an outstanding review scope')
-        if not failure and any(key.startswith(('earn.', 'redemption.')) for key in awaiting):
-            raise Conflict(PREVIEW_CHANGED)
         if failure:
             for key in awaiting:
                 checks[key].update(next='LIMITED', browser_gap=failure)

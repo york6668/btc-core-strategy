@@ -49,6 +49,85 @@ def _amount(value):
     return Decimal(value.replace(',', ''))
 
 
+def _coverage_table(content):
+    """A structured daily export can locate evidence, but cannot certify an exact streak."""
+    if content.lstrip().startswith('{'):
+        export = json.loads(content, parse_float=Decimal)
+        if export.get('unit') == 'US$m':
+            fields, rows = export.get('columns'), export.get('rows')
+            if (not isinstance(fields, list) or not fields or not all(isinstance(k, str) for k in fields)
+                    or not isinstance(rows, dict)):
+                raise ValueError('missing daily export columns')
+            fields = [k.strip().upper() for k in fields]
+            if len(set(fields)) != len(fields) or fields[-1] != 'TOTAL':
+                raise ValueError('ambiguous daily export columns')
+            result = {}
+            for day, values in rows.items():
+                dt = datetime.strptime(day, '%Y-%m-%d').date()
+                if dt.weekday() > 4 or dt in result or not isinstance(values, list) or len(values) != len(fields):
+                    raise ValueError('ambiguous daily export row')
+                result[dt] = dict(zip(fields, map(str, values)))
+            return result
+    return _columns(content)
+
+
+def _same_amounts(left, right):
+    def normalize(row):
+        return {('TOTAL' if k == 'TOTAL (USD MILLIONS)' else k): _amount(value)
+                for k, value in row.items()}
+    return normalize(left) == normalize(right)
+
+
+def prior_basis(sources, histories):
+    """Reuse the last registered edition only for the dates and tickers it actually covers."""
+    sessions = {k: h['last_session'] for k, h in histories.items() if h.get('last_session')}
+    result = {'next': 'READ_NATIVE', 'comparison_sessions': sessions, 'scope': 'REPORTED_US_BTC_ETF_FLOWS'}
+    editions = []
+    unreadable = []
+    for url, ref, doc in sources:
+        link = urlsplit(url)
+        if link.hostname != 'farside.co.uk' or link.path not in ('/btc/', '/bitcoin-etf-flow-all-data/'):
+            continue
+        try:
+            table = _coverage_table(doc['content'])
+            end = max(table)
+            if end > utc(ref['known_at']).astimezone(ZoneInfo('America/New_York')).date():
+                raise ValueError('future row')
+        except (TypeError, ValueError, OverflowError):
+            unreadable.append(ref)
+            continue
+        editions.append((end, utc(ref['known_at']), ref, table))
+    if not editions:
+        return {**result, 'reason': 'NO_USABLE_EDITION'}
+    end, known, ref, table = max(editions, key=lambda item: (item[0], item[1], item[2]['digest']))
+    row = table[end]
+    fields = [k for k in row if re.fullmatch('[A-Z][A-Z0-9.-]*', k) and k != 'TOTAL']
+    missing = [k for k in fields if _amount(row[k]) is None]
+    total = [k for k in row if k in ('TOTAL', 'TOTAL (USD MILLIONS)')]
+    result.update(source={'type': 'BLOB', 'digest': ref['digest']}, known_at=ref['known_at'],
+                  economic_date=end.isoformat(), dates=sorted(d.isoformat() for d in table)[-5:],
+                  funds=fields, missing=missing)
+    if any(utc(r['known_at']) >= known for r in unreadable):
+        return {**result, 'reason': 'UNREAD_LATER_EDITION'}
+    if any(day == end and not _same_amounts(t[end], row) for day, _, _, t in editions):
+        return {**result, 'reason': 'CHECK_REVISED_EDITION'}
+    comparisons = [{'source': {'type': 'BLOB', 'digest': original['digest']},
+                    'known_at': original['known_at'], 'dates': sorted(d.isoformat() for d in other)[-5:]}
+                   for day, _, original, other in editions if day == end and original != ref]
+    if comparisons:
+        result['same_day_editions'] = sorted(comparisons, key=lambda x: x['known_at'])
+    if (not fields or missing or len(total) != 1 or len(fields) + 1 != len(row)
+            or _amount(row[total[0]]) is None):
+        return {**result, 'reason': 'INCOMPLETE_ROW'}
+    if sum(_amount(row[k]) for k in fields) != _amount(row[total[0]]):
+        return {**result, 'reason': 'CHECK_ROUNDING_OR_COVERAGE'}
+    if set(sessions.values()) != {end.isoformat()}:
+        return {**result, 'reason': 'COMPARE_SESSION_DATES'}
+    # A matching US session does not prove a holiday, issuer accounting or the
+    # absence of a subsequent revision. No automatic extension of a streak.
+    return {**result, 'next': 'USE', 'reason': 'DATED_ROW_ONLY'}
+
+
 def derive(db, selection, evidence, at):
     """Bind a named group to one admitted edition, not a mosaic of daily and historical updates."""
     source = selection.get('source') if isinstance(selection, dict) else None

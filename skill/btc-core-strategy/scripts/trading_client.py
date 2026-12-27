@@ -309,12 +309,11 @@ def request(config, run_id, arguments, stdin):
             sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
                        policy_only=not (method == 'trading.personal' and params.get('operation_records')))
             if config.get('binance_account') and not binding['result'].get('account_snapshot') and capture_account:
-                from binance_accounts import capture, restore_preview, review_scopes
+                from binance_accounts import capture, pending_reviews, restore_preview, review_scopes
                 check = binding['result']['futures_refresh']
                 totals = binding['result'].get('spot_totals_refresh', {})
                 checks = binding['result'].get('evidence_checks') or {}
-                due = [k.split('.', 1)[1] for k in review_scopes(checks, 'overview_check')
-                       if k.startswith(('earn.', 'redemption.'))]
+                due = pending_reviews(checks, params if ordinary_personal else {})
                 for field in ('overview_check', 'futures_check'):
                     if field in params and not review_scopes(checks, field):
                         raise ValueError('仅在对应账户范围确需网页复查且实际未补齐时提供失败原因')
@@ -327,10 +326,11 @@ def request(config, run_id, arguments, stdin):
                     overview_check=params.get('overview_check') if ordinary_personal else None,
                     futures_check=params.get('futures_check') if ordinary_personal else None)
                 if not ready:
+                    waiting = '、'.join(f"{field}（{'、'.join(keys)}）" for field, keys in due.items())
                     return {'ok': False, 'error': 'Conflict',
-                            'message': '、'.join(due) + ' 需核实同轮现货和理财分项，个人快照尚未绑定。'
-                            '按 evidence_checks 中 REVIEW_WEB 的具体缺项复查一次，回读 trading.personal_ready。'
-                            '无法补齐时用 trading.personal 的 overview_check 说明实际缺口，继续采用已核下限。'}
+                            'message': waiting + ' 尚未核实，个人快照暂未绑定。'
+                            '只复查 evidence_checks 中 REVIEW_WEB 指向的缺项，回读 trading.personal_ready。'
+                            '已尝试且未能补齐时用 trading.personal 的对应字段说明实际缺口。'}
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
                 if not imported['ok']:
                     restore_preview(run, Path(config['docker_service']['fact_bridge_dir']), imported)

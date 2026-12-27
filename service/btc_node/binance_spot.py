@@ -645,15 +645,15 @@ def components(web, scope, *, gaps=None):
         certificate = spot.get('LD' + asset, {})
         shares = Decimal(certificate.get('free', '0')) + Decimal(certificate.get('locked', '0'))
         wallet_earn = Decimal(parts.get('理财账户', {}).get(asset, {}).get('quantity', '0'))
-        if max(flex[asset], shares) > wallet_earn:
-            gaps[asset] = 'EARN_EXCEEDS_WALLET'
-            continue
         prior = web.get('overview', {}).get('assets', {}).get(asset, {})
         if set(prior.get('wallets', {})) - set(parts):
             gaps[asset] = 'WALLET_SCOPE_MISSING'
             continue
         if any('LD' + asset in balances for balances in parts.values()):
             gaps[asset] = 'AMBIGUOUS_EARN_COMPONENT'
+            continue
+        if max(flex[asset], shares) > wallet_earn:
+            gaps[asset] = 'EARN_EXCEEDS_WALLET'
             continue
         series = {k: {'quantity': r[asset]['quantity'], 'as_of': wallets['as_of'],
                       **({'wallet_asset': r[asset]['wallet_asset']} if 'wallet_asset' in r[asset] else {})}

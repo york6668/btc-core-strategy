@@ -307,7 +307,18 @@ def public_context(db, run):
                             'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/10.json',
                             'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm']}
         targets.extend({'subject': current['payload']['subject'], **condition} for condition in review['conditions'])
-    return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'],
+    # Resolve existing editions inside the original public binding before any
+    # search. Financial calendars and an issuer book have separate cutoffs.
+    flows = {}
+    if current and not binding:
+        unreadable = set()
+        originals = _registered_sources(db, _direct_sources(current['dependencies']),
+                                         min(current['known_ms'], millis(snapshot['public_known_at'])), unreadable)
+        basis = trading_fund_flows.prior_basis(originals, snapshot.get('fund_histories', {}))
+        if unreadable:
+            basis['unreadable_source_digests'] = sorted(unreadable)
+        flows['fund_flow_basis'] = basis
+    return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **flows,
             'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
@@ -863,8 +874,9 @@ def account_readiness(db, run, release):
         valuation_products = products(web['payload']) if web else {}
         scope, policy_status = run_policies(db, run, release) if valuation_products else ({}, {})
         if (scope and not policy_status.get('unavailable')
-                and any(s.get('check_earn_wallet') or s.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME'
-                        for s in totals.get('cash_sources', {}).values())):
+                and (any(s.get('check_earn_wallet') or s.get('gap') == 'VERIFY_REDEMPTION_AND_CREDIT_TIME'
+                         for s in totals.get('cash_sources', {}).values())
+                     or any(g.get('earn_increment') for g in totals.get('gaps', {}).values()))):
             floor = trading_accounts._cash_floor(db, run, initial, scope, market, account.get('web', {}))
         main = trading_accounts.account_refresh(web, run, initial, scope, valuation_products)
         fees = trading_accounts.spot_fees_refresh(account.get('web', {}), scope, valuation_products,
@@ -875,6 +887,12 @@ def account_readiness(db, run, release):
     checks = trading_accounts.evidence_checks(main, totals, refresh, bots, fees, pinned=bool(ref), floor=floor)
     if floor:
         totals['verified_floor'] = floor
+        if totals.get('gaps') and all(checks.get('total.' + unit, checks.get('earn.' + unit, {})).get('next')
+                                      == 'USE_LOWER_BOUND' for unit in totals['gaps']):
+            totals['next'] = 'USE_LOWER_BOUND'
+        if not any(k.startswith(('redemption.', 'earn.', 'funding.', 'total.')) and
+                   v['next'] != 'USE_LOWER_BOUND' for k, v in checks.items()):
+            totals['funding_next'] = 'USE_LOWER_BOUND'
     if ref and account.get('evidence_checks'):
         totals['bound_checks'] = account['evidence_checks']
     return {'market': binding, 'account_snapshot': ref, 'futures_refresh': refresh, 'spot_totals_refresh': totals,

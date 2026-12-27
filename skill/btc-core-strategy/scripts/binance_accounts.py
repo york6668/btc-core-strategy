@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 # Share the scope definitions and response decoding with the installed service.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'service'))
-from btc_node.trading_accounts import OVERVIEW_GAPS, PREVIEW_CHANGED, READS, WEB_GAPS, native_blocked, read_scope, review_scopes
+from btc_node.trading_accounts import OVERVIEW_GAPS, PREVIEW_CHANGED, READS, WEB_GAPS, native_blocked, pending_reviews, read_scope, review_scopes
 
 
 def now():
@@ -129,8 +129,7 @@ def restore_preview(run, bridge, response):
         if not path.exists():
             return
         receipt = json.loads(path.read_bytes())
-        if (receipt.get('run') != run['run_id'] or receipt.get('release') != run['commit']
-                or receipt.get('overview_check') is not None):
+        if receipt.get('run') != run['run_id'] or receipt.get('release') != run['commit']:
             return
         pending = path.with_suffix('.spot')
         if pending.exists():
@@ -163,9 +162,6 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
         if not preview:
             if not evidence_checks or evidence_checks['account']['next'] in ('RECONCILE', 'READ_NATIVE'):
                 raise ValueError('read the current account evidence checks before binding')
-            if overview_check is None and any(k.startswith(('earn.', 'redemption.'))
-                                              for k in review_scopes(evidence_checks, 'overview_check')):
-                return False
         if pending.exists():
             receipt = json.loads(pending.read_bytes())
             if receipt['run'] != run['run_id'] or receipt['release'] != run['commit']:
@@ -184,6 +180,18 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
         if local_check is not None:
             receipt['local_check'] = local_check
         if not preview:
+            # A rejected import can return to the same preview with a genuine
+            # failure on one scope. Never apply it to the other wallet.
+            outcomes = {'overview_check': overview_check, 'futures_check': futures_check}
+            for field, outcome in outcomes.items():
+                if outcome and not review_scopes(evidence_checks, field):
+                    raise ValueError('unexpected browser outcome outside the original scope')
+                if outcome:
+                    receipt[field] = outcome
+                elif not review_scopes(evidence_checks, field):
+                    receipt.pop(field, None)
+            if pending_reviews(evidence_checks, receipt):
+                return False
             from btc_node import binance_prices
             from btc_node.trading_accounts import SPOT_EARN_ASSETS
             symbols = dict(products or {})
@@ -191,10 +199,6 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
                 symbols.setdefault(SPOT_EARN_ASSETS.get(name, name), 'SPOT')
             if 'valuation_marks' not in receipt:
                 receipt['valuation_marks'] = binance_prices.marks(symbols)
-            if futures_check is not None:
-                receipt['futures_check'] = futures_check
-            if overview_check is not None:
-                receipt['overview_check'] = overview_check
         with tempfile.NamedTemporaryFile(dir=directory, mode='w', delete=False) as stream:
             temporary = Path(stream.name)
             try:
