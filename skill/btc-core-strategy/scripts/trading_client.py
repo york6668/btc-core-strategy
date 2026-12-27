@@ -14,6 +14,81 @@ from native_usage import require_admission
 from node_bridge import decode_node_response, sync_facts
 
 
+def issuer_request(query, events, call, run_key):
+    """Read a named SEC index or one of the issuer's standardized financial concepts."""
+    allowed = {'cik', 'form', 'accession', 'concept', 'unit', 'start', 'end'}
+    if not isinstance(query, dict) or query.keys() - allowed:
+        raise ValueError('use the exact SEC issuer, form and optional accession or named concept')
+    cik, form = str(query.get('cik')), query.get('form')
+    if (not re.fullmatch('[0-9]{1,10}', cik) or not int(cik)
+            or not isinstance(form, str) or not re.fullmatch('[A-Z0-9][A-Z0-9 ./-]{0,31}', form)):
+        raise ValueError('use the registered CIK and exact form')
+    cik = cik.zfill(10)
+    acc, concept, unit = (query.get(k) for k in ('accession', 'concept', 'unit'))
+    if 'accession' in query and (not isinstance(acc, str) or not re.fullmatch('[0-9]{10}-[0-9]{2}-[0-9]{6}', acc)):
+        raise ValueError('use the original accession number')
+    period = {k: query[k] for k in ('start', 'end') if k in query}
+    for day in period.values():
+        if not isinstance(day, str) or datetime.strptime(day, '%Y-%m-%d').date().isoformat() != day:
+            raise ValueError('use the original ISO period dates')
+    if 'start' in period and ('end' not in period or period['end'] < period['start']):
+        raise ValueError('use the complete fiscal period in date order')
+    if 'concept' in query or 'unit' in query or period:
+        if (not acc or not isinstance(concept, str) or not re.fullmatch('[A-Za-z][A-Za-z0-9]{1,160}', concept)
+                or not isinstance(unit, str) or not re.fullmatch('[A-Za-z][A-Za-z0-9/.-]{0,39}', unit)):
+            raise ValueError('a US GAAP concept requires accession, concept and exact unit')
+        url = 'https://data.sec.gov/api/xbrl/companyconcept/CIK' + cik + '/us-gaap/' + concept + '.json'
+    else:
+        url = 'https://data.sec.gov/submissions/CIK' + cik + '.json'
+    scope = {**query, 'cik': cik}
+    try:
+        raw, seen = events.get(url)
+    except (OSError, ValueError) as exc:
+        code = getattr(exc, 'code', None)
+        return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'requested': scope,
+                                       'next': 'LIMITED' if code in (401, 403, 429) else 'CHECK_COVERAGE',
+                                       'reason': 'HTTP_' + str(code) if code else type(exc).__name__}}
+    try:
+        record = json.loads(raw)
+        if (not isinstance(record, dict) or str(record.get('cik')).zfill(10) != cik
+                or (concept and (record.get('taxonomy') != 'us-gaap' or record.get('tag') != concept))):
+            raise ValueError('SEC response does not match issuer or concept')
+        if concept:
+            candidates = record['units'].get(unit, [])
+            if not isinstance(candidates, list):
+                raise ValueError('missing concept rows')
+            matched = [v for v in candidates if v['accn'] == acc and v['form'] == form]
+            if any(v.get('val') is None or not v.get('end') or not v.get('filed') for v in matched):
+                raise ValueError('incomplete dated concept')
+            rows = [v for v in matched if all(v.get(k) == term for k, term in period.items())]
+            issuer = record['entityName']
+        else:
+            entries = record['filings']['recent']
+            keys = ('form', 'accessionNumber', 'filingDate', 'reportDate', 'acceptanceDateTime', 'primaryDocument')
+            if any(not isinstance(entries[k], list) or len(entries[k]) != len(entries['form']) for k in keys):
+                raise ValueError('inconsistent rows')
+            rows = [{k: entries[k][i] for k in keys} for i, f in enumerate(entries['form'])
+                    if f == form and (not acc or entries['accessionNumber'][i] == acc)]
+            issuer = record['name']
+        if not issuer:
+            raise ValueError('missing issuer identity')
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return {'ok': True, 'result': {'status': 'UNUSABLE_RECEIPT', 'requested': scope,
+                                       'next': 'LIMITED', 'retrieved_at': seen}}
+    # The retrieval proves the state of this register at capture time. Each
+    # economic period and filing date remains in its own row, including amendments.
+    source = {'source': 'SEC EDGAR ' + issuer + ' ' + (concept or 'recent filings'),
+              'url': url, 'observed_at': seen, 'retrieved_at': seen, 'content': raw}
+    identity = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+    saved = call('trading.evidence', source, 'edgar:' + run_key + ':' + identity)
+    if not saved['ok']:
+        return saved
+    return {'ok': True, 'result': {'status': 'OBSERVED' if rows else 'NOT_IN_THIS_RESPONSE',
+                                    'issuer': issuer, 'requested': scope, 'retrieved_at': seen,
+                                    'rows': rows[:20], 'remaining': max(0, len(rows) - 20),
+                                    'evidence': saved['result']}}
+
+
 def event_request(release, method, params, operation, call, run_key):
     # The host owns public HTTP. The service records clocks, identities and market decisions.
     service = str(release / 'service')
@@ -26,6 +101,8 @@ def event_request(release, method, params, operation, call, run_key):
         ready = call('trading.public', {})
         if not ready['ok']:
             return ready
+        if 'issuer_filing' in params:
+            return issuer_request(params['issuer_filing'], events, call, run_key)
         if 'expectation_quote' in params:
             request = params['expectation_quote']
             if not isinstance(request, dict) or set(request) not in ({'market_slug', 'outcome'}, {'market_slug', 'outcome', 'as_of'}):
@@ -269,7 +346,7 @@ def request(config, run_id, arguments, stdin):
         return personal_ready(refresh=True)
 
     if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
-            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry'}):
+            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing'}):
         return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':

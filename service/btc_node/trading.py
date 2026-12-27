@@ -309,16 +309,8 @@ def public_context(db, run):
         targets.extend({'subject': current['payload']['subject'], **condition} for condition in review['conditions'])
     # Resolve existing editions inside the original public binding before any
     # search. Financial calendars and an issuer book have separate cutoffs.
-    flows = {}
-    if current and not binding:
-        unreadable = set()
-        originals = _registered_sources(db, _direct_sources(current['dependencies']),
-                                         min(current['known_ms'], millis(snapshot['public_known_at'])), unreadable)
-        basis = trading_fund_flows.prior_basis(originals, snapshot.get('fund_histories', {}))
-        if unreadable:
-            basis['unreadable_source_digests'] = sorted(unreadable)
-        flows['fund_flow_basis'] = basis
-    return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **flows,
+    originals = _source_index(db, current, snapshot) if current and not binding else {}
+    return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **originals,
             'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
@@ -1882,8 +1874,9 @@ def invoke(db, method, params):
         return open_run(db, run, release, **params)
     if action == 'public' and 'source_history' in params:
         query = params['source_history']
-        if set(params) != {'source_history'} or not isinstance(query, dict) or set(query) != {'version', 'host'}:
-            raise ValueError('look up the original market sources separately by version and host')
+        if (set(params) != {'source_history'} or not isinstance(query, dict)
+                or 'version' not in query or query.keys() - {'version', 'host', 'match'}):
+            raise ValueError('look up the original market sources by version and exact host or literal')
         snapshot = material(db, run)
         at = snapshot.get('market_review', {}).get('assessed_at') or run['known_at']
         return _market_source_history(db, at=at, **query)
@@ -1893,7 +1886,10 @@ def invoke(db, method, params):
             frozen_market(db, run)
         else:
             material(db, run)
-        return condition_detail(db, **params['condition'], scope=action.upper(), at=run['known_at'])
+        detail = condition_detail(db, **params['condition'], scope=action.upper(), at=run['known_at'])
+        if action == 'public':
+            detail['originals'] = _condition_originals(db, detail['condition'], run['known_at'])
+        return detail
     if action in {'forecast', 'forecast_quote', 'forecast_settle'}:
         operation = {'forecast': trading_forecasts.register, 'forecast_quote': trading_forecasts.quote,
                      'forecast_settle': trading_forecasts.settle}[action]
@@ -3127,11 +3123,76 @@ def _registered_sources(db, digests, until, missing, *, after=-1):
             yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
 
 
-def _market_source_history(db, *, version, host, at):
+def _source_index(db, market, snapshot):
+    """Index only the passed public decision. Keep bodies behind their registered digests."""
+    hosts, paths, issuers, funds, missing = {}, {}, {}, [], set()
+    until = min(market['known_ms'], millis(snapshot['public_known_at']))
+    for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), until, missing):
+        uri = urlsplit(url)
+        site = uri.hostname
+        if not site:
+            continue
+        hosts[site] = hosts.get(site, 0) + 1
+        if site == 'farside.co.uk':
+            funds.append((url, ref, doc))
+        if site in ('www.sec.gov', 'data.sec.gov'):
+            key = re.fullmatch(r'/Archives/edgar/data/([0-9]{1,10})/[0-9]{18}/[^/]+', uri.path)
+            if key:
+                cik = key[1].zfill(10)
+                if cik not in issuers or millis(issuers[cik]['known_at']) < millis(ref['known_at']):
+                    issuers[cik] = {**ref, 'document': uri.path.rsplit('/', 1)[-1]}
+        if uri.path.startswith('/api/') and '?' in url:
+            template = site + uri.path
+            names = sorted({k for k, _ in parse_qsl(uri.query) if re.fullmatch('[A-Za-z0-9_-]{1,48}', k)})
+            if template not in paths or millis(paths[template]['known_at']) < millis(ref['known_at']):
+                paths[template] = {'parameters': names, **ref}
+    index = {'market': trading_decisions.binding(market), 'hosts': hosts, 'api_examples': paths,
+             'issuer_filings': issuers, 'unreadable_source_digests': sorted(missing)}
+    return {'source_index': index, 'fund_flow_basis': trading_fund_flows.prior_basis(
+        funds, snapshot.get('fund_histories', {}))}
+
+
+def _condition_originals(db, condition, at):
+    """Separate actually cited evidence from title matches. Neither changes the condition."""
+    missing, cited, suggestions = set(), [], []
+    ref = condition.get('review_ref')
+    if ref and condition.get('review_known_ms') is not None:
+        prior = _read_source(db, ref['digest'].removeprefix('sha256:'), missing)
+        if prior:
+            until = min(millis(at), condition['review_known_ms'])
+            for url, source, doc in _registered_sources(db, _direct_sources(prior['dependencies']), until, missing):
+                cited.append({**source, 'source': doc['source'], 'url': url})
+    # Only search public titles and URLs. Match whole instrument or release
+    # names, not excerpts of the investment conclusion or a user's portfolio.
+    def names_in(text):
+        # Match release codes such as G.19 and G19. Preserve issuer distinctions.
+        words = re.sub(r'(?<![a-z0-9])([a-z])\.(?=[0-9])', r'\1', text.casefold())
+        return set(re.findall(r'(?<![a-z0-9])[a-z][a-z0-9]{2,20}(?![a-z0-9])', words))
+    tokens = names_in(condition.get('criterion', ''))
+    target = condition.get('target', {})
+    if tokens and target.get('object_id') == trading_decisions.MARKET_PREFIX + MARKET:
+        current = Entities(db).get('DECISION', target['object_id'], version=target['version'])
+        if (current and current['scope'] == 'PUBLIC' and current['digest'] == target['digest']
+                and max(current['recorded_ms'], current['known_ms']) <= millis(at)):
+            sources = _direct_sources(current['dependencies']) - {r['digest'] for r in cited}
+            for url, source, doc in _registered_sources(db, sources, current['known_ms'], missing):
+                matched = tokens & names_in(url + ' ' + doc['source'])
+                if matched:
+                    suggestions.append({**source, 'source': doc['source'], 'url': url, 'matched': sorted(matched)})
+    suggestions.sort(key=lambda r: (-len(r['matched']), -millis(r['observed_at']), -millis(r['known_at']), r['digest']))
+    return {'prior_review': sorted(cited, key=lambda r: r['digest']), 'title_or_url_matches': suggestions[:12],
+            'other_matches': len(suggestions[12:]), 'unreadable_source_digests': sorted(missing)}
+
+
+def _market_source_history(db, *, version, at, host=None, match=None):
     """Locate exact originals, including historical bars no longer in a venue's rolling feed."""
     from .business_versions import resolve
-    if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9.-]{1,253}', host):
+    if host is not None and (not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9.-]{1,253}', host)):
         raise ValueError('use the exact public hostname without a scheme, port or path')
+    if match is not None and (not isinstance(match, str) or not 2 <= len(match.strip()) <= 120):
+        raise ValueError('supply a literal title or URL fragment of 2 to 120 characters')
+    if host is None and match is None:
+        raise ValueError('specify an exact source host or a literal title or URL fragment')
     name = trading_decisions.MARKET_PREFIX + MARKET
     number = resolve(db, 'DECISION', name, version)
     if not 0 < number < 2 ** 63:
@@ -3142,8 +3203,11 @@ def _market_source_history(db, *, version, host, at):
     missing = set()
     sources = []
     for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), market['known_ms'], missing):
-        if urlsplit(url).hostname == host.lower():
-            sources.append({**ref, 'source': doc['source'], 'url': url})
+        if host and urlsplit(url).hostname != host.lower():
+            continue
+        if match and not any(match.strip().casefold() in field.casefold() for field in (doc['source'], url)):
+            continue
+        sources.append({**ref, 'source': doc['source'], 'url': url})
     sources.sort(key=lambda r: (millis(r['known_at']), r['digest']))
     return {'market': trading_decisions.binding(market), 'sources': sources,
             'unreadable_source_digests': sorted(missing)}

@@ -1,6 +1,6 @@
 # 交易系统主任务
 
-通过原入口固定本轮身份后，先完成 `trading.open`，随即读本轮 `trading.public` 的现行判断、原条件、已收研究及来源缺口。重入时沿原档恢复。在这两步完成之前不使用搜索、`web.run`、网页抓取、浏览器或页面截图，也不并发预查。独立研究的补充取证沿用同一次序。
+通过原入口固定本轮身份后，先完成 `trading.open`，随即读本轮 `trading.public` 的现行判断、原条件、已收研究及来源缺口。重入时沿原档恢复。在这两步完成之前不使用搜索、`web.run`、网页抓取、浏览器或页面截图，也不并发预查。独立研究的补充取证沿用同一次序。每个新问题都要先核已有原件和对应的正式接口。完成公开采集不能代替逐项核对，查过行情也不能作为先搜索披露的理由。
 
 按当前项目、真实触发身份及原节点执行[交易系统闭环](../skill/btc-core-strategy/references/closed-loop.md)。从节点的 `btc-core status` 取得现行入口。市场研判用本次真实触发身份调用 `btc-core enter --run-id <本轮身份>`，使用回执中的物理发布目录、节点配置、解释器和 Skill。已结束的同一触发返回原结果。在途运行接续原输入。实际准入拒绝按原作用范围处理。
 
@@ -65,6 +65,12 @@
 ```
 
 `trading.open` 收集及冻结公开输入，重入读取原材料。以当轮 `trading.public` 返回的正式状态确定已采纳市场结果、应检查的原条件和公开研究，历史摘要仅用于定位原件。返回同时包含完整窗口、来源缺口和辅助附件。通过 `trading.source {digest}` 查实际冻结原文。通过节点现有 `prices.products` 和 `prices.query` 查询正式结构化市场序列，使用实际交易产品和当时可知截止。辅助采集、转述和同源观察只作线索，缺失保留未知。其他公开数据从真实公开来源获取，沿 `trading.evidence {source,url,observed_at,retrieved_at,content}` 保存实际观察、获知时间和来源正文。
+
+先看 `source_index`。`hosts` 列出已登记原件的域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 按 CIK 定位原披露。用 `trading.public {source_history:{version,match}}` 按标题或网址片段找原件，也可给 `host` 精确过滤，沿 `trading.source {digest}` 核对数据。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
+
+行情窗口不全时，先按原产品、市场和区间查 `prices.query`、已登记的历史接口及交易所直接数据。已有相同 OHLC 接口时，从原件核参数和时间单位，不重复查接口网页。宏观数据先读对应期次原件、发布机构数据文件或授权数据接口。安全事件先核原公告、监管记录及既有独立调查原件，发生进展或待核的关键范围尚未覆盖才复查该项。
+
+美国公司披露确实缺项时，本机原入口用 `trading.public {issuer_filing:{cik,form}}` 读 SEC 提交目录，按报告期、修订和受理时刻选 `accessionNumber`。再按需用 `issuer_filing:{cik,form,accession,concept,unit,start,end}` 核标准化 US GAAP 数据，`accession` 用该文件号。时点余额只给 `end`，期间数分别对准起止日。同一文件可含比较期、年初至今及单季，不把其中一行当作全部。`remaining` 非零时按 `evidence` 查原件。`NOT_IN_THIS_RESPONSE` 只表示本次范围未覆盖，`LIMITED` 沿原对象保留限制。仅在仍缺会改判的字段且没有拒绝时，才复查获准的原披露。这个接口按公司及问题选用，其他产品沿各自估值方法执行。
 
 美国现货基金申赎先读 `fund_flow_basis`、`current_market.payload.result.assessments.BTC_ETF`、原 `fund_flow_window`（若有）及到期条件。`USE` 只复用对应经济日的已报字段，`dates` 是原表的实际日期。沿 `source` 和 `same_day_editions` 的摘要用 `trading.source` 查原行，核对时间、基金和单位。不根据归档行数主张连续天数，不用美股对照日认定基金休市。`READ_NATIVE`、较新应报日、同源更正或冲突先查原登记及发行方数据接口。核定同一已报日充分且无新事件即停。仅在仍缺会改判的字段时复查对应页。发行人投资账独立核对，缺一个表不重查已齐的另一个表。
 

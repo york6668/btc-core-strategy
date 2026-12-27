@@ -283,8 +283,10 @@ TRADING_FIELDS = {
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'source_history': obj({'version': BUSINESS_VERSION, 'host': {**TEXT, 'description':
-                    'Exact source hostname, e.g. api.kraken.com. List original public retrievals cited by one market version.'}},
-                    ['version', 'host']),
+                    'Exact source hostname from the market source_index. Use host or match, or intersect both.'},
+                    'match': {**TEXT, 'minLength': 2, 'maxLength': 120, 'description':
+                    'Literal fragment of an original title or URL. Resolve its actual evidence digest with trading.source.'}},
+                    ['version']),
                 'thesis_history': obj(
         {'key': TEXT, 'version': BUSINESS_VERSION, 'as_of': TIME, 'after': BUSINESS_VERSION,
          'stream': {'type': 'string', 'enum': ['THESES', 'REVIEWS', 'RECAPS']},
