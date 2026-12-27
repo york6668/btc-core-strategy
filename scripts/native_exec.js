@@ -131,6 +131,20 @@
           (_, refs) => '\uE200cite\uE202' + JSON.parse(refs).join('\uE202') + '\uE201');
       return /^\s*\|(?:\s*:?-+:?\s*\|)+$/.test(s) ? s.replace(/:?-+:?/g, '---') : s;
     }).join('\n');
+    // The thread renderer can escape an ampersand in prose where peek has
+    // the literal character. Compare only, preserving the original message.
+    const extendsExcerpt = (text, fragment) => {
+      const body = comparable(text), prefix = comparable(fragment);
+      const longer = s => s.length > prefix.length && s.startsWith(prefix);
+      if (longer(body)) return true;
+      // Restrict to joined initials outside links, code and URL parameters.
+      // Never decode both sides or treat a display-only change as extra text.
+      if (!body.includes('&amp;') || /^ {0,3}(?:```|~~~)/m.test(body)) return false;
+      const plain = body.split('\n').map(line =>
+        /^(?: {4}|\t)|[`<>\[\]\/=?#@]|\uE200url/.test(line)
+          ? line : line.replace(/\b([A-Z]+)&amp;(?=[A-Z]+\b)/g, '$1&')).join('\n');
+      return longer(plain);
+    };
     // A fragment can be completed only from the same run. A later empty
     // publication can reveal an older item, which keeps its own identity.
     const eligible = history.filter(r => r.recorded_status === 'completed'
@@ -181,9 +195,7 @@
         }
         if (item?.type === 'agentMessage' && item.id?.trim() && item.text?.trim()) {
           const partial = Boolean(item.truncated) || item.text.length >= limit;
-          if (excerpt && (!comparable(item.text).startsWith(comparable(excerpt))
-              || comparable(item.text).length <= comparable(excerpt).length))
-            return;
+          if (excerpt && !extendsExcerpt(item.text, excerpt)) return;
           return {source:{channel, run_id:row.id, completed_at:row.completed_at, partial},
                   text:item.text, message_id:item.id};
         }
