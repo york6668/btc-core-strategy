@@ -1,6 +1,7 @@
 """Record report obligations and native delivery under the node's writer transaction."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
 import json
@@ -219,6 +220,7 @@ def _carried_plans(db, destination, base):
             refs = []
             if seed.get('portfolio'):
                 portfolio = trading_portfolio.bound(Entities(db), seed['portfolio'])
+                refs.append(seed['portfolio'])
                 refs.extend(portfolio['payload']['decisions'].values())
             if seed.get('hedge_advice'):
                 refs.append(seed['hedge_advice'])
@@ -244,31 +246,55 @@ def revised_allocations(db, destination, base, review_ref, at):
     changed = review['payload']
     if changed.get('impact') != 'REVISE' or not changed.get('revision_required'):
         return []
-    paths = []
+    def relies_on_prior(terms):
+        condition = terms.get('conditions', {}).get(changed['condition_id'])
+        if not condition or condition.get('origin') != changed['subject']:
+            return False
+        previous = condition.get('review_ref')
+        return not previous or (previous['object_id'] == review_ref['object_id']
+                                and previous['version'] < review_ref['version'])
+
+    # Traverse the links adopted by the displayed edition, not today's portfolio.
+    # A source can itself be marked pending while stale dependent passages remain.
+    impacted, displayed, portfolio = set(), {}, None
     for ref in _carried_plans(db, destination, base):
+        if ref['kind'] == 'PLAN' and ref['object_id'] == trading_portfolio.OBJECT_ID:
+            portfolio = trading_portfolio.bound(objects, ref)
+            continue
         if ref['kind'] != 'PLAN' or not ref['object_id'].startswith(trading_decisions.PERSONAL_PREFIX):
             continue
         subject = ref['object_id'].removeprefix(trading_decisions.PERSONAL_PREFIX)
-        path = 'allocation.' + subject
-        if subject not in base['modules']['allocation'] or path in base['pending_review']:
-            continue
-        adopted = base.get('judgement_times', {}).get(path)
-        if adopted and millis(adopted) >= review['known_ms']:
-            continue
         plan = trading_decisions._bound_record(objects, ref)
-        if plan['known_ms'] >= review['known_ms']:
+        displayed[subject] = plan
+        if plan['known_ms'] < review['known_ms'] and any(
+                relies_on_prior(terms) for name, terms in plan['payload'].get('market_inputs', {}).items()
+                if name.startswith('valuation/') and isinstance(terms, dict)):
+            impacted.add(subject)
+    if portfolio and portfolio['known_ms'] < review['known_ms']:
+        adopted = portfolio['payload']
+        members = {s for s, plan in displayed.items() if adopted['decisions'].get(s) == trading_decisions.binding(plan)}
+        links = [edge for edge in adopted.get('interactions', ())
+                 if edge['subject'] in members and edge['depends_on'] in members]
+        impacted.update(s for s in members if impacted.intersection(trading_portfolio.linked_sources(links, {s})))
+        spot = adopted.get('spot_discipline', {})
+        held = {asset for a in spot.get('assessments', {}).values() for asset in a['assets']}
+        if held and 'spot' in base['modules']['allocation']:
+            for group in trading_accounts.COMMON_EXPOSURES.values():
+                if held.intersection(group):
+                    held.update(group)
+            market = trading_decisions._bound_record(objects, adopted['market'])
+            inputs = trading_decisions.market_inputs(db, market, at=datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc))
+            if any(held.intersection(v.get('assets', ())) and relies_on_prior(v)
+                   for key, v in inputs.items() if key.startswith('valuation/')):
+                impacted.add('spot')
+    paths = []
+    for subject in base['modules']['allocation']:
+        path = 'allocation.' + subject
+        if subject not in impacted or path in base['pending_review']:
             continue
-        for name, terms in plan['payload'].get('market_inputs', {}).items():
-            if not name.startswith('valuation/') or not isinstance(terms, dict):
-                continue
-            condition = terms.get('conditions', {}).get(changed['condition_id'])
-            if not condition or condition.get('origin') != changed['subject']:
-                continue
-            previous = condition.get('review_ref')
-            if not previous or (previous['object_id'] == review_ref['object_id']
-                                and previous['version'] < review_ref['version']):
-                paths.append(path)
-                break
+        adopted_at = base.get('judgement_times', {}).get(path)
+        if not adopted_at or millis(adopted_at) < review['known_ms']:
+            paths.append(path)
     return paths
 
 

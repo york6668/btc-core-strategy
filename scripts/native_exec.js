@@ -238,9 +238,22 @@
         if (r === null || ((empty || r?.content_truncated === true) && r?.is_failure_message === false
             && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === task.conversation_id
             && r.run_id?.trim() && /(?:Z|[+-]\d\d:\d\d)$/.test(r.completed_at))) {
-          let recovered;
-          try { recovered = await reviewFromThread(current, channel); }
-          catch { /* preserve any verified excerpt and the original coverage gap */ }
+          // A verified completion can be reused within this conversation only while the native
+          // task, version, excerpt, clock, history and policy source are unchanged. Empty or older
+          // results still need their original lookup; never cache a partial reply or a failure.
+          const slot = prefix + 'cloud-source:' + channel;
+          const reusable = r && !empty && runs.last_run?.id === r.run_id
+            && typeof load === 'function' && typeof store === 'function';
+          const version = reusable && JSON.stringify([current.id, current.conversation_id, policy,
+            current.thread_mode, runs.last_run, runs.run_history?.runs, r]);
+          const saved = reusable && load(slot);
+          let recovered = saved && saved.version === version ? copy(saved.item) : null;
+          if (!recovered) {
+            try { recovered = await reviewFromThread(current, channel); }
+            catch { /* preserve any verified excerpt and the original coverage gap */ }
+            if (reusable && recovered?.source.partial === false && recovered.source.run_id === r.run_id
+                && recovered.source.completed_at === r.completed_at) store(slot, copy({version, item:recovered}));
+          }
           if (recovered) {
             if (runs.last_run?.id !== recovered.source.run_id) gaps[channel] = 'OLDER_RESULT';
             items.push(recovered);

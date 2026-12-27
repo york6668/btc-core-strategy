@@ -14,40 +14,20 @@ from native_usage import require_admission
 from node_bridge import decode_node_response, sync_facts
 
 
-def issuer_request(query, events, call, run_key):
-    """Read a named SEC index or one of the issuer's standardized financial concepts."""
-    allowed = {'cik', 'form', 'accession', 'concept', 'unit', 'start', 'end'}
-    if not isinstance(query, dict) or query.keys() - allowed:
-        raise ValueError('use the exact SEC issuer, form and optional accession or named concept')
-    cik, form = str(query.get('cik')), query.get('form')
-    if (not re.fullmatch('[0-9]{1,10}', cik) or not int(cik)
-            or not isinstance(form, str) or not re.fullmatch('[A-Z0-9][A-Z0-9 ./-]{0,31}', form)):
-        raise ValueError('use the registered CIK and exact form')
-    cik = cik.zfill(10)
-    acc, concept, unit = (query.get(k) for k in ('accession', 'concept', 'unit'))
-    if 'accession' in query and (not isinstance(acc, str) or not re.fullmatch('[0-9]{10}-[0-9]{2}-[0-9]{6}', acc)):
-        raise ValueError('use the original accession number')
-    period = {k: query[k] for k in ('start', 'end') if k in query}
-    for day in period.values():
-        if not isinstance(day, str) or datetime.strptime(day, '%Y-%m-%d').date().isoformat() != day:
-            raise ValueError('use the original ISO period dates')
-    if 'start' in period and ('end' not in period or period['end'] < period['start']):
-        raise ValueError('use the complete fiscal period in date order')
-    if 'concept' in query or 'unit' in query or period:
-        if (not acc or not isinstance(concept, str) or not re.fullmatch('[A-Za-z][A-Za-z0-9]{1,160}', concept)
-                or not isinstance(unit, str) or not re.fullmatch('[A-Za-z][A-Za-z0-9/.-]{0,39}', unit)):
-            raise ValueError('a US GAAP concept requires accession, concept and exact unit')
-        url = 'https://data.sec.gov/api/xbrl/companyconcept/CIK' + cik + '/us-gaap/' + concept + '.json'
-    else:
-        url = 'https://data.sec.gov/submissions/CIK' + cik + '.json'
-    scope = {**query, 'cik': cik}
-    try:
-        raw, seen = events.get(url)
-    except (OSError, ValueError) as exc:
-        code = getattr(exc, 'code', None)
-        return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'requested': scope,
-                                       'next': 'LIMITED' if code in (401, 403, 429) else 'CHECK_COVERAGE',
-                                       'reason': 'HTTP_' + str(code) if code else type(exc).__name__}}
+def _original(ref, call):
+    """Read the registered bytes only. Do not silently substitute a network read for a rejected operation."""
+    from btc_node.codec import encode, fingerprint
+    loaded = call('trading.source', {'digest': ref['digest']})
+    if not loaded['ok']:
+        return loaded
+    doc = loaded['result']
+    if (not isinstance(doc, dict) or fingerprint(encode(doc)) != ref['digest']
+            or any(doc.get(k) != ref[k] for k in ('url', 'known_at', 'observed_at'))):
+        raise ValueError('original public receipt no longer matches its registration')
+    return loaded
+
+
+def _filing_rows(raw, seen, scope, cik, form, acc, concept, unit, period):
     try:
         record = json.loads(raw)
         if (not isinstance(record, dict) or str(record.get('cik')).zfill(10) != cik
@@ -75,6 +55,82 @@ def issuer_request(query, events, call, run_key):
     except (KeyError, TypeError, ValueError, AttributeError):
         return {'ok': True, 'result': {'status': 'UNUSABLE_RECEIPT', 'requested': scope,
                                        'next': 'LIMITED', 'retrieved_at': seen}}
+    return {'issuer': issuer, 'rows': rows}
+
+
+def issuer_request(query, events, call, run_key, public=None):
+    """Read a named SEC index or one of the issuer's standardized financial concepts."""
+    allowed = {'cik', 'form', 'accession', 'concept', 'unit', 'start', 'end', 'source_version', 'refresh'}
+    if not isinstance(query, dict) or query.keys() - allowed:
+        raise ValueError('use the exact SEC issuer, form and optional accession or named concept')
+    cik, form = str(query.get('cik')), query.get('form')
+    if (not re.fullmatch('[0-9]{1,10}', cik) or not int(cik)
+            or not isinstance(form, str) or not re.fullmatch('[A-Z0-9][A-Z0-9 ./-]{0,31}', form)):
+        raise ValueError('use the registered CIK and exact form')
+    cik = cik.zfill(10)
+    acc, concept, unit = (query.get(k) for k in ('accession', 'concept', 'unit'))
+    if 'accession' in query and (not isinstance(acc, str) or not re.fullmatch('[0-9]{10}-[0-9]{2}-[0-9]{6}', acc)):
+        raise ValueError('use the original accession number')
+    period = {k: query[k] for k in ('start', 'end') if k in query}
+    for day in period.values():
+        if not isinstance(day, str) or datetime.strptime(day, '%Y-%m-%d').date().isoformat() != day:
+            raise ValueError('use the original ISO period dates')
+    if 'start' in period and ('end' not in period or period['end'] < period['start']):
+        raise ValueError('use the complete fiscal period in date order')
+    if 'concept' in query or 'unit' in query or period:
+        if (not acc or not isinstance(concept, str) or not re.fullmatch('[A-Za-z][A-Za-z0-9]{1,160}', concept)
+                or not isinstance(unit, str) or not re.fullmatch('[A-Za-z][A-Za-z0-9/.-]{0,39}', unit)):
+            raise ValueError('a US GAAP concept requires accession, concept and exact unit')
+        url = 'https://data.sec.gov/api/xbrl/companyconcept/CIK' + cik + '/us-gaap/' + concept + '.json'
+    else:
+        url = 'https://data.sec.gov/submissions/CIK' + cik + '.json'
+    scope = {**query, 'cik': cik}
+    public = public or {}
+    if 'refresh' in query and query['refresh'] not in ('DUE', 'EVENT', 'REVISION', 'CONFLICT'):
+        raise ValueError('name the disclosure, event, amendment or conflicting observation to recheck')
+    index = public.get('source_index', {})
+    if 'source_version' in query:
+        if not acc or 'refresh' in query:
+            raise ValueError('use a named filing from an earlier market, or request a fresh check separately')
+        found = call('trading.public', {'source_history': {'version': query['source_version']}})
+        if not found['ok']:
+            return found
+        index = found['result']['source_index']
+    if 'refresh' not in query:
+        # An earlier directory is not proof that there has been no new filing.
+        fresh = [r for r in public.get('run_originals', {}).get('sources', ()) if r['url'] == url]
+        prior = [r for r in index.get('issuer_sources', {}).get(cik, ()) if r['url'] == url] if acc else []
+        candidates = prior if 'source_version' in query else list(reversed(fresh)) or prior
+        if candidates:
+            ref = candidates[0]
+            original = _original(ref, call)
+            if not original['ok']:
+                return original
+            seen = ref['known_at']
+            decoded = _filing_rows(original['result']['content'], seen, scope, cik, form, acc, concept, unit, period)
+            if 'rows' in decoded:
+                rows = decoded['rows']
+                if rows or fresh or 'source_version' in query:
+                    return {'ok': True, 'result': {'status': 'OBSERVED' if rows else 'NOT_IN_THIS_RESPONSE',
+                            'issuer': decoded['issuer'], 'requested': scope, 'retrieved_at': seen,
+                            'rows': rows[:20], 'remaining': max(0, len(rows) - 20), 'reused': True,
+                            'evidence': {'type': 'BLOB', 'digest': ref['digest']}}}
+            if 'source_version' in query:
+                return decoded
+        if 'source_version' in query:
+            return {'ok': True, 'result': {'status': 'NOT_REGISTERED_AT_VERSION', 'requested': scope,
+                                           'next': 'CHECK_COVERAGE'}}
+    try:
+        raw, seen = events.get(url)
+    except (OSError, ValueError) as exc:
+        code = getattr(exc, 'code', None)
+        return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'requested': scope,
+                                       'next': 'LIMITED' if code in (401, 403, 429) else 'CHECK_COVERAGE',
+                                       'reason': 'HTTP_' + str(code) if code else type(exc).__name__}}
+    decoded = _filing_rows(raw, seen, scope, cik, form, acc, concept, unit, period)
+    if 'rows' not in decoded:
+        return decoded
+    issuer, rows = decoded['issuer'], decoded['rows']
     # The retrieval proves the state of this register at capture time. Each
     # economic period and filing date remains in its own row, including amendments.
     source = {'source': 'SEC EDGAR ' + issuer + ' ' + (concept or 'recent filings'),
@@ -87,6 +143,22 @@ def issuer_request(query, events, call, run_key):
                                     'issuer': issuer, 'requested': scope, 'retrieved_at': seen,
                                     'rows': rows[:20], 'remaining': max(0, len(rows) - 20),
                                     'evidence': saved['result']}}
+
+
+def _stored_window(url, spec):
+    from btc_node.binance_prices import bitstamp_window
+    from urllib.parse import parse_qs, urlsplit
+    if not url.startswith('https://www.bitstamp.net/api/v2/ohlc/btcusd/?'):
+        return None
+    try:
+        parts = parse_qs(urlsplit(url).query)
+        start = datetime.fromtimestamp(int(parts['start'][0]), timezone.utc)
+        stop = datetime.fromtimestamp(int(parts['end'][0]) + 1, timezone.utc)
+        prior = bitstamp_window(start.isoformat(), stop.isoformat(), spec['step_seconds'])
+    except (KeyError, IndexError, ValueError, OverflowError, OSError):
+        return None
+    if prior['url'] == url and prior['start'] < spec['end'] and prior['end'] > spec['start']:
+        return prior
 
 
 def bitstamp_request(query, public, call, run_key):
@@ -108,6 +180,25 @@ def bitstamp_request(query, public, call, run_key):
         if rows:
             sources.append({'source': fixed['source'], 'retrieved_at': fixed['retrieved_at'],
                             'times': list(rows)})
+    for ref in reversed(public.get('run_originals', {}).get('sources', ())):
+        prior = _stored_window(ref['url'], spec)
+        if not prior or not any(ts in wanted and ts not in rows for ts in prices.bitstamp_times(prior)):
+            continue
+        raw = _original(ref, call)
+        if not raw['ok']:
+            return raw
+        try:
+            prior_rows = prices.bitstamp_observations(prior, {'content': raw['result']['content'], 'url': ref['url'],
+                                                             'retrieved_at': ref['known_at']})['rows']
+        except prices.ERRORS:
+            continue
+        if any(ts in rows and rows[ts] != candle for ts, candle in prior_rows.items()):
+            raise ValueError('conflicting Bitstamp observations in the requested window')
+        extra = {ts: candle for ts, candle in prior_rows.items() if ts in wanted and ts not in rows}
+        if extra:
+            rows.update(extra)
+            sources.append({'source': {'type': 'BLOB', 'digest': ref['digest']}, 'retrieved_at': ref['known_at'],
+                            'times': list(extra)})
     if gap.get('error') in ('HTTP_401', 'HTTP_403', 'HTTP_429'):
         failures.append(gap)
     # Group contiguous gaps once. A missing middle candle must not cause the
@@ -166,7 +257,7 @@ def event_request(release, method, params, operation, call, run_key):
         if 'bitstamp_window' in params:
             return bitstamp_request(params['bitstamp_window'], ready['result'], call, run_key)
         if 'issuer_filing' in params:
-            return issuer_request(params['issuer_filing'], events, call, run_key)
+            return issuer_request(params['issuer_filing'], events, call, run_key, ready['result'])
         if 'expectation_quote' in params:
             request = params['expectation_quote']
             if not isinstance(request, dict) or set(request) not in ({'market_slug', 'outcome'}, {'market_slug', 'outcome', 'as_of'}):

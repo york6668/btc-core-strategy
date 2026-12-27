@@ -283,7 +283,7 @@ TRADING_FIELDS = {
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'source_history': obj({'version': {**BUSINESS_VERSION, 'description':
-                    'An exact revision alone returns that public market source_index. Add host or match to list originals.'},
+                    'An exact revision returns its public source_index including issuer_sources. Filter by host or match for cited sources and registered_only receipts.'},
                     'host': {**TEXT, 'description':
                     'Exact source hostname from that source_index. Combine with match to narrow results.'},
                     'match': {**TEXT, 'minLength': 2, 'maxLength': 120, 'description':
@@ -330,6 +330,12 @@ TRADING_FIELDS = {
                                     'the private run conclusion with its original observation time, conditions and '
                                     'expiry. A silent review is not a delivered report.'},
                          'reason': TEXT, 'evidence': OBJECTS,
+                         'history_review': obj({'basis': TEXT, 'combined_effect': TEXT,
+                             'comparisons': {'type': 'array', 'minItems': 1, 'items': obj({
+                                 'groups': {'type': 'array', 'minItems': 1, 'items': VERSION, 'uniqueItems': True},
+                                 'if_supported': TEXT, 'if_refuted': TEXT, 'unchanged_because': TEXT},
+                                 ['groups', 'if_supported', 'if_refuted', 'unchanged_because'])}},
+                             ['basis', 'comparisons', 'combined_effect']),
                          'unchanged_spot_risk': obj({'base_report_id': TEXT, 'portfolio': OBJECT, 'reason': TEXT},
                                                     ['base_report_id','portfolio','reason'])},
                         ['outcome','reason','evidence']),
