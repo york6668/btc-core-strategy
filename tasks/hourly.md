@@ -68,6 +68,8 @@
 
 先看 `source_index`。`hosts` 列出已登记原件的域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 按 CIK 定位原披露。历史窗口先按原市场日期号用 `trading.public {source_history:{version}}` 读当时的 `source_index`，不会混入本轮目录。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
 
+BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp_1h` 与 `bitstamp_5m`。各覆盖截止前两小时，`rows` 按 UTC 开盘时间索引。按 `missing_times` 核缺项，需要其他时段时用本机 `trading.public {bitstamp_window:{start,end,step_seconds}}`。起止带时区，结束时刻不含，步长限 3600 或 300 秒，每次最多 240 根已收盘线。按 `sources[].times` 对应原件，`after_market_cutoff` 单列截止后新增观察，不改写原截止快照。保留各交易所各自的缺口，不拼作同一市场的连续窗口或替换原日低。接口失败保留准确时段，权限拒绝或限流停止该范围。
+
 行情窗口不全时，先按原产品、市场和区间查 `prices.query`、已登记的历史接口及交易所直接数据。已有相同 OHLC 接口时，从原件核参数和时间单位，不重复查接口网页。宏观数据先读对应期次原件、发布机构数据文件或授权数据接口。安全事件先核原公告、监管记录及既有独立调查原件，发生进展或待核的关键范围尚未覆盖才复查该项。
 
 美国公司披露确实缺项时，本机原入口用 `trading.public {issuer_filing:{cik,form}}` 读 SEC 提交目录，按报告期、修订和受理时刻选 `accessionNumber`。再按需用 `issuer_filing:{cik,form,accession,concept,unit,start,end}` 核标准化 US GAAP 数据，`accession` 用该文件号。时点余额只给 `end`，期间数分别对准起止日。同一文件可含比较期、年初至今及单季，不把其中一行当作全部。`remaining` 非零时按 `evidence` 查原件。`NOT_IN_THIS_RESPONSE` 只表示本次范围未覆盖，`LIMITED` 沿原对象保留限制。仅在仍缺会改判的字段且没有拒绝时，才复查获准的原披露。这个接口按公司及问题选用，其他产品沿各自估值方法执行。

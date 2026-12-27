@@ -97,7 +97,59 @@ def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ET
             'distributions': sorted(dividends, key=lambda v: v['ex_date'])}
 
 
-def holding_sources(underlyings):
+def bitstamp_window(start, end, step_seconds):
+    """A fixed BTC/USD product. The internal end is exclusive, Bitstamp's end is inclusive."""
+    if type(step_seconds) is not int or step_seconds not in (300, 3600):
+        raise ValueError('use five-minute or hourly BTC/USD observations')
+    if not all(isinstance(v, (str, datetime)) for v in (start, end)):
+        raise ValueError('both bounds must include a time zone')
+    a, b = utc(start), utc(end)
+    first, stop = int(a.timestamp()), int(b.timestamp())
+    if (a.microsecond or b.microsecond or first < 0 or first % step_seconds or stop % step_seconds
+            or not 0 < stop - first <= 240 * step_seconds):
+        raise ValueError('use one to 240 whole closed intervals on UTC boundaries')
+    count = (stop - first) // step_seconds
+    return {'asset': 'BTC', 'series': 'bitstamp_1h' if step_seconds == 3600 else 'bitstamp_5m',
+            'start': stamp(a), 'end': stamp(b), 'step_seconds': step_seconds,
+            'url': 'https://www.bitstamp.net/api/v2/ohlc/btcusd/'
+                   f'?step={step_seconds}&limit={count}&start={first}&end={stop - 1}&exclude_current_candle=true'}
+
+
+def bitstamp_times(spec):
+    step = timedelta(seconds=spec['step_seconds'])
+    ts, end = utc(spec['start']), utc(spec['end'])
+    while ts < end:
+        yield stamp(ts)
+        ts += step
+
+
+def bitstamp_observations(spec, receipt):
+    if (receipt['url'] != spec['url'] or not isinstance(receipt['retrieved_at'], str)
+            or utc(receipt['retrieved_at']) < utc(spec['end'])):
+        raise ValueError('wrong product, time range or unfinished Bitstamp candle')
+    data = json.loads(receipt['content'])['data']
+    if data['pair'] != 'BTC/USD' or not isinstance(data['ohlc'], list) or not data['ohlc']:
+        raise ValueError('missing Bitstamp BTC/USD observations')
+    expected = {str(int(utc(ts).timestamp())): ts for ts in bitstamp_times(spec)}
+    rows = {}
+    for item in data['ohlc']:
+        ts = expected.get(str(item['timestamp']))
+        if not ts or ts in rows:
+            raise ValueError('duplicate, misaligned or out-of-scope Bitstamp candle')
+        bar = {k: str(item[k]) for k in ('open', 'high', 'low', 'close', 'volume')}
+        op, high, low, close, volume = map(Decimal, bar.values())
+        if (not all(n.is_finite() for n in (op, high, low, close, volume))
+                or not 0 < low <= op <= high or not low <= close <= high or volume < 0):
+            raise ValueError('invalid BTC/USD price or volume')
+        rows[ts] = bar
+    missing = [ts for ts in expected.values() if ts not in rows]
+    return {'pair': data['pair'], 'start': spec['start'], 'end_exclusive': spec['end'],
+            'step_seconds': spec['step_seconds'], 'complete': not missing, 'missing_times': missing,
+            'observed_at': stamp(utc(max(rows)) + timedelta(seconds=spec['step_seconds'])),
+            'retrieved_at': stamp(receipt['retrieved_at']), 'rows': dict(sorted(rows.items()))}
+
+
+def holding_sources(underlyings, *, cutoff=None):
     """Listed-share histories, realized cost and fee burn are distinct public valuation inputs."""
     fee_url = 'https://api.llama.fi/summary/fees/bsc?excludeTotalDataChartBreakdown=true&dataType='
     sources = {
@@ -110,6 +162,10 @@ def holding_sources(underlyings):
         'BNB_funding': {'asset': 'BNB', 'series': 'funding', 'symbol': 'BNBUSDT',
                         'url': 'https://fapi.binance.com/fapi/v1/fundingRate?symbol=BNBUSDT&limit=30'},
     }
+    if cutoff is not None:
+        for step in (3600, 300):
+            spec = bitstamp_window(utc(cutoff) - timedelta(hours=2), cutoff, step)
+            sources['BTC_' + spec['series']] = spec
     for symbol, limit in (('BNBBTC', 1000), ('BTCUSDT', 1000), ('BNBUSDT', 31)):
         sources['spot_' + symbol] = {'asset': 'BTC' if symbol == 'BTCUSDT' else 'BNB',
                                     'series': symbol, 'symbol': symbol,
@@ -126,7 +182,7 @@ def holding_sources(underlyings):
     return sources
 
 
-def holding_histories(underlyings):
+def holding_histories(underlyings, *, cutoff=None):
     def read(item):
         key, spec = item
         try:
@@ -135,10 +191,11 @@ def holding_histories(underlyings):
             content, receipt = get(spec['url'], dated_history=True)
             return key, {'content': content, 'url': receipt['url'], 'retrieved_at': receipt['received_at']}
         except ERRORS as error:
-            return key, {'gap': 'NATIVE_READ_FAILED', 'error': type(error).__name__,
+            code = getattr(error, 'code', None)
+            return key, {'gap': 'NATIVE_READ_FAILED', 'error': 'HTTP_' + str(code) if code else type(error).__name__,
                          'url': spec['url'], 'checked_at': stamp()}
     with ThreadPoolExecutor(max_workers=5) as pool:
-        return dict(pool.map(read, holding_sources(underlyings).items()))
+        return dict(pool.map(read, holding_sources(underlyings, cutoff=cutoff).items()))
 
 
 def _spot_days(rows, end):
@@ -520,6 +577,10 @@ def _perpetual_history(spec, rows, end):
 def holding_observations(spec, receipt, cutoff, *, closes=None):
     if receipt['url'] != spec['url']:
         raise ValueError('the history must come from the documented product series')
+    if spec['series'] in ('bitstamp_1h', 'bitstamp_5m'):
+        if utc(spec['end']) > utc(cutoff):
+            raise ValueError('supplementary observations cannot enter a prior cutoff')
+        return bitstamp_observations(spec, receipt)
     if spec['series'] == 'underlying':
         facts = fund_observations(spec['symbol'], receipt, cutoff, currency=spec['currency'], instrument='EQUITY')
         return {**facts, 'symbol': spec['symbol'], 'currency': spec['currency']}

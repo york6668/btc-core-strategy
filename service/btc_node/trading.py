@@ -160,7 +160,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
     if holding_histories is not None:
         from . import binance_prices
         inputs, closes, gaps = {}, {}, {}
-        sources = binance_prices.holding_sources((bstocks or {}).get('underlyings', {}))
+        sources = binance_prices.holding_sources((bstocks or {}).get('underlyings', {}), cutoff=market['cutoff'])
         for key, spec in sources.items():
             receipt = holding_histories.get(key)
             if not receipt:
@@ -179,9 +179,12 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
                              'error': type(error).__name__, 'checked_at': receipt.get('retrieved_at')}
                 continue
             proof = register_evidence(db, run, source=spec['asset'] + ' ' + spec['series'], url=spec['url'],
-                                      observed_at=facts.get('chain_as_of') or receipt['retrieved_at'],
+                                      observed_at=facts.get('chain_as_of') or facts.get('observed_at') or receipt['retrieved_at'],
                                       retrieved_at=receipt['retrieved_at'], content=receipt['content'])
             inputs.setdefault(spec['asset'], {})[spec['series']] = {**facts, 'source': proof}
+            if facts.get('missing_times'):
+                gaps[key] = {'reason': 'PARTIAL_COVERAGE', 'url': spec['url'], 'source': proof,
+                             'missing_times': facts['missing_times'], 'checked_at': receipt['retrieved_at']}
         burn = binance_prices.bnb_burn_share(inputs.get('BNB', {}))
         if burn:
             inputs['BNB']['fee_burn'] = burn

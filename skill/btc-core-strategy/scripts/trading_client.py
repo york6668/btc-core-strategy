@@ -89,6 +89,68 @@ def issuer_request(query, events, call, run_key):
                                     'evidence': saved['result']}}
 
 
+def bitstamp_request(query, public, call, run_key):
+    """Reuse the fixed receipt. Read only requested intervals outside its coverage."""
+    from btc_node import binance_prices as prices
+    from btc_node.codec import utc, stamp
+    if not isinstance(query, dict) or set(query) != {'start', 'end', 'step_seconds'}:
+        raise ValueError('use the start, exclusive end and step_seconds of the Bitstamp window')
+    spec = prices.bitstamp_window(**query)
+    if utc(spec['end']) > utc():
+        raise ValueError('only closed Bitstamp intervals are available')
+    cutoff = public['market_cutoff']
+    fixed = public.get('holding_inputs', {}).get('BTC', {}).get(spec['series'])
+    gap = public.get('holding_input_gaps', {}).get('BTC_' + spec['series'], {})
+    wanted = list(prices.bitstamp_times(spec))
+    rows, sources, failures = {}, [], []
+    if fixed:
+        rows.update({ts: fixed['rows'][ts] for ts in wanted if ts in fixed['rows']})
+        if rows:
+            sources.append({'source': fixed['source'], 'retrieved_at': fixed['retrieved_at'],
+                            'times': list(rows)})
+    if gap.get('error') in ('HTTP_401', 'HTTP_403', 'HTTP_429'):
+        failures.append(gap)
+    # Group contiguous gaps once. A missing middle candle must not cause the
+    # adjoining rows to be downloaded again, or a later range to be skipped.
+    offset = 0
+    while offset < len(wanted):
+        if failures and failures[-1]['error'] in ('HTTP_401', 'HTTP_403', 'HTTP_429'):
+            break
+        start = wanted[offset]
+        offset += 1
+        if start in rows:
+            continue
+        while offset < len(wanted) and wanted[offset] not in rows:
+            offset += 1
+        end = wanted[offset] if offset < len(wanted) else spec['end']
+        part = prices.bitstamp_window(start, end, spec['step_seconds'])
+        try:
+            raw, seen = prices.get(part['url'], dated_history=True)
+            facts = prices.bitstamp_observations(part, {'content': raw, 'url': seen['url'],
+                                                       'retrieved_at': seen['received_at']})
+        except prices.ERRORS as error:
+            code = getattr(error, 'code', None)
+            failures.append({'start': start, 'end_exclusive': end, 'checked_at': stamp(), 'url': part['url'],
+                             'error': 'HTTP_' + str(code) if code else type(error).__name__})
+            continue
+        source = {'source': 'Bitstamp BTC/USD ' + part['series'], 'url': part['url'],
+                  'observed_at': facts['observed_at'], 'retrieved_at': facts['retrieved_at'], 'content': raw}
+        identity = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+        saved = call('trading.evidence', source, 'bitstamp:' + run_key + ':' + identity)
+        if not saved['ok']:
+            return saved
+        rows.update(facts['rows'])
+        sources.append({'source': saved['result'], 'retrieved_at': facts['retrieved_at'],
+                        'times': list(facts['rows'])})
+    missing = [ts for ts in wanted if ts not in rows]
+    return {'ok': True, 'result': {'status': ('OBSERVED' if not missing else
+                                             'PARTIAL_COVERAGE' if rows else 'SOURCE_UNAVAILABLE'),
+                                   'pair': 'BTC/USD', 'requested': query, 'market_cutoff': cutoff,
+                                   'after_market_cutoff': [ts for ts in wanted if ts in rows and utc(ts) >= utc(cutoff)],
+                                   'rows': dict(sorted(rows.items())), 'sources': sources, 'missing_times': missing,
+                                   'failures': failures}}
+
+
 def event_request(release, method, params, operation, call, run_key):
     # The host owns public HTTP. The service records clocks, identities and market decisions.
     service = str(release / 'service')
@@ -101,6 +163,8 @@ def event_request(release, method, params, operation, call, run_key):
         ready = call('trading.public', {})
         if not ready['ok']:
             return ready
+        if 'bitstamp_window' in params:
+            return bitstamp_request(params['bitstamp_window'], ready['result'], call, run_key)
         if 'issuer_filing' in params:
             return issuer_request(params['issuer_filing'], events, call, run_key)
         if 'expectation_quote' in params:
@@ -346,7 +410,7 @@ def request(config, run_id, arguments, stdin):
         return personal_ready(refresh=True)
 
     if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
-            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing'}):
+            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing', 'bitstamp_window'}):
         return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':
@@ -363,7 +427,8 @@ def request(config, run_id, arguments, stdin):
         sys.path.insert(0, str(release / 'service'))
         from btc_node import binance_prices
         evidence = {'market': market, 'fund_histories': binance_prices.fund_histories(),
-                    'holding_histories': binance_prices.holding_histories(config.get('public_bstocks') or {})}
+                    'holding_histories': binance_prices.holding_histories(
+                        config.get('public_bstocks') or {}, cutoff=market['cutoff'])}
         if config.get('public_bstocks'):
             evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
         prepared = call(method, evidence, 'trading-open:' + key)
