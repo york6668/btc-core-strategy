@@ -242,6 +242,40 @@ def bitstamp_request(query, public, call, run_key):
                                    'failures': failures}}
 
 
+def macro_request(query, public, call, run_key):
+    """Read an immutable original first. Do not treat a ZIP response as failed text retrieval."""
+    import base64
+    from urllib.request import urlopen
+    from btc_node import trading_macro
+    url = trading_macro.endpoint(query)
+    # A previous day's fixed transcript can be reused. FRED rows are revision-sensitive.
+    refs = public.get('run_originals', {}).get('sources', [])
+    if query['source'] == 'FOMC':
+        refs = [*refs, *public.get('source_index', {}).get('macro_sources', [])]
+    from btc_node.codec import millis
+    prior = max((r for r in refs if r['url'] == url), key=lambda r: millis(r['known_at']), default=None)
+    if prior:
+        return call('trading.source', {'digest': prior['digest'], 'macro': query})
+    try:
+        with urlopen(url, timeout=10) as response:
+            data = response.read(1_499_995)
+            if response.geturl() != url or not data or len(data) > 1_499_994:
+                raise ValueError('check original location and receipt size')
+    except (OSError, ValueError) as exc:
+        code = getattr(exc, 'code', None)
+        return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'requested': query, 'url': url,
+                'next': 'LIMITED' if code in (401, 403, 429) else 'CHECK_COVERAGE',
+                'reason': 'HTTP_' + str(code) if code else type(exc).__name__}}
+    seen = datetime.now(timezone.utc).isoformat()
+    source = {'source': query['source'] + ' direct original', 'url': url,
+              'observed_at': seen, 'retrieved_at': seen, 'content': 'base64:' + base64.b64encode(data).decode('ascii')}
+    key = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+    saved = call('trading.evidence', source, 'macro:' + run_key + ':' + key)
+    if not saved['ok']:
+        return saved
+    return call('trading.source', {'digest': saved['result']['digest'], 'macro': query})
+
+
 def event_request(release, method, params, operation, call, run_key):
     # The host owns public HTTP. The service records clocks, identities and market decisions.
     service = str(release / 'service')
@@ -254,6 +288,8 @@ def event_request(release, method, params, operation, call, run_key):
         ready = call('trading.public', {})
         if not ready['ok']:
             return ready
+        if 'macro' in params:
+            return macro_request(params['macro'], ready['result'], call, run_key)
         if 'bitstamp_window' in params:
             return bitstamp_request(params['bitstamp_window'], ready['result'], call, run_key)
         if 'issuer_filing' in params:
@@ -501,7 +537,7 @@ def request(config, run_id, arguments, stdin):
         return personal_ready(refresh=True)
 
     if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
-            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing', 'bitstamp_window'}):
+            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing', 'bitstamp_window', 'macro'}):
         return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':

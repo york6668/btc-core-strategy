@@ -22,7 +22,7 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
                    'trading_public_report.py', 'trading_risk_seed.py',
-                   'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py')
+                   'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py', 'trading_macro.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_archive', 'trading.research_result', 'trading.preview_report'}
 WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.market', 'trading.portfolio_decision',
@@ -418,8 +418,11 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
                 'known_at': stamp(retrieved_at), 'content': content}
     digest = db.put_blob(encode(evidence))
     trading_forecasts.note_exposure(db, url, content, evidence['known_at'])
-    db.metadata('trading.public.' + digest, {'digest': digest, 'observed_at': evidence['observed_at'],
-                 'known_at': evidence['known_at'], 'provider': 'PUBLIC_SOURCE_RETRIEVAL'}, write=True)
+    metadata = {'digest': digest, 'observed_at': evidence['observed_at'],
+                'known_at': evidence['known_at'], 'provider': 'PUBLIC_SOURCE_RETRIEVAL'}
+    if content.startswith('base64:') and parsed.hostname in ('fred.stlouisfed.org', 'www.federalreserve.gov'):
+        metadata['clock'] = 'RETRIEVAL_ONLY'
+    db.metadata('trading.public.' + digest, metadata, write=True)
     return {'type': 'BLOB', 'digest': digest}
 
 
@@ -2186,6 +2189,15 @@ def invoke(db, method, params):
         if not meta:
             raise ValueError('public source identity not found')
         original = db.value(digest)
+        if 'macro' in params:
+            from . import trading_macro
+            if (set(params) != {'digest', 'macro'} or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
+                    or meta.get('digest') != digest or not isinstance(original, dict)
+                    or any(meta.get(k) != original.get(k) for k in ('observed_at', 'known_at'))
+                    or not millis(original['observed_at']) <= millis(original['known_at']) <= millis(run['known_at'])):
+                raise ValueError('select the public macro original available by this cutoff')
+            return {'evidence': {'type': 'BLOB', 'digest': digest}, 'retrieved_at': original['known_at'],
+                    'requested': params['macro'], **trading_macro.project(original, params['macro'])}
         if 'spot_utc_day' in params:
             from .binance_prices import spot_day_flow
             if (meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest
@@ -3036,6 +3048,7 @@ def feedback(db, run, release, action, params):
         if purpose not in ('DAILY', 'UPDATE', 'RISK', 'CORRECTION'):
             raise ValueError('report purpose must describe the actual feedback responsibility')
         refs = params['decisions']
+        advice = None
         if refs:
             advice = report_hedge(db, run, release, frozen_market(db, run))
             if advice and reference(advice) not in refs:
@@ -3145,7 +3158,12 @@ def feedback(db, run, release, action, params):
             if direct_notice:
                 notice_id = delivery._obligation_id({**direct_notice, 'kind': purpose, 'destination': target})
                 changed_notices.append({**direct_notice, 'obligation_id': notice_id})
-            if base and not daily_update and changed_notices:
+            direction_due = (advice and (document.get('position_explanation') or {}).get('decision') == reference(advice)
+                             and any(open_notices[k].get('scope') == 'DIRECTION'
+                                     and open_notices[k].get('subject') == trading_policy.POSITION_SUBJECT
+                                     and not open_notices[k].get('change')
+                                     for k in obligations if k in open_notices))
+            if base and not daily_update and (changed_notices or direction_due):
                 from .trading_report_inputs import intraday_presentation
                 other_subjects = {open_notices[k]['subject'] for k in obligations if k in open_notices and not open_notices[k].get('change')}
                 earlier = material(db, run).get('feedback_assessment') or {}
@@ -3153,8 +3171,16 @@ def feedback(db, run, release, action, params):
                 if (earlier.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in earlier
                         and not earlier.get('correction_of') and earlier.get('reason_source') != 'ALLOCATION_COMPARISON'):
                     summary = earlier['reason']
-                intraday_presentation(db, document, base, changed_notices, frozen_market(db, run), other_subjects,
-                                      reason=summary)
+                if direction_due:
+                    # Automatic hedge notices lack an explicit changed excerpt. Retain all adopted modules
+                    # and show the reason once even when two repricings are covered by the same final edition.
+                    comparison = delivery.position_update_basis(db, target, base, advice, run['known_at'])
+                    if comparison and comparison not in summary:
+                        summary = summary + ' ' + comparison
+                    document['change_summary'] = summary
+                if changed_notices:
+                    intraday_presentation(db, document, base, changed_notices, frozen_market(db, run), other_subjects,
+                                          reason=summary)
                 body = trading_report.render(document)
         if support is None:
             from .trading_report_inputs import consolidate_allocation
@@ -3379,9 +3405,9 @@ def _run_originals(db, run_ref, until, missing):
     """Locate existing native receipts by exact operation and run. Retrieval is distinct from adoption."""
     key = fingerprint(run_ref.encode())
     receipts = db.rows("SELECT operation_id,request_digest,result_digest,finished_ms FROM operations "
-                       "WHERE status='COMMITTED' AND (operation_id LIKE %s OR operation_id LIKE %s) "
+                       "WHERE status='COMMITTED' AND (operation_id LIKE %s OR operation_id LIKE %s OR operation_id LIKE %s) "
                        "AND finished_ms<=%s ORDER BY finished_ms,operation_id",
-                       ('edgar:' + key + ':%', 'bitstamp:' + key + ':%', until))
+                       ('edgar:' + key + ':%', 'bitstamp:' + key + ':%', 'macro:' + key + ':%', until))
     by_digest = {}
     for row in receipts:
         ref = _read_source(db, row['result_digest'], missing)
@@ -3423,7 +3449,7 @@ def _issuer_source(url):
 def _source_index(db, market, snapshot=None, *, flow_tables=None):
     """Index only the passed public decision. Keep bodies behind their registered digests."""
     hosts, paths, issuers, funds, missing = {}, {}, {}, [], set()
-    by_issuer, cited = {}, set()
+    by_issuer, cited, macro = {}, set(), []
     until = min(market['known_ms'], millis(snapshot['public_known_at'])) if snapshot else market['known_ms']
     for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), until, missing):
         uri = urlsplit(url)
@@ -3431,6 +3457,9 @@ def _source_index(db, market, snapshot=None, *, flow_tables=None):
         if not site:
             continue
         hosts[site] = hosts.get(site, 0) + 1
+        if (site in ('www.federalreserve.gov', 'fred.stlouisfed.org') and doc['content'].startswith('base64:')
+                and (uri.path == '/graph/fredgraph.csv' or uri.path.startswith('/mediacenter/files/FOMCpresconf'))):
+            macro.append({**ref, 'url': url})
         if snapshot and site == 'farside.co.uk':
             funds.append((url, ref, doc))
         filing = _issuer_source(url)
@@ -3453,6 +3482,8 @@ def _source_index(db, market, snapshot=None, *, flow_tables=None):
         rows.sort(key=lambda r: (millis(r['known_at']), r['digest']), reverse=True)
     index = {'market': trading_decisions.binding(market), 'hosts': hosts, 'api_examples': paths,
              'issuer_filings': issuers, 'issuer_sources': by_issuer, 'unreadable_source_digests': sorted(missing)}
+    if macro:
+        index['macro_sources'] = sorted(macro, key=lambda r: millis(r['known_at']), reverse=True)
     result = {'source_index': index}
     if snapshot:
         result['fund_flow_basis'] = trading_fund_flows.prior_basis(

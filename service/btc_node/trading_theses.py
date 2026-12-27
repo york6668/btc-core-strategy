@@ -103,7 +103,11 @@ def source_index(db, refs, at, *, individual=False):
             elif meta['provider'] == 'PUBLIC_SOURCE_RETRIEVAL':
                 original = db.value(digest)
                 revision = fingerprint(original['content'].encode())
-                key = (original['url'], millis(original['observed_at']))
+                if meta.get('clock') == 'RETRIEVAL_ONLY':
+                    # A new download does not date an economic event or roll the observation forward.
+                    key = (original['url'], 'RETRIEVAL_ONLY')
+                else:
+                    key = (original['url'], millis(original['observed_at']))
             elif meta['provider'] == 'ANONYMOUS_MARKET_COLLECTION':
                 if individual:
                     raise ValueError('cite a particular frozen sample for an individual counterevidence event')

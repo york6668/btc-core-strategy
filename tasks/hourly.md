@@ -76,6 +76,10 @@
 
 先看 `source_index`。`hosts` 列出市场直接引用的原件域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 定位每家最近归档路径，`issuer_sources[十位CIK]` 区分归档、提交目录和指标原件。`cited` 标明是否在市场直接引用。`run_originals.sources` 是同轮独立登记的补充原件。历史窗口先按原市场日期号用 `trading.public {source_history:{version}}` 读当时的 `source_index`，不会混入本轮目录。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。另核 `registered_only` 中在该市场冻结前已登记而未直接引用的原件。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
 
+宏观数据只按实际缺口取。先查同一 `source_index.macro_sources`、已登记原件、`run_originals.sources` 与原条件，已有适用原件用 `trading.source {digest,macro:原查询}`。本机原生 `trading.public {macro:{source:"FRED",series:["DFII10","BAMLH0A0HYM2","BAMLC0A4CBBB"],start:"YYYY-MM-DD",end:"YYYY-MM-DD"}}` 可读 FRED 的 CSV 和分表 ZIP。只传本题需要的序列。十年实际利率、高收益和 BBB 信用利差按各自代码与经济日核对，`BAMLC0A0CM` 是总体公司债，不能替代 BBB。按 `last_reported`、`missing_columns` 和 `not_reported_at_end` 分开使用，到期日无值不能填零或用另一列的日期覆盖。取证时点只说明何时知道，不能替代观测发生日。
+
+美联储发布会逐字稿先查对应日期的已登记原件，缺内容时在搜索或打开网页前用本机 `trading.public {macro:{source:"FOMC",date:"YYYY-MM-DD"}}` 直读官方 PDF。仅以匹配日期的页文核对，声明和记者会内容分别判断。两类原件按返回的 `evidence` 引用，原始字节由服务留存。已取到文件但解析失败先核原件，严禁用解码失败充当源站缺项。`LIMITED` 保留真实限制，不绕过拒绝。只有当前需要且直接资料确实缺失的部分按原复查办法处理。
+
 BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp_1h` 与 `bitstamp_5m`。各覆盖截止前两小时，`rows` 按 UTC 开盘时间索引。按 `missing_times` 核缺项，需要其他时段时用本机 `trading.public {bitstamp_window:{start,end,step_seconds}}`。起止带时区，结束时刻不含，步长限 3600 或 300 秒，每次最多 240 根已收盘线。按 `sources[].times` 对应原件，`after_market_cutoff` 单列截止后新增观察，不改写原截止快照。保留各交易所各自的缺口，不拼作同一市场的连续窗口或替换原日低。接口失败保留准确时段，权限拒绝或限流停止该范围。
 
 同一交易所、产品、时间、步长和口径才可合并。先用完整快照和同轮补查原件，缺口再取。以 21 点到 22 点和随后两根五分钟线为例，21 点 57 分启动时原快照可能只到 21 点。22 点 10 分只是最早能看齐的时点，须确实收到已收盘数据。晚到仍核原窗口。若已冻结，新增观察另列，沿原复评或下一次可用运行处理。不得把它计入当时判断、重复计算同一段成交或挤占限时保护和应报反馈。
@@ -308,6 +312,8 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 当 `trading.feedback` 把存量说明的数值刷新或文字修正列为风险变更，核同一目的地的实收正文和本轮已采纳的全部相关持仓比较。若行动、影响决策的风险、重要限制及改判依据均实质沿用，`trading.assess_feedback` 可附 `unchanged_spot_risk {base_report_id,portfolio,reason}`。portfolio 用本轮正式组合的完整引用，reason 写清可回查的对照依据。即使别处证据受限，也须单独核这项变化并在确认等义时提交该对照和依据。该复核只作用于该实收与该组合之间的存量风险说明。实际动作变化、实收纠错、日报和其他有效反馈照常处理。有实质风险变化时采用当前比较中的风险原句。
 
 `trading.personal` 返回的 `scenario_review` 列出当前市场与已采纳组合原市场的主情景、竞争路径及其绑定。changed_findings 对照有变化的综合判断、各市场定价、机会、交叉验证和失效条件。若原组合只列金额或单个市场，或原对冲只填下次检查时间，分别由对应作者用目前可知证据重评原问题，并注明仍缺的经济依据。即使情景或科技组沿用，也要判断这些证据是否改变整体承担的风险、等待代价或改判条件。实质变化时，用 `trading.portfolio_decision` 采纳当前组合比较，适用成员可继续 reuse。仅措辞变化时，沿用已采纳的比较；静默理由说明本轮市场变化对现有取舍的实际影响。原依据缺失、竞争路径数量改变或曾经的主情景降为备选、备选升为主情景时，通过组合入口重评。用 `trading.assess_feedback {outcome,reason,evidence}` 记录本轮实际结论，证据或交付受限用 EVIDENCE_LIMITED。正式冻结应发报告时，同一事务会保存应发时点、理由、证据、所涉义务及决定。盘中应发评估的 reason 用读者能直接理解的文字，写清相对上次实收哪项证据改变了判断，受影响的组和金额怎样处理。金额相同时交代为何仍维持。预览与冻结沿用这段已采纳的判断。由资金或估值比较发现应发、或直接出稿时，用 report 的 reason 给出同样的取舍。变更引用继续绑定原决定中的确切依据。已明确登记的应发评估沿用原时点和理由；直接冻结则使用成稿的实际理由及本轮已核依据。预览保持只读。下一轮从实收底稿的 feedback_assessment 查看上次为何通知。已核实的显著风险可在受影响的研究未采纳时先作有界反馈。
+
+保护复价触发盘中更新时，即使动作相同，评估和报送的 `reason` 也要面向读者说明相对实收的具体变化、为何改变或维持动作，以及提前复评的依据。服务把原因在首屏显示一次。期限、续跌价和反弹价相同且两版都可按主账户吃单费率核算时，服务补充跨过零点的两情景差额。分清短窗复测与续跌，不把情景差额当期望收益或成交盈亏。相邻复价按实际覆盖的最终决定合并，保留原到期和触发依据。
 
 每日、盘中和更正稿保留六个模块及顺序。市场作者在独立阶段从 `trading.feedback {public_writing_inputs:true}` 读取上次确认的公开原句和当前判断，先在 result.findings 和情景 implication 中沿用仍然准确的原句，更新发生实质变化的那一项。正式市场判断采纳后，服务逐项对照同一目的地最近实收，保留结论相同的原文，有变化的子项显示本次正式结论。正文所需的关键事实、单位、时点和直接来源链接随其实际解释的判断写入。首次整理老稿时，保留可独立使用的结论，完成检验的逐时报价和观察清单由原证据与复评条件保存。
 

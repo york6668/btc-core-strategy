@@ -1454,6 +1454,49 @@ def direction_change(previous, record):
     return 'CHANGED'
 
 
+def position_update_basis(db, target, base, record, at):
+    """Describe a fee-adjusted crossing only on comparable, actually displayed hedge scenarios."""
+    previous = _by_id(db, base['report_id'], REPORT)['payload']
+    prior = _confirmed_direction(db, previous, target, at)
+    if not prior or prior['object_id'] != record['object_id'] or prior['version'] >= record['version']:
+        return ''
+    left, right = prior['payload'], record['payload']
+    lp, rp = left['policy'], right['policy']
+    status = lp.get('position_status')
+    if (status not in ('ABSENT', 'PRESENT') or rp.get('position_status') != status
+            or left['market'] != right['market']
+            or left['result'].get('valid_until') != right['result'].get('valid_until')):
+        return ''
+    side = 'open' if status == 'ABSENT' else 'hold'
+    cases = ('CONTINUATION', 'REBOUND')
+    boundaries, margins = [], []
+    for payload in (left, right):
+        policy = payload['policy']
+        unit = payload['result'].get('unit_assessment') or {}
+        quote = unit.get('decision_quote') or {}
+        rows = unit.get('scenarios', [])
+        selected = {s.get('role'): s for s in rows}
+        if (policy.get('position_account') != 'MAIN' or quote.get('instrument') != 'BTCUSDT-PERP'
+                or not unit.get('horizon') or any(k not in selected or selected[k].get('funding') is not None for k in cases)):
+            return ''
+        view = (unit.get('protection') or {}).get('btc_sensitivity') or {}
+        shown = (view.get('taker_reference_per_btc') or {}).get(side, {})
+        calculated = trading_hedge._taker_reference(policy.get('futures_refresh') or {}, quote, rows).get(side, {})
+        if any(k not in calculated or calculated[k] != shown.get(k) for k in cases):
+            return ''
+        down, rebound = (Decimal(calculated[k]) for k in cases)
+        if down <= 0 or rebound >= 0:
+            return ''
+        boundaries.append((unit['horizon'], *(Decimal(selected[k]['exit_price']) for k in cases)))
+        margins.append(down + rebound)
+    if boundaries[0] != boundaries[1] or margins[0] * margins[1] >= 0 or any(abs(n) < Decimal('0.005') for n in margins):
+        return ''
+    action = '新开保护' if side == 'open' else '续持相对立即回补'
+    return (f'按相同的续跌和反弹价位，每 BTC {action}的续跌收益减去反弹代价，'
+            f'从 {margins[0]:+,.2f} USDT 变为 {margins[1]:+,.2f} USDT。'
+            '按主账户吃单费率估算，未计滑点和资金费。')
+
+
 def _unassigned_direction(item):
     ref = item.get('decision') or {}
     return (item.get('kind') == 'UPDATE' and item.get('scope') == 'DIRECTION'

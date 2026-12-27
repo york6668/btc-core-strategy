@@ -2960,7 +2960,7 @@ def _later_evidence(database, objects, evidence, *, original, cutoff, observatio
             if tagged and 'sample' in reference:
                 from .trading_theses import packet_sample
                 _, _, sample = packet_sample(database, reference, tagged)
-            elif tagged and tagged['provider'] == 'PUBLIC_SOURCE_RETRIEVAL':
+            elif tagged and tagged['provider'] == 'PUBLIC_SOURCE_RETRIEVAL' and tagged.get('clock') != 'RETRIEVAL_ONLY':
                 sample = {'observed_ms': millis(tagged['observed_at']), 'known_ms': millis(tagged['known_at'])}
             else:
                 continue  # The newest packet clock cannot date its constituent observations.
