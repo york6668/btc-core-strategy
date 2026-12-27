@@ -561,7 +561,7 @@ def request(config, run_id, arguments, stdin):
         prepared = call(method, evidence, 'trading-open:' + key)
         return call('trading.public', {}) if prepared['ok'] else prepared
 
-    if method == 'trading.personal' and params.keys() & {'condition', 'followup', 'performance'}:
+    if method == 'trading.personal' and params.keys() & {'condition', 'followup', 'performance', 'source_history'}:
         # Exact historical reads use the service's phase check and need no policy import.
         return call(method, params)
     public_risk = method == 'trading.report' and params.get('purpose') == 'RISK' and params.get('decisions') == []

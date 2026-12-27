@@ -4,6 +4,8 @@
 
 按当前项目、真实触发身份及原节点执行[交易系统闭环](../skill/btc-core-strategy/references/closed-loop.md)。从节点的 `btc-core status` 取得现行入口。市场研判用本次真实触发身份调用 `btc-core enter --run-id <本轮身份>`，使用回执中的物理发布目录、节点配置、解释器和 Skill。已结束的同一触发返回原结果。在途运行接续原输入。实际准入拒绝按原作用范围处理。
 
+公开冻结前只处理能独立成立的市场问题。旧个人脚本、账户或报告载荷、个人投递摘要及其临时目录不要提前读取。启动信息混有个人线索时，只用必要的运行身份定位，个人线索留到冻结以后。公开风险按对市场和产品本身的影响核查。仅由个人签约、迁移、具体持仓或恢复出资引出的名录、托管条款和整改核对，交给[个人阶段](#个人决定的原件)。同一公告在两处都有影响时共享公开原件，分别裁决。
+
 公开研判先查 `holding_inputs` 和同轮 `holding_input_gaps`。`NO_RECEIPT` 仅表示未取得原件，先查原生采集是否已发起。`NATIVE_READ_FAILED` 与 `UNUSABLE_RECEIPT` 分别表示读取失败与原件不适用，只对可能改判的缺项继续查证。区块时点晚于行情截止的质押量仅作带时间的新观察，不能回填截止时点。
 
 公开研判用本轮 `holding_inputs.BTC.realized_cost` 同日完整的价格和 MVRV 核对已实现成本。若有 `review.btc_realized_cost_to_reassess`，复核最新日期、数值及估值影响。可省略重复的 `assessments.BTC_REALIZED_COST`，保留时写本轮隐含成本美元值。历史比较注明日期放在估值依据中，不把已补齐的数值继续写成缺失。
@@ -173,6 +175,14 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
    沿用既有有效判断时传原 `market` 确切结果引用、`reason` 和 `evidence`，保留原判断的期限。在理由中承接仍可能改变判断的累计反证及本轮裁决，证据引用保留支持该推论的独立观察。已经消解的分歧说明原因后收起。周期或定价的含义已经改变时登记新判断。引用使用 `BLOB {type,digest}` 或 `OBSERVATION {type,product,series,item_key,observation_key}`，用到已完成研究时引用其确切公开实体。已有实收底稿时，旧观点、当前观点与对投资的影响确有实质差别，才提交 `notification:{kind,reason,due_at,change:{base_report_id,path,before,after,impact}}`。从同目的地实收的受影响子项摘录 `before`，从独立采纳的本轮论证摘录 `after`；`reason` 说明经济含义为什么值得用户现在知道。公开影响按 CYCLE、RISK、VALUE 选取。报价、数据补齐及补偿小幅变动若仍支持原选择，照常保存估值与复核。只有沿用或小幅重估时本轮不创建盘中通知。
 4. 公开冻结后先读 `trading.personal_ready`，按[本轮主账户核对](#公开冻结后核对主账户)核对现货、理财、合约、机器人钱包和费率，再读 `trading.personal`，取 `policies`、`current`、`review` 和 `portfolio`。按[交易决策主线](../skill/btc-core-strategy/references/decision-design.md)从当前政策、市场与产品用途形成结论。旧方法的记录只返回版本引用，首次按新方法重新研判各组及补偿，成员关系用 NEW。配置作者在采纳前结合冻结的公开判断、政策、对应账户事实及仍适用的正式决定与复评，独立形成结论。运行记忆用于定位原件，最近实收配置段在组合采纳后用于逐句核对。账户操作、用户采纳及上次实收稿均不进入研判。
+
+### 个人决定的原件
+
+   先核本轮有效政策、账户和原安排中的风险及恢复条件。上次判断还缺哪项事实，当前有什么新进展、已到的核实时点或实际行动需要它，先确定再查。仅形成新一小时、金额未变或沿用先前限制都不能单独触发网页复查。
+
+   取得本轮 `trading.personal` 的市场和账户引用后，按受影响成员查 `trading.personal {source_history:{subject,host}}`。host 用确切原件域名，也可用 `match` 按标题或网址的连续文字找，给两项就同时匹配。每页查同一成员至多 20 版，仍需更早的资料时将 `next_before` 原样给同一成员的 `before`。先看 `sources` 中每份的 `observed_at`、`known_at` 与 `cited_by`，按 digest 用 `trading.source` 核原文。相同原件各组共用一次。近期摘录和较早全文分别核范围，不能由新时间推定内容完整。空页、未读到的摘要或较早计划仍有缺口，先核原记录，不能据此认定接口失败。
+
+   核对平台迁移时，用 `subject:"basket-topup",host:"gmc.bt",match:"financial-institutions"` 核登记范围，独立审查按原发布方另查。登记、委托公告、逐产品资产返还和实际整改各自回答不同问题。名录无法回答产品权利时，不反复打开同一名录。缺的事实确实影响当下选择、已到核验点或有新公告时，先查对应的正式变更记录、接口或原文件。仅在失败或确实未覆盖且网页能补这一项时，说明缺项和复查范围，再只读复查。结果沿原入口登记实际可知时间。采用的原件放入对应 `decisions[].evidence`，公开原件用 `{type:"BLOB",digest}`。仅发现或浏览过的材料不可写作已采纳。个人安排、钱包和持有细节不交给公开取证。
 
    在本轮 `trading.personal` 已返回冻结市场和账户引用后，配置作者先独立评估，再用 `await io.cloudReviews(personal, publication)` 核对五路原生任务的身份、时间、完整性及仍会改变决定的分歧。已有同版完整回执时复用原件。运行变化、歧义、截断或未核的分歧只追对应原文，空回包不撤销先前风险。publication 只取原政策读取器的 repository、branch、path。先查同一政策的原任务。预警、周研或收盘简报的最新正文为空或截断时，入口用原任务 conversation_id 原生 `read_thread` 核回合末条回复，按 `itemCursor` 续同一回合、`cursor` 查早前回合，按原会话、回复时点和唯一完成区间取原运行号及完成时间。回复时间不能代替完成时间。任务详情最多给出近期 25 条。空结果不撤销旧预警，早前结果保留原时间和原运行。截断只补同一条，仍不全则保留 `partial`，不据此解除未决风险。
 

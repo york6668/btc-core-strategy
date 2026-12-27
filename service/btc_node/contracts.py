@@ -303,6 +303,11 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'source_history': obj({'subject': TEXT, 'host': TEXT, 'match': {**TEXT, 'minLength': 2,
+                      'maxLength': 120, 'description': 'After account binding, select by exact host or by a literal '
+                          'title/URL fragment. Use trading.source to check the scope and date of the cited original.'},
+                      'before': {**BUSINESS_VERSION, 'description': 'Use next_before for earlier decisions of that subject.'}},
+                      ['subject']),
                   'overview_check': {'type': 'string', 'enum': sorted(OVERVIEW_GAPS),
                       'description': 'Only an actual failed wallet review requested by personal_ready.evidence_checks '
                                      'with REVIEW_WEB. Do not report a failure for an unattempted read or USE_LOWER_BOUND.'},

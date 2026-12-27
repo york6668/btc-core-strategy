@@ -2080,6 +2080,15 @@ def invoke(db, method, params):
     action = method.removeprefix('trading.')
     if action == 'open':
         return open_run(db, run, release, **params)
+    if action == 'personal' and 'source_history' in params:
+        query = params['source_history']
+        if (set(params) != {'source_history'} or not isinstance(query, dict)
+                or 'subject' not in query or query.keys() - {'subject', 'host', 'match', 'before'}):
+            raise ValueError('read the sources for one personal decision separately')
+        frozen_market(db, run)
+        if not trading_accounts.run_reference(db, run):
+            raise Conflict('read the bound trading.personal account first')
+        return _personal_source_history(db, at=run['known_at'], **query)
     if action == 'public' and 'source_history' in params:
         query = params['source_history']
         if (set(params) != {'source_history'} or not isinstance(query, dict)
@@ -3567,13 +3576,70 @@ def _condition_originals(db, condition, at):
             'other_matches': len(suggestions[12:]), 'unreadable_source_digests': sorted(missing)}
 
 
-def _market_source_history(db, *, version, at, host=None, match=None):
-    """Locate exact originals, including historical bars no longer in a venue's rolling feed."""
-    from .business_versions import resolve
+def _validate_source_filter(host, match):
     if host is not None and (not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9.-]{1,253}', host)):
         raise ValueError('use the exact public hostname without a scheme, port or path')
     if match is not None and (not isinstance(match, str) or not 2 <= len(match.strip()) <= 120):
         raise ValueError('supply a literal title or URL fragment of 2 to 120 characters')
+
+
+def _matches_source(host, match, url, title):
+    return ((host is None or urlsplit(url).hostname == host.lower())
+            and (match is None or match.strip().casefold() in title.casefold()
+                 or match.strip().casefold() in url.casefold()))
+
+
+def _personal_source_history(db, *, subject, at, host=None, match=None, before=None):
+    """Locate public originals used by a plan, without exposing that association to market research."""
+    from .business_versions import display, resolve
+    from .entities import key
+    _validate_source_filter(host, match)
+    if host is None and match is None:
+        raise ValueError('specify a source host or title fragment for the affected decision')
+    owner = trading_decisions.current_decision(db, subject, as_of=at)
+    if not owner or owner['scope'] != 'PERSONAL' or owner['payload']['subject'] != subject:
+        raise ValueError('select a known personal decision')
+    name = owner['object_id']
+    end = owner['version']
+    if before is not None:
+        cursor = resolve(db, 'PLAN', name, before)
+        if not 0 < cursor <= end:
+            raise ValueError('use the previous page boundary for this decision')
+        end = cursor - 1
+    # Page by decisions, not by number of documents. A decision with many
+    # quotes must not displace an earlier, less frequently cited disclosure.
+    source_key = key('PLAN', name)
+    versions = db.rows('SELECT version,digest,known_ms FROM entity_versions WHERE entity_key=%s AND version<=%s '
+                       'AND known_ms<=%s AND recorded_ms<=%s ORDER BY version DESC LIMIT 21',
+                       (source_key, end, millis(at), millis(at)))
+    page = {v['version']: v for v in versions[:20]}
+    next_before = display(db, 'PLAN', name, min(page)) if len(versions) > len(page) else None
+    latest = {}
+    if page:
+        for row in db.rows("SELECT source_version,target_key FROM dependencies WHERE source_key=%s "
+                           "AND target_type='BLOB' AND relation='EVIDENCE' AND source_version BETWEEN %s AND %s "
+                           "ORDER BY source_version DESC", (source_key, min(page), max(page))):
+            if row['source_version'] in page:
+                latest.setdefault(row['target_key'], page[row['source_version']])
+    missing, sources = set(), []
+    for url, ref, doc in _registered_sources(db, latest, millis(at), missing):
+        if not _matches_source(host, match, url, doc['source']):
+            continue
+        used = latest[ref['digest']]
+        if millis(ref['known_at']) > used['known_ms']:
+            missing.add(ref['digest'])
+            continue
+        cited_by = {'kind': 'PLAN', 'object_id': name, 'version': used['version'], 'digest': used['digest']}
+        sources.append({**ref, 'url': url, 'source': doc['source'], 'cited_by': cited_by})
+    sources.sort(key=lambda r: (millis(r['observed_at']), millis(r['known_at']), r['digest']), reverse=True)
+    return {'subject': subject, 'versions_checked': len(page), 'next_before': next_before,
+            'sources': sources, 'unreadable_source_digests': sorted(missing)}
+
+
+def _market_source_history(db, *, version, at, host=None, match=None):
+    """Locate exact originals, including historical bars no longer in a venue's rolling feed."""
+    from .business_versions import resolve
+    _validate_source_filter(host, match)
     name = trading_decisions.MARKET_PREFIX + MARKET
     number = resolve(db, 'DECISION', name, version)
     if not 0 < number < 2 ** 63:
@@ -3588,16 +3654,12 @@ def _market_source_history(db, *, version, at, host=None, match=None):
     missing = set()
     sources = []
     for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), market['known_ms'], missing):
-        if host and urlsplit(url).hostname != host.lower():
-            continue
-        if match and not any(match.strip().casefold() in field.casefold() for field in (doc['source'], url)):
-            continue
-        sources.append({**ref, 'source': doc['source'], 'url': url, **_source_coverage(url, doc)})
+        if _matches_source(host, match, url, doc['source']):
+            sources.append({**ref, 'source': doc['source'], 'url': url, **_source_coverage(url, doc)})
     sources.sort(key=lambda r: (millis(r['known_at']), r['digest']))
     cited = {row['digest'] for row in sources}
     supplemental = [row for row in _run_originals(db, market['source_ref'], market['known_ms'], missing)
-                    if row['digest'] not in cited and (not host or urlsplit(row['url']).hostname == host.lower())
-                    and (not match or match.strip().casefold() in row['url'].casefold())]
+                    if row['digest'] not in cited and _matches_source(host, match, row['url'], '')]
     return {'market': trading_decisions.binding(market), 'sources': sources, 'registered_only': supplemental,
             'unreadable_source_digests': sorted(missing)}
 

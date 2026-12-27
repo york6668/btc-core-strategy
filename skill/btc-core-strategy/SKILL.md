@@ -13,6 +13,8 @@ description: 为配置指定的交易系统项目维护独立市场研判、资�
 
 ## 市场与组合
 
+公开冻结前不查旧个人脚本、持仓、通知或报告材料。个人签约、托管、退出和恢复出资的问题在冻结并绑定本轮账户后，按[个人决定的原件](../../tasks/hourly.md#个人决定的原件)用 `trading.personal {source_history:{subject,host}}` 查原决定的证据，按原时点核其覆盖。小时切换不触发重复查名录。
+
 公开利率和利差按原表的系列与经济日分别核对。FRED CSV、ZIP 和美联储发布会 PDF 缺原件时先用[主任务的宏观取证](../../tasks/hourly.md#原件核对) `trading.public {macro:...}`，本地解码错误不触发网页复查。保护复价需要更新时，首段说明实际触发变化与建议是否改变。
 
 公开冻结前逐项判断 `review.valuation_questions` 对本轮的影响。小时任务核变动、反证、适用期和需要改判的界限。估值沿用有效的经营期和原件，专项研究沿原题承接，按披露、修订、经营机制变化或实际缺口补查。先处理 `unresearched_assets`，核新观察对单位价值的传导。仍无可靠界限且影响选择时，按主任务第 2 项用 `trading.research` 登记真实问题并由原生研究作者核实。已有工作沿原题接续。沿[从证据推到每单位价值](references/decision-design.md#从证据推到每单位价值)复用研究、核反例和情景估值。山寨币按实际持币需求和供给判断，财报不是前提。公开判断独立于私人预算。历史未核事项按[主任务的反馈核对](../../tasks/hourly.md#历史复评和本轮反馈)区分当前影响和历史兑现。对照 `review.recent_valuation_tests`，同一经济判断的新观察写原 `thesis_reviews`，保留原条件和期限。新增独立条件按主任务给出 `distinct_test` 的可证伪差异。用 `market_review_progress` 分清以前已有部分复评和未查到复评的事项。已有实收与当前组合时，证据受限须明确 `evidence_limit` 中受影响的决定、缺失事实、可能改变的选择和再核依据。保护到期记录从已绑定账户的 `trading.personal.protection_due` 接续，优先处理当前有时效的决定。
