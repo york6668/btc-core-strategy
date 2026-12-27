@@ -66,7 +66,7 @@
 
 `trading.open` 收集及冻结公开输入，重入读取原材料。以当轮 `trading.public` 返回的正式状态确定已采纳市场结果、应检查的原条件和公开研究，历史摘要仅用于定位原件。返回同时包含完整窗口、来源缺口和辅助附件。通过 `trading.source {digest}` 查实际冻结原文。通过节点现有 `prices.products` 和 `prices.query` 查询正式结构化市场序列，使用实际交易产品和当时可知截止。辅助采集、转述和同源观察只作线索，缺失保留未知。其他公开数据从真实公开来源获取，沿 `trading.evidence {source,url,observed_at,retrieved_at,content}` 保存实际观察、获知时间和来源正文。
 
-先看 `source_index`。`hosts` 列出已登记原件的域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 按 CIK 定位原披露。用 `trading.public {source_history:{version,match}}` 按标题或网址片段找原件，也可给 `host` 精确过滤，沿 `trading.source {digest}` 核对数据。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
+先看 `source_index`。`hosts` 列出已登记原件的域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 按 CIK 定位原披露。历史窗口先按原市场日期号用 `trading.public {source_history:{version}}` 读当时的 `source_index`，不会混入本轮目录。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
 
 行情窗口不全时，先按原产品、市场和区间查 `prices.query`、已登记的历史接口及交易所直接数据。已有相同 OHLC 接口时，从原件核参数和时间单位，不重复查接口网页。宏观数据先读对应期次原件、发布机构数据文件或授权数据接口。安全事件先核原公告、监管记录及既有独立调查原件，发生进展或待核的关键范围尚未覆盖才复查该项。
 

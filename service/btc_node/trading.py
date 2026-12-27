@@ -3123,17 +3123,17 @@ def _registered_sources(db, digests, until, missing, *, after=-1):
             yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
 
 
-def _source_index(db, market, snapshot):
+def _source_index(db, market, snapshot=None):
     """Index only the passed public decision. Keep bodies behind their registered digests."""
     hosts, paths, issuers, funds, missing = {}, {}, {}, [], set()
-    until = min(market['known_ms'], millis(snapshot['public_known_at']))
+    until = min(market['known_ms'], millis(snapshot['public_known_at'])) if snapshot else market['known_ms']
     for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), until, missing):
         uri = urlsplit(url)
         site = uri.hostname
         if not site:
             continue
         hosts[site] = hosts.get(site, 0) + 1
-        if site == 'farside.co.uk':
+        if snapshot and site == 'farside.co.uk':
             funds.append((url, ref, doc))
         if site in ('www.sec.gov', 'data.sec.gov'):
             key = re.fullmatch(r'/Archives/edgar/data/([0-9]{1,10})/[0-9]{18}/[^/]+', uri.path)
@@ -3148,8 +3148,10 @@ def _source_index(db, market, snapshot):
                 paths[template] = {'parameters': names, **ref}
     index = {'market': trading_decisions.binding(market), 'hosts': hosts, 'api_examples': paths,
              'issuer_filings': issuers, 'unreadable_source_digests': sorted(missing)}
-    return {'source_index': index, 'fund_flow_basis': trading_fund_flows.prior_basis(
-        funds, snapshot.get('fund_histories', {}))}
+    result = {'source_index': index}
+    if snapshot:
+        result['fund_flow_basis'] = trading_fund_flows.prior_basis(funds, snapshot.get('fund_histories', {}))
+    return result
 
 
 def _condition_originals(db, condition, at):
@@ -3191,8 +3193,6 @@ def _market_source_history(db, *, version, at, host=None, match=None):
         raise ValueError('use the exact public hostname without a scheme, port or path')
     if match is not None and (not isinstance(match, str) or not 2 <= len(match.strip()) <= 120):
         raise ValueError('supply a literal title or URL fragment of 2 to 120 characters')
-    if host is None and match is None:
-        raise ValueError('specify an exact source host or a literal title or URL fragment')
     name = trading_decisions.MARKET_PREFIX + MARKET
     number = resolve(db, 'DECISION', name, version)
     if not 0 < number < 2 ** 63:
@@ -3200,6 +3200,10 @@ def _market_source_history(db, *, version, at, host=None, match=None):
     market = Entities(db).get('DECISION', name, version=number)
     if (not market or market['scope'] != 'PUBLIC' or max(market['known_ms'], market['recorded_ms']) > millis(at)):
         raise ValueError('select a public market version already recorded by this assessment')
+    if host is None and match is None:
+        # An exact historical version can discover its own hosts without
+        # opening every body in the caller or borrowing a newer fund calendar.
+        return {'market': trading_decisions.binding(market), **_source_index(db, market)}
     missing = set()
     sources = []
     for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), market['known_ms'], missing):

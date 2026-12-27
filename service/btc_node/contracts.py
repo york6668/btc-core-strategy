@@ -282,8 +282,10 @@ TRADING_FIELDS = {
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, []),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
-                'source_history': obj({'version': BUSINESS_VERSION, 'host': {**TEXT, 'description':
-                    'Exact source hostname from the market source_index. Use host or match, or intersect both.'},
+                'source_history': obj({'version': {**BUSINESS_VERSION, 'description':
+                    'An exact revision alone returns that public market source_index. Add host or match to list originals.'},
+                    'host': {**TEXT, 'description':
+                    'Exact source hostname from that source_index. Combine with match to narrow results.'},
                     'match': {**TEXT, 'minLength': 2, 'maxLength': 120, 'description':
                     'Literal fragment of an original title or URL. Resolve its actual evidence digest with trading.source.'}},
                     ['version']),
