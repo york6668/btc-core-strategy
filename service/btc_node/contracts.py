@@ -134,6 +134,10 @@ MARKET_RESULT = {
     **DECISION_RESULT,
     'description': DECISION_RESULT['description'] + ' Distinguish the event, its transmission and what the current '
                    'asset price implies. Compare the primary path with its strongest economic alternative over the investment horizon. '
+                   'On a continuing valuation keep unchanged conditions with their original id and review_at. '
+                   'Use thesis_reviews for another observation. For an additional independent test supply '
+                   'conditions[].distinct_test={against:prior condition id,kind:THRESHOLD|DIRECTION|PREMISE|FORECAST,difference}. '
+                   'A separate FORECAST window requires its own observation_end. On revisions also cite predecessor with reason. '
                    'Identify a mechanism or valuation change before carrying an intraday observation into that horizon. '
                    'For an established cycle path supply primary or an alternative as {source,quote,implication}. '
                    'Use source=thesis/<key>/<field> for its economic premise. Explain what it means at this price. '
@@ -281,7 +285,9 @@ TRADING_FIELDS = {
                                'Check gaps before passing topup_comparison to trading.personal.'},
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, []),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
-    'public': ({'condition': CONDITION_LOOKUP, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
+    'public': ({'condition': {**CONDITION_LOOKUP, 'description': 'Read the sources array by digest via trading.source. '
+                    'prior_review, origin and target matches have separate provenance. Check native coverage before '
+                    'any web review. A filtering error is not a source failure.'}, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'source_history': obj({'version': {**BUSINESS_VERSION, 'description':
                     'An exact revision returns its public source_index including issuer_sources. Filter by host or match for cited sources and registered_only receipts.'},
                     'host': {**TEXT, 'description':
@@ -328,8 +334,14 @@ TRADING_FIELDS = {
     'inherit_feedback': ({'retain': OBJECTS}, []),
     'assess_feedback': ({'outcome': {**TEXT, 'description': 'For SILENT, keep the returned silent_hedge.summary in '
                                     'the private run conclusion with its original observation time, conditions and '
-                                    'expiry. A silent review is not a delivered report.'},
+                                    'expiry. A silent review is not a delivered report. For EVIDENCE_LIMITED after '
+                                    'a current comparison, identify the actual dependency in evidence_limit. A due '
+                                    'follow-up count alone is not a limit on a live decision.'},
                          'reason': TEXT, 'evidence': OBJECTS,
+                         'evidence_limit': obj({
+                             'subject': {**TEXT, 'description': 'Current market, spot, portfolio, report, existing-position or an adopted member key.'},
+                             'missing_fact': TEXT, 'possible_change': TEXT, 'next_check': TEXT},
+                             ['subject', 'missing_fact', 'possible_change', 'next_check']),
                          'history_review': obj({'basis': TEXT, 'combined_effect': TEXT,
                              'comparisons': {'type': 'array', 'minItems': 1, 'items': obj({
                                  'groups': {'type': 'array', 'minItems': 1, 'items': VERSION, 'uniqueItems': True},
@@ -354,7 +366,8 @@ TRADING_FIELDS = {
                 'result': MARKET_RESULT, 'expected_version': BUSINESS_VERSION,
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'See review.unchecked_market_conditions for distinct due '
-                    'targets. Use review.updated_sources to locate later originals. Submit individually evidenced '
+                    'targets and market_review_progress for prior outcomes. Use review.updated_sources to locate '
+                    'later originals. Submit individually evidenced '
                     'public reviews with a new result or KEEP reviews with the exact reused market. '
                     'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '
                     'or next_review_at. Reviews are applied before adoption and share its transaction.'},

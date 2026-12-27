@@ -211,6 +211,67 @@ def _btc_days(db, snapshot, packet=None):
     return snapshot.get('btc_usd_day_lows') or trading_decisions.btc_usd_day_lows(packet or db.value(snapshot['market']))
 
 
+def _recent_valuation_tests(current):
+    """Point to the most recently formed tests, irrespective of when they are next checked."""
+    payload = current['payload']
+    result, sources = payload['result'], payload.get('condition_sources', {})
+    conditions = {row['id']: row for row in result.get('conditions', [])}
+    recent = {}
+    for name, value in result.get('valuations', {}).items():
+        origins = {cid: sources.get(cid, {}).get('target', {}).get('version', current['version'])
+                   for cid in value.get('condition_ids', []) if cid in conditions}
+        if origins:
+            latest = max(origins.values())
+            recent[name] = [conditions[cid] for cid, version in origins.items() if version == latest]
+    return recent
+
+
+def _distinct_valuation_tests(current, proposed):
+    """A new check time alone does not create a new economic test on a continuing valuation."""
+    previous = current['payload']['result']
+    prior = {row['id']: row for row in previous.get('conditions', [])}
+    added, related = {}, {}
+    valuations = proposed.get('valuations', {})
+    if not isinstance(valuations, dict) or not isinstance(proposed.get('conditions'), list):
+        raise ValueError('market conditions must be a list and valuations a mapping')
+    for name, value in valuations.items():
+        before = previous.get('valuations', {}).get(name, {})
+        refs = prior.keys() & set(before.get('condition_ids', []))
+        if refs:
+            if not isinstance(value, dict) or not isinstance(value.get('condition_ids', []), list):
+                raise ValueError('the valuation needs a list of applicable condition ids')
+            for cid in value.get('condition_ids', []):
+                related.setdefault(plain(cid, 'condition id'), []).append(refs)
+    for row in proposed['conditions']:
+        cid = plain(row.get('id') if isinstance(row, dict) else None, 'condition id')
+        if cid not in related:
+            continue
+        original = prior.get(cid)
+        if original and all(row.get(k) == original.get(k) for k in ('criterion', 'observation_end', 'review_at')):
+            continue
+        comparable = set().union(*related[cid])
+        end = millis(row['observation_end']) if row.get('observation_end') else None
+        for key in sorted(comparable):
+            other = prior[key]
+            if (row.get('criterion') == other['criterion']
+                    and end == (millis(other['observation_end']) if other.get('observation_end') else None)):
+                raise Conflict(f'{cid} repeats {key}. Keep the original id and review_at. Record the new observation '
+                               'in thesis_reviews and review the original condition when due')
+        test = row.get('distinct_test')
+        if (not isinstance(test, dict) or test.get('kind') not in ('THRESHOLD', 'DIRECTION', 'PREMISE', 'FORECAST')
+                or not isinstance(test.get('against'), str) or test['against'] not in comparable):
+            raise Conflict(f'{cid} adds a test on a continuing valuation. Use thesis_reviews for another hourly look. '
+                           'For a distinct prediction give distinct_test {against:prior condition id, '
+                           'kind:THRESHOLD|DIRECTION|PREMISE|FORECAST,difference}. See review.recent_valuation_tests')
+        other = prior[test['against']]
+        if test['kind'] == 'FORECAST' and (end is None or
+                (other.get('observation_end') and end == millis(other['observation_end']))):
+            raise Conflict('a separate forecast window needs its own observation_end, not just another review_at')
+        added[cid] = {'against': test['against'], 'kind': test['kind'],
+                      'difference': plain(test.get('difference'), 'what new observation changes this judgement')}
+    return added
+
+
 def public_context(db, run):
     from . import trading_decisions as decisions
     from .trading_recovery import holding_value_review
@@ -231,6 +292,7 @@ def public_context(db, run):
             followups = _undated_market_followups(review)
             if followups:
                 review['undated_market_followups'] = followups
+        review['market_review_progress'] = _review_progress(due)
         if due:
             review['unchecked_market_conditions'] = due
             if not binding:
@@ -266,6 +328,9 @@ def public_context(db, run):
     if current:
         valuations = current['payload']['result'].get('valuations', {})
         if not binding:
+            recent = _recent_valuation_tests(current)
+            if recent:
+                review['recent_valuation_tests'] = recent
             received = valuation_research(research, current, run['known_at'], db=db)
             completed, compared = _research_to_compare(db, current, run['known_at'], received, review)
             if compared:
@@ -475,6 +540,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                 raise Conflict('Recheck the BTC USD spot low in ' + ', '.join(stale)
                                + '. Use the latest complete UTC day from trading.public.btc_usd_day_lows '
                                + 'or identify the older support by date. Latest: ' + str(days['latest']))
+        added = _distinct_valuation_tests(current, result) if current and result is not None else {}
         # A result can arrive after the author's first trading.public read. Check before writing even one review.
         research = research_records(db, 'PUBLIC', at=run['known_at'])
         completed = valuation_research(research, current, run['known_at'], result, db=db)
@@ -522,6 +588,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     bound = reference(record)
     if independent:
         review = {'reason': reason, 'evidence': refs}
+        if added:
+            review['distinct_tests'] = added
         if comparisons:
             trading_forecasts.save_decisions(db, run, bound, comparisons)
             review['event_comparisons'] = comparisons
@@ -2024,7 +2092,11 @@ def invoke(db, method, params):
             material(db, run)
         detail = condition_detail(db, **params['condition'], scope=action.upper(), at=run['known_at'])
         if action == 'public':
-            detail['originals'] = _condition_originals(db, detail['condition'], run['known_at'])
+            originals = _condition_originals(db, detail['condition'], run['known_at'])
+            detail['originals'] = originals
+            # Give native callers a homogeneous list. Counts and unreadable digests are not source rows.
+            detail['sources'] = [*originals['prior_review'], *originals['title_or_url_matches']]
+            detail['next'] = 'READ_REGISTERED' if detail['sources'] else 'CHECK_NATIVE_COVERAGE'
         return detail
     if action in {'forecast', 'forecast_quote', 'forecast_settle'}:
         operation = {'forecast': trading_forecasts.register, 'forecast_quote': trading_forecasts.quote,
@@ -3214,8 +3286,28 @@ def _distinct_market_checks(state):
 
 
 def _open_market_checks(state):
-    return [{'target': c['target'], 'condition_id': c['id'], 'next_review_at': c['next_review_at']}
-            for c in _distinct_market_checks(state)]
+    """Due for this observation, not necessarily awaiting an initial assessment."""
+    result = []
+    for check in _distinct_market_checks(state):
+        row = {'target': check['target'], 'condition_id': check['id'], 'next_review_at': check['next_review_at'],
+               'original_due_at': check.get('review_at'), 'origin': check['origin'],
+               'last_outcome': (check.get('review') or {}).get('outcome')}
+        prior = check.get('review_ref')
+        if prior:
+            row.update(review_ref=prior, last_review_ms=check['review_known_ms'])
+        result.append(row)
+    return result
+
+
+def _review_progress(due):
+    """Keep the original order for references. The first item is not a priority or age ranking."""
+    counts = {}
+    for row in due:
+        outcome = row.get('last_outcome') or 'NO_REVIEW_RECORDED'
+        counts[outcome] = counts.get(outcome, 0) + 1
+    unseen = counts.get('NO_REVIEW_RECORDED', 0)
+    return {'due': len(due), 'follow_up': len(due) - unseen, 'without_prior_review': unseen,
+            'prior_outcomes': counts, 'earliest_due_at': min((row['next_review_at'] for row in due), key=millis, default=None)}
 
 
 def _undated_market_followups(state):
@@ -3366,6 +3458,32 @@ def _source_index(db, market, snapshot=None):
     return result
 
 
+def _source_coverage(url, doc):
+    """Keep the issuer's reported holdings date separate from the URL used to request it."""
+    import csv
+    uri = urlsplit(url)
+    if uri.hostname != 'www.ishares.com' or not uri.path.endswith('/latest-holdings.csv'):
+        return {}
+    requested = [v for k, v in parse_qsl(uri.query) if k == 'asOfDate']
+    dates = {'requested_date': requested[0]} if len(requested) == 1 else {}
+    try:
+        content = doc['content'].lstrip('\ufeff \r\n\t')
+        rows = json.loads(content) if content.startswith('[') else csv.reader(content.splitlines()[:16], strict=True)
+        reported = [row[1] for row in rows if isinstance(row, list) and len(row) >= 2
+                    and row[0] == 'Fund Holdings as of']
+        if len(reported) == 1:
+            dates['holdings_as_of'] = datetime.strptime(reported[0], '%b %d, %Y').date().isoformat()
+    except (csv.Error, ValueError, TypeError):
+        pass
+    if 'holdings_as_of' not in dates or len(requested) > 1:
+        dates['date_check'] = 'UNVERIFIED'
+    elif not requested:
+        dates['date_check'] = 'AS_REPORTED'
+    else:
+        dates['date_check'] = 'MATCH' if requested[0] == dates['holdings_as_of'] else 'MISMATCH'
+    return dates
+
+
 def _condition_originals(db, condition, at):
     """Separate actually cited evidence from title matches. Neither changes the condition."""
     missing, cited, suggestions = set(), [], []
@@ -3375,25 +3493,43 @@ def _condition_originals(db, condition, at):
         if prior:
             until = min(millis(at), condition['review_known_ms'])
             for url, source, doc in _registered_sources(db, _direct_sources(prior['dependencies']), until, missing):
-                cited.append({**source, 'source': doc['source'], 'url': url})
+                cited.append({**source, 'source': doc['source'], 'url': url, 'via': 'PRIOR_REVIEW',
+                              **_source_coverage(url, doc)})
     # Only search public titles and URLs. Match whole instrument or release
     # names, not excerpts of the investment conclusion or a user's portfolio.
     def names_in(text):
         # Match release codes such as G.19 and G19. Preserve issuer distinctions.
         words = re.sub(r'(?<![a-z0-9])([a-z])\.(?=[0-9])', r'\1', text.casefold())
-        return set(re.findall(r'(?<![a-z0-9])[a-z][a-z0-9]{2,20}(?![a-z0-9])', words))
+        symbols = set(re.findall(r'(?<![a-z0-9])[a-z][a-z0-9]{2,20}(?![a-z0-9])', words))
+        # Also preserve complete regulatory file numbers, including their short prefix.
+        return symbols | set(re.findall(r'(?<![a-z0-9])[a-z]{1,5}[0-9]+(?:-[0-9]+)+(?![a-z0-9])', words))
     tokens = names_in(condition.get('criterion', ''))
-    target = condition.get('target', {})
-    if tokens and target.get('object_id') == trading_decisions.MARKET_PREFIX + MARKET:
+    visited, used = set(), {r['digest'] for r in cited}
+    for via, link in (('ORIGIN_MATCH', 'origin'), ('TARGET_MATCH', 'target')):
+        target = condition.get(link) or {}
+        if (not tokens or target.get('object_id') != trading_decisions.MARKET_PREFIX + MARKET
+                or target.get('kind') != 'DECISION' or target['digest'] in visited):
+            continue
         current = Entities(db).get('DECISION', target['object_id'], version=target['version'])
-        if (current and current['scope'] == 'PUBLIC' and current['digest'] == target['digest']
-                and max(current['recorded_ms'], current['known_ms']) <= millis(at)):
-            sources = _direct_sources(current['dependencies']) - {r['digest'] for r in cited}
-            for url, source, doc in _registered_sources(db, sources, current['known_ms'], missing):
-                matched = tokens & names_in(url + ' ' + doc['source'])
-                if matched:
-                    suggestions.append({**source, 'source': doc['source'], 'url': url, 'matched': sorted(matched)})
-    suggestions.sort(key=lambda r: (-len(r['matched']), -millis(r['observed_at']), -millis(r['known_at']), r['digest']))
+        if (not current or current['scope'] != 'PUBLIC' or current['digest'] != target['digest']
+                or max(current['recorded_ms'], current['known_ms']) > millis(at)):
+            continue
+        visited.add(target['digest'])
+        sources = _direct_sources(current['dependencies']) - used
+        for url, source, doc in _registered_sources(db, sources, current['known_ms'], missing):
+            used.add(source['digest'])
+            matched = tokens & names_in(url + ' ' + doc['source'])
+            if matched:
+                suggestions.append({**source, 'source': doc['source'], 'url': url, 'matched': sorted(matched),
+                                    'via': via, **_source_coverage(url, doc)})
+    counts = {}
+    for row in suggestions:
+        for name in row['matched']:
+            counts[name] = counts.get(name, 0) + 1
+    # A specific release code outranks a domain name. Avoid filling the visible list with a ubiquitous ticker.
+    suggestions.sort(key=lambda r: (not any('-' in name for name in r['matched']),
+                                    -len(r['matched']), min(counts[k] for k in r['matched']),
+                                    -millis(r['observed_at']), -millis(r['known_at']), r['digest']))
     return {'prior_review': sorted(cited, key=lambda r: r['digest']), 'title_or_url_matches': suggestions[:12],
             'other_matches': len(suggestions[12:]), 'unreadable_source_digests': sorted(missing)}
 
@@ -3423,7 +3559,7 @@ def _market_source_history(db, *, version, at, host=None, match=None):
             continue
         if match and not any(match.strip().casefold() in field.casefold() for field in (doc['source'], url)):
             continue
-        sources.append({**ref, 'source': doc['source'], 'url': url})
+        sources.append({**ref, 'source': doc['source'], 'url': url, **_source_coverage(url, doc)})
     sources.sort(key=lambda r: (millis(r['known_at']), r['digest']))
     cited = {row['digest'] for row in sources}
     supplemental = [row for row in _run_originals(db, market['source_ref'], market['known_ms'], missing)
@@ -3507,10 +3643,11 @@ def _history_scope(db, run, market, portfolio, base, reviewed_states):
     """Only prior private conditions can be separated from the current personal and hedge checks."""
     state = trading_decisions.decision_state(db, market, at=run['known_at'])
     checks = _distinct_market_checks(state)
+    public_progress = _review_progress(_open_market_checks(state))
     subjects = [None] * len(checks)
     for subject, reviewed in sorted(reviewed_states.items()):
         if reviewed['status'] not in ('CURRENT', 'UNRESOLVED') or _unchecked_due_condition(reviewed):
-            return {'status': 'NEEDS_CURRENT_COMPARISON', 'subject': subject}
+            return {'status': 'NEEDS_CURRENT_COMPARISON', 'subject': subject, 'public_progress': public_progress}
         prior = _latest_by_origin(c for c in _unchecked_due(reviewed) if c.get('from_prior_version'))
         subjects.extend([subject] * len(prior))
         checks.extend(prior)
@@ -3520,7 +3657,7 @@ def _history_scope(db, run, market, portfolio, base, reviewed_states):
     snapshot = material(db, run)
     if (state['status'] != 'CURRENT' or not portfolio or portfolio['payload']['market'] != reference(market)
             or not snapshot.get('account_snapshot') or not base or not base.get('report_id')):
-        return {'count': len(checks), 'status': 'NEEDS_CURRENT_COMPARISON'}
+        return {'count': len(checks), 'status': 'NEEDS_CURRENT_COMPARISON', 'public_progress': public_progress}
     linked = {}
     for name, value in market['payload']['result'].get('valuations', {}).items():
         for cid in value.get('condition_ids', []):
@@ -3532,7 +3669,9 @@ def _history_scope(db, run, market, portfolio, base, reviewed_states):
         valuations = tuple(sorted(linked.get(c['id'], ()))) if subject is None else ()
         prior = c.get('review') or {}
         key = (subject, inputs or (idx,), valuations, prior.get('outcome'), c['next_review_at'])
-        group = groups.setdefault(key, {'group': len(groups), 'subject': subject, 'indices': [], 'sources': list(inputs),
+        kind = 'PUBLIC' if subject is None else 'PROTECTION' if subject == trading_policy.POSITION_SUBJECT else 'ALLOCATION'
+        group = groups.setdefault(key, {'group': len(groups), 'subject': subject, 'kind': kind,
+                                       'indices': [], 'sources': list(inputs),
                                        'valuations': list(valuations), 'last_outcome': prior.get('outcome'),
                                        'due_at': c['next_review_at']})
         group['indices'].append(idx)
@@ -3540,6 +3679,7 @@ def _history_scope(db, run, market, portfolio, base, reviewed_states):
                         'review': (c.get('review_ref') or {}).get('digest')})
     position = trading_decisions.current_decision(db, trading_policy.POSITION_SUBJECT, as_of=run['known_at'])
     scope = {'market': reference(market), 'portfolio': reference(portfolio),
+             'public_progress': public_progress,
              'position': reference(position) if position else None, 'account': snapshot['account_snapshot'],
              'base_report_id': base['report_id'], 'checks': origins, 'groups': list(groups.values()),
              'missing_review_digests': sorted(missing)}
@@ -3651,9 +3791,26 @@ def _silent_hedge(db, run, snapshot, hedge):
     return {'decision': ref, 'summary': text} if text else None
 
 
-def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_spot_risk=None, history_review=None):
+def _decision_limit(limit, portfolio):
+    # An unresolved effect belongs to a current decision. A queue length identifies no such dependency.
+    terms = ('subject', 'missing_fact', 'possible_change', 'next_check')
+    subjects = {'market', 'spot', 'portfolio', 'report', trading_policy.POSITION_SUBJECT,
+                *portfolio['payload']['decisions']}
+    if (not isinstance(limit, dict) or set(limit) != set(terms) or not isinstance(limit.get('subject'), str)
+            or limit['subject'] not in subjects):
+        raise Conflict('EVIDENCE_LIMITED for a current portfolio requires evidence_limit with subject '
+                       '(market, spot, portfolio, report, existing-position or adopted member), missing_fact, '
+                       'possible_change and next_check. See history_scope.public_progress. Follow-ups alone do not '
+                       'determine the effect. For proven unchanged choices compare the groups before SILENT.')
+    return {k: plain(limit[k], 'evidence_limit.' + k) for k in terms}
+
+
+def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_spot_risk=None, history_review=None,
+                    evidence_limit=None):
     from . import trading_delivery as delivery
     snapshot = material(db, run)
+    if evidence_limit is not None and outcome != 'EVIDENCE_LIMITED':
+        raise ValueError('evidence_limit describes only a proposed evidence limitation')
     if history_review is not None and outcome != 'SILENT':
         raise ValueError('history_review supports only a proposed silent assessment')
     if outcome not in ('SILENT', 'EVIDENCE_LIMITED', 'REPORT_REQUIRED'):
@@ -3700,6 +3857,9 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
                 member = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
                 register_notification(db, member, {'reason': reason, 'change': item['change']})
             outcome = 'REPORT_REQUIRED'
+    comparison_ready = bool(current_binding and base and base.get('report_id') and joint
+                            and joint['payload']['market'] == snapshot['market_binding']
+                            and joint['payload'].get('allocation_method') == trading_decisions.ALLOCATION_METHOD)
     if outcome == 'SILENT' and not correction:
         market = frozen_market(db, run)
         status = delivery.context(db, destination=destination(db), at=run['known_at'])
@@ -3707,8 +3867,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
             raise Conflict('daily or due material feedback is outstanding; check the original obligation and delivery')
         if status['pending'] or status['reconcile']:
             raise Conflict('check the original pending report or unknown delivery before choosing silence')
-        if (not base or not base.get('report_id') or not joint or joint['payload']['market'] != reference(market)
-                or joint['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
+        if not comparison_ready:
             raise Conflict('compare the current portfolio with the actual last display before choosing silence')
         reviewed_states = {}
         hedge = _require_current_feedback_review(db, run, release, market, reviewed_states)
@@ -3720,6 +3879,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         outcome, reason = 'REPORT_REQUIRED', correction['reason']
     result = {'outcome': outcome, 'reason': plain(reason, 'actual feedback basis'), 'evidence': refs,
               'decided_at': run['known_at'], 'recorded_by': 'ASSESS_FEEDBACK'}
+    if outcome == 'EVIDENCE_LIMITED' and comparison_ready:
+        result['evidence_limit'] = _decision_limit(evidence_limit, joint)
     if outcome == 'SILENT':
         if history_review is not None:
             result['history_review'] = history_review

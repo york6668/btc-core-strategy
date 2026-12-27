@@ -68,6 +68,12 @@
 
 每轮只重做受影响的工作。先核原任务、行情截止、已到期风险和本次新事实。区分经济期末、实际披露、原生收到、登记、决策冻结与送达。价格变动先按同一口径重算折价、净价和打平线。经营预期、代币用途、股本或供给、风险传导和失效条件改变时，再由相应研究和估值环节重估。原有判断继续有效也须检查最强反例。登记和引用不能代替评价。完成慢核验后再取执行盘口，适用现货和合约决策报价各核 15 分钟，保护派发复价还核 60 秒及建议自身有效期。只重取过期的部分并重判。独立风险和到期保护按实际剩余时间优先，不能靠延后截止换取处理时间。
 
+## 原件核对
+
+每项原条件先用 `trading.public {condition:{target,condition_id}}`。直接读 `.result.sources[]`。`next=READ_REGISTERED` 时先用 `trading.source {digest}` 复用与所问事实相关的原件。`via` 分清上次复评实引、原始版本候选和本次版本候选。按发行人、完整文件号、产品、经济日、修订和适用范围核对应部分，提取过的同版内容直接复用。`originals.other_matches` 是未列出的候选数量，不能对整个 `originals` 逐项当作数组遍历。解析、字段或筛选失败先改正读取方法。必要的原件不在列表时，按原版和相关期间查 `source_history`。`CHECK_NATIVE_COVERAGE` 也要先核适用的正式接口和导出。
+
+发行人投资账导出的 `requested_date` 只是请求参数。按表内 `holdings_as_of` 认定实际日期，`MISMATCH` 或 `UNVERIFIED` 时保留未覆盖的日期。会计账份额和投资账持币各按本身日期核。不能拿会计账推定投资账、另一只基金或申赎批次也齐全。已登记原件足够的部分不再查网页。确实仍缺会改判或必须核实的部分，先说明原生失败或不覆盖的事实，再对获准且能补该缺项的网页定向只读。禁止网页抢在原件和接口前或与它们并发，明确拒绝不换入口。
+
 先看 `source_index`。`hosts` 列出市场直接引用的原件域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 定位每家最近归档路径，`issuer_sources[十位CIK]` 区分归档、提交目录和指标原件。`cited` 标明是否在市场直接引用。`run_originals.sources` 是同轮独立登记的补充原件。历史窗口先按原市场日期号用 `trading.public {source_history:{version}}` 读当时的 `source_index`，不会混入本轮目录。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。另核 `registered_only` 中在该市场冻结前已登记而未直接引用的原件。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
 
 BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp_1h` 与 `bitstamp_5m`。各覆盖截止前两小时，`rows` 按 UTC 开盘时间索引。按 `missing_times` 核缺项，需要其他时段时用本机 `trading.public {bitstamp_window:{start,end,step_seconds}}`。起止带时区，结束时刻不含，步长限 3600 或 300 秒，每次最多 240 根已收盘线。按 `sources[].times` 对应原件，`after_market_cutoff` 单列截止后新增观察，不改写原截止快照。保留各交易所各自的缺口，不拼作同一市场的连续窗口或替换原日低。接口失败保留准确时段，权限拒绝或限流停止该范围。
@@ -101,7 +107,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
    公开研究完成入账后，冻结前重读 `trading.public` 的 review.valuation_research_to_compare。用 evidence 的 object_id、version、digest 读 `trading.research_result`。对照同一标的原条件、持有与减持价值，说明采信与保留意见。市场 evidence 和本轮涉及该标的的各项估值 evidence 都引用确切 RESEARCH 实体。沿用原市场时在 evidence 引用，给出判断仍成立的理由。若改变判断，随新结果在 condition_reviews 复评原条件。不得把原股的研究结论直接用于代币。未完成的研究照常保留，不阻塞其他有据判断。
    `valuation_research_already_compared` 保留沿用该市场时对特定研究版本和原条件的比较时点及理由。`compared_on_reuse` 和 `cited_in_valuation` 分开核对。原件重取且经济观察完全相同时继续原题。研究更正、反证、条件或时效改变时只重评相关部分。换新市场时把适用研究重新绑定到相关估值。未返回的研究保留原请求、原输入和实际作者，不能把登记或派发算成已完成。
 
-3. 冻结前先查 trading.public 的 review、review_targets 和原条件。先取 `review.unchecked_market_conditions` 中到期且尚未实核的 target、condition_id 与期限，按原文和 prior_check 找回每项测试。多处引用同一原条件时只需实核一次。不同原件、不同观察窗各自判定。共用来源可以一次取得，逐项核实能覆盖的范围、时点和结论。优先处理影响本轮取舍和原报告效力的条件，保留未核项。涉及本轮新市场判断的公开条件复评随 trading.market 的新 result 一起给 condition_reviews 数组。每项按 trading.review 给 target、condition_id、outcome、explanation、evidence 和适用的 impact、judgement_change、next_review_at。服务先按原证据登记复评，再在同一事务冻结新判断，返回复评引用。已逐项登记的无需重交。沿用原判断时，可在冻结前对确切 market 随同提交逐条核实的 KEEP 复评，核对返回的 condition_reviews 和剩余未核项。需要改判就给新 result。上一轮冻结后才出现的改判，先沿原条件和原版本重新裁决，继承同一测试或用 predecessor 准确承接。冻结后才进入个人复评和账户阶段。此后出现的新反证仍须登记，若令冻结失效，保留真实风险并在下一公开阶段重评，禁止用 KEEP 掩盖改判。
+3. 冻结前先查 trading.public 的 review、review_targets 和原条件。先取 `review.market_review_progress` 与 `review.unchecked_market_conditions`。这些是本次观察到期而尚未核完的条件。`follow_up` 已有复评，`without_prior_review` 才是未查到此前复评。按 `last_outcome`、`review_ref`、`original_due_at` 和 `next_review_at` 核上次结果与本次期限，按 target、condition_id、原文和 prior_check 找回各项测试。列表顺序服务于引用，首项不代表最早或最重要。多处引用同一原条件时只需实核一次。不同原件、不同观察窗各自判定。共用来源可以一次取得，逐项核实能覆盖的范围、时点和结论。优先处理影响本轮取舍和原报告效力的条件，保留未核项。涉及本轮新市场判断的公开条件复评随 trading.market 的新 result 一起给 condition_reviews 数组。每项按 trading.review 给 target、condition_id、outcome、explanation、evidence 和适用的 impact、judgement_change、next_review_at。服务先按原证据登记复评，再在同一事务冻结新判断，返回复评引用。已逐项登记的无需重交。沿用原判断时，可在冻结前对确切 market 随同提交逐条核实的 KEEP 复评，核对返回的 condition_reviews 和剩余未核项。需要改判就给新 result。上一轮冻结后才出现的改判，先沿原条件和原版本重新裁决，继承同一测试或用 predecessor 准确承接。冻结后才进入个人复评和账户阶段。此后出现的新反证仍须登记，若令冻结失效，保留真实风险并在下一公开阶段重评，禁止用 KEEP 掩盖改判。
 
    用 `review.shared_observations` 的 `unchecked_indices` 对照这一次读取的原条件。共同原表和同一组已闭合成交只取一次，先对照原表版本、各单元格、已用成交及交易所，再分别判断原价位、实际窗口、未披露项和撤销条件。一个基金未报只限制依赖它的判断，不能用同表批量销项。会改变当期决定、存量风险和已发建议的先处理，其次核已有新原件的旧项，同级按原期限先后办理。没有新证据时保留真实缺口和原时钟。收尾核同一批已解决、部分解决、无明确日期继续跟进和仍待核的原记录。
 
@@ -150,6 +156,8 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
    回查一项已到验证窗口的论点时，用 `trading.thesis_recap {target,expected_version,direction,mechanism,timing,lesson,evidence}` 绑定当时的确切论点。方向、机制、时机各给 `{outcome,reason}`，判断支持、证伪或仍未决，说明何种市场条件下经验才可再次使用。下轮从对应问题的 recap 读回既有经验。遇到相似问题时说明原机制在本轮哪里仍适用、哪里已有不同。采用这项经验时，把该 REVIEW 的确切 ENTITY 引用和本轮独立市场证据一同绑定到本轮判断。
 
    下个小时继续观察同一机制，用原论点的 `thesis_reviews` 记录新观察、实际反应和原反证。只有新的独立阈值、方向、明确的预测窗口或新的可证伪命题才单立条件。原先已承诺的后继观察沿旧题核完，不能逐小时复制条件或向后顺延到期日。
+
+   续评估值先看 `review.recent_valuation_tests`（按原形成版本列最近一组，全部原题仍在当前结果）。同一价位、方向和确认逻辑只换了措辞或下次查看时间，保留原 `id`、`criterion`、`review_at` 和原有 `observation_end`，沿用估值中该条件的引用。新观察写 `thesis_reviews`，到期照常复评原条件。没有独立新问题就无需新增条件。新增独立条件时在该条件内写 `distinct_test={against,kind,difference}`。`against` 引该估值中最可比的原条件 ID，`kind` 用 `THRESHOLD`、`DIRECTION`、`PREMISE` 或 `FORECAST`，`difference` 说明哪项事实会使两题得出不同判断。预测新窗口须有单独的兑现截止 `observation_end` 和所预测的结果。改写、拆分已有问题时另按下述 `predecessor` 引原题，已有前项引用同样须说明 `distinct_test`。下一次复核时间不能当作独立兑现窗口。
 
    每个条件给出 `{id,criterion,review_at}`。仅在预期有明确兑现截止时加 `observation_end`，用事实发生时间判断是否按时兑现，用实际获知时间决定哪轮能评价。observation_closed 表示原观察窗口已结束。迟报资料可核原窗口。把部分兑现、原前提失效、时点落空和仍待披露分别落实到受影响的估值，其余条件沿原期限维护。改写或拆分尚未完成的条件时，在新条件上给 `predecessor:{target,condition_id,reason}`，说明承接哪一部分。明确结束的旧条件可列入 `result.retired_conditions`，使用同样的原条件引用和理由。按 `review_targets` 返回的目标复核。相关前项的 `prior_check` 用于读到先前已确认的范围，新条件从实际提出时独立检验。需查更早一代时，用同一阶段的 `trading.public` 或 `trading.personal` 传 `{condition:{target,condition_id}}`。既有记录只用文字写了承接关系时，核对历史版本中的原标准和复核，确认仍适用后给当前条件补确切前项。沿用原标准的条件保留其形成时点和已有复核。
 
@@ -291,9 +299,11 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 用 `trading.feedback` 对照最近实际展示的原句、组合变化、更正、日报、保护、待反馈义务、在途和未知投递。缺底稿、`NEEDS_ADOPTION` 或 `NEEDS_CURRENT_COMPARISON` 不能视为无变化。旧条件仍可能改变持有依据、行动、金额、时机、风险、等待理由、恢复条件或已发建议时，先核相关决定。无法排除就按该范围登记 `EVIDENCE_LIMITED` 和下一项可核事实，继续其余职责。不要靠提交静默探测缺项。已知须报的变化、风险或更正优先，按实际回执办理 `REPORT_REQUIRED`。重要风险只核实部分时走受限提示。日报到期照常处理。投递在途或未知只核原尝试，不重发或静默结清。
 
-仅当当前检查均通过、没有须报事项且能证明旧项不影响当前选择时才申请 `SILENT`。查看本次 `history_scope`。每个 `group` 的 `indices` 指向同回执的 `checks`，用 origin、target、condition_id、review 核原记录。subject 为空对应公开条件，其他对应旧版个人决定。分组只为共用事实，不证明经济关联，也不能因没有直接引用或金额不变推定无影响。每个原观察窗分别评价，核相反结果以及多项同时恶化能否越过同一边界。
+当组合已匹配本轮市场且有实收底稿时，`EVIDENCE_LIMITED` 给出 `evidence_limit={subject,missing_fact,possible_change,next_check}`。subject 取 market、spot、portfolio、existing-position、report 或已采用的成员键。说明目前仍缺的具体事实、相反结果怎样改变本期决定或为何暂不能排除改变，以及下一次能验证的原件或事件。按实际需要判断受限范围。旧预测能否兑现与当前决定依据是否足够分开判断。仅有旧项数量、列表首项或“继续核对”不足以确定影响。已知应报事项优先，不因该说明缺失停止风险反馈或原投递核收。
 
-有分组时在 `trading.assess_feedback` 同时传 `history_review={basis,comparisons,combined_effect}`。basis 取本轮原值，comparisons 各项给 `{groups:[组号],if_supported,if_refuted,unchanged_because}`，每个组号恰好一次。机制、边界和判断一致才共用一段说明。比较有依据的两端，给出仍不改判的独立约束和适用范围。combined_effect 写明叠加后对持有、可付档位、保护、等待条件及原建议效力的判断。evidence 包含本轮 `market_evidence` 或正式公开市场实体及实际依据。新证据、账户、决定或实收变化时重读重判。静默只登记本轮影响，未完成复评仍按原题、原期限继续。
+仅当当前检查均通过、没有须报事项且能证明旧项不影响当前选择时才申请 `SILENT`。读取本次 `history_scope.public_progress` 和各组的 kind、subject、last_outcome、valuations、sources 与 due_at。每个 `group` 的 `indices` 指向同回执的 `checks`，用 origin、target、condition_id、review 核原记录。subject 为空对应公开条件，其他对应旧版个人决定。分组只为共用事实，不证明经济关联，也不能因没有直接引用或金额不变推定无影响。每个原观察窗分别评价，核相反结果以及多项同时恶化能否越过同一边界。
+
+申请静默且有分组时，在 `trading.assess_feedback` 同时传 `history_review={basis,comparisons,combined_effect}`。basis 取本轮原值，comparisons 各项给 `{groups:[组号],if_supported,if_refuted,unchanged_because}`，每个组号恰好一次。可从 groups 按 kind、subject 和实际传导筛选组号，按需要从 checks 回到原题。机制、边界和判断一致才共用一段说明。比较有依据的两端，给出仍不改判的独立约束和适用范围。combined_effect 写明叠加后对持有、可付档位、保护、等待条件及原建议效力的判断。evidence 包含本轮 `market_evidence` 或正式公开市场实体及实际依据。新证据、账户、决定或实收变化时重读重判。静默只登记本轮影响，未完成复评仍按原题、原期限继续。
 
 当 `trading.feedback` 把存量说明的数值刷新或文字修正列为风险变更，核同一目的地的实收正文和本轮已采纳的全部相关持仓比较。若行动、影响决策的风险、重要限制及改判依据均实质沿用，`trading.assess_feedback` 可附 `unchanged_spot_risk {base_report_id,portfolio,reason}`。portfolio 用本轮正式组合的完整引用，reason 写清可回查的对照依据。即使别处证据受限，也须单独核这项变化并在确认等义时提交该对照和依据。该复核只作用于该实收与该组合之间的存量风险说明。实际动作变化、实收纠错、日报和其他有效反馈照常处理。有实质风险变化时采用当前比较中的风险原句。
 

@@ -7,13 +7,13 @@ description: 为配置指定的交易系统项目维护独立市场研判、资�
 
 按[交易系统闭环](references/closed-loop.md)承接本轮职责，通过已部署的[项目主任务入口](../../tasks/hourly.md)取得当前材料、提交结果和恢复未决工作。主任务负责研判、实质核验、采纳和反馈；按需要由原生研究作者独立解决具体证据或判断问题。服务持有正式结果和后续状态，项目资料持有已确认个人事实，部署负责原生执行、用量与目的地。
 
-固定运行后必须先完成 `trading.open` 并读取 `trading.public`，再判定公开证据缺口。不得在此前或同时搜索、调用 `web.run`、抓取 HTML 或打开网页。对每个产品、事件或披露，先从 `source_index` 和原条件的 `originals` 查原件，再用对应的正式接口补缺。行情 API 由原生适配器读取，禁止用 `web.run` 打开 API。Bitstamp BTC/USD 先读 `holding_inputs.BTC` 下相应时段，其他时段按小时任务的 `bitstamp_window` 补齐。
+固定运行后必须先完成 `trading.open` 并读取 `trading.public`，再判定公开证据缺口。不得在此前或同时搜索、调用 `web.run`、抓取 HTML 或打开网页。对每个产品、事件或披露，先按[原生原件核对](../../tasks/hourly.md#原件核对)读取 `trading.public` 原条件的 `sources` 和相应 `trading.source`。原件范围不足再查对应的历史版本与正式接口。本地筛选报错先修正读法。原件尚未核完、筛选为空或未查历史时不直接开启网页。行情 API 由原生适配器读取，禁止用 `web.run` 打开 API。Bitstamp BTC/USD 先读 `holding_inputs.BTC` 下相应时段，其他时段按小时任务的 `bitstamp_window` 补齐。
 
 对公开来源、云端研究、助手活动、账户及投递回执，先核原生工具、正式服务和已授权接口。只有原生读取失败或缺少决定所需的范围，才用网页只读复查相应缺项。无法核实就保留具体限制。明确拒绝不改道，网页不承担写入、重放或另行投递。
 
 ## 市场与组合
 
-公开冻结前逐项判断 `review.valuation_questions` 对本轮的影响。小时任务核变动、反证、适用期和需要改判的界限。估值沿用有效的经营期和原件，专项研究沿原题承接，按披露、修订、经营机制变化或实际缺口补查。先处理 `unresearched_assets`，核新观察对单位价值的传导。仍无可靠界限且影响选择时，按主任务第 2 项用 `trading.research` 登记真实问题并由原生研究作者核实。已有工作沿原题接续。沿[从证据推到每单位价值](references/decision-design.md#从证据推到每单位价值)复用研究、核反例和情景估值。山寨币按实际持币需求和供给判断，财报不是前提。公开判断独立于私人预算。历史未核事项按[主任务的反馈核对](../../tasks/hourly.md#历史复评和本轮反馈)区分当前影响和历史兑现。保护到期记录从已绑定账户的 `trading.personal.protection_due` 接续，优先处理当前有时效的决定。
+公开冻结前逐项判断 `review.valuation_questions` 对本轮的影响。小时任务核变动、反证、适用期和需要改判的界限。估值沿用有效的经营期和原件，专项研究沿原题承接，按披露、修订、经营机制变化或实际缺口补查。先处理 `unresearched_assets`，核新观察对单位价值的传导。仍无可靠界限且影响选择时，按主任务第 2 项用 `trading.research` 登记真实问题并由原生研究作者核实。已有工作沿原题接续。沿[从证据推到每单位价值](references/decision-design.md#从证据推到每单位价值)复用研究、核反例和情景估值。山寨币按实际持币需求和供给判断，财报不是前提。公开判断独立于私人预算。历史未核事项按[主任务的反馈核对](../../tasks/hourly.md#历史复评和本轮反馈)区分当前影响和历史兑现。对照 `review.recent_valuation_tests`，同一经济判断的新观察写原 `thesis_reviews`，保留原条件和期限。新增独立条件按主任务给出 `distinct_test` 的可证伪差异。用 `market_review_progress` 分清以前已有部分复评和未查到复评的事项。已有实收与当前组合时，证据受限须明确 `evidence_limit` 中受影响的决定、缺失事实、可能改变的选择和再核依据。保护到期记录从已绑定账户的 `trading.personal.protection_due` 接续，优先处理当前有时效的决定。
 
 业务版本引用使用对象名与日本自然日编号 `vYYYYMMDD-NN`。列表和详情查 `business_version`，跨轮引用在 `version_labels` 里按原对象和原版本查找。任务修订和故障处理各自按原对象计数。签收原文、证据摘要、政策指纹、技术键和原操作身份保持不变。
 
