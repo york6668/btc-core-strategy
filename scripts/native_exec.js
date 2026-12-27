@@ -106,6 +106,42 @@
       !has(before, key) || JSON.stringify(before[key]) !== JSON.stringify(value)));
     return {changed, removed};
   }
+  // A later run with no published text can hide an earlier alert in peek.
+  // A ChatGPT turn may group many scheduled messages. Its time identifies
+  // only the final reply, never the other items or a run's completion time.
+  async function reviewFromThread(task, channel) {
+    const runs = task.run_details, history = runs?.run_history?.runs;
+    const id = task.conversation_id, last = runs?.last_run;
+    if (task.thread_mode !== 'existing_chat' || !Array.isArray(history) || !last?.id
+        || !history.some(r => r.id === last.id) || !history.some(r => r.recorded_status === 'completed')
+        || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+        || (last.chat_ref && (last.chat_ref.type !== 'chatgpt' || last.chat_ref.id !== id))) return;
+    const limit = 20000;
+    const reply = await tools.mcp__codex_app__read_thread({threadId:id, turnLimit:1, maxOutputCharsPerItem:limit});
+    if (reply.isError || reply.content?.length !== 1 || reply.content[0].type !== 'text') return;
+    const data = JSON.parse(reply.content[0].text);
+    const turn = data.turns?.[0], item = turn?.items?.at(-1);
+    if (data.thread?.kind !== 'chatgpt' || data.thread.id !== id || data.page?.order !== 'newest_first'
+        || turn?.status !== 'completed' || turn.error || !Number.isFinite(turn.completedAt)
+        || turn.nextItemCursor || item?.type !== 'agentMessage' || !item.id?.trim()
+        || !item.text?.trim()) return;
+    const at = turn.completedAt * 1000;
+    const time = v => /(?:Z|[+-]\d\d:\d\d)$/.test(v) ? Date.parse(v) : NaN;
+    const matches = history.filter(row => {
+      const start = time(row.started_at), end = time(row.completed_at);
+      return !(start > at || end < at);
+    });
+    const row = matches[0];
+    if (matches.length !== 1 || !row.id?.trim() || row.recorded_status !== 'completed'
+        || !(time(row.started_at) <= at && at <= time(row.completed_at) && time(row.completed_at) <= Date.now())
+        || history.filter(r => r.id === row.id).length !== 1) return;
+    const original = runs.latest_result;
+    if (original && (row.id !== original.run_id || row.completed_at !== original.completed_at)) return;
+    const partial = Boolean(item.truncated) || item.text.length >= limit;
+    if (partial && item.text.length <= (original?.content_text?.length || 0)) return;
+    return {source:{channel, run_id:row.id, completed_at:row.completed_at, partial},
+            text:item.text, message_id:item.id};
+  }
   // Read only after the caller has obtained this run's private context. Neither
   // account references nor policy contents go to the connector or the receipt store.
   async function cloudReviews(personal, publication, channels) {
@@ -148,6 +184,17 @@
         if (detail.length !== 1 || !relevant(current) || current.id !== task.id
             || current.conversation_id !== task.conversation_id) throw Error('source changed');
         const runs = current.run_details, r = runs?.latest_result;
+        if (r === null || (r?.content_truncated === true && r.is_failure_message === false
+            && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === task.conversation_id)) {
+          let recovered;
+          try { recovered = await reviewFromThread(current, channel); }
+          catch { /* preserve any verified excerpt and the original coverage gap */ }
+          if (recovered) {
+            if (runs.last_run.id !== recovered.source.run_id) gaps[channel] = 'OLDER_RESULT';
+            items.push(recovered);
+            continue;
+          }
+        }
         const record = runs?.last_run?.id === r?.run_id ? runs?.last_run
           : runs?.run_history?.runs?.find(row => row.id === r?.run_id);
         if (!r?.run_id?.trim() || r.is_failure_message !== false || !r.content_text?.trim()
