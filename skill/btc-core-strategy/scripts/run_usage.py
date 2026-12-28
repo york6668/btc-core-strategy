@@ -136,11 +136,35 @@ def rollout_stream(value):
             process.stdout.close()
 
 
+def short_exec_budget(tool, source):
+    """A short outer yield can add a round trip even when wait uses a long budget."""
+    if tool != 'exec' or not isinstance(source, str):
+        return False
+    match = re.fullmatch(r'[ \t]*//[ \t]*@exec:[ \t]*(\{.*\})[ \t\r]*', source.split('\n', 1)[0])
+    if not match:
+        return False
+    try:
+        budget = json.loads(match[1]).get('yield_time_ms')
+    except (ValueError, AttributeError):
+        return False
+    return type(budget) in (int, float) and 0 <= budget <= 1000
+
+
+def exec_yielded(output):
+    """Count actual native continuation markers, never a nested command's timing fields."""
+    if isinstance(output, list):
+        return any(exec_yielded(row) for row in output)
+    if isinstance(output, dict):
+        return output.get('type') in ('text', 'output_text', 'input_text') and exec_yielded(output.get('text'))
+    return isinstance(output, str) and bool(re.match(r'^Script running with cell ID \S+', output))
+
+
 def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     usage = {}; calls = {}; started = set(); completed = set(); completed_at = None
     turn_errors = {}
     errors = Counter(); aborted = set(); waits = 0; short_waits = 0; compactions = 0
     error_occurrences = []; seen_errors = set()
+    short_exec_calls = {}; short_exec_yields = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
     unattributed = dict(model_roundtrips=0, **{key: 0 for key in FIELDS})
@@ -149,7 +173,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             'started_at': None, 'completed_at': None, 'model': None, 'effort': None,
             'model_roundtrips': 0, 'tool_calls': 0, 'input_tokens': 0,
             'cached_input_tokens': 0, 'output_tokens': 0, 'failed_or_interrupted': False,
-            'research_tool_observed': False, 'delivery_tool_observed': False, 'wait_calls': 0, 'short_wait_calls': 0})
+            'research_tool_observed': False, 'delivery_tool_observed': False, 'wait_calls': 0, 'short_wait_calls': 0,
+            'short_exec_calls': 0, 'short_exec_yields': 0})
     def record_errors(output, call_id, line_number, execution_id=None):
         for error in execution_errors(output):
             key = (call_id, error['signature'])
@@ -244,6 +269,10 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 flags['delivery_tool_observed'] |= 'send_message_to_thread' in name or 'send_message_to_thread(' in args
                 tool = name.split('.')[-1]
                 waiting = tool in ('wait_agent', 'wait_threads', 'list_agents', 'wait', 'sleep')
+                if short_exec_budget(tool, args) and active_call_id not in short_exec_calls:
+                    short_exec_calls[active_call_id] = active_turn
+                    if active_turn:
+                        turn(active_turn)['short_exec_calls'] += 1
                 short_wait = False
                 if waiting:
                     waits += 1
@@ -264,6 +293,11 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                     native['delivery_tool_observed'] |= 'send_message_to_thread' in name or 'send_message_to_thread(' in args
             elif kind == 'response_item' and p.get('type') in ('function_call_output','custom_tool_call_output'):
                 call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
+                if (call_id in short_exec_calls and call_id not in short_exec_yields
+                        and exec_yielded(p.get('output'))):
+                    short_exec_yields.add(call_id)
+                    if short_exec_calls[call_id]:
+                        turn(short_exec_calls[call_id])['short_exec_yields'] += 1
                 record_errors(p.get('output', ''), call_id, line_number)
     for identity, native in turns.items():
         native['repeated_errors'] = sum(max(0, count-1) for count in turn_errors.get(identity, {}).values())
@@ -274,6 +308,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 error_counts=dict(errors), error_occurrences=error_occurrences,
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
                 wait_calls=waits, short_wait_calls=short_waits, compactions=compactions,
+                short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields),
                 unattributed_usage=unattributed if unattributed['model_roundtrips'] else None,
                 native_turns=[v for v in turns.values() if v['turn_id'] not in inherited_turns and (v['model_roundtrips'] or
                     (v['started_at'] and (until is None or timestamp(v['started_at']) < until)
@@ -282,7 +317,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
 
 def summarize(rows):
     result = {'completed_runs': len(rows)}
-    for key in ('model_roundtrips', 'tool_calls', 'elapsed_seconds', 'repeated_errors', 'wait_calls', 'short_wait_calls', 'total_tokens') + FIELDS:
+    for key in ('model_roundtrips', 'tool_calls', 'elapsed_seconds', 'repeated_errors', 'wait_calls', 'short_wait_calls',
+                'short_exec_calls', 'short_exec_yields', 'total_tokens') + FIELDS:
         if key == 'total_tokens':
             # Each response already counts cached input in input_tokens.
             # Sum per run first. Two independent medians cannot be added.
@@ -514,7 +550,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
         # Wall time is the family span, never the sum of overlapping agents.
         run['elapsed_seconds'] = max(timestamp(v['completed_at']) for v in family) - min(timestamp(v['started_at']) for v in family)
         run['repeated_errors'] = sum(v['repeated_errors'] for v in family)
-        for key in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls') + FIELDS:
+        for key in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields') + FIELDS:
             run[key] = sum(v[key] for v in family) if all(v[key] is not None for v in family) else None
         run['stratum'] = ('research' if len(family)>1 or any(v['research_tool_observed'] for v in family)
                           else 'delivery' if value['delivery_tool_observed'] else 'ordinary')
@@ -544,7 +580,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
             row = dict(main, root_thread_id=root_thread, root_turn_id=root_turn, counted_thread_ids=sorted({v['thread_id'] for v in family}),
                        elapsed_seconds=max(timestamp(v['completed_at']) for v in family)-min(timestamp(v['started_at']) for v in family),
                        repeated_errors=sum(v['repeated_errors'] for v in family))
-            for field in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls') + FIELDS:
+            for field in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields') + FIELDS:
                 row[field] = sum(v[field] for v in family) if all(v[field] is not None for v in family) else None
             row['stratum'] = ('research' if len(family)>1 or any(v['research_tool_observed'] for v in family)
                               else 'delivery' if main['delivery_tool_observed'] else 'ordinary')
@@ -589,6 +625,8 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
         'recurrence_signals':{'errors':dict(errors),'repeated_errors':sum(max(0,n-1) for n in errors.values()),
                               'wait_calls':sum(r['wait_calls'] for r in costs),
                               'short_wait_calls':sum(r['short_wait_calls'] for r in costs),
+                              'short_exec_calls':sum(r['short_exec_calls'] for r in costs),
+                              'short_exec_yields':sum(r['short_exec_yields'] for r in costs),
                               'compactions':sum(r['compactions'] for r in costs)}}
 
 
@@ -663,6 +701,7 @@ def record_defect_check(path, value, output):
         'comparison':comparison,'target_check':target,
         'usage_target_met':_all_known([target['met'], _all_known(results)]),
         'repeated_errors':signals['repeated_errors'],'wait_calls':signals['wait_calls'],
+        'short_exec_calls':signals['short_exec_calls'], 'short_exec_yields':signals['short_exec_yields'],
         'incomplete_or_failed':value['cost_totals']['incomplete_or_failed'],
         'quality_and_delivery':'SEPARATE_EVIDENCE_REQUIRED'}
     current = checks[value['until']]
