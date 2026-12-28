@@ -93,6 +93,29 @@ def refresh_required(snapshot, now):
             millis(snapshot['public_cutoff']) < now // HOUR * HOUR)
 
 
+def _review_work(context, personal, now, expiry):
+    from . import trading
+    review = context.get('review') or {}
+    states = [*review.values(), (context.get('hedge_advice') or {}).get('review')] if personal else [review]
+    checks, reconsider = [], False
+    for state in states:
+        if not state:
+            continue
+        reconsider |= state.get('status') in ('NOT_FORMED', 'NEEDS_REVIEW', 'EXPIRED', 'NOT_YET_KNOWN')
+        # Monthly matches and the hedge have their own presentation. Count
+        # their original obligations once, using the same checks as adoption.
+        checks.extend(state.get('conditions', ()))
+    due = trading._latest_by_origin(trading._unchecked_due({'conditions': checks}))
+    for condition in checks:
+        for target in (condition, condition.get('prior_check')):
+            if not target or not target.get('pending'):
+                continue
+            for point in ('next_review_at', 'observation_end', 'close_at'):
+                if target.get(point) and millis(target[point]) > now:
+                    expiry = min(expiry, millis(target[point]))
+    return len(due), reconsider, expiry
+
+
 def delta(db, run, snapshot, context, *, personal=False):
     phase = 'personal' if personal else 'public'
     policies = context.get('policies') if personal else None
@@ -130,28 +153,30 @@ def delta(db, run, snapshot, context, *, personal=False):
                     expired_inputs.add(row['object_id'])
                 else:
                     expiry = min(expiry, valid)
-    for target in context.get('review_targets', ()):
-        for point in ('review_at', 'observation_end', 'close_at'):
-            if target.get(point) and millis(target[point]) > now:
-                expiry = min(expiry, millis(target[point]))
+    due, reconsider, expiry = _review_work(context, personal, now, expiry)
     scope = {'phase': phase, 'run': run['ref'], 'method': method, 'release': run['method_version'],
              'window': snapshot['public_cutoff'], 'expired_inputs': sorted(expired_inputs), 'sources': new, 'market': snapshot['market'],
              'auxiliary': snapshot['auxiliary'], 'review': context.get('review'),
              'evidence': context.get('run_originals'), 'research': context.get('research'),
              'market_binding': snapshot.get('market_binding'), 'expires_ms': expiry}
+    protection = context.get('protection_due') or {}
     if personal:
         scope.update(account=snapshot.get('account_snapshot'), policies=policies,
                      current=context.get('current'), portfolio=context.get('portfolio'),
                      hedge_reference=(context.get('hedge_advice') or {}).get('current'),
+                     hedge_review=(context.get('hedge_advice') or {}).get('review'),
+                     monthly_rechecks=context.get('monthly_rechecks'),
+                     protection_due=_take(protection, ('due', 'items', 'truncated', 'history_gap', 'unverified_receipts')),
                      hedge_policy=((context.get('hedge_advice') or {}).get('policy') or {}).get('basis'))
     else:
         scope.update(market_head=_record(context.get('current_market')), theses=context.get('theses'),
                      drivers=context.get('driver_requests'))
     return {'key': _hash(scope), 'expires_ms': expiry, 'refresh_required': stale, 'rebuild': not same_method,
             'changed': changes, 'removed': sorted(old.keys() - new.keys()), 'source_refresh': refreshed,
-            'affected': sorted(impacts), 'due': len(context.get('review_targets', ())),
+            'affected': sorted(impacts), 'due': due,
             'expired': expiry <= now, 'expired_inputs': sorted(expired_inputs),
-            'reassess': bool(changes or expired_inputs or not same_method or context.get('review_targets'))}
+            'reassess': bool(changes or expired_inputs or not same_method or due or reconsider or stale
+                             or protection.get('due') or protection.get('history_gap'))}
 
 
 def _project(context, paths):

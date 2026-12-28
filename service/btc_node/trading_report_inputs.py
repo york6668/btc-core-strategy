@@ -329,7 +329,7 @@ def intraday_presentation(db, document, base, notices, market, other_subjects, *
         document['presentation'] = {**document.get('presentation', {}), 'shorten': cuts}
 
 
-def _shared_limit(document, records):
+def _shared_limit(document, records, protected=()):
     """Merge identical complete constraints only on the very same dated account."""
     from .trading_report import _sentence_spans, displayed_modules, sentences
     terms = document['allocation_terms']
@@ -368,16 +368,39 @@ def _shared_limit(document, records):
                 and all(sentence in sentences(g.get('reconsider_when') or '') for g in groups.values())
                 and sentences(source[topup]).count(sentence) == len(groups)):
             criteria.append(sentence)
-    if not shared and not criteria:
+    # A constraint may also be common to just one basket's two
+    # decisions. Require an exact, unique gap in both adopted plans
+    # and in the two corresponding display fields. Never infer scope
+    # from repeated wording alone.
+    paired = {}
+    for subject in monthly:
+        for sentence in sentences(results[subject].get('gap') or ''):
+            if (sentence.endswith(('。', '！', '？', '.')) and sentence not in shared + criteria
+                    and sentence in sentences(groups[subject].get('gap') or '')
+                    and sentences(source[topup]).count(sentence) == 1
+                    and sentences(source[subject]).count(sentence) == 1
+                    and all(sentence not in source[s] and sentence not in (groups[s].get('gap') or '')
+                            for s in monthly - {subject})):
+                paired[sentence] = subject
+    if not shared and not criteria and not paired:
         return
+    # A protected change/lead stays at its original path. If the
+    # supplement owns it, reference that item from this basket only.
+    at_topup = {line for line in paired if any(path == 'allocation.' + topup and line in quote
+                                               for path, quote in protected)}
     cuts = {}
     for s in order:
         text = source[s]
         protected = [*terms[s].get('required_details', ()), *terms[s].get('required_clauses', ())]
-        removed = shared + (criteria if s == topup else [])
+        removed = shared + (criteria + list(paired.keys() - at_topup) if s == topup else [])
         for left, right in reversed(list(_sentence_spans(text))):
             if text[left:right] in removed:
                 text = text[:left] + text[right:]
+            elif paired.get(text[left:right]) == s:
+                if text[left:right] in at_topup:
+                    text = text[:left] + '同组额外补仓列明的限制也适用于本次定投。' + text[right:]
+                elif not any(path == 'allocation.' + s and text[left:right] in quote for path, quote in protected):
+                    text = text[:left] + '本组定投与额外补仓的共同限制　' + text[left:]
         text = text.strip()
         if not text:
             return
@@ -461,10 +484,7 @@ def consolidate_allocation(document, records, notices, coverage):
     """Preserve the full frozen copy, explicit excerpts and historical rendering."""
     from .trading_report import check_allocation_amounts, lead_excerpts
     if (document.get('purpose') not in ('DAILY', 'UPDATE') or document['limited']
-            or document.get('pending_review')):
-        return
-    cuts = _shared_limit(document, records)
-    if not cuts:
+            or document.get('pending_review') or document.get('correction_reason')):
         return
     presentation = document.get('presentation', {})
     others = presentation.get('shorten', {})
@@ -474,7 +494,10 @@ def consolidate_allocation(document, records, notices, coverage):
     protected = [(lead['path'], lead['quote']) for lead in
                  [*lead_excerpts(presentation), *document.get('change_leads', ())]]
     protected.extend((n['change']['path'], n['change']['after']) for n in notices
-                     if n['change']['impact'] != 'PLAN_READY')
+                     if n.get('change') and n['change']['impact'] != 'PLAN_READY')
+    cuts = _shared_limit(document, records, protected)
+    if not cuts:
+        return
     for path, parts in cuts.items():
         subject = path.split('.', 1)[1]
         text = '\n\n'.join(parts)

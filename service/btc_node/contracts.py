@@ -138,9 +138,11 @@ DECISION_RESULT = {
 }
 MARKET_RESULT = {
     **DECISION_RESULT,
-    'description': DECISION_RESULT['description'] + ' Distinguish the event, its transmission and what the current '
+    'description': DECISION_RESULT['description'] + ' Give explicit conditions:[] when no new timed test is justified. '
+                   'Keep observable invalidations and consequences in findings.risks. '
+                   'Distinguish the event, its transmission and what the current '
                    'asset price implies. Compare the primary path with its strongest economic alternative over the investment horizon. '
-                   'On a continuing valuation keep unchanged conditions with their original id and review_at. '
+                   'On a continuing valuation keep only still useful pending conditions with their original id and clocks. '
                    'Use thesis_reviews for another observation. For an additional independent test supply '
                    'conditions[].distinct_test={against:prior condition id,kind:THRESHOLD|DIRECTION|PREMISE|FORECAST,difference}. '
                    'A separate FORECAST window requires its own observation_end. On revisions also cite predecessor with reason. '

@@ -402,7 +402,8 @@ def public_context(db, run):
                 'sources': ['https://www.cmegroup.com/daily_bulletin/current/Section10_Interest_Rate_Futures_Continued.pdf',
                             'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/10.json',
                             'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm']}
-        targets.extend({'subject': current['payload']['subject'], **condition} for condition in review['conditions'])
+        targets.extend({'subject': current['payload']['subject'], **condition}
+                       for condition in review['conditions'] if _pending_check(condition))
     # Resolve existing editions inside the original public binding before any
     # search. Financial calendars and an issuer book have separate cutoffs.
     originals = _source_index(db, current, snapshot, flow_tables=flow_tables) if current and not binding else {}
@@ -1136,17 +1137,28 @@ def personal_context(db, run, release):
     pending = trading_portfolio.public_review_inputs(db, records, run['known_at'])
     for subject, changes in pending.items():
         review[subject]['public_changes'] = changes
-    visible = {s: (reference(r) if r and (review[s].get('holdings_hedge_reassessment_required') or
-                   review[s].get('account_scope_changed') or decisions.assessment_gap(r['payload']) or
-                   r['payload']['policy']['basis'] != scope[s]['basis']) else r)
-               for s, r in records.items()}
+    visible = {}
+    hidden = False
+    as_of = millis(run['known_at'])
+    for subject, record in records.items():
+        state = review[subject]
+        if record and (state.get('holdings_hedge_reassessment_required') or state.get('account_scope_changed')
+                       or decisions.assessment_gap(record['payload'])
+                       or record['payload']['policy']['basis'] != scope[subject]['basis']
+                       or millis(record['payload']['result']['valid_until']) <= as_of):
+            # Keep the transaction identity for replacement and any open
+            # reviews. Never expose an obsolete recommendation as a choice.
+            visible[subject] = reference(record)
+            hidden = True
+        else:
+            visible[subject] = decisions.analysis_view(record, run['known_at'])
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
     if (active and (discipline.get('basis') != holding_view.get('basis') or
                     discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs, run['known_at'])) or
-            any(r and visible[s] != r for s, r in records.items()) or
+            hidden or
             active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r},
                                                  scenarios=trading_portfolio.scenario_effects(active['payload']))):
         usable_plan = None
@@ -1165,7 +1177,7 @@ def personal_context(db, run, release):
         for c in checks:
             if c['id'] in matched and not c.get('from_prior_version'):
                 monthly.append({'subject': subject, **c, 'public_review': matched[c['id']]})
-            else:
+            elif _pending_check(c):
                 targets.append({'subject': subject, **c})
     reviews = portfolio['payload'].get('cloud_reviews', []) if portfolio else []
     receipt = assistant_receipt(db, run) if account_ref else None
@@ -1182,7 +1194,8 @@ def personal_context(db, run, release):
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
                                  if account_ref else None),
-            'portfolio': usable_plan or (reference(portfolio) if portfolio else None),
+            'portfolio': (decisions.analysis_view(usable_plan, run['known_at']) if usable_plan else
+                          reference(portfolio) if portfolio else None),
             'cloud_reviews': reviews,
             **({'assistant_review_receipt': receipt} if receipt else {}),
             'scenario_review': trading_portfolio.scenario_review(db, active, market),
@@ -1297,7 +1310,8 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
         checks = []
         if gap == 'reassess_policy_reason' and record['payload']['policy']['basis'] == policy['basis']:
             checks = [{k: c[k] for k in ('id', 'criterion', 'review_of', 'market_condition', 'review_at', 'observation_end', 'close_at',
-                                          'target', 'origin', 'next_review_at', 'pending', 'due', 'review_ref') if k in c}
+                                          'target', 'origin', 'next_review_at', 'pending', 'due', 'review_ref',
+                                           'review_known_ms', 'prior_check') if k in c}
                       for c in decisions.decision_state(db, record, at=run['known_at'])['conditions']]
         return {'status': 'NEEDS_REVIEW', 'conditions': checks, gap: True}
     if record and not frozen_display and record['payload']['policy']['basis'] != policy['basis']:
@@ -2634,8 +2648,8 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                         effect = delivery.direction_change(prior, record)
                         automatic = (notification == {'reason': delivery.DEFAULT_DIRECTION_REASON}
                                      and trigger_ref is None and condition_review is None)
-                        if effect == 'SAME' or automatic and effect == 'FUNDING_BASIS_ONLY':
-                            if automatic and effect == 'SAME':
+                        if automatic and effect in ('SAME', 'FUNDING_BASIS_ONLY', 'SENSITIVITY_ONLY'):
+                            if effect == 'SAME':
                                 delivery.reconcile_direction_basis(db, target, previous, prior, record)
                             return 'ASSESSMENT_ONLY'
                     else:
@@ -3381,6 +3395,16 @@ def feedback(db, run, release, action, params):
             reduced = consolidate_allocation(document, records, changed_notices, coverage)
             if consolidate_observations(document, changed_notices, coverage) or reduced:
                 body = trading_report.render(document)
+        bound_directions = {}
+        if not support and purpose == 'UPDATE' and position_line:
+            manual = params.get('decision_coverage') or {}
+            if not isinstance(manual, dict):
+                raise ValueError('key decision_coverage by obligation id')
+            bound_directions = delivery.repriced_coverage(
+                db, run['ref'], (open_notices[k] for k in sorted(obligations) if k not in manual),
+                refs, document, body, position_line)
+            if bound_directions:
+                params['decision_coverage'] = {**manual, **bound_directions}
         if purpose == 'UPDATE':
             for notice in changed_notices:
                 if notice['change']['impact'] == 'PLAN_READY':
@@ -3397,6 +3421,7 @@ def feedback(db, run, release, action, params):
             return {'body': body, 'assessed_at': document['assessed_at'],
                     'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],
                     **({'position_line': position_line} if position_line else {}),
+                    **({'covered_position_obligations': sorted(bound_directions)} if bound_directions else {}),
                     **trading_public_report.shared_sentence_context(trading_report.displayed_modules(document))}
         if purpose in ('DAILY', 'UPDATE'):
             context = delivery.context(db, destination=target, at=run['known_at'])
@@ -3476,6 +3501,12 @@ def risk_support(db, run, event_ref, valid_until, assessed_at=None):
             <= millis(run['known_at']) < millis(valid_until)):
         raise Conflict('limited risk feedback requires an actual public event within its reviewed relevance window')
     return {'event_ref': event_ref, 'valid_until': valid_until}
+
+
+def _pending_check(condition):
+    # A final review is still evidence. Only open obligations, including
+    # separately linked predecessors, belong in the work queue.
+    return condition['pending'] or (condition.get('prior_check') or {}).get('pending', False)
 
 
 def _due_checks(state):

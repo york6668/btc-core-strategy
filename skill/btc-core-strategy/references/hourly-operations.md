@@ -72,11 +72,17 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 若出现 `review.fund_period_to_reassess`，从原表向前核到同一组基金方向不同的前一交易日，重估原实收与当前已报数。观察窗、已证下限和确切起点分别表述。个人摘要与报告沿用已核口径。确切连续天数的证据绑定见[交易决策主线](decision-design.md)。若实收把样本日数误当完整持续天数，按原有更正流程说明正确范围及是否影响决定，不把同日更新再计一天。
 
+### 市场字段
+
+findings.risks 说明可观察的失效条件及后果，必须给出。仅在确有新的定时观察或仍需承接的有效事项时给 conditions 的对应项。没有该类问题就给空数组。valuation 的 basis 中引用的观察按 reference.quote 原词原数填写。多项校验失败时按字段一次核全，重新判断之后整笔提交。禁止用粘贴观察记录充当情景含义。
+
 有当期周期论点时，primary 及每条 alternative 均用 {source,quote,implication} 绑定当期论点的 claim、driver 或 alternative 原句（source 如 thesis/<键>/driver），或直接引用本轮公开证据对象及其原句；implication 说明该路径对现价的经济含义。冻结前针对覆盖的整组各成分独立给同期限 holding_estimate。用最近可核的盈利、分配、估值倍数、净值或每股含金量，写清基础与不利假设并估算，区分情景预测与已发生事实。休市可继续估值。fund_histories 提供美元 ETF 的收盘、已公告分配和不重叠的历史 90 天总回报及原件引用。用它们核对现金分配假设和下行幅度，再用当期盈利、估值或黄金依据解释基础与逆境路径。历史收益不能直接充当预期收益。确实无法估算时在 holding_value_gap 指明缺少的当期输入与可回查来源。需判断能否按卖一成交时调用 `trading.book_quote`，证券用 {symbol,currency:"USD"}，现货及股票代币用原币交易对 {symbol}。把返回的 source 同时纳入公开 evidence 和对应估值 evidence。休市或无盘口时保留有时点的估值及重新取得报价的条件。用 `trading.market` 提交当期公开判断、expected_version 和冻结证据。result 提交 conclusion、primary、alternatives、findings、valid_until、conditions 和适用的估值。findings 是独立研判作者的正式结论，按下述结构采纳。市场、情景、机会、交叉验证和失效条件的报告原句从这里形成。主情景和最强竞争情景在同一投资问题下比较各市场。每条路径说明共同驱动传到哪些资产、哪些资产另有盈利、供需或货币重估依据、当前价格已反映多少，以及什么证据会反转排序。implication 写该条路径的主导机制。另以 result.cross_market 登记同一判断如何传到各类资产，每项给 {markets,primary,alternatives,participation}。markets 按实际驱动归并本轮 BTC、SPX、NDX，可加入本轮直接相关的 valuation/<名称>。primary 和与公开路径顺序对应的 alternatives 各写一句该组的定价含义，participation 写按现价参与或保留资金各放弃什么。共同依据可合写，只有一个市场有新事实时沿用其他资产仍成立的经济依据；证据有限时明确影响范围。组合研究可逐组回查。报告采用作者在 implication 和 opportunities 中对跨市场共同驱动、重要分歧和现价补偿的综合取舍。日内价位用于检验所依赖的路径；改变中期判断时指明哪项驱动或可兑现价值随之改变。已建立的路径从 trading.public.theses 选择确切经济前提。primary 或每条 alternative 可传 {source:"thesis/<键>/<字段>",quote,implication}，quote 摘取主导驱动或竞争解释，implication 裁决当前买价在该路径下还有多少补偿、与对手相比为何更可信。新机制可随本轮更新论点，或用有公开依据的独立文字说明。价位阶梯、下次取数和截止时间写入已有 conditions。assessments 保存其他需独立引用的判断。每个现货标的只写一份 `valuations[名称] = {assessment,basis,reference}`。assessment 直接裁决按现价积累是否有足够价值。basis 写明现价相对哪项经济量或同类定价、当前隐含的预期及不利情景。以 `reference:{source,quote}` 绑定实际用到的可核验观察，source 取本轮冻结的证据，quote 取该来源和 basis 都有的原始数值或短语。主来源自动计入估值，另有直接相关依据才附 evidence。
 
 `findings.markets` 以 BTC、SPX、NDX 为键，各填 `{conclusion,reason}`，结论先说与上次相比哪个期限的判断改变及现价已计入什么，理由给决定性新证据与最强反证。一个观察只在承担该解释的位置展开，逐窗成交和同源链接保留在原研究。相同格式的 `findings.crosscheck` 裁决相冲突的独立证据，reason 写为何某一解释更有分量、这怎样影响判断。 `findings.opportunities={conclusion,tradeoff}` 在上述路径下比较有竞争力的资产与保留资金：说明哪项机会有独立回报依据、同时参与会集中承担哪种风险，以及等待会放弃什么。依据不足以认定相关性时保留各自的判断。 `findings.risks` 为一个或多个 `{source,condition,consequence}`，source 用 primary、alternative/<序号>、conclusion、value、assessment/<核心市场> 或 valuation/<名称>，condition 只写足以改变该判断的可观察事实，consequence 写原判断会怎样改变。按本轮定价和投资动作，给确实需要读者知道的改判条件加 report:true。同一修复路径经过数个观察价位时，选最能推翻当前判断的事实。独立且同等重要的反证可同时选入。其余风险论证留在 findings.risks；后续核验所用的事实条件继续登记在 conditions，逐轮跟踪。在 trading.public.review 收到 risk_selection_to_adopt 时，按本轮证据补齐原判断的取舍，再冻结或沿用；历史实收保留其当时的原文。风险、持仓和保护仓的理由各只解释本项取舍，同一段市场观察用一次。主情景和各条竞争情景的 implication 要独立说明期限、驱动及其定价含义，报告直接采用。用同一资料作内部复核时，把完整序列放在 assessments、估值测算、冻结证据或 conditions。服务由 findings 派生 value、crosscheck 和 invalidation 供既有消费者读取。
 
 公开阶段在 assessments 的 BTCUSDT-PERP 项保留可核的永续现价、报价单位和时点，并在合约或 BTC 的市场研判中写下本周期的新观察及期限。把已发生的价格响应和假设的目标价分开，缺哪项就说明缺口。冻结后，个人决策才使用这些材料。
+
+### 产品估值
 
 在估值阶段先形成持有期判断，然后才测算不同投入金额。为适用的 valuations[名称] 提交 holding_case {state,horizon,observation:{source,quote},transmission,countercase}。observation 摘直接公开来源已发生的事实。transmission 说明它在这个期限如何影响供需、盈利、融资或风险分布。countercase 用相反证据检验最强竞争解释，说明两者谁占优及原因。assessment 写当期综合结论，把现价已反映的部分算进去。一般波动或风险已获价格补偿用 INTACT。只有可观察的变化足以持续且价格补偿不足才用 IMPAIRED。已观察到重大风险但影响仍难判断用 OPEN_RISK。缺可靠依据用 UNESTABLISHED，observation 可为 null。用多个时间窗追踪同一价格变化时，按同一事实解释。盘中信号若能揭示融资中断等持续事件，直接引用该事件及传导。假设未来价位和据此计算的盈亏留给情景检验。既有材料无法判定普通波动已演变成持有期损害时，恢复从基准评估。
 
@@ -95,6 +101,8 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 冻结前按[上涨、回撤与修复](decision-design.md#上涨回撤与修复)和[货币与资产价格](../../../project-methods/价值因子.md#货币与资产价格)研判。上涨就核现价隐含要求，回撤用旧值、新值和含费报价分开核溢价消退、资金成本与经营或需求受损，按实际续作、被迫出售和缩贷证据定外溢范围。修复先撤销已失效的假设。把主因、反例、影响范围、剩余补偿与关键改判条件写入原 findings、情景和产品估值。
 
 冻结前处理 review.valuation_theses_to_check，沿用上轮原文也要补齐尚未判断的关联。逐项读本轮论点的实际传导。现货承接若影响 BTC 的需求折让，成长股回款若影响 QQQ 的估值，盈利广度若支撑 VOO 的盈利路径，各在对应 result.valuations[名称].thesis_keys 列出本轮论点键，含仍适用的旧键。直接列键，不带 thesis/ 前缀或版本。一个共同驱动只登记一次，各受影响产品引用同一键。没有依赖的产品省去该字段。某论点确实不影响任何产品的价值或风险时，以 result.unlinked_theses[键] 说明经济原因。改为有关时去掉该说明。不能以本轮价格、方向或原判断未变化代替关联判断。改变经济解释时复核原论点并更新版本，单纯价格变化只重算补偿。不得用资产名猜测依赖或把旧版倒填成已引用。
+
+### 周期核对
 
 在 `result.theses` 按市场与具体投资问题使用连续的键。能判断主导机制时，以 ESTABLISHED 登记 `claim,driver,expected_response,alternative,priced_in,invalidation,reason`，写明核心判断、驱动、预期、竞争解释、已计价程度、失效依据和取舍。主导机制仍不明时，用 UNRESOLVED 写明当前能确认的判断、原因和仍可辨识的要素。仅报价、现价补偿或其他资产变化时沿用原论点。已有论点收到新事实时，在同次 `trading.market` 的 `thesis_reviews[键]` 引用检查前的确切 `target`，给出 `outcome,observed_response,reason`。仍有意义的新增反证交 `counterevidence:[{id,finding,evidence}]`，已解释的旧项交 `resolved:{旧id:消解理由}`。新主导解释接替或旧解释失效而主线未明，复核旧论点并写入当前论证。这一轮本身冻结的交易所数据可直接定位原行。沿用 market_evidence 的 BLOB 引用并追加 `sample:{dataset,time}`，其中 time 是该行在数据集中的原始时点。引用相同观察时沿用原来源和事件身份。跨版本查询用 `trading.public {thesis_history:{key,version,stream,as_of,after,limit}}`。按需给出版本和知识时间，选择 THESES、REVIEWS 或 RECAPS，用返回的 next 续读。若同一市场问题在本轮开启后已有更新，先在公开阶段按实际可知时点读回最新 market 与 latest_review，重新裁决后以 prior_review 绑定所读复核。
 
@@ -224,7 +232,11 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 ## 保护
 
+先核 `p.work.hedge.account`、本轮合约可成交价和现货实际覆盖。unit_assessment.protection 要有 alternative、bear、reduce_spot、hedge、scale、release。alternative 取当前可行集合中与首选不同的最强竞争方案，实核空仓时在 KEEP 和 INCREASE 中比较。recent_low 和场景角色使用本轮同一合约事实。分别核下探、反弹及再试低位，不能确认的项目明示具体 gap，不能借此省略可比较的分支。派发前盘口超过边界先停止，按实际触发原因、可用盘口和时点复评，重取个人工作键并核对应送达义务。只有替代的有效冻结稿才可申请开始投递。
+
 对冲作者独立读取 `trading.personal {"hedge_only":true}`。进入原生响应的 result 后，独立读取直接取 policy、market、review、current 和 market_inputs。普通 `trading.personal` 才从 hedge_advice 取前四项。policy 有效时，在 policy.account_view 下读 holdings（主账户底层合并持仓）、position_observation（当次合约实核）和 futures_refresh。只有 last_verified_position 时按历史处理。以 holdings 的同一底层资产合计和冻结行情判断保护价值。原生 BTC 与 BTC 理财合并后直接衡量，按 BTC 只列一次。产品行缺报价时仍评估每 BTC 的保护；其他底层资产使用同轮相关性或下跌敏感度证据。月度计划、预算、拟买金额和独立追加不进入对冲输入。主账户合约数量未知时按每 BTC 给条件方向。policy.position_confirmation 只绑定当前有据状态。主账户历史核对时间单列。已确认全平时，保护价值仍按现货和行情评估，原单的回补字段省略。
+
+在个人摘要选 `linked_conditions` 明列的 valuation/键和原条件 ID 才能关联公开验证。完整时点取 `p.work.market_inputs[键].conditions[ID]`，在 market_refs 引用同一估值。原条件已结案或没有对应估值时，若新保护判断本身有独立触发依据，用其本身的 reassess_when，不填 market_condition。原公开条件的观察终点和关闭点不能延长。
 
 保护空单在 `result.conditions` 给 `id`、`review_of` 和 `review_at,observation_end,close_at`。引用原公开条件时另给 `market_condition`。省略 `criterion`，服务从该公开条件或本次 `unit_assessment.reassess_when` 生成保护复评条件。额外补仓的条件仍按该组单独填写。
 
@@ -341,9 +353,9 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 已核实的风险暂缺完整公开作者稿、正式市场或可用组合时，`trading.report` 返回 `AWAITING_REPORT_BASIS` 和原义务身份，并保留风险原文、事件与有效期。预览仅返回缺项。原任务沿 `pending_public_risks` 读回，依据补齐后用原事件、原短讯、原有效期、本次成稿时间与新的写操作身份再次提交。原有效期已过时，先复核其实际影响，在当前有效报告的 `obligation_ids` 纳入原义务，并在 `decision_coverage[原义务ID].excerpt` 给出本稿交代原风险结果的原句。公开阶段只读取并提交公开内容。
 
-同一对象的新决定要履行较早决定的待反馈义务时，在 `decision_coverage[原义务ID].excerpt` 放入本稿说明怎样承接或纠正旧决定的原句。已确认结束的个人配置另附 `policy`，取该对象反馈查询的 `recorded_scope_end.policy`。保护空单重评后采用新版本时，从同一次 `trading.preview_report` 直接取 `position_line` 作为原空单义务的完整 excerpt。即使正文把开头摘到导语，也保留原整段。计价重新变化后重做预览并更换引用。当时的执行依据仍绑定在原成员版本。其他对象的义务各依自身决定处理。更换未送达稿时用 `supersedes {report_id,reason}`，承接该稿仍待履行的义务。已确认送达的正文如有实质错误（例如风险栏给出个人回补批次），在原定时轮核实受影响的段落，按更正反馈。普通更新可以已经改正本期正文；此前实收仍缺更正说明时，更正绑定此前确有错句的报告，最近实收继续作为编辑底稿。trading.feedback（含 writing_inputs）返回 allocation_correction_due 时，先核列出的原实收、受影响配置和本轮决定，再用 trading.assess_feedback 登记。若返回 correction_of，以该实收身份沿原入口更正。提交 `purpose=CORRECTION`，将 reason 写成给读者的更正说明，指出上次哪里错、本次采用哪项安排。这段话随新正文显示在首屏。`event_ref` 指向实际出错的报告 ID，`base_report_id` 指向最新实收底稿，用 `supersedes` 说明更正哪份报告及原因。已核收的义务保留原回执。若更正草稿在发送前需要重组，`supersedes` 改指该草稿，`event_ref` 仍指实收原稿。目标不可用时保留待反馈事项，照常形成和保存独立结论。
+同一对象的新决定要履行较早决定的待反馈义务时，在 `decision_coverage[原义务ID].excerpt` 放入本稿说明怎样承接或纠正旧决定的原句。已确认结束的个人配置另附 `policy`，取该对象反馈查询的 `recorded_scope_end.policy`。同轮保护复价时，若显式选中的是自动方向义务，前后同一市场、账户快照、政策与方向且各路径未实质翻转，完整 UPDATE 预览会按实际展示的整段 `position_line` 返回 `covered_position_obligations`。核对这些 ID 已覆盖，其余仍须逐条说明。预览和冻结都不核销义务。需手工说明保护接续时，从同一次 `trading.preview_report` 直接取 `position_line` 作为原空单义务的完整 excerpt。即使正文把开头摘到导语，也保留原整段。计价重新变化后重做预览并更换引用。当时的执行依据仍绑定在原成员版本。其他对象的义务各依自身决定处理。更换未送达稿时用 `supersedes {report_id,reason}`，承接该稿仍待履行的义务。已确认送达的正文如有实质错误（例如风险栏给出个人回补批次），在原定时轮核实受影响的段落，按更正反馈。普通更新可以已经改正本期正文；此前实收仍缺更正说明时，更正绑定此前确有错句的报告，最近实收继续作为编辑底稿。trading.feedback（含 writing_inputs）返回 allocation_correction_due 时，先核列出的原实收、受影响配置和本轮决定，再用 trading.assess_feedback 登记。若返回 correction_of，以该实收身份沿原入口更正。提交 `purpose=CORRECTION`，将 reason 写成给读者的更正说明，指出上次哪里错、本次采用哪项安排。这段话随新正文显示在首屏。`event_ref` 指向实际出错的报告 ID，`base_report_id` 指向最新实收底稿，用 `supersedes` 说明更正哪份报告及原因。已核收的义务保留原回执。若更正草稿在发送前需要重组，`supersedes` 改指该草稿，`event_ref` 仍指实收原稿。目标不可用时保留待反馈事项，照常形成和保存独立结论。
 
-主账户已直接核空时，盘中变化和发前复价只用新开保护的损益判断是否翻转。有仓时兼顾续持相对现在回补的损益与增加保护的代价。仓位未核或只有上次观测时保留两种情景。已采纳的改判价、复测位、回补区间和截止始终单独检查。
+主账户已直接核空时，盘中变化和发前复价只用新开保护的损益判断是否翻转。有仓时兼顾续持相对现在回补的损益与增加保护的代价。仓位未核或只有上次观测时保留两种情景。已采纳的改判价、复测位、回补区间和截止始终单独检查。派发前及核收后，续跌与反弹差额合计变号仍须复价重判。若仅合计变号，或复测单项波动，不自动设方向通知。对照最近实收复评，实质变化仍要用 notification 明示风险、限制或行动的改变。旧义务不受此规则豁免。
 
 公开成稿用 `trading.feedback {public_writing_inputs:true}`，直接在 result 读 market、market_review、previous_public 和 previous_display。前两项用于核对本轮结论和沿用范围，后两项分别是可继续编辑的完整底稿和上次在这个目的地的实收内容。研究端在 trading.public 续查原条件与后置证据。组合成稿用 `trading.feedback {writing_inputs:true}`，对照 result.writing_inputs.allocation 的 scenarios 和 interactions，说明影响本次取舍的联合效果。各成员的方向和金额引用正式决定。逐组给政策日、币种和采用的金额，只有影响选择的留存或风险进入正文，整组补仓直接给出当前结论，现货与保护仓各按用途决策。对照实收稿写明新的证据如何改变原判断，或为何仍支持当前选择。
 
@@ -355,7 +367,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 公开风险先行投递时，在同一获准工具编排内解析回执、把原请求字节直接交给已核目的地，回读正文在该编排内核对并登记。公开研判上下文只接收投递身份、状态和核对结果，不打印 request_body、个人段落或完整回读。按[正式服务的原生投递回执接口](../../../service/README.md#原生投递回执)登记工具受理、绑定实际原请求并核对其完成正文。投递回执和源稿保留原身份。效果无法确认时沿原尝试保留 UNKNOWN。明确拒绝时只停止对应发送，沿原证据保留义务。失败及未知范围、回读和更正按[当前交付方法](market-reporting.md#当前交付)处理。
 
-核收时 `assistant.tool_calls` 给同一原生回合的实际调用列表，已核无调用给 `[]`。类型错误只修回读材料，核实原请求和完成回合再按原身份 CONFIRM。不能凭计数认定无调用，也不能因此换稿重发。
+核收的 `review` 必须带 `reviewer_role="MAIN"`、实际 `agent_id`、`source_hash` 取冻结的 body_hash、`display_hash` 按实际展示全文 UTF-8 算 SHA-256。`bindings=[]`、`checks={}`，`unresolved_issues` 是如实列出的未决问题。URL 被平台改写时也不能把两份哈希相互套用。核收时 `assistant.tool_calls` 给同一原生回合的实际调用列表，已核无调用给 `[]`。类型错误只修回读材料，核实原请求和完成回合再按原身份 CONFIRM。不能凭计数认定无调用，也不能因此换稿重发。
 
 原生回合标记完成但正文尚未出现、只有开头、仍在增长或回读截断时，及时按原尝试和真实回读时间登记 UNKNOWN，record_refs 列入实际核到的原请求或回复身份。保留原请求并有界回读，期间不重发、不代停生成。已取得全文或有明确终止证据后，按[原生投递回执](../../../service/README.md#原生投递回执)处理。核到全文时保护已过期，单列原期限与当前复评，不把旧方向当成当前建议。
 

@@ -145,10 +145,10 @@ def market(db, run, params):
     if body.keys() & {'scenario_sources', 'crosscheck', 'invalidation', 'value'}:
         raise ValueError('submit scenarios and findings. Derived prose is supplied by the decision service')
     prior = old.get('valuations', {})
-    expired = bool(changes['expired_inputs'])
-    expanded = {}
-    for name, item in values.items():
-        expanded[name] = _valuation(db, run, snapshot, context, name, item, None if expired else prior.get(name))
+    reprice = bool(changes['expired_inputs'] or (context.get('review') or {}).get('method_reassessment'))
+    expanded = dec.check_fields({name: lambda k=name, value=item: _valuation(
+        db, run, snapshot, context, k, value, None if reprice else prior.get(k))
+        for name, item in values.items()})
     body['valuations'] = expanded
     if set(body.get('assessments', {})).intersection(expanded):
         raise ValueError('put the price judgement only in valuations for ' +
@@ -203,7 +203,10 @@ def personal(context, snapshot):
     values = context['market_inputs']
     selected = {k: v for k, v in values.items() if not k.startswith(('valuation/', 'assessment/')) or
                 k in ('assessment/BTC', 'assessment/SPX', 'assessment/NDX', 'assessment/BTCUSDT-PERP')}
-    selected.update({k: _series(v) for k, v in values.items() if k.startswith('valuation/')})
+    # Public condition ids alone cannot authorize a personal linkage. Expose
+    # the exact valuation key, live clocks and review state used by adoption.
+    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs')}
+                     for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
     holding = {**select(holdings, 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios'),
                'holdings': {asset: omit(row, 'acquisition_cost') for asset, row in holdings.get('holdings', {}).items()}}

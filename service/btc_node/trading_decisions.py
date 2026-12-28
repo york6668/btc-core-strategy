@@ -165,10 +165,14 @@ def _horizon(result, run, *, personal=False, allow_empty=False):
 
 def analysis_view(record, at):
     """A scoped read model. Binding and source digest always identify the original, unchanged record."""
-    if not record or not isinstance(record.get('payload', {}).get('result'), dict):
+    if not record or not isinstance(record.get('payload'), dict):
         return record
     from .retention import live_links
     payload = live_links(record, millis(at))['payload']
+    # A portfolio stores its market summary directly, without a result
+    # wrapper. Its old comparison and review links expire all the same.
+    if not isinstance(payload.get('result'), dict):
+        return {**record, 'payload': payload} if record.get('kind') == 'PLAN' else record
     result = dict(payload['result'])
     ids = {c['id'] for c in result.get('conditions', ())}
     def active(value):
@@ -946,21 +950,32 @@ def public_findings(result, assessments, scenarios, conditions):
     def compact(text):
         return ''.join(text.split())
 
-    routes = set()
-    for condition in conditions:
+    routes = {}
+    for index, condition in enumerate(conditions):
         lines = sentences(condition['criterion'])
-        routes.update(compact(a + b) for a, b in zip(lines, lines[1:]))
-    notes = list(assessments.values())
-    notes.extend(v['price_implication'] for v in result.get('valuations', {}).values()
-                 if isinstance(v, dict) and isinstance(v.get('price_implication'), str))
-    observations = {compact(text) for text in notes if len(sentences(text)) > 1}
-    passages = [finding_text(item) for item in (*markets.values(), crosscheck)]
-    passages.append(investment_text({**result, 'findings': {'opportunities': opportunity}}, 'participation'))
-    passages.extend(risk['condition'] + ' ' + risk['consequence'] for risk in reader_risks(risks))
-    for text in [*passages, *scenarios]:
+        for a, b in zip(lines, lines[1:]):
+            routes[compact(a + b)] = f'conditions[{index}].criterion'
+    notes = {'assessments.' + k: v for k, v in assessments.items()}
+    notes.update({'valuations.' + k + '.price_implication': v['price_implication']
+                  for k, v in result.get('valuations', {}).items()
+                  if isinstance(v, dict) and isinstance(v.get('price_implication'), str)})
+    observations = {compact(value): key for key, value in notes.items() if len(sentences(value)) > 1}
+    passages = {'findings.markets.' + k: finding_text(item) for k, item in markets.items()}
+    passages['findings.crosscheck'] = finding_text(crosscheck)
+    passages['findings.opportunities'] = investment_text({**result, 'findings': {'opportunities': opportunity}}, 'participation')
+    selected = reader_risks(risks)
+    passages.update({f'findings.risks[{i}]': risk['condition'] + ' ' + risk['consequence']
+                     for i, risk in enumerate(risks) if risk in selected})
+    passages.update({('primary' if not i else f'alternatives[{i-1}]'): item for i, item in enumerate(scenarios)})
+    copies = []
+    for field, text in passages.items():
         body = compact(text)
-        if any(route in body for route in routes) or any(raw != body and raw in body for raw in observations):
-            raise ValueError('summarize what changes the investment judgement; leave the copied monitoring sequence or observation block in the research inputs')
+        sources = {key for raw, key in routes.items() if raw in body}
+        sources.update(key for raw, key in observations.items() if raw != body and raw in body)
+        if sources:
+            copies.append(field + ' repeats ' + ', '.join(sorted(sources)))
+    if copies:
+        raise ValueError('summarize the investment effect, keeping monitoring steps in research: ' + ' / '.join(copies))
     findings = {'markets': markets, 'opportunities': opportunity, 'crosscheck': crosscheck, 'risks': risks}
     affected = monitoring_details({**result, 'findings': findings, 'assessments': assessments, 'conditions': conditions}, scenarios)
     if affected:
@@ -1000,14 +1015,25 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         raise ValueError('scoped public assessments must use named investment questions')
     assessments = {_text(key, 'actual market subject'): _text(value, 'scoped market assessment')
                    for key, value in assessments.items()}
-    horizon = _horizon(result, run)
+    # Invalidation is compulsory in findings. A separately scheduled
+    # observation is justified only when there is a useful future test.
+    # An explicit [] must not manufacture a new hourly obligation.
+    horizon = _horizon(result, run, allow_empty=True)
     valuations = result.get('valuations', {})
     if not isinstance(valuations, dict) or valuations.keys() & assessments.keys():
         raise ValueError('write each product valuation once, separately from other market assessments')
     paths = {'primary': primary, 'alternatives': alternatives, 'scenario_sources': scenario_sources,
              'cross_market': _cross_market(result, len(alternatives))}
     arguments = [investment_text(paths, 'primary'), *(investment_text(paths, f'alternative/{i}') for i in range(len(alternatives)))]
-    findings = public_findings(result, assessments, arguments, horizon['conditions'])
+    # These independent checks have no writes. Report field paths together
+    # so one corrected submission can address the entire rejected packet.
+    valuation_evidence = [*evidence, *({'type': 'ENTITY', **ref} for ref in (theses or {}).values())]
+    condition_ids = {condition['id'] for condition in horizon['conditions']}
+    verified = check_fields({
+        'findings': lambda: public_findings(result, assessments, arguments, horizon['conditions']),
+        'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses, run['known_at'])
+    })
+    findings = verified['findings']
     judgement = {'conclusion': _text(result.get('conclusion'), 'market conclusion'),
                  'primary': primary, 'alternatives': alternatives, 'findings': findings, 'cross_market': paths['cross_market'],
                  'value': investment_text({**paths, 'findings': findings}, 'participation'),
@@ -1026,10 +1052,9 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         judgement['rate_expectation'] = _rate_expectation(result['rate_expectation'], evidence, run['known_at'])
     if theses:
         judgement['theses'] = theses
-        evidence = [*evidence, *({'type': 'ENTITY', **ref} for ref in theses.values())]
+        evidence = valuation_evidence
     if valuations:
-        condition_ids = {condition['id'] for condition in judgement['conditions']}
-        judgement['valuations'] = _market_valuations(database, valuations, condition_ids, evidence, theses, run['known_at'])
+        judgement['valuations'] = verified['valuations']
         from . import trading_theses
         unrelated = result.get('unlinked_theses', {})
         if not isinstance(unrelated, dict) or unrelated.keys() - set(unscoped_theses(judgement)):
@@ -1634,9 +1659,26 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
     return timing if with_time else None
 
 
+def check_fields(checks):
+    """Collect independent validation failures only. Never catch transport or database faults."""
+    results, issues = {}, []
+    conflict = False
+    for field, check in checks.items():
+        try:
+            results[field] = check()
+        except ValueError as error:
+            if type(error) not in (ValueError, Conflict):
+                raise
+            conflict |= isinstance(error, Conflict)
+            issues.append(field + ': ' + str(error))
+    if issues:
+        raise (Conflict if conflict else ValueError)(' / '.join(issues))
+    return results
+
+
 def _market_valuations(database, valuations, condition_ids, evidence, theses, at):
     """Resolve denominators in this judgement only, independent of the order supplied by the analyst."""
-    checked, relative = {}, {}
+    direct, relative = {}, {}
     for name, terms in valuations.items():
         key = _text(name, 'valuation subject')
         estimate = terms.get('holding_estimate') if isinstance(terms, dict) else None
@@ -1644,11 +1686,15 @@ def _market_valuations(database, valuations, condition_ids, evidence, theses, at
         if any(isinstance(value, dict) and 'relative_terms' in value for value in (estimate, bounds)):
             relative[key] = terms
         else:
-            checked[key] = _valuation(database, key, terms, condition_ids, evidence, theses, at=at)
-    anchors = checked.copy()
-    for key, terms in relative.items():
-        checked[key] = _valuation(database, key, terms, condition_ids, evidence, theses, anchors=anchors, at=at)
-    return checked
+            direct[key] = terms
+
+    def verify(group, anchors=None):
+        return check_fields({key: lambda k=key, value=terms: _valuation(
+            database, k, value, condition_ids, evidence, theses, anchors=anchors, at=at)
+            for key, terms in group.items()})
+
+    checked = verify(direct)
+    return {**checked, **verify(relative, checked)}
 
 
 def _relative_estimate(database, estimate, state, sources, anchors, at):
@@ -1838,7 +1884,7 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
         quote = _text(reference['quote'], 'the observed value used in the price comparison')
         _quoted_observation(database, source, quote, valuation=True)
         if quote not in basis:
-            raise ValueError('use the observed number or source phrase in the valuation basis')
+            raise ValueError('basis must contain the exact reference.quote for this observation')
         reference = {'source': source, 'quote': quote}
         if source not in sources:
             sources.append(source)
@@ -2155,6 +2201,20 @@ def _monthly_reminder(payload, condition):
             terms.get('holding_case', {}).get('state'), origin['object_id'], origin['version'], origin['digest'])
 
 
+def _linked_window(value, observed):
+    """A reference to one public test cannot extend or recreate it as a personal test."""
+    if not observed.get('pending'):
+        raise ValueError('this market_condition is settled. Use a new personal trigger only for a new decision question')
+    item = dict(value)
+    for field in ('observation_end', 'close_at'):
+        limit = observed[field]
+        if millis(item.setdefault(field, limit)) > millis(limit):
+            raise ValueError('the linked market_condition cannot extend ' + field)
+    if observed.get('next_review_at'):
+        item.setdefault('review_at', observed['next_review_at'])
+    return item
+
+
 def monthly_review_conditions(result, policy, risks, target, at):
     """A monthly review can reconsider only this dated contribution, from its date or its frozen holding risks."""
     values = result.get('conditions')
@@ -2193,6 +2253,7 @@ def monthly_review_conditions(result, policy, risks, target, at):
                 observed = public.get('conditions', {}).get(market_id)
                 if not observed:
                     raise ValueError('market_condition must belong to the selected public holding risk')
+                value = _linked_window(value, observed)
                 trigger = observed['criterion']
             criterion = f'{trigger} 据此复核 {target} 本组定投金额。'
         else:
@@ -2237,7 +2298,9 @@ def overlay_review_conditions(result, policy, selected, subject):
         else:
             check = observed.get('conditions', {}).get(cid) if isinstance(observed, dict) and isinstance(cid, str) else None
             if not check:
-                raise ValueError('the named public condition must belong to the cited underlying valuation')
+                raise ValueError('use a pending market_condition from market_inputs[review_of].conditions '
+                                 'with that valuation in market_refs, or omit it for an independent trigger')
+            value = _linked_window(value, check)
             trigger = check['criterion']
         target = '币安实际现货的净保护价值' if short else (
             '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向')

@@ -170,7 +170,7 @@ def _taker_reference(refresh, quote, scenarios):
     return result
 
 
-def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None):
+def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None, include_pair=True):
     """Use comparable signed-fee estimates when full costs were unknown on both sides."""
     def reference(unit, policy, book=None):
         if not (unit.get('protection') or {}).get('btc_sensitivity'):
@@ -190,7 +190,8 @@ def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None):
     for side in left.keys() & right.keys():
         a, b = left[side], right[side]
         shared = a.keys() & b.keys()
-        if roles <= shared and _sign(sum(Decimal(a[k]) for k in roles)) != _sign(sum(Decimal(b[k]) for k in roles)):
+        if (include_pair and roles <= shared
+                and _sign(sum(Decimal(a[k]) for k in roles)) != _sign(sum(Decimal(b[k]) for k in roles))):
             return True
         if any(_sign(a[k]) != _sign(b[k]) for k in shared & compared):
             return True
@@ -317,7 +318,7 @@ def _sign(x):
     return None if x is None else (1 if Decimal(x) > 0 else -1 if Decimal(x) < 0 else 0)
 
 
-def sensitivities(rows, *, dispatch=False, policy=None):
+def sensitivities(rows, *, dispatch=False, policy=None, include_pair=True):
     """A scale-free change test, never a probability or an instruction to trade."""
     result = []
     roles = {s.get('role'): s for s in rows}
@@ -332,7 +333,8 @@ def sensitivities(rows, *, dispatch=False, policy=None):
     for field in fields:
         pair = [roles.get(role, {}).get(field) for role in ('CONTINUATION', 'REBOUND')]
         result.append([_sign(n) for n in pair])
-        result.append(_sign(sum(map(Decimal, pair))) if None not in pair else None)
+        if include_pair:
+            result.append(_sign(sum(map(Decimal, pair))) if None not in pair else None)
         if dispatch:
             result.append(_sign(roles.get('RETEST', {}).get(field)))
     return result
@@ -482,7 +484,14 @@ def check_price(result, quote, at, *, policy=None):
         raise Conflict('the contract evaluation window or dispatch quote expired; reassess before dispatch')
     revised, changed = _reprice(result, quote, policy)
     if changed:
-        raise Conflict('the dispatch book crossed a decision boundary; refresh BTCUSDT-PERP, reassess and supersede the unsent report')
+        # Rejections don't create a delivery attempt. Give the original
+        # caller the public observation and the exact test that failed.
+        # Never include private quantities or position limits in this error.
+        reason = changed['reason']
+        boundary = (f" {changed['side']} limit {changed['limit']}" if 'side' in changed else '')
+        raise Conflict(f"dispatch stopped before sending: {reason}{boundary}, BTCUSDT-PERP "
+                       f"{quote['bidPrice']}/{quote['askPrice']} at {quote['observed_at']}. "
+                       "Read a new book, reassess and supersede the unsent report")
     checked = {'quote': quote, 'checked_at': at, 'constant_cost_sensitivity': revised}
     if 'btc_sensitivity' in unit['protection']:
         checked.update(btc_sensitivity((policy or {}).get('futures_refresh'), quote, revised,

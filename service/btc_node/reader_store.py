@@ -246,6 +246,7 @@ def sync(db, source):
     store_module = reader_module(db.settings, 'store')
     models = reader_module(db.settings, 'models')
     engine = reader_module(db.settings, 'sync_engine')
+    transport_error = reader_module(db.settings, 'bot_client').TelegramTransportError
 
     class NodeMessageStore(store_module.MessageStore):
         def __init__(self):
@@ -281,8 +282,8 @@ def sync(db, source):
     except Exception as error:
         try:
             with db.writer(timeout=15), db.transaction():
-                db.execute('UPDATE sync_state SET last_error_code=%s WHERE singleton_id=1',
-                           (type(error).__name__,))
+                code = error.code if isinstance(error, transport_error) else type(error).__name__
+                db.execute('UPDATE sync_state SET last_error_code=%s WHERE singleton_id=1', (code,))
         except Exception as status_error:
             error.add_note('reader failure status could not be persisted: ' + type(status_error).__name__)
         raise
@@ -304,6 +305,7 @@ def poll(settings, token):
             prices = project(db)
             observe_reader(db, prices)
         return {'backend': NATIVE, 'scanned_updates': result.scanned_updates, 'changed_messages': result.changed_messages,
-                'last_update_id': result.last_update_id, 'prices_processed': prices['processed']}
+                'last_update_id': result.last_update_id, 'prices_processed': prices['processed'],
+                'identity_read_retries': api.identity_read_retries}
     finally:
         db.close()

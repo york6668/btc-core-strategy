@@ -291,7 +291,7 @@ def native_entry(config):
     return {'run_id': scope['root_thread_id'], 'automation_id': scope['automation_id'],
             'next': 'enter --run-id ' + scope['root_thread_id'] + ' --briefing',
             'read': '一次解析完整 JSON（max_output_tokens 60000）。只存 pin 和 adapter，读取 guidance。'
-                    '按任务用 eval(adapter)({tools,load,store}).client(pin) 执行本轮，正文不入 store。'}
+                    '按任务用 eval(adapter)({tools,load,store}).client(pin) 和 h.guide 读取同版方法，正文不入 store。'}
 
 
 def briefing(result):
@@ -300,9 +300,10 @@ def briefing(result):
         return result
     release = Path(result['release'])
     refs = release / 'skill/btc-core-strategy/references'
+    # The complete task, project boundaries and Skill fit one default
+    # output. The client reads the phase manuals from this exact release.
     paths = [release / 'tasks/hourly.md', release / 'project-methods/AGENTS.md',
-             refs.parent / 'SKILL.md', refs / 'closed-loop.md',
-             refs / 'effective-decisions.md']
+             refs.parent / 'SKILL.md']
     return {**result, 'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
                                                      'project_dir', 'python', 'entry_action')},
             'guidance': {str(p.relative_to(release)): p.read_text(encoding='utf-8') for p in paths},

@@ -1297,6 +1297,10 @@ def allocation_shown(report, subject):
     if not line:
         return False
     body = _restore_links(report['receipt']['assistant']['body'])
+    return _visible_allocation(document, subject, line, body)
+
+
+def _visible_allocation(document, subject, line, body):
     if f'\n\n{line}\n\n' in f'\n\n{body}\n\n':
         return True
     # A matching sentence elsewhere (or a stored full copy) is insufficient.
@@ -1419,11 +1423,18 @@ def direction_change(previous, record):
     if (pending_effect(earlier) != pending_effect(current) or any(
             earlier[k] != current[k] for k in ('instrument', 'product', 'leg') if k in earlier and k in current)):
         return 'CHANGED'
-    if trading_hedge.taker_reversal(old, lp, successor=right):
+    # A pair of mutually exclusive paths has no known probability weights.
+    # Its sum is a repricing trigger, never by itself a second push.
+    def same_paths(include_pair):
+        return (trading_hedge.sensitivities(old.get('scenarios', []), policy=lp, include_pair=include_pair)
+                == trading_hedge.sensitivities(new.get('scenarios', []), policy=rp, include_pair=include_pair))
+
+    if trading_hedge.taker_reversal(old, lp, successor=right, include_pair=False):
         return 'CHANGED'
-    if (trading_hedge.sensitivities(old.get('scenarios', []), policy=lp)
-            == trading_hedge.sensitivities(new.get('scenarios', []), policy=rp)):
-        return 'SAME'
+    if same_paths(False):
+        if same_paths(True) and not trading_hedge.taker_reversal(old, lp, successor=right):
+            return 'SAME'
+        return 'SENSITIVITY_ONLY'
     if (earlier.get('pending_short') and current.get('pending_short')
             and trading_hedge.same_before_funding(left, right)):
         return 'FUNDING_BASIS_ONLY'
@@ -1474,17 +1485,68 @@ def position_update_basis(db, target, base, record, at):
 
 
 def _unassigned_direction(item):
+    return item.get('report_id') is None and _automatic_direction(item)
+
+
+def _automatic_direction(item):
     ref = item.get('decision') or {}
     return (item.get('kind') == 'UPDATE' and item.get('scope') == 'DIRECTION'
             and item.get('subject') == trading_policy.POSITION_SUBJECT
             and item.get('status') == 'OPEN' and item.get('reason') == DEFAULT_DIRECTION_REASON
-            and item.get('report_id') is None and item.get('due_at') is None
+            and item.get('due_at') is None
             and not any(k in item for k in ('change', 'legacy', 'public_risk', 'destination'))
             and ref.get('kind') == 'PLAN'
             and ref.get('object_id') == trading_decisions.PERSONAL_PREFIX + trading_policy.POSITION_SUBJECT
             and type(ref.get('version')) is int and ref['version'] > 0
             and bool(ref.get('digest')) and item.get('trigger_ref') == ref['digest']
             and item.get('obligation_id') == _obligation_id(item))
+
+
+def repriced_coverage(db, run_ref, notices, decisions, document, body, line):
+    """Link explicitly selected same-round price updates to the freshly composed line.
+
+    This derives the excerpt only. Selection, supersession, actual sending,
+    readback and discharge still use their original independent checks.
+    """
+    subject = trading_policy.POSITION_SUBJECT
+    explanation = document.get('position_explanation') or {}
+    current = explanation.get('decision')
+    market = document.get('public_market')
+    if (not line or not market or document.get('limited') is not False or document.get('purpose') != 'UPDATE'
+            or not current or current not in decisions or explanation.get('market') != market
+            or current.get('object_id') != trading_decisions.PERSONAL_PREFIX + subject
+            or current.get('kind') != 'PLAN'):
+        return {}
+    candidates = [item for item in notices if _automatic_direction(item)
+                  and item['decision']['version'] < current['version']]
+    if (not candidates or _report_position_line({'document': document}) != line
+            or not _visible_allocation(document, subject, line, body)):
+        return {}
+    objects = Entities(db)
+
+    def read(ref):
+        row = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if (row and trading_decisions.binding(row) == ref and row['source_ref'] == run_ref
+                and row['payload']['market'] == market):
+            return row
+        return None
+
+    record = read(current)
+    if not record or explained_position(record, explanation) != line:
+        return {}
+    plan = record['payload']
+    coverage = {}
+    for item in candidates:
+        old = read(item['decision'])
+        if not old or old['known_ms'] > millis(item['created_at']):
+            continue
+        prior = old['payload']
+        snapshot = (plan.get('account_basis') or {}).get('snapshot')
+        if (snapshot and (prior.get('account_basis') or {}).get('snapshot') == snapshot
+                and prior['policy'] == plan['policy'] and direction_change(old, record) in ('SAME', 'SENSITIVITY_ONLY')
+                and prior['result']['decision'] == plan['result']['decision']):
+            coverage[item['obligation_id']] = {'excerpt': line}
+    return coverage
 
 
 def reconcile_direction_basis(db, destination, previous, prior, record):
@@ -2086,12 +2148,16 @@ def _confirmed_display(db, value, receipt, *, body=None):
     _exact(review, 'reviewer_role agent_id source_hash display_hash bindings checks unresolved_issues', 'readback verification')
     _text(review['agent_id'], 'actual readback verifier')
     displayed = _text(assistant['body'], 'actual displayed body')
-    if (review['reviewer_role'] != 'MAIN' or not isinstance(review['source_hash'], str)
-            or not isinstance(review['display_hash'], str)
-            or review['source_hash'].removeprefix('sha256:') != value['body_hash']
-            or review['display_hash'].removeprefix('sha256:') != fingerprint(displayed.encode('utf-8'))
-            or review['bindings'] != [] or review['checks'] != {} or not isinstance(review['unresolved_issues'], list)):
-        raise Conflict('readback verification does not match the actual source and display')
+    invalid = [key for key, good in (
+        ('reviewer_role=MAIN', review['reviewer_role'] == 'MAIN'),
+        ('source_hash=frozen body_hash', isinstance(review['source_hash'], str)
+         and review['source_hash'].removeprefix('sha256:') == value['body_hash']),
+        ('display_hash=sha256(displayed UTF-8)', isinstance(review['display_hash'], str)
+         and review['display_hash'].removeprefix('sha256:') == fingerprint(displayed.encode('utf-8'))),
+        ('bindings=[]', review['bindings'] == []), ('checks={}', review['checks'] == {}),
+        ('unresolved_issues=list', isinstance(review['unresolved_issues'], list))) if not good]
+    if invalid:
+        raise Conflict('readback verification does not match the actual source and display: ' + ', '.join(invalid))
     match = _display_match(_body(db, value) if body is None else body, displayed)
     if assistant['tool_calls'] != [] or review['unresolved_issues'] or SECRET.search(displayed):
         return 'MISMATCH'
