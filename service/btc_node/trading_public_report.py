@@ -544,10 +544,16 @@ def freeze(db, run, target, market, draft, *, independent):
     if not isinstance(draft, dict) or draft.get('previous_copy_id') != (previous or {}).get('copy_id'):
         raise Conflict('read the current public copy and apply these edits to its exact previous_copy_id')
     copy = prepare(db, run, target, market, base, draft, independent=independent, previous=previous)
-    for path in copy['edited']:
+    # Unedited sentences from an earlier display still need support in the current market.
+    result = market['payload']['result']
+    for path in sorted(PATHS):
         section, key = path.split('.', 1)
-        trading_fund_flows.require_window(copy['sections'][section][key] or '',
-                                          market['payload']['result'].get('fund_flow_window'))
+        text = copy['sections'][section][key] or ''
+        try:
+            trading_fund_flows.check_amounts(text, result.get('fund_flow'))
+            trading_fund_flows.require_window(text, result.get('fund_flow_window'))
+        except Conflict as exc:
+            raise Conflict(f'{path}: {exc}') from exc
     db.metadata(_edition_key(target, copy['market'], copy['base_report_id']), copy, write=True)
     return copy['copy_id']
 

@@ -1775,6 +1775,8 @@ def _obligation_id(value):
         # Another market version or portfolio binding can adopt exactly the same unsent change.
         parts = [_channel(value['destination']), value['kind'], value['subject'], change['base_report_id'],
                  change['path'], change['impact'], change['before'], change['after']]
+        if value.get('recurrence_of'):
+            parts.extend(('RECURRENCE', value['decision']['version'], value['trigger_ref']))
         return OBLIGATION + identity(*parts)
     parts = [value['kind'], value['subject'], value['trigger_ref']]
     if 'scope' in value:
@@ -1836,6 +1838,43 @@ def _existing_obligation(db, value, legacy_destination):
     return objects.get('DELIVERY', OBLIGATION + identity(*legacy_identity))
 
 
+def _recurring_basket_change(db, prior, payload, identifier):
+    """A real A -> B after an unseen A -> B -> A needs its own new open revision."""
+    old = prior['payload']
+    proof = old.get('resolution') or {}
+    ref = payload.get('decision') or {}
+    restored = proof.get('restored_by') or {}
+    if (prior['active'] or prior['object_id'] != identifier or old.get('status') != 'SUPERSEDED'
+            or proof.get('kind') != 'REVERTED_BEFORE_DISPATCH' or payload.get('kind') != 'UPDATE'
+            or not payload.get('change') or payload['change'] != old.get('change')
+            or payload.get('destination') != old.get('destination') or ref.get('kind') != 'PLAN'
+            or ref.get('object_id') != restored.get('object_id') or ref.get('digest') != payload['trigger_ref']
+            or ref.get('version', 0) <= restored.get('version', 0)):
+        return False
+    member = trading_decisions.current_decision(db, payload['subject'])
+    return bool(member and member['active'] and trading_decisions.binding(member) == ref
+                and basket_change(report_base(db, payload['destination']), member) == payload['change'])
+
+
+def _notice_identity(db, payload, target):
+    identifier = _obligation_id(payload)
+    prior = _existing_obligation(db, payload, target)
+    if (payload.get('kind') != 'UPDATE' or not payload.get('change')
+            or (payload.get('decision') or {}).get('kind') != 'PLAN' or (prior and prior['active'])):
+        return identifier, prior
+    # A retired entity stays retired. A later occurrence has an independent
+    # identity. Deduplicate that occurrence even after the first one expires.
+    for item in _records(db, target):
+        if item.get('recurrence_of') == identifier and item.get('destination') == target:
+            current = _by_id(db, item['obligation_id'], OBLIGATION)
+            return current['object_id'], current
+    if prior and _recurring_basket_change(db, prior, payload, identifier):
+        payload['recurrence_of'] = identifier
+        identifier = _obligation_id(payload)
+        prior = Entities(db).get('DELIVERY', identifier)
+    return identifier, prior
+
+
 def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legacy=None, legacy_destination=None,
                         decision=None, scope=None, change=None):
     payload = {'subject': subject, 'trigger_ref': trigger_ref, 'reason': reason, 'kind': kind, 'due_at': due_at,
@@ -1848,10 +1887,9 @@ def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legac
         payload.update(change=change, destination=validate_destination(legacy_destination))
     elif subject == PORTFOLIO_RISK:
         payload['destination'] = validate_destination(legacy_destination)
-    prior = _existing_obligation(db, payload, legacy_destination)
+    identifier, prior = _notice_identity(db, payload, legacy_destination)
     if prior:
         return prior['payload']
-    identifier = _obligation_id(payload)
     payload['obligation_id'] = identifier
     if legacy is not None:
         payload['legacy'] = legacy
@@ -2676,6 +2714,67 @@ def _revision_coverage(db, notice, destination, at):
                 return
             allocations.append((row, coverage))
     return original, draft, report, proof, allocations
+
+
+def _reverted_basket(objects, item, base, portfolio):
+    from . import trading_proportional as proportional
+    subject = item['subject']
+    ref = portfolio['payload']['decisions'].get(subject)
+    terms = base.get('allocation_terms', {}).get(subject, {})
+    if (not ref or ref['object_id'] != item['decision']['object_id']
+            or ref['version'] <= item['decision']['version'] or not terms.get('groups')
+            or not terms.get('payment') or item['obligation_id'] != _obligation_id(item)):
+        return None
+    original = trading_decisions._bound_record(objects, item['decision'])
+    current = trading_decisions._bound_record(objects, ref, current=True)
+    if (original['payload']['policy']['kind'] != 'TOPUP' or original['payload']['subject'] != subject
+            or current['payload']['subject'] != subject or current['payload']['policy'] != original['payload']['policy']
+            or not objects.available(current) or original['digest'] != item['trigger_ref']
+            or basket_change(base, original) != item['change'] or basket_change(base, current) is not None):
+        return None
+    plan = current['payload']['result']['topup']
+    if (proportional.changed_groups(terms['groups'], proportional.actions(plan))
+            or terms['payment'] != proportional.payment_terms(plan)):
+        return None
+    return {'kind': 'REVERTED_BEFORE_DISPATCH', 'base_report_id': base['report_id'],
+            'original': item['decision'], 'restored_by': ref, 'portfolio': trading_decisions.binding(portfolio),
+            'checked_at': stamp()}
+
+
+def reconcile_reverted_updates(db, destination, *, base=None, portfolio=None):
+    """Withdraw only automatic, unattached basket changes fully reversed against the same actual display."""
+    from .trading import MARKET
+    entries = list(_records(db, destination))
+    attached = {key for report in entries for key in report.get('obligation_ids', ())}
+    candidates = [item for item in entries if item.get('kind') == 'UPDATE' and item.get('status') == 'OPEN'
+                  and item.get('destination') == destination and item.get('report_id') is None
+                  and item.get('due_at') is None and not {'scope', 'legacy', 'public_risk', 'original_obligation'} & item.keys()
+                  and (item.get('decision') or {}).get('kind') == 'PLAN'
+                  and item.get('obligation_id') not in attached and item.get('change')
+                  and item['change'].get('path') == 'allocation.' + item.get('subject', '')
+                  and item['change'].get('impact') in ('PLAN', 'RISK', 'VALUE')
+                  and item['reason'] == item['change'].get('after')]
+    if not candidates:
+        return
+    objects = Entities(db)
+    portfolio = portfolio or trading_portfolio.current(db)
+    market = trading_decisions.current_market(db, MARKET)
+    if (not objects.available(portfolio) or not objects.available(market)
+            or portfolio['payload']['market'] != trading_decisions.binding(market)):
+        return
+    base = base or report_base(db, destination)
+    if not base or not base.get('seeded'):
+        return
+    for item in candidates:
+        try:
+            proof = _reverted_basket(objects, item, base, portfolio)
+        except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+            continue  # Missing bindings and incomplete terms cannot prove a reversion.
+        if proof:
+            key = item['obligation_id']
+            notice = _by_id(db, key, OBLIGATION)
+            _put(db, key, notice, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
+                 'Unsent basket change reverted to the last confirmed terms', active=False)
 
 
 def reconcile_revised_updates(db, destination, at):

@@ -185,6 +185,8 @@ def analysis_view(record, at):
     if not isinstance(payload.get('result'), dict):
         return {**record, 'payload': payload} if record.get('kind') == 'PLAN' else record
     result = dict(payload['result'])
+    if record.get('kind') == 'DECISION' and result.get('assessments'):
+        result['assessments'] = trading_fund_flows.usable_assessments(result)
     ids = {c['id'] for c in result.get('conditions', ())}
     def active(value):
         if isinstance(value, dict):
@@ -637,7 +639,7 @@ def finding_text(item):
 
 
 def market_assessments(result):
-    assessments = dict(result['assessments'])
+    assessments = trading_fund_flows.usable_assessments(result)
     if 'findings' in result:
         assessments.update({name: finding_text(item) for name, item in result['findings']['markets'].items()})
     return assessments
@@ -802,27 +804,41 @@ def us_session_review(result, histories):
 
 
 def check_fund_periods(result):
+    if trading_fund_flows.unbound_assessment(result):
+        raise Conflict('the previous BTC_ETF text lacks bound economic rows. Reassess fund flows from a registered '
+                       'original or withdraw the amounts and state what is unverified')
+    proof, window = result.get('fund_flow'), result.get('fund_flow_window')
+    if proof and window and proof['source'] != window['source']:
+        raise Conflict('compare fund amounts and the consecutive period against one dated original')
     findings = result.get('findings', {})
-    for text in (result.get('conclusion'), result.get('primary'), result.get('crosscheck'),
-                 result.get('assessments', {}).get('BTC_ETF'),
-                 *findings.get('markets', {}).get('BTC', {}).values(), *findings.get('crosscheck', {}).values()):
+    clauses = {key: result.get(key) for key in ('conclusion', 'primary', 'crosscheck', 'value', 'invalidation')}
+    clauses.update({'alternatives.' + str(i): text for i, text in enumerate(result.get('alternatives', ()))})
+    for path, values in [('assessments', result.get('assessments', {})),
+                         ('findings.markets.BTC', findings.get('markets', {}).get('BTC', {})),
+                         ('findings.opportunities', findings.get('opportunities', {})),
+                         ('findings.crosscheck', findings.get('crosscheck', {}))]:
+        clauses.update({path + '.' + key: value for key, value in values.items()})
+    for i, scenario in enumerate(result.get('cross_market', ())):
+        if 'BTC' in scenario.get('markets', ()):
+            prefix = f'cross_market.{i}.'
+            clauses.update({prefix + key: scenario[key] for key in ('primary', 'participation')})
+            clauses.update({prefix + 'alternatives.' + str(j): text
+                            for j, text in enumerate(scenario['alternatives'])})
+    for path, text in clauses.items():
         if isinstance(text, str):
-            trading_fund_flows.require_window(text, result.get('fund_flow_window'))
+            try:
+                trading_fund_flows.check_amounts(text, proof)
+                trading_fund_flows.require_window(text, window)
+            except Conflict as exc:
+                raise Conflict(f'{path}: {exc}') from exc
 
 
 def require_consistent_fund_flows(result):
-    """Reconcile an unqualified BTC fund trend with a one-sided flow record, never infer a trading direction."""
+    """Compare direction only with complete aggregate readings. Never infer a trading decision."""
     check_fund_periods(result)
-    evidence = re.sub(r'[ \t]', '', result.get('assessments', {}).get('BTC_ETF', ''))
-    # Count only signed, reported aggregate amounts. A single fund, hypothesis or missing row is not a total.
-    signs = set()
-    for clause in re.split(r'[，,。；;\n]', evidence):
-        if (_QUALIFIED_FLOW.search(clause) or not re.search(r'总计|合计|现货基金|现货ETF|[一二三四五六七八九十两\d]+项已报', clause)
-                or not _FLOW_DATE.search(clause)):
-            continue
-        for flow in re.finditer(r'(净流入|净申购|净流出|净赎回)(?:分别|约)?(\d+(?:\.\d+)?)', clause):
-            if Decimal(flow[2]):
-                signs.add(flow[1] in ('净流入', '净申购'))
+    totals = [Decimal(r['total_usd_millions']) for r in result.get('fund_flow', {}).get('rows', ())
+              if r.get('total_usd_millions') is not None]
+    signs = {v > 0 for v in totals if v}
     if len(signs) != 1:
         return
     findings = result.get('findings', {})
@@ -1029,6 +1045,13 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         raise ValueError('scoped public assessments must use named investment questions')
     assessments = {_text(key, 'actual market subject'): _text(value, 'scoped market assessment')
                    for key, value in assessments.items()}
+    if 'BTC_ETF' in assessments:
+        raise ValueError('omit hand-written assessments.BTC_ETF. For verified readings supply result.fund_flow '
+                         '{source,dates,funds?}. Without an original state in findings what remains unknown')
+    flows = None
+    if 'fund_flow' in result:
+        flows = trading_fund_flows.observation(database, result['fund_flow'], evidence, run['known_at'])
+        assessments['BTC_ETF'] = trading_fund_flows.assessment(flows)
     # Invalidation is compulsory in findings. A separately scheduled
     # observation is justified only when there is a useful future test.
     # An explicit [] must not manufacture a new hourly obligation.
@@ -1058,6 +1081,8 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                  'assessments': assessments, **horizon}
     if scenario_sources:
         judgement['scenario_sources'] = scenario_sources
+    if flows:
+        judgement['fund_flow'] = flows
     if result.get('fund_flow_window') is not None:
         judgement['fund_flow_window'] = trading_fund_flows.derive(
             database, result['fund_flow_window'], evidence, run['known_at'])

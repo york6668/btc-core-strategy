@@ -680,6 +680,7 @@
           market_binding:w.market_binding,live_books:w.live_books,regular_closes:w.regular_closes,
           replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
+          prior_fund_flow:previous.fund_flow && pick(previous.fund_flow,['source','known_at','funds']),
           prior_fund_flow_window:previous.fund_flow_window,fund_flow_basis:w.fund_flow_basis,
           source_index:index,
           pricing_checks:Object.keys(pick(review,pricing)),valuation_review:w.valuation_review,
@@ -885,6 +886,8 @@
         evidence:s.evidence,benchmark_comparison:b,explanation});
     }
     async function assess(label, f, input) {
+      if (!input || typeof input !== 'object' || Array.isArray(input))
+        throw error('NOT_SUBMITTED','assess_feedback','请用 h.assess(标签,反馈视图,{outcome,reason,evidence})');
       const {same_spot_reason,...body} = input;
       const fields = {BLOB:['digest'],ENTITY:['kind','object_id','version','digest'],
         OBSERVATION:['product','series','item_key','observation_key']};

@@ -459,6 +459,7 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
         raise ValueError('split source evidence exceeding 2 MB')
     evidence = {'source': plain(source, 'source name'), 'url': url, 'observed_at': stamp(observed_at),
                 'known_at': stamp(retrieved_at), 'content': content}
+    trading_fund_flows.validate_original(evidence)
     digest = db.put_blob(encode(evidence))
     trading_forecasts.note_exposure(db, url, content, evidence['known_at'])
     metadata = {'digest': digest, 'observed_at': evidence['observed_at'],
@@ -1685,7 +1686,7 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
 def portfolio_decision(db, run, release, *, expected_version, market, conclusion, choice, primary, alternatives, interactions,
                        decisions, reuse, compensation, member_reviews=None, spot_discipline=None, cloud_reviews=None):
     from . import trading_decisions
-    from .trading_delivery import DEFAULT_TOPUP_REASON
+    from .trading_delivery import DEFAULT_TOPUP_REASON, reconcile_reverted_updates
 
     frozen = frozen_market(db, run)
     if reference(frozen) != market:
@@ -1881,6 +1882,12 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     portfolio = trading_portfolio.save(db, market=frozen, records=records, assessed=assessed,
                                       run=run, expected_version=expected_version)
     trading_portfolio.resolve_public_changes(db, portfolio, records, reviews, run)
+    try:
+        target = destination(db)
+    except Conflict:
+        target = None
+    if target:
+        reconcile_reverted_updates(db, target, portfolio=portfolio)
     from . import trading_brief
     baseline = {s: {**policy, **trading_decisions.contribution_schedule(
                     policy, run['known_at'], records[s], run_ref=run['ref'])}
@@ -3605,7 +3612,8 @@ def feedback(db, run, release, action, params):
                                'decision digest and change {base_report_id,path,before,after,impact}, '
                                'or cite the original verified plan execution obligation')
             if direct_notice:
-                notice_id = delivery._obligation_id({**direct_notice, 'kind': purpose, 'destination': target})
+                notice_id, _ = delivery._notice_identity(
+                    db, {**direct_notice, 'kind': purpose, 'destination': target}, target)
                 changed_notices.append({**direct_notice, 'obligation_id': notice_id})
             direction_due = (advice and (document.get('position_explanation') or {}).get('decision') == reference(advice)
                              and any(open_notices[k].get('scope') == 'DIRECTION'
@@ -4054,6 +4062,11 @@ def _source_index(db, market, snapshot=None, *, flow_tables=None):
             macro.append({**ref, 'url': url})
         if snapshot and trading_fund_flows.is_flow_source(url):
             funds.append((url, ref, doc))
+            try:
+                trading_fund_flows.validate_original(doc, ref=ref, tables=flow_tables)
+            except ValueError:
+                # A later unreadable edition still prevents unqualified reuse.
+                missing.add(ref['digest'])
         filing = _issuer_source(url)
         if filing:
             cik = filing['cik']
@@ -4075,7 +4088,7 @@ def _source_index(db, market, snapshot=None, *, flow_tables=None):
     index = {'market': trading_decisions.binding(market), 'hosts': hosts, 'api_examples': paths,
              'issuer_filings': issuers, 'issuer_sources': by_issuer, 'unreadable_source_digests': sorted(missing)}
     if funds:
-        index['fund_flow_sources'] = sorted(({**ref, 'url': url} for url, ref, _ in funds),
+        index['fund_flow_sources'] = sorted(({**ref, 'url': url} for url, ref, _ in funds if ref['digest'] not in missing),
                                              key=lambda r: (millis(r['known_at']), r['digest']), reverse=True)
     if macro:
         index['macro_sources'] = sorted(macro, key=lambda r: millis(r['known_at']), reverse=True)
@@ -4514,6 +4527,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         raise Conflict('compare spot risk only for the current market and portfolio')
     if current_binding:
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
+        delivery.reconcile_reverted_updates(db, target, base=base, portfolio=joint)
         if unchanged_spot_risk is not None:
             if (not delivery.matches_spot_risk_review(unchanged_spot_risk, base, joint)
                     or joint['payload']['market'] != snapshot['market_binding']):

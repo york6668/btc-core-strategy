@@ -18,7 +18,7 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 ## 同轮取证和等待
 
 1. 公开阶段只用本机正式公开接口与结构化原件。`const v=await h.open()` 先登记，再一次取证并读公开底稿，不提前或并发读后续项。用 `text(h.concise(v))` 读变化、到期、行情、周期反证。windows 按 periods 和 sources 分组，按每个来源的 fields 逐列对应 measurements，保留独立时间、缺值与实际覆盖。
-2. 同单元核 `h.concise(v,'prices')` 的逐项估值、经营缺口和反证，`h.concise(v,'base')` 同时给已核公开底稿、风险、情景、原件、挂牌品种报价、底层股、基金历史与资金流依据。首读主视图含上一版 `assessments.BTC_ETF`、`prior_fund_flow_window`、`fund_flow_basis` 和 `source_index` 的基金与宏观原件引用。按实际经济日、版本及可用范围比较，宏观的前次读数不当成本轮新证。需补证时在补完的同一单元读 base。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。字段路径从原公开或个人对象根开始，也可按 `work` 和公开 `writing` 原路径取。h.fields 返回数组，各项为 {path,present,value}，按 present 核存在性。已有 v 时直接读 v.work，不要为猜字段反复取公开全文。`v.current_market` 只有引用，直接可读的判断在 `v.work.previous`。原估值只用于查证，用 h.fields 查 `['current_market','payload','result','valuations',名称]`。只取一项时不要将所有原件目录和全文同时打印。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。
+2. 同单元核 `h.concise(v,'prices')` 的逐项估值、经营缺口和反证，`h.concise(v,'base')` 同时给已核公开底稿、风险、情景、原件、挂牌品种报价、底层股、基金历史与资金流依据。首读主视图按有效性给 `prior_fund_flow`、`prior_fund_flow_window`、`fund_flow_basis` 和 `source_index` 的原件引用。按实际经济日、版本及可用范围比较，宏观的前次读数不当成本轮新证。需补证时在补完的同一单元读 base。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。字段路径从原公开或个人对象根开始，也可按 `work` 和公开 `writing` 原路径取。h.fields 返回数组，各项为 {path,present,value}，按 present 核存在性。已有 v 时直接读 v.work，不要为猜字段反复取公开全文。`v.current_market` 只有引用，直接可读的判断在 `v.work.previous`。原估值只用于查证，用 h.fields 查 `['current_market','payload','result','valuations',名称]`。只取一项时不要将所有原件目录和全文同时打印。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。
 3. `h.get(短方法名,参数)` 读，public、personal 无参数默认 work，完整字段按路径取。`h.put(短方法名,本轮稳定英文标签,参数)` 写，已解业务回包。固定版本、身份、版本号和终端由入口绑定。业务正文不入 store、argv、脚本、临时文件和日志。同意图只交一次，查 `h.state(短方法名,标签)`。明确业务校验失败才改正输入用新标签。未知、已受理或在途先核原效果。拒绝按原范围停止。
 4. 只重算变化实际影响的决定。按 changed、removed、affected、source_refresh、expired_inputs 与 review 分辨价格、经营、政策、余额、持仓和委托。due 仅计到期未查的原条件，review_targets 是仍待观察的范围。settled 只说明原结果。即使 due 为 0，方法改变、重判、风险、保护、应发和未结义务仍须独立核对。晚到按实际获知时间使用。
 
@@ -42,6 +42,8 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 ## 原件核对
 
 按需读 `await h.guide('公开取证')`。核 holding_inputs、holding_input_gaps、辅助来源与原有研究。每个事实分清观察、披露、实际取得和登记时间。同源线索不重复计。新原件用 `evidence {source,url,observed_at,retrieved_at,content}`。
+
+美国比特币现货基金申赎只用获准的有表头原表。`READ_NATIVE` 只查登记原件和正式数据接口，不用 web.run 的 open、find 或网页摘抄。按需交 `result.fund_flow={source,dates:['YYYY-MM-DD'],funds:['IBIT','FBTC']}`，source 为本轮 evidence 中的 BLOB，dates 为实际美东日期，funds 可省略。服务计算数额并生成 `assessments.BTC_ETF`，禁止手填或整包继承。缺原表则省略，明确哪些申赎待核、如何影响判断，不引用旧数，不等待。正文要列数额时直接引用本轮生成的完整原句。
 
 本轮按已闭合数据决策。上一版曾取的整点后五分钟、十分钟行情只说明当时发生了什么，不产生本轮等待。无明确到期条件时不预定未来整点或后继柱，不用 setTimeout 或反复 wait 延后本轮。先核 `v.closed_hour` 的起止、各场所 rows、missing_times 和需另取的 separate。K 线不含终点，OI 核首尾。确需补最近完整区间时用 `const {observations,view}=await h.observe([{step_seconds:300,count:2,venues}])`，多段一并传入，按服务时间计算，不自行推算未来终点。
 

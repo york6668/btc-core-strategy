@@ -128,7 +128,9 @@ def public(context, changes):
     active = (current and index.get('market') == dec.binding(current)
               and not (changes.get('expired') or changes.get('expired_inputs')))
     if active:
-        summary['assessments'].update(select(assessments, 'BTC_ETF'))
+        if prior.get('fund_flow'):
+            summary['assessments'].update(select(assessments, 'BTC_ETF'))
+            summary['fund_flow'] = prior['fund_flow']
         summary.update(select(prior, 'fund_flow_window'))
     return {'previous': summary, 'cycle': cycle, 'review': context.get('review'),
             **({'source_index': select(index, 'market', 'macro_sources', 'fund_flow_sources',

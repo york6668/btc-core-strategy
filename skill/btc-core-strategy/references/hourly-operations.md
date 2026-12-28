@@ -34,7 +34,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 同一份 `issuer_filing` 的指标响应可覆盖多个期间。读取器先核同轮已登记原件，前轮按确切文件号复用。已知早期原件所在市场时在 `issuer_filing` 内加 `source_version` 和 `accession` 限定原版。`reused` 沿用原取得时间。`NOT_REGISTERED_AT_VERSION` 或原版缺行只表示当时缺覆盖，不能填零或把后来的材料算入当时。核有依据的新披露、事件、修订或冲突时分开提交当前请求，必要时按事实指定 `refresh` 为 `DUE`、`EVENT`、`REVISION` 或 `CONFLICT`。旧目录不能证明以后没有新披露。不得借刷新规避明确拒绝。
 
-美国现货基金申赎从主视图同次核 `fund_flow_basis`、`assessments.BTC_ETF`、`prior_fund_flow_window`（若有）、`source_index.fund_flow_sources` 及到期条件。前次评估和引用标明来历，不能证明下一日申赎。`USE` 只复用对应经济日的已报字段，`dates` 是原表的实际日期。沿 `source` 和 `same_day_editions` 的摘要用 `trading.source` 查原行，核对时间、基金和单位。不根据归档行数主张连续天数，不用美股对照日认定基金休市。`READ_NATIVE`、较新应报日、同源更正或冲突先查原登记及发行方数据接口。核定同一已报日充分且无新事件即停。仅在仍缺会改判的字段时复查对应页。发行人投资账独立核对，缺一个表不重查已齐的另一个表。
+美国比特币现货基金申赎从主视图同次核 `fund_flow_basis`、`prior_fund_flow`、`prior_fund_flow_window`（若有）、`source_index.fund_flow_sources` 及到期条件。前次评估和引用标明来历，不能证明下一日申赎。`USE` 只复用对应经济日的已报字段，`dates` 是原表的实际日期。沿 `source` 和 `same_day_editions` 的摘要用 `trading.source` 查原行，核对时间、基金和单位。不根据归档行数主张连续天数，不用美股对照日认定基金休市。`READ_NATIVE`、较新应报日、同源更正或冲突先查原登记及发行方数据接口。核定同一已报日充分且无新事件即停。原件或正式接口缺失时保留缺口，不用 web.run 打开、查找、抄录网页或自行拼表。发行人投资账独立核对，缺一个表不重查已齐的另一个表。
 
 核对币安现货完整 UTC 日的主动净额时，登记原始 `/api/v3/klines` 日线后，用 `trading.source {digest,spot_utc_day:"YYYY-MM-DD"}` 逐日复算。核对返回的 symbol、day 与计价资产。`net_taker_buy_quote` 为两倍主动买入成交额减总成交额，只在引用时换单位、取显示精度。分交易对和日期取相应数值，保留原 BLOB 引用。沿用旧说明时也核对，旧数字与原件有出入就按原件说明差额和影响，不改旧回执。小时窗或其他来源用各自原始区间，勿拿日线代替。
 
@@ -64,7 +64,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 两轮重叠时，各自保留独立研判、原核仓窗口与账户版本。下一轮已采纳新市场后，旧轮不调 `trading.market` 切换版本，不按旧账户出新建议。原报告沿 `trading.record_delivery` 核收。本轮原决定的到期表现可按原窗口直接用 `trading.review` 登记 MEASURED；本轮已到期且仍待核的原条件，在成员尚未被替换且无需改判时，按事实登记最终结果。需要改判、延期、通知或已由新决定承接的事项留给新一轮，旧轮用 `trading.assess_feedback` 的 EVIDENCE_LIMITED 写明已核结果和待复评项。不得延用旧保护方向。
 
-冻结前把主情景中新陈述的事实与同期专项评估、交叉核验逐项对读。BTC 现货买盘和美国基金净申赎各有独立时钟。用 `assessments.BTC_ETF` 保留基金实际经济日、已报范围、方向、数额与缺项，核对近几期同口径原行。后一期未报不能用盘中回价替代。若同一来源支持和反证互相冲突，先回查原件、改判受影响理由及相关估值，再提交原市场判断。
+冻结前把主情景中新陈述的事实与同期专项评估、交叉核验逐项对读。BTC 现货买盘和美国基金净申赎各有独立时钟。核对近几期同口径原行，`result.fund_flow` 只选 `source,dates,funds?`。服务从原表生成 `assessments.BTC_ETF` 的日期、已报范围、方向、数额与缺项。缺原表时省略该输入，分析和结论不得把未证申赎当事实。后一期未报不能用盘中回价替代。若同一来源支持和反证互相冲突，先回查原件、改判受影响理由及相关估值，再提交原市场判断。
 
 沿用前核对正式正文会展示的原句。本轮已取得完整常规盘时，分开核对美股收盘、等权表现、基金流量和信用各自的日期及缺项。见 `review.us_session_to_reassess` 时按所指日期和字段核对 `fund_histories` 及各自原件。已披露的事实或现价取舍改变了原句，即便主情景和预算不变，也在核仓前用 `trading.market` 提交更新后的 result，保留仍成立的依据和原期限。单写沿用理由不会更新正文。是否通知仍按实际影响判断。
 
