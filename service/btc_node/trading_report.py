@@ -307,7 +307,7 @@ def check_allocation_amounts(item, text, terms):
                                                  for line in required):
             raise Conflict('preserve the adopted payment constraints and outstanding order exposure')
         if any(clause not in text for clause in terms.get('required_details', ())):
-            raise Conflict('preserve first or further entry terms, conditional limits and off-policy research separately')
+            raise Conflict('preserve the adopted entry, material risk limits and conditional action')
         return
     if item == 'cash':
         if any(isinstance(v, dict) for v in terms.values()):

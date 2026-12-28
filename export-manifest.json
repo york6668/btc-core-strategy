@@ -79,7 +79,9 @@
     "service/btc_node/trading_report.py",
     "service/btc_node/trading_entry.py",
     "service/btc_node/trading_topup.py",
+    "service/btc_node/economic_inputs.py",
     "service/btc_node/trading_valuation.py",
+    "service/btc_node/trading_work.py",
     "service/btc_node/trading_proportional.py",
     "service/btc_node/trading_recovery.py",
     "service/btc_node/trading_report_inputs.py",
@@ -88,6 +90,7 @@
     "service/compose.yaml",
     "service/host_python.py",
     "service/node_capacity.py",
+    "service/node_pipeline.py",
     "service/python_image.py",
     "service/requirements.txt",
     "service/setup_node.py",
@@ -185,8 +188,8 @@
   ],
   "content_contract": {
     "node_schema": 2,
-    "market_method": "BOUNDED_DRIVER_VALUATION_V1",
-    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V4",
+    "market_method": "BOUNDED_DRIVER_VALUATION_V2",
+    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V5",
     "recovery": "BTC_LIVE_RECOVERY_V2"
   }
 }

@@ -21,7 +21,7 @@ WRITES = {'object.put', 'review.resolve', 'prices.register', 'prices.ingest', 'p
           'model.deep.claim', 'model.deep.finish', 'model.deep.reconcile', 'model.defect.open', 'model.defect.resolve',
           'task.submit', 'task.assess', 'task.start', 'task.finish', 'task.reconcile', 'task.repair',
           'schedule.tick', 'schedule.claim'} | trading.WRITES
-HOST_METHODS = {'core.recover', 'reader.status', 'host.capacity'}
+HOST_METHODS = {'core.recover', 'reader.status', 'host.capacity', 'pipeline.status'}
 
 
 def invoke(database, method, params):
@@ -198,6 +198,14 @@ def dispatch(settings, request):
                 db.metadata('capacity.host.daily',(prior+[params])[-2:],write=True)
                 return {'recorded_day':params['day']}
         finally:db.close()
+    if method == 'pipeline.status':
+        from .acceptance import pipeline
+        db = Database(settings)
+        try:
+            db.execute('START TRANSACTION READ ONLY')
+            return pipeline(db, **params)
+        finally:
+            db.close()
     if method == 'reader.status':
         if params:
             raise ValueError('reader.status takes no arguments')

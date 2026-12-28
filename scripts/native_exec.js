@@ -330,5 +330,251 @@
     }
     return {items, gaps};
   }
-  return {submit, poll, run, reads, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};
+  // One native process per operation. The terminal is raw before the first
+  // request byte. Only state and the native session ever enter the store.
+  function client(pin) {
+    if (!pin || !['START_NEW_RUN','RESUME_ORIGINAL_RUN'].includes(pin.entry_action)
+        || !/^[a-f0-9]{40}$/.test(pin.commit) || !pin.release.endsWith('/' + pin.commit)
+        || ![pin.python,pin.release,pin.node_config,pin.project_dir].every(
+          s => typeof s === 'string' && s.startsWith('/') && !/[\r\n\0]/.test(s))
+        || !/^[a-f0-9-]{36}$/i.test(pin.run_id)) throw Error('require the original hourly pin');
+    const argv = [pin.python, '-B', pin.release + '/scripts/release.py', '--node-config', pin.node_config];
+    const command = [...argv, 'trading', '--run-id', pin.run_id, '--terminal'].map(quote).join(' ');
+    const id = method => prefix + 'hourly:' + pin.run_id + ':' + method;
+    const readable = ['public','personal','personal_ready','feedback','source','preview_report','research_result'];
+    function error(state, key, detail) {
+      const problem = Error(key + ' ' + state + (detail ? ' ' + detail : ''));
+      problem.state = state;
+      problem.key = key;
+      return problem;
+    }
+    async function request(method, params, label) {
+      if (!/^[a-z_]+$/.test(method) || !params || Array.isArray(params) || typeof params !== 'object')
+        throw Error('supply the short method name and a parameter object');
+      const read = readable.includes(method);
+      if (read ? label !== undefined : !/^[a-zA-Z0-9_-]{1,64}$/.test(label ?? ''))
+        throw Error(read ? 'no write identity on reads' : 'stable operation label required');
+      const operation = read ? null : 'hourly:' + pin.run_id + ':' + method + ':' + label;
+      const value = {method:'trading.' + method, params};
+      if (!read && method !== 'open') value.operation_id = operation;
+      const frame = JSON.stringify(value, (k,v) => {
+        if (v === undefined || (typeof v === 'number' && !Number.isFinite(v)))
+          throw Error('missing or non-finite field ' + k);
+        return v;
+      }) + '\n';
+      const key = operation || method;
+      const saveState = (state,session_id=null) => {
+        if (!read) store(id(key), {state,session_id});
+      };
+      const prior = !read && load(id(key));
+      if (prior) throw error(prior.state, key, 'reconcile the original receipt, never resubmit');
+      saveState('STARTING');
+      let raw;
+      try {
+        raw = await tools.exec_command({cmd:'exec ' + command, workdir:pin.project_dir,
+          login:false, tty:true, yield_time_ms:500, max_output_tokens:100});
+        if (!raw?.output && raw?.session_id) {
+          raw = await tools.write_stdin({session_id:raw.session_id, chars:'',
+            yield_time_ms:5000, max_output_tokens:100});
+        }
+      } catch (_) {
+        saveState('NOT_SUBMITTED');
+        throw error('NOT_SUBMITTED', key, 'check the original native process before continuing');
+      }
+      if (!Number.isInteger(raw?.session_id) || raw.session_id <= 0 || raw?.output?.trim() !== 'BTC_INPUT_READY') {
+        saveState('NOT_SUBMITTED', raw?.session_id || null);
+        throw error('NOT_SUBMITTED', key, 'no verified input channel');
+      }
+      const session_id = raw.session_id;
+      saveState('IN_PROGRESS',session_id);
+      let packet, output = '';
+      try {
+        for (let i = 0; i < 4; i++) {
+          raw = await tools.write_stdin({session_id, chars:i ? '' : frame,
+            yield_time_ms:i ? 60000 : 30000, max_output_tokens:160000});
+          output += raw.output || '';
+          if (Number.isInteger(raw.exit_code)) break;
+          if (raw.session_id !== session_id) throw Error('lost native session');
+        }
+        if (!Number.isInteger(raw.exit_code)) throw Error('no final receipt');
+        packet = JSON.parse(output);
+        if (!(packet?.ok === false || (packet?.ok === true && raw.exit_code === 0 &&
+              Object.hasOwn(packet,'result')))) throw Error('invalid receipt');
+      } catch (_) {
+        saveState('UNKNOWN',session_id);
+        throw error('UNKNOWN', key, 'check native session ' + session_id + ' and original operation');
+      }
+      if (!packet.ok) {
+        const state = packet.effect === 'UNKNOWN' ? 'UNKNOWN' : 'REJECTED';
+        saveState(state);
+        throw error(state, key, String(packet.message || packet.error || 'check receipt').slice(0,600));
+      }
+      saveState('COMPLETED');
+      return packet.result;
+    }
+    function get(name, params={}) {
+      if (!readable.includes(name)) throw Error('use put for a write');
+      return request(name, params);
+    }
+    function put(name, label, params) {
+      if (readable.includes(name) || name === 'open') throw Error('use get or open');
+      return request(name, params, label);
+    }
+    async function fields(name, key, paths) {
+      if (!['public','personal'].includes(name) || !key || !Array.isArray(paths))
+        throw Error('specify a phase, current key and paths');
+      const result = await get(name, {view:'brief', key, paths:paths.map(p => typeof p === 'string' ? [p] : p)});
+      return result.fields;
+    }
+    function concise(view) {
+      // Keep identifiers and quotations exact. Never truncate an economic
+      // reason, execution limit or unresolved obligation to make it fit.
+      const pick = (row, keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(row,k)).map(k => [k,row[k]]));
+      const w = view.work;
+      if (!w) throw Error('read the current work view');
+      const common = pick(view,['changes','as_of','market_cutoff','gaps','limitations','market_evidence',
+        'review_targets','monthly_rechecks','protection_due','assistant_review_receipt']);
+      if (w.previous) {
+        const {previous, cycle, review} = w;
+        const values = Object.fromEntries(Object.entries(previous.valuations).map(([name,row]) =>
+          [name,pick(row,['assessment','reference','price_implication','holding_value_gap','condition_ids','thesis_keys'])]));
+        return {...common, windows:view.windows, drivers:view.driver_requests, pending:view.pending_forecasts,
+          prior:view.current_market, cycle, review, scenarios:previous.scenario_sources, cross_market:previous.cross_market,
+          conditions:previous.conditions, valuations:values, holding_fields:view.holding_inputs,
+          active_research:view.research, auxiliary:view.auxiliary, followup_fields:Object.keys(w)};
+      }
+      return {...common,policy_status:view.policy_status,
+        ...pick(w,['market','market_inputs','evidence','expected_version','members','policies','review','planning_funds',
+                   'hedge','prior_topup','spot_comparisons','scenario_review','previous_choice','cloud_reviews']),
+        account:pick(w.account,['reference','account_window_start','position_owner','evidence_checks','trading_bots_refresh']),
+        spot:pick(w.spot,['basis','assets','native_spot','holdings']), followup_fields:Object.keys(w)};
+    }
+    function market(label, key, body) {
+      if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
+      return put('market',label,{evidence:[],...body,work:key});
+    }
+    function decision(work, member, item) {
+      if (!member?.policy_basis || !Array.isArray(item?.market_refs) || !item?.result)
+        throw Error('choose the member, actual market_refs and assessed result');
+      for (const k of ['subject','expected_version','policy_basis']) {
+        if (k in item && item[k] !== member[k]) throw Error('changed member ' + k);
+      }
+      const evidence = [...work.evidence];
+      for (const ref of item.evidence || [])
+        if (!evidence.some(r => JSON.stringify(r) === JSON.stringify(ref))) evidence.push(ref);
+      return {...item, subject:member.subject, expected_version:member.expected_version,
+              policy_basis:member.policy_basis, evidence};
+    }
+    async function hedge(label, key, item) {
+      if (!key) throw Error('bind the personal work key');
+      const {work:w} = await get('personal',{view:'work',key});
+      const d = decision(w,w.hedge,item);
+      const ref = w.hedge.policy.entry_reference?.revision;
+      if ('entry_reference' in d && (d.entry_reference ?? null) !== (ref ?? null))
+        throw Error('contract reference changed');
+      if (ref) d.entry_reference = ref;
+      const change = w.hedge.review?.public_changes;
+      if (change) {
+        if ('public_review_basis' in d && d.public_review_basis !== change.basis) throw Error('public review changed');
+        d.public_review_basis = change.basis;
+      }
+      return put('hedge_advice',label,d);
+    }
+    async function portfolio(label,key,body) {
+      if (!key || !Array.isArray(body?.decisions) || !Array.isArray(body?.reuse))
+        throw Error('supply the personal key, decisions array and list of confirmed reuse subjects');
+      const {work:w,current} = await get('personal',{view:'work',key});
+      if (('expected_version' in body && body.expected_version !== w.expected_version) ||
+          ('market' in body && ['kind','object_id','version','digest'].some(k => body.market[k] !== w.market[k])))
+        throw Error('portfolio or market changed');
+      const reuse = {}, reviews = copy(body.member_reviews || {});
+      const entries = body.decisions.map(item => decision(w,w.members[item.subject],item));
+      for (const subject of body.reuse) {
+        const v = current[subject];
+        if (!w.members[subject] || !v?.digest || !reviews[subject] || Object.hasOwn(reuse,subject))
+          throw Error('supply an independent review for each reused member');
+        reuse[subject] = {kind:v.kind,object_id:v.object_id,version:v.version,digest:v.digest};
+      }
+      for (const [subject,review] of Object.entries(reviews)) {
+        const actual = w.review[subject];
+        if (!actual || !review.reason) throw Error('give the reason for each reviewed subject');
+        for (const [key,basis] of [['public_review_basis',actual.public_changes?.basis],
+                                    ['review_basis',reuse[subject] && actual.review_basis]]) {
+          if (key in review && review[key] !== basis) throw Error('review changed for ' + subject);
+          if (basis) review[key] = basis;
+        }
+      }
+      const spot = copy(body.spot_discipline ?? {});
+      for (const issue of Object.values(spot.assessments || {})) {
+        if (!issue.source || !['REDUCE','HOLD'].includes(issue.decision)) continue;
+        const value = w.market_inputs[issue.source]?.assessment;
+        if (!value || ('quote' in issue && value !== issue.quote)) throw Error('frozen spot assessment changed');
+        issue.quote = value;
+      }
+      return put('portfolio_decision',label,{...body,spot_discipline:spot,decisions:entries, reuse,
+                 member_reviews:reviews, market:w.market, expected_version:w.expected_version});
+    }
+    async function books(label,baskets=[],protect=false) {
+      // Each receipt is an independent write. Never prefetch a protection
+      // quote in the market phase or let one failed basket silence others.
+      if (!Array.isArray(baskets) || new Set(baskets).size !== baskets.length ||
+          !baskets.every(k => typeof k === 'string' && /^[a-zA-Z0-9_-]+$/.test(k)))
+        throw Error('use distinct current spot_comparisons keys');
+      const ready = await get('personal_ready');
+      if (!ready.account_snapshot) throw Error('read bound personal work before pricing execution');
+      const rows = {}, gaps = {};
+      for (const basket of [...baskets,...(protect ? [null] : [])]) {
+        const key = basket ?? 'BTCUSDT-PERP';
+        try {
+          rows[key] = await put('book_quote',label+'-'+key,basket ? {basket} : {symbol:key});
+        } catch (err) {
+          if (err.state !== 'REJECTED') throw err;
+          gaps[key] = err.message;
+        }
+      }
+      return {rows,gaps};
+    }
+    async function compare(label,baskets,protect=false) {
+      const {rows,gaps} = await books(label,baskets,protect);
+      const result = {gaps,groups:{}};
+      if (rows['BTCUSDT-PERP']) {
+        const {contract,source} = rows['BTCUSDT-PERP'];
+        result.contract = {contract,source};
+      }
+      for (const basket of baskets) {
+        if (!rows[basket]) continue;
+        const {topup_comparison:q,gaps:missing} = rows[basket];
+        if (!q) {
+          gaps[basket] = missing;
+          continue;
+        }
+        try {
+          const v = await get('personal',{topup_comparison:q});
+          if (!Array.isArray(v.cases)) {
+            gaps[basket] = v.gaps || v.reason || 'no comparison cases';
+            result.groups[basket] = {request:q,comparison:v};
+            continue;
+          }
+          const cases = v.cases.map(c => Object.fromEntries(['pct','amount','horizon_days','price_basis','depth_covers_size','price_gaps',
+            'execution_gaps','cash_order','net_after_exit','valuation_gaps','range_assessment','risk_value_gaps',
+            'adverse_change_usd','supported_edge_pct','capacity','value_comparison','charges'].filter(
+              k => Object.hasOwn(c,k)).map(k => [k,c[k]])));
+          result.groups[basket] = {request:q,sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
+            trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,cases};
+        } catch (err) {
+          if (err.state !== 'REJECTED') throw err;
+          gaps[basket] = err.message;
+          result.groups[basket] = {request:q};
+        }
+      }
+      return result;
+    }
+    return {
+      open:() => request('open',{view:'work'},'open'), get, put, fields, concise, market, hedge, portfolio, books, compare,
+      state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
+      finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
+        argv:[...argv,'finish','--run-id',pin.run_id],keepOutput:false})
+    };
+  }
+  return {client, submit, poll, run, reads, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};
 })

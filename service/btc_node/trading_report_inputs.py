@@ -391,6 +391,72 @@ def _shared_limit(document, records):
     return cuts
 
 
+def consolidate_observations(document, notices, coverage):
+    """Deduplicate only whole, verbatim observations when freezing a new edition."""
+    from .trading_report import (_sentence_spans, displayed_modules, lead_excerpts, portfolio_lead,
+                                 sentences)
+    if (document.get('purpose') not in ('DAILY', 'UPDATE') or document['limited']
+            or document.get('pending_review') or document.get('correction_reason')):
+        return False
+    modules = displayed_modules(document)
+    presentation = document.get('presentation') or {}
+    protected = [*lead_excerpts(presentation), *document.get('change_leads', [])]
+    protected.extend({'path': n['change']['path'], 'quote': n['change']['after']} for n in notices
+                     if n.get('change') and n['change'].get('impact') != 'PLAN_READY')
+    excerpts = [v['excerpt'] for v in coverage.values() if isinstance(v, dict) and v.get('excerpt')]
+
+    def safe(path, original, candidate):
+        if not sentences(candidate) or any(x in original and x not in candidate for x in excerpts):
+            return False
+        return all(item['quote'] in candidate for item in protected if item['path'] == path)
+
+    changes = {}
+    # The same numerical result must not be deleted from two different
+    # markets merely because they happen to share a number or a position.
+    # Require an explicit instrument, or a complete shared observation pair.
+    previous = set()
+    for section in ('market', 'outlook', 'opportunities', 'crosschecks'):
+        for item, original in modules[section].items():
+            path = section + '.' + item
+            units = list(_sentence_spans(original))
+            lines = [original[a:b] for a, b in units]
+            remove = set()
+            for i, line in enumerate(lines):
+                if line not in previous or section == 'market' or item == 'alternative':
+                    continue
+                labelled = any(symbol in line for symbol in ('BTC', 'SPX', 'NDX', '标普', '纳指'))
+                if labelled and any(c.isdigit() for c in line):
+                    remove.add(i)
+                elif i + 1 < len(lines) and (line, lines[i+1]) in previous:
+                    remove.update((i, i + 1))
+            result = original
+            for i in sorted(remove, reverse=True):
+                a, b = units[i]
+                result = result[:a] + result[b:]
+            if remove and safe(path, original, result.strip()):
+                changes[path] = [result.strip()]
+            else:
+                result = original
+            kept = sentences(result)
+            previous.update(kept)
+            previous.update(zip(kept, kept[1:]))
+    # The current spot action is already in the portfolio lead. Keep every
+    # asset-specific reason and any passage required by a pending notice.
+    joint = document.get('portfolio_conclusion') or {}
+    spot = modules['allocation'].get('spot', '')
+    if joint.get('placement') == 'lead' and spot:
+        lead = set(sentences(portfolio_lead(joint)))
+        units = list(_sentence_spans(spot))
+        if len(units) > 1 and spot[slice(*units[0])] in lead:
+            rest = spot[units[0][1]:].strip()
+            if safe('allocation.spot', spot, rest):
+                changes['allocation.spot'] = [rest]
+    if not changes:
+        return False
+    document['presentation'] = {**presentation, 'shorten': {**presentation.get('shorten', {}), **changes}}
+    return True
+
+
 def consolidate_allocation(document, records, notices, coverage):
     """Preserve the full frozen copy, explicit excerpts and historical rendering."""
     from .trading_report import check_allocation_amounts, lead_excerpts

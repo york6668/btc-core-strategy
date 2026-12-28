@@ -23,7 +23,7 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business
                    'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
-                   'trading_public_report.py', 'trading_risk_seed.py', 'trading_valuation.py', 'trading_brief.py',
+                   'trading_public_report.py', 'trading_risk_seed.py', 'economic_inputs.py', 'trading_valuation.py', 'trading_brief.py', 'trading_work.py',
                    'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py', 'trading_macro.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_result', 'trading.preview_report'}
@@ -249,6 +249,8 @@ def _distinct_valuation_tests(current, proposed, at):
             continue
         original = prior.get(cid)
         if original and all(row.get(k) == original.get(k) for k in ('criterion', 'observation_end', 'review_at')):
+            if millis(row['close_at']) > millis(original['close_at']):
+                raise Conflict('a continuing observation cannot extend its original close_at')
             continue
         comparable = set().union(*related[cid])
         end = millis(row['observation_end']) if row.get('observation_end') else None
@@ -386,9 +388,13 @@ def public_context(db, run):
     supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing)
     if supplements or missing:
         originals['run_originals'] = {'sources': supplements, 'unreadable_source_digests': sorted(missing)}
-    from . import trading_valuation
+    from . import trading_valuation, economic_inputs
+    drivers = trading_valuation.requests(snapshot)
+    for name, observed in economic_inputs.observations(db, run, snapshot, current).items():
+        drivers[name]['observed'] = observed
+        drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **originals,
-            'driver_requests': trading_valuation.requests(snapshot),
+            'driver_requests': drivers,
             'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
@@ -529,6 +535,10 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         raise Conflict('known market defect limits new market conclusions')
     current = decisions.current_market(db, MARKET)
     original = trading_theses.bindings(current)
+    if isinstance(result, dict) and result.get('valuations'):
+        from .economic_inputs import attach
+        result, refs = attach(db, run, snapshot, current, result, refs)
+        public_evidence(db, refs, run=run)
     checks = {} if thesis_reviews is None else thesis_reviews
     if not isinstance(checks, dict):
         raise ValueError('hourly reviews must be keyed by their stable cycle subjects')
@@ -2435,6 +2445,9 @@ def invoke(db, method, params):
     if action == 'portfolio_decision':
         return portfolio_decision(db, run, release, **params)
     if action == 'market':
+        if 'work' in params:
+            from . import trading_work
+            params = trading_work.market(db, run, params)
         return market_ready(db, run, **params)
     if action == 'evidence':
         return register_evidence(db, run, **params)
@@ -3298,8 +3311,10 @@ def feedback(db, run, release, action, params):
                                           reason=summary)
                 body = trading_report.render(document)
         if support is None:
-            from .trading_report_inputs import consolidate_allocation
-            if consolidate_allocation(document, records, changed_notices, params.get('decision_coverage') or {}):
+            from .trading_report_inputs import consolidate_allocation, consolidate_observations
+            coverage = params.get('decision_coverage') or {}
+            reduced = consolidate_allocation(document, records, changed_notices, coverage)
+            if consolidate_observations(document, changed_notices, coverage) or reduced:
                 body = trading_report.render(document)
         if purpose == 'UPDATE':
             for notice in changed_notices:

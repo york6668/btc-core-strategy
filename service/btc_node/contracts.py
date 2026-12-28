@@ -6,7 +6,7 @@ def obj(properties, required=()):
 
 
 TEXT = {'type': 'string', 'minLength': 1}
-BRIEF = {'view': {'type': 'string', 'enum': ['brief']}, 'key': TEXT,
+BRIEF = {'view': {'type': 'string', 'enum': ['brief', 'work']}, 'key': TEXT,
          'paths': {'type': 'array', 'minItems': 1, 'maxItems': 64,
                    'items': {'type': 'array', 'items': {'type': ['string','integer']}, 'maxItems': 16}}}
 TIME = {'type': 'string', 'format': 'date-time', 'description': 'Explicit ISO 8601 timestamp with timezone.'}
@@ -380,6 +380,9 @@ TRADING_FIELDS = {
                     'cite the exact RESEARCH entity here and in each affected product valuation. On reuse, cite '
                     'it here and explain why the judgement holds.'},
                 'result': MARKET_RESULT, 'expected_version': BUSINESS_VERSION,
+                'work': {**TEXT, 'description': 'The changes.key of the public worksheet. Supply newly assessed '
+                         'fields and one entry per applicable valuation. To reuse only its verified economic premise '
+                         'give reviewed:reason plus changes. Author the new scenarios, findings and live windows.'},
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'See review.unchecked_market_conditions for distinct due '
                     'targets and market_review_progress for prior outcomes. Use review.updated_sources to locate '

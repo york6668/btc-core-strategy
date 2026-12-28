@@ -253,3 +253,75 @@ def status(db):
             'open_defects':open_defects,'partial_repairs':partial_repairs,
             'method': state.get('method'),
             'overall_completion': 'This result covers local natural acceptance only. Source publication, node migration and cloud deployment have separate evidence and status.'}
+
+
+def pipeline(db, *, run_ref, active_ref=None):
+    """Read the last finished native run. Do not judge a new in-flight run as finished."""
+    from . import trading, trading_delivery as delivery, trading_portfolio
+    from .entities import key
+    errors = []
+
+    def exact(binding):
+        if not isinstance(binding, dict) or not binding.get('digest'):
+            return False
+        return bool(db.one('SELECT 1 FROM entity_versions WHERE entity_key=%s AND version=%s AND digest=%s',
+                           (key(binding['kind'], binding['object_id']), binding['version'], binding['digest'])))
+
+    pin = trading._registered_run(db, run_ref)
+    active = trading._registered_run(db, active_ref) if active_ref else None
+    if active and (active.get('status') != 'ACTIVE' or active.get('run_id') != active_ref):
+        return {'errors': ['ACTIVE_PIN_CHANGED']}
+    if pin.get('status') != 'FINISHED' or pin.get('run_id') != run_ref:
+        return {'errors': ['COMPLETED_PIN_MISMATCH']}
+    if (db.metadata('writer') or {}).get('owner') != 'DOCKER':
+        errors.append('WRITER_IDENTITY_MISMATCH')
+    if db.one("SELECT 1 FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
+        errors.append('UNSETTLED_OPERATION')
+    snapshot = db.metadata(trading.material_key(run_ref)) or {}
+    if not snapshot or snapshot.get('release') != pin.get('commit'):
+        errors.append('RUN_SNAPSHOT_MISMATCH')
+    market = snapshot.get('market_binding')
+    if not exact(market):
+        errors.append('MARKET_BINDING_MISSING')
+    if not exact(snapshot.get('account_snapshot')):
+        errors.append('ACCOUNT_BINDING_MISSING')
+    portfolio = db.one('SELECT version,method_version,digest FROM entity_versions WHERE entity_key=%s AND source_ref=%s '
+                       'ORDER BY version DESC LIMIT 1', (key('PLAN', trading_portfolio.OBJECT_ID), run_ref))
+    if not portfolio:
+        errors.append('PORTFOLIO_MISSING')
+    else:
+        result = db.value(portfolio['digest'])['payload']
+        if (result.get('market') != market or portfolio['method_version'] != pin['commit']
+                or not result.get('decisions') or not all(exact(ref) for ref in result['decisions'].values())):
+            errors.append('PORTFOLIO_BINDING_MISMATCH')
+    target = trading.destination(db)
+    feedback = snapshot.get('feedback_assessment') or {}
+    outcome = feedback.get('outcome')
+    if outcome not in ('SILENT', 'REPORT_REQUIRED', 'EVIDENCE_LIMITED'):
+        errors.append('FEEDBACK_ASSESSMENT_MISSING')
+    refs = snapshot.get('confirmed_reports', [])
+    receipt = delivery.confirmed_links(db, refs, run_ref, target)
+    if (pin.get('receipt_links_status') != 'READ' or receipt['unlinked_report_ids']
+            or pin.get('unlinked_report_ids') or receipt['receipt_links'] != pin.get('receipt_links')):
+        errors.append('DELIVERY_RECEIPT_MISMATCH')
+    if outcome == 'REPORT_REQUIRED' and feedback.get('report_id') not in {r['report_id'] for r in receipt['receipt_links']}:
+        errors.append('REPORT_NOT_CONFIRMED')
+    context = delivery.context(db, destination=target)
+    if context['archived_attempts'] or any(not active_ref or item.get('run_ref') != active_ref or
+            item.get('status') == 'UNKNOWN' for item in context['reconcile']):
+        errors.append('DELIVERY_RECONCILIATION_REQUIRED')
+    if any(not active_ref or item.get('run_ref') != active_ref for item in context['pending']):
+        errors.append('UNFINISHED_REPORT')
+    # Only outstanding work already due by the previous run's completion
+    # can be attributed to that execution. New work belongs to the next one.
+    if any(item.get('status') == 'OPEN' and (not item.get('due_at') or
+           millis(item['due_at']) <= millis(pin['finished_at'])) and
+           (not item.get('created_at') or millis(item['created_at']) <= millis(pin['finished_at']))
+           for item in context['obligations']):
+        errors.append('FEEDBACK_OVERDUE')
+    if delivery.context(db, destination=target, at=pin['finished_at'])['daily_due']:
+        errors.append('DAILY_REPORT_OVERDUE')
+    if (db.metadata('maintenance.attempt') or {}).get('state') == 'FAILED':
+        errors.append('MAINTENANCE_FAILED')
+    return {'errors': errors, 'outcome': outcome, 'confirmed': len(receipt['receipt_links']),
+            'run_ref': run_ref, 'release': pin['commit']}

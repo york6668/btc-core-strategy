@@ -275,6 +275,40 @@ def enter(config, run_id, context=None):
         return dict(run, entry_action=action)
 
 
+def native_entry(config):
+    """Expose only this caller's registered identity. Admission still runs at enter."""
+    if not config.get('codex_automations_db') or not os.environ.get('CODEX_THREAD_ID'):
+        return None
+    import sqlite3
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
+    from run_usage import current_native_scope
+    try:
+        scope = current_native_scope(config, os.environ['CODEX_THREAD_ID'])
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    if scope['thread_id'] != scope['root_thread_id']:
+        return None
+    return {'run_id': scope['root_thread_id'], 'automation_id': scope['automation_id'],
+            'next': 'enter --run-id ' + scope['root_thread_id'] + ' --briefing',
+            'read': '一次解析完整 JSON（max_output_tokens 60000）。只存 pin 和 adapter，读取 guidance。'
+                    '按任务用 eval(adapter)({tools,load,store}).client(pin) 执行本轮，正文不入 store。'}
+
+
+def briefing(result):
+    """Hand over the actual pinned methods; never interpret their Markdown."""
+    if result['entry_action'] == 'RETURN_FINISHED_RUN':
+        return result
+    release = Path(result['release'])
+    refs = release / 'skill/btc-core-strategy/references'
+    paths = [release / 'tasks/hourly.md', release / 'project-methods/AGENTS.md',
+             refs.parent / 'SKILL.md', refs / 'closed-loop.md',
+             refs / 'effective-decisions.md']
+    return {**result, 'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
+                                                     'project_dir', 'python', 'entry_action')},
+            'guidance': {str(p.relative_to(release)): p.read_text(encoding='utf-8') for p in paths},
+            'adapter': (release / 'scripts/native_exec.js').read_text(encoding='utf-8')}
+
+
 def status(config):
     """Read execution pins without starting, repairing or inferring completion."""
     with locked(config) as root:
@@ -293,7 +327,7 @@ def status(config):
                        material_status='READ_ORIGINAL_NODE_CONTEXT', context_method='trading.public')
             active.append(row)
         selected = current(root)
-        return {'current': str(selected),
+        return {'current': str(selected), 'native_entry': native_entry(config),
                 'task': str(selected / 'tasks/hourly.md'),
                 'pending': read(root / 'pending.json') if (root / 'pending.json').exists() else None,
                 'project_dir': config['project_dir'], 'node_config': config['_path'],
@@ -388,9 +422,43 @@ def installed_service_status(config):
     return status['result']
 
 
-def trading_request(config, run_id):
+def read_frame():
+    """One native input without shell arguments, command echo, or a mutable request file."""
+    import io
+    import select
+    import termios
+    import time
+    import tty
+    fd = sys.stdin.fileno()
+    if not os.isatty(fd) or not sys.stdout.isatty():
+        raise ValueError('use an isolated native terminal for one request')
+    before = termios.tcgetattr(fd)
+    data = bytearray()
+    try:
+        tty.setraw(fd)
+        print('BTC_INPUT_READY', flush=True)
+        until = time.monotonic() + 60
+        while len(data) <= 8 * 1024 * 1024:
+            left = until - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                raise ValueError('input not received before timeout')
+            part = os.read(fd, 65536)
+            if not part:
+                raise ValueError('input ended before complete request')
+            data.extend(part)
+            if b'\n' in part:
+                break
+        if len(data) > 8 * 1024 * 1024 or not data.endswith(b'\n') or data.count(b'\n') != 1:
+            raise ValueError('supply one complete JSON line within 8 MiB')
+        return io.BytesIO(data)
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+
+
+def trading_request(config, run_id, *, terminal=False):
     from trading_client import request
-    return request(config, run_id, data_arguments(config, 'data'), sys.stdin.buffer)
+    stream = read_frame() if terminal else sys.stdin.buffer
+    return request(config, run_id, data_arguments(config, 'data'), stream)
 
 
 def active_trading_caller(config, thread):
@@ -421,6 +489,7 @@ def main():
     p = sub.add_parser('install'); p.add_argument('--source', required=True); p.add_argument('--ref', default='HEAD'); p.add_argument('--stage-only', action='store_true')
     p = sub.add_parser('activate'); p.add_argument('commit')
     p = sub.add_parser('enter'); p.add_argument('--run-id', required=True); p.add_argument('--resume-context')
+    p.add_argument('--briefing', action='store_true', help='include pinned hourly methods and native adapter')
     p = sub.add_parser('bind-context'); p.add_argument('--run-id', required=True); p.add_argument('--context', required=True)
     p = sub.add_parser('finish'); p.add_argument('--run-id', required=True)
     for name in ('cache-preview', 'cache-apply'):
@@ -455,6 +524,7 @@ def main():
     web.add_argument('--resume', help='retry a previously captured receipt digest')
     p = sub.add_parser('trading', help='Run one closed-loop operation from an entered native run')
     p.add_argument('--run-id', required=True)
+    p.add_argument('--terminal', action='store_true', help='accept one request via native terminal without echo')
     args = parser.parse_args(); config = node(args.node_config)
     if args.command in {'data', 'mcp'}:
         data_service(config, args.command)
@@ -487,8 +557,8 @@ def main():
         return 1 if 'error' in result else 0
     if args.command == 'trading':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
-        result = trading_request(config, args.run_id)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        result = trading_request(config, args.run_id, terminal=args.terminal)
+        print(json.dumps(result, ensure_ascii=False, indent=None if args.terminal else 2))
         return 0 if result.get('ok') else 1
     if args.command == 'install':
         result = install(config, args.source, args.ref, activate_after=not args.stage_only)
@@ -496,6 +566,8 @@ def main():
         result = activate(config, args.commit)
     elif args.command == 'enter':
         result = enter(config, args.run_id, args.resume_context)
+        if args.briefing:
+            result = briefing(result)
     elif args.command == 'bind-context':
         result = bind(config, args.run_id, args.context)
     elif args.command == 'finish':

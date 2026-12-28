@@ -1,0 +1,219 @@
+"""Build one bounded worksheet per phase and bind explicitly reviewed edits to its exact sources."""
+from __future__ import annotations
+
+from . import trading_decisions as dec
+from .codec import Conflict, encode, millis
+
+
+def select(row, *keys):
+    return {k: row[k] for k in keys if k in row}
+
+
+def omit(row, *keys):
+    return {k: v for k, v in row.items() if k not in keys}
+
+
+def proofs(value):
+    if isinstance(value, list):
+        for item in value:
+            yield from proofs(item)
+    elif isinstance(value, dict):
+        if value.get('type') in ('BLOB', 'OBSERVATION', 'ENTITY'):
+            yield value
+        else:
+            for item in value.values():
+                yield from proofs(item)
+
+
+def unique(rows):
+    return list({encode(row): row for row in rows}.values())
+
+
+def _series(item):
+    # Derived outputs can be read as evidence of the previous decision, but
+    # must never be used as new scenario assumptions or current price inputs.
+    return select(item, 'assets', 'assessment', 'basis', 'reference', 'price_implication',
+                  'holding_case', 'holding_value_gap', 'holding_estimate', 'holding_bounds',
+                  'thesis_keys', 'condition_ids', 'value_zone', 'nav_comparison')
+
+
+def public(context):
+    current = context.get('current_market') or {}
+    prior = current.get('payload', {}).get('result', {})
+    cycle = {}
+    for key, item in context.get('theses', {}).items():
+        thesis = item['thesis']
+        check = (item.get('review') or {}).get('payload', {})
+        cycle[key] = {'target': dec.binding(thesis), 'premise': omit(thesis['payload'], 'replaces'),
+                      'latest': select(check, 'outcome', 'reason', 'observed_response', 'pending', 'assessed_at')}
+    assessments = prior.get('assessments', {})
+    summary = {**select(prior, 'scenario_sources', 'cross_market', 'conditions', 'valid_until'),
+               'assessments': select(assessments, 'BTC', 'SPX', 'NDX', 'BTCUSDT-PERP'),
+               'valuations': {k: _series(v) for k, v in prior.get('valuations', {}).items()}}
+    return {'previous': summary, 'cycle': cycle, 'review': context.get('review'),
+            'market_binding': dec.binding(current) if current else None,
+            'other_assessments': list(omit(assessments, *summary['assessments'])),
+            **select(context, 'holding_inputs', 'fund_histories', 'fund_flow_basis', 'run_originals')}
+
+
+def _valuation(db, run, snapshot, context, name, proposal, base):
+    """Only an explicit review can carry a still-applicable per-product premise."""
+    from .trading import source_available
+    if not isinstance(proposal, dict):
+        raise ValueError('each reviewed valuation needs an edit or an explicit confirmation')
+    fields = dict(proposal)
+    use = fields.pop('reviewed', None)
+    if use is not None:
+        dec._text(use, 'why the cited economic premise still holds for ' + name)
+        if not base:
+            raise Conflict('no live premise to confirm for ' + name)
+        fields = {**_series(base), **fields}
+        for k in ('holding_estimate', 'holding_bounds', 'holding_value_gap', 'nav_comparison', 'value_zone'):
+            if fields.get(k) is None:
+                fields.pop(k, None)
+        if proposal.get('holding_estimate'):
+            fields.pop('holding_value_gap', None)
+            fields.pop('holding_bounds', None)
+        if proposal.get('holding_value_gap'):
+            fields.pop('holding_estimate', None)
+        for key in ('holding_estimate', 'holding_bounds'):
+            bound = fields.get(key) or {}
+            if bound.get('valid_until') and millis(bound['valid_until']) <= millis(run['known_at']):
+                raise Conflict(name + ' needs a current ' + key + ' or an explicit economic gap')
+    refs = fields.pop('evidence', [])
+    if not isinstance(refs, list):
+        raise ValueError('supply valuation evidence as a list')
+    assets = fields.get('assets') or [name]
+    for asset in assets:
+        request = context['driver_requests'].get(asset)
+        if not request:
+            continue
+        drivers = fields.get('value_drivers')
+        if not isinstance(drivers, dict):
+            raise ValueError(name + ' needs the current driver assessment and compensation for waiting')
+        price = request['entry']
+        if 'entry' in drivers and drivers['entry'] != price:
+            raise Conflict('the price or evidence changed for ' + name)
+        fields['value_drivers'] = {**drivers, 'entry': price}
+    # Retain only cited economic originals. A pile of past quote packets or
+    # attachments on a prior decision is never carried along with the wording.
+    sources = unique([*refs, *proofs(fields)])
+    dec._evidence(sources, required=False)
+    for ref in sources:
+        if ref.get('type') == 'BLOB':
+            digest = ref['digest'].removeprefix('sha256:')
+            meta = db.metadata('trading.public.' + digest)
+            if not meta or not source_available(db, run, digest, meta, snapshot=snapshot):
+                raise Conflict(name + ' needs a new observation in place of ' + digest[:12])
+    return {**fields, 'evidence': sources}
+
+
+def market(db, run, params):
+    """Expand a review inside the original market transaction, before any writes."""
+    from . import trading, trading_brief
+    snapshot = trading.material(db, run)
+    if snapshot.get('market_binding'):
+        raise Conflict('read the existing frozen decision for this run')
+    context = trading.public_context(db, run)
+    key = params['work']
+    changes = trading_brief.delta(db, run, snapshot, context)
+    if changes['expired'] or changes['key'] != key:
+        raise Conflict('public facts or review window changed. Read trading.public with view=work')
+    current = context.get('current_market')
+    old = current['payload']['result'] if current else {}
+    packet = omit(params, 'work')
+    refs = [context['market_evidence'], *params.get('evidence', [])]
+    reviews = {}
+    for k, v in params.get('thesis_reviews', {}).items():
+        target = old.get('theses', {}).get(k)
+        if not target or ('target' in v and v['target'] != target):
+            raise Conflict('cycle subject changed: ' + k)
+        reviews[k] = {**v, 'target': target}
+    packet['thesis_reviews'] = reviews
+    if 'result' not in packet:
+        if not current or 'market' in packet and packet['market'] != dec.binding(current):
+            raise Conflict('reuse requires the exact current market')
+        return {**packet, 'market': dec.binding(current), 'evidence': unique(refs)}
+    version = current['version'] if current else 0
+    if 'market' in packet or packet.get('expected_version', version) != version:
+        raise Conflict('the assessment is not based on the current public decision')
+    body = dict(packet['result'])
+    values = body.get('valuations')
+    if not isinstance(values, dict) or not values:
+        raise ValueError('review each applicable product independently')
+    # No implicit carry of old conditions, research notes, or execution paths.
+    if body.keys() & {'scenario_sources', 'crosscheck', 'invalidation', 'value'}:
+        raise ValueError('submit scenarios and findings. Derived prose is supplied by the decision service')
+    prior = old.get('valuations', {})
+    expired = bool(changes['expired_inputs'])
+    expanded = {}
+    for name, item in values.items():
+        expanded[name] = _valuation(db, run, snapshot, context, name, item, None if expired else prior.get(name))
+    body['valuations'] = expanded
+    if set(body.get('assessments', {})).intersection(expanded):
+        raise ValueError('put the price judgement only in valuations for ' +
+                         ', '.join(sorted(set(body['assessments']).intersection(expanded))))
+    refs.extend(proofs(body))
+    return {**packet, 'result': body, 'expected_version': version, 'evidence': unique(refs)}
+
+
+def _previous(record):
+    payload = (record or {}).get('payload') or {}
+    result = payload.get('result') or {}
+    if not result:
+        return None
+    return select(result, 'decision', 'amount', 'reason', 'risk', 'opportunity_cost', 'valid_until',
+                  'conditions', 'planned_date', 'gap', 'invalidation')
+
+
+def personal(context, snapshot):
+    """One copy of common wallet, payment and exposure facts, never a new account total."""
+    members = {}
+    policy_set = context['policies']
+    current = context['current']
+    portfolio = context.get('portfolio')
+    holdings = context.get('spot_holdings') or {}
+    groups, plans, funds = {}, {}, {}
+    for subject, policy in policy_set.items():
+        row = current.get(subject)
+        members[subject] = {'subject': subject, 'expected_version': row['version'] if row else 0,
+                            'policy_basis': policy['basis'], 'account_basis': (policy.get('account_view') or {}).get('basis'),
+                            'previous': _previous(row)}
+        plans[subject] = omit(policy, 'planning_funds', 'account_view', 'prior_topup')
+        if policy.get('planning_funds'):
+            view = omit(policy['planning_funds'], 'cost_account')
+            if not funds:
+                funds = view
+            elif funds != view:
+                plans[subject]['planning_funds'] = view
+        if policy.get('prior_topup'):
+            topup = policy['prior_topup']
+            groups = {**omit(topup, 'groups'), 'groups': {
+                name: select(value, 'decision', 'amount', 'reason', 'watch', 'economics', 'access', 'order')
+                for name, value in topup.get('groups', {}).items()}}
+    hedge = context['hedge_advice']
+    advice = dict(hedge)
+    if hedge.get('policy'):
+        from .trading_policy import POSITION_SUBJECT
+        policy = hedge['policy']
+        advice.update(subject=POSITION_SUBJECT,
+                      expected_version=(hedge.get('current') or {}).get('version', 0), policy_basis=policy['basis'],
+                      policy=omit(policy, 'account_view'),
+                      account=omit(policy.get('account_view') or {}, 'accounts', 'holdings'))
+    values = context['market_inputs']
+    selected = {k: v for k, v in values.items() if not k.startswith(('valuation/', 'assessment/')) or
+                k in ('assessment/BTC', 'assessment/SPX', 'assessment/NDX', 'assessment/BTCUSDT-PERP')}
+    selected.update({k: _series(v) for k, v in values.items() if k.startswith('valuation/')})
+    account = context.get('account_snapshot') or {}
+    holding = {**select(holdings, 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios'),
+               'holdings': {asset: omit(row, 'acquisition_cost') for asset, row in holdings.get('holdings', {}).items()}}
+    costs = account.get('cost_account') or {}
+    return {'members': members, 'expected_version': (portfolio or {}).get('version', 0),
+            'market': context['market'], 'evidence': [{'type': 'BLOB', 'digest': snapshot['market']}],
+            'market_inputs': selected, 'market_keys': list(values),
+            'policies': plans, 'planning_funds': funds, 'prior_topup': groups, 'hedge': advice, 'spot': holding,
+            'account': select(account, 'reference', 'scopes', 'evidence_checks', 'account_window_start',
+                              'position_owner', 'trading_bots_refresh', 'valuation_marks'),
+            'cost_account': omit(costs, 'positions'), 'review': context['review'],
+            'previous_choice': (portfolio or {}).get('payload', {}).get('choice'),
+            **select(context, 'spot_comparisons', 'cloud_reviews', 'scenario_review', 'thesis_sources')}

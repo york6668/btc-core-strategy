@@ -221,8 +221,13 @@ def comparison_cash(cash, request):
         raise ValueError('funding_basis must be VERIFIED or CONDITIONAL')
     if trial == 'CONDITIONAL' and ('conditional_base' not in cash or request.get('decision') == 'BUY'):
         raise Conflict('a conditional budget cannot fund a purchase')
+    # The real cash limit and the amount used to compare alternatives are
+    # independent. An explicit verified-only preview can still inspect the
+    # former. It may not erase the conditional comparison at adoption.
+    independent = request.get('decision') in ('WAIT', 'UNRESOLVED')
     if ('conditional_base' in cash and request.get('decision') != 'BUY'
-            and (trial == 'CONDITIONAL' or not Decimal(cash.get('base') or 0) and trial != 'VERIFIED')):
+            and (trial == 'CONDITIONAL' or (not Decimal(cash.get('base') or 0)
+                 and (independent or trial != 'VERIFIED')))):
         return {**cash, 'base': cash['conditional_base'], 'verified_base': cash.get('base'),
                 'after_contributions': cash['conditional_dates'], 'conditional_only': True}
     return cash
@@ -1000,6 +1005,11 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
         result['loss_comparison'] = trading_recovery.loss_comparison(cases, request)
     if offered_pct and not any(Decimal(c['pct']) == offered_pct for c in cases):
         raise ValueError('include the quoted percentage in the size comparison')
+    from .trading_valuation import compare_offer
+    for case in cases:
+        levels = compare_offer(terms, case)
+        if levels:
+            case['value_comparison'] = levels
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
 
 
@@ -1943,16 +1953,16 @@ def required_details(plan):
         if not group.get('recovery'):
             continue
         review = group['recovery']
-        if (review.get('edge_pct') or review.get('conditional') or group.get('research_only')
-                or review.get('partial_comparison_pct') or review.get('missing_exit')
+        if (review.get('edge_pct') or review.get('conditional') or review.get('missing_exit')
+                or (group.get('research_only') or {}).get('rule_review') == 'RECONSIDER'
                 or 'IMPAIRED' in review.get('constraints', ()) or 'RANGE_CROSSES_COST' in review.get('constraints', ())):
-            detail = scenario_text(group)
+            detail = scenario_text(group, decision_only=True)
             if detail:
                 clauses.append(detail)
     return clauses
 
 
-def scenario_text(group):
+def scenario_text(group, *, decision_only=False):
     if group.get('recovery'):
         lines = []
         if group.get('review_existing'):
@@ -2022,6 +2032,10 @@ def scenario_text(group):
             lines.append(f"按同情景的 {paired['unit']} 比价和对应基准币价值配对，"
                          f"扣费后整组净变化为 {paired['low']} 至 {paired['high']} {paired['currency']}，{decision}。")
         study = group.get('research_only')
+        if decision_only:
+            if study and study.get('rule_review') == 'RECONSIDER':
+                lines.append('原配比值得复评，未据此改变资金安排。' + study['tradeoff'])
+            return ' '.join(lines)
         if study:
             trial, unit = study['candidate'], group['currency']
             rule = {'KEEP': '建议保留原配比', 'RECONSIDER': '值得重新讨论配比', 'UNRESOLVED': '改配依据待核'}
@@ -2085,7 +2099,7 @@ def summary(choice):
                      + ('、'.join(pending) + '的金额尚未确定，未计入合计。' if pending else ''))
     for key, row in plan['groups'].items():
         lines.append(action_text(group_actions[key]) + '。' + (row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']) +
-                     scenario_text(row) + ' ' + row['reconsider_when'])
+                     scenario_text(row, decision_only=True) + ' ' + row['reconsider_when'])
     combined = plan.get('combined') or {}
     if 'room_after_next' in combined and sum(row['decision'] == 'BUY' for row in plan['groups'].values()) > 1:
         lines.append(f"按各组同时再补的情景，两币合计余 {Decimal(combined['room_after_next']):.2f} U。")

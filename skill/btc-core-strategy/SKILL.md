@@ -7,7 +7,7 @@ description: 为配置指定的交易系统项目维护独立市场研判、资�
 
 按[交易系统闭环](references/closed-loop.md)承接本轮职责，通过已部署的[项目主任务入口](../../tasks/hourly.md)取得当前材料、提交结果和恢复未决工作。主任务负责研判、实质核验、采纳和反馈；按需要由原生研究作者独立解决具体证据或判断问题。服务持有正式结果和后续状态，项目资料持有已确认个人事实，部署负责原生执行、用量与目的地。
 
-固定运行后先用 `trading.open {view:"brief"}` 读取正式公开首层，按 [同轮取证和等待](../../tasks/hourly.md#同轮取证和等待) 和 [原件核对](../../tasks/hourly.md#原件核对) 批量取得对应原值。按[当前方法](references/effective-decisions.md)判定各项是否重算、失效或需新证据。版本和方法变化时对在用状态逐项重判。
+固定运行先取原生状态中的 native_entry，并用 enter --briefing 在同一回执里读全固定方法。沿任务正文的 h.open、h.market、h.compare、h.hedge、h.portfolio 执行。正常轮不再临时翻查源码、拼装文件或试猜字段。先用 `trading.open {view:"work"}` 读取正式公开首层，按 [同轮取证和等待](../../tasks/hourly.md#同轮取证和等待) 和 [原件核对](../../tasks/hourly.md#原件核对) 批量取得对应原值。按[当前方法](references/effective-decisions.md)判定各项是否重算、失效或需新证据。版本和方法变化时对在用状态逐项重判。
 
 公开来源、云端研究、助手活动、账户及投递回执均由原生原件和正式数据入口独立完成。缺项只限制实际依赖的判断，全轮不搜索、不开浏览器、不抓 HTML。明确拒绝不改道，未明效果核原操作。
 
@@ -23,7 +23,7 @@ description: 为配置指定的交易系统项目维护独立市场研判、资�
 
 临时查仓先看已有原件，需要新读数且接口能回答时按[用户临时查仓](references/binance-web.md#用户临时查仓)复用现有钥匙串和当前程序。无需新交易轮或重新录入密钥。
 
-当前市场独立冻结后用 `trading.personal {view:"brief"}` 取得本轮首层。客户端复用原 `trading.personal_ready` 和政策绑定。按[小时任务绑定](references/binance-web.md#小时任务绑定)核对签名证据及实际覆盖。按[选择与金额](references/effective-decisions.md#选择与金额)分别审查资金、持仓、托管信用与权利、净价格及费用。
+当前市场独立冻结后用 `trading.personal {view:"work"}` 取得本轮首层。客户端复用原 `trading.personal_ready` 和政策绑定。按[小时任务绑定](references/binance-web.md#小时任务绑定)核对签名证据及实际覆盖。按[选择与金额](references/effective-decisions.md#选择与金额)分别审查资金、持仓、托管信用与权利、净价格及费用。
 
 按[上涨、回撤与修复](references/decision-design.md#上涨回撤与修复)把现价透支、持有价值变化和金融系统传导分开判断。用每个产品的 `thesis_keys` 关联实际依赖的公开论点。报价未变也要重评已变化的风险，撤销失效的防御理由，分别裁决定投、额外分批、持有与保护。
 

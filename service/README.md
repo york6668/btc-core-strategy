@@ -4,7 +4,7 @@
 
 业务版本按对象在写入事务中分配。首次创建用 0，精确引用用服务返回的整数身份或 vYYYYMMDD-NN 日期号。按首次写入的日本日期和当日持久序号展示。替代关系按 revision_index 显式前后版本与 replaced_ms 读取。只在初次迁移时从完整序列建立索引，清理后不重排。
 
-按[有效判断](../skill/btc-core-strategy/references/effective-decisions.md)核查条件窗口、投资比较、组合首选和当前依赖。`trading.open`、`trading.public`、`trading.personal` 使用 view=brief 和同一阶段的精确 paths，按 changes.key 复查。`trading.source` 可按 digests 批量取当前原件。
+按[有效判断](../skill/btc-core-strategy/references/effective-decisions.md)核查条件窗口、投资比较、组合首选和当前依赖。`trading.open`、`trading.public`、`trading.personal` 使用 view=work 读取当期判断输入，按 changes.key 用 view=brief 和同一阶段的 paths 复查。`trading.source` 可按 digests 批量取当前原件。
 
 现有节点由宿主受控入口提交 `trading.*` 请求。市场判断、组合及成员决定、原条件复核和发件箱由同一 MySQL 写入端登记。个人阶段的 `trading.personal` 给出政策日、预算、市场依据和待复评的公开变化。`trading.portfolio_decision` 在一次事务内保存全部有效月度组、独立现货机会及其依赖，USDC 和 USDT 按 1:1 合并计算可调配余额、待扣金额和按日预留的定投。每笔成交保留原结算币。`trading.personal {"hedge_only":true}` 返回主账户各钱包的底层持仓、已核取得成本、合约仓位观察与冻结市场；`trading.hedge_advice` 独立保存加强、维持或减弱保护的建议。各入口结清自己已评估的公开变化。常态按计划足额建议，偏离时登记重大风险、等待代价与恢复条件。交易事实可按原身份单独查询。新个人报告引用相应的组合决定；已登记投递沿原件和原身份恢复。公共查询可从既有 MCP 使用，个人资料、状态写入和原生投递经宿主准入后的正常任务入口。
 
@@ -62,6 +62,8 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 `backup --directory <新目录>` 在空闲边界取得 MySQL 一致性读视图，保护复制期间仍被使用的原件。`restore-database --directory <恢复集>` 只写空数据库及空对象根。校验清单、完整内容、表、字段与外键，并按恢复时刻再次排除已失效的状态。
 `expiry-preview --manifest <新清单>` 只读取源库和文件，列出精确身份、逻辑字节与 SHA-256。获对应确认后 `expiry-apply --manifest <原清单> --approved-sha256 <确切摘要> --recovery <较新的同节点恢复集>` 按当前引用取交集。未获确认时不执行物理删除。
 `maintenance-loop` 同一工作进程记录识别、失效、恢复集、删除及核验结果。按[运行维护](../skill/btc-core-strategy/references/runtime-maintenance.md)分别核表行、文件、备份、实际分配与可用空间。勿为分析重启共享数据库。
+现有主机流程审计以 `node_pipeline.py` 只读核原生小时登记和对应的实际运行身份。`pipeline.status` 核最近已结束一轮的固定发布、正式市场、账户、组合、反馈和原渠道回执，以及正在运行的身份。权限失败、服务中断、逾期反馈和身份不一致独立报警。旧策略文件不再证明调度或当前决定。
+
 ## 持续验证
 
 验证依据当前变化及真实消费者选择 CLI/MCP、并发、版本冲突、数据生命周期、备份恢复及故障恢复等必要行为。案例、合成输入与临时 Compose 由本次任务在仓库外或忽略位置管理；原运行器和锁定案例不进入正式源码，也不成为后续启动条件。

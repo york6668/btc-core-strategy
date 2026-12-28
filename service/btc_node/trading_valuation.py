@@ -94,13 +94,16 @@ def compare_offer(terms, case):
     outcome = {}
     for item in terms.values():
         drivers = item.get('value_drivers') or {}
-        if not drivers.get('cases'):
+        if not drivers.get('entry') or 'return_pct' not in drivers:
             continue
-        asset = item['holding_estimate']['asset']
+        asset = (item.get('holding_estimate') or {}).get('asset') or next(iter(item.get('assets', [])), None)
         unit = case.get('leg_values', {}).get(asset, {}).get('entry')
         if not unit:
             continue
         target = Decimal(unit) * (1 + Decimal(drivers['return_pct']) / 100)
+        if not drivers.get('cases'):
+            outcome[asset] = {'minimum_terminal_value': dec._amount_text(target), 'comparison': 'UNRESOLVED'}
+            continue
         ceiling = max(Decimal(c['high']['supported_value']) for c in drivers['cases'].values())
         floor = min(Decimal(c['low']['supported_value']) for c in drivers['cases'].values())
         outcome[asset] = {'minimum_terminal_value': dec._amount_text(target),
@@ -165,13 +168,26 @@ def assess(db, asset, raw, sources, valuation, at):
     if (not isinstance(facts, dict) or not isinstance(gaps, dict) or facts.keys() & gaps.keys()
             or facts.keys() | gaps.keys() != required):
         raise ValueError('cover each ' + asset + ' driver once in value_drivers.facts or gaps: ' + ','.join(DRIVERS[asset]))
-    for term in facts.values():
+    for key, term in facts.items():
         if not isinstance(term, dict):
             raise ValueError('each operating fact requires source and quote')
-        _read(db, term, sources, at)
+        if key == 'staking_net' and term.get('basis') == 'FINALIZED_POOL_DELTA_INCLUDING_REWARDS':
+            from .economic_inputs import stake_change
+            left, right = term['prior'], term['source']
+            if left not in sources or right not in sources:
+                raise Conflict('the staking delta requires both finalized BNB observations')
+            start, end = [db.value(ref['digest'].removeprefix('sha256:')) for ref in (left, right)]
+            if (term != stake_change(end, start, right, left)
+                    or max(millis(x['known_at']) for x in (start, end)) > millis(at)):
+                raise Conflict('use the actual change of the two comparable pools known by this cutoff')
+        else:
+            _read(db, term, sources, at)
     for term in gaps.values():
         dec._text(term, 'what observation could close the economic gap')
     output = {'facts': facts, 'gaps': gaps, 'test': dec._text(raw.get('test'), 'independent countercase or threshold test')}
+    if raw.get('limitations'):
+        output['limitations'] = {k: dec._text(v, 'limitation of the available measurement')
+                                 for k, v in raw['limitations'].items() if k in facts}
     price = raw.get('entry')
     if price is None:
         output['price_gap'] = dec._text(raw.get('price_gap'), 'why a comparable price is unavailable')
@@ -191,6 +207,17 @@ def assess(db, asset, raw, sources, valuation, at):
     output.update(entry=price, return_pct=dec._amount_text(rate),
                   return_basis=dec._text(raw.get('return_basis'), 'economic compensation for risk and waiting'),
                   minimum_terminal_value=dec._amount_text(target))
+    if target <= 0:
+        raise ValueError('the minimum terminal value must be positive')
+    if asset == 'BNB' and facts.get('circulating', {}).get('unit') == 'BNB':
+        # A sensitivity, not a forecast of unchanged supply. Supply already
+        # reflects past burns. Only forward flows enter the dated scenarios.
+        supply = Decimal(facts['circulating']['value'])
+        if supply <= 0:
+            raise ValueError('circulating supply must be positive')
+        output['flat_supply_sensitivity'] = {
+            'required_balances': dec._amount_text(target * supply), 'currency': price['unit'],
+            'per_additional_bnb': dec._amount_text(target)}
     cases = raw.get('cases', {})
     if gaps:
         if not valuation.get('holding_value_gap'):

@@ -25,8 +25,8 @@ REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V4'
-MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V1'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V5'
+MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V2'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
@@ -154,6 +154,8 @@ def _horizon(result, run, *, personal=False, allow_empty=False):
     horizon = {'valid_until': result['valid_until'],
                'conditions': _conditions(result.get('conditions'), valid_until=expiry,
                                          personal=personal, allow_empty=allow_empty)}
+    if any(millis(item['close_at']) <= max(cutoff, millis()) for item in horizon['conditions']):
+        raise Conflict('a closed observation cannot enter a new decision')
     if 'retired_conditions' in result:
         if not isinstance(result['retired_conditions'], list):
             raise ValueError('retired conditions must be a list of original conditions and reasons')

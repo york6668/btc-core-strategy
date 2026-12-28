@@ -93,7 +93,7 @@ def delta(db, run, snapshot, context, *, personal=False):
     market = context.get('market_inputs') if personal else None
     method = decisions.ALLOCATION_METHOD if personal else decisions.MARKET_METHOD
     previous = db.metadata('trading.baseline.' + phase) or {}
-    same_method = previous.get('method') == method and previous.get('release') == run['method_version']
+    same_method = previous.get('method') == method
     old = previous.get('factors', {}) if same_method else {}
     new = factors(db, snapshot, personal=personal, policies=policies, market=market)
     changes, refreshed, impacts = [], [], set()
@@ -130,7 +130,12 @@ def delta(db, run, snapshot, context, *, personal=False):
              'market_binding': snapshot.get('market_binding'), 'expires_ms': expiry}
     if personal:
         scope.update(account=snapshot.get('account_snapshot'), policies=policies,
-                     current=context.get('current'), portfolio=context.get('portfolio'))
+                     current=context.get('current'), portfolio=context.get('portfolio'),
+                     hedge_reference=(context.get('hedge_advice') or {}).get('current'),
+                     hedge_policy=((context.get('hedge_advice') or {}).get('policy') or {}).get('basis'))
+    else:
+        scope.update(market_head=_record(context.get('current_market')), theses=context.get('theses'),
+                     drivers=context.get('driver_requests'))
     return {'key': _hash(scope), 'expires_ms': expiry, 'rebuild': not same_method,
             'changed': changes, 'removed': sorted(old.keys() - new.keys()), 'source_refresh': refreshed,
             'affected': sorted(impacts), 'due': len(context.get('review_targets', ())),
@@ -181,8 +186,10 @@ def _window(series):
 
 
 def read(db, run, snapshot, context, params, *, personal=False):
-    if params.keys() - {'view', 'paths', 'key'} or params.get('view') != 'brief':
-        raise ValueError('use view=brief, optional paths and the same phase key')
+    if params.keys() - {'view', 'paths', 'key'} or params.get('view') not in ('brief', 'work'):
+        raise ValueError('use view=work or view=brief, optional paths and the same phase key')
+    if 'paths' in params and params['view'] != 'brief':
+        raise ValueError('use view=brief with paths to select individual fields')
     changes = delta(db, run, snapshot, context, personal=personal)
     if 'paths' in params and 'key' not in params:
         raise ValueError('select exact fields with the changes.key of this public or personal brief')
@@ -218,4 +225,7 @@ def read(db, run, snapshot, context, params, *, personal=False):
                    theses={k: list(v) for k, v in context.get('theses', {}).items()},
                    holding_inputs={k: list(v) for k, v in context.get('holding_inputs', {}).items()},
                    research=[_record(r) for r in context.get('research', [])])
+    if params['view'] == 'work':
+        from . import trading_work
+        out['work'] = trading_work.personal(context, snapshot) if personal else trading_work.public(context)
     return out

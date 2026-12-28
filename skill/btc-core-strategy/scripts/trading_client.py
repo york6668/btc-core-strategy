@@ -522,7 +522,7 @@ def request(config, run_id, arguments, stdin):
         return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':
-        if params and params != {'view': 'brief'}:
+        if params and params not in ({'view': 'brief'}, {'view': 'work'}):
             raise ValueError('the native collecting entry takes its inputs from the original sources')
         previous = call('trading.public', params)
         if previous['ok']:
