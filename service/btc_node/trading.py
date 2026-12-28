@@ -3390,7 +3390,9 @@ def feedback(db, run, release, action, params):
             return {'day': before['day'], 'daily_due': before['daily_due'],
                     'base_report_id': (delivery.report_base(db, target, identity_only=True) or {}).get('report_id'),
                     'outstanding_feedback': len(before['obligations']),
-                    'outstanding_attempts': len(before['reconcile'])}
+                    'outstanding_attempts': len(before['reconcile']),
+                    **({'dispatch_blocked': {'code': before['dispatch_blocked']['code'], 'ready_to_send': False}}
+                       if before.get('dispatch_blocked') else {})}
         market = frozen_market(db, run)
         if not params or set(params) == {'writing_inputs'} or 'decision_id' in params:
             joint = trading_portfolio.current(db)
@@ -3414,6 +3416,8 @@ def feedback(db, run, release, action, params):
                           'pending_report_ids': [item['report_id'] for item in status.get('pending', ())],
                           'reconcile_report_ids': [item['report_id'] for item in status['reconcile']],
                           'writing_inputs': {'allocation': {'status': 'NEEDS_ADOPTION'}}}
+                if status.get('dispatch_blocked'):
+                    result['dispatch_blocked'] = status['dispatch_blocked']
                 if not params and (notice := delivery.spot_display_review(db, status['reconcile'])):
                     result['spot_display_review'] = notice
                 if 'decision_id' in params:
@@ -3432,6 +3436,8 @@ def feedback(db, run, release, action, params):
             if params:
                 raise ValueError('request the report writing inputs separately from prior decision displays')
             from .trading_report_inputs import previous_display, prior_position, writing_inputs
+            if block := delivery.capacity_block(db, target, at=run['known_at']):
+                edition['dispatch_blocked'] = block
             portfolio = trading_portfolio.current(db)
             due = delivery.allocation_correction(db, base, portfolio, reference(market))
             if due:
@@ -4560,6 +4566,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
             result['silent_hedge'] = reviewed
     if snapshot.get('market_binding') and outcome == 'REPORT_REQUIRED':
         trading_fund_flows.check_report(db, snapshot['market_binding'], result['reason'])
+        if target and (block := delivery.capacity_block(db, target, at=run['known_at'])):
+            result['dispatch_blocked'] = block
     if unchanged_spot_risk is not None:
         result['unchanged_spot_risk'] = unchanged_spot_risk
     if correction:

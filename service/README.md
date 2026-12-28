@@ -48,6 +48,7 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 | `UNKNOWN` | `schema=BTC_UNCONFIRMED_READBACK_V1`，`attempt_id,checked_at,record_refs,detail`。登记实际回读及仍无法确认的效果。 |
 | `NOT_SENT`、`BLOCKED` | `schema=BTC_CLOUD_READBACK_V5`，`destination,checked_at,attempt_id,request_ref,assistant,record_refs,absence_confirmed,review,dispatch_evidence`。`request_ref`、`assistant`、`review` 为 null，`absence_confirmed=true`。`dispatch_evidence` 包含 `outcome=NOT_DISPATCHED,record_ref,detail`，其中 `record_ref` 必须列入 `record_refs`。适用于原生记录明确表明本次未派发。 |
 
+- **接收会话已满。** 原生工具返回 `isError=true` 且 `detail.code=conversation_too_large` 时，核目标会话、同一尝试、原游标之后的真实请求与派发结果。确切未派发才登记 `BLOCKED`，在 `dispatch_evidence` 增加 `code="conversation_too_large"` 并列出原生记录引用。其他报错不得填此码。空白回读本身不足以证明未派发。原受理、请求已绑定、超时或相互矛盾的证据要沿原尝试查明。`dispatch_blocked` 保留应报义务并停止向已满地址继续发送。
 - **运输受理。** 使用发送工具实际返回的记录引用。仅返回目标聊天 ID 时，该回执只支持受理。已经读到原请求时可直接登记 `BIND_REQUEST`。
 - **实际请求。** 在目标聊天回读中找到游标之后实际提交的 `userMessage`，使用其 `id` 和完整正文作为 `request_ref`、`request_body`，用所属回合的 `startedAt` 作 `request_started_at`。把实收请求身份列入 `record_refs`。
 - **实际正文。** 从同一完成回合取得 `agentMessage`。`assistant` 包含 `record_ref,parent_request_ref,role,body,completed,tool_calls,completed_at`。使用 `agentMessage.id`、原 `userMessage.id`、`role=assistant`、实收原文、实际完成状态、回合实际工具调用和该回合的 `completedAt`。请求与助手身份都列入 `record_refs`。传入 `tool_calls` 的实际列表，已核无调用时给 `[]`。数字、布尔值和空值均不能证明无调用。列表缺失或类型错误时回读原回合，沿原尝试、请求与助手记录重新提交核收，不能据此更正正文或重发。无法确认仍按原尝试处理。

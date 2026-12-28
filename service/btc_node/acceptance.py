@@ -447,8 +447,12 @@ def pipeline(db, *, run_ref, active_ref=None):
     if outcome == 'REPORT_REQUIRED' and feedback.get('report_id') not in {r['report_id'] for r in receipt['receipt_links']}:
         errors.append('REPORT_NOT_CONFIRMED')
     context = delivery.context(db, destination=target)
-    if context['archived_attempts'] or any(not active_ref or item.get('run_ref') != active_ref or
-            item.get('status') == 'UNKNOWN' for item in context['reconcile']):
+    block = context.get('dispatch_blocked')
+    if block:
+        errors.append('REPORT_DESTINATION_FULL')
+    if context['archived_attempts'] or any((not block or item.get('report_id') != block['report_id'])
+            and (not active_ref or item.get('run_ref') != active_ref or item.get('status') == 'UNKNOWN')
+            for item in context['reconcile']):
         errors.append('DELIVERY_RECONCILIATION_REQUIRED')
     if any(not active_ref or item.get('run_ref') != active_ref for item in context['pending']):
         errors.append('UNFINISHED_REPORT')

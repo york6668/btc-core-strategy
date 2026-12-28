@@ -1674,6 +1674,50 @@ def position_already_displayed(db, destination, record, at):
     return True
 
 
+def _capacity_block(record, at):
+    # A full conversation is terminal for the destination. A generic failure,
+    # an uncertain send, and a rejection of one report have different scopes.
+    if record.get('status') != 'BLOCKED' or not record.get('report_id'):
+        return None
+    receipt = record.get('receipt') or {}
+    proof = receipt.get('dispatch_evidence') or {}
+    attempt = record.get('attempt') or {}
+    code = proof.get('code')
+    if not code:
+        # The original non-dispatch receipt quotes the native error verbatim.
+        if not re.search(r'\bisError=true[、, ]+detail\.code=conversation_too_large\b', proof.get('detail') or ''):
+            return None
+        code = 'conversation_too_large'
+    if (code != 'conversation_too_large' or attempt.get('request_ref') or attempt.get('request')
+            or (record.get('transport') or {}).get('status') in ('ACCEPTED', 'PROCESSING')
+            or attempt.get('destination') != record.get('destination')
+            or not receipt.get('checked_at') or millis(receipt['checked_at']) > millis(at)):
+        return None
+    _non_dispatch(record, receipt)
+    return {'code': code, 'ready_to_send': False, 'report_id': record['report_id'],
+            'attempt_id': attempt['attempt_id'], 'checked_at': receipt['checked_at']}
+
+
+def _channel_block(records, destination, at):
+    channel = _channel(destination)
+    for item in records:
+        if item.get('destination') and _channel(item['destination']) == channel:
+            block = _capacity_block(item, at)
+            if block:
+                return block
+    return None
+
+
+def capacity_block(db, destination, *, at=None):
+    return _channel_block(_records(db, destination), destination, at)
+
+
+def _require_dispatchable(db, destination):
+    if capacity_block(db, destination):
+        raise Conflict('conversation_too_large. Delivery to the full conversation is blocked. '
+                       'Keep feedback due and continue decision review without a new dispatch')
+
+
 def context(db, *, destination, at=None, readback=False):
     at = utc(at)
     day = at.astimezone(DAY).date().isoformat()
@@ -1700,7 +1744,9 @@ def context(db, *, destination, at=None, readback=False):
                 record = {**record, 'body': _body(db, record)}
             reconcile.append(record)
     delivered_today = bool(credited and millis(credited['completed_at']) <= millis(at))
+    blocked = _channel_block(reconcile, destination, at)
     return {'day': day, 'daily_due': not delivered_today, 'last_delivered': last,
+            **({'dispatch_blocked': blocked} if blocked else {}),
             'obligations': obligations, 'pending': pending, 'reconcile': reconcile,
             'due_obligation_ids': [item['obligation_id'] for item in obligations if item['status'] == 'OPEN'
                                    and (item['due_at'] is None or utc(item['due_at']) <= at)],
@@ -1998,6 +2044,7 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
             supersedes=None, support=None, legacy_coverage=None, decision_coverage=None, position_line=None,
             feedback_assessment=None):
     destination = validate_destination(destination)
+    _require_dispatchable(db, destination)
     for value, name in ((body, 'frozen report body'), (reason, 'report reason'), (run_ref, 'original run')):
         _text(value, name)
     if type(complete) is not bool:
@@ -2137,6 +2184,7 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None):
     if value['status'] not in {'PENDING', 'NOT_SENT_CONFIRMED'} or value.get('superseded_by'):
         return {'report_id': report_id, 'ready_to_send': False, 'status': value['status'],
                 'attempt_id': (value.get('attempt') or {}).get('attempt_id')}
+    _require_dispatchable(db, destination)
     if not value.get('document', {}).get('public_market'):
         raise Conflict('recompose this unsent draft with independently frozen public sections and its original obligations')
     _check_report_base(db, destination, value['document']['base_report_id'])
@@ -2272,13 +2320,17 @@ def _non_dispatch(value, receipt):
            'authoritative non-dispatch record')
     refs = _attempt_receipt(receipt, value, checked='checked_at')
     proof = receipt['dispatch_evidence']
-    _exact(proof, 'outcome record_ref detail', 'non-dispatch evidence')
+    code = isinstance(proof, dict) and 'code' in proof
+    _exact(proof, 'outcome record_ref detail' + (' code' if code else ''), 'non-dispatch evidence')
+    if code and proof['code'] != 'conversation_too_large':
+        raise ValueError('only an explicit native full-conversation error is a destination capacity limit')
     _text(proof['detail'], 'actual non-dispatch explanation')
     if (receipt['schema'] != 'BTC_CLOUD_READBACK_V5' or receipt['absence_confirmed'] is not True
             or any(receipt[key] is not None for key in ('request_ref', 'assistant', 'review'))
             or proof['outcome'] != 'NOT_DISPATCHED' or proof['record_ref'] not in refs
-            or value['attempt'].get('request')):
-        raise Conflict('empty readback or a bound sent request does not establish non-dispatch')
+            or value['attempt'].get('request') or value['attempt'].get('request_ref')
+            or (value.get('transport') or {}).get('status') in ('ACCEPTED', 'PROCESSING')):
+        raise Conflict('a missing readback or an accepted or bound request does not establish non-dispatch')
 
 
 def _finalize_feedback(db, value, receipt):
@@ -2943,6 +2995,9 @@ def record(db, *, report_id, action, receipt):
     elif action in {'NOT_SENT', 'BLOCKED'}:
         _non_dispatch(value, receipt)
         added = {'status': 'BLOCKED' if action == 'BLOCKED' else 'NOT_SENT_CONFIRMED', 'receipt': receipt}
+        if receipt['dispatch_evidence'].get('code') and (action != 'BLOCKED'
+                or not _capacity_block({**value, **added}, None)):
+            raise Conflict('a conversation limit requires a verified BLOCKED attempt with no accepted request')
     else:
         raise ValueError('unsupported native delivery action')
     result = {**value, **added}

@@ -399,6 +399,8 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 公开风险先行投递时，在同一获准工具编排内解析回执、把原请求字节直接交给已核目的地，回读正文在该编排内核对并登记。公开研判上下文只接收投递身份、状态和核对结果，不打印 request_body、个人段落或完整回读。按[正式服务的原生投递回执接口](../../../service/README.md#原生投递回执)登记工具受理、绑定实际原请求并核对其完成正文。投递回执和源稿保留原身份。效果无法确认时沿原尝试保留 UNKNOWN。明确拒绝时只停止对应发送，沿原证据保留义务。失败及未知范围、回读和更正按[当前交付方法](market-reporting.md#当前交付)处理。
 
+接收会话已满只限制该地址的后续投递。原生返回 `detail.code=conversation_too_large` 时先核原锚点后是否有本次请求。明确未派发且没有相反的受理或请求绑定证据时登记 BLOCKED 和原错误码。发出与否不确定时记 UNKNOWN。已有 `dispatch_blocked` 的后续轮继续核独立判断、反馈与保护，记录应报内容及限制，不向满额目标生成新的发送尝试。只在用户另行指定接收会话后沿核实的新配置恢复，先按当前判断重评未结反馈。不得补发过期正文或跨目的地复用已送达凭证。
+
 同轮核收用 `const r=await h.attempt(report_id,attempt_id)`。传本次 begin_delivery 的两个原值。先核 r.status，DELIVERED 仅核时间和回执。发送中或待核时，r.body 是原冻结正文，r.attempt.anchor_ref 是原游标，r.attempt.request?.request_ref 是已核请求。只查同一目标的原请求和实际回复，原生请求体取实际 userMessage。不得由冻结正文推造请求、替代实收或重发。跨轮采用后从 f.reconcile 双键定位原尝试。
 
 核收的 `review` 必须带 `reviewer_role="MAIN"`、实际 `agent_id`、`source_hash` 取冻结的 body_hash、使用固定客户端可省略 `display_hash`，客户端按实际 assistant.body 全文的 UTF-8 字节生成 SHA-256，服务对原展示独立核对。已传摘要不会被覆盖。`bindings=[]`、`checks={}`，`unresolved_issues` 是如实列出的未决问题。URL 被平台改写时也不能把两份哈希相互套用。核收时 `assistant.tool_calls` 给同一原生回合的实际调用列表，已核无调用给 `[]`。类型错误只修回读材料，核实原请求和完成回合再按原身份 CONFIRM。不能凭计数认定无调用，也不能因此换稿重发。

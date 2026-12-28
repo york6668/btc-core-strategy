@@ -125,6 +125,7 @@ def _regular_close(row, latest, cutoff, received_at, zone):
             return None
         if opened <= fetched < closed:
             return None
+        delayed = False
         if fetched < opened:
             # The feed already declares the next session. The latest completed
             # bar can precede a weekend, a holiday or an early close.
@@ -133,8 +134,21 @@ def _regular_close(row, latest, cutoff, received_at, zone):
                 return None
             until = opened
         else:
-            if bar != opened or max(opened, traded) > closed or closed > horizon:
+            if bar != opened or closed > horizon:
                 return None
+            if traded > closed:
+                # NYSE Rule 7.35B allows the closing auction to finish after
+                # continuous trading. Limit this treatment to the closing minute
+                # and verify regular-session volume as well as the final price.
+                volume = row['indicators']['quote'][0].get('volume') or []
+                if (meta.get('exchangeName') != 'NYQ' or meta.get('instrumentType') != 'EQUITY'
+                        or meta.get('hasPrePostMarketData') is not True
+                        or traded.replace(second=0) != closed.replace(second=0)
+                        or len(volume) != len(times) or type(volume[-1]) is not int or volume[-1] <= 0
+                        or type(meta.get('regularMarketVolume')) is not int
+                        or volume[-1] != meta['regularMarketVolume']):
+                    return None
+                delayed = True
             # Without a declared next open, stop at the earliest possible regular
             # opening. A later receipt can establish a holiday or changed session.
             until = opened + timedelta(days=1)
@@ -149,7 +163,8 @@ def _regular_close(row, latest, cutoff, received_at, zone):
                 or price != last.quantize(tick)):
             return None
         return {'session': str(latest[0]), 'price_usd': str(price), 'as_of': stamp(traded),
-                'received_at': stamp(fetched), 'valid_until': stamp(until)}
+                'received_at': stamp(fetched), 'valid_until': stamp(until),
+                **({'scheduled_close': stamp(closed)} if delayed else {})}
     except ERRORS:
         return None
 

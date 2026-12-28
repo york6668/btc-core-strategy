@@ -530,7 +530,9 @@ TRADING_FIELDS = {
                        ['report_id', 'anchor_ref', 'expected_destination']),
     'record_delivery': ({'report_id': TEXT, 'action': TEXT, 'receipt': {**OBJECT, 'description':
                          'For CONFIRM and CONFIRM_ARCHIVED use the original assistant.tool_calls list, [] if '
-                         'verified empty. A count is not a valid readback. Recheck the same turn without resending.'}},
+                         'verified empty. A count is not a valid readback. Recheck the same turn without resending. '
+                         'For a verified NOT_DISPATCHED attempt with the exact native error conversation_too_large, '
+                         'record BLOCKED with dispatch_evidence.code=conversation_too_large.'}},
                         ['report_id', 'action', 'receipt']),
 }
 TRADING_FIELDS['preview_report'] = TRADING_FIELDS['report']
