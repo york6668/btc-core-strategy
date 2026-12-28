@@ -509,8 +509,9 @@
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
         "Read an existing public source with h.get('source',{digest})");
       if (name === 'feedback' && params && Object.hasOwn(params,'view'))
-        throw error('NOT_SUBMITTED','feedback',"use h.get('feedback') with no view, {writing_inputs:true} " +
-          "to draft, or await h.checks() for personal work, feedback and summary together");
+        throw error('NOT_SUBMITTED','feedback',"no view parameter. Use h.checks() for the current work and " +
+          "feedback. After adoption h.concise(await h.get('feedback',{writing_inputs:true}),'base') " +
+          "returns the previous display. Check one send with h.attempt(report_id,attempt_id).");
       if (!readable.includes(name)) throw Error('h.get reads ' + readable.join(', ') +
         '. For a write use h.put(method,label,params) after checking h.spec()');
       if (opening) await opening;
@@ -565,6 +566,14 @@
           'public_market','decisions','pending_review','limited','seeded','risk_updates','valid_until','purpose'])};
       if (!w) {
         if (part !== 'main') throw Error('read feedback with writing_inputs for the selected report sources');
+        for (const k of ['pending','reconcile']) {
+          if (!Array.isArray(view[k])) continue;
+          summary[k] = view[k].map(entry => {
+            const row = omit(entry,['document']);
+            if (row.attempt?.request) row.attempt = {...row.attempt,request:omit(row.attempt.request,['request_body'])};
+            return row;
+          });
+        }
         return {...summary,...pick(view,['previous_display']),
           ...(base && base.report_id !== view.last_delivered?.report_id ? {other_base:base.modules} : {})};
       }
@@ -824,6 +833,14 @@
         hedge:pick(p.work.hedge || {},['review','expected_version']),
         portfolio_version:p.work.expected_version};
       return {p,f,summary};
+    }
+    async function attempt(report_id, attempt_id) {
+      if (![report_id,attempt_id].every(k => typeof k === 'string' && k.trim()))
+        throw error('NOT_SUBMITTED','feedback','use the original report_id and attempt_id from begin_delivery');
+      const row = await get('feedback',{attempt:{report_id,attempt_id}});
+      if (row.report_id !== report_id || row.attempt_id !== attempt_id || row.ready_to_send !== false)
+        throw error('UNKNOWN','feedback','inspect the original attempt. Do not send again');
+      return row;
     }
     async function sample(label, item) {
       if (!item?.comparison?.target || !item.comparison.condition_id || !item.due_at || !item.eligible_at)
@@ -1170,7 +1187,7 @@
     }
     return {
       open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, pricing, copy,
-      offers, checks, sample, measured, assess, preview,
+      offers, checks, attempt, sample, measured, assess, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, finish

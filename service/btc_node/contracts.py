@@ -279,8 +279,8 @@ PERSONAL_RESULT = {
                    'Use unit_assessment {horizon,cycle_basis,costs,reassess_when,protection,decision_quote,switch_prices?}. Use a work.cycle_evidence citation {source,quote} or another selected independent passage. Include the root source in market_refs. '
                    'Omit basis and current_price. The service binds the closed quote/BTCUSDT-PERP from the frozen market. Supply trading.book_quote source as decision_quote, or explain quote_gap instead and omit NOW. '
                    'Give prospective switch_prices as {price,direction} with UP above the decision ask or DOWN below the bid. Match reassess_when and report_focus to this book. Reassess a level already reached. Plain prices remain valid for priced continuation/rebound scenarios and unambiguous levels. '
-                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?,partial_cover_btc?}. For REDUCE with verified BTC exposure and order book compare a partial_cover_btc within the uncommitted short and ask depth. For the same window compare CONTINUATION below the low '
-                   'and REBOUND or explain missing estimates in gap. Use role, spot_change and spot_sale_cost on these scenarios. '
+                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?,partial_cover_btc?}. For REDUCE with verified BTC exposure and order book compare a partial_cover_btc within the uncommitted short and ask depth. For the same window compare CONTINUATION strictly below both recent_low and bid, '
+                   'REBOUND strictly above ask, or explain missing estimates in gap. With quote_gap use the research price for both sides. Optional RETEST is exactly recent_low. Omit exit_price on RETEST or supply that exact price. Use role, spot_change and spot_sale_cost on these scenarios. '
                    'Leave unknown spot_change null. With verified BTC exposure, basis_sensitivity compares unchanged perpetual-minus-spot basis and the P&L shift per unit increase. Keep it conditional. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
                    'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs. '
@@ -364,6 +364,8 @@ TRADING_FIELDS = {
     'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':BUSINESS_VERSION,
                 'active':{'type':'boolean'}}, ['subject','kind','fields','refs','expected_version']),
     'feedback': ({'decision_id': TEXT, 'before_report_id': TEXT, 'writing_inputs': {'type': 'boolean'},
+                  'attempt': {**obj({'report_id': TEXT, 'attempt_id': TEXT}, ['report_id', 'attempt_id']),
+                              'description': 'Separately read this run’s exact {report_id,attempt_id} after market freeze. Active readback includes frozen body and body_hash. Completed returns status and timestamps. Never authorizes a send.'},
                   'receipt_links': {'type': 'boolean', 'description': 'Read only this run’s confirmed displays, including earlier reports reconciled here. Request separately.'},
                   'risk_seed_inputs': {'type': 'boolean'}, 'public_writing_inputs': {'type': 'boolean'}}, []),
     'assess_feedback': ({'outcome': {**TEXT, 'description': 'For SILENT, keep the returned silent_hedge.summary in '

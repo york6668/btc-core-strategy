@@ -1674,7 +1674,7 @@ def position_already_displayed(db, destination, record, at):
     return True
 
 
-def context(db, *, destination, at=None):
+def context(db, *, destination, at=None, readback=False):
     at = utc(at)
     day = at.astimezone(DAY).date().isoformat()
     last = db.metadata(_last_key(destination))
@@ -1696,6 +1696,8 @@ def context(db, *, destination, at=None):
         elif record.get('status') in {'PENDING', 'NOT_SENT_CONFIRMED'}:
             pending.append({**record, 'body': _body(db, record)})
         else:
+            if readback and record.get('status') in ('SENDING', 'UNKNOWN', 'CORRECTION_REQUIRED'):
+                record = {**record, 'body': _body(db, record)}
             reconcile.append(record)
     delivered_today = bool(credited and millis(credited['completed_at']) <= millis(at))
     return {'day': day, 'daily_due': not delivered_today, 'last_delivered': last,
@@ -1814,6 +1816,34 @@ def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legac
 def get(db, *, report_id):
     value = _by_id(db, report_id, REPORT)['payload']
     return {**value, 'body': _body(db, value)}
+
+
+def attempt_review(db, *, destination, run_ref, attempt):
+    """Read one original attempt without beginning a send or rebuilding today's report."""
+    _exact(attempt, 'report_id attempt_id', 'report attempt')
+    row = _by_id(db, attempt['report_id'], REPORT)
+    report = row['payload']
+    sent = report.get('attempt') or {}
+    if (report['report_id'] != attempt['report_id'] or _channel(report['destination']) != _channel(destination)
+            or sent.get('destination') != report['destination'] or sent.get('run_ref') != run_ref
+            or sent.get('attempt_id') != _text(attempt['attempt_id'], 'original attempt id')):
+        raise Conflict('match this run, destination, report and exact send attempt')
+    state = report['status']
+    result = {**attempt, 'status': state, 'ready_to_send': False}
+    if state == 'DELIVERED':
+        receipt = report['receipt']
+        if receipt['attempt_id'] != sent['attempt_id']:
+            raise Conflict('the final receipt belongs to a different attempt')
+        return {**result, 'checked_at': receipt['checked_at'], 'completed_at': receipt['assistant']['completed_at']}
+    if not row['active'] or state not in ('SENDING', 'UNKNOWN', 'CORRECTION_REQUIRED'):
+        return result
+    original = sent.get('request')
+    binding = {k: sent[k] for k in ('attempt_id', 'anchor_ref', 'started_at')}
+    if original:
+        binding['request'] = {k: original[k] for k in ('request_ref', 'request_started_at')}
+    return {**result, 'destination': report['destination'], 'attempt': binding,
+            'body_hash': report['body_hash'], 'body': _body(db, report),
+            'transport': report.get('transport'), 'unconfirmed': report.get('unconfirmed')}
 
 
 def check_displayed_correction(db, destination, original, event):

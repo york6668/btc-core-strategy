@@ -3357,6 +3357,12 @@ def feedback(db, run, release, action, params):
                     'public': trading_risk_seed.public_source(db, base) if needed else None,
                     'pending_public_risks': delivery.pending_public_risks(db, target),
                     **trading_public_report.legacy_inputs(db, target, base)}
+        if 'attempt' in params:
+            if set(params) != {'attempt'}:
+                raise ValueError('request a single original attempt separately')
+            if not material(db, run).get('market_binding'):
+                raise Conflict('freeze the independent market before reading a personal report attempt')
+            return delivery.attempt_review(db, destination=target, run_ref=run['ref'], attempt=params['attempt'])
         if 'before_report_id' in params and 'decision_id' not in params:
             raise ValueError('name the decision whose earlier display is needed')
         if not material(db, run).get('market_binding'):
@@ -3426,7 +3432,8 @@ def feedback(db, run, release, action, params):
                 direction = delivery.position_line(position, transition=delivery.position_transition(position, prior))
             return {**edition, 'previous_display': previous_display(base), 'writing_inputs': writing_inputs(
                 market, portfolio, records, direction, prior, hedge=position, base=base)}
-        before = {**delivery.context(db, destination=target, at=run['known_at']), **edition}
+        # Only the adopted personal view exposes the original text for cross-run recovery.
+        before = {**delivery.context(db, destination=target, at=run['known_at'], readback=not params), **edition}
         if not params:
             if notice := delivery.spot_display_review(db, before['reconcile']):
                 before['spot_display_review'] = notice

@@ -837,7 +837,7 @@ def compare_paths(cases, paths):
         full.setdefault('entry_paths', []).append(result)
 
 
-def protection(raw, price, feasible, choice, scenarios):
+def protection(raw, price, feasible, choice, scenarios, *, ask=None):
     """Per BTC of underlying risk, compare three mutually exclusive routes over one window."""
     if not isinstance(raw, dict) or raw.get('alternative') not in feasible - {choice}:
         raise ValueError('identify the closest feasible alternative in unit_assessment.protection')
@@ -854,10 +854,20 @@ def protection(raw, price, feasible, choice, scenarios):
         if not role:
             continue  # Longer-term sensitivities are not an offset to a near-term position.
         close = Decimal(scenario['exit_price'])
-        if (role not in ('CONTINUATION', 'REBOUND', 'RETEST') or
-                role == 'CONTINUATION' and (low is None or close >= min(low, price)) or
-                role == 'REBOUND' and close <= price or role == 'RETEST' and close != low):
-            raise ValueError('compare a break below both the contract price and the low, and a rebound above the contract price')
+        if role not in ('CONTINUATION', 'REBOUND', 'RETEST'):
+            raise ValueError('use CONTINUATION, REBOUND or RETEST only for this protection window')
+        if role in ('CONTINUATION', 'RETEST') and low is None:
+            raise ValueError(role + ' requires the same contract low in protection.recent_low')
+        if role == 'RETEST' and close != low:
+            raise ValueError('RETEST exit_price must equal protection.recent_low (' + view['recent_low']
+                             + '). Omit exit_price for this exact retest or reconsider the scenario')
+        if role == 'CONTINUATION' and close >= min(low, price):
+            raise ValueError('CONTINUATION exit_price must be below both protection.recent_low ('
+                             + view['recent_low'] + ') and the contract price (' + dec._amount_text(price) + ')')
+        if role == 'REBOUND' and close <= (ask if ask is not None else price):
+            if ask is not None:
+                raise Conflict('REBOUND exit_price must exceed the current ask (' + dec._amount_text(ask) + ')')
+            raise ValueError('REBOUND exit_price must exceed the research price (' + dec._amount_text(price) + ')')
         if role in roles:
             raise ValueError('compare each named protection route once on the same window')
         roles.add(role)

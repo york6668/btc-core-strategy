@@ -2529,12 +2529,17 @@ def _cover_terms(database, result, selected, at, instrument, currency):
     return {'cover_timing': timing, 'value_zone': {**values, 'basis': basis}}
 
 
-def hedge_scenarios(current_price, scenarios):
+def hedge_scenarios(current_price, scenarios, *, recent_low=None):
     """Incremental P&L per BTC from now, in the quote currency of the linear short."""
     if not isinstance(scenarios, list) or not scenarios:
         raise ValueError('provide the priced scenarios or omit scenarios when no price is established')
     result = []
     for scenario in scenarios:
+        if isinstance(scenario, dict) and scenario.get('role') == 'RETEST' and 'exit_price' not in scenario:
+            if recent_low is None:
+                raise ValueError('RETEST requires the same contract low in protection.recent_low')
+            # The chosen role identifies this exact price, never a rounded or synthetic level.
+            scenario = {**scenario, 'exit_price': recent_low}
         required = {'case', 'exit_price', 'funding', 'fees_slippage'}
         if (not isinstance(scenario, dict) or not required <= scenario.keys()
                 or scenario.keys() - required - {'role', 'spot_change', 'spot_sale_cost', 'hold_cost_difference'}):
@@ -2684,10 +2689,13 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             if result.get('cover_timing') == 'NOW':
                 raise Conflict('do not use a research quote to recommend covering now')
         measured['current_price'] = _amount_text(price)
+        terms = unit.get('protection')
         if 'scenarios' in unit:
-            measured['scenarios'] = hedge_scenarios(price, unit['scenarios'])
+            low = terms.get('recent_low') if isinstance(terms, dict) else None
+            measured['scenarios'] = hedge_scenarios(price, unit['scenarios'], recent_low=low)
         from .trading_comparison import protection
-        measured['protection'] = protection(unit.get('protection'), price, feasible, choice, measured.get('scenarios', []))
+        ask = Decimal(measured['decision_quote']['askPrice']) if 'decision_quote' in measured else None
+        measured['protection'] = protection(terms, price, feasible, choice, measured.get('scenarios', []), ask=ask)
         until = unit['protection'].get('until')
         if _time(until, 'end of the original hedge comparison') <= millis(at):
             raise ValueError('compare future hedge outcomes over a prospective window')
@@ -2701,9 +2709,6 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             if observed and 'BTC' in judgement['hedged_assets']:
                 measured['protection'].update(trading_hedge.btc_sensitivity(
                     view.get('futures_refresh'), measured['decision_quote'], measured.get('scenarios', []), partial_cover))
-            if any(s.get('role') == 'REBOUND' and Decimal(s['exit_price']) <= Decimal(quote['askPrice'])
-                   for s in measured.get('scenarios', [])):
-                raise Conflict('price the rebound above the current ask')
         measured['switch_prices'] = trading_hedge.switch_prices(unit.get('switch_prices', []), measured)
         if observed and 'BTC' in judgement['hedged_assets']:
             trading_hedge.validate_direction(choice, view.get('futures_refresh'), measured, partial_cover)
