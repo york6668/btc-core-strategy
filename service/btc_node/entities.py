@@ -71,7 +71,15 @@ class Entities:
                 'product': row['product'], 'first_identified_ms': row['first_identified_ms'],
                 **revision, **state}
 
-    def available(self, record):
+    def _page_policies(self, rows):
+        # Match one current policy image for the whole read. An ended
+        # scope remains evidence of its own ending, never a live mandate.
+        if any(row['kind'] in ('PROFILE', 'PLAN') and row['object_id'].startswith('trading/')
+               for row in rows):
+            from . import trading
+            return trading.policies(self.db, None)
+
+    def available(self, record, *, policies=None):
         """Current analytical visibility. Internal proof reads use the immutable binding."""
         if not record or not record['active'] or record['kind'] == 'REVIEW':
             return None
@@ -99,6 +107,10 @@ class Entities:
                 return None
             if record['kind'] == 'PLAN' and payload.get('allocation_method') != trading_decisions.ALLOCATION_METHOD:
                 return None
+            if record['kind'] in ('PROFILE', 'PLAN'):
+                from . import trading_policy
+                if not trading_policy.matches_current(record, policies or self._page_policies([record])):
+                    return None
             if record['kind'] == 'DECISION' and record['object_id'].startswith('trading/market/'):
                 if payload.get('market_method') != trading_decisions.MARKET_METHOD:
                     return None
@@ -311,9 +323,10 @@ class Entities:
                             ' ORDER BY entity_key LIMIT %s', tuple(args))
         cursor = rows[-1]['entity_key'] if len(rows) == limit else None
         visible = []
+        policies = self._page_policies(rows)
         for row in rows:
-            if (row['kind'] in ('PLAN','DECISION') or not row['object_id'].startswith('trading/')):
-                if not self.available(self.get(row['kind'], row['object_id'])):
+            if row['kind'] in ('PLAN', 'DECISION', 'PROFILE') or not row['object_id'].startswith('trading/'):
+                if not self.available(self.get(row['kind'], row['object_id']), policies=policies):
                     continue
             if row['kind'] == 'DELIVERY':
                 recovery = self.get('DELIVERY', row['object_id'])['payload'].get('recovery') or {}
@@ -355,7 +368,8 @@ class Entities:
                             (scope, max(millis(), now_ms), now_ms, after or '', limit + 1))
         truncated = len(rows) > limit
         rows = rows[:limit]
-        visible = [r for r in rows if self.available(self.get(r['kind'], r['object_id']))]
+        policies = self._page_policies(rows)
+        visible = [r for r in rows if self.available(self.get(r['kind'], r['object_id']), policies=policies)]
         return {'objects': visible, 'as_of_ms': now_ms, 'truncated': truncated,
                 'next': rows[-1]['entity_key'] if truncated else None}
 

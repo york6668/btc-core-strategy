@@ -245,9 +245,11 @@ class Scope:
                     and not (payload.get('recovery') or {}).get('attempts'))
 
     def _roots(self):
+        from . import trading_decisions, trading_policy
         from .entities import Entities
         db = self.db
         objects = Entities(db)
+        ended = None
         for row in db.rows("SELECT entity_key,current_version,kind,object_id,valid_until_ms FROM entities "
                 "WHERE active=1 AND (object_id LIKE 'trading/%%' OR kind IN ('DELIVERY','FACT_PROJECTION','PROFILE') "
                 "OR valid_until_ms>%s) OR (kind='REVIEW' AND object_id LIKE 'trading/cycle/%%/hourly')", (self.at,)):
@@ -257,6 +259,14 @@ class Scope:
                     if not self._original_attempt(record):
                         continue
                 elif not objects.available(record):
+                    continue
+            if row['kind'] == 'PLAN' and row['object_id'].startswith(trading_decisions.PERSONAL_PREFIX):
+                # An effective termination ends this plan's independent use.
+                # A pending delivery or open comparison can still reach it
+                # through its exact version. Keep the policy's ending itself.
+                if ended is None:
+                    ended = trading_policy.ended_plans(db, stamp(datetime.fromtimestamp(self.at / 1000, timezone.utc)))
+                if row['object_id'].removeprefix(trading_decisions.PERSONAL_PREFIX) in ended:
                     continue
             # Keep authoritative inputs, live obligations and current decisions for
             # replacement. Their execution validity is enforced at the point of use.

@@ -630,6 +630,38 @@ def _confirmed_revision(objects, subject, clause, files):
         candidate = objects.adjacent('PROFILE', PREFIX + subject, candidate['version'])
 
 
+def ended_plans(db, at):
+    """A changed file alone cannot retire a current plan from recovery."""
+    when = utc(at)
+    current, local = inputs(db, None, effective_date=when.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat())
+    if not local['ended']:
+        return set()
+    applied, witnessed = inputs(db, None, at=at)
+    return {subject for subject in local['ended']
+            if subject in witnessed['ended'] and subject not in current and subject not in applied
+            and subject not in local['unavailable'] and subject not in witnessed['unavailable']
+            and local['ended_dates'][subject] == witnessed['ended_dates'][subject]}
+
+
+def matches_current(record, policies):
+    """Only the confirmed mandate and the plans made under it are current."""
+    from . import trading_decisions, trading_portfolio
+    scope, status = policies
+    payload = record['payload']
+    if record['object_id'] == trading_portfolio.OBJECT_ID:
+        adopted = (payload.get('policy_status') or {}).get('policy_version') or {}
+        return bool(adopted.get('version') and adopted['version'] == status['policy_version']['version'])
+    name = payload.get('subject')
+    policy = scope.get(name)
+    if not policy:
+        return False
+    if record['kind'] == 'PROFILE':
+        return (payload.get('applicable') is True and record['object_id'] == PREFIX + name
+                and policy.get('source') == trading_decisions.binding(record))
+    return (record['object_id'] == trading_decisions.PERSONAL_PREFIX + name
+            and (payload.get('policy') or {}).get('basis') == policy['basis'])
+
+
 def version(policies, state):
     """Identify the applicable mandates independently of balances and unrelated edits."""
     basis = {s: {'basis': p['basis'], 'first_plan_date': p.get('first_plan_date')}
