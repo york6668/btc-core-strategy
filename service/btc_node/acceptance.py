@@ -82,7 +82,13 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     phase = method.split('.')[1]
     step = {'at_ms': at, 'proof': identity(method, run, request_digest, result_digest),
             'count': stages.get(phase, {}).get('count', 0) + 1}
-    if phase == 'assess_feedback':
+    if phase == 'portfolio_decision':
+        from .trading_decisions import binding
+        choice = (result.get('payload') or {}).get('choice') or {}
+        if 'response_needed' in choice:
+            step['response_needed'] = choice['response_needed']
+            step['response_source'] = identity(binding(result), choice['response_needed'], choice['risk'])
+    elif phase == 'assess_feedback':
         # A correction or allocation comparison can override requested silence.
         step['outcome'] = result.get('outcome')
     elif phase in ('record_delivery', 'report', 'begin_delivery'):
@@ -106,6 +112,18 @@ def observe(db, method, params, result, request_digest, result_digest, at):
                     confirmed = (db.metadata(material_key(run)) or {}).get('confirmed_reports', ())
                     if {'report_id': report_id, 'attempt_id': attempt} in confirmed:
                         entry['link'] = identity(result['receipt_link'])
+                        # Preserve a small comparison proof only. Display of an
+                        # older report must never certify this round's analysis.
+                        document = result.get('document') or {}
+                        lead = document.get('portfolio_conclusion') or {}
+                        choice = lead.get('choice') or {}
+                        if (not document.get('limited') and result.get('run_ref') == run
+                                and 'response_needed' in choice and lead.get('source') in result.get('decisions', ())
+                                and result.get('text_match') in ('EXACT', 'PLATFORM_URL_MARKUP')):
+                            from .trading_report import response_text
+                            visible = receipt.get('assistant', {}).get('body', '')
+                            if response_text(choice) in visible:
+                                entry['displayed_response'] = identity(lead['source'], choice['response_needed'], choice['risk'])
                     elif report_id not in reports:
                         # Looking up an already confirmed delivery is not a new display.
                         entry['prior_confirmation'] = True

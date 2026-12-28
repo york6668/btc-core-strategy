@@ -409,6 +409,12 @@ def _item_label(name, item):
     return ''
 
 
+def response_text(choice):
+    """Use the author's portfolio judgement. An unchanged holding can imply any of the three."""
+    lead = {True: '当前风险需要应对。', False: '当前无需为风险另作调整。', None: '是否需要应对风险仍待核。'}
+    return lead[choice['response_needed']] + choice['risk'].strip()
+
+
 def choice_text(choice):
     """The joint author chooses the action. Execution terms are never inferred from prose."""
     from .trading_portfolio import spot_action
@@ -460,7 +466,8 @@ def choice_text(choice):
     first = sentence(choice['preferred'])
     details = ''.join(line for line in actions if line not in first)
     return (first + details + '\n\n' + sentence(choice['reason']) + sentence(choice['switch_when'])
-            + '\n\n备选是' + sentence(choice['alternative']) + sentence(choice['opportunity_cost']) + sentence(choice['risk']))
+            + '\n\n' + sentence(response_text(choice))
+            + '\n\n备选是' + sentence(choice['alternative']) + sentence(choice['opportunity_cost']))
 
 
 def portfolio_lead(joint):

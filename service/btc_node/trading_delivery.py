@@ -583,6 +583,37 @@ def matches_spot_risk_review(review, base, portfolio):
                 and review['portfolio'] == trading_decisions.binding(portfolio))
 
 
+PORTFOLIO_RISK = 'portfolio-risk'
+
+
+def response_update(db, target, base, portfolio, market):
+    """Only a change of the actual published risk judgement mandates an update here."""
+    seen = set()
+    while base and base.get('limited'):
+        key = base.get('base_report_id')
+        if not key or key in seen:
+            return None
+        seen.add(key)
+        prior = _by_id(db, key, REPORT)['payload']
+        if prior['status'] != 'DELIVERED' or prior['destination'] != target:
+            return None
+        base = {**prior['document'], 'report_id': key, 'decisions': prior['decisions']}
+    if (not base or not portfolio or not base.get('report_id')
+            or portfolio['payload']['market'] != market
+            or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
+        return None
+    joint = base.get('portfolio_conclusion') or {}
+    old, new = joint.get('choice') or {}, portfolio['payload'].get('choice') or {}
+    if ('response_needed' not in old or 'response_needed' not in new
+            or old['response_needed'] is new['response_needed']
+            or joint.get('source') not in base.get('decisions', ())
+            or trading_report.response_text(old) not in trading_report.portfolio_lead(joint)):
+        return None
+    return {'base_report_id': base['report_id'], 'portfolio': trading_decisions.binding(portfolio),
+            'before': old['response_needed'], 'after': new['response_needed'],
+            'impact': trading_report.response_text(new)}
+
+
 def _monthly_premise(result):
     # Ignore a fresh quotation or a rewording of the very same premise.
     case = result.get('case_basis') or {}
@@ -1751,6 +1782,8 @@ def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legac
         payload['scope'] = scope
     if change is not None:
         payload.update(change=change, destination=validate_destination(legacy_destination))
+    elif subject == PORTFOLIO_RISK:
+        payload['destination'] = validate_destination(legacy_destination)
     prior = _existing_obligation(db, payload, legacy_destination)
     if prior:
         return prior['payload']
@@ -1804,6 +1837,21 @@ def _check_decision_coverage(db, obligation, decisions, body, coverage, position
                         (*possible, obligation['trigger_ref'], millis(obligation['created_at'])))
     ref = next((r for r in decisions if origin and r['kind'] == origin['kind']
                 and r['object_id'] == origin['object_id']), None)
+    if subject == PORTFOLIO_RISK:
+        lead = (document or {}).get('portfolio_conclusion') or {}
+        choice = lead.get('choice') or {}
+        if (not ref or ref['kind'] != 'PLAN' or ref['object_id'] != trading_portfolio.OBJECT_ID
+                or lead.get('source') != ref or 'response_needed' not in choice or document.get('limited')
+                or ref['version'] < origin['version'] or (ref['version'] == origin['version'] and ref != origin)):
+            raise Conflict('bind the actual portfolio risk judgement to the full current decision')
+        shown = trading_report.response_text(choice)
+        if shown not in trading_report.portfolio_lead(lead) or shown not in body:
+            raise Conflict('show the adopted portfolio risk and its effect')
+        if ref != origin or coverage is not None:
+            _exact(coverage, 'excerpt', 'successor portfolio risk judgement')
+            if coverage['excerpt'] != shown:
+                raise Conflict('cite the full successor risk statement including the need to respond')
+        return
     change = obligation.get('change')
     if change and change['impact'] == 'PLAN_READY' and subject in document.get('member_order', []):
         updates = document.get('execution_updates', [])

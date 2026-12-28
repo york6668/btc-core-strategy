@@ -59,11 +59,11 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 - 定投逐组按生效日期与预算比较零、小额、足额和等待。低点补仓另算。用同一账本比较现在、第一期后、第二期后的金额。只有到期前确定到账才可用。按[定投与存量](../skill/btc-core-strategy/references/hourly-operations.md#定投与存量)及[补仓与资金](../skill/btc-core-strategy/references/hourly-operations.md#补仓与资金)重算候选。
 - 每组给 `economics={thesis,value,direction,tradeoff}`，`access={RIGHTS,CREDIT,EXIT}` 各给 status、reason、recheck，已核结论另给 source、quote、valid_until。一次登记所有限制。允许首批承受浮亏。比较整组小档、大档、分批、等价格和等证据。BUY 只用可执行预算，WAIT 须有充分排除依据，UNRESOLVED 金额未知。条件档不占用资金。
 - 独立用 `hedge_advice` 比较不开、部分保护、加强保护和已有空单的增减。按[保护](../skill/btc-core-strategy/references/hourly-operations.md#保护)核真实现货敞口、合约仓位、普通和条件委托、反弹回吐、资金费、双边成本。决策报价查 15 分钟，保护派发前再核 60 秒及原建议有效期。超时或越界重新判断。
-- choice 给 reason、alternative、opportunity_cost、risk、switch_when。服务从选定版本绑定政策、复评和成员。个人条件另标 review_of，定投和保护由服务生成 criterion。核回唯一组合首选，分开显示确认金额、条件试算、未决和余额。
+- choice 给 reason、alternative、opportunity_cost、risk、response_needed、switch_when。独立判断当前组合风险是否需要应对，response_needed 只用 true、false 或 null。risk 说明关键风险、实际影响及理由，必要但手段未定写限制，判断未决写会翻转的缺口。不从 HOLD、KEEP 或缺数推断，不强配操作。服务从选定版本绑定政策、复评和成员。个人条件另标 review_of，定投和保护由服务生成 criterion。核回唯一组合首选，分开显示确认金额、条件试算、未决和余额。
 
 ## 报告、投递和下一轮
 
-先用 `const f=await h.get("feedback");text(h.concise(f))` 核应发义务、原尝试、实际展示全文和日报。完整底稿在 f.report_base。`assess_feedback` 只按真实证据给 REPORT_REQUIRED、EVIDENCE_LIMITED 或 SILENT。动作、金额、时机、重大风险或限制改变要报告。紧急风险和错误建议优先。仅刷新价格或微小收益且不影响选择时可静默。保护复价变号先重判，只有参考合计变号且无实质影响，不重复发报。重要风险或限制改变须明确登记通知。
+先用 `const f=await h.get("feedback");text(h.concise(f))` 核应发义务、原尝试、实际展示全文和日报。完整底稿在 f.report_base。`assess_feedback` 只按真实证据给 REPORT_REQUIRED、EVIDENCE_LIMITED 或 SILENT。动作、金额、时机、重大风险或限制改变要报告。紧急风险和错误建议优先。仅刷新价格或微小收益且不影响选择时可静默。保护复价变号先重判，只有参考合计变号且无实质影响，不重复发报。重要风险或限制改变须明确登记通知。逐项核 portfolio_risk_update、allocation_updates 和已有义务。
 
 成稿用 `const w=await h.get("feedback",{writing_inputs:true});text(h.concise(w))` 核正式成员原句、组别、金额、未决和期限。`h.concise(w,"base")` 给原实收各段和公开依据，`h.concise(w,"positions")` 给持仓与保护。按需取 w.writing_inputs 内的原试算及账本，金额只取已采用决定。按 `await h.guide("成稿与实收")` 核投递。首屏给已采纳首选、金额、理由、最强备选、风险和改判条件。六项实质内容沿用准确实收原句，合并公共限制。`h.get('preview_report',参数)` 预览，同一输入 `h.put('report',标签,参数)` 冻结。不可为精简文本重提组合或清空试算。仅 begin_delivery 首次明确 ready_to_send 才向原目的地发送一次。record_delivery 核目标实际全文、正式决定及原回执。未知只查原尝试。
 

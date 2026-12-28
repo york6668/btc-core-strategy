@@ -457,8 +457,11 @@ CHOICE_FIELDS = ('reason', 'alternative', 'opportunity_cost', 'risk', 'switch_wh
 def joint_choice(conclusion, arguments, records, assessed):
     """One adopted recommendation. Commitments come only from the verified members."""
     from .trading_proportional import BASKET_NAMES, aggregate
-    if not isinstance(arguments, dict) or set(arguments) != set(CHOICE_FIELDS):
-        raise ValueError('give the decisive reason, strongest alternative, opportunity cost, risk and switch_when')
+    if not isinstance(arguments, dict) or set(arguments) != set(CHOICE_FIELDS) | {'response_needed'}:
+        raise ValueError('choice needs reason, alternative, opportunity_cost, risk, response_needed and switch_when')
+    response = arguments['response_needed']
+    if response is not None and type(response) is not bool:
+        raise ValueError('assess the need for a portfolio risk response as true, false or null and explain it in risk')
     choice = {k: decisions._text(arguments.get(k), 'joint choice ' + k).strip() for k in CHOICE_FIELDS}
     if len({conclusion.strip(), *choice.values()}) != len(choice) + 1:
         raise ValueError('separate the preferred action, its reason, real comparator, cost, risk and reversal')
@@ -489,7 +492,7 @@ def joint_choice(conclusion, arguments, records, assessed):
         elif policy['kind'] == 'OPPORTUNITY':
             order['asset'] = policy['asset']
         instructions[subject] = order
-    return {'preferred': conclusion, **choice, 'members': instructions,
+    return {'preferred': conclusion, **choice, 'response_needed': response, 'members': instructions,
             'spot': {k: v for k, v in assessed['spot_discipline'].items()
                      if k in ('decision', 'reductions', 'unresolved_assets')}}
 

@@ -1700,7 +1700,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     trading_decisions.check_joint_reason(conclusion, records, scenarios=trading_portfolio.scenario_effects(assessed))
     from .trading_topup import check_joint_sizing
     assessed['choice'] = trading_portfolio.joint_choice(conclusion, choice, records, assessed)
-    check_joint_sizing(' '.join([conclusion, *choice.values()]), records)
+    check_joint_sizing(' '.join([conclusion, *(choice[k] for k in trading_portfolio.CHOICE_FIELDS)]), records)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()
     if affected:
@@ -3233,6 +3233,8 @@ def feedback(db, run, release, action, params):
             if history:
                 before['history_scope'] = history
             spot_review = (edition['feedback_assessment'] or {}).get('unchanged_spot_risk')
+            if risk := delivery.response_update(db, target, base, joint, reference(market)):
+                before['portfolio_risk_update'] = risk
             before['allocation_updates'] = delivery.allocation_updates(
                 db, base, joint, reference(market), unchanged_spot_risk=spot_review)
             missing = delivery.allocation_correction(db, base, joint, reference(market))
@@ -4157,10 +4159,18 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         correction = delivery.allocation_correction(db, base, joint, snapshot['market_binding'])
         outcomes = delivery.allocation_updates(db, base, joint, snapshot['market_binding'],
                                               unchanged_spot_risk=unchanged_spot_risk)
-        if outcomes:
+        risk = delivery.response_update(db, target, base, joint, snapshot['market_binding'])
+        if risk or outcomes:
             if outcome != 'REPORT_REQUIRED':
-                reason = ' '.join(dict.fromkeys(item['change']['after'] for item in outcomes))
+                effects = [item['change']['after'] for item in outcomes]
+                if risk:
+                    effects.insert(0, risk['impact'])
+                reason = ' '.join(dict.fromkeys(effects))
                 derived_reason = True
+            if risk:
+                delivery.require_report(db, subject=delivery.PORTFOLIO_RISK, decision=risk['portfolio'],
+                    trigger_ref=identity(risk['base_report_id'], delivery.PORTFOLIO_RISK, risk['after']),
+                    reason=risk['impact'], kind='UPDATE', legacy_destination=target)
             for item in outcomes:
                 ref = item['member']
                 member = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])

@@ -421,8 +421,12 @@ TRADING_FIELDS = {
                            'description': 'Material differences only. Cite the original result once. Give the independent '
                            'choice, verified evidence, limits, impact and reversal condition. No raw messages or account data.'},
          'conclusion': {**TEXT, 'description': 'One short reader-facing preferred action. Verified member amounts and dates are bound by the service.'},
-         'choice': obj({k: TEXT for k in ('reason', 'alternative', 'opportunity_cost', 'risk', 'switch_when')},
-                       ['reason', 'alternative', 'opportunity_cost', 'risk', 'switch_when']),
+         'choice': obj({**{k: TEXT for k in ('reason', 'alternative', 'opportunity_cost', 'switch_when')},
+                        'risk': {**TEXT, 'description': 'Decisive risk, actual portfolio impact and why a response '
+                                 'is or is not needed now. If uncertain give the deciding gap. Do not invent a trade.'},
+                        'response_needed': {'type': ['boolean', 'null'], 'description': 'Independent judgement based on '
+                                            'actual holdings and current evidence. Not inferred from a trading decision.'}},
+                       ['reason', 'alternative', 'opportunity_cost', 'risk', 'response_needed', 'switch_when']),
          'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, all contributions and the shared stablecoin reserve. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
          'alternatives': STRINGS,
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
