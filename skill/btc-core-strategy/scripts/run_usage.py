@@ -138,7 +138,8 @@ def rollout_stream(value):
 
 def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     usage = {}; calls = {}; started = set(); completed = set(); completed_at = None
-    errors = Counter(); aborted = set(); waits = 0; compactions = 0
+    turn_errors = {}
+    errors = Counter(); aborted = set(); waits = 0; short_waits = 0; compactions = 0
     error_occurrences = []; seen_errors = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
@@ -148,7 +149,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             'started_at': None, 'completed_at': None, 'model': None, 'effort': None,
             'model_roundtrips': 0, 'tool_calls': 0, 'input_tokens': 0,
             'cached_input_tokens': 0, 'output_tokens': 0, 'failed_or_interrupted': False,
-            'research_tool_observed': False, 'delivery_tool_observed': False})
+            'research_tool_observed': False, 'delivery_tool_observed': False, 'wait_calls': 0, 'short_wait_calls': 0})
     def record_errors(output, call_id, line_number, execution_id=None):
         for error in execution_errors(output):
             key = (call_id, error['signature'])
@@ -158,6 +159,9 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             seen_errors.add(key)
             if native_key:seen_errors.add(native_key)
             errors[error['signature']] += 1
+            owner = calls.get(call_id) or active_turn
+            if owner:
+                turn_errors.setdefault(owner, Counter())[error['signature']] += 1
             error_occurrences.append(dict(error, call_id=call_id, execution_id=execution_id, line=line_number))
     seen_responses = seen_responses if seen_responses is not None else set()
     flags = {'research_tool_observed': False, 'delivery_tool_observed': False}
@@ -233,26 +237,43 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                                   line_number, item.get('id'))
             elif kind == 'compacted': compactions += 1
             elif kind == 'response_item' and p.get('type') in ('function_call', 'custom_tool_call'):
-                calls[p.get('call_id', p.get('id', str(len(calls))))] = p
-                active_call_id = p.get('call_id') or p.get('id')
+                active_call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
+                calls[active_call_id] = active_turn
                 name = p.get('name', ''); args = str(p.get('input', p.get('arguments', '')))
                 flags['research_tool_observed'] |= 'spawn_agent' in name or 'research-independent' in args or 'research-orchestrated-independent' in args
                 flags['delivery_tool_observed'] |= 'send_message_to_thread' in name or 'send_message_to_thread(' in args
-                waits += name.split('.')[-1] in ('wait_agent','wait_threads','list_agents')
+                tool = name.split('.')[-1]
+                waiting = tool in ('wait_agent', 'wait_threads', 'list_agents', 'wait', 'sleep')
+                short_wait = False
+                if waiting:
+                    waits += 1
+                    try:
+                        bounds = json.loads(args)
+                    except (TypeError, ValueError):
+                        bounds = None
+                    if isinstance(bounds, dict):
+                        budget = next((bounds[k] for k in ('yield_time_ms', 'duration_ms', 'timeout_ms') if k in bounds), None)
+                        short_wait = type(budget) in (float, int) and 0 <= budget <= 1000
+                    short_waits += short_wait
                 if active_turn:
                     native = turn(active_turn); native['tool_calls'] += 1
-                    native['research_tool_observed'] |= 'spawn_agent' in name or 'research-independent' in args
+                    native['wait_calls'] += waiting
+                    native['short_wait_calls'] += short_wait
+                    native['research_tool_observed'] |= ('spawn_agent' in name or 'research-independent' in args
+                                                         or 'research-orchestrated-independent' in args)
                     native['delivery_tool_observed'] |= 'send_message_to_thread' in name or 'send_message_to_thread(' in args
             elif kind == 'response_item' and p.get('type') in ('function_call_output','custom_tool_call_output'):
                 call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
                 record_errors(p.get('output', ''), call_id, line_number)
+    for identity, native in turns.items():
+        native['repeated_errors'] = sum(max(0, count-1) for count in turn_errors.get(identity, {}).values())
     complete = bool(completed) and not (started - completed) and not (aborted - completed)
     totals = {key: sum(v[key] for v in usage.values()) if usage and all(key in v for v in usage.values()) else None for key in FIELDS}
     return dict(totals, model_roundtrips=len(usage) if usage else None, tool_calls=len(calls),
                 completed=complete, completed_at=completed_at, failed_or_interrupted=bool(aborted - completed),
                 error_counts=dict(errors), error_occurrences=error_occurrences,
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
-                wait_calls=waits, compactions=compactions,
+                wait_calls=waits, short_wait_calls=short_waits, compactions=compactions,
                 unattributed_usage=unattributed if unattributed['model_roundtrips'] else None,
                 native_turns=[v for v in turns.values() if v['turn_id'] not in inherited_turns and (v['model_roundtrips'] or
                     (v['started_at'] and (until is None or timestamp(v['started_at']) < until)
@@ -261,8 +282,14 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
 
 def summarize(rows):
     result = {'completed_runs': len(rows)}
-    for key in ('model_roundtrips', 'tool_calls', 'elapsed_seconds', 'repeated_errors') + FIELDS:
-        known = sorted(r[key] for r in rows if r.get(key) is not None)
+    for key in ('model_roundtrips', 'tool_calls', 'elapsed_seconds', 'repeated_errors', 'wait_calls', 'short_wait_calls', 'total_tokens') + FIELDS:
+        if key == 'total_tokens':
+            # Each response already counts cached input in input_tokens.
+            # Sum per run first. Two independent medians cannot be added.
+            known = sorted(r['input_tokens'] + r['output_tokens'] for r in rows
+                           if r.get('input_tokens') is not None and r.get('output_tokens') is not None)
+        else:
+            known = sorted(r[key] for r in rows if r.get(key) is not None)
         from math import ceil
         result[key] = {'known_runs': len(known), 'median': median(known) if known else None,
                        'p95': known[ceil(len(known) * .95) - 1] if known else None,
@@ -487,7 +514,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
         # Wall time is the family span, never the sum of overlapping agents.
         run['elapsed_seconds'] = max(timestamp(v['completed_at']) for v in family) - min(timestamp(v['started_at']) for v in family)
         run['repeated_errors'] = sum(v['repeated_errors'] for v in family)
-        for key in ('model_roundtrips','tool_calls') + FIELDS:
+        for key in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls') + FIELDS:
             run[key] = sum(v[key] for v in family) if all(v[key] is not None for v in family) else None
         run['stratum'] = ('research' if len(family)>1 or any(v['research_tool_observed'] for v in family)
                           else 'delivery' if value['delivery_tool_observed'] else 'ordinary')
@@ -516,8 +543,8 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
                 continue
             row = dict(main, root_thread_id=root_thread, root_turn_id=root_turn, counted_thread_ids=sorted({v['thread_id'] for v in family}),
                        elapsed_seconds=max(timestamp(v['completed_at']) for v in family)-min(timestamp(v['started_at']) for v in family),
-                       repeated_errors=None)
-            for field in ('model_roundtrips', 'tool_calls') + FIELDS:
+                       repeated_errors=sum(v['repeated_errors'] for v in family))
+            for field in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls') + FIELDS:
                 row[field] = sum(v[field] for v in family) if all(v[field] is not None for v in family) else None
             row['stratum'] = ('research' if len(family)>1 or any(v['research_tool_observed'] for v in family)
                               else 'delivery' if main['delivery_tool_observed'] else 'ordinary')
@@ -560,7 +587,9 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
                 'subagent':[r for r in costs if r['role']=='subagent'],
                 'incomplete_or_failed':incomplete_costs}.items()},
         'recurrence_signals':{'errors':dict(errors),'repeated_errors':sum(max(0,n-1) for n in errors.values()),
-                              'wait_calls':sum(r['wait_calls'] for r in costs),'compactions':sum(r['compactions'] for r in costs)}}
+                              'wait_calls':sum(r['wait_calls'] for r in costs),
+                              'short_wait_calls':sum(r['short_wait_calls'] for r in costs),
+                              'compactions':sum(r['compactions'] for r in costs)}}
 
 
 def _all_known(values):
@@ -582,20 +611,43 @@ def absolute_target(current):
     return {'groups': groups, 'met': _all_known([g['met'] for g in groups.values()])}
 
 
+def _sample(group, rows, key, name):
+    count = group.get('completed_runs')
+    if not count or 'UNKNOWN' in key.split('/'):
+        return None
+    metric = group.get(name)
+    if metric is None and name == 'total_tokens':
+        # A frozen sample may predate the aggregate. Its actual paired
+        # per-run counts are sufficient, even when a median alone is not.
+        paired = [r for r in rows if (r.get('model'), r.get('effort'), r.get('stratum')) == tuple(key.rsplit('/', 2))]
+        if len(paired) != count:
+            return None
+        metric = summarize(paired)['total_tokens']
+    return metric.get('median') if metric and metric.get('known_runs') == count else None
+
+
 def compare(current, baseline):
+    """Separate ordinary round trips from actual comparable token volume."""
     result = {}
+    absolute = absolute_target(current)['groups']
     for key, value in current['groups'].items():
-        if not key.endswith('/ordinary'): continue
-        old=baseline.get('groups',{}).get(key,{}).get('model_roundtrips',{}).get('median')
-        new=value['model_roundtrips']['median']
-        relative_met = new <= old * 0.5 if old and new is not None else None
-        absolute_met = absolute_target({'groups': {key: value}})['met']
-        result[key]={'before_median':old,'after_median':new,'reduction_fraction':(1-new/old) if old and new is not None else None,
-                     'comparison_status':'COMPARABLE' if old and new is not None else 'NO_COMPARABLE_BASELINE_OR_MEASUREMENT',
-                     'target_at_least':0.5,'target_median_at_most':min(ORDINARY_MEDIAN_TARGET,old*0.5) if old else ORDINARY_MEDIAN_TARGET,
-                     'relative_target_met':relative_met, 'absolute_target_met':absolute_met,
-                     'usage_target_met':_all_known([relative_met, absolute_met]),
-                     'natural_quality_and_daily_delivery_acceptance':'SEPARATE_REQUIRED'}
+        old = baseline.get('groups', {}).get(key, {})
+        deltas = {}
+        for name in ('total_tokens', 'model_roundtrips', *FIELDS):
+            before = _sample(old, baseline.get('runs', []), key, name)
+            after = _sample(value, current.get('runs', []), key, name)
+            deltas[name] = {'before_median': before, 'after_median': after,
+                            'reduction_fraction': 1 - after / before if before and after is not None else None}
+        tokens = deltas['total_tokens']
+        reduction = tokens['reduction_fraction']
+        relative = reduction >= .5 if reduction is not None else None
+        ordinary = absolute.get(key)
+        result[key] = {'medians': deltas,
+                       'comparison_status': 'COMPARABLE' if relative is not None else 'NO_COMPARABLE_BASELINE_OR_MEASUREMENT',
+                       'target_at_least': .5, 'metric': 'total_tokens', 'relative_target_met': relative,
+                       'ordinary_roundtrips': ordinary,
+                       'usage_target_met': _all_known([relative, ordinary['met']]) if ordinary else relative,
+                       'natural_quality_and_daily_delivery_acceptance': 'SEPARATE_REQUIRED'}
     return result
 
 

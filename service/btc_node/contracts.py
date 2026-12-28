@@ -77,7 +77,7 @@ PARAMETERS = {
     'acceptance.start': obj({'release':TEXT}, ['release']),
     'acceptance.status': obj({}),
     'acceptance.window': obj({'day':TEXT}, ['day']),
-    'acceptance.record': obj({'day':TEXT,'checks':{'type':'object','description':'All nine criteria: status PASS/FAIL/REPLAY_ONLY, actual_input, state_change, consumer_result, stored evidence refs and any natural_gap.'}}, ['day','checks']),
+    'acceptance.record': obj({'day':TEXT,'checks':{'type':'object','description':'All nine criteria: status PASS/FAIL/REPLAY_ONLY, actual_input, state_change, consumer_result, stored evidence refs and any natural_gap. Include cli_mcp_runtime.native_roster from node_pipeline --day for a runtime or delivery pass.'}}, ['day','checks']),
     'acceptance.defect': obj({'reason':TEXT,'affected_days':{'type':'array','items':TEXT},'criteria':{'type':'array','items':TEXT}}, ['reason','affected_days','criteria']),
     'acceptance.repair': obj({'defect_index':VERSION,'release':TEXT,'reason':TEXT,
         'evidence_refs':{'type':'array','minItems':1,'items':{'type':'object'}},

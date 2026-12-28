@@ -78,6 +78,8 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 
 关键缺陷以 `acceptance.defect` 保留失败和受影响窗口，实际修复复验后调用 `acceptance.repair` 绑定缺陷序号、发布及证据。整体验收从正式切换次日起覆盖连续三个完整日本自然日。按原生任务登记时间划分日本自然日。跨午夜完成的步骤和回执归原触发，保留步骤实际时间。按已结束运行、正式市场、账户、组合及反馈确认真实采用。只存需要核实的阶段凭据，不展开整日原始操作。过期检查退出，未解决缺陷按原编号承接并阻止验收通过。
 
+日检查返回 `native_roster`（登记日、总数和全部登记身份与时刻的摘要）及 `usage`。在 `acceptance.record` 中，运行或送达判通过需要把原摘要交给 `checks.cli_mcp_runtime.native_roster`。未进入业务的触发、跨日长间隔及在途任务不能被一条成功覆盖。用量保留不完整轮消耗，区分可核实的完整决定、普通轮模型往返和可比输入输出总量。只有原冻结用量文件可以作为 `--baseline`，缺少时相对项未知。
+
 日检查在原节点执行 `btc-python -B <固定发布>/service/node_pipeline.py --day YYYY-MM-DD`。使用原生登记和 `acceptance.window` 逐轮比较，核到跨午夜任务终态再判定。原生小时触发有偏移，不按每日固定次数推定成功。缺登记、未进入、只完成部分步骤、未核实的应发报告或超过原巡检时限的间隔均需查原结果，缺口只记在受影响的验收项。日检查只读，实际检查结论仍用 `acceptance.record` 的输入、状态变化、消费结果和证据。
 
 局部行为纠偏沿现有任务追踪。按问题所需审阅锁定真实输入、完整结果和正文消费；采纳、送达、自然执行及后继效果仍需各自实际证据。`acceptance.repair(preserve_window=true, verified_scope=[...], remaining_scope=[...])` 可在原缺陷编号下记录已修范围，`acceptance.status.partial_repairs` 回读仍待场景；未清空 `remaining_scope` 时该编号仍在 `open_defects`。后续仅能从已记录待办中逐项核实并追加证据，全部完成后才关闭该缺陷。整体修正重开三日窗口，局部核实不重置窗口。安装和合成测试不构成内容验收；具体接续见核心 Skill 的 runtime-maintenance.md。

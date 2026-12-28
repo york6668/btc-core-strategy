@@ -94,12 +94,17 @@ def compare_day(day, registered, window):
             or round(timestamp(window['start']) * 1000) != begin
             or round(timestamp(window['end_exclusive']) * 1000) != end):
         raise ValueError('unexpected acceptance window')
-    expected = {}
+    from btc_node.acceptance import roster
+    expected, preceding, following = {}, None, None
     for ref, created in registered.items():
         if created is None:
             raise ValueError('ambiguous native registration')
         instant = round(timestamp(created) * 1000)
-        if begin <= instant < end:
+        if instant < begin:
+            preceding = max(preceding or instant, instant)
+        elif instant >= end:
+            following = min(following or instant, instant)
+        else:
             expected[ref] = instant
     observed = {entry['run_ref']: entry for entry in window['runs']}
     if len(observed) != len(window['runs']):
@@ -119,7 +124,8 @@ def compare_day(day, registered, window):
                 faults.append('NOT_NATURAL')
             if faults:
                 gaps[ref] = faults
-    points = [begin, *sorted(expected.values()), end]
+    # Do not hide a skipped native trigger by splitting its interval at midnight.
+    points = [preceding or begin, *sorted(expected.values()), following or end]
     longest = max(y - x for x, y in zip(points, points[1:]))
     errors = []
     if not expected or longest > 5400000:
@@ -127,13 +133,67 @@ def compare_day(day, registered, window):
     if gaps:
         errors.append('INCOMPLETE_OR_UNMATCHED_RUNS')
     return {'day': day, 'registered': len(expected), 'observed': len(observed),
+            'native_roster': roster(day, expected) if 'SCHEDULE_STALE' not in errors else None,
             'longest_interval_seconds': longest / 1000, 'gaps': gaps, 'errors': errors}
 
 
-def daily(config, day):
+def daily_usage(config, registry, window, comparison, baseline=None):
+    """Count a cross-midnight family once, on its registration date.
+
+    Keep total observed costs separate from the distribution of complete
+    business decisions. No incomplete decision can make the median look better.
+    """
+    import run_usage as usage
+    begin, end = timestamp(window['start']), timestamp(window['end_exclusive'])
+    roots = {ref for ref, when in registry.items() if begin <= timestamp(when) < end}
+    if not roots:
+        return {'status': 'UNAVAILABLE', 'reason': 'NO_REGISTERED_RUNS'}
+    try:
+        db = usage.usage_database(configured=config.get('codex_state_db'))
+        # An active late run must stay incomplete until its final response.
+        raw = usage.audit(db, begin, time.time(), roots)
+    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+        return {'status': 'UNAVAILABLE', 'reason': type(exc).__name__}
+    observed = {r['run_ref']: r for r in window['runs']}
+    eligible, excluded = [], {}
+    turns = {c['thread_id']: c['native_turns'] for c in raw['thread_costs'] if c['role'] == 'main'}
+    for ref in sorted(roots):
+        item = observed.get(ref, {})
+        if ref in comparison['gaps'] or not item.get('finished_at'):
+            excluded[ref] = 'BUSINESS_EVIDENCE_INCOMPLETE'
+            continue
+        finish = timestamp(item['finished_at'])
+        families = [v for v in raw['runs'] if v['root_thread_id'] == ref
+                    and timestamp(v['started_at']) <= finish <= timestamp(v['completed_at'])]
+        # Several turns in the same thread can include a failed attempt.
+        # Keep their total but never count just the successful retry.
+        attempts = [t for t in turns.get(ref, ()) if t.get('started_at') and timestamp(t['started_at']) <= finish]
+        if len(families) != 1 or len(attempts) != 1:
+            excluded[ref] = 'UNVERIFIED_NATIVE_TURN'
+            continue
+        eligible.extend(families)
+    groups = {}
+    for row in eligible:
+        group = '/'.join((row['model'] or 'UNKNOWN', row['effort'] or 'UNKNOWN', row['stratum']))
+        groups.setdefault(group, []).append(row)
+    complete = {'groups': {name: usage.summarize(items) for name, items in groups.items()}}
+    status = ('COMPLETE' if not excluded and not comparison['errors']
+              and raw['coverage']['status'] == 'COMPLETE_LOCAL_SCOPE' else 'PARTIAL')
+    return {'status': status, **complete, 'business_runs': len(eligible), 'excluded': excluded,
+            'scope': 'Trigger date in Japan. Registered threads and descendants through read time. '
+                     'Incomplete work stays in costs only. Cached input counted once.',
+            'observed_costs': raw['cost_totals'], 'ordinary_target': usage.absolute_target(complete),
+            'comparison': usage.compare(complete, baseline or {}),
+            'baseline': 'SUPPLIED' if baseline is not None else 'NOT_SUPPLIED'}
+
+
+def daily(config, day, baseline=None):
     registry = {}
     automation_roots(config['codex_automations_db'], config['automation_id'], registrations=registry)
-    return compare_day(day, registry, query(config, 'acceptance.window', {'day': day}))
+    window = query(config, 'acceptance.window', {'day': day})
+    comparison = compare_day(day, registry, window)
+    comparison['usage'] = daily_usage(config, registry, window, comparison, baseline)
+    return comparison
 
 
 def check(config, now):
@@ -160,9 +220,13 @@ def check(config, now):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--day', help='compare a full JST acceptance day with its original native triggers')
+    parser.add_argument('--baseline', type=Path, help='original frozen usage evidence for --day')
     args = parser.parse_args()
+    if args.baseline and not args.day:
+        parser.error('--baseline requires --day')
     if args.day:
-        evidence = daily(load(), args.day)
+        baseline = json.loads(args.baseline.read_bytes()) if args.baseline else None
+        evidence = daily(load(), args.day, baseline)
         print(json.dumps(evidence))
         raise SystemExit(int(bool(evidence['errors'])))
     problems = check(load(), time.time())

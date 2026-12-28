@@ -167,6 +167,11 @@ def evidence(db, refs):
     return result
 
 
+def roster(day, registered):
+    """Bind the full native list to trigger times, including runs with no writes."""
+    return {'day': day, 'registered': len(registered), 'digest': identity(day, registered)}
+
+
 def record(db, *, day, checks):
     state = db.metadata('acceptance')
     if not state: raise Conflict('acceptance has not started')
@@ -186,6 +191,15 @@ def record(db, *, day, checks):
         if check['status'] == 'REPLAY_ONLY' and not check.get('natural_gap'):
             raise ValueError('replay-only acceptance must name missing natural coverage')
     runs = snapshot['runs']
+    runtime = reviewed['cli_mcp_runtime']
+    if runtime['status'] == 'PASS' or reviewed['report_delivery']['status'] == 'PASS':
+        expected = roster(day, {r['run_ref']: r['registered_ms'] for r in runs})
+        if not runs or runtime.get('native_roster') != expected:
+            raise Conflict('include the full registered trigger list digest from node_pipeline --day for this day')
+        times = [millis(snapshot['start']), *sorted(r['registered_ms'] for r in runs if r['registered_ms']),
+                 millis(snapshot['end_exclusive'])]
+        if any(y - x > 5400000 for x, y in zip(times, times[1:])):
+            raise Conflict('the native schedule has an unobserved interval')
     if reviewed['cli_mcp_runtime']['status'] != 'FAIL' and (not runs or any(
             set(row['gaps']) - {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED'} for row in runs)):
         raise Conflict('verify every observed run for this full natural day, including partial runs')
