@@ -221,10 +221,20 @@ MARKET_RESULT = {
                    'Use reference=null when a product comparison cannot be established. Spot decisions cite valuations covering their products. Propose substantive changes to named independent '
                    'cycle judgements in theses; unchanged judgements retain their exact references.',
 }
-PERSONAL_RESULT = {
+# The portfolio and the hedge are adopted separately. Describe the actual
+# proposal at each entry, even when a caller reads just one field schema.
+PERSONAL_BASIS = (
+    'Each result gives decision, reason, risk, opportunity_cost, valid_until (time with offset no later than market_valid_until), and conditions. '
+    'Select distinct market_refs from work.market_keys. For UNRESOLVED state gap without assigning zero. '
+    'Give unique condition ids, review_at within valid_until and before close_at, observation_end no later than close_at. '
+    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
+    'Use account_view.holdings by underlying asset. Count native and same-asset Earn balances together once. '
+    'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
+)
+ALLOCATION_RESULT = {
     **DECISION_RESULT,
-    'description': 'Each result gives decision, reason, risk, opportunity_cost, valid_until (time with offset no later than market_valid_until), and conditions. '
-                   'Select distinct market_refs from work.market_keys. For UNRESOLVED state gap without assigning zero. MONTHLY adds planned_date from policies and an amount if decided. '
+    'description': PERSONAL_BASIS +
+                   'MONTHLY adds planned_date from policies and an amount if decided. '
                    'Use conditions [{id,review_of,review_at,observation_end,close_at,market_condition?}], omit criterion for monthly. For MONTHLY use [] or review_of=policy_date on its date or a frozen impaired/open valuation key. '
                    'Evaluate the amount on its scheduled date. At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for that amount. Lower amounts also require material_risk. In either case give '
                    'comparisons including zero, smaller and full, runner_up_amount, price_basis and comparison_at_price '
@@ -267,12 +277,14 @@ PERSONAL_RESULT = {
                    'For each proportional basket quote, give holding_value and risk_case.value in the frozen estimate currency. The bound dated FX marks translate those values to the executable quote currency. '
                    'Use the current proportional discount policy. Fixed reserves or an earlier first tranche cannot set the amount. '
                    'Against the last actual display, explain a revised holding thesis or restriction in that group’s reason or gap. '
-                   'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment. '
-                   'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
-                   'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
-                   'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
-                   'For trading.hedge_advice omit conditions[].criterion. Omit review_of for independent '
-                   'reassess_when. For a market_condition cite its underlying valuation as review_of in market_refs. '
+                   'Opportunities give their chosen trade-off in reason and record its case_basis and incremental_value {at_price,concentration,switch_when}. Bind overlay conditions to their frozen valuation or contract assessment.',
+}
+HEDGE_RESULT = {
+    **DECISION_RESULT,
+    'description': PERSONAL_BASIS +
+                   'For independent reassessment use conditions [{id,review_at,observation_end,close_at}]. '
+                   'Omit criterion. Use the selected cycle or case basis for an independent trigger. If there is no basis, supply review_of from market_refs. '
+                   'For a linked market_condition cite its underlying valuation as review_of in market_refs. '
                    'Use main holdings once, frozen research and the current BTCUSDT-PERP decision book. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
                    'direction_comparison by feasible action (flat KEEP/INCREASE, held or uncertain also REDUCE/EXIT). LAST_VERIFIED and UNKNOWN need conditional_actions keyed ABSENT and PRESENT with decision and reason. '
                    'Give the decisive tradeoff in each reason. The service renders the main-account observation, time, premise, action, comparisons and expiry separately. '
@@ -286,14 +298,13 @@ PERSONAL_RESULT = {
                    'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs. '
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. NOW needs an observed short, both order scopes and a verified partial amount within current ask depth. If the position is unknown compare both branches without NOW or size.',
 }
-PERSONAL_DECISION_FIELDS = (
-    {'subject': TEXT, 'expected_version': BUSINESS_VERSION, 'policy_basis': TEXT,
-     'result': PERSONAL_RESULT, 'evidence': OBJECTS,
-     'market_refs': STRINGS, 'entry_reference': TEXT,
-     'notification': {'type': 'object', 'description': 'Use scope=DIRECTION only for an ordinary update of the '
-                      'original short direction. Ordinary original-short updates default to that projection.'}},
-    ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence'],
-)
+PERSONAL_BINDINGS = {'subject': TEXT, 'expected_version': BUSINESS_VERSION, 'policy_basis': TEXT,
+                     'market_refs': STRINGS, 'evidence': OBJECTS}
+PERSONAL_REQUIRED = ['subject', 'expected_version', 'policy_basis', 'market_refs', 'result', 'evidence']
+ALLOCATION_PROPOSAL = obj({
+    **PERSONAL_BINDINGS, 'result': ALLOCATION_RESULT,
+    'notification': {**OBJECT, 'description': 'Report a material allocation change with reason and its original evidence.'},
+}, PERSONAL_REQUIRED)
 CLOUD_REVIEW = obj({
     'source': {**obj({'channel': {'type': 'string', 'enum': ['RISK', 'WEEKLY', 'ASIA', 'HOURLY', 'DAILY']},
                       'run_id': TEXT, 'completed_at': TIME, 'partial': {'type': 'boolean'},
@@ -428,11 +439,13 @@ TRADING_FIELDS = {
     'thesis_recap': ({'target': OBJECT, 'expected_version': BUSINESS_VERSION, 'direction': THESIS_TEST,
                       'mechanism': THESIS_TEST, 'timing': THESIS_TEST, 'lesson': TEXT, 'evidence': OBJECTS},
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
-    'hedge_advice': ({**PERSONAL_DECISION_FIELDS[0], 'public_review_basis': TEXT,
+    'hedge_advice': ({**PERSONAL_BINDINGS, 'result': HEDGE_RESULT, 'public_review_basis': TEXT,
+                      'notification': {**OBJECT, 'description': 'Use scope=DIRECTION only for an ordinary update of the '
+                                       'original short direction. Ordinary original-short updates default to that projection.'},
                       'entry_reference': {**TEXT, 'type': ['string', 'null'],
                                           'description': 'Send the current hedge policy entry_reference.revision '
                                                          'when present. Otherwise omit this field or use null.'}},
-                     PERSONAL_DECISION_FIELDS[1]),
+                     PERSONAL_REQUIRED),
     'portfolio_decision': (
         {'expected_version': BUSINESS_VERSION, 'market': OBJECT,
          'cloud_reviews': {'type': 'array', 'items': CLOUD_REVIEW,
@@ -465,7 +478,7 @@ TRADING_FIELDS = {
              ['relation', 'reason'])},
          'compensation': {'type': 'object', 'additionalProperties': obj({'primary': TEXT, 'alternatives': STRINGS},
                             ['primary', 'alternatives'])},
-         'decisions': {'type': 'array', 'items': obj(*PERSONAL_DECISION_FIELDS)},
+         'decisions': {'type': 'array', 'items': ALLOCATION_PROPOSAL},
          'reuse': {**OBJECT, 'description': 'Service mapping of explicitly reviewed subjects to exact records. '
                    'In h.portfolio supply a list of confirmed subjects or omit for full reassessment.'}},
         ['expected_version', 'market', 'conclusion', 'choice', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse', 'spot_discipline'],

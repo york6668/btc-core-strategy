@@ -85,7 +85,7 @@ def _amounts(row):
     return {('TOTAL' if k == 'TOTAL (USD MILLIONS)' else k): _amount(value) for k, value in row.items()}
 
 
-def _is_flow_source(url):
+def is_flow_source(url):
     link = urlsplit(url)
     return link.hostname == 'farside.co.uk' and link.path in ('/btc/', '/bitcoin-etf-flow-all-data/')
 
@@ -115,7 +115,7 @@ def _table_for_read(ref, doc, tables):
 
 def comparison_rows(url, ref, doc, *, tables=None):
     """Read each admitted table once per public read. Never infer a missing or withdrawn value."""
-    if not _is_flow_source(url):
+    if not is_flow_source(url):
         return None
     try:
         rows = {}
@@ -166,7 +166,7 @@ def prior_basis(sources, histories, *, tables=None):
     editions = []
     unreadable = []
     for url, ref, doc in sources:
-        if not _is_flow_source(url):
+        if not is_flow_source(url):
             continue
         try:
             table = _table_for_read(ref, doc, tables)

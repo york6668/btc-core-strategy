@@ -549,7 +549,7 @@ def main():
             p.add_argument('--exclude-manifest', type=Path, action='append', default=[],
                            help='omit identical entries already listed in a fixed host preview')
     sub.add_parser('status')
-    sub.add_parser('trading-fields', help='read the pinned service request shapes').add_argument('names', nargs='*')
+    sub.add_parser('trading-fields', help='read the pinned native client request shapes').add_argument('names', nargs='*')
     sub.add_parser('data', help='Read one service JSON request from stdin')
     sub.add_parser('mcp', help='Project data tools over stdio')
     portfolio = sub.add_parser('portfolio-sync', help='Configure local read-only Binance checks or receive a manual check')
@@ -580,18 +580,20 @@ def main():
     args = parser.parse_args(); config = node(args.node_config)
     if args.command == 'trading-fields':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))
-        from btc_node.contracts import TRADING_FIELDS
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
+        from trading_client import native_fields
+        native_specs = native_fields()
         if not args.names:
-            print(json.dumps(sorted(TRADING_FIELDS)))
+            print(json.dumps(sorted(native_specs)))
             return 0
-        unknown = set(args.names) - TRADING_FIELDS.keys()
+        unknown = set(args.names) - native_specs.keys()
         if unknown:
-            matches = {k: [n for n, (fields, _) in TRADING_FIELDS.items() if k in fields] for k in sorted(unknown)}
-            print(json.dumps({'unknown': matches, 'methods': sorted(TRADING_FIELDS)}))
+            matches = {k: [n for n, (fields, _) in native_specs.items() if k in fields] for k in sorted(unknown)}
+            print(json.dumps({'unknown': matches, 'methods': sorted(native_specs)}))
             return 2
         specs = {}
         for name in dict.fromkeys(args.names):
-            fields, required = TRADING_FIELDS[name]
+            fields, required = native_specs[name]
             specs[name] = {'required': required, 'fields': fields}
         print(json.dumps(specs, ensure_ascii=False, separators=(',', ':')))
         return 0

@@ -16,9 +16,9 @@
 
 发行人投资账导出的 `requested_date` 只是请求参数。按表内 `holdings_as_of` 认定实际日期，`MISMATCH` 或 `UNVERIFIED` 时保留未覆盖的日期。会计账份额和投资账持币各按本身日期核。不能拿会计账推定投资账、另一只基金或申赎批次也齐全。只对可能改判的缺项核正式接口及已取得的原文件，仍缺则保留缺失日期和影响范围。
 
-先看 `source_index`。`hosts` 列出市场直接引用的原件域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 定位每家最近归档路径，`issuer_sources[十位CIK]` 区分归档、提交目录和指标原件。`cited` 标明是否在市场直接引用。`run_originals.sources` 是同轮独立登记的补充原件。历史窗口先按原市场日期号用 `trading.public {source_history:{version}}` 读当时的 `source_index`，不会混入本轮目录。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。另核 `registered_only` 中在该市场冻结前已登记而未直接引用的原件。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
+`h.concise(v)` 已随上一版有效判断提供 `source_index` 中的基金、宏观原件摘要和缺项。需要完整 `source_index` 时在同一次公开读取选定的键下按路径取。`hosts` 列出市场直接引用的原件域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 定位每家最近归档路径，`issuer_sources[十位CIK]` 区分归档、提交目录和指标原件。`cited` 标明是否在市场直接引用。`run_originals.sources` 是同轮独立登记的补充原件。历史窗口先按原市场日期号用 `trading.public {source_history:{version}}` 读当时的 `source_index`，不会混入本轮目录。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。另核 `registered_only` 中在该市场冻结前已登记而未直接引用的原件。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
 
-宏观数据只按实际缺口取。先查同一 `source_index.macro_sources`、已登记原件、`run_originals.sources` 与原条件，已有适用原件用 `trading.source {digest,macro:原查询}`。本机原生 `trading.public {macro:{source:"FRED",series:["DFII10","BAMLH0A0HYM2","BAMLC0A4CBBB"],start:"YYYY-MM-DD",end:"YYYY-MM-DD"}}` 可读 FRED 的 CSV 和分表 ZIP。只传本题需要的序列。十年实际利率、高收益和 BBB 信用利差按各自代码与经济日核对，`BAMLC0A0CM` 是总体公司债，不能替代 BBB。按 `last_reported`、`missing_columns` 和 `not_reported_at_end` 分开使用，到期日无值不能填零或用另一列的日期覆盖。取证时点只说明何时知道，不能替代观测发生日。
+原生 `h.spec("public")` 同时列本机取证和服务读取字段，每次取一种来源。宏观数据只按实际缺口取。先查同一 `source_index.macro_sources`、已登记原件、`run_originals.sources` 与原条件，已有适用原件用 `trading.source {digest,macro:原查询}`。本机原生 `trading.public {macro:{source:"FRED",series:["DFII10","BAMLH0A0HYM2","BAMLC0A4CBBB"],start:"YYYY-MM-DD",end:"YYYY-MM-DD"}}` 可读 FRED 的 CSV 和分表 ZIP。只传本题需要的序列。十年实际利率、高收益和 BBB 信用利差按各自代码与经济日核对，`BAMLC0A0CM` 是总体公司债，不能替代 BBB。按 `last_reported`、`missing_columns` 和 `not_reported_at_end` 分开使用，到期日无值不能填零或用另一列的日期覆盖。取证时点只说明何时知道，不能替代观测发生日。
 
 美联储发布会逐字稿先查对应日期的已登记原件，缺内容时用本机 `trading.public {macro:{source:"FOMC",date:"YYYY-MM-DD"}}` 直读官方 PDF。仅以匹配日期的页文核对，声明和记者会内容分别判断。两类原件按返回的 `evidence` 引用，原始字节由服务留存。已取到文件但解析失败先核原件，严禁用解码失败充当源站缺项。`LIMITED` 保留真实限制，不绕过拒绝。只有当前需要且直接资料确实缺失的部分按原复查办法处理。
 
@@ -34,7 +34,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 同一份 `issuer_filing` 的指标响应可覆盖多个期间。读取器先核同轮已登记原件，前轮按确切文件号复用。已知早期原件所在市场时在 `issuer_filing` 内加 `source_version` 和 `accession` 限定原版。`reused` 沿用原取得时间。`NOT_REGISTERED_AT_VERSION` 或原版缺行只表示当时缺覆盖，不能填零或把后来的材料算入当时。核有依据的新披露、事件、修订或冲突时分开提交当前请求，必要时按事实指定 `refresh` 为 `DUE`、`EVENT`、`REVISION` 或 `CONFLICT`。旧目录不能证明以后没有新披露。不得借刷新规避明确拒绝。
 
-美国现货基金申赎先读 `fund_flow_basis`、`current_market.payload.result.assessments.BTC_ETF`、原 `fund_flow_window`（若有）及到期条件。`USE` 只复用对应经济日的已报字段，`dates` 是原表的实际日期。沿 `source` 和 `same_day_editions` 的摘要用 `trading.source` 查原行，核对时间、基金和单位。不根据归档行数主张连续天数，不用美股对照日认定基金休市。`READ_NATIVE`、较新应报日、同源更正或冲突先查原登记及发行方数据接口。核定同一已报日充分且无新事件即停。仅在仍缺会改判的字段时复查对应页。发行人投资账独立核对，缺一个表不重查已齐的另一个表。
+美国现货基金申赎从主视图同次核 `fund_flow_basis`、`assessments.BTC_ETF`、`prior_fund_flow_window`（若有）、`source_index.fund_flow_sources` 及到期条件。前次评估和引用标明来历，不能证明下一日申赎。`USE` 只复用对应经济日的已报字段，`dates` 是原表的实际日期。沿 `source` 和 `same_day_editions` 的摘要用 `trading.source` 查原行，核对时间、基金和单位。不根据归档行数主张连续天数，不用美股对照日认定基金休市。`READ_NATIVE`、较新应报日、同源更正或冲突先查原登记及发行方数据接口。核定同一已报日充分且无新事件即停。仅在仍缺会改判的字段时复查对应页。发行人投资账独立核对，缺一个表不重查已齐的另一个表。
 
 核对币安现货完整 UTC 日的主动净额时，登记原始 `/api/v3/klines` 日线后，用 `trading.source {digest,spot_utc_day:"YYYY-MM-DD"}` 逐日复算。核对返回的 symbol、day 与计价资产。`net_taker_buy_quote` 为两倍主动买入成交额减总成交额，只在引用时换单位、取显示精度。分交易对和日期取相应数值，保留原 BLOB 引用。沿用旧说明时也核对，旧数字与原件有出入就按原件说明差额和影响，不改旧回执。小时窗或其他来源用各自原始区间，勿拿日线代替。
 

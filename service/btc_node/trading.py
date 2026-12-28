@@ -406,7 +406,10 @@ def public_context(db, run):
                        for condition in review['conditions'] if _pending_check(condition))
     # Resolve existing editions inside the original public binding before any
     # search. Financial calendars and an issuer book have separate cutoffs.
-    originals = _source_index(db, current, snapshot, flow_tables=flow_tables) if current and not binding else {}
+    # A revision can still identify a review after its usable market window.
+    # Its registered originals cannot seed another round once it expires.
+    originals = (_source_index(db, current, snapshot, flow_tables=flow_tables)
+                 if not binding and current and Entities(db).available(current) else {})
     missing = set()
     supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing)
     if supplements or missing:
@@ -4049,7 +4052,7 @@ def _source_index(db, market, snapshot=None, *, flow_tables=None):
         if (site in ('www.federalreserve.gov', 'fred.stlouisfed.org') and doc['content'].startswith('base64:')
                 and (uri.path == '/graph/fredgraph.csv' or uri.path.startswith('/mediacenter/files/FOMCpresconf'))):
             macro.append({**ref, 'url': url})
-        if snapshot and site == 'farside.co.uk':
+        if snapshot and trading_fund_flows.is_flow_source(url):
             funds.append((url, ref, doc))
         filing = _issuer_source(url)
         if filing:
@@ -4071,6 +4074,9 @@ def _source_index(db, market, snapshot=None, *, flow_tables=None):
         rows.sort(key=lambda r: (millis(r['known_at']), r['digest']), reverse=True)
     index = {'market': trading_decisions.binding(market), 'hosts': hosts, 'api_examples': paths,
              'issuer_filings': issuers, 'issuer_sources': by_issuer, 'unreadable_source_digests': sorted(missing)}
+    if funds:
+        index['fund_flow_sources'] = sorted(({**ref, 'url': url} for url, ref, _ in funds),
+                                             key=lambda r: (millis(r['known_at']), r['digest']), reverse=True)
     if macro:
         index['macro_sources'] = sorted(macro, key=lambda r: millis(r['known_at']), reverse=True)
     result = {'source_index': index}

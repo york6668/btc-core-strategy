@@ -14,6 +14,61 @@ from native_usage import require_admission
 from node_bridge import decode_node_response, sync_facts
 
 
+# These queries use the pinned host's original-source adapters. The Docker
+# service accepts only their resulting evidence, not these HTTP requests.
+_NATIVE_PUBLIC = {'event_search', 'event_slug', 'expectation_quote', 'options_expiry',
+                  'issuer_filing', 'bitstamp_window', 'btc_window', 'macro'}
+_DEDICATED = {'import_web_accounts', 'import_portfolio_accounts', 'import_local_futures',
+              'import_accounts', 'web_sync_status'}
+
+
+def native_fields():
+    """Describe the same inputs request() accepts, before local receipt binding."""
+    from btc_node.binance_prices import BTC_VENUES
+    from btc_node.contracts import TRADING_FIELDS, TEXT, TIME, OBJECTS, BUSINESS_VERSION, obj
+    result = {k: v for k, v in TRADING_FIELDS.items() if k not in _DEDICATED}
+    day = {'type': 'string', 'format': 'date'}
+    interval = {'start': TIME, 'end': {**TIME, 'description': 'Exclusive end of 1 to 240 closed UTC intervals.'},
+                'step_seconds': {'type': 'integer', 'enum': [300, 3600]}}
+    names = ['start', 'end', 'step_seconds']
+    queries = {
+        'btc_window': obj({**interval, 'venues': {'type': 'array', 'minItems': 1, 'uniqueItems': True,
+                           'items': {'type': 'string', 'enum': list(BTC_VENUES)}}}, [*names, 'venues']),
+        'bitstamp_window': obj(interval, names),
+        'macro': {'oneOf': [
+            obj({'source': {'const': 'FRED'}, 'series': {'type': 'array', 'minItems': 1, 'maxItems': 20,
+                 'uniqueItems': True, 'items': {'type': 'string', 'pattern': '^[A-Z][A-Z0-9_]{0,63}$'}},
+                 'start': day, 'end': day}, ['source', 'series', 'start', 'end']),
+            obj({'source': {'const': 'FOMC'}, 'date': day}, ['source', 'date'])],
+            'description': 'One original at a time. Check available dates and missing series. '
+                           'A prior FRED edition cannot establish current readings after revisions.'},
+        'issuer_filing': {**obj({'cik': {'type': ['string', 'integer']}, 'form': TEXT, 'accession': TEXT,
+                                  'concept': TEXT, 'unit': TEXT, 'start': day, 'end': day,
+                                  'source_version': BUSINESS_VERSION,
+                                  'refresh': {'enum': ['DUE', 'EVENT', 'REVISION', 'CONFLICT']}}, ['cik', 'form']),
+                          'description': 'US GAAP needs accession, concept and unit. source_version requires an '
+                                         'accession and excludes refresh. The fiscal start needs its end.'},
+        'event_search': TEXT, 'event_slug': TEXT,
+        'expectation_quote': obj({'market_slug': TEXT, 'outcome': TEXT, 'as_of': TIME}, ['market_slug', 'outcome']),
+        'options_expiry': day,
+    }
+    result['public'] = ({**result['public'][0], **queries,
+                         'previous_options': {**OBJECTS, 'description': 'Only with options_expiry. '
+                                              'Use the original [{url,source}] from the prior observation.'}}, [])
+    result['open'] = ({'view': {'enum': ['brief', 'work']}}, [])
+    for name, supplied in [('forecast', {'terms'}), ('forecast_quote', {'receipt', 'failure'}),
+                           ('forecast_settle', {'receipt', 'official_receipt'}),
+                           ('begin_delivery', {'expected_destination'})]:
+        fields, required = result[name]
+        caller = {k: v for k, v in fields.items() if k not in supplied}
+        keys = [k for k in required if k not in supplied]
+        if name == 'forecast':
+            caller['market_slug'] = TEXT
+            keys.append('market_slug')
+        result[name] = (caller, keys)
+    return result
+
+
 def _original(ref, call):
     """Read the registered bytes only. Do not silently substitute a network read for a rejected operation."""
     from btc_node.codec import encode, fingerprint
@@ -508,8 +563,7 @@ def request(config, run_id, arguments, stdin):
     method = value['method']
     if not isinstance(method, str) or not method.startswith('trading.'):
         raise ValueError('the trading entry only accepts closed-loop operations')
-    if method in {'trading.import_web_accounts', 'trading.import_portfolio_accounts', 'trading.import_local_futures',
-                  'trading.import_accounts', 'trading.web_sync_status'}:
+    if method.removeprefix('trading.') in _DEDICATED:
         raise ValueError('this operation uses its dedicated host entry')
     params = value.get('params', {})
     if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:
@@ -584,7 +638,7 @@ def request(config, run_id, arguments, stdin):
         return personal_ready(refresh=True)
 
     if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
-            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing', 'bitstamp_window', 'btc_window', 'macro'}):
+            method == 'trading.public' and params.keys() & _NATIVE_PUBLIC):
         return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':

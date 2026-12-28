@@ -483,8 +483,8 @@
       return sections.join('\n\n');
     }
     async function spec(...names) {
-      // Expose the service's real field definitions, never a second schema
-      // guessed from an example, an old request or the contents of a run.
+      // Read this pinned client's fields before the host binds receipts,
+      // including public queries that are handled on the host itself.
       const selected = [...new Set(names)];
       if (selected.length > 6 || selected.some(k => typeof k !== 'string' || !/^[a-z_]{1,64}$/.test(k)))
         throw Error('select up to six short method names from await h.spec()');
@@ -670,12 +670,18 @@
           .map(c => pick(c,['id','target','review','review_known_ms','review_ref','prior_check']));
         const prior = view.current_market ? pick(view.current_market,['primary','conclusion','invalidation','valid_until']) : null;
         const sources = w.run_originals?.sources || [];
+        const index = w.source_index && {...w.source_index};
+        for (const k of ['macro_sources','fund_flow_sources','unreadable_source_digests']) {
+          if (index?.[k]?.length > 8) index[k] = {count:index[k].length,detail_required:'work.source_index.'+k};
+        }
         const originals = sources.length <= 3 ? w.run_originals : {...omit(w.run_originals,['sources']),
           source_count:sources.length,details:'base.run_originals.sources'};
         return {...common,closed_hour:view.closed_hour,windows:comparison(view.windows),pending:view.pending_forecasts,prior,
           market_binding:w.market_binding,live_books:w.live_books,regular_closes:w.regular_closes,
           replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
+          prior_fund_flow_window:previous.fund_flow_window,fund_flow_basis:w.fund_flow_basis,
+          source_index:index,
           pricing_checks:Object.keys(pick(review,pricing)),valuation_review:w.valuation_review,
           valuation_keys:[...Object.keys(previous.valuations),...Object.keys(w.valuation_facts || {})],
           other_assessments:w.other_assessments,
