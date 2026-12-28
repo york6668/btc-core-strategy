@@ -13,7 +13,7 @@
 const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 ```
 
-用 `h.copy(对象)` 复制当前 JSON 数据。本机单元无 structuredClone、Buffer 或 Node 模块。`await h.guide()` 查方法，`await h.spec()` 查接口目录。`text(await h.spec('personal','portfolio_decision','hedge_advice'))` 给同版服务实际字段、必填项和嵌套说明。返回按短方法名索引的对象，查 `(await h.spec('hedge_advice')).hedge_advice.fields.result.description` 读该字段说明，不对对象作字符串切片。仅查需要的接口。performance 等是 personal 的字段。查询接口时用方法名，取字段用 h.fields 或相应方法的参数。下文方法会自动补齐已说明的绑定字段。取数前单独用一个单元 `text(await h.guide('项目','闭环','决定','因子'))` 读同版方法，保留首行预算。下文给出的章节名直接传给 h.guide，可与相应阶段合并。只查适用段，不逐次查源码、运行目录、历史验证和整份手册。
+用 `h.copy(对象)` 复制当前 JSON 数据。本机单元无 structuredClone、Buffer 或 Node 模块。`await h.guide()` 返回章节名数组，直接选名。`await h.guide(章节名)` 返回正文字符串，`await h.spec()` 查接口目录。`text(await h.spec('personal','portfolio_decision','hedge_advice'))` 给同版服务实际字段、必填项和嵌套说明。返回按短方法名索引的对象，查 `(await h.spec('hedge_advice')).hedge_advice.fields.result.description` 读该字段说明，不对对象作字符串切片。仅查需要的接口。performance 等是 personal 的字段。查询接口时用方法名，取字段用 h.fields 或相应方法的参数。下文方法会自动补齐已说明的绑定字段。取数前单独用一个单元 `text(await h.guide('项目','闭环','决定','因子'))` 读同版方法，保留首行预算。下文给出的章节名直接传给 h.guide，可与相应阶段合并。只查适用段，不逐次查源码、运行目录、历史验证和整份手册。
 
 ## 同轮取证和等待
 
@@ -67,7 +67,7 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 
 按 `await h.guide('定投与存量','补仓与资金','组合采用')` 核适用字段。仅查有差异的章节。方法更新逐项重评，原签名、未结占用和实收按原件核。
 
-- 存量逐项覆盖 `p.work.spot.assessment_scope.required` 各一次。按 by_valuation 选择能覆盖本项全部资产的 source，h.portfolio 绑定原句。无对应估值的项单独判断。仅 observed_size 中的持仓可在确认金额不影响决定时用 `basis:'OBSERVED_SIZE',decision:'HOLD'`，省略 source、quote，仍写经济取舍和改判条件。不得用网页显示为零排除持仓。
+- 存量只交 `spot_discipline={reason,assessments}`，减持另给 reductions、cases。每项写 decision，汇总动作由服务生成，省略顶层 decision。逐项覆盖 `p.work.spot.assessment_scope.required` 各一次。按 by_valuation 选择能覆盖本项全部资产的 source，h.portfolio 绑定原句。无对应估值的项单独判断。仅 observed_size 中的持仓可在确认金额不影响决定时用 `basis:'OBSERVED_SIZE',decision:'HOLD'`，省略 source、quote，仍写经济取舍和改判条件。不得用网页显示为零排除持仓。
 - 定投按组核 policies[subject].funding_check 与 risk_sources。同日资金只用一次。如果支付能力是关键缺口，UNVERIFIED 时用 `decision:'UNRESOLVED',account_constraint:{kind:'FUNDING_GAP',reason}`，给 gap、reason、risk、opportunity_cost 和 account_effect.assessment，金额留空。h.portfolio 绑定账户依据。产品风险未决按组内实际 OPEN_RISK、IMPAIRED 或 UNESTABLISHED 给 material_risk、case_basis。改了行动、付款条件或分组用 REVISE，仍未决可用 UNRESOLVED。单纯改价且条款不变才用 REPRICE。
 - 定投逐组按生效日期与预算比较零、小额、足额和等待。低点补仓另算。用同一账本比较现在、第一期后、第二期后的金额。只有到期前确定到账才可用。按[定投与存量](../skill/btc-core-strategy/references/hourly-operations.md#定投与存量)及[补仓与资金](../skill/btc-core-strategy/references/hourly-operations.md#补仓与资金)重算候选。
 - 用 `work.displayed_topup` 核上次实收中的判断差异，只用于说明变化。原有效比较另见 `work.prior_topup`，未决占用以本轮核实为准。改变持有逻辑、增配方向或执行限制时，在受影响组的理由或缺口中交代新依据及实际影响。独立判断经营、估值与资金。每组给 `economics={thesis,value,direction,tradeoff}`，`access={RIGHTS,CREDIT,EXIT}` 各给 status、reason、recheck，已核结论另给 source、quote、valid_until。一次登记所有限制。允许首批承受浮亏。比较整组小档、大档、分批、等价格和等证据。BUY 只用可执行预算，WAIT 须有充分排除依据，UNRESOLVED 金额未知。条件档不占用资金。DISCOUNT_RECOVERY 的 recovery.condition_ids 绑定本组在 result.conditions 的实际核验条件。仅对无已知核验日、无 watch 的 UNRESOLVED 组可以交 recovery.condition_ids=[] 和 recovery.reconsider_when，写明什么事实会改变本组决定。

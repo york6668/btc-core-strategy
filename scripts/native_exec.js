@@ -793,6 +793,8 @@
     async function portfolio(label,key,body) {
       if (!key || !Array.isArray(body?.decisions) || !Array.isArray(body?.reuse))
         throw Error('supply the personal key, decisions array and list of confirmed reuse subjects');
+      if (Object.hasOwn(body.spot_discipline || {},'decision'))
+        throw Error('omit spot_discipline.decision. Assess each actual exposure in spot_discipline.assessments');
       const {work:w,current} = await get('personal',{view:'work',key});
       if (('expected_version' in body && body.expected_version !== w.expected_version) ||
           ('market' in body && ['kind','object_id','version','digest'].some(k => body.market[k] !== w.market[k])))

@@ -192,7 +192,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 加密和股票代币定投用 `trading.personal {monthly_comparison:{subject,amounts,evidence,research_amounts?}}` 核当轮直购试算。amounts 列部分金额字符串，evidence 列本轮各腿盘口的 source，采纳时给该定投成员同一批证据。按 current_spot.full_minus 区分扣费后已估部分、缺值部分的打平要求和取整留存。读取 current_spot.summary 与各档数据核差额。comparison_at_price.gap 只写缺什么、影响和改判依据，不手填成对金额。未估部分保留打平要求。计划日另外取价。
 
-月度三组按原配比评估。另用 trading.portfolio_decision 顶层 spot_discipline={decision:HOLD／REDUCE／UNRESOLVED,reason,assessments} 评估存量。按 work.spot.assessment_scope.required 全覆盖一次，by_valuation 给每项依据可覆盖的实际持仓。无估值的 observed_size 仅在独立判定因金额微小维持时可选 basis=OBSERVED_SIZE，省略 source、quote，仍写判断、反证、备选、代价、限制和改判条件。其他缺口只让相应资产未决。逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持给 reductions（原币数量）及 cases[asset]={source,quote,tradeoff}，核对减持前后数量与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
+月度三组按原配比评估。另用 trading.portfolio_decision 顶层 spot_discipline={reason,assessments} 评估存量。每项给 decision，取 HOLD、REDUCE、UNRESOLVED 之一。服务从逐项动作汇总，勿交 spot_discipline.decision。减持给 reductions、cases。按 work.spot.assessment_scope.required 全覆盖一次，by_valuation 给每项依据可覆盖的实际持仓。无估值的 observed_size 仅在独立判定因金额微小维持时可选 basis=OBSERVED_SIZE，省略 source、quote，仍写判断、反证、备选、代价、限制和改判条件。其他缺口只让相应资产未决。逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持给 reductions（原币数量）及 cases[asset]={source,quote,tradeoff}，核对减持前后数量与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
 
 公开市场冻结后，在采纳组合前核对 `trading.feedback {}` 中的 `spot_display_review`。这里仅列原报告和实收未逐字呈现的逐项说明名称。按本轮证据独立裁决。存量 reason 说整体取舍，单项动作、限制及改判条件由对应 report_impact 完整说明，避免把同一个判断用近似句写两遍。重评这些项时核对新原句、原方向、费用、单位和适用条件。文字修正不改变投资判断，不省略尚未解决的限制。
 

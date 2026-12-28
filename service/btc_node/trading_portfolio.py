@@ -163,10 +163,10 @@ def holding_scope(view, selected):
 
 
 def holding_discipline(raw, view, selected, scope=None, *, at):
-    if not isinstance(raw, dict) or raw.get('decision') not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
-        raise ValueError('assess the existing spot holdings separately using spot_discipline.decision and reason')
-    decision = raw['decision']
-    result = {'decision': decision, 'reason': decisions._text(raw.get('reason'), 'holding thesis and measured exposure')}
+    if not isinstance(raw, dict) or 'decision' in raw:
+        raise ValueError('supply spot_discipline.reason and assessments only for the action. '
+                         'The service derives the joint decision from individual assessments')
+    result = {'reason': decisions._text(raw.get('reason'), 'holding thesis and measured exposure')}
     reviews = raw.get('assessments')
     if not isinstance(reviews, dict):
         raise ValueError('assess existing exposures in spot_discipline.assessments; compare holding and reduction even for HOLD')
@@ -225,11 +225,16 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
     result.update(assessments=normalized, unresolved_assets=sorted(unresolved),
                   forward_scenarios=holding_scenarios(view, selected, at))
     cuts = raw.get('reductions', {})
-    if not isinstance(cuts, dict) or (decision == 'REDUCE') != bool(cuts):
-        raise ValueError('give original-asset quantities only for a spot reduction')
     reduced = {a for r in normalized.values() if r['decision'] == 'REDUCE' for a in r['assets']}
-    if reduced != cuts.keys() or required and (decision == 'UNRESOLVED') != (unresolved == required):
-        raise ValueError('joint spot action must match the assessed reductions and unresolved scope')
+    if not isinstance(cuts, dict) or reduced != cuts.keys():
+        raise ValueError('give exact original-asset quantities for every REDUCE and no other instrument')
+    cases = raw.get('cases', {})
+    if not isinstance(cases, dict) or cases.keys() != reduced:
+        raise ValueError('give one holding case for each reduced instrument and no other instrument')
+    # Classify the resolved part once. No assessed action may be inferred
+    # for an empty scope or extended to an unresolved instrument.
+    decision = 'REDUCE' if reduced else 'HOLD' if required - unresolved else 'UNRESOLVED'
+    result['decision'] = decision
     if decision != 'UNRESOLVED' and not (view.get('accounts', {}).get('web_overview') or
                                          view.get('accounts', {}).get('main_spot', {}).get('status') == 'CURRENT'):
         raise Conflict('bind a spot decision to an observed main-account holding scope')
@@ -240,7 +245,9 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
         amount = decisions._decimal(quantity, 'spot amount to reduce')
         if asset not in view.get('assets', ()) or not holding.get('quantity') or not 0 < amount <= Decimal(holding['quantity']):
             raise ValueError('reduce only a positive quantity actually held in this instrument')
-        basis = (raw.get('cases') or {}).get(asset, {})
+        basis = cases[asset]
+        if not isinstance(basis, dict):
+            raise ValueError('each reduced instrument needs its holding case')
         valuation = selected.get(basis.get('source'), {})
         state = valuation.get('holding_case') or {}
         peer_assets = next((m for m in trading_accounts.COMMON_EXPOSURES.values() if asset in m), (asset,))
@@ -309,6 +316,8 @@ def spot_action(discipline):
     if action == 'HOLD':
         pending = discipline.get('unresolved_assets') or []
         return ('已完成评估的现货继续持有；' + '、'.join(pending) + '的持有或减持安排待核。') if pending else '已有现货继续持有。'
+    if discipline.get('unresolved_assets') == []:
+        return '本轮没有可逐项判断的存量现货。'
     return '已有现货的持有或减持安排待核。'
 
 
