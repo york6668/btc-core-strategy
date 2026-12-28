@@ -100,4 +100,4 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 
 事前确定同预算、同期限、最强备选、成本口径、应观察事实及关闭时间。只核有效窗口内仍能影响决定的事项。`history_scope` 有有效分组时才提交对应比较，关窗且缺证直接退出。缺真实费率或滑点不能宣称完整收益，不以用户是否成交评价建议。按[有效复评](../skill/btc-core-strategy/references/hourly-operations.md#有效复评)归因并修正实际受影响的方法和建议。静默只引用本轮已核的 silent_hedge。
 
-h.closeIfSilent 只在已核实可以结束时选用，必要时同样交 same_spot_reason 和 history_review。它按原身份交评估，核读实际采纳、当前依赖、实收与到期项。finished 为 true 看 receipt，区分当轮实收后静默与全轮静默。false 时按 assessment 与 recheck 在同轮补齐，服务改判 REPORT_REQUIRED 就进入成稿。null 时只核原结束操作，禁止重做。其余流程用 `const done=await h.finish()` 结束。核验 `done.state` 并从 `JSON.parse(done.output)` 读取原运行的结束回执，按返回的 `receipt_links[].markdown` 区分本轮实收、早前补核、静默和未知。运行成功、正式采纳及送达分别核验。不要以本轮关闭认定未解决的真实投递已成功。
+h.closeIfSilent 只在已核实可以结束时选用，必要时同样交 same_spot_reason 和 history_review。它按原身份交评估，核读实际采纳、当前依赖、实收与到期项。finished 为 true 看 receipt，区分当轮实收后静默与全轮静默。false 时按 assessment 与 recheck 在同轮补齐，服务改判 REPORT_REQUIRED 就进入成稿。null 时只核原结束操作，禁止重做。其余流程用 `const done=await h.finish()` 结束。核验 `done.state` 并从 `JSON.parse(done.output)` 读取原运行的结束回执，按返回的 `receipt_links[].markdown` 区分本轮实收、早前补核、静默和未知。运行成功、正式采纳及送达分别核验。结束回执的 host_cache 仅用于本机维护。PREVIEW_FAILED 单列主机清理识别未完成，原业务已结束，不重发。不要以本轮关闭认定未解决的真实投递已成功。

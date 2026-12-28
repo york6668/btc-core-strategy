@@ -388,12 +388,20 @@ def finish(config, run_id):
         run = read(path)
         if run.get('run_id') != run_id or run.get('status') not in ('ACTIVE', 'FINISHED'):
             raise ValueError('invalid original run identity or state')
+        cache = None
         if run['status'] == 'ACTIVE':
             run.update(_completion_receipts(config, run))
             run.update(status='FINISHED', finished_at=datetime.now(timezone.utc).isoformat())
-            from run_cache import terminal
+            from run_cache import refresh, terminal
             write(path, terminal(run))
+            try:
+                cache = refresh(root, run, write)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+                # The formal outcome has already been saved. A failed cache
+                # scan must not cause resubmission of an assessment or send.
+                cache = {'state': 'PREVIEW_FAILED', 'error': type(exc).__name__}
         return {'run_id': run_id, 'status': 'FINISHED', 'commit': run['commit'],
+                **({'host_cache': cache} if cache else {}),
                 'finished_at': run.get('finished_at'),
                 **{k: run[k] for k in ('receipt_links_status', 'receipt_links', 'unlinked_report_ids') if k in run}}
 
@@ -537,6 +545,9 @@ def main():
         p.add_argument('--manifest', type=Path, required=True)
         if name == 'cache-apply':
             p.add_argument('--approved-sha256', required=True)
+        else:
+            p.add_argument('--exclude-manifest', type=Path, action='append', default=[],
+                           help='omit identical entries already listed in a fixed host preview')
     sub.add_parser('status')
     sub.add_parser('trading-fields', help='read the pinned service request shapes').add_argument('names', nargs='*')
     sub.add_parser('data', help='Read one service JSON request from stdin')
@@ -635,7 +646,8 @@ def main():
         result = finish(config, args.run_id)
     elif args.command in ('cache-preview', 'cache-apply'):
         from run_cache import manage
-        result = manage(config, args.manifest, locked, write, approved=getattr(args, 'approved_sha256', None))
+        result = manage(config, args.manifest, locked, write, approved=getattr(args, 'approved_sha256', None),
+                        excluding=getattr(args, 'exclude_manifest', ()))
     else:
         result = status(config)
     print(json.dumps(result, ensure_ascii=False, indent=2))
