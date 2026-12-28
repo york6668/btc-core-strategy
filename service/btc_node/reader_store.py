@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 from threading import RLock
-from time import time
+from time import sleep, time
 
 from .codec import Conflict, identity, millis
 from .database import Database
@@ -240,8 +240,8 @@ class BatchEvidence:
         pass
 
 
-def sync(db, source):
-    """Poll once, commit the raw receipts and cursor together, then download."""
+def sync(db, source, *, update_read_retries=None):
+    """Commit a single batch with its cursor before attempting any downloads."""
     config = _configured(db)
     store_module = reader_module(db.settings, 'store')
     models = reader_module(db.settings, 'models')
@@ -260,6 +260,7 @@ def sync(db, source):
     # This dedicated lock spans network I/O. The node writer lock only spans
     # the durable changes, so analysis can proceed during a slow download.
     lock = 'btc-reader:' + db.settings['mysql']['database']
+    cursor = None
     if db.one('SELECT GET_LOCK(%s,0) AS acquired', (lock,))['acquired'] != 1:
         raise Conflict('another Docker reader poll is in flight')
     try:
@@ -269,13 +270,29 @@ def sync(db, source):
             raise Conflict('reader credential or Telegram channel differs from the saved binding')
         cursor = store.get_last_update_id()
         offset = cursor + 1 if cursor else None
-        updates = source.get_updates(offset=offset)
+        try:
+            updates = source.get_updates(offset=offset)
+        except transport_error as failure:
+            if (not failure.transient or not failure.code.startswith('getUpdates_')
+                    or not offset or offset <= 0):
+                raise
+            # Telegram confirms only update_ids below the supplied offset.
+            # Repeat once on a fresh connection, acknowledging exactly the
+            # already-committed prefix. No updates have entered the writer yet.
+            sleep(1)
+            locked = db.one('SELECT IS_USED_LOCK(%s)=CONNECTION_ID() AS owned', (lock,))
+            if not locked or not locked['owned'] or store.get_last_update_id() != cursor:
+                raise Conflict('reader lost the original poll lock or cursor') from failure
+            if update_read_retries is not None:
+                update_read_retries.append(failure.code)
+            updates = source.get_updates(offset=offset)
         with db.writer(timeout=600), db.transaction():
             reader.in_batch = True
             result = engine.synchronize(store=store, source=PolledBatch(offset, updates),
                                         config=models.ReaderConfig(config['chat_id'], config['reader_bot_id'],
                                                                    config['configured_at_utc']),
                                         evidence_reader=BatchEvidence(reader))
+        cursor = result.last_update_id
         reader.in_batch = False
         reader.process_pending(source.download_document)
         return result
@@ -283,7 +300,10 @@ def sync(db, source):
         try:
             with db.writer(timeout=15), db.transaction():
                 code = error.code if isinstance(error, transport_error) else type(error).__name__
-                db.execute('UPDATE sync_state SET last_error_code=%s WHERE singleton_id=1', (code,))
+                # A stale poll cannot mark a newer owner's successful sync as failed.
+                db.execute('UPDATE sync_state SET last_error_code=%s WHERE singleton_id=1 '
+                           'AND IS_USED_LOCK(%s)=CONNECTION_ID() AND (%s IS NULL OR last_update_id=%s)',
+                           (code, lock, cursor, cursor))
         except Exception as status_error:
             error.add_note('reader failure status could not be persisted: ' + type(status_error).__name__)
         raise
@@ -300,12 +320,13 @@ def poll(settings, token):
     db = Database(settings)
     try:
         db.connection.autocommit(True)
-        result = sync(db, api)
+        update_read_retries = []
+        result = sync(db, api, update_read_retries=update_read_retries)
         with db.writer(timeout=600), db.transaction():
             prices = project(db)
             observe_reader(db, prices)
         return {'backend': NATIVE, 'scanned_updates': result.scanned_updates, 'changed_messages': result.changed_messages,
                 'last_update_id': result.last_update_id, 'prices_processed': prices['processed'],
-                'identity_read_retries': api.identity_read_retries}
+                'identity_read_retries': api.identity_read_retries, 'update_read_retries': update_read_retries}
     finally:
         db.close()
