@@ -93,8 +93,82 @@ def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ET
         ex = datetime.fromtimestamp(event['date'], zone).date()
         if latest[0] - timedelta(days=366) <= ex <= latest[0]:
             dividends.append({'ex_date': str(ex), 'amount_' + currency.lower() + '_per_share': event['amount']})
-    return {'last_session': str(latest[0]), 'close_' + currency.lower(): latest[2], 'periods': periods,
-            'distributions': sorted(dividends, key=lambda v: v['ex_date'])}
+    result = {'last_session': str(latest[0]), 'close_' + currency.lower(): latest[2], 'periods': periods,
+              'distributions': sorted(dividends, key=lambda v: v['ex_date'])}
+    if currency == 'USD' and zone.key == 'America/New_York':
+        closed = _regular_close(row, latest, cutoff, receipt['retrieved_at'], zone)
+        if closed:
+            result['regular_close'] = closed
+    return result
+
+
+def _regular_close(row, latest, cutoff, received_at, zone):
+    """Use a completed regular session only for valuation, never as a live bid or ask."""
+    try:
+        meta = row['meta']
+        period = meta['currentTradingPeriod']['regular']
+        times = row['timestamp']
+        prices = row['indicators']['quote'][0]['close']
+        if (meta['dataGranularity'] != '1d' or not times or len(times) != len(prices)
+                or not all(type(t) is int for t in (times[-1], period['start'], period['end'], meta['regularMarketTime']))
+                or type(meta['priceHint']) is not int or not 0 <= meta['priceHint'] <= 8
+                or any(a >= b for a, b in zip(times, times[1:]))):
+            return None
+        bar, opened, closed, traded = (datetime.fromtimestamp(t, zone) for t in
+                                       (times[-1], period['start'], period['end'], meta['regularMarketTime']))
+        fetched, horizon = utc(received_at).astimezone(zone), utc(cutoff).astimezone(zone)
+        if (not bar.date() == latest[0] == traded.date() or latest[2] != prices[-1]
+                or not bar <= traded <= min(horizon, fetched) or not opened < closed
+                or opened.date() != closed.date() or opened.weekday() > 4 or bar.weekday() > 4
+                or (opened.hour, opened.minute, opened.second) != (9, 30, 0)
+                or closed > opened.replace(hour=16, minute=0) or fetched < horizon):
+            return None
+        if opened <= fetched < closed:
+            return None
+        if fetched < opened:
+            # The feed already declares the next session. The latest completed
+            # bar can precede a weekend, a holiday or an early close.
+            if (bar.date() >= opened.date() or opened.date() != fetched.date()
+                    or (bar.hour, bar.minute, bar.second) != (9, 30, 0)):
+                return None
+            until = opened
+        else:
+            if bar != opened or max(opened, traded) > closed or closed > horizon:
+                return None
+            # Without a declared next open, stop at the earliest possible regular
+            # opening. A later receipt can establish a holiday or changed session.
+            until = opened + timedelta(days=1)
+            while until.weekday() > 4:
+                until += timedelta(days=1)
+        if fetched >= until:
+            return None
+        price = Decimal(str(meta['regularMarketPrice']))
+        last = Decimal(str(prices[-1]))
+        tick = Decimal(1).scaleb(-meta['priceHint'])
+        if (not price.is_finite() or not last.is_finite() or price <= 0 or last <= 0
+                or price != last.quantize(tick)):
+            return None
+        return {'session': str(latest[0]), 'price_usd': str(price), 'as_of': stamp(traded),
+                'received_at': stamp(fetched), 'valid_until': stamp(until)}
+    except ERRORS:
+        return None
+
+
+def regular_closes(snapshot, at):
+    """Require the latest US session seen in this same public collection."""
+    series = list(snapshot.get('fund_histories', {}).items())
+    for item in snapshot.get('holding_inputs', {}).values():
+        stock = item.get('underlying') or {}
+        if stock.get('currency') == 'USD' and stock.get('symbol'):
+            series.append((stock['symbol'], stock))
+    latest = max((s.get('last_session') or '' for _, s in series), default='')
+    result = {}
+    for symbol, facts in series:
+        close = facts.get('regular_close')
+        if (close and close['session'] == latest and facts.get('source')
+                and millis(close['received_at']) <= millis(at) < millis(close['valid_until'])):
+            result[symbol] = {**close, 'source': facts['source']}
+    return result
 
 
 BTC_VENUES = {
@@ -1003,6 +1077,10 @@ def history(requests, cache):
     return result
 
 
+def equity_mark_url(symbol):
+    return 'https://query1.finance.yahoo.com/v8/finance/chart/' + symbol + '?interval=1d&range=5d'
+
+
 def marks(products):
     requests = dict(products)
     requests['USDT'] = 'SPOT'
@@ -1034,7 +1112,7 @@ def marks(products):
                 price, at = row['markPrice'], timestamp(int(row['time']) / 1000)
                 currency = 'USD' if inverse else 'USDC' if unit.endswith('USDC') else 'USDT'
             elif product == 'EQUITY':
-                url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + unit + '?interval=1d&range=5d'
+                url = equity_mark_url(unit)
                 raw, proof = get(url)
                 row = json.loads(raw)['chart']['result'][0]['meta']
                 if row['symbol'] != unit or row['currency'] != 'USD':

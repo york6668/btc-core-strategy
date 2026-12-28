@@ -126,7 +126,7 @@ def public(context, changes):
             'valuation_review': eligibility, 'valuation_facts': facts,
             'market_binding': dec.binding(current) if current else None,
             'other_assessments': list(omit(assessments, *summary['assessments'])),
-            **select(context, 'holding_inputs', 'fund_histories', 'fund_flow_basis', 'run_originals', 'live_books')}
+            **select(context, 'holding_inputs', 'fund_histories', 'fund_flow_basis', 'run_originals', 'live_books', 'regular_closes')}
 
 
 def _valuation(db, run, snapshot, context, name, proposal, base):

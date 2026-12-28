@@ -298,7 +298,7 @@ def _distinct_valuation_tests(current, proposed, at):
 
 
 def public_context(db, run):
-    from . import trading_decisions as decisions
+    from . import binance_prices, trading_decisions as decisions
     from .trading_recovery import holding_value_review
     snapshot = material(db, run)
     market = db.value(snapshot['market'])
@@ -430,6 +430,7 @@ def public_context(db, run):
             'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
+            'regular_closes': binance_prices.regular_closes(snapshot, run['known_at']),
             'holding_inputs': snapshot.get('holding_inputs', {}),
             'holding_input_gaps': snapshot.get('holding_input_gaps', {}),
             'closed_hour': _closed_hour(market),
@@ -1055,13 +1056,20 @@ def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal)
     return advice
 
 
-def portfolio_holdings(db, account_ref):
+def portfolio_holdings(db, account_ref, *, run):
+    from . import binance_prices
     if not account_ref:
         return {}
     account = trading_accounts.snapshot(db, account_ref)
     view = trading_accounts.member_view(account, account_ref, 'portfolio', {'kind': 'PORTFOLIO', 'inputs': {}})
     risk = trading_accounts.planning_funds(account, {})
     view['account_window_start'] = account.get('account_window_start')
+    snapshot = material(db, run)
+    if snapshot.get('account_snapshot') != account_ref or not snapshot.get('market_binding'):
+        raise Conflict('compare holdings only with the account and market frozen in this run')
+    closes = binance_prices.regular_closes(snapshot, run['known_at'])
+    view['regular_closes'] = closes
+    view['valuation_marks'] = {k: v for k, v in account.get('valuation_marks', {}).items() if k in closes}
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
     return view
 
@@ -1089,7 +1097,11 @@ def holding_risk_basis(view, inputs, at):
     coverage = trading_portfolio.holding_scope(view, inputs, at=at)
     for marks in coverage.get('by_account_mark', {}).values():
         for asset, mark in marks.items():
-            marks[asset] = {k: mark[k] for k in ('quantity', 'price_usd', 'base_change_usd', 'adverse_change_usd')}
+            marks[asset] = {k: mark[k] for k in ('quantity', 'price_usd', 'base_change_usd', 'adverse_change_usd',
+                                                      'index_proxy') if k in mark}
+            for key in ('regular_close', 'proxy_close'):
+                if key in mark:
+                    marks[asset][key] = {k: mark[key][k] for k in ('session', 'price_usd', 'valid_until')}
     # A refreshed clock alone cannot change the economic question.
     risks['spot_scope'] = {**coverage, 'observed_size': sorted(coverage.get('observed_size', ()))}
     return fingerprint(encode(risks))
@@ -1247,7 +1259,7 @@ def personal_context(db, run, release):
     portfolio = trading_portfolio.current(db)
     review = {subject: personal_state(db, record, scope[subject], run, market_inputs=inputs, portfolio=portfolio)
               for subject, record in records.items()}
-    active = portfolio if portfolio and portfolio['payload'].get('allocation_method') == decisions.ALLOCATION_METHOD else None
+    active = portfolio if trading_portfolio.effective(portfolio, run['known_at']) else None
     for subject, changed in trading_portfolio.changed_inputs(db, active, records).items():
         state = review[subject]
         if state['status'] in {'CURRENT', 'UNRESOLVED'}:
@@ -1275,7 +1287,7 @@ def personal_context(db, run, release):
         else:
             visible[subject] = decisions.analysis_view(record, run['known_at'])
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
-    holding_view = portfolio_holdings(db, account_ref)
+    holding_view = portfolio_holdings(db, account_ref, run=run)
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'])
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
@@ -1635,7 +1647,7 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
             return {**state, 'status': 'NEEDS_REVIEW', 'reprice_hedge': True}
         if portfolio is None:
             portfolio = trading_portfolio.current(db)
-        plan = (portfolio or {}).get('payload', {})
+        plan = portfolio['payload'] if trading_portfolio.effective(portfolio, run['known_at']) else {}
         prior = plan.get('member_reviews', {}).get(subject, {}).get('input_review', {})
         if plan.get('decisions', {}).get(subject) != reference(record) or prior.get('basis') != basis:
             state.update(status='NEEDS_REVIEW', review_basis=basis,
@@ -1694,8 +1706,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             or submitted.keys() | reuse.keys() != scope.keys()):
         raise ValueError('supply each applicable portfolio decision once, as a new choice or an exact reuse')
 
-    previous_payload = (previous['payload'] if previous and previous['payload'].get('allocation_method')
-                        == trading_decisions.ALLOCATION_METHOD else {})
+    previous_payload = previous['payload'] if trading_portfolio.effective(previous, run['known_at']) else {}
     # A new method retires conclusions, not the fact of a prior arrangement.
     last_plan = (previous or {}).get('payload', {})
     former = previous_payload.get('decisions', {})
@@ -1713,7 +1724,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                                               measured=any(p.get('account_view') for p in scope.values()))
     input_reviews = {}
     market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
-    holdings = portfolio_holdings(db, account_ref)
+    holdings = portfolio_holdings(db, account_ref, run=run)
     if holdings.get('risk_account'):
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope, at=run['known_at'])
@@ -2218,7 +2229,8 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
             db.metadata(material_key(run['ref']), {**snapshot, 'independent_condition_reviews': [*checks, ref]}, write=True)
     if notification is not None:
         active = trading_portfolio.current(db)
-        if not active or active['payload']['decisions'].get(record['payload']['subject']) != target:
+        if (not trading_portfolio.effective(active, run['known_at'])
+                or active['payload']['decisions'].get(record['payload']['subject']) != target):
             return {**checked, 'notification_status': 'REVIEW_ONLY'}
         transition = checked
         while transition['version'] > 1:
@@ -2510,7 +2522,7 @@ def invoke(db, method, params):
         db.metadata(material_key(run['ref']), {**snapshot, 'thesis_recap_at': run['known_at']}, write=True)
         return result
     if action == 'book_quote':
-        from .binance_prices import spot_book, equity_book, perpetual_book
+        from .binance_prices import spot_book, equity_book, perpetual_book, regular_closes
         from .trading_hedge import book
         if 'basket' in params:
             if params.keys() != {'basket'}:
@@ -2552,6 +2564,8 @@ def invoke(db, method, params):
             target = _funding_target(run_policies(db, run, release)[0], params['funding_basket'])
             if not ref or target not in trading_accounts.STABLECOINS:
                 raise Conflict('bind the main account and identify the active basket requiring conversion')
+        if equity and pair in regular_closes(material(db, run), run['known_at']):
+            raise Conflict('US regular session is closed. The verified close supports valuation only')
         content, receipt = (perpetual_book() if perpetual else equity_book(pair) if equity
                             else spot_book(pair, params.get('levels', 20)))
         if equity and bound:
@@ -2745,6 +2759,8 @@ def checked_change(db, target, base, record, change, condition_review=None):
             raise ValueError('identify a material change in cycle, investment risk or participation value')
         trading_public_report.changed_judgement(db, target, base, record, path, before, after)
     elif record['object_id'] == trading_portfolio.OBJECT_ID:
+        if not trading_portfolio.effective(record, stamp()):
+            raise Conflict('review the current holding scope before reporting a change')
         spot = record['payload'].get('spot_discipline')
         shown = trading_report.displayed_modules(base)['allocation'].get('spot', '')
         visible = (shown, *trading_report.spot_lead_passages(base))
@@ -2770,7 +2786,7 @@ def checked_change(db, target, base, record, change, condition_review=None):
             prior = previous_display(db, destination=target, decision_id=record['object_id'], at=stamp())
             if prior and prior['decision'] == reference(record):
                 joint = trading_portfolio.current(db)
-                plan = (joint or {}).get('payload', {})
+                plan = joint['payload'] if trading_portfolio.effective(joint, stamp()) else {}
                 review = plan.get('member_reviews', {}).get(subject, {}).get('input_review', {})
                 if (change['impact'] not in {'RISK', 'VALUE'} or plan.get('decisions', {}).get(subject) != prior['decision']
                         or after not in review.get('reason', '')):
@@ -2905,6 +2921,8 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
         if ref['object_id'] == trading_portfolio.OBJECT_ID and ref['kind'] == 'PLAN':
             if portfolio is not None:
                 raise ValueError('a report uses one joint portfolio decision')
+            if not trading_portfolio.effective(record, run['known_at']):
+                raise Conflict('renew the holding comparison before drafting or sending after a session change')
             portfolio = record
             continue
         subject = (record.get('payload') or {}).get('subject')
@@ -3153,7 +3171,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
                    if record['payload']['policy']['kind'] == 'MONTHLY']
         expiries['allocation.cash'] = min(budgets, key=millis, default=market_end)
         if 'spot' in terms:
-            expiries['allocation.spot'] = market_end
+            expiries['allocation.spot'] = trading_portfolio.spot_expiry(portfolio, market_end)
         if position:
             if position_edit is not None or delivery.position_action(position) != 'NO_POSITION':
                 from .trading_report_inputs import position_explanation, prior_position
@@ -3376,8 +3394,8 @@ def feedback(db, run, release, action, params):
         market = frozen_market(db, run)
         if not params or set(params) == {'writing_inputs'} or 'decision_id' in params:
             joint = trading_portfolio.current(db)
-            ready = bool(joint and joint['payload'].get('allocation_method') == trading_decisions.ALLOCATION_METHOD
-                         and joint['payload']['market'] == reference(market))
+            ready = (trading_portfolio.effective(joint, run['known_at'])
+                     and joint['payload']['market'] == reference(market))
             if ready:
                 refs = [reference(market), reference(joint), *joint['payload']['decisions'].values()]
                 try:
@@ -4381,7 +4399,9 @@ def _require_current_feedback_review(db, run, release, market, reviewed_states):
     scope, scope_status = allocation_scope(scope, scope_status)
     saved = (portfolio or {}).get('payload', {})
     if portfolio:
-        holdings = portfolio_holdings(db, trading_accounts.run_reference(db, run))
+        if not trading_portfolio.effective(portfolio, run['known_at']):
+            raise Conflict('renew the holding comparison before choosing silence after a session change')
+        holdings = portfolio_holdings(db, trading_accounts.run_reference(db, run), run=run)
         discipline = saved.get('spot_discipline', {})
         if discipline.get('basis') != holdings.get('basis') or discipline.get('risk_basis') != holding_risk_basis(holdings, inputs, run['known_at']):
             raise Conflict('review the actual holdings and their current holding risk before choosing silence')

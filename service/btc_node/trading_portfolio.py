@@ -15,6 +15,18 @@ def current(database):
     return Entities(database).get('PLAN', OBJECT_ID)
 
 
+def effective(record, at):
+    # Retain the version and outstanding cash obligations for reconciliation.
+    # Reassess before using a previous holding comparison in a new decision.
+    return bool(record and record.get('active')
+                and record['payload'].get('allocation_method') == decisions.ALLOCATION_METHOD
+                and (not record.get('valid_until') or millis(at) < millis(record['valid_until'])))
+
+
+def spot_expiry(record, market_end):
+    return min(market_end, record.get('valid_until') or market_end, key=millis)
+
+
 def _review_identity(source):
     if set(source) == {'channel', 'partial', 'run_id', 'completed_at'}:
         return ('run', decisions._text(source['run_id'], 'original cloud result'))
@@ -117,21 +129,36 @@ def holding_scenarios(view, selected, at):
     return result
 
 
-def _observed_position(view, asset):
+def _observed_position(view, asset, *, session=None, at=None):
     row = view['holdings'][asset]
     pos = view.get('risk_account', {}).get('cost_account', {}).get('positions', {}).get(asset, {})
     start = view.get('account_window_start')
     quality = pos.get('quality') or {}
     if (not start or row.get('quantity_basis') != 'VERIFIED_WALLETS' or row.get('newer_component_change')
             or not row.get('as_of') or not pos.get('mark_as_of') or row['as_of'] != pos.get('quantity_as_of')
-            or min(millis(row['as_of']), millis(pos['mark_as_of'])) < millis(start)
+            or millis(row['as_of']) < millis(start)
             or any((quality.get(k) or {}).get('status') != 'OBSERVED' for k in ('quantity', 'valuation'))):
         return None
     qty = Decimal(row.get('quantity') or '0')
     price = Decimal(pos.get('price_usd') or '0')
     if not (qty > 0 and price > 0 and qty == Decimal(pos.get('quantity') or '0')):
         return None
-    return {k: pos[k] for k in ('quantity', 'quantity_as_of', 'price_usd', 'mark_as_of')}
+    result = {k: pos[k] for k in ('quantity', 'quantity_as_of', 'price_usd', 'mark_as_of')}
+    if session:
+        from .binance_prices import equity_mark_url
+        mark = view.get('valuation_marks', {}).get(asset) or {}
+        if (not at or millis(row['as_of']) > millis(at) or mark.get('source') != equity_mark_url(asset)
+                or mark.get('currency') != 'USD' or not mark.get('received_at')
+                or not mark.get('as_of') or not session.get('source')
+                or not millis(start) <= millis(mark['received_at']) <= millis(at) < millis(session['valid_until'])
+                or not millis(session['as_of']) <= millis(session['received_at']) <= millis(start)
+                or not millis(session['as_of']) == millis(mark['as_of']) == millis(pos['mark_as_of'])
+                or not price == Decimal(mark.get('price') or '0') == Decimal(session['price_usd'])):
+            return None
+        result['regular_close'] = {**session, 'account_received_at': mark['received_at']}
+    elif millis(pos['mark_as_of']) < millis(start):
+        return None
+    return result
 
 
 def _holding_mark(view, value, required, at):
@@ -147,7 +174,8 @@ def _holding_mark(view, value, required, at):
             or not observed.get('quote') or not observed.get('source')
             or observed['source'] not in value.get('evidence', ())):
         return None
-    pos = _observed_position(view, asset)
+    sessions = view.get('regular_closes', {})
+    pos = _observed_position(view, asset, session=sessions.get(asset), at=at)
     if not pos or any(expired_value(estimate, point) for point in (at, pos['mark_as_of'], pos['quantity_as_of'])):
         return None
     fx = view['risk_account'].get('valuation_fx', {})
@@ -165,7 +193,29 @@ def _holding_mark(view, value, required, at):
             return None
         pos[name + '_change_usd'] = scenario['change_usd']
     pos['liquidation_cost_included'] = False
-    return {asset: pos}
+    marks = {asset: pos}
+    if asset not in sessions:
+        return marks
+    # Only the return shock is shared. Bind both closes separately and
+    # apply the source's percentage move to the other instrument's own mark.
+    peers = next((g for g in trading_accounts.COMMON_EXPOSURES.values() if asset in g), ())
+    for peer in peers:
+        if (peer == asset or peer not in required or peer not in sessions
+                or sessions[peer]['session'] != sessions[asset]['session']):
+            continue
+        other = _observed_position(view, peer, session=sessions[peer], at=at)
+        if not other:
+            continue
+        group = {asset: {**pos, 'quantity': '0'}, peer: other}
+        for name in ('base', 'adverse'):
+            case = held_group_change(group, {asset: estimate}, horizon, fx, estimate.get('horizon_days'), name)
+            if case['change_usd'] is None or case['index_proxies'].get(peer) != asset:
+                break
+            other[name + '_change_usd'] = case['change_usd']
+        else:
+            other.update(index_proxy=asset, proxy_close=pos['regular_close'], liquidation_cost_included=False)
+            marks[peer] = other
+    return marks
 
 
 def holding_scope(view, selected, *, at):
@@ -182,12 +232,16 @@ def holding_scope(view, selected, *, at):
             if peers.intersection(group):
                 peers.update(group)
         unmatched.difference_update(peers)
-        if peers & required and value.get('reference') and value.get('assessment'):
-            by_valuation[key] = sorted(peers & required)
-        elif value.get('reference') is None and peers & required:
-            mark = _holding_mark(view, value, required, at)
-            if mark:
-                by_account_mark[key] = mark
+        covered = peers & required
+        closed = covered.intersection(view.get('regular_closes', {}))
+        if covered - closed and value.get('reference') and value.get('assessment'):
+            by_valuation[key] = sorted(covered - closed)
+        if covered and (value.get('reference') is None or closed):
+            marks = _holding_mark(view, value, required, at)
+            if marks and value.get('reference') is not None:
+                marks = {k: v for k, v in marks.items() if k in closed}
+            if marks:
+                by_account_mark[key] = marks
     # Compare the combined carrying amount before rounding tiny balances.
     observations, total = {}, Decimal(0)
     for asset in sorted(unmatched):
@@ -246,13 +300,21 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
             if action != 'UNRESOLVED' and (valuation.get('holding_case') or {}).get('state') != 'IMPAIRED':
                 raise Conflict('assess the impaired position using the actual impairment evidence')
         source = {}
+        if 'index_proxy' in review and review.get('basis') != 'ACCOUNT_MARK':
+            raise ValueError('index_proxy is only a same-session return shock in by_account_mark')
         if review.get('basis') == 'ACCOUNT_MARK':
             marks = coverage.get('by_account_mark', {}).get(review.get('source'), {})
-            if action != 'HOLD' or assets != marks.keys() or review.get('quote') != valuation.get('assessment'):
-                raise Conflict('ACCOUNT_MARK only supports an explicit HOLD of the matched instrument. '
+            if action != 'HOLD' or len(assets) != 1 or not assets <= marks.keys() or review.get('quote') != valuation.get('assessment'):
+                raise Conflict('ACCOUNT_MARK only supports an explicit HOLD of one matched instrument. '
                                'Use by_account_mark with its exact frozen assessment and current scope')
-            source = {'basis': 'ACCOUNT_MARK', 'account_mark': marks,
+            asset = review['assets'][0]
+            mark = marks[asset]
+            if review.get('index_proxy') != mark.get('index_proxy'):
+                raise Conflict('explicitly identify the same-index return shock and assess this fund separately')
+            source = {'basis': 'ACCOUNT_MARK', 'account_mark': {asset: mark},
                       'source': review['source'], 'quote': review['quote']}
+            if mark.get('index_proxy'):
+                source['index_proxy'] = mark['index_proxy']
         elif 'basis' in review:
             limited = coverage.get('observed_size', {})
             if (review['basis'] != 'OBSERVED_SIZE' or action != 'HOLD' or not assets <= limited.keys()
@@ -262,7 +324,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
         elif action != 'UNRESOLVED':
             peers = coverage['by_valuation'].get(review.get('source'), ())
             if not assets.issubset(peers) or review.get('quote') != valuation.get('assessment'):
-                if action == 'HOLD' and assets == coverage.get('by_account_mark', {}).get(review.get('source'), {}).keys():
+                if action == 'HOLD' and assets <= coverage.get('by_account_mark', {}).get(review.get('source'), {}).keys():
                     raise Conflict('compare the current account mark and the frozen base and adverse cases. '
                                    'Explicitly choose basis=ACCOUNT_MARK only if the missing executable price '
                                    'does not change HOLD. Otherwise reassess as UNRESOLVED')
@@ -686,6 +748,9 @@ def save(database, *, market, records, assessed, run, expected_version):
     from .trading_outcomes import evaluation
     payload = {'market': market_ref, 'decisions': refs, **assessed}
     payload['evaluation'] = evaluation(objects, payload, run['known_at'], spot=True)
+    until = min((mark[key]['valid_until'] for item in payload.get('spot_discipline', {}).get('assessments', {}).values()
+                 for mark in item.get('account_mark', {}).values() for key in ('regular_close', 'proxy_close') if key in mark),
+                default=None, key=millis)
     evidence = [{'type': 'BLOB', 'digest': market_ref['digest'], 'relation': 'FROZEN_MARKET_BASIS'}]
     evidence += [{'type': 'BLOB', 'digest': refs[subject]['digest'], 'relation': 'PORTFOLIO_DECISION'}
                  for subject in sorted(refs)]
@@ -693,7 +758,7 @@ def save(database, *, market, records, assessed, run, expected_version):
         'kind': 'PLAN', 'object_id': OBJECT_ID, 'scope': 'PERSONAL',
         'payload': payload, 'known_at': run['known_at'], 'observed_at': run['known_at'],
         'source_ref': run['ref'], 'method_version': run['method_version'],
-        'change_reason': 'Adopt the joint allocation decisions',
+        'change_reason': 'Adopt the joint allocation decisions', 'valid_until': until,
         'dependencies': evidence,
     }, expected_version=expected_version)
     return current(database)

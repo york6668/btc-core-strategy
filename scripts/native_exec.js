@@ -648,7 +648,7 @@
           // The service has withdrawn stale terms and unreviewable prices.
           // Read the surviving operating case and bounds before affirming it.
           return {...binding,valuation_review:w.valuation_review,valuation_facts:w.valuation_facts,
-            live_books:w.live_books,drivers:view.driver_requests,review:pick(review,pricing),
+            live_books:w.live_books,regular_closes:w.regular_closes,drivers:view.driver_requests,review:pick(review,pricing),
             valuations:previous.valuations,scenario_sources:previous.scenario_sources,cross_market:previous.cross_market,
             holding_fields:view.holding_inputs,holding_input_gaps:view.holding_input_gaps,auxiliary:view.auxiliary,
             active_research:view.research};
@@ -665,7 +665,8 @@
         const originals = sources.length <= 3 ? w.run_originals : {...omit(w.run_originals,['sources']),
           source_count:sources.length,details:'base.run_originals.sources'};
         return {...common,closed_hour:view.closed_hour,windows:comparison(view.windows),pending:view.pending_forecasts,prior,
-          market_binding:w.market_binding,live_books:w.live_books,replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
+          market_binding:w.market_binding,live_books:w.live_books,regular_closes:w.regular_closes,
+          replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           pricing_checks:Object.keys(pick(review,pricing)),valuation_review:w.valuation_review,
           valuation_keys:[...Object.keys(previous.valuations),...Object.keys(w.valuation_facts || {})],
@@ -804,6 +805,11 @@
       const gaps = {};
       let wrote = false;
       for (const [i,q] of requests.entries()) {
+        const close = q.currency === 'USD' && before.work.regular_closes?.[q.symbol];
+        if (close && Date.parse(close.valid_until)>Date.now()) {
+          gaps[q.symbol] = 'regular session closed. The latest close is for valuation only';
+          continue;
+        }
         if (matched(before,q)) continue;
         try {
           await put('book_quote',labels[i],q);
@@ -816,6 +822,7 @@
       const view = wrote ? await get('public') : before;
       const books = {};
       for (const q of requests) {
+        if (Object.hasOwn(gaps,q.symbol)) continue;
         const book = matched(view,q);
         if (book) books[q.symbol] = book;
         else gaps[q.symbol] ??= 'no current offer after collection';
@@ -1020,12 +1027,14 @@
         if (!value || ('quote' in issue && value !== issue.quote)) throw Error('frozen spot assessment changed');
         const scope = w.spot.assessment_scope;
         const marks = scope.by_account_mark?.[issue.source];
-        if (marks || issue.basis === 'ACCOUNT_MARK') {
-          const asset = Object.keys(marks || {})[0];
-          if (!asset || issue.decision !== 'HOLD' || issue.basis !== 'ACCOUNT_MARK' ||
-              issue.assets?.length !== 1 || issue.assets[0] !== asset)
+        const asset = issue.assets?.[0];
+        const mark = marks && Object.hasOwn(marks,asset) && marks[asset];
+        if (issue.basis === 'ACCOUNT_MARK' || 'index_proxy' in issue ||
+            (marks && !issue.assets?.every(a=>scope.by_valuation?.[issue.source]?.includes(a)))) {
+          if (!mark || issue.decision !== 'HOLD' || issue.basis !== 'ACCOUNT_MARK' ||
+              issue.assets?.length !== 1 || issue.index_proxy !== mark.index_proxy)
             throw error('NOT_SUBMITTED','portfolio_decision',
-              'by_account_mark 只支持原资产的持有比较。核现值、两档情景、代价和限制。' +
+              'by_account_mark 只支持单一持仓。核现值、两档情景、代价和限制，有 index_proxy 时须明示同一标的。' +
               '确认缺少可成交价不改持有时明选 basis=ACCOUNT_MARK，否则重新比较并说明待核影响。');
         }
         issue.quote = value;

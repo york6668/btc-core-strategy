@@ -108,7 +108,7 @@ def _choice_text(subject, record, scope):
 def _portfolio_inputs(db, run, release, assessed_at):
     from .trading import allocation_scope, personal_state, policies
     portfolio = trading_portfolio.current(db)
-    if not portfolio or portfolio['known_ms'] > millis(assessed_at):
+    if not trading_portfolio.effective(portfolio, assessed_at) or portfolio['known_ms'] > millis(assessed_at):
         raise SeedPending('PORTFOLIO_ADOPTION_REQUIRED')
     all_scopes, all_status = policies(db, release, at=assessed_at)
     scope, status = allocation_scope(all_scopes, all_status)
@@ -182,7 +182,7 @@ def build(db, run, release, assessed_at, public_seed, previous):
     allocation = {}
     add_spot_decision(portfolio, sections, order, terms, allocation)
     if 'spot' in terms:
-        expiries['allocation.spot'] = market_end
+        expiries['allocation.spot'] = trading_portfolio.spot_expiry(portfolio, market_end)
         if portfolio['payload']['market'] != sources['market'] or sources['market_status'] != 'CURRENT':
             pending.add('allocation.spot')
     line = explanation = None
