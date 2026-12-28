@@ -89,11 +89,15 @@ def _evidence(value, *, required=True):
         'ENTITY': {'kind', 'object_id', 'version', 'digest'},
         'BLOB': {'digest'},
     }
-    for reference in value:
-        if not isinstance(reference, dict) or reference.get('type') not in fields:
-            raise ValueError('invalid evidence reference')
-        if not fields[reference['type']] <= reference.keys():
-            raise ValueError('use the exact frozen evidence identity')
+    for i, reference in enumerate(value):
+        kind = reference.get('type') if isinstance(reference, dict) else None
+        if not isinstance(kind, str) or kind not in fields:
+            raise ValueError(f'evidence[{i}] needs type BLOB, ENTITY or OBSERVATION, not a bare binding')
+        for name in sorted(fields[kind]):
+            field = reference.get(name)
+            if not ((isinstance(field, str) and field.strip()) or
+                    (name == 'version' and type(field) is int and field > 0)):
+                raise ValueError(f'evidence[{i}] needs the exact frozen {name}')
     return value
 
 

@@ -4,7 +4,7 @@
 
 ## 公开取证
 
-按当前实有变化核 BTC 跨市场数据。没有专属观察期，只需补最近完整小时或五分钟线时，用 `h.closed(v,[{step_seconds:3600,count:2,venues},{step_seconds:300,count:2,venues}])` 生成已闭合界限，再交 `h.observe`。场所、根数、周期按问题选择，不额外等待未来样本。预先确定的观察起止仍按原时段取证，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段。先核整批终点，遇到未来终点会提示段号，整批未提交。未到期的指定区间保留原时段，已闭合项独立核验。通过后按原次序登记，最后重读当前公开内容和 changes.key。主机对单段返回 NOT_SUBMITTED 只指该段，此前已登记内容按原身份核对。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
+按当前实有变化核 BTC 跨市场数据。先核 `v.closed_hour`。各场所 dataset 指向原始快照，rows 给末个已闭合小时，missing_times 标示缺口，separate 需按需另取。没有专属观察期，只需补最近完整小时或五分钟线时，用 `await h.observe([{step_seconds:3600,count:2,venues},{step_seconds:300,count:2,venues}])`，按当前服务时点确定上下界。场所、根数、周期按问题选择，不额外等待未来样本。预先确定的观察起止仍按原时段取证，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段。先核整批终点，遇到未来终点会提示段号，整批未提交。未到期的指定区间保留原时段，已闭合项独立核验。通过后按原次序登记，最后重读当前公开内容和 changes.key。主机对单段返回 NOT_SUBMITTED 只指该段，此前已登记内容按原身份核对。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
 
 公开研判先查 `holding_inputs` 和同轮 `holding_input_gaps`。`NO_RECEIPT` 仅表示未取得原件，先查原生采集是否已发起。`NATIVE_READ_FAILED` 与 `UNUSABLE_RECEIPT` 分别表示读取失败与原件不适用，只对可能改判的缺项继续查证。区块时点晚于行情截止的质押量仅作带时间的新观察，不能回填截止时点。
 
@@ -96,7 +96,7 @@ findings.risks 说明可观察的失效条件及后果，必须给出。仅在�
 
 先独立判定持有状态。风险已解除、恶化或无法确立时，重定估计或说明缺口，移除原风险情景及其区间。不能为沿用数字改变判断。逐项回看 review.holding_risk_values_to_assess。沿原估值、原经济观察与最强反证，判断风险已获补偿、仍在持续，还是已经损害持有依据。若仍为 OPEN_RISK，按同一产品、币种和检查点，估算风险持续时的单位价值，在 holding_estimate 给 risk_value 和 risk_basis。只有可信区间时给 ranges.risk_value 和 risk_basis。先核新增证据与原假设，不用压力值、插值或保本价代替估值。缺证据时保留缺口，在估值依据或沿用理由中交代影响结论的缺项和下一项可核事实。没有实质变化可复用原判断，不重复发布。
 
-先核 `work.valuation_review`、`review.replace_inputs` 和 `work.live_books`。REBUILD 时只用 `work.valuation_facts` 回原件核实，逐项重作全部判断。REVIEW 也只对 reviewable 的项目提交 reviewed。失效字段退出本轮估值，仍适用的持有依据可经逐项复核使用。QUOTE_REQUIRED 或价格依据缺失时重判该产品的 reference、basis、assessment、price_implication。本轮独立取过且有效的公开盘口可用 `h.get('source',{digests:[source.digest]})` 取原件。核品种、币种、时点和实际深度。同一采集不重复请求。保护和委托执行报价须等市场冻结后另取。经营原件退出时重判 holding_case、依赖该项的情景、区间和定价。未获新原件则明确 UNESTABLISHED 及 holding_value_gap。期限已到的经营假设重估或说明实际缺口。不得只延展旧日期。
+先核 `work.valuation_review`、`review.replace_inputs` 和 `work.live_books`。REBUILD 时只用 `work.valuation_facts` 回原件核实，逐项重作全部判断。REVIEW 也只对 reviewable 的项目提交 reviewed。失效字段退出本轮估值，仍适用的持有依据可经逐项复核使用。QUOTE_REQUIRED 或价格依据缺失时重判该产品的 reference、basis、assessment、price_implication。独立市场冻结前按需调用 `const {books,gaps,view}=await h.offers(标签,品种数组)`。美股项为 `{symbol,currency:'USD'}`，现货项为 `{symbol,levels:20}`。按品种、币种和深度复用同轮有效公开盘口，按 symbol 读 quote、source、observed_at、received_at 和 valid_until。币对只展示首档与可见档数，美股附常规交易时间。gaps 只代表受影响品种缺证，未知状态先核原调用。后续用最新 view 的 changes.key。深度、费用和成交判断需要原件时用 `h.get('source',{digests:[source.digest]})` 取原件。核品种、币种、时点和实际深度。同一采集不重复请求。保护和委托执行报价须等市场冻结后另取。经营原件退出时重判 holding_case、依赖该项的情景、区间和定价。未获新原件则明确 UNESTABLISHED 及 holding_value_gap。期限已到的经营假设重估或说明实际缺口。不得只延展旧日期。
 
 原行情和宏观观察无法建立价格比较时，先查发行方、指数方或原始网络资料。确实仍缺直接对照，给 reference:null，用 basis 和 evidence 保存已查来源及估值限制，由组合给出当前资金安排。单项直接用产品代码；沿用原名或合并研究时用 assets 指明覆盖的产品。有依据时附 value_zone 和 condition_ids。组合选择覆盖本组全部成分的 valuation/<名称>。
 
@@ -315,6 +315,8 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 仅当当前检查均通过、没有须报事项且能证明旧项不影响当前选择时才申请 `SILENT`。读取本次 `history_scope.public_progress` 和各组的 kind、subject、last_outcome、valuations、sources 与 due_at。每个 `group` 的 `indices` 指向同回执的 `checks`，用 origin、target、condition_id、review 核原记录。subject 为空对应公开条件，其他对应旧版个人决定。分组只为共用事实，不证明经济关联，也不能因没有直接引用或金额不变推定无影响。每个原观察窗分别评价，核相反结果以及多项同时恶化能否越过同一边界。
 
 申请静默且有分组时，在 `trading.assess_feedback` 同时传 `history_review={basis,comparisons,combined_effect}`。basis 取本轮原值，comparisons 各项给 `{groups:[组号],if_supported,if_refuted,unchanged_because}`，每个组号恰好一次。可从 groups 按 kind、subject 和实际传导筛选组号，按需要从 checks 回到原题。机制、边界和判断一致才共用一段说明。比较有依据的两端，给出仍不改判的独立约束和适用范围。combined_effect 写明叠加后对持有、可付档位、保护、等待条件及原建议效力的判断。evidence 包含本轮 `market_evidence` 或正式公开市场实体及实际依据。新证据、账户、决定或实收变化时重读重判。静默只登记本轮影响，未完成复评仍按原题、原期限继续。
+
+`h.assess` 的 evidence 逐条选用实际依据。`p.work.market` 是市场绑定，不能把它直接塞进 evidence。用 `p.work.evidence` 或另取的真实公开引用。BLOB 核 digest，ENTITY 核 kind、object_id、version、digest，OBSERVATION 核 product、series、item_key、observation_key、有效窗口和当时已知的最新修订。
 
 当 `trading.feedback` 把存量说明的数值刷新或文字修正列为风险变更，核同一目的地的实收正文和本轮已采纳的全部相关持仓比较。若行动、影响决策的风险、重要限制及改判依据均实质沿用，向 `h.assess(标签,f,参数)` 提交明确的 same_spot_reason 说明对照依据，接口从对应的 f.allocation_updates 中取 allocation.spot 的唯一 RISK 条目，将 change.base_report_id、member 和已核理由交给 `trading.assess_feedback` 的 unchanged_spot_risk。不得用成员显示名、上次版本或带有额外字段的组合摘要代替该精确绑定。即使别处证据受限，也须单独核这项变化并在确认等义时提交该对照和依据。该复核只作用于该实收与该组合之间的存量风险说明。实际动作变化、实收纠错、日报和其他有效反馈照常处理。有实质风险变化时采用当前比较中的风险原句。
 

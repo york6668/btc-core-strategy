@@ -251,7 +251,7 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
     out = {'changes': changes, 'sections': [*context, *sections]}
     if 'paths' in params:
         return {**out, 'fields': _project({**context, **sections}, params['paths'])}
-    out.update(_take(context, ('as_of', 'market_cutoff', 'review_targets', 'monthly_rechecks',
+    out.update(_take(context, ('as_of', 'market_cutoff', 'closed_hour', 'review_targets', 'monthly_rechecks',
                               'protection_due', 'market', 'market_evidence', 'auxiliary_evidence',
                               'driver_requests', 'gaps', 'limitations', 'btc_usd_day_lows', 'bstocks',
                               'holding_input_gaps', 'pending_forecasts', 'assistant_review_receipt')))

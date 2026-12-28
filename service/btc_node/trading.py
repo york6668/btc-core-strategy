@@ -432,6 +432,7 @@ def public_context(db, run):
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
             'holding_inputs': snapshot.get('holding_inputs', {}),
             'holding_input_gaps': snapshot.get('holding_input_gaps', {}),
+            'closed_hour': _closed_hour(market),
             'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
             'limitations': market['limitations'], 'current_market': current,
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
@@ -494,7 +495,9 @@ def source_available(db, run, digest, meta, *, snapshot=None):
 def public_evidence(db, refs, *, required=True, run=None):
     if not isinstance(refs, list) or (required and not refs):
         raise ValueError('cite the actual public sources or observation records')
+    trading_decisions._evidence(refs, required=required)
     snapshot = material(db, run) if run and refs else None
+    known = millis(run['known_at']) if run else millis()
     verified = set()
     for ref in refs:
         if ref['type'] == 'BLOB':
@@ -508,12 +511,26 @@ def public_evidence(db, refs, *, required=True, run=None):
             verified.add(digest)
         elif ref['type'] == 'ENTITY':
             owner = Entities(db).get(ref['kind'], ref['object_id'], version=ref.get('version'))
-            if not owner or owner['scope'] != 'PUBLIC':
-                raise ValueError('market evidence must be public')
+            if (not owner or owner['scope'] != 'PUBLIC' or owner['digest'] != ref['digest']
+                    or owner['known_ms'] > known):
+                raise ValueError('use the exact public entity known at assessment')
             if ((run or owner['kind'] == 'RESEARCH') and not Entities(db).available(owner)):
                 raise Conflict('an expired or replaced response cannot enter a new assessment')
-        elif ref['type'] != 'OBSERVATION':
-            raise ValueError('unsupported market evidence')
+        elif ref['type'] == 'OBSERVATION':
+            from .retention import since
+            start = since(ref['series'], millis())
+            if start is None:
+                raise ValueError('unregistered observation use')
+            # Feedback records the outcome directly, without creating an entity
+            # dependency. Enforce the same clocks and revision here as well.
+            row = db.one('SELECT observation_key,observed_ms,digest FROM observations '
+                         'WHERE product=%s AND series=%s AND item_key=%s AND known_ms<=%s '
+                         'ORDER BY known_ms DESC,sequence DESC LIMIT 1',
+                         (ref['product'], ref['series'], ref['item_key'], known))
+            if (not row or row['observation_key'] != ref['observation_key']
+                    or not start <= row['observed_ms'] <= known
+                    or ref.get('digest', row['digest']) != row['digest']):
+                raise Conflict('use the current unexpired observation known at assessment')
     return refs
 
 
@@ -2335,6 +2352,32 @@ def _basket_books(db, run, release, basket):
     return result
 
 
+def _hour_rows(market, name, start, end):
+    from .binance_prices import BTC_VENUES
+    dataset = BTC_VENUES[name][1]
+    rows = market['datasets'].get(dataset, {}).get('rows', ())
+    # Open interest is a point observation at both boundaries. A candle
+    # starting at the exclusive end belongs to the following hour.
+    return [r for r in rows if start <= millis(r['time']) < end + int(name == 'OI')]
+
+
+def _closed_hour(market):
+    """Project the last completed interval from the frozen raw datasets, without a new quote."""
+    from .binance_prices import BTC_VENUES
+    start, end = market['observed_hour'], market['cutoff']
+    venues, separate = {}, []
+    for name, (_, dataset) in BTC_VENUES.items():
+        if not dataset:
+            separate.append(name)
+            continue
+        rows = _hour_rows(market, name, millis(start), millis(end))
+        times = {millis(r['time']) for r in rows}
+        expected = (start, end) if name == 'OI' else (start,)
+        venues[name] = {'dataset': 'datasets.' + dataset, 'rows': rows,
+                        'missing_times': [t for t in expected if millis(t) not in times]}
+    return {'start': start, 'end': end, 'venues': venues, 'separate': separate}
+
+
 def _btc_window_inputs(db, run, query):
     """Use only the bound public snapshot and the originals already registered to this run."""
     from . import binance_prices
@@ -2347,9 +2390,7 @@ def _btc_window_inputs(db, run, query):
             _, dataset = binance_prices.BTC_VENUES[name]
             if not dataset:
                 continue
-            observations = market['datasets'].get(dataset, {})
-            series[name] = [r for r in observations.get('rows', ())
-                            if start * 1000 <= millis(r['time']) < end * 1000 + int(name == 'OI')]
+            series[name] = _hour_rows(market, name, start * 1000, end * 1000)
     missing = set()
     originals = _run_originals(db, run['ref'], millis(run['known_at']), missing)
     selected = 'bitstamp_1h' if query['step_seconds'] == 3600 else 'bitstamp_5m'
@@ -3844,6 +3885,24 @@ def _current_basket_books(db, run, market, baskets):
     return latest
 
 
+def _book_display(doc):
+    """Original top of book, with depth counts. Keep raw transport out of the decision view."""
+    try:
+        raw = json.loads(doc['quote'])
+        if not isinstance(raw, dict):
+            return {'detail_required': True}
+        if isinstance(raw.get('data'), dict) and raw['data'].get('e') == 'quote':
+            session = (doc.get('receipt') or {}).get('regular_session') or {}
+            return {'quote': raw['data'], 'regular_session': {
+                k: session[k] for k in ('open', 'close') if k in session}}
+        if all(isinstance(raw.get(side), list) for side in ('bids', 'asks')):
+            return {'quote': {side: raw[side][:1] for side in ('bids', 'asks')},
+                    'levels_observed': {side: len(raw[side]) for side in ('bids', 'asks')}}
+    except (ValueError, TypeError, KeyError):
+        pass
+    return {'detail_required': True}
+
+
 def _live_books(db, run, snapshot):
     """Locate the same run's already collected public offers. No private executable quotes."""
     now = millis()
@@ -3867,12 +3926,13 @@ def _live_books(db, run, snapshot):
         if not digest:
             continue
         meta = db.metadata('trading.public.' + digest) or {}
-        if (not meta.get('direct_book_receipt') or meta.get('execution_basis')
+        if (not (meta.get('direct_book_receipt') or {}).get('received_at') or meta.get('execution_basis')
                 or meta.get('run') != identity(run['ref']) or not meta.get('valid_until')
                 or not source_available(db, run, digest, meta, snapshot=snapshot)):
             continue
         latest[selection] = {**{k: v for k, v in params.items() if k != 'run_ref'}, 'source': source,
-                             'observed_at': meta['observed_at'], 'valid_until': meta['valid_until']}
+                             'observed_at': meta['observed_at'], 'valid_until': meta['valid_until'],
+                             'received_at': meta['direct_book_receipt']['received_at'], **_book_display(doc)}
     return list(latest.values())
 
 

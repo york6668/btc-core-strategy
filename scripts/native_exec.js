@@ -651,7 +651,7 @@
         const sources = w.run_originals?.sources || [];
         const originals = sources.length <= 3 ? w.run_originals : {...omit(w.run_originals,['sources']),
           source_count:sources.length,details:'base.run_originals.sources'};
-        return {...common,windows:comparison(view.windows),pending:view.pending_forecasts,prior,
+        return {...common,closed_hour:view.closed_hour,windows:comparison(view.windows),pending:view.pending_forecasts,prior,
           market_binding:w.market_binding,live_books:w.live_books,replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           pricing_checks:Object.keys(pick(review,pricing)),valuation_review:w.valuation_review,
@@ -719,11 +719,25 @@
       // A later unclosed interval must not partially register an earlier
       // window in this call. The host validates each exact request as well.
       const checked = Date.now();
+      const recent = [];
       for (const [i, window] of windows.entries()) {
+        if (window && typeof window==='object' && Object.hasOwn(window,'count')) {
+          if ('start' in window || 'end' in window)
+            throw error('NOT_SUBMITTED','public','固定起止与最近根数只能选一种，本批窗口均未提交。');
+          recent.push(i);
+          continue;
+        }
         const end = window?.end;
         if (typeof end === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(end) && Date.parse(end) > checked)
           throw error('NOT_SUBMITTED','public','第 ' + (i+1) + ' 段尚未闭合，本批窗口均未提交。' +
-            '普通对照用 h.closed(v,periods)，指定观察期到期后按原区间核验。');
+            '核验时点 ' + new Date(checked).toISOString() + '，指定终点 ' + end + '。' +
+            '在此终点前不要重试。常规对照用 h.observe([{step_seconds,count,venues}])，保留指定区间。');
+      }
+      if (recent.length) {
+        const current = await get('public');
+        const intervals = closed(current,recent.map(i=>windows[i]));
+        windows = windows.slice();
+        recent.forEach((i,j)=>{windows[i]=intervals[j]});
       }
       const observations = [];
       // Each call can register evidence, so issue them in order and read
@@ -733,6 +747,41 @@
       }
       const view = await get('public',{view:'work'});
       return {observations, view};
+    }
+    async function offers(label, requests) {
+      if (!Array.isArray(requests) || !requests.length || !/^[a-zA-Z0-9_-]{1,48}$/.test(label || '') ||
+          requests.some(q=>!q || typeof q.symbol !== 'string'
+            || !(q.currency === 'USD' ? /^[A-Z][A-Z0-9.-]{0,15}$/ : /^[A-Z0-9]{3,32}$/).test(q.symbol) || Object.keys(q).some(k=>!['symbol','currency','levels'].includes(k))
+            || ('currency' in q && q.currency !== 'USD')
+            || ('levels' in q && (q.currency || !Number.isInteger(q.levels) || q.levels<1 || q.levels>5000))) ||
+          new Set(requests.map(q=>q.symbol)).size !== requests.length)
+        throw Error('select distinct public symbols with optional USD or spot depth');
+      const labels = requests.map(q=>label+'-'+q.symbol.replace(/[.:-]/g,ch=>'_'+ch.charCodeAt(0)+'_'));
+      if (labels.some(key=>key.length>64)) throw Error('use a shorter public quote label');
+      const before = await get('public');
+      if (!Array.isArray(before.work.live_books)) throw Error('use public offers only before the market freeze');
+      const matched = (view,q) => view.work.live_books?.find(b=>b.symbol===q.symbol &&
+        b.currency===q.currency && (b.levels??20)===(q.levels??20) && Date.parse(b.valid_until)>Date.now());
+      const gaps = {};
+      let wrote = false;
+      for (const [i,q] of requests.entries()) {
+        if (matched(before,q)) continue;
+        try {
+          await put('book_quote',labels[i],q);
+          wrote = true;
+        } catch (err) {
+          if (err.state !== 'REJECTED') throw err;
+          gaps[q.symbol] = err.message;
+        }
+      }
+      const view = wrote ? await get('public') : before;
+      const books = {};
+      for (const q of requests) {
+        const book = matched(view,q);
+        if (book) books[q.symbol] = book;
+        else gaps[q.symbol] ??= 'no current offer after collection';
+      }
+      return {books,gaps,view};
     }
     // Combine only the two reads needed after a decision. All material
     // stays in this cell. Neither a count nor a previous report decides
@@ -769,6 +818,15 @@
     }
     async function assess(label, f, input) {
       const {same_spot_reason,...body} = input;
+      const fields = {BLOB:['digest'],ENTITY:['kind','object_id','version','digest'],
+        OBSERVATION:['product','series','item_key','observation_key']};
+      if (!Array.isArray(body.evidence)) throw Error('supply the actual evidence array');
+      for (const [i,ref] of body.evidence.entries()) {
+        if (typeof ref?.type !== 'string' || !Object.hasOwn(fields,ref.type) ||
+            fields[ref.type].some(key=>!ref[key]))
+          throw error('NOT_SUBMITTED','assess_feedback','evidence['+i+'] 缺少完整公开引用。'+
+            '按实际依据从 work.evidence 或公开来源选 BLOB、ENTITY、OBSERVATION。work.market 是版本绑定。');
+      }
       if (same_spot_reason !== undefined) {
         const spot = (f?.allocation_updates || []).filter(x=>x.change?.path === 'allocation.spot');
         const {change,member} = spot[0] || {};
@@ -963,7 +1021,7 @@
     }
     return {
       open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, copy,
-      checks, sample, measured, assess,
+      offers, checks, sample, measured, assess,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
