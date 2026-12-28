@@ -25,7 +25,7 @@ REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V9'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V10'
 MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V3'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
@@ -33,7 +33,7 @@ POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
 CHOICES = {
     'MONTHLY': {'CONTINUE', 'DEFER', 'SKIP', 'UNRESOLVED'},
     'OPPORTUNITY': {'PARTICIPATE', 'WAIT', 'AVOID', 'UNRESOLVED'},
-    'TOPUP': {'WAIT', 'BUY', 'CANCEL', 'UNRESOLVED'},
+    'TOPUP': {'WAIT', 'BUY', 'UNRESOLVED'},
     'POSITION': POSITION_ACTIONS | {'INCREASE', 'HEDGE', 'NO_POSITION', 'UNRESOLVED'},
 }
 OUTCOMES = {'SUPPORTED', 'PARTIAL', 'REFUTED', 'NOT_TRIGGERED', 'UNKNOWN'}
@@ -398,8 +398,11 @@ def assessment_gap(payload):
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
-    if payload['policy']['kind'] == 'TOPUP' and 'outstanding' not in result.get('topup', {}):
-        return 'reassess_basket_entry_from_product_value'
+    if payload['policy']['kind'] == 'TOPUP':
+        plan = result.get('topup') or {}
+        if (plan.get('decision_version') != 3 or not plan.get('groups') or 'outstanding' not in plan
+                or not all(g.get('economics') for g in plan['groups'].values())):
+            return 'reassess_basket_entry_from_product_value'
     sizing = result.get('size_review')
     if sizing:
         from .trading_topup import check_cash_claim
@@ -1160,6 +1163,24 @@ def monthly_price_bases(selected, choice):
     return list(anchors.values())
 
 
+RANKING_FIELDS = ('assessment', 'basis', 'price_implication', 'driver', 'alternative',
+                  'priced_in', 'claim', 'conclusion', 'reason', 'baseline')
+
+
+def cycle_evidence(database, inputs, at):
+    """Offer the same citations that a personal decision can bind, distinct from report field paths."""
+    from . import trading_theses
+    evidence = {}
+    for name, ref in inputs.items():
+        if name.startswith('thesis/'):
+            thesis = trading_theses.bound(database, ref, at)['payload']
+            evidence[name] = {k: {'source': name, 'quote': thesis[k]} for k in trading_theses.THESIS_FIELDS
+                              if k in RANKING_FIELDS and isinstance(thesis.get(k), str) and thesis[k].strip()}
+        elif name == 'primary' and isinstance(ref, str) and ref.strip():
+            evidence[name] = {'source': name, 'quote': ref}
+    return evidence
+
+
 def _ranking_basis(database, selected, anchor, at):
     """Bind the reason for preferring an amount to a public input independent of the basket simulation."""
     if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'}:
@@ -1171,8 +1192,7 @@ def _ranking_basis(database, selected, anchor, at):
         from . import trading_theses
         value = trading_theses.bound(database, value, at)['payload']
     if isinstance(value, dict):
-        passages = [value.get(k) for k in ('assessment', 'basis', 'price_implication', 'driver', 'alternative',
-                                           'priced_in', 'claim', 'conclusion', 'reason', 'baseline')]
+        passages = [value.get(k) for k in RANKING_FIELDS]
     else:
         passages = value if isinstance(value, list) else [value]
     if not any(isinstance(p, str) and quote in p for p in passages):
@@ -1291,11 +1311,28 @@ def _monthly_rationale(policy, judgement, reason):
             f"基础情景净差约 {values['BASE']:+.2f} {unit}，压力情景约 {values['STRESS']:+.2f} {unit}。")
 
 
-def allocation_decision_text(payload):
+def basket_update(base, payload):
+    if not base or payload['policy']['kind'] != 'TOPUP':
+        return None
+    from .trading_proportional import group_update, payment_transitions
+    prior = base.get('allocation_terms', {}).get(payload['subject'], {})
+    plan = payload['result']['topup']
+    group = group_update(prior.get('groups'), plan)
+    payments = payment_transitions(prior.get('payment'), plan)
+    if not payments:
+        return group
+    impact = 'PLAN' if group and group[0] == 'PLAN' else 'RISK'
+    return impact, (group[1] if group else '') + ''.join(payments)
+
+
+def allocation_decision_text(payload, *, base=None):
     choice = payload['result']
     if payload['policy']['kind'] == 'TOPUP':
-        from .trading_topup import summary
-        return summary(choice)
+        from .trading_proportional import summary
+        if choice['topup'].get('decision_version') != 3 or not choice['topup'].get('groups'):
+            return None
+        update = basket_update(base, payload)
+        return (update[1] + ' ' if update else '') + summary(choice)
     if payload['policy']['kind'] == 'OPPORTUNITY' and payload.get('allocation_method') == ALLOCATION_METHOD:
         policy = payload['policy']
         action = {'WAIT': '等待', 'PARTICIPATE': '参与', 'AVOID': '回避', 'UNRESOLVED': '待复评'}[choice['decision']]
@@ -2322,6 +2359,9 @@ def overlay_review_conditions(result, policy, selected, subject):
     short = subject == POSITION_SUBJECT
     anchors = [unit.get('cycle_basis'), unit.get('basis'), result.get('case_basis')]
     sources = [anchor['source'] for anchor in anchors if isinstance(anchor, dict) and isinstance(anchor.get('source'), str)]
+    if any(key.startswith('thesis/') and key not in selected for key in sources):
+        raise ValueError('use the exact cycle_evidence entry for the chosen passage and include its source '
+                         'in market_refs. Report field paths are not personal market inputs')
     values = result.get('conditions')
     if not isinstance(values, list):
         raise ValueError('supply the economic review conditions for this investment purpose')
@@ -2813,9 +2853,9 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     if kind == 'OPPORTUNITY' and 'limit' in policy.get('inputs', {}):
         applied_policy['limit'] = policy['inputs']['limit']
     if kind == 'TOPUP':
-        from . import trading_topup
-        trading_topup.assess(database, policy, result, judgement, selected, binding(public),
-                             current_decision(database, subject), run['known_at'], run_ref=run['ref'])
+        from . import trading_proportional
+        trading_proportional.assess(database, policy, result, judgement, selected, binding(public),
+                                    current_decision(database, subject), run['known_at'], run_ref=run['ref'])
         for group in judgement['topup'].get('groups', {}).values():
             for check in group.get('economics', {}).get('access', {}).values():
                 if check.get('source') and check['source'] not in evidence:

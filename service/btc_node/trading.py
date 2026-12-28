@@ -904,18 +904,11 @@ def reserved_funds(db, scope, baskets, payload, at):
     remaining = {unit: dict(dates) for unit, dates in schedule.items()}
     pending = reconcile_monthly_cash(funds, monthly_commitments(carried, last_monthly, scope=scope), plans.values(),
                                      at=at, remaining=remaining)
-    for subject, carried in plans.items():
-        from . import trading_topup
-        policy = scope[subject]
+    for carried in plans.values():
         if carried.get('issued'):
-            if policy['inputs'].get('sizing') == 'AVAILABLE_CASH_PERCENT':
-                _, _, pending_units = trading_topup.reservations(funds, carried, at)
-                pending += sum(pending_units.values(), Decimal(0))
-            else:
-                issued = carried['issued']
-                refs = trading_topup.settlement_refs(funds, issued, carried.get('settlements', {}))
-                paid = trading_topup.settled_amounts(funds, issued, refs)
-                pending += sum(Decimal(item['amount']) - paid[key] for key, item in issued.items())
+            from . import trading_topup
+            _, _, pending_units = trading_topup.reservations(funds, carried, at)
+            pending += sum(pending_units.values(), Decimal(0))
     # This total already includes monthly_pending. Components below are
     # provided separately to computations that reprice new top-up orders.
     funds['pool']['outstanding'] = trading_accounts.number(pending)
@@ -1201,11 +1194,21 @@ def personal_context(db, run, release):
     hedge = hedge_context(db, run, scope, status, market, inputs)
     scope, status = allocation_scope(scope, status)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
+    current_baskets = {}
+    displayed_topup = None
+    if account_ref and 'basket-topup' in scope:
+        from . import trading_delivery
+        try:
+            target = destination(db)
+        except Conflict:
+            target = None
+        if target:
+            displayed_topup = trading_delivery.displayed_basket_terms(db, target, 'basket-topup')
     for subject, policy in scope.items():
         if policy['kind'] == 'TOPUP' and records[subject]:
-            prior_topup = records[subject]['payload']['result'].get('topup') or {}
-            policy['prior_topup'] = (prior_topup if prior_topup.get('decision_version') == 3 else
-                                      {k: prior_topup[k] for k in ('issued', 'settlements', 'outstanding') if k in prior_topup})
+            assessed, prior = trading_proportional.previous_assessment(records[subject], policy, run['known_at'])
+            policy['prior_topup'] = {k: prior[k] for k in ('issued', 'settlements', 'groups') if k in prior}
+            current_baskets[subject] = assessed if prior.get('decision_version') == 3 else None
         if policy['kind'] == 'MONTHLY':
             schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject], run_ref=run['ref'])
             policy.update(schedule)
@@ -1234,6 +1237,7 @@ def personal_context(db, run, release):
     for subject, record in records.items():
         state = review[subject]
         if record and (state.get('holdings_hedge_reassessment_required') or state.get('account_scope_changed')
+                       or (subject in current_baskets and not current_baskets[subject])
                        or decisions.assessment_gap(record['payload'])
                        or record['payload']['policy']['basis'] != scope[subject]['basis']
                        or millis(record['payload']['result']['valid_until']) <= as_of):
@@ -1241,6 +1245,8 @@ def personal_context(db, run, release):
             # reviews. Never expose an obsolete recommendation as a choice.
             visible[subject] = reference(record)
             hidden = True
+        elif subject in current_baskets:
+            visible[subject] = current_baskets[subject]
         else:
             visible[subject] = decisions.analysis_view(record, run['known_at'])
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
@@ -1273,17 +1279,28 @@ def personal_context(db, run, release):
                 targets.append({'subject': subject, **c})
     reviews = portfolio['payload'].get('cloud_reviews', []) if portfolio else []
     receipt = assistant_receipt(db, run) if account_ref else None
-    # An acknowledged warning can still leave an unresolved allocation exposed to open buys.
-    exposed = any((prior.get('cash') or {}).get('pending_buys')
-                  and any(g['decision'] == 'UNRESOLVED' for g in prior.get('groups', {}).values())
-                  for policy in scope.values() if (prior := policy.get('prior_topup')))
     if (receipt and portfolio and portfolio['recorded_ms'] >= millis(receipt['checked_at'])
-            and not exposed and not any(r['disposition'] == 'PENDING' for r in reviews)):
-        receipt = None
-    return {'market': reference(market), 'market_inputs': inputs,
+            and not any(r['disposition'] == 'PENDING' for r in reviews)):
+        # A previous assessment can expire while a real buy is still open.
+        # Use this account's orders and lock coverage before retiring the warning.
+        for subject, policy in scope.items():
+            if policy['kind'] != 'TOPUP':
+                continue
+            prior = ((records[subject] or {}).get('payload', {}).get('result') or {}).get('topup', {})
+            active_groups = (policy.get('prior_topup') or {}).get('groups', {})
+            if (active_groups.keys() == policy['baskets'].keys()
+                    and all(g['decision'] != 'UNRESOLVED' for g in active_groups.values())):
+                continue
+            orders, _ = trading_proportional.open_purchase_risk(
+                policy.get('planning_funds', {}), inputs, run['known_at'], prior)
+            if orders:
+                break
+        else:
+            receipt = None
+    return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
             'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
-            'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
+            'cycle_evidence': decisions.cycle_evidence(db, inputs, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
                                  if account_ref else None),
@@ -2566,13 +2583,13 @@ def invoke(db, method, params):
         if 'topup_comparison' in params:
             if len(params) != 1:
                 raise ValueError('request the basket comparison on its own')
-            from . import trading_topup
+            from . import trading_proportional
             market = frozen_market(db, run)
             scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
             subject = 'basket-topup'
             if subject not in scope:
                 raise Conflict('the whole-basket policy must be active for a size comparison')
-            return trading_topup.comparison_view(
+            return trading_proportional.preview(
                 db, scope[subject], trading_decisions.market_inputs(db, market, at=run['known_at']),
                 reference(market), trading_decisions.current_decision(db, subject), run['known_at'],
                 params['topup_comparison'], run_ref=run['ref'])
@@ -2589,7 +2606,8 @@ def invoke(db, method, params):
             market = frozen_market(db, run)
             scope, status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
             inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
-            return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs}
+            return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs,
+                    'cycle_evidence': trading_decisions.cycle_evidence(db, inputs, run['known_at'])}
         context = personal_context(db, run, release)
         if params:
             from . import trading_brief
@@ -2690,8 +2708,8 @@ def checked_change(db, target, base, record, change, condition_review=None):
         sources.append(result.get('reason', ''))
         sources.extend(branch['reason'] for branch in result.get('conditional_actions', {}).values() if 'reason' in branch)
         sources.extend(result.get('direction_comparison', {}).values())
-        if result.get('size_review') or (result.get('topup') or {}).get('groups'):
-            sources.append(trading_decisions.allocation_decision_text(record['payload']))
+        if (result.get('topup') or {}).get('groups'):
+            sources.append(trading_decisions.allocation_decision_text(record['payload'], base=base))
         if continuation:
             sources = [continuation]
         if condition_review is not None:
@@ -2718,7 +2736,15 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                 raise
         base = delivery.report_base(db, target) if target else None
         if record['payload'].get('policy', {}).get('kind') == 'TOPUP' and change is None:
-            trigger_ref = trigger_ref or delivery.topup_trigger((base or {}).get('report_id'), subject, record)
+            # Adoption and feedback review must identify the same changed groups
+            # against the same confirmed edition, even if no draft is frozen yet.
+            if (notification == {'reason': delivery.DEFAULT_TOPUP_REASON}
+                    and trigger_ref is None and condition_review is None and base and base.get('seeded')):
+                change = delivery.basket_change(base, record)
+                if change:
+                    notification['reason'] = change['after']
+            if not change:
+                trigger_ref = trigger_ref or delivery.topup_trigger((base or {}).get('report_id'), subject, record)
         if change is not None:
             if condition_review is not None:
                 key = delivery._obligation_id({'subject': subject, 'kind': 'UPDATE', 'trigger_ref': trigger_ref,
@@ -2860,17 +2886,11 @@ def report_allocation(records, status, base, edits):
             terms[subject]['report_selected_amount'] = True
         if policy['kind'] == 'TOPUP':
             plan = choice['topup']
-            if 'groups' in plan:
-                from . import trading_proportional
-                terms[subject].update(groups=trading_proportional.actions(plan), retained=plan['retained'],
-                                      required_clauses=trading_proportional.required_clauses(plan))
-                if plan.get('decision_version') == 3:
-                    terms[subject]['required_details'] = trading_proportional.required_details(plan)
-            else:
-                terms[subject].update(reserves=plan['reserves'], remaining=plan['remaining'])
-                if choice['decision'] == 'BUY':
-                    terms[subject].update(currency=plan['currency'], basket=plan['watch']['basket'],
-                                          tranche_id=plan['watch']['id'], weights=plan['weights'])
+            from . import trading_proportional
+            terms[subject].update(groups=trading_proportional.actions(plan), retained=plan['retained'],
+                                  payment=trading_proportional.payment_terms(plan),
+                                  required_clauses=trading_proportional.required_clauses(plan),
+                                  required_details=trading_proportional.required_details(plan))
         if policy['kind'] == 'MONTHLY':
             unit = policy['currency']
             if unit in trading_accounts.STABLECOINS:
@@ -3322,7 +3342,7 @@ def feedback(db, run, release, action, params):
                 prior = prior_position(db, target, position, run['known_at'])
                 direction = delivery.position_line(position, transition=delivery.position_transition(position, prior))
             return {**edition, 'previous_display': previous_display(base), 'writing_inputs': writing_inputs(
-                market, portfolio, records, direction, prior, hedge=position)}
+                market, portfolio, records, direction, prior, hedge=position, base=base)}
         before = {**delivery.context(db, destination=target, at=run['known_at']), **edition}
         if not params:
             if notice := delivery.spot_display_review(db, before['reconcile']):

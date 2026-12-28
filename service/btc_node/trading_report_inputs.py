@@ -28,7 +28,7 @@ def allocation_changes(base, edits, terms, basis, records, portfolio, *, correct
     output = {}
     prior_copy = (base or {}).get('modules', {}).get('allocation', {})
     for subject, record in records.items():
-        paragraph = allocation_decision_text(record['payload'])
+        paragraph = allocation_decision_text(record['payload'], base=base)
         if paragraph is not None:
             if subject in edits or prior_copy.get(subject) != paragraph:
                 output[subject] = paragraph
@@ -374,7 +374,21 @@ def _shared_limit(document, records, protected=()):
     # from repeated wording alone.
     paired = {}
     for subject in monthly:
-        for sentence in sentences(results[subject].get('gap') or ''):
+        group = groups[subject]
+        monthly_result = results[subject]
+        limits = list(sentences(monthly_result.get('gap') or ''))
+        # The same product exit risk can be a monthly material risk
+        # and a barrier to a separate additional purchase. Require both
+        # explicit assessments and exactly the same basket and currency.
+        risk = monthly_result.get('material_risk')
+        exit_terms = (group.get('economics') or {}).get('access', {}).get('EXIT') or {}
+        policy = records[subject]['payload']['policy']
+        if (risk and monthly_result['decision'] == group['decision'] == 'UNRESOLVED'
+                and exit_terms.get('status') in {'UNKNOWN', 'BLOCKED'} and exit_terms.get('reason') == risk
+                and policy.get('weights') and policy['weights'] == group.get('weights')
+                and policy.get('currency') and policy['currency'] == group.get('currency')):
+            limits.append(risk)
+        for sentence in limits:
             if (sentence.endswith(('。', '！', '？', '.')) and sentence not in shared + criteria
                     and sentence in sentences(groups[subject].get('gap') or '')
                     and sentences(source[topup]).count(sentence) == 1
@@ -548,7 +562,7 @@ def consolidate_allocation(document, records, notices, coverage):
     return True
 
 
-def writing_inputs(market, portfolio, records, position_line, previous_position=None, *, hedge=None):
+def writing_inputs(market, portfolio, records, position_line, previous_position=None, *, hedge=None, base=None):
     """Project public analysis once and expose only choices adopted by the matching portfolio."""
     public = public_inputs(market)
     allocation = {'portfolio': None, 'members': {}, 'cash_sources': [], 'unavailable_members': []}
@@ -617,7 +631,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         if 'holding_period' not in comparison or 'paths' in comparison:
             member.update(_fields(choice, ('opportunity_cost', 'comparisons', 'price_basis', 'supporting_price_bases',
                                            'comparison_at_price', 'amount_basis', 'month_close_reason', 'risk_acceptance')))
-        paragraph = allocation_decision_text(payload)
+        paragraph = allocation_decision_text(payload, base=base)
         if paragraph is not None:
             member['decision_paragraph'] = paragraph
         previous = plan.get('member_reviews', {}).get(subject, {})

@@ -5,7 +5,10 @@
  */
 (function nativeExec({tools, load, store}) {
   const prefix = 'btc-native-exec-v1:';
-  const copy = value => JSON.parse(JSON.stringify(value));
+  const copy = value => {
+    if (value === undefined) throw Error('h.copy needs an available value. Read the named field in the current response first.');
+    return JSON.parse(JSON.stringify(value));
+  };
   const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
   function identity(request) {
     if (!request || typeof request.key !== 'string' || !request.key.trim()
@@ -664,11 +667,11 @@
       if (part === 'prices') return {...binding,market:w.market,valuations:Object.fromEntries(
         Object.entries(w.market_inputs || {}).filter(([k]) => k.startsWith('valuation/'))
           .map(([k,v]) => [k,omit(v,['thesis_refs'])]))};
-      if (part === 'scenarios') return {...binding,market:w.market,thesis_sources:w.thesis_sources,
+      if (part === 'scenarios') return {...binding,market:w.market,cycle_evidence:w.cycle_evidence,
         market_inputs:Object.fromEntries(Object.entries(w.market_inputs || {}).filter(([k]) => !k.startsWith('valuation/')))};
       if (part === 'funds') return {...binding,planning_funds:funds,prior_topup:w.prior_topup};
       if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
-        market_keys:w.market_keys,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
+        market_keys:w.market_keys,cycle_evidence:w.cycle_evidence,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
         previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','assessment_scope','holdings']),
         protection_due:view.protection_due};
       if (part !== 'main') throw Error('personal parts: main, positions, funds, prices, scenarios');
@@ -687,7 +690,7 @@
           'eligible','eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','monthly_refs','disputed_refs','exposures']),
           spot_settlement:settlement && omit(settlement,['observed','coverage'])},
-        prior_topup:omit(w.prior_topup || {},['groups','cash']),
+        prior_topup:omit(w.prior_topup || {},['groups','cash']), displayed_topup:w.displayed_topup,
         hedge:{...omit(hedge,['account','market']),account:hedge.account && omit(hedge.account,['futures_refresh','native_spot','assets'])},
         spot:pick(spot,['basis','assets','native_spot','assessment_scope']),parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
     }
@@ -753,6 +756,19 @@
       if (!key) throw Error('bind the personal work key');
       const {work:w} = await get('personal',{view:'work',key});
       const d = decision(w,w.hedge,item);
+      const unit = d.result.unit_assessment;
+      if (unit) {
+        const source = unit.cycle_basis?.source, quote = unit.cycle_basis?.quote;
+        if (typeof source !== 'string' || !w.market_keys.includes(source) || typeof quote !== 'string' || !quote.trim())
+          throw Error('choose a frozen {source,quote} from work.cycle_evidence. Use its source without a report field suffix');
+        if (source.startsWith('thesis/') &&
+            !Object.values(w.cycle_evidence[source] || {}).some(item => item.quote.includes(quote.trim())))
+          throw Error('use a passage in the selected work.cycle_evidence entry');
+        if (!d.market_refs.includes(source)) d.market_refs = [...d.market_refs,source];
+        const roles = new Set((unit.scenarios || []).map(s => s.role));
+        if ((!roles.has('CONTINUATION') || !roles.has('REBOUND')) && !unit.protection?.gap?.trim())
+          throw Error('price both CONTINUATION and REBOUND in unit_assessment.scenarios, or explain the missing estimate and its effect in unit_assessment.protection.gap');
+      }
       const ref = w.hedge.policy.entry_reference?.revision;
       if ('entry_reference' in d && (d.entry_reference ?? null) !== (ref ?? null))
         throw Error('contract reference changed');

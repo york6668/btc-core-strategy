@@ -345,6 +345,15 @@ def _verify_unchanged(db, original, refs):
         raise Conflict('a cited source changed during policy capture')
 
 
+def require_current_topup(inputs):
+    # Past policy sections are facts about the commitments issued on their
+    # dates. They cannot supply a sizing rule for a new choice.
+    if (inputs.get('sizing') != 'AVAILABLE_CASH_PERCENT'
+            or inputs.get('opportunity_basis') != 'DISCOUNT_RECOVERY'
+            or inputs.keys() & {'reserves', 'first_basket', 'first_amount', 'first_currency'}):
+        raise Conflict('use the confirmed whole-basket policy, dated cash and separate discount assessments')
+
+
 def record(db, *, subject, kind, fields, refs, expected_version, run, active=True):
     subject = _text(subject, 'stable policy subject')
     if len(subject) > 240 or kind not in KINDS or type(active) is not bool or not isinstance(fields, dict):
@@ -363,6 +372,8 @@ def record(db, *, subject, kind, fields, refs, expected_version, run, active=Tru
         position.update(supplied)
         if position or 'position' in fields:
             fields = {**fields, 'position': position}
+    if active and kind == 'TOPUP':
+        require_current_topup(fields)
     policy = _policy(kind, fields) if active else None
     if active:
         inputs = policy['inputs']

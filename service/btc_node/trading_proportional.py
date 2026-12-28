@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
 from .codec import Conflict, encode, fingerprint, millis, utc
+from .trading_policy import require_current_topup
 from .binance_ledger import current_spot_fee, received_fee_known
 from .trading_accounts import COMMON_EXPOSURES, STABLECOINS, STABLE_POOL, marginal_cash_yield
 
@@ -915,8 +916,41 @@ def _retain_partial_comparison(group, cases):
         review['partial_comparison_kind'] = 'positive_subset'
 
 
+def previous_assessment(previous, policy, at):
+    """Keep actual unsettled debits separate from the right to reuse an old comparison."""
+    from .trading_accounts import same_member_facts
+
+    payload = (previous or {}).get('payload') or {}
+    result = payload.get('result') or {}
+    plan = result.get('topup') or {}
+    if (not plan or previous.get('active') is False or decisions.assessment_gap(payload)
+            or payload['policy']['basis'] != policy['basis']
+            or not result.get('valid_until') or millis(result['valid_until']) <= millis(at)
+            or not (policy.get('account_view') or {}).get('basis') or not same_member_facts(payload, policy)):
+        carry = {k: plan[k] for k in ('issued', 'settlements') if plan.get(k)}
+        # Missing order coverage cannot establish that a previously observed
+        # order is gone. Never import its old notional or valuation.
+        units = (plan.get('cash') or {}).get('pending_buys') or {}
+        if units:
+            carry['cash'] = {'pending_buys': {unit: {'gap': 'CHECK_OPEN_ORDERS'} for unit in units}}
+        return None, carry
+
+    view = decisions.analysis_view(previous, at)
+    live = view['payload']['result']['topup']
+    groups = {name: item for name, item in live['groups'].items()
+              if all(not limit or millis(limit) > millis(at)
+                     for limit in (item.get('reserve_until'), (item.get('watch') or {}).get('valid_through')))}
+    if len(groups) != len(live['groups']):
+        # Group totals or watch terms for a lapsed instruction cannot
+        # represent the remaining subset. Carry only the actual claims.
+        live = {**{k: live[k] for k in ('issued', 'settlements', 'cash') if k in live}, 'groups': groups}
+        view['payload']['result']['topup'] = live
+    return view, live
+
+
 def preview(db, policy, selected, market, previous, at, request, run_ref):
-    prior = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
+    require_current_topup(policy['inputs'])
+    previous, prior = previous_assessment(previous, policy, at)
     funds = policy.get('planning_funds', {})
     cash, _, _ = capital(funds, prior, at, request.get('settlements'), selected=selected)
     baskets = policy['baskets']
@@ -1011,14 +1045,6 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
         if levels:
             case['value_comparison'] = levels
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
-
-
-def previous_watch(prior, group):
-    if 'groups' in prior:
-        return (prior['groups'].get(group) or {}).get('watch')
-    watch = prior.get('watch') or {}
-    if watch.get('basket') == group and prior.get('entry_recorded_at') and prior.get('weights') and prior.get('currency'):
-        return {**watch, 'weights': prior['weights'], 'currency': prior['currency'], 'registered_at': prior['entry_recorded_at']}
 
 
 def registered_watch(db, group, basket, raw, prior, terms, at):
@@ -1373,6 +1399,7 @@ def decision_factors(row, result, cash, cases, access):
 
 
 def assess(db, policy, proposal, judgement, selected, market, previous, at, run_ref):
+    require_current_topup(policy['inputs'])
     plan = proposal.get('topup') or {}
     inputs = plan.get('groups')
     baskets = policy['baskets']
@@ -1380,13 +1407,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
     if not baskets or not isinstance(inputs, dict) or inputs.keys() != baskets.keys():
         raise ValueError('assess every active scheduled basket separately in topup.groups')
     retention = decisions._text(plan.get('retention_reason'), 'why the combined exposure and value of waiting justify this total')
-    prior_payload = (previous or {}).get('payload', {})
-    prior = prior_payload.get('result', {}).get('topup', {})
-    if prior.get('decision_version') != 3:
-        # Only the live encumbrances can cross the cutover. Reconcile them
-        # with the signed ledger below before pricing any fresh decision.
-        prior = {k: prior[k] for k in ('issued', 'settlements') if k in prior}
-        previous = None
+    previous, prior = previous_assessment(previous, policy, at)
     funds = policy.get('planning_funds', {})
     cash, issued, assignments = capital(funds, prior, at, plan.get('settlements'), selected=selected)
     effect = proposal.get('account_effect')
@@ -1419,7 +1440,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         if action == 'UNRESOLVED':
             result['gap'] = decisions._text(row.get('gap'), 'missing evidence that could change this group')
         if row.get('watch'):
-            result['watch'] = registered_watch(db, group, basket, row['watch'], previous_watch(prior, group), terms, at)
+            result['watch'] = registered_watch(db, group, basket, row['watch'], prior.get('groups', {}).get(group, {}).get('watch'), terms, at)
             key = result['watch']['id']
             if key in watch_ids or (key in issued and issued[key]['basket'] != group):
                 raise Conflict('each basket opportunity needs its own identity')
@@ -1588,10 +1609,6 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                             'outstanding': {STABLE_POOL: amount_text(outstanding)}, 'total_pct': amount_text(total_pct),
                             'retained': amount_text(base - total) if base is not None else None,
                             'retention_reason': retention, 'combined': combined_allocation(groups, funds, cash, total, at, recovery=recovery)})
-    if prior.get('groups'):
-        explanation = payment_transitions(prior, judgement['topup'])
-        if explanation:
-            judgement['topup']['payment_review'] = explanation
 
 
 def actions(plan):
@@ -1652,26 +1669,135 @@ def decision_terms(groups):
     return terms
 
 
-def changed_groups(before, after):
-    """Compare actual instructions and risk states. A new evidence id or a
-    newly recorded field alone is not a change in the reader's decision."""
-    if not before or not after or before.keys() != after.keys():
-        return before != after
-    material = {'decision', 'currency', 'weights', 'amount', 'stage', 'reserve_until',
-                'stance', 'assessment', 'valuation_gaps', 'risk_value_gaps', 'review_existing',
-                'funding_basis', 'thesis', 'value', 'direction', 'execution', 'restrictions', 'constraints'}
-    for subject, prior in before.items():
-        current = after[subject]
-        for key in material:
+_INSTRUCTIONS = {'decision', 'currency', 'weights', 'amount', 'stage', 'reserve_until'}
+_VALUE = {'value', 'valuation_gaps'}
+_RISKS = {'stance', 'assessment', 'risk_value_gaps', 'review_existing', 'funding_basis',
+          'thesis', 'direction', 'execution', 'restrictions', 'constraints'}
+
+
+def group_changes(before, after):
+    """Compare the adopted instructions and economic judgements, never the wording or source id."""
+    changes = {}
+    for subject in sorted(before.keys() | after.keys()):
+        if subject not in before or subject not in after:
+            changes[subject] = {'membership'}
+            continue
+        prior, current = before[subject], after[subject]
+        diff = set()
+        for key in _INSTRUCTIONS | _VALUE | _RISKS:
             if key in ('thesis', 'value', 'direction', 'execution', 'restrictions', 'constraints') and key not in prior:
-                # Only the first assessment under the new contract can lack
-                # comparable terms. A definite new exclusion is reportable.
                 if key == 'execution' and current.get(key) == 'BLOCKED':
-                    return True
+                    diff.add(key)
                 continue
-            if prior.get(key) != current.get(key):
-                return True
-    return False
+            left, right = prior.get(key), current.get(key)
+            if key in ('risk_value_gaps', 'valuation_gaps', 'constraints'):
+                left, right = sorted(left or ()), sorted(right or ())
+            if left != right:
+                diff.add(key)
+        if diff:
+            changes[subject] = diff
+    return changes
+
+
+def changed_groups(before, after):
+    return bool(group_changes(before or {}, after or {}))
+
+
+_TRANSITIONS = {
+    'thesis': ('持有依据', {'INTACT': '仍成立', 'WEAKENED': '减弱', 'IMPAIRED': '受损', 'UNKNOWN': '待核'}),
+    'value': ('新增价值', {'ATTRACTIVE': '有吸引力', 'INSUFFICIENT': '不足', 'UNKNOWN': '待核'}),
+    'direction': ('配置倾向', {'ADD': '增持', 'HOLD': '维持', 'REDUCE': '减持', 'PAUSE': '暂停', 'UNKNOWN': '待核'}),
+    'execution': ('执行条件', {'VERIFIED': '已核实', 'BLOCKED': '受阻', 'UNKNOWN': '待核'}),
+    'stance': ('补仓取舍', {'VALUE': '按价值买入', 'CONFIRMATION': '确认后买入', 'WAIT_PRICE': '等价格',
+                          'WAIT_EVIDENCE': '等证据', 'REVALUE': '重新估值', 'PAUSED': '暂停', 'UNRESOLVED': '待核'}),
+}
+_LIMIT_NAMES = {'RIGHTS': '产品权利', 'CREDIT': '信用', 'EXIT': '退出', 'THESIS': '持有依据',
+                'VALUATION': '估值', 'RISK_VALUE': '风险估值', 'FUNDING': '支付能力', 'NET_PRICE': '成交净价',
+                'UNIT_COST': '单位成本', 'EXPOSURE': '敞口', 'EXECUTION': '执行'}
+
+
+def _constraint_label(value):
+    if value.endswith(('_UNKNOWN', '_BLOCKED')):
+        key, status = value.rsplit('_', 1)
+        label = {'COMPARISON': '整组比较', 'ACCESS': '产品准入', **_LIMIT_NAMES}[key]
+        return label + ('待核' if status == 'UNKNOWN' else '受阻')
+    return {'IMPAIRED': '持有逻辑受损', 'NO_FREE_CASH': '无可用资金', 'RANGE_CROSSES_COST': '价值区间跨越净成本',
+            'LEFT_ENTRY': '按价值买入', 'CONFIRMED_ENTRY': '确认后买入',
+            **_TRANSITIONS['stance'][1]}[value]
+
+
+def group_update(before, plan):
+    """One quote per member, derived only from groups that changed since actual display."""
+    if not before or not plan.get('groups'):
+        return None
+    after = actions(plan)
+    changes = group_changes(before, after)
+    if not changes:
+        return None
+    fields = set().union(*changes.values())
+    impact = ('PLAN' if fields & (_INSTRUCTIONS | {'membership'}) else
+              'RISK' if fields & _RISKS else 'VALUE')
+    lines = []
+    for subject, diff in changes.items():
+        left, right = before.get(subject, {}), after.get(subject, {})
+        name = (right or left)['label']
+        if 'membership' in diff:
+            lines.append(name + ('本次纳入补仓判断。' if right else '已退出本次补仓范围。'))
+            continue
+        notes = []
+        if diff & _INSTRUCTIONS:
+            if {'decision', 'amount', 'currency', 'stage'} & diff:
+                notes.append('补仓安排改为' + {'BUY': '买入', 'WAIT': '等待', 'UNRESOLVED': '金额待核'}[right['decision']])
+                if right['decision'] == 'BUY':
+                    notes[-1] += ' ' + right['amount'] + ' ' + right['currency']
+                    if right.get('stage'):
+                        notes[-1] += '（' + ('首批' if right['stage'] == 'FIRST' else '追加') + '）'
+            if 'weights' in diff:
+                notes.append('配比改为' + '、'.join(a + ' ' + str(w) for a, w in sorted(right['weights'].items())))
+            if 'reserve_until' in diff:
+                expiry = right.get('reserve_until')
+                notes.append('预留至' + utc(expiry).astimezone(ZoneInfo('Asia/Tokyo')).strftime('%m/%d %H:%M JST')
+                             if expiry else '原批次预留结束')
+        for k, (term, words) in _TRANSITIONS.items():
+            if k not in diff or right.get(k) not in words:
+                continue
+            was = words.get(left.get(k))
+            notes.append(term + ('由“' + was + '”改为' if was else '为') + '“' + words[right[k]] + '”')
+        if 'restrictions' in diff:
+            old, new = left.get('restrictions') or {}, right.get('restrictions') or {}
+            for k, label in _LIMIT_NAMES.items():
+                if old.get(k) == new.get(k) or (k == 'THESIS' and 'thesis' in diff):
+                    continue
+                status = new.get(k)
+                if isinstance(status, list):
+                    items = ['支付能力' if key == 'funding' else key for key in status]
+                    notes.append(label + '待核项改为' + '、'.join(items))
+                elif status:
+                    notes.append(label + {'BLOCKED': '受阻', 'NO_CAPACITY': '不足',
+                                          'NO_COMPARABLE_SIZE': '缺可比档位',
+                                          'DEPTH_OR_QUOTE': '缺有效报价或深度'}.get(status, '待核'))
+                else:
+                    notes.append(label + '不再列为本轮限制')
+        if not notes:
+            if 'constraints' in diff:
+                before_set = set(left.get('constraints') or ())
+                after_set = set(right.get('constraints') or ())
+                for category, titles in ((after_set - before_set, '新增限制为'), (before_set - after_set, '本轮不再列入的限制为')):
+                    if category:
+                        notes.append(titles + '、'.join(_constraint_label(v) for v in sorted(category)))
+            else:
+                for k, title in (('valuation_gaps', '估值待核'), ('risk_value_gaps', '压力估值待核'),
+                                 ('review_existing', '需复核存量')):
+                    if k in diff:
+                        notes.append(title + '标的改为' + ('、'.join(right.get(k) or ()) or '无'))
+                if 'funding_basis' in diff:
+                    notes.append('测算资金改为' + {'VERIFIED': '已核金额', 'CONDITIONAL': '条件金额'}.get(
+                        right.get('funding_basis'), '未设条件档'))
+                if 'assessment' in diff and not notes:
+                    notes.append('补仓限制改为' + _constraint_label(right['assessment']))
+        if notes:
+            lines.append(name + '的' + '，'.join(notes) + '。')
+    return (impact, ''.join(lines)) if lines else None
 
 
 def action_text(row):
@@ -1686,28 +1812,61 @@ def action_text(row):
     return f"{group} 补 0 {row['currency']}"
 
 
-def payment_transitions(prior, current):
-    """Keep a material release explainable even if every basket still chooses zero."""
-    before, after = payment_terms(prior), payment_terms(current)
+def payment_transitions(before, current):
+    """Compare capacity and open exposure with the actual receipt, never a previous simulation."""
+    if not before:
+        return []
+    after = payment_terms(current)
+    if before == after:
+        return []
     lines = []
-    removed = sorted(before['orders'].keys() - after['orders'].keys())
-    if removed:
-        lines.append('、'.join(removed) + ' 未见剩余现货买单和对应锁款，按本轮持仓重估敞口。')
-    covered = [day for day, status in after['coverage'].items()
-               if status == 'COVERED' and before['coverage'].get(day) not in (None, 'COVERED')]
-    if covered:
-        lines.append('、'.join(covered) + ' 的定投预留已确认覆盖。')
-    if before['unknown'] and not after['unknown']:
-        lines.append('本轮已能按到账时间核算可用资金，仍先扣除定投和未结占用。')
-    for field in ('spot_recheck', 'funding_recheck'):
+    for unit in sorted(before['orders'].keys() | after['orders'].keys()):
+        old, new = before['orders'].get(unit), after['orders'].get(unit)
+        if old == new:
+            continue
+        if new is None:
+            lines.append(unit + ' 未见剩余现货买单和对应锁款，按本轮持仓重估敞口。')
+        elif not new['legs']:
+            lines.append(unit + ' 买单占用尚待核实，新增敞口不能按零估计。')
+        elif not old or not old['legs']:
+            lines.append(unit + ' 本次确认仍有未结买单，须计入潜在敞口。')
+        else:
+            changed = [term for field, term in (('legs', '余量或限价'), ('locked', '锁款'), ('count', '笔数'),
+                                                ('gap', '风险核算条件')) if old[field] != new[field]]
+            lines.append(unit + ' 未结买单的' + '、'.join(changed) + '有变化，已按本轮记录重估。')
+    status = {'COVERED': '已确认足额', 'UNKNOWN': '缺支付依据', 'SHORTFALL': '已确认不足',
+              'UNPROVEN': '尚未证实足额', 'CONDITIONAL': '待核款项按时到账才足额'}
+    def capacity(facts, day):
+        return 'CONDITIONAL' if day in facts['conditional_coverage'] else facts['coverage'].get(day)
+    by_change = {}
+    for day in sorted(before['coverage'].keys() | after['coverage'].keys()):
+        left, right = capacity(before, day), capacity(after, day)
+        if left != right:
+            by_change.setdefault((left, right), []).append(day)
+    for (left, right), days in by_change.items():
+        prefix = '、'.join(days) + ' 的定投预留'
+        if right is None:
+            lines.append(prefix + '已移出本次测算窗口。')
+        elif left is None:
+            lines.append(prefix + '新纳入本轮，' + status[right] + '。')
+        else:
+            lines.append(prefix + '由“' + status[left] + '”变为“' + status[right] + '”。')
+    if before['unknown'] != after['unknown']:
+        lines.append('可按期动用的金额转为待核。' if after['unknown'] else '本轮已能按到账时间核算资金，仍先扣除预留和未结占用。')
+    for field, name in (('spot_recheck', '现货'), ('funding_recheck', '资金钱包')):
+        added = sorted(set(after[field]) - set(before[field]))
         cleared = sorted(set(before[field]) - set(after[field]))
-        if cleared and not after['unknown']:
-            lines.append('、'.join(cleared) + ' 按新核实的可用下限计算，未核款项仍不计入。')
-    if before['conditional'] and not after['conditional']:
-        lines.append('本轮不再以待核到账款测算条件金额。')
-    if before['conversion'] and not after['conversion']:
-        lines.append('本轮安排不再以额外换币作为下一批的付款条件。')
-    return list(dict.fromkeys(lines))
+        if added:
+            lines.append('、'.join(added) + ' 的' + name + '余额新增复核要求。')
+        if cleared:
+            lines.append('、'.join(cleared) + ' 的' + name + '余额已不在本次复核范围内，未核款项仍不计入。')
+    if before['conditional'] != after['conditional']:
+        lines.append({None: '本轮不再以待核到账款测算条件金额。',
+                      'UNPAIRED': '条件测算取决于理财和现货余额能否核清重叠。',
+                      'REDEMPTION': '条件测算取决于可赎额度和到账时间。'}[after['conditional']])
+    if before['conversion'] != after['conversion']:
+        lines.append('下一批付款新增换币条件。' if after['conversion'] else '下一批付款不再要求额外换币。')
+    return lines
 
 
 def _order_clauses(cash):
@@ -1815,7 +1974,7 @@ def required_clauses(plan):
         clauses.append(f'条件金额须先{condition}，未计入正式占用。')
     if (plan.get('combined') or {}).get('next_conversion_needed'):
         clauses.append('下一批需先核换币成本和实际到账。')
-    return clauses + _order_clauses(cash) + list(plan.get('payment_review', ()))
+    return clauses + _order_clauses(cash)
 
 
 def _subset_stress_text(trial, unvalued=None):

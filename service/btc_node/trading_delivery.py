@@ -210,6 +210,24 @@ def report_base(db, destination, *, identity_only=False, stored=False):
         base['presentation'] = {k: v for k, v in base['presentation'].items() if k != 'shorten'}
     if 'feedback_assessment' in record:
         base['feedback_assessment'] = record['feedback_assessment']
+    # The receipt preceding a cutover may have shown the constraints
+    # without storing their comparison keys. Recover those facts solely
+    # from the exact adopted decision behind the actual display.
+    if not stored and base.get('seeded'):
+        for subject, terms in base.get('allocation_terms', {}).items():
+            if terms.get('kind') != 'TOPUP' or not terms.get('groups') or 'payment' in terms:
+                continue
+            from .trading_proportional import payment_terms
+            for ref in _carried_plans(db, destination, base):
+                if ref['object_id'] != trading_decisions.PERSONAL_PREFIX + subject:
+                    continue
+                shown = Entities(db).get('PLAN', ref['object_id'], version=ref['version'])
+                if shown and trading_decisions.binding(shown) == ref:
+                    plan = shown['payload']['result'].get('topup') or {}
+                    if plan.get('decision_version') == 3 and plan.get('groups', {}).keys() == terms['groups'].keys():
+                        base['allocation_terms'] = {**base['allocation_terms'],
+                                                    subject: {**terms, 'payment': payment_terms(plan)}}
+                break
     return base
 
 
@@ -623,6 +641,33 @@ def _monthly_premise(result):
             bool(priced.get('gap')), result.get('runner_up_amount'), mix)
 
 
+def displayed_basket_terms(db, target, subject):
+    """The comparison side of a notice. Never an input for sizing, watch renewal or reuse."""
+    base = report_base(db, target)
+    if not base or not base.get('seeded'):
+        return None
+    groups = ((base.get('allocation_terms') or {}).get(subject) or {}).get('groups')
+    if not groups or not trading_report.displayed_modules(base)['allocation'].get(subject):
+        return None
+    fields = ('label', 'thesis', 'direction', 'value', 'execution', 'constraints')
+    return {'report_id': base['report_id'], 'receipt_checked_at': base['receipt_checked_at'],
+            'groups': {k: {f: v[f] for f in fields if f in v} for k, v in groups.items()}}
+
+
+def basket_change(base, member):
+    payload = member['payload']
+    update = trading_decisions.basket_update(base, payload)
+    if not update or not base.get('report_id'):
+        return None
+    subject = payload['subject']
+    before = trading_report.displayed_modules(base)['allocation'].get(subject)
+    if not before:
+        return None
+    impact, after = update
+    return {'impact': impact, 'base_report_id': base['report_id'], 'path': 'allocation.' + subject,
+            'before': before, 'after': after}
+
+
 def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None):
     if (not base or not portfolio or portfolio['payload']['market'] != market
             or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
@@ -664,63 +709,26 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
             continue
         result = member['payload']['result']
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
-        if 'groups' in result.get('topup', {}):
-            from .trading_proportional import actions, changed_groups
-            changed = changed or changed_groups(prior.get('groups'), actions(result['topup']))
+        if group_change := basket_change(base, member):
+            changes.append({'member': ref, 'change': group_change})
+            continue
         date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
         retired_premise = trading_decisions.account_premise(before, measured=subject in base.get('account_assessed_members', ()))
         prior_ref = previously_shown.get(ref['object_id'])
         old = objects.get('PLAN', ref['object_id'], version=prior_ref['version']) if prior_ref and prior_ref != ref else None
         previous = old['payload']['result'] if old and trading_decisions.binding(old) == prior_ref else {}
-        prior_size, size = previous.get('size_review'), result.get('size_review')
         risk_explained = bool(previous and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and
                               any(result.get(k) and not previous.get(k) for k in ('risk_acceptance', 'case_basis', 'unit_assessment')))
-        value_changed = entry_changed = False
-        payment_change = False
-        if previous.get('topup', {}).get('groups') and result.get('topup', {}).get('groups'):
-            from .trading_proportional import payment_terms
-            payment_change = payment_terms(previous['topup']) != payment_terms(result['topup'])
-            risk_explained = risk_explained or payment_change
-        if previous and member['payload']['policy']['kind'] == 'MONTHLY':
-            value_changed = _monthly_premise(previous) != _monthly_premise(result)
-        if prior_size and size:
-            from .trading_topup import cash_order, funding_paths
-            value_changed = list(cash_order(prior_size['scenarios']).values()) != list(cash_order(size['scenarios']).values())
-            old_risk, new_risk = prior_size.get('risk_tradeoff') or {}, size.get('risk_tradeoff') or {}
-            risk_explained = (risk_explained or funding_paths(prior_size) != funding_paths(size)
-                              or any(old_risk.get(k) != new_risk.get(k) for k in ('source', 'quote'))
-                              or bool(prior_size.get('decisive_factor') and size.get('decisive_factor') and
-                                      prior_size['decisive_factor'] != size['decisive_factor']))
-            old_watch = previous['topup'].get('watch') or {}
-            new_watch = result['topup'].get('watch') or {}
-            changed = changed or any(old_watch.get(k) != new_watch.get(k) for k in ('basket', 'amount'))
-            entry_changed = any((old_watch.get('entry') or {}).get(k) != (new_watch.get('entry') or {}).get(k)
-                                for k in ('asset', 'measure', 'currency', 'ceiling', 'test'))
-        if not (changed or date_changed or retired_premise or risk_explained or value_changed or entry_changed):
+        value_changed = bool(previous and member['payload']['policy']['kind'] == 'MONTHLY'
+                             and _monthly_premise(previous) != _monthly_premise(result))
+        if not (changed or date_changed or retired_premise or risk_explained or value_changed):
             continue
         reader = trading_decisions.allocation_decision_text(member['payload']) or result['reason']
         comparison = before
         if previous:
             # The same action can have different wording in an older edition.
             comparison += '\n' + (trading_decisions.allocation_decision_text(old['payload']) or previous['reason'])
-        focus = reader
-        if size and not (changed or date_changed):
-            if value_changed or risk_explained:
-                focus = reader.removesuffix(' ' + size['reconsider_when'])
-            elif entry_changed:
-                focus = size['reconsider_when']
-        after = next((s for s in trading_report.sentences(focus) if s not in comparison), None)
-        if payment_change:
-            from .trading_proportional import required_clauses
-            clauses = required_clauses(result['topup'])
-            prior_clauses = required_clauses(previous['topup'])
-            new_clause = next((line for line in clauses if line not in prior_clauses and line not in before), None)
-            if new_clause:
-                after = new_clause
-            elif not after:
-                raise Conflict('explain the change in payment constraints or outstanding order exposure')
-        if not after and size and (value_changed or risk_explained or entry_changed or changed):
-            raise Conflict('revise the basket sizing reason or entry condition to explain what changed for the reader')
+        after = next((s for s in trading_report.sentences(reader) if s not in comparison), None)
         if after:
             impact = 'PLAN' if changed or date_changed else 'VALUE' if value_changed else 'RISK'
             changes.append({'member': ref, 'change': {'impact': impact, 'base_report_id': base['report_id'],
@@ -1415,7 +1423,7 @@ def previous_display(db, *, destination, decision_id, at, before_report_id=None)
 
 DEFAULT_DIRECTION_REASON = '本轮实际币安现货所需的保护方向有更新。'
 DEFAULT_TOPUP_REASON = '整组低点补仓安排已更新。'
-TOPUP_TERMS = ('decision', 'basket', 'amount', 'groups', 'reserves', 'tranche_id', 'remaining', 'spot_action', 'reductions')
+TOPUP_TERMS = ('decision', 'amount', 'groups', 'payment')
 
 
 def topup_trigger(base_id, subject, record):

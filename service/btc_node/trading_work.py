@@ -300,4 +300,5 @@ def personal(context, snapshot):
                               'position_owner', 'trading_bots_refresh', 'valuation_marks'),
             'cost_account': omit(costs, 'positions'), 'review': context['review'],
             'previous_choice': (portfolio or {}).get('payload', {}).get('choice'),
-            **select(context, 'spot_comparisons', 'cloud_reviews', 'scenario_review', 'thesis_sources')}
+            'displayed_topup': context.get('displayed_topup'),
+            **select(context, 'spot_comparisons', 'cloud_reviews', 'scenario_review', 'cycle_evidence')}
