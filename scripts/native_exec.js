@@ -653,9 +653,17 @@
             holding_fields:view.holding_inputs,holding_input_gaps:view.holding_input_gaps,auxiliary:view.auxiliary,
             active_research:view.research};
         }
-        if (part === 'base') return {...binding,prior:view.current_market,conditions:previous.conditions,writing,
-          run_originals:w.run_originals,
-          scenarios:previous.scenario_sources,cross_market:previous.cross_market,other_assessments:w.other_assessments};
+        if (part === 'base') {
+          // Supply the observations and their original identities from this
+          // exact read. No historical lookup or fresh quote is implied.
+          const underlying = Object.fromEntries(Object.entries(w.holding_inputs || {})
+            .filter(([,row]) => row?.underlying).map(([product,row]) => [product,row.underlying]));
+          return {...binding,market_cutoff:view.market_cutoff,refreshed_from:view.refreshed_from,
+            prior:view.current_market,conditions:previous.conditions,writing,run_originals:w.run_originals,
+            live_books:w.live_books,regular_closes:w.regular_closes,bstocks:view.bstocks,underlying,
+            fund_histories:w.fund_histories,fund_flow_basis:w.fund_flow_basis,holding_input_gaps:view.holding_input_gaps,
+            scenarios:previous.scenario_sources,cross_market:previous.cross_market,other_assessments:w.other_assessments};
+        }
         if (part !== 'main') throw Error('public parts: main, prices, base');
         // Never request a new check just because an old outcome is visible.
         const settled = (review.conditions || []).filter(c => !c.pending && !c.prior_check?.pending)
@@ -788,7 +796,7 @@
       const view = await get('public',{view:'work'});
       return {observations, view};
     }
-    async function offers(label, requests) {
+    async function offers(label, requests, windows=[]) {
       if (!Array.isArray(requests) || !requests.length || !/^[a-zA-Z0-9_-]{1,48}$/.test(label || '') ||
           requests.some(q=>!q || typeof q.symbol !== 'string'
             || !(q.currency === 'USD' ? /^[A-Z][A-Z0-9.-]{0,15}$/ : /^[A-Z0-9]{3,32}$/).test(q.symbol) || Object.keys(q).some(k=>!['symbol','currency','levels'].includes(k))
@@ -798,7 +806,7 @@
         throw Error('select distinct public symbols with optional USD or spot depth');
       const labels = requests.map(q=>label+'-'+q.symbol.replace(/[.:-]/g,ch=>'_'+ch.charCodeAt(0)+'_'));
       if (labels.some(key=>key.length>64)) throw Error('use a shorter public quote label');
-      const before = await get('public');
+      const {observations, view:before} = await observe(windows);
       if (!Array.isArray(before.work.live_books)) throw Error('use public offers only before the market freeze');
       const matched = (view,q) => view.work.live_books?.find(b=>b.symbol===q.symbol &&
         b.currency===q.currency && (b.levels??20)===(q.levels??20) && Date.parse(b.valid_until)>Date.now());
@@ -827,7 +835,7 @@
         if (book) books[q.symbol] = book;
         else gaps[q.symbol] ??= 'no current offer after collection';
       }
-      return {books,gaps,view};
+      return {books,gaps,view,observations};
     }
     // Combine only the two reads needed after a decision. All material
     // stays in this cell. Neither a count nor a previous report decides
@@ -1071,7 +1079,13 @@
     }
     async function compare(label,baskets,protect=false,refresh=false) {
       const {rows,gaps} = await books(label,baskets,protect,refresh);
-      const result = {gaps,groups:{}};
+      // A second quote can move the comparison. Keep the source calculation
+      // only in this call so the author can inspect any selected component.
+      const originals = new Map();
+      const result = {gaps,groups:{}, detail(basket) {
+        if (!originals.has(basket)) throw Error('no comparison for this basket. Review the quote gaps');
+        return copy(originals.get(basket));
+      }};
       if (rows['BTCUSDT-PERP']) {
         const {contract,source} = rows['BTCUSDT-PERP'];
         result.contract = {contract,source};
@@ -1087,15 +1101,21 @@
         }
         try {
           const v = await get('personal',{topup_comparison:q});
+          originals.set(basket,copy(v));
           if (!Array.isArray(v.cases)) {
             gaps[basket] = v.gaps || v.reason || 'no comparison cases';
             result.groups[basket] = {request:q,comparison:v};
             continue;
           }
-          const cases = v.cases.map(c => Object.fromEntries(['pct','amount','horizon_days','price_basis','depth_covers_size','price_gaps',
-            'execution_gaps','cash_order','net_after_exit','valuation_gaps','range_assessment','risk_value_gaps',
-            'adverse_change_usd','supported_edge_pct','capacity','value_comparison','charges'].filter(
-              k => Object.hasOwn(c,k)).map(k => [k,c[k]])));
+          const cases = v.cases.map(c => ({
+            ...pick(c,['pct','amount','horizon','horizon_days','price_basis','price_as_of','depth_covers_size','price_gaps',
+              'execution_gaps','fee_basis','cash_order','after_contributions','net_after_exit','valuation_gaps',
+              'range_assessment','risk_value_gaps','adverse_change_usd','supported_edge_pct','capacity','value_comparison',
+              'charges','increment_over_smaller','delay_value_gaps','return_ranges_after_exit_pct']),
+            ...(c.attribution ? {attribution:pick(c.attribution,['principal','missing','entry_cost','same_exit_fee',
+              'by_asset_after_same_fees','missing_vs_retention_pct'])} : {}),
+            ...(c.research_only ? {research_fields:Object.keys(c.research_only)} : {})
+          }));
           result.groups[basket] = {request:q,reused_until:rows[basket].valid_until ?? null,
             sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
             trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,
