@@ -1302,31 +1302,66 @@ def aggregate(groups):
                                             if (c := groups[k].get('recovery', {}).get('conditional'))}}
 
 
-def product_checks(db, raw, at, *, executable):
+# The author identifies the missing product facts. A wallet transfer, price
+# observation or group-level reconsideration cannot answer these questions.
+PRODUCT_EVIDENCE = {
+    'RIGHTS': {'TITLE': '投资人对具体产品的权属和追索顺位', 'SEGREGATION': '托管资产与自有财产的隔离',
+               'RETURN': '托管或发行关系终止时的资产返还权'},
+    'CREDIT': {'OBLIGOR': '对该产品负有兑付义务的主体与担保范围', 'SOLVENCY': '责任主体可用于履约的资产与负债覆盖',
+               'PERFORMANCE': '对手方实际履约及相关整改落实情况'},
+    'EXIT': {'TRADING': '该产品可用的交易场所和卖出限制', 'REDEMPTION': '该产品可行使的赎回、交割和退出条款',
+             'CONVERSION': '该产品退出时的兑换路径和限制'},
+}
+
+
+def _unknown_product(kind, detail, assets):
+    gaps = detail.get('gaps')
+    if (set(detail) - {'status', 'gaps', 'assets'} or not isinstance(gaps, list) or not gaps
+            or any(not isinstance(g, str) or g not in PRODUCT_EVIDENCE[kind] for g in gaps)
+            or len(set(gaps)) != len(gaps)):
+        raise ValueError(f'access.{kind} UNKNOWN takes only status, gaps and optional affected assets. '
+                         'Select one or more product checks: ' + ', '.join(PRODUCT_EVIDENCE[kind])
+                         + '. Cash redemption and arrival belong to funding.')
+    affected = detail.get('assets', sorted(assets))
+    if (not isinstance(affected, list) or not affected or any(not isinstance(a, str) or a not in assets for a in affected)
+            or len(set(affected)) != len(affected)):
+        raise ValueError(f'access.{kind} must refer to distinct members of this basket')
+    issues = '、'.join(PRODUCT_EVIDENCE[kind][k] for k in gaps)
+    scope = '、'.join(sorted(affected))
+    return {'status': 'UNKNOWN', 'gaps': sorted(gaps), 'assets': sorted(affected),
+            'reason': f'{scope} 的{issues}尚未核实。',
+            'recheck': f'取得适用于 {scope} 的原始依据，逐项核对{issues}后重评。'}
+
+
+def product_checks(db, raw, at, *, assets, executable):
     """Rights never follow from a price, funding balance or the valuation of the underlying."""
-    if not isinstance(raw, dict) or set(raw) != {'RIGHTS','EXIT','CREDIT'}:
+    if not isinstance(raw, dict) or raw.keys() != PRODUCT_EVIDENCE.keys():
         raise ValueError('check custody/return rights, counterparty credit and exit terms separately: RIGHTS, CREDIT, EXIT')
     result = {}
     for kind, detail in raw.items():
         if not isinstance(detail, dict) or detail.get('status') not in {'VERIFIED','BLOCKED','UNKNOWN'}:
             raise ValueError('give VERIFIED, BLOCKED or UNKNOWN for each product access check')
         status = detail['status']
+        if status == 'UNKNOWN':
+            result[kind] = _unknown_product(kind, detail, assets)
+            continue
+        if set(detail) != {'status', 'reason', 'recheck', 'source', 'quote', 'valid_until'}:
+            raise ValueError(f'access.{kind} {status} needs reason, recheck, source, quote and valid_until')
         entry = {'status': status, 'reason': decisions._text(detail.get('reason'), kind + ' basis'),
                  'recheck': decisions._text(detail.get('recheck'), 'what changes the ' + kind + ' finding')}
-        if status != 'UNKNOWN':
-            source = detail.get('source') or {}
-            digest = source.get('digest', '').removeprefix('sha256:')
-            meta = db.metadata('trading.public.' + digest) if source.get('type') == 'BLOB' else None
-            quote = decisions._text(detail.get('quote'), kind + ' original passage')
-            if (not meta or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
-                    or meta.get('direct_book_receipt') or meta.get('digest') != digest
-                    or millis(meta['known_at']) > millis(at) or quote not in db.value(digest)['content']):
-                raise Conflict('bind the exact dated product terms, known before this assessment: ' + kind)
-            expiry = detail.get('valid_until')
-            if (not expiry or millis(expiry) <= max(millis(at), millis())
-                    or meta.get('valid_until') and millis(expiry) > millis(meta['valid_until'])):
-                raise Conflict('recheck expired product terms: ' + kind)
-            entry.update(source={'type':'BLOB','digest':digest}, quote=quote, valid_until=expiry)
+        source = detail.get('source') or {}
+        digest = source.get('digest', '').removeprefix('sha256:')
+        meta = db.metadata('trading.public.' + digest) if source.get('type') == 'BLOB' else None
+        quote = decisions._text(detail.get('quote'), kind + ' original passage')
+        if (not meta or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
+                or meta.get('direct_book_receipt') or meta.get('digest') != digest
+                or millis(meta['known_at']) > millis(at) or quote not in db.value(digest)['content']):
+            raise Conflict('bind the exact dated product terms, known before this assessment: ' + kind)
+        expiry = detail.get('valid_until')
+        if (not expiry or millis(expiry) <= max(millis(at), millis())
+                or meta.get('valid_until') and millis(expiry) > millis(meta['valid_until'])):
+            raise Conflict('recheck expired product terms: ' + kind)
+        entry.update(source={'type':'BLOB','digest':digest}, quote=quote, valid_until=expiry)
         result[kind] = entry
     failed = [k for k, v in result.items() if v['status'] != 'VERIFIED']
     if executable and failed:
@@ -1619,7 +1654,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             candidate = research_choice(row, cases)
             if candidate:
                 result['research_only'] = candidate
-            access = product_checks(db, row.get('access'), at, executable=False)
+            access = product_checks(db, row.get('access'), at, assets=basket['weights'], executable=False)
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at,
                                             access=access, cash=cash)
             _retain_partial_comparison(result, cases)
@@ -1819,7 +1854,7 @@ _TRANSITIONS = {
     'stance': ('补仓取舍', {'VALUE': '按价值买入', 'CONFIRMATION': '确认后买入', 'WAIT_PRICE': '等价格',
                           'WAIT_EVIDENCE': '等证据', 'REVALUE': '重新估值', 'PAUSED': '暂停', 'UNRESOLVED': '待核'}),
 }
-_LIMIT_NAMES = {'RIGHTS': '产品权利', 'CREDIT': '信用', 'EXIT': '退出', 'THESIS': '持有依据',
+_LIMIT_NAMES = {'RIGHTS': '产品权利', 'CREDIT': '对手方履约', 'EXIT': '退出', 'THESIS': '持有依据',
                 'VALUATION': '估值', 'RISK_VALUE': '风险估值', 'FUNDING': '支付能力', 'NET_PRICE': '成交净价',
                 'UNIT_COST': '单位成本', 'EXPOSURE': '敞口', 'EXECUTION': '执行'}
 

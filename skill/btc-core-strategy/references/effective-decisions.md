@@ -1,6 +1,6 @@
 # 有效判断、组合决定和证据退出
 
-当前服务契约由 `export-manifest.json` 的 content_contract 固定。公开方法为 `BOUNDED_DRIVER_VALUATION_V3`，个人方法为 `PORTFOLIO_VALUE_AND_EXECUTION_V13`，补仓结构为 `decision_version=3`，节点为 `node_schema=2`。全程沿原生小时任务、MySQL 单写入入口及原目的地。旧入口、全历史重放、重排版本、过期补研究及未经重算的继续执行均停止。
+当前服务契约由 `export-manifest.json` 的 content_contract 固定。公开方法为 `BOUNDED_DRIVER_VALUATION_V3`，个人方法为 `PORTFOLIO_VALUE_AND_EXECUTION_V14`，补仓结构为 `decision_version=3`，节点为 `node_schema=2`。全程沿原生小时任务、MySQL 单写入入口及原目的地。旧入口、全历史重放、重排版本、过期补研究及未经重算的继续执行均停止。
 
 ## 重新判断仍在使用的状态
 
@@ -40,9 +40,9 @@
 
 每组先回答投资逻辑、现价、个人需要、可执行性，再作同资金同期限的取舍。保留各项的依据、影响对象、解除条件和解除后仍需核的限制。
 
-- `economics` 含 thesis（INTACT、WEAKENED、IMPAIRED、UNKNOWN）、value（ATTRACTIVE、INSUFFICIENT、UNKNOWN）、direction（ADD、HOLD、REDUCE、PAUSE、UNKNOWN）及 tradeoff。已有仓位按当前可退出净额、后续持有价值和集中风险判断，成本仅用于核算，不能因已有浮亏才允许首批。
+- `economics` 含 thesis（INTACT、WEAKENED、IMPAIRED、UNKNOWN）、value（ATTRACTIVE、INSUFFICIENT、UNKNOWN）、direction（ADD、HOLD、REDUCE、PAUSE、UNKNOWN）及 tradeoff。PAUSE 是经判断暂不新增，UNKNOWN 是方向本身未能判定。执行证据不足不自动推翻持有依据或改变配置方向。已有仓位按当前可退出净额、后续持有价值和集中风险判断，成本仅用于核算，不能因已有浮亏才允许首批。
 - 价格判断受整组证据约束。可列“有吸引力”要有至少一档同量、同币种或已核换汇、含费且风险调整后为正的净比较。列“不足”要有各比较档的完整净值比较或各档有依据的上限均不支持投入。分析者结合收益补偿和错误代价作取舍。仅有费前测算、缺同量成本或风险估值时，相关判断待核。已核资金下限与条件资金、价格与执行限制各自成立。实收里把依据不足的价值判断说成确定结论时，按原实收更正。
-- `access.RIGHTS,CREDIT,EXIT` 分别核法律与托管返还、对手方履约与信用、具体产品的可交易及退出条件。各项给 status、reason、recheck。VERIFIED 或 BLOCKED 增加 `source={type:BLOB,digest}`、精确 quote 及 valid_until。UNKNOWN 说明怎样确认。各资产有差异时按组内最受限成员说明，不能以任一成员代替整组。资金恢复后仍要按 after_funding 逐项重核。
+- `access.RIGHTS,CREDIT,EXIT` 分别核法律与托管返还、对手方履约与信用、具体产品的可交易及退出条件。个人输入列出 `product_evidence`。未知项仅交 `{status:'UNKNOWN',gaps:[本项缺口代码],assets?:[受影响成员]}`，服务按选定问题分别生成依据和核验条件。RIGHTS 只核权属、隔离、返还，CREDIT 只核责任主体、偿付能力、实际履约，EXIT 只核产品可交易、产品赎回交割或退出兑换。支付币赎回与到账只影响 FUNDING。不能把整组复价条件复制到这些项。VERIFIED 或 BLOCKED 各给 status、reason、recheck、`source={type:BLOB,digest}`、精确 quote 及 valid_until。各资产有差异时按组内最受限成员说明，不能以任一成员代替整组。资金恢复后仍要按 after_funding 逐项重核。
 - 先计算已核可用额减尚未反映的未结占用，再按两期实际付款时点逐期加已证提前到账并扣各组预留。可新增上限取当前与两期余额的最小值，最低为零。缺起点或必要日期为未知。同日未明顺序不计入，未核全的缺口是未证明可付。已核全仍为负才是确认不足。条件资金须单列，不生成建议或占用。
 - 按原配比、实际最小量、深度、手续费、换汇、滑点和退出成本比较零、较小首批、加大、等更好价格和等关键事实。同预算和期限核终值、错过上涨、再跌损失、共同下行、剩余预算和下一批余力。上限仍无法补偿全成本可排除，可能跨越且无可靠中心时保留未决。大档的边际价值不足以补偿增量风险则选小档。等待需要独立排除依据。明确持有逻辑受损同步复核存量。
 - 同一组合的合计只含通过共同预算和风险检验的 BUY。全部 WAIT 才是明确等候和零额。无 BUY 且有 UNRESOLVED 时整体待核，金额未知。有 BUY 和 UNRESOLVED 时单列获准组及其确定额、待核组及缺口。条件测算、已占用、剩余预算各有独立字段。定投和保护互不替代。

@@ -259,6 +259,7 @@ def _previous(record):
 
 def personal(context, snapshot):
     """One copy of common wallet, payment and exposure facts, never a new account total."""
+    from .trading_proportional import PRODUCT_EVIDENCE
     members = {}
     policy_set = context['policies']
     current = context['current']
@@ -280,7 +281,7 @@ def personal(context, snapshot):
         if policy.get('prior_topup'):
             topup = policy['prior_topup']
             groups = {**omit(topup, 'groups'), 'groups': {
-                name: select(value, 'decision', 'amount', 'reason', 'watch', 'economics', 'access', 'order')
+                name: select(value, 'decision', 'amount', 'reason', 'watch', 'economics', 'order')
                 for name, value in topup.get('groups', {}).items()}}
     hedge = context['hedge_advice']
     advice = dict(hedge)
@@ -315,4 +316,5 @@ def personal(context, snapshot):
             'cost_account': omit(costs, 'positions'), 'review': context['review'],
             'previous_choice': (portfolio or {}).get('payload', {}).get('choice'),
             'displayed_topup': context.get('displayed_topup'),
+            **({'product_evidence': PRODUCT_EVIDENCE} if any(p.get('kind') == 'TOPUP' for p in policy_set.values()) else {}),
             **select(context, 'spot_comparisons', 'equity_references', 'cloud_reviews', 'scenario_review', 'cycle_evidence')}

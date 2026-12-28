@@ -711,7 +711,8 @@
         'local_check','orders_through','pending_short','btc_exposure']),
         readonly_api:refresh.readonly_api && pick(refresh.readonly_api,['symbol','completed_at','last_positions_at',
           'commission_quote','positions','open','conditional','execution_check'])};
-      return {...common,policy_status:view.policy_status,cycle_evidence:w.cycle_evidence,
+      return {...pick(w,['displayed_topup','product_evidence']),...common,
+        policy_status:view.policy_status,cycle_evidence:w.cycle_evidence,
         ...pick(w,['market','market_valid_until','market_keys','previous_available','evidence','expected_version','members','policies','review',
                    'spot_comparisons','equity_references','scenario_review','previous_choice','cloud_reviews']),
         market_inputs:Object.fromEntries(inputs.filter(([k]) => !k.startsWith('valuation/') &&
@@ -725,7 +726,7 @@
           'eligible','eligible_as_of','cash_sources','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','monthly_refs','disputed_refs','exposures']),
           spot_settlement:settlement && omit(settlement,['observed','coverage'])},
-        prior_topup:omit(w.prior_topup || {},['groups','cash']), displayed_topup:w.displayed_topup,
+        prior_topup:omit(w.prior_topup || {},['groups','cash']),
         hedge:{...omit(hedge,['account','market']),account:hedge.account && {
           ...omit(hedge.account,['futures_refresh','native_spot','assets']),futures_refresh:current}},
         spot:pick(spot,['basis','assets','native_spot','assessment_scope']),parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
@@ -1156,7 +1157,10 @@
           Object.entries(amounts).some(([k,values])=>p.work.policies?.[k]?.kind !== 'MONTHLY' ||
             !Array.isArray(values) || values.some(x=>typeof x !== 'string' || !x.trim())))
         throw Error('check current work.spot_comparisons and each MONTHLY subject with its amount strings');
-      const q = await compare(label,baskets,protect,refresh);
+      // The display is a comparison for the author. Never copy its decisions
+      // or cash amounts into an executable request or a fresh valuation.
+      const q = {...pick(p.work,['displayed_topup','product_evidence']),
+                 ...await compare(label,baskets,protect,refresh)};
       return {p,q,monthly:await monthly(p.work,q,amounts)};
     }
     async function monthly(work,quotes,sizes) {
