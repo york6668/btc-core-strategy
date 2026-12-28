@@ -279,7 +279,10 @@ def monthly_preview(db, run, market, policy, inputs, request):
         raise ValueError('compare amounts within the monthly budget')
     judgement = {'amount': budget, 'comparisons': [{'amount': a} for a in amounts]}
     paths = monthly_paths(policy['inputs']['weights'], budget, judgement, request.get('research_amounts'))
-    view = monthly_spot(db, run, market, policy, inputs, paths, dec._evidence(request['evidence']))
+    # Budget comparisons remain useful when one or all spot books are
+    # missing. This read never establishes execution or a decision.
+    evidence = dec._evidence(request.get('evidence', []), required=False)
+    view = monthly_spot(db, run, market, policy, inputs, paths, evidence)
     return {'policy_paths': paths, 'current_spot': view or {'gap': 'NO_DIRECT_SPOT_COVERAGE'}}
 
 

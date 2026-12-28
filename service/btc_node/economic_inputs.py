@@ -122,17 +122,93 @@ def _bnb(db, run, snapshot):
     return result
 
 
+def _issuer_test(asset, fields, document):
+    """A single-period sensitivity, never a forecast of collections or equity value."""
+    from .trading_decisions import _amount_text as amount
+    margin = fields.get('gross_margin')
+    if not margin:
+        return None
+    body = document['content'].split(': ', 1)[-1]
+    number = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+    def observed(label, suffix):
+        matches = re.findall(label + '(' + number + ')' + suffix, body, re.IGNORECASE)
+        if len(matches) == 1:
+            return Decimal(matches[0].replace(',', ''))
+
+    revenue = observed(r'(?:^|; )revenue ', r';')
+    loss = observed(r'(?:^|; )adjusted net loss ', r';')
+    if not revenue or loss is None:
+        return None
+    gm = Decimal(margin['value'])
+    # One lever at a time. Hold all items below gross profit fixed,
+    # including tax and adjustments, for the same reporting interval.
+    test = {'basis': 'REPORTED_PERIOD_FIXED_OTHER_ITEMS', 'unit': ISSUERS[asset][1] + '_THOUSANDS',
+            'period_start': margin['period_start'], 'period_end': margin['period_end'],
+            'revenue': amount(revenue), 'adjusted_net_loss': amount(loss), 'gross_margin_pct': amount(gm),
+            'balance_margin_at_same_revenue_pct': amount(gm + 100 * loss / revenue),
+            'extra_revenue_at_same_margin': amount(100 * loss / gm) if gm > 0 else None}
+    if asset == 'MINIMAXB':
+        outflow = observed(r'(?:^|; )net operating cash outflow ', r';')
+        purchases = fields.get('capex')
+        if outflow is not None and purchases and purchases['source'] == margin['source']:
+            # This is the combined cash shortfall of two reported lines.
+            # Do not add the adjusted loss or label it full free cash flow.
+            test.update(operating_outflow=amount(outflow), equipment_purchases=purchases['value'],
+                        improvement_to_cover_operations_and_equipment=amount(outflow + Decimal(purchases['value'])))
+    elif asset == 'ZHIPUB':
+        earlier = observed(r'\bversus ', r'% prior year\b')
+        mix = observed(r'; ', r'% of revenue from Open platform and API\b')
+        if earlier is not None:
+            test.update(prior_margin_pct=amount(earlier),
+                        adjusted_result_at_prior_margin=amount(revenue * (earlier - gm) / 100 - loss))
+        if mix is not None and 0 <= mix <= 100:
+            test['platform_and_api_revenue_pct'] = amount(mix)
+    return test
+
+
+def _fees_test(db, run, snapshot):
+    """Check non-overlapping paid USD fee windows. No coin balances are inferred."""
+    from .trading_decisions import _amount_text as amount
+    fees = snapshot.get('holding_inputs', {}).get('BNB', {}).get('dailyFees') or {}
+    ref = fees.get('source')
+    if not fees.get('total_90d_usd') or not fees.get('total_7d_usd') or not snapshot.get('public_cutoff'):
+        return
+    doc = _original(db, run, snapshot, ref)
+    if not doc or doc.get('source') != 'BNB dailyFees':
+        return
+    spec = binance_prices.holding_sources({})['BNB_fees']
+    try:
+        observed = binance_prices.holding_observations(
+            spec, {**doc, 'retrieved_at': doc['observed_at']}, snapshot['public_cutoff'])
+    except binance_prices.ERRORS:
+        return
+    if {**observed, 'source': ref} != fees:
+        return
+    recent = Decimal(fees['total_7d_usd'])
+    earlier = Decimal(fees['total_90d_usd']) - recent
+    return {'basis': 'BSC_DOLLAR_FEES_ONLY', 'source': ref, 'known_at': doc['known_at'],
+            'period_start': fees['first_day'], 'period_end': fees['day'], 'unit': 'USD_PER_DAY',
+            'recent_7d': amount(recent / 7), 'preceding_83d': amount(earlier / 83),
+            'change_pct': amount(100 * (recent * 83 / (7 * earlier) - 1)) if earlier > 0 else None}
+
+
 def observations(db, run, snapshot, current, additions=None):
     series = {'BNB': _bnb(db, run, snapshot)}
+    tests = {}
+    fees = _fees_test(db, run, snapshot)
+    if fees:
+        tests['BNB'] = fees
     previous = (current or {}).get('payload', {}).get('result', {}).get('valuations', {})
     for asset in ISSUERS:
-        versions = {}
+        versions, statements = {}, {}
         sources = [term for name, term in [*previous.items(), *(additions or {}).items()]
                    if isinstance(term, dict) and asset in term.get('assets', [name])]
         originals = {encode(r): r for v in sources for r in v.get('evidence', ()) if isinstance(r, dict)}
         for ref in originals.values():
             doc = _original(db, run, snapshot, ref)
             fields = _issuer(asset, ref, doc) if doc else None
+            if fields and 'gross_margin' in fields:
+                statements.setdefault(fields['gross_margin']['period_end'], []).append(_issuer_test(asset, fields, doc))
             for field, datum in (fields or {}).items():
                 versions.setdefault(field, {}).setdefault(datum['period_end'], []).append(datum)
         series[asset] = {}
@@ -142,19 +218,24 @@ def observations(db, run, snapshot, current, additions=None):
             # even when one excerpt was retrieved later than the other.
             if len({(x['value'], x['unit'], x['period_start']) for x in rows}) == 1:
                 series[asset][field] = max(rows, key=lambda x: millis(x['known_at']))
-    return series
+        margin = series[asset].get('gross_margin')
+        if margin:
+            rows = statements[margin['period_end']]
+            if rows[0] and all(row == rows[0] for row in rows):
+                tests[asset] = {**rows[0], 'source': margin['source'], 'known_at': margin['known_at']}
+    return series, tests
 
 
 def attach(db, run, snapshot, current, result, refs):
     """Bind available observations and retain the analyst's qualifications separately."""
     values = result.get('valuations') or {}
-    series = observations(db, run, snapshot, current, values)
+    series, tests = observations(db, run, snapshot, current, values)
     evidence = list(refs)
     terms = {}
     for key, value in values.items():
         raw = value.get('value_drivers') if isinstance(value, dict) else None
         assets = value.get('assets', [key]) if isinstance(value, dict) else []
-        if not isinstance(raw, dict) or len(assets) != 1 or not series.get(assets[0]):
+        if not isinstance(raw, dict) or len(assets) != 1 or assets[0] not in series:
             terms[key] = value
             continue
         facts, gaps = dict(raw.get('facts', {})), dict(raw.get('gaps', {}))
@@ -176,6 +257,14 @@ def attach(db, run, snapshot, current, result, refs):
                         local.append(ref)
                     if ref not in evidence:
                         evidence.append(ref)
+        # Always recompute the service-owned comparison. A submitted copy
+        # cannot supply or replace the identified issuer or network history.
+        raw = {k: v for k, v in raw.items() if k != 'operating_test'}
+        if test := tests.get(assets[0]):
+            raw['operating_test'] = test
+            for pool in (local, evidence):
+                if test['source'] not in pool:
+                    pool.append(test['source'])
         terms[key] = {**value, 'evidence': local,
                       'value_drivers': {**raw, 'facts': facts, 'gaps': gaps, 'limitations': limits}}
     return {**result, 'valuations': terms}, evidence

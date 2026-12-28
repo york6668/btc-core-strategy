@@ -4,7 +4,7 @@
 
 ## 公开取证
 
-对 BTC 跨市场小时或五分钟核验，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段，按原次序登记，最后重读当前公开内容和 changes.key。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
+按当前实有变化核 BTC 跨市场数据。没有专属观察期，只需补最近完整小时或五分钟线时，用 `h.closed(v,[{step_seconds:3600,count:2,venues},{step_seconds:300,count:2,venues}])` 生成已闭合界限，再交 `h.observe`。场所、根数、周期按问题选择，不额外等待未来样本。预先确定的观察起止仍按原时段取证，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段，按原次序登记，最后重读当前公开内容和 changes.key。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
 
 公开研判先查 `holding_inputs` 和同轮 `holding_input_gaps`。`NO_RECEIPT` 仅表示未取得原件，先查原生采集是否已发起。`NATIVE_READ_FAILED` 与 `UNUSABLE_RECEIPT` 分别表示读取失败与原件不适用，只对可能改判的缺项继续查证。区块时点晚于行情截止的质押量仅作带时间的新观察，不能回填截止时点。
 
@@ -210,6 +210,8 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 账户暂缓新增或部分成分缺终值时，仍要查原配比的打平要求。绑定账户后看 `trading.personal` 的 `spot_comparisons`。有比较资金、持有依据未受损时，逐组将其中的 `book_quote` 作为 `trading.book_quote` 的参数。返回 `gaps` 为空时，把返回的 `topup_comparison` 作为同名参数交给 `trading.personal` 核 `cases`。先不填 sizes，服务按原配比、步长、深度和本轮费率计算可比较的最低档、相邻档和上限。采纳时把同一组 `books` 放回 `topup.groups[组名]`，定投需要同一时点参考时也可引用对应原件。已逐项取得有效盘口就直接使用。
 
+用 `h.compare` 逐组收录当前市场的报价。`trading.personal_ready` 指定 baskets 时返回原轮原市场仍在有效期的完整现货组，沿用最先到期的那条时限。复价显式传第四个参数 true 并用新操作标签。定投用 `h.monthly(p.work,q,各组试算额)` 在同产品、同币种下使用这些回执。部分报价仅在已取得的腿生效。无报价时月度预览仍返回政策金额路径和执行缺口，实际采用须另核原件。
+
 预览和正式判断使用同一份 books、fees、sizes 等原输入。不要把 previous_groups 的 recovery 计算结果当作新输入。预览 cases 为空时先看报价 gaps 和 trade_band.gap，补当轮报价或用有依据的 sizes（pct、cost_pct、cost_basis）试算参考档。连参考档也无法核算时，写明 recovery.path_gap 中的具体报价、数量、费率或资金缺口及影响，now 只陈述已核结果。没有实际档位不引用上次金额、打平值或档间差额。估值缺口、渠道风险和本轮没有金额试算分别说明。
 
 缺值时读 attribution.missing_exit_break_even，分别核风险持续和压力下原配比整组打平所需的退出净额。单项可按净得数量换算，缺多项只列合计。两项组合有 relative_exit 时，在同情景下将 required_ratio 与公开研究的同期限比价对照，另查有依据的等待收益。按 direction_checks 原顺序核对 sensitivity_at_or_above 与有等待收益依据时的 sensitivity_at_or_above_vs_wait。highest_high 指有无任一排列达到门槛，high_without_peak_overlap 再剔除最高窗口和全部重叠期，缺字段是缺对照。若结论依赖同一波行情，指出支撑重现的独立理由或保留缺口。核对哪些历史条件仍适用。打平值和样本极值不回填估值。区间跨过成本且缺乏独立中枢时按 UNRESOLVED 说明待核因素，若另有决定性排除依据，给 exclusion_basis 与 recovery.gap_effect。用 recovery.comparison.net_advantage_by_case 看首选相对备选的扣费金额差。追加复算上批净得数量的当前成本，核总压力和下一批余力。估值或期限改变时给新 increment_basis 和 revaluation，不能把期限变动写成价格优势。
@@ -236,7 +238,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 ## 保护
 
-先核 `p.work.hedge.account`、本轮合约可成交价和现货实际覆盖。unit_assessment.protection 要有 alternative、bear、reduce_spot、hedge、scale、release。alternative 取当前可行集合中与首选不同的最强竞争方案，实核空仓时在 KEEP 和 INCREASE 中比较。recent_low 和场景角色使用本轮同一合约事实。分别核下探、反弹及再试低位，不能确认的项目明示具体 gap，不能借此省略可比较的分支。派发前盘口超过边界先停止，按实际触发原因、可用盘口和时点复评，重取个人工作键并核对应送达义务。只有替代的有效冻结稿才可申请开始投递。
+先核 `p.work.hedge.account`、本轮合约可成交价和现货实际覆盖。`market_inputs['quote/BTCUSDT-PERP']` 由已冻结的同合约闭合原件产生，读取 close、observed_at、known_at、interval_seconds。缺证或冲突看 gap。省略 unit_assessment.basis 与 current_price，另给独立 cycle_basis、horizon、costs、reassess_when 及 decision_quote 或具体 quote_gap。禁止把小时高低点当最新闭合价。unit_assessment.protection 要有 alternative、bear、reduce_spot、hedge、scale、release。alternative 取当前可行集合中与首选不同的最强竞争方案，实核空仓时在 KEEP 和 INCREASE 中比较。recent_low 和场景角色使用本轮同一合约事实。分别核下探、反弹及再试低位，不能确认的项目明示具体 gap，不能借此省略可比较的分支。派发前盘口超过边界先停止，按实际触发原因、可用盘口和时点复评，重取个人工作键并核对应送达义务。只有替代的有效冻结稿才可申请开始投递。
 
 对冲作者独立读取 `trading.personal {"hedge_only":true}`。进入原生响应的 result 后，独立读取直接取 policy、market、review、current 和 market_inputs。普通 `trading.personal` 才从 hedge_advice 取前四项。policy 有效时，在 policy.account_view 下读 holdings（主账户底层合并持仓）、position_observation（当次合约实核）和 futures_refresh。只有 last_verified_position 时按历史处理。以 holdings 的同一底层资产合计和冻结行情判断保护价值。原生 BTC 与 BTC 理财合并后直接衡量，按 BTC 只列一次。产品行缺报价时仍评估每 BTC 的保护；其他底层资产使用同轮相关性或下跌敏感度证据。月度计划、预算、拟买金额和独立追加不进入对冲输入。主账户合约数量未知时按每 BTC 给条件方向。policy.position_confirmation 只绑定当前有据状态。主账户历史核对时间单列。已确认全平时，保护价值仍按现货和行情评估，原单的回补字段省略。
 

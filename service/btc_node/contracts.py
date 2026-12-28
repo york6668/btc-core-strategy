@@ -8,6 +8,8 @@ def obj(properties, required=()):
 TEXT = {'type': 'string', 'minLength': 1}
 BRIEF = {'view': {'type': 'string', 'enum': ['brief', 'work']}, 'key': TEXT,
          'paths': {'type': 'array', 'minItems': 1, 'maxItems': 64,
+                   'description': 'Exact paths from the full context, work or public writing. '
+                                  'For example ["work","previous","valuations","BTC_VALUE"].',
                    'items': {'type': 'array', 'items': {'type': ['string','integer']}, 'maxItems': 16}}}
 TIME = {'type': 'string', 'format': 'date-time', 'description': 'Explicit ISO 8601 timestamp with timezone.'}
 SCOPE = {'type': 'string', 'enum': ['PUBLIC', 'PERSONAL']}
@@ -181,7 +183,10 @@ MARKET_RESULT = {
                    'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
                    'Observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
                    'Review holding_values_to_assess for missing or expired values and holding_risk_values_to_assess for current estimates missing residual value. Recheck the original evidence and countercase. Keep unsupported residuals unpriced and explain what would resolve them in the premise or reuse reason. '
-                   'For BNB, MINIMAXB and ZHIPUB use driver_requests with each price and list of drivers. '
+                   'For BNB, MINIMAXB and ZHIPUB check driver_requests for price, observed, missing and operating_test. '
+                   'Assess whether the observed operating distance can realistically close and why. The server binds it. '
+                   'Reported-period sensitivities cannot stand in for receipts, coin balances or forecasts. '
+                   'Zero return_pct establishes cost parity only. State any decision-changing premium and its basis. '
                    'value_drivers={facts:{driver:{source,quote,value?,unit?}},gaps:{driver:missing},test,'
                    'entry,return_pct,return_basis,cases?}. Copy the current public entry and cite its source. '
                    'When unavailable, supply price_gap. For a supported estimate give base/adverse/delayed '
@@ -216,7 +221,8 @@ MARKET_RESULT = {
 }
 PERSONAL_RESULT = {
     **DECISION_RESULT,
-    'description': 'MONTHLY supplies planned_date from policies, decision, amount, reason, risk and opportunity_cost. '
+    'description': 'Each result gives decision, reason, risk, opportunity_cost, valid_until (time with offset no later than market_valid_until), and conditions. '
+                   'Select distinct market_refs from work.market_keys. For UNRESOLVED state gap without assigning zero. MONTHLY adds planned_date from policies and an amount if decided. '
                    'Use conditions [{id,review_of,review_at,observation_end,close_at,market_condition?}], omit criterion for monthly. For MONTHLY use [] or review_of=policy_date on its date or a frozen impaired/open valuation key. '
                    'Evaluate the amount on its scheduled date. At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for that amount. Lower amounts also require material_risk. In either case give '
                    'comparisons including zero, smaller and full, runner_up_amount, price_basis and comparison_at_price '
@@ -268,7 +274,7 @@ PERSONAL_RESULT = {
                    'Use main holdings once, frozen research and the current BTCUSDT-PERP decision book. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
                    'direction_comparison by feasible action (flat KEEP/INCREASE, held or uncertain also REDUCE/EXIT). LAST_VERIFIED and UNKNOWN need conditional_actions keyed ABSENT and PRESENT with decision and reason. '
                    'Give the decisive tradeoff in each reason. The service renders the main-account observation, time, premise, action, comparisons and expiry separately. '
-                   'Use unit_assessment {basis,current_price,horizon,cycle_basis,costs,reassess_when,protection,decision_quote,switch_prices?}. Keep current_price frozen. Supply trading.book_quote source as decision_quote, or explain quote_gap instead and omit NOW. '
+                   'Use unit_assessment {horizon,cycle_basis,costs,reassess_when,protection,decision_quote,switch_prices?}. Omit basis and current_price. The service binds the closed quote/BTCUSDT-PERP from the frozen market. Supply trading.book_quote source as decision_quote, or explain quote_gap instead and omit NOW. '
                    'Give prospective switch_prices as {price,direction} with UP above the decision ask or DOWN below the bid. Match reassess_when and report_focus to this book. Reassess a level already reached. Plain prices remain valid for priced continuation/rebound scenarios and unambiguous levels. '
                    'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?,partial_cover_btc?}. For REDUCE with verified BTC exposure and order book compare a partial_cover_btc within the uncommitted short and ask depth. For the same window compare CONTINUATION below the low '
                    'and REBOUND or explain missing estimates in gap. Use role, spot_change and spot_sale_cost on these scenarios. '
@@ -324,7 +330,7 @@ TRADING_FIELDS = {
         {'key': TEXT, 'version': BUSINESS_VERSION, 'as_of': TIME, 'after': BUSINESS_VERSION,
          'stream': {'type': 'string', 'enum': ['THESES', 'REVIEWS', 'RECAPS']},
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['key'])}, []),
-    'personal_ready': ({}, []),
+    'personal_ready': ({'baskets': {**STRINGS, 'description': 'Active cash baskets to check for unexpired same-run books. Never includes a contract dispatch quote.'}}, []),
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({**BRIEF, 'condition': CONDITION_LOOKUP, 'followup': OBJECT,
@@ -334,7 +340,7 @@ TRADING_FIELDS = {
                       ['subject']),
                   'monthly_comparison': obj({'subject': TEXT, 'amounts': STRINGS, 'research_amounts': OBJECT,
                       'evidence': {**OBJECTS, 'description': 'Direct spot book sources for this market and run. '
-                                   'Include the same sources in the monthly decision.'}}, ['subject', 'evidence']),
+                                   'Omit when unavailable to compare policy amounts with an explicit quote gap. Include verified sources in the decision.'}}, ['subject']),
                   'performance': obj({'from_at': TIME, 'to_at': TIME, 'grouped': {'type': 'boolean',
                       'description': 'Group related delivered revisions, retaining each original reference and deadline.'},
                       'timing': {'type': 'string', 'enum': ['PROTECTION', 'REVIEW_PROXY'],
@@ -390,7 +396,7 @@ TRADING_FIELDS = {
                          'fields and one entry per applicable valuation. To reuse only its verified economic premise '
                          'give reviewed:reason plus changes. Author the new scenarios, findings and live windows.'},
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
-                'condition_reviews': {**OBJECTS, 'description': 'See review.unchecked_market_conditions for distinct due '
+                'condition_reviews': {**OBJECTS, 'description': 'An empty list records no reviews. See review.unchecked_market_conditions for distinct due '
                     'targets and market_review_progress for prior outcomes. Use review.updated_sources to locate '
                     'later originals. fund_flow_changes compares shared ETF rows by economic date, not outcomes. '
                     'Submit individually evidenced '

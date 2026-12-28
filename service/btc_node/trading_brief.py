@@ -171,7 +171,10 @@ def delta(db, run, snapshot, context, *, personal=False):
     else:
         scope.update(market_head=_record(context.get('current_market')), theses=context.get('theses'),
                      drivers=context.get('driver_requests'))
-    return {'key': _hash(scope), 'expires_ms': expiry, 'refresh_required': stale, 'rebuild': not same_method,
+    # Supply the read clock outside the immutable key. A running clock
+    # does not, on its own, invalidate an otherwise identical worksheet.
+    return {'key': _hash(scope), 'checked_ms': now, 'expires_ms': expiry, 'refresh_required': stale,
+            'rebuild': not same_method,
             'changed': changes, 'removed': sorted(old.keys() - new.keys()), 'source_refresh': refreshed,
             'affected': sorted(impacts), 'due': due,
             'expired': expiry <= now, 'expired_inputs': sorted(expired_inputs),
@@ -222,7 +225,7 @@ def _window(series):
     return brief
 
 
-def read(db, run, snapshot, context, params, *, personal=False):
+def read(db, run, snapshot, context, params, *, personal=False, public_writing=None):
     if params.keys() - {'view', 'paths', 'key'} or params.get('view') not in ('brief', 'work'):
         raise ValueError('use view=work or view=brief, optional paths and the same phase key')
     if 'paths' in params and params['view'] != 'brief':
@@ -234,9 +237,19 @@ def read(db, run, snapshot, context, params, *, personal=False):
         if changes['expired']:
             raise Conflict('the read window closed. Read the same phase with view=work and no old key')
         raise Conflict('dependencies changed. Re-read the current phase')
-    out = {'changes': changes, 'sections': list(context)}
+    # A path starts at the original context or an actual worksheet section.
+    # Never interpret an absent path as permission to try an older version.
+    roots = {path[0] for path in (params.get('paths') or ())
+             if isinstance(path, list) and path and isinstance(path[0], str)}
+    sections = {}
+    if params['view'] == 'work' or 'work' in roots:
+        from . import trading_work
+        sections['work'] = trading_work.personal(context, snapshot) if personal else trading_work.public(context)
+    if not personal and public_writing and (params['view'] == 'work' or 'writing' in roots):
+        sections['writing'] = public_writing()
+    out = {'changes': changes, 'sections': [*context, *sections]}
     if 'paths' in params:
-        return {**out, 'fields': _project(context, params['paths'])}
+        return {**out, 'fields': _project({**context, **sections}, params['paths'])}
     out.update(_take(context, ('as_of', 'market_cutoff', 'review_targets', 'monthly_rechecks',
                               'protection_due', 'market', 'market_evidence', 'auxiliary_evidence',
                               'driver_requests', 'gaps', 'limitations', 'btc_usd_day_lows', 'bstocks',
@@ -262,7 +275,4 @@ def read(db, run, snapshot, context, params, *, personal=False):
                    theses={k: list(v) for k, v in context.get('theses', {}).items()},
                    holding_inputs={k: list(v) for k, v in context.get('holding_inputs', {}).items()},
                    research=[_record(r) for r in context.get('research', [])])
-    if params['view'] == 'work':
-        from . import trading_work
-        out['work'] = trading_work.personal(context, snapshot) if personal else trading_work.public(context)
-    return out
+    return {**out, **sections}

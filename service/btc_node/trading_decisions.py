@@ -25,8 +25,8 @@ REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V7'
-MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V2'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V8'
+MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V3'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
@@ -1033,8 +1033,10 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         'findings': lambda: public_findings(result, assessments, arguments, horizon['conditions']),
         'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses, run['known_at'])
     })
+    from . import trading_hedge
     findings = verified['findings']
-    judgement = {'conclusion': _text(result.get('conclusion'), 'market conclusion'),
+    judgement = {'perpetual_close': trading_hedge.research_mark(database, run, evidence),
+                 'conclusion': _text(result.get('conclusion'), 'market conclusion'),
                  'primary': primary, 'alternatives': alternatives, 'findings': findings, 'cross_market': paths['cross_market'],
                  'value': investment_text({**paths, 'findings': findings}, 'participation'),
                  'crosscheck': finding_text(findings['crosscheck']),
@@ -2373,6 +2375,9 @@ def market_inputs(database, record, *, at, state=None):
         inputs['alternatives'] = [investment_text(result, f'alternative/{i}', include_premise=True)
                                   for i in range(len(result['alternatives']))]
     inputs.update({k: result[k] for k in ('crosscheck', 'invalidation') if k in result})
+    if result.get('perpetual_close'):
+        from .trading_hedge import PERPETUAL_MARK
+        inputs[PERPETUAL_MARK] = result['perpetual_close']
     for name, comparison in result.get('event_comparisons', {}).items():
         inputs['forecast/' + name] = {key: comparison[key] for key in ('conclusion', 'reason', 'probability')}
     if result.get('rate_expectation'):
@@ -2422,12 +2427,10 @@ def _contract_basis(database, selected, citation, at, instrument):
     return basis
 
 
-def _contract_prices(basis, currency, *, current=False):
+def _contract_prices(basis, currency):
     quote = re.sub(r'(?<=\d)\s*-\s*(?=\d)', '–', basis['quote'])
     # The cited excerpt starts at the relevant quote. A spot/index price or scenario later in it is a different basis.
     other = r'现货|指数|資金費|资金费|\bspot\b|\bindex\b|\bfunding\b'
-    if current:
-        other += r'|若|假设|跌至|涨至|反弹至|回落至|回补区|情景|\bscenario\b|\btarget\b'
     excerpt = re.split(other, quote, maxsplit=1, flags=re.I)[0]
     return {n for product, unit, n in _price_levels(excerpt, 'BTC') if product == 'BTC' and unit == currency}
 
@@ -2561,17 +2564,19 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                                                 for action, reason in comparison.items()}
     if original and choice in feasible:
         unit = result.get('unit_assessment')
-        if (not isinstance(unit, dict) or not {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
-                or unit.keys() - {'basis', 'current_price', 'horizon', 'cycle_basis', 'reassess_when', 'costs',
+        if (not isinstance(unit, dict) or not {'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
+                or unit.keys() - {'horizon', 'cycle_basis', 'reassess_when', 'costs',
                                   'scenarios', 'protection', 'decision_quote', 'quote_gap', 'switch_prices'}):
-            raise ValueError('supply basis, current_price, horizon, cycle_basis, costs and reassess_when for the scoped hedge')
+            raise ValueError('supply horizon, cycle_basis, costs and reassess_when. '
+                             'The service binds basis and research price from the frozen perpetual close')
         contract = policy['inputs']['position']
         instrument = contract.get('instrument') or 'BTCUSDT'
-        basis = _contract_basis(database, market_inputs, unit['basis'], at, instrument)
         currency = contract.get('currency') or 'USDT'
-        price = _decimal(unit['current_price'], 'current contract price')
-        if price <= 0 or price not in _contract_prices(basis, currency, current=True):
-            raise ValueError('bind current_price to the observed price in the frozen perpetual quote')
+        mark = market_inputs.get(trading_hedge.PERPETUAL_MARK) or {}
+        if (not mark.get('close') or mark['instrument'] != instrument + '-PERP' or mark['currency'] != currency):
+            raise Conflict('verified perpetual close unavailable. Review its gap and assess UNRESOLVED if material')
+        basis = {'source': trading_hedge.PERPETUAL_MARK, 'quote': mark['assessment']}
+        price = _decimal(mark['close'], 'verified perpetual close')
         cycle = _ranking_basis(database, market_inputs, unit['cycle_basis'], at)
         price_sentence = re.split(r'[。；;\n]', basis['quote'], maxsplit=1)[0]
         if (cycle == basis or cycle['quote'] in price_sentence
@@ -2580,11 +2585,14 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                 or re.match(r'^(若|如果|假设|倘若|一旦|if\b|assuming\b)', cycle['quote'], re.I)):
             raise ValueError('cite a distinct cycle observation beyond the contract quote; the two excerpts may share a source')
         cycle_value = market_inputs[cycle['source']]
+        if cycle['source'] == trading_hedge.PERPETUAL_MARK:
+            raise ValueError('a frozen close cannot supply its own independent cycle evidence')
         if cycle['source'].startswith('valuation/') and 'BTC' not in cycle_value.get('assets', ()):
             raise ValueError('use a cycle observation applicable to BTC')
         horizon = _text(unit['horizon'], 'how long or under what market conditions the observed spot exposure needs protection')
         trigger = _text(unit['reassess_when'], 'next observation that calls for reassessing protection')
         measured = judgement['unit_assessment'] = {'decision_version': 2, 'basis': basis, 'research_price': _amount_text(price),
+                                        'research_at': mark['observed_at'], 'research_interval_seconds': mark['interval_seconds'],
                                         'horizon': horizon,
                                         'cycle_basis': cycle, 'reassess_when': trigger,
                                         'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
@@ -2661,9 +2669,22 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     if state['status'] != 'CURRENT':
         raise Conflict('the public judgement requires reassessment before personal adoption')
     inputs = market_inputs(database, public, at=run['known_at'], state=state)
-    if (not isinstance(market_refs, (list, tuple)) or not market_refs or len(set(market_refs)) != len(market_refs)
-            or any(field not in inputs for field in market_refs)):
-        raise ValueError('select the exact parts of the market judgement this decision depends on')
+
+    def references():
+        if (not isinstance(market_refs, (list, tuple)) or not market_refs
+                or not all(isinstance(k, str) for k in market_refs) or len(set(market_refs)) != len(market_refs)):
+            raise ValueError('select distinct references from work.market_keys')
+        unknown = [str(i) for i, name in enumerate(market_refs) if name not in inputs]
+        if unknown:
+            raise ValueError('missing from work.market_keys at indexes ' + ', '.join(unknown))
+        return {field: inputs[field] for field in market_refs}
+
+    checked = check_fields({
+        'market_refs': references,
+        'result.risk': lambda: _text(result.get('risk'), 'principal risk'),
+        'result.opportunity_cost': lambda: _text(result.get('opportunity_cost'), 'forgone opportunity'),
+        'result.valid_until': lambda: _time(result.get('valid_until'), 'decision expiry'),
+    })
     kind = policy.get('kind')
     reason_gap = policy_reason_gap(kind, result, subject, shared_funds=shared_funding(policy, policy.get('account_view')))
     if reason_gap:
@@ -2673,7 +2694,11 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         raise Conflict('capture this policy with its effective date, purpose and constraints before deciding this subject')
     if fields['effective_from'] > utc(run['known_at']).astimezone(ZoneInfo(policy.get('calendar', 'UTC'))).date().isoformat():
         raise Conflict('the mandate was not yet effective at this decision cutoff')
-    selected = {field: inputs[field] for field in market_refs}
+    selected = checked['market_refs']
+    if kind == 'POSITION' and subject == POSITION_SUBJECT:
+        from .trading_hedge import PERPETUAL_MARK
+        if PERPETUAL_MARK in inputs:
+            selected[PERPETUAL_MARK] = inputs[PERPETUAL_MARK]
     rate = inputs.get('rate_expectation')
     if kind == 'MONTHLY' and rate and set(policy.get('inputs', {}).get('weights', ())).intersection(rate['assets']):
         selected['rate_expectation'] = rate
@@ -2712,8 +2737,8 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
         applied_policy['source'] = policy['source']
     ranked_monthly = kind == 'MONTHLY' and choice != 'UNRESOLVED'
     judgement = {'decision': choice,
-                 'risk': _text(result.get('risk'), 'principal risk'),
-                 'opportunity_cost': _text(result.get('opportunity_cost'), 'forgone opportunity'),
+                 'risk': checked['result.risk'],
+                 'opportunity_cost': checked['result.opportunity_cost'],
                  **_horizon(result, run, personal=True, allow_empty=kind in {'MONTHLY', 'TOPUP'} or choice in {'UNRESOLVED', 'NO_POSITION'})}
     ranked_short = kind == 'POSITION' and subject == POSITION_SUBJECT and choice in SHORT_DIRECTIONS
     if not (ranked_monthly or ranked_short):
@@ -2722,7 +2747,7 @@ def adopt_personal(database, *, subject, expected_version, market, policy, resul
     if not isinstance(steps, dict) or steps:
         raise ValueError('a condition reopens its economic decision; submit the new choice after reassessment')
     judgement['plan_steps'] = {}
-    if millis(judgement['valid_until']) > millis(public['payload']['result']['valid_until']):
+    if checked['result.valid_until'] > millis(public['payload']['result']['valid_until']):
         raise ValueError('the personal decision cannot outlive its frozen market judgement')
     if choice == 'UNRESOLVED':
         judgement['gap'] = _text(result.get('gap'), 'missing evidence that could change the choice')

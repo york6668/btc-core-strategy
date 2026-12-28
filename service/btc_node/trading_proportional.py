@@ -1341,6 +1341,10 @@ def decision_factors(row, result, cash, cases, access):
         if not tests or not any(c.get('depth_covers_size') and not any(
                 gap['kind'] != 'IDEAL' for gap in c.get('price_gaps', {}).values()) for c in tests):
             reasons['NET_PRICE'] = 'DEPTH_OR_QUOTE'
+        gaps = [{asset: row['gap'] for asset, row in c.get('value_comparison', {}).items()
+                 if row.get('gap')} for c in tests]
+        if gaps and all(gaps):
+            reasons['UNIT_COST'] = sorted({asset for group in gaps for asset in group})
         if tests and all(c['capacity'].get('combined_change_usd') is None for c in tests):
             reasons['EXPOSURE'] = 'INCOMPLETE'
         if tests and all(c.get('execution_gaps') for c in tests):

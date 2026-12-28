@@ -413,7 +413,10 @@ def public_context(db, run):
         originals['run_originals'] = {'sources': supplements, 'unreadable_source_digests': sorted(missing)}
     from . import trading_valuation, economic_inputs
     drivers = trading_valuation.requests(snapshot)
-    for name, observed in economic_inputs.observations(db, run, snapshot, current).items():
+    observations, tests = economic_inputs.observations(db, run, snapshot, current)
+    for name, observed in observations.items():
+        if name in tests:
+            drivers[name]['operating_test'] = tests[name]
         drivers[name]['observed'] = observed
         drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
     from .trading_work import live_premises
@@ -648,7 +651,9 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
             check_unresearched_gaps(previous['payload']['result'].get('valuations', {}),
                                     proposed.get('valuations', {}), research, snapshot.get('holding_inputs', {}))
     reviewed = []
-    if condition_reviews is not None:
+    # An empty collection supplies no reviews and settles nothing. Due
+    # conditions follow the same path as when the optional field is omitted.
+    if condition_reviews is not None and condition_reviews != []:
         if not independent:
             raise Conflict('submit condition_reviews only during the independent assessment, before freezing')
         if result is None and (not current or market != reference(current)
@@ -1271,6 +1276,7 @@ def personal_context(db, run, release):
             and not exposed and not any(r['disposition'] == 'PENDING' for r in reviews)):
         receipt = None
     return {'market': reference(market), 'market_inputs': inputs,
+            'market_valid_until': market['payload']['result']['valid_until'],
             'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
             'thesis_sources': trading_theses.field_sources(db, market, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
@@ -2399,12 +2405,9 @@ def invoke(db, method, params):
         snapshot = material(db, run)
         context = public_context(db, run)
         if params:
-            view = trading_brief.read(db, run, snapshot, context, params)
-            if params.get('view') == 'work':
-                # This is the public subset only. The actual public market
-                # must be bound before its writing evidence can be read.
-                view['writing'] = feedback(db, run, release, 'feedback', {'public_writing_inputs': True})
-            return view
+            # Exact field reads and the full worksheet use the same public subset.
+            return trading_brief.read(db, run, snapshot, context, params, public_writing=lambda:
+                                      feedback(db, run, release, 'feedback', {'public_writing_inputs': True}))
         return context
     if action == 'thesis_recap':
         snapshot = material(db, run)
@@ -2587,7 +2590,10 @@ def invoke(db, method, params):
             return trading_brief.read(db, run, material(db, run), context, params, personal=True)
         return context
     if action == 'personal_ready':
-        return account_readiness(db, run, release)
+        ready = account_readiness(db, run, release)
+        if params.get('baskets') and ready['account_snapshot']:
+            ready['basket_books'] = _current_basket_books(db, run, ready['market'], params['baskets'])
+        return ready
     if action == 'import_accounts':
         ready = account_readiness(db, run, release)
         return trading_accounts.import_snapshot(db, run, material(db, run), checks=ready['evidence_checks'])
@@ -2604,6 +2610,9 @@ def invoke(db, method, params):
     if action == 'portfolio_decision':
         return portfolio_decision(db, run, release, **params)
     if action == 'market':
+        # A resumed service may not be the process that opened this run.
+        from .execution import load_methods
+        load_methods(release)
         if 'work' in params:
             from . import trading_work
             params = trading_work.market(db, run, params)
@@ -3700,6 +3709,49 @@ def _registered_sources(db, digests, until, missing, *, after=-1, market_receipt
             yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
 
 
+def _current_basket_books(db, run, market, baskets):
+    """Only the latest complete set for an identical run and market. Do not renew its clock."""
+    wanted = set(baskets)
+    if len(wanted) > 64 or len(wanted) != len(baskets):
+        raise ValueError('select at most 64 distinct direct spot baskets')
+    at = millis(run['known_at'])
+    now = max(at, millis())
+    rows = db.rows("SELECT request_digest,result_digest FROM operations WHERE status='COMMITTED' "
+                   "AND operation_id LIKE %s AND finished_ms BETWEEN %s AND %s ORDER BY finished_ms DESC,operation_id",
+                   ('hourly:' + run['ref'] + ':book_quote:%', now - 900000, at))
+    latest = {}
+    for row in rows:
+        if not wanted:
+            break
+        request = _read_source(db, row['request_digest'], set()) or {}
+        params = request.get('params') or {}
+        name = params.get('basket')
+        if (name not in wanted or request.get('method') != 'trading.book_quote'
+                or params != {'run_ref': run['ref'], 'basket': name}):
+            continue
+        # A newer failed/partial comparison supersedes the earlier set.
+        wanted.remove(name)
+        response = _read_source(db, row['result_digest'], set()) or {}
+        books = response.get('books')
+        if (not books or response.get('basket') != name or response.get('gaps')
+                or response.get('topup_comparison') != {'basket': name, 'books': books}):
+            continue
+        expiry = []
+        for ref in books.values():
+            digest = ref.get('digest')
+            meta = db.metadata('trading.public.' + digest) if digest else None
+            if (not meta or meta.get('digest') != digest or ref.get('type') != 'BLOB'
+                    or meta.get('execution_basis') != {'market': market, 'run': run['ref']}
+                    or not meta.get('direct_book_receipt') or not meta.get('known_at') or millis(meta['known_at']) > at
+                    or not meta.get('valid_until') or millis(meta['valid_until']) <= now
+                    or not db.blobs.path(digest).is_file()):
+                break
+            expiry.append(meta['valid_until'])
+        else:
+            latest[name] = {**response, 'valid_until': min(expiry, key=millis)}
+    return latest
+
+
 def _live_books(db, run, snapshot):
     """Locate the same run's already collected public offers. No private executable quotes."""
     now = millis()
@@ -3732,7 +3784,7 @@ def _live_books(db, run, snapshot):
     return list(latest.values())
 
 
-def _run_originals(db, run_ref, until, missing):
+def _run_originals(db, run_ref, until, missing, *, admitted=None):
     """Locate existing native receipts by exact operation and run. Retrieval is distinct from adoption."""
     key = fingerprint(run_ref.encode())
     receipts = db.rows("SELECT operation_id,request_digest,result_digest,finished_ms FROM operations "
@@ -3744,7 +3796,8 @@ def _run_originals(db, run_ref, until, missing):
     for row in receipts:
         ref = _read_source(db, row['result_digest'], missing)
         if isinstance(ref, dict) and ref.get('type') == 'BLOB' and isinstance(ref.get('digest'), str):
-            by_digest[ref['digest']] = row
+            if admitted is None or ref['digest'] in admitted:
+                by_digest[ref['digest']] = row
     result = []
     for url, ref, doc in _registered_sources(db, by_digest, until, missing):
         row = by_digest[ref['digest']]

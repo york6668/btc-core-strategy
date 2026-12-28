@@ -9,6 +9,63 @@ from . import binance_prices, trading_decisions as dec
 from .codec import Conflict, millis, stamp, utc
 
 
+PERPETUAL_MARK = 'quote/BTCUSDT-PERP'
+
+
+def research_mark(db, run, evidence):
+    """Last closed BTCUSDT perpetual interval actually admitted by this public decision."""
+    from . import trading
+    from btc_windows import _plan, _same_product
+    from market_observation import normalize
+    snapshot = trading.material(db, run)
+    cutoff = millis(snapshot['public_cutoff'])
+    known = millis(run['known_at'])
+    admitted = {r['digest'].removeprefix('sha256:') for r in evidence if r.get('type') == 'BLOB'}
+    observed = []
+
+    def include(row, step, digest, end, received):
+        if (not cutoff <= end <= millis(received) <= known or millis(row['end']) != end
+                or millis(row['time']) != end - step * 1000):
+            return
+        close = dec._decimal(row['close'], 'closed contract price')
+        if close > 0:
+            observed.append((end, step, close, digest, received))
+
+    if snapshot['market'] in admitted:
+        market = db.value(snapshot['market'])
+        dataset = market['datasets'].get('binance_futures_1h', {})
+        if (dataset.get('instrument'), dataset.get('market'), dataset.get('quote_unit'),
+                dataset.get('interval_seconds')) == ('BTCUSDT', 'PERPETUAL', 'USDT', 3600):
+            for row in dataset.get('rows', [])[-1:]:
+                include(row, 3600, snapshot['market'], cutoff, snapshot['public_known_at'])
+    for receipt in trading._run_originals(db, run['ref'], known, set(), admitted=admitted):
+        end = millis(receipt['observed_at'])
+        if end < cutoff or end % 300000:
+            continue
+        stop = end // 1000
+        spec, endpoint, _ = _plan('PERP', stop - 300, stop, 300)
+        if not _same_product(receipt, 'PERP', 300, endpoint, stop - 300, stop):
+            continue
+        digest = receipt['digest']
+        try:
+            bars = normalize(spec, json.loads(db.value(digest)['content']), stop)
+            for row in bars['rows']:
+                include(row, 300, digest, end, receipt['known_at'])
+        except (ValueError, TypeError, KeyError, ArithmeticError, OverflowError):
+            continue
+    if not observed:
+        return {'gap': 'NO_CLOSED_PERPETUAL_PRICE'}
+    end, step, price, digest, received = max(observed)
+    if any(at == end and value != price for at, _, value, _, _ in observed):
+        return {'gap': 'CONFLICTING_PERPETUAL_CLOSE'}
+    close = dec._amount_text(price)
+    time = stamp(datetime.fromtimestamp(end / 1000, timezone.utc))
+    return {'instrument': 'BTCUSDT-PERP', 'observed_at': time, 'known_at': received,
+            'interval_seconds': step, 'close': close, 'currency': 'USDT',
+            'evidence': [{'type': 'BLOB', 'digest': digest}],
+            'assessment': f'BTCUSDT 永续 {time} 闭合收盘价 {close} USDT'}
+
+
 def book(content, receipt):
     data = json.loads(content)
     if (receipt.get('url') != binance_prices.BTC_PERPETUAL_BOOK or receipt.get('instrument') != 'BTCUSDT-PERP'

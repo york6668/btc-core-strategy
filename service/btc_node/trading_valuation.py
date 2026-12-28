@@ -88,27 +88,38 @@ def ranges(estimate, drivers):
     return {**estimate, 'ranges': intervals}
 
 
+def _compare(low, high, target, rate):
+    if high < target:
+        return 'BELOW_THRESHOLD'
+    if low < target:
+        return 'STRADDLES_THRESHOLD'
+    return 'ABOVE_THRESHOLD' if rate else 'COVERS_COST_ONLY'
+
+
 def compare_offer(terms, case):
-    # An investor's actual all-in cost can differ from the public reference.
-    # Do not reject a cheaper live offer on the strength of a stale higher mark.
+    """The fee-free public reference can never stand in for the live leg's net cost."""
+    from .trading_recovery import terminal_cost
     outcome = {}
     for item in terms.values():
         drivers = item.get('value_drivers') or {}
         if not drivers.get('entry') or 'return_pct' not in drivers:
             continue
-        asset = (item.get('holding_estimate') or {}).get('asset') or next(iter(item.get('assets', [])), None)
-        unit = case.get('leg_values', {}).get(asset, {}).get('entry')
-        if not unit:
+        estimate = item.get('holding_estimate') or {}
+        asset = estimate.get('asset') or next(iter(item.get('assets', [])), None)
+        if asset not in case.get('leg_values', {}) and asset not in case.get('fills', {}):
             continue
-        target = Decimal(unit) * (1 + Decimal(drivers['return_pct']) / 100)
-        if not drivers.get('cases'):
-            outcome[asset] = {'minimum_terminal_value': dec._amount_text(target), 'comparison': 'UNRESOLVED'}
+        rate = Decimal(drivers['return_pct'])
+        levels = terminal_cost(case, asset, rate)
+        outcome[asset] = {**levels, 'comparison': 'UNRESOLVED'}
+        if not drivers.get('cases') or levels.get('gap'):
             continue
+        if estimate.get('currency') != levels['currency']:
+            outcome[asset]['gap'] = 'TERMINAL_CURRENCY_MISMATCH'
+            continue
+        target = Decimal(levels['minimum_terminal_value'] or levels['break_even_after_fees'])
         ceiling = max(Decimal(c['high']['supported_value']) for c in drivers['cases'].values())
         floor = min(Decimal(c['low']['supported_value']) for c in drivers['cases'].values())
-        outcome[asset] = {'minimum_terminal_value': dec._amount_text(target),
-                         'comparison': 'BELOW_THRESHOLD' if ceiling < target else
-                         'STRADDLES_THRESHOLD' if floor < target else 'ABOVE_THRESHOLD'}
+        outcome[asset]['comparison'] = _compare(floor, ceiling, target, rate)
     return outcome
 
 
@@ -185,6 +196,10 @@ def assess(db, asset, raw, sources, valuation, at):
     for term in gaps.values():
         dec._text(term, 'what observation could close the economic gap')
     output = {'facts': facts, 'gaps': gaps, 'test': dec._text(raw.get('test'), 'independent countercase or threshold test')}
+    if test := raw.get('operating_test'):
+        if test['source'] not in sources or millis(test['known_at']) > millis(at):
+            raise Conflict('the operating comparison needs its exact available original')
+        output['operating_test'] = test
     if raw.get('limitations'):
         output['limitations'] = {k: dec._text(v, 'limitation of the available measurement')
                                  for k, v in raw['limitations'].items() if k in facts}
@@ -206,7 +221,8 @@ def assess(db, asset, raw, sources, valuation, at):
     target = mark * (1 + rate / 100)
     output.update(entry=price, return_pct=dec._amount_text(rate),
                   return_basis=dec._text(raw.get('return_basis'), 'economic compensation for risk and waiting'),
-                  minimum_terminal_value=dec._amount_text(target))
+                  fee_exclusive_break_even=dec._amount_text(mark),
+                  minimum_terminal_value=dec._amount_text(target) if rate else None)
     if target <= 0:
         raise ValueError('the minimum terminal value must be positive')
     if asset == 'BNB' and facts.get('circulating', {}).get('unit') == 'BNB':
@@ -259,6 +275,5 @@ def assess(db, asset, raw, sources, valuation, at):
         output['cases'][case] = {'basis': basis, **endpoints}
     high = max(Decimal(v['high']['supported_value']) for v in output['cases'].values())
     low = min(Decimal(v['low']['supported_value']) for v in output['cases'].values())
-    output['comparison'] = ('BELOW_THRESHOLD' if high < target else 'STRADDLES_THRESHOLD' if low < target
-                            else 'ABOVE_THRESHOLD')
+    output['comparison'] = _compare(low, high, target, rate)
     return output

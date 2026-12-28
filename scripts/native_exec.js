@@ -611,6 +611,9 @@
           market_binding:w.market_binding,live_books:w.live_books,replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           pricing_checks:Object.keys(pick(review,pricing)),valuation_keys:Object.keys(previous.valuations),
+          other_assessments:w.other_assessments,
+          paths:{edited:'work.previous.valuations',original:'current_market.payload.result.valuations',
+                 prior_assessments:'current_market.payload.result.assessments',writing:'writing',index:'source_index'},
           writing:pick(writing,['copy_ready','public_risk_updates','legacy_review_required','market_review','condition_reviews']),
           research_count:view.research?.length,parts:['prices','base'],followup_fields:Object.keys(w)};
       }
@@ -622,12 +625,14 @@
       if (part === 'scenarios') return {...binding,market:w.market,thesis_sources:w.thesis_sources,
         market_inputs:Object.fromEntries(Object.entries(w.market_inputs || {}).filter(([k]) => !k.startsWith('valuation/')))};
       if (part === 'funds') return {...binding,planning_funds:funds,prior_topup:w.prior_topup};
-      if (part === 'positions') return {...binding,hedge,spot:pick(spot,['basis','assets','native_spot','holdings']),
+      if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
+        market_keys:w.market_keys,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
+        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','holdings']),
         protection_due:view.protection_due};
       if (part !== 'main') throw Error('personal parts: main, positions, funds, prices, scenarios');
       const inputs = Object.entries(w.market_inputs || {});
       return {...common,policy_status:view.policy_status,
-        ...pick(w,['market','evidence','expected_version','members','policies','review',
+        ...pick(w,['market','market_valid_until','market_keys','previous_available','evidence','expected_version','members','policies','review',
                    'spot_comparisons','scenario_review','previous_choice','cloud_reviews']),
         market_inputs:Object.fromEntries(inputs.filter(([k]) => !k.startsWith('valuation/') &&
           !['primary','alternatives','crosscheck'].includes(k) && !k.startsWith('thesis/'))),
@@ -643,6 +648,25 @@
         prior_topup:omit(w.prior_topup || {},['groups','cash']),
         hedge:{...omit(hedge,['account','market']),account:hedge.account && omit(hedge.account,['futures_refresh','native_spot','assets'])},
         spot:pick(spot,['basis','assets','native_spot']),parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
+    }
+    function closed(view, periods) {
+      // Unscheduled comparisons end at an already closed interval. Never
+      // turn the earlier report's follow-up timestamps into a new wait.
+      const now = view?.changes?.checked_ms;
+      const cutoff = Date.parse(view?.market_cutoff);
+      if (!Number.isSafeInteger(now) || !Number.isSafeInteger(cutoff) || cutoff > now ||
+          cutoff % 3600000 || view.changes.expired || view.changes.refresh_required ||
+          !Array.isArray(periods) || !periods.length)
+        throw Error('use the current public work view and selected closed periods');
+      return periods.map(({step_seconds, count, venues}) => {
+        if (![300,3600].includes(step_seconds) || !Number.isInteger(count) || count < 1 || count > 240 ||
+            !Array.isArray(venues) || !venues.length || new Set(venues).size !== venues.length)
+          throw Error('select one to 240 closed five-minute or hourly bars and distinct venues');
+        const step = step_seconds * 1000;
+        const end = step_seconds === 3600 ? cutoff : now - now % step;
+        return {start:new Date(end - count * step).toISOString(), end:new Date(end).toISOString(),
+          step_seconds, venues:[...venues]};
+      });
     }
     async function observe(windows=[]) {
       if (!Array.isArray(windows)) throw Error('use an array of dated BTC windows');
@@ -732,17 +756,23 @@
       return put('portfolio_decision',label,{...body,spot_discipline:spot,decisions:entries, reuse,
                  member_reviews:reviews, market:w.market, expected_version:w.expected_version});
     }
-    async function books(label,baskets=[],protect=false) {
+    async function books(label,baskets=[],protect=false,refresh=false) {
       // Each receipt is an independent write. Never prefetch a protection
       // quote in the market phase or let one failed basket silence others.
       if (!Array.isArray(baskets) || new Set(baskets).size !== baskets.length ||
           !baskets.every(k => typeof k === 'string' && /^[a-zA-Z0-9_-]+$/.test(k)))
         throw Error('use distinct current spot_comparisons keys');
-      const ready = await get('personal_ready');
+      if (typeof refresh !== 'boolean') throw Error('use refresh=true for a new basket receipt');
+      const ready = await get('personal_ready',baskets.length && !refresh ? {baskets} : {});
       if (!ready.account_snapshot) throw Error('read bound personal work before pricing execution');
       const rows = {}, gaps = {};
       for (const basket of [...baskets,...(protect ? [null] : [])]) {
         const key = basket ?? 'BTCUSDT-PERP';
+        const prior = basket && !refresh && ready.basket_books?.[basket];
+        if (prior && Date.parse(prior.valid_until) > Date.now()) {
+          rows[key] = prior;
+          continue;
+        }
         try {
           rows[key] = await put('book_quote',label+'-'+key,basket ? {basket} : {symbol:key});
         } catch (err) {
@@ -752,8 +782,8 @@
       }
       return {rows,gaps};
     }
-    async function compare(label,baskets,protect=false) {
-      const {rows,gaps} = await books(label,baskets,protect);
+    async function compare(label,baskets,protect=false,refresh=false) {
+      const {rows,gaps} = await books(label,baskets,protect,refresh);
       const result = {gaps,groups:{}};
       if (rows['BTCUSDT-PERP']) {
         const {contract,source} = rows['BTCUSDT-PERP'];
@@ -764,6 +794,7 @@
         const {topup_comparison:q,gaps:missing} = rows[basket];
         if (!q) {
           gaps[basket] = missing;
+          if (rows[basket].books) result.groups[basket] = {partial_books:rows[basket].books};
           continue;
         }
         try {
@@ -777,7 +808,8 @@
             'execution_gaps','cash_order','net_after_exit','valuation_gaps','range_assessment','risk_value_gaps',
             'adverse_change_usd','supported_edge_pct','capacity','value_comparison','charges'].filter(
               k => Object.hasOwn(c,k)).map(k => [k,c[k]])));
-          result.groups[basket] = {request:q,sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
+          result.groups[basket] = {request:q,reused_until:rows[basket].valid_until ?? null,
+            sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
             trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,cases};
         } catch (err) {
           if (err.state !== 'REJECTED') throw err;
@@ -787,8 +819,31 @@
       }
       return result;
     }
+    async function monthly(work,quotes,sizes) {
+      // No defaults for the analyst's proposed tranches. The service adds
+      // zero and the full budget and rechecks each matching book and fee.
+      const results = {};
+      for (const [subject,amounts] of Object.entries(sizes)) {
+        const policy = work.policies?.[subject];
+        if (policy?.kind !== 'MONTHLY' || !Array.isArray(amounts) || !amounts.every(n => typeof n === 'string'))
+          throw Error('use current monthly subjects with amount strings');
+        const group = quotes.groups?.[subject] || {};
+        const pairs = work.spot_comparisons?.[subject]?.pairs || {};
+        const refs = group.request?.books || group.partial_books || {};
+        const evidence = Object.keys(policy.inputs.weights).filter(a =>
+          refs[a] && pairs[a] === a + policy.currency).map(a => refs[a]);
+        try {
+          const view = await get('personal',{monthly_comparison:{subject,amounts,evidence}});
+          results[subject] = {evidence,...view};
+        } catch (err) {
+          if (err.state !== 'REJECTED') throw err;
+          results[subject] = {gap:err.message};
+        }
+      }
+      return results;
+    }
     return {
-      open, get, put, fields, guide, spec, concise, observe, market, hedge, portfolio, books, compare, copy,
+      open, get, put, fields, guide, spec, concise, closed, observe, market, hedge, portfolio, books, compare, monthly, copy,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,

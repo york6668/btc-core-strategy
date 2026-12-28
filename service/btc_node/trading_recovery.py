@@ -1,5 +1,5 @@
 """Evidence-backed entry choices and successive recommendations for a whole basket."""
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING, localcontext
 
 from . import trading_decisions as decisions, trading_entry
 from .codec import Conflict, encode, fingerprint, millis
@@ -627,19 +627,68 @@ def price_gaps(candidate):
     return result
 
 
+def _entry_debit(charges, asset, fill):
+    """Paid quote amount and units actually received. Never charge both ways."""
+    deduction = (charges.get('received_fees') or {}).get(asset)
+    if deduction is not None:
+        return Decimal(fill['notional']), Decimal(deduction['net_quantity'])
+    return Decimal(fill['notional']) + Decimal(charges['fees_by_asset'][asset]), Decimal(fill['quantity'])
+
+
+def _fee_in_quote(term, gross):
+    fee = max(Decimal(term['minimum']), gross * Decimal(term['rate_pct']) / 100)
+    return fee.quantize(Decimal('0.01'), rounding=ROUND_CEILING) if term['currency'] == 'USD' else fee
+
+
+def terminal_cost(case, asset, return_pct):
+    """Invert the same net sale as net_cases for the selected fill, in the valuation unit."""
+    leg = case.get('leg_values', {}).get(asset, {})
+    fill = case.get('fills', {}).get(asset) or {}
+    charges = case.get('charges') or {}
+    term = case.get('exit_terms', {}).get(asset)
+    if (not fill.get('covered') or not leg.get('entry') or not charges.get('trade_debit')
+            or not term or case.get('exit_assumption') != 'SAME_VERIFIED_RATE_AND_FX'):
+        return {'gap': 'FILL_OR_COST_UNVERIFIED'}
+    conversion = charges.get('conversion') or {}
+    if conversion and conversion.get('cost_pct') != '0':
+        # The whole order pays this conversion. A fee cannot be assigned
+        # independently to each asset without an evidenced allocation.
+        return {'gap': 'CONVERSION_COST_ALLOCATION'}
+    if (term['currency'] != fill['currency']
+            or term['quote_units_per_settlement'] != charges['quote_units_per_settlement'][asset]):
+        return {'gap': 'SETTLEMENT_MISMATCH'}
+    paid, net = _entry_debit(charges, asset, fill)
+    rate = Decimal(term['rate_pct']) / 100
+    if (not 0 <= rate < 1 or min(paid, net, Decimal(fill['vwap']), Decimal(leg['entry'])) <= 0
+            or (leg.get('net_quantity') is not None and net != Decimal(leg['net_quantity']))):
+        return {'gap': 'INCONSISTENT_NET_QUANTITY_OR_RATE'}
+
+    def price(pct):
+        # To retain T after exit, gross is T+fee with fee >= (T+fee)*rate.
+        # Charge any minimum and cent rounding under the original venue terms.
+        with localcontext() as ctx:
+            ctx.rounding = ROUND_CEILING
+            target = paid * (1 + pct / 100)
+            fee = _fee_in_quote(term, target / (1 - rate))
+            value = (target + fee) / net
+            if fill['currency'] != leg['currency']:
+                value *= Decimal(leg['entry']) / Decimal(fill['vwap'])
+            return decisions._amount_text(value)
+
+    return {'currency': leg['currency'], 'exit_assumption': case['exit_assumption'],
+            'break_even_after_fees': price(Decimal(0)),
+            'minimum_terminal_value': price(return_pct) if return_pct else None}
+
+
 def exit_cost(terms, proceeds):
     """Gross proceeds and returned fee are in the same original settlement currency."""
-    from decimal import ROUND_CEILING
     total = Decimal(0)
     for asset, gross in proceeds.items():
         if gross <= 0:
             continue
         term = terms[asset]
         fx = Decimal(term['quote_units_per_settlement'])
-        fee = max(Decimal(term['minimum']), gross * fx * Decimal(term['rate_pct']) / 100)
-        if term['currency'] == 'USD':
-            fee = fee.quantize(Decimal('0.01'), rounding=ROUND_CEILING)
-        total += fee / fx
+        total += _fee_in_quote(term, gross * fx) / fx
     return total
 
 
@@ -731,11 +780,8 @@ def cost_after_purchase(case, positions, funds, currency):
     for asset, fill in case.get('fills', {}).items():
         if not fill.get('covered'):
             continue
-        net = Decimal((charges.get('received_fees', {}).get(asset) or {}).get('net_quantity', fill['quantity']))
+        paid, net = _entry_debit(charges, asset, fill)
         rate = Decimal(charges['quote_units_per_settlement'][asset])
-        paid = Decimal(fill['notional'])
-        if not charges.get('received_fees'):
-            paid += Decimal(charges['fees_by_asset'][asset])
         cost = paid / rate * Decimal(fx)
         if not net:
             continue

@@ -226,7 +226,6 @@ def dispatch(settings, request):
         operation_id = request.get('operation_id')
         if not isinstance(operation_id, str) or not 0 < len(operation_id) <= 191:
             raise ValueError('stable operation_id required for retryable writes')
-        request_digest = fingerprint(encode({'method': method, 'params': params}))
         with database.writer(), database.transaction():
             return _write_operation(database, request)
     finally:
@@ -236,7 +235,10 @@ def dispatch(settings, request):
 def _write_operation(database, request):
     """One writer/transaction owner calls this for the original stable ID."""
     method, params, operation_id = request['method'], request.get('params', {}), request['operation_id']
-    request_digest = fingerprint(encode({'method': method, 'params': params}))
+    # Preserve the bytes seen at admission, even if the command normalizes
+    # a nested field. An explicit validation rejection needs no disk copy.
+    original = encode({'method': method, 'params': params})
+    request_digest = fingerprint(original)
     if (database.metadata('writer') or {}).get('owner') != 'DOCKER':
         raise Conflict('comparison mode is read only; the Docker writer has not been activated')
     if database.one("SELECT operation_id FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
@@ -256,8 +258,8 @@ def _write_operation(database, request):
         if method == 'trading.begin_delivery':
             return {**{k: v for k, v in result.items() if k != 'request_body'}, 'ready_to_send': False}
         return result
-    database.put_blob(encode({'method': method, 'params': params}))
     result = invoke(database, method, params)
+    database.put_blob(original)
     result_digest = database.put_blob(encode(result))
     if method.startswith('trading.'):
         from . import acceptance
