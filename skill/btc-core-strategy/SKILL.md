@@ -7,7 +7,7 @@ description: 为配置指定的交易系统项目维护独立市场研判、资�
 
 按[交易系统闭环](references/closed-loop.md)承接本轮职责，通过已部署的[项目主任务入口](../../tasks/hourly.md)取得当前材料、提交结果和恢复未决工作。主任务负责研判、实质核验、采纳和反馈；按需要由原生研究作者独立解决具体证据或判断问题。服务持有正式结果和后续状态，项目资料持有已确认个人事实，部署负责原生执行、用量与目的地。
 
-固定运行先取原生状态中的 native_entry，并用 enter --briefing 在同一回执里读全固定方法。沿任务正文的 h.open、h.market、h.compare、h.hedge、h.portfolio 执行。正常轮不再临时翻查源码、拼装文件或试猜字段。先用 `trading.open {view:"work"}` 读取正式公开首层，按 [同轮取证和等待](../../tasks/hourly.md#同轮取证和等待) 和 [原件核对](../../tasks/hourly.md#原件核对) 批量取得对应原值。按[当前方法](references/effective-decisions.md)判定各项是否重算、失效或需新证据。版本和方法变化时对在用状态逐项重判。
+固定运行先取原生状态中的 native_entry，并用 enter --briefing 在同一回执里读全固定方法。沿任务正文的 h.open、h.observe、h.market、h.compare、h.hedge、h.portfolio 执行。窗口切换时公开判断未冻结则同轮刷新，冻结后重核个人时效，旧键失效不终止本轮。正常轮不再临时翻查源码、拼装文件或试猜字段。先用 `trading.open {view:"work"}` 读取正式公开首层，按 [同轮取证和等待](../../tasks/hourly.md#同轮取证和等待) 和 [原件核对](../../tasks/hourly.md#原件核对) 批量取得对应原值。按[当前方法](references/effective-decisions.md)判定各项是否重算、失效或需新证据。版本和方法变化时对在用状态逐项重判。
 
 公开来源、云端研究、助手活动、账户及投递回执均由原生原件和正式数据入口独立完成。缺项只限制实际依赖的判断，全轮不搜索、不开浏览器、不抓 HTML。明确拒绝不改道，未明效果核原操作。
 

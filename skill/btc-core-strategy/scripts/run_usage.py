@@ -340,7 +340,7 @@ def native_threads(db):
     return threads, parents
 
 
-def automation_roots(db, automation_id, before=None):
+def automation_roots(db, automation_id, before=None, *, registrations=None):
     """Use the original native registration, including failed and active runs.
 
     This is a read-only usage adapter, not a scheduler. Names, project IDs and
@@ -361,6 +361,13 @@ def automation_roots(db, automation_id, before=None):
             if not isinstance(identity, str) or not identity.strip():
                 raise UsageSourceUnavailable('registered automation run has no native root identity')
             roots.add(identity)
+            if registrations is not None:
+                # A repeated chat with distinct trigger times cannot be
+                # attributed by thread alone. Preserve the ambiguity.
+                if identity in registrations and registrations[identity] != created:
+                    registrations[identity] = None
+                else:
+                    registrations[identity] = created
         return roots
     except (OSError, sqlite3.Error, TypeError, ValueError, AttributeError) as exc:
         if isinstance(exc, UsageSourceUnavailable):
@@ -368,13 +375,15 @@ def automation_roots(db, automation_id, before=None):
         raise UsageSourceUnavailable('native automation usage registration unavailable: ' + type(exc).__name__) from exc
 
 
-def selected_roots(threads, parents, root_threads, automation_db=None, automation_id=None, before=None):
+def selected_roots(threads, parents, root_threads, automation_db=None, automation_id=None, before=None,
+                   *, registrations=None):
     if root_threads is not None and not isinstance(root_threads, (list, tuple, set)):
         raise UsageSourceUnavailable('native roots must be a collection of explicit identities')
     roots = set(root_threads or [])
     if any(not isinstance(identity, str) or not identity.strip() for identity in roots):
         raise UsageSourceUnavailable('configured native root identity is empty')
-    registered = automation_roots(automation_db, automation_id, before) if automation_db is not None else set()
+    registered = (automation_roots(automation_db, automation_id, before, registrations=registrations)
+                  if automation_db is not None else set())
     if any(identity in parents for identity in registered):
         raise UsageSourceUnavailable('registered automation root has a native parent; scope requires review')
     roots |= registered
@@ -389,8 +398,9 @@ def current_native_scope(config, current_thread):
         raise UsageSourceUnavailable('current native thread identity is empty; usage coverage unknown')
     db = usage_database(configured=config.get('codex_state_db'))
     threads, parents = native_threads(db)
+    registrations = {}
     roots, registered = selected_roots(threads, parents, config.get('usage_root_threads'),
-        config.get('codex_automations_db'), config.get('automation_id'))
+        config.get('codex_automations_db'), config.get('automation_id'), registrations=registrations)
     identity, seen = current_thread, set()
     if identity not in threads:
         raise UsageSourceUnavailable('current native thread metadata missing; usage coverage unknown')
@@ -403,7 +413,9 @@ def current_native_scope(config, current_thread):
         raise UsageSourceUnavailable('current native thread is outside the registered usage scope')
     if config.get('codex_automations_db') is not None and identity not in registered:
         raise UsageSourceUnavailable('current native root is not registered to this automation; historical roots are audit-only')
+    trigger = registrations.get(identity)
     return {'thread_id': current_thread, 'root_thread_id': identity,
+            'registered_ms': round(timestamp(trigger) * 1000) if trigger is not None else None,
             'root_thread_ids': sorted(roots), 'automation_root_thread_ids': sorted(registered),
             'source_db': str(db), 'automation_id': config.get('automation_id')}
 

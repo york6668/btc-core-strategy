@@ -303,8 +303,10 @@ TRADING_FIELDS = {
                     'basket': {**TEXT, 'description': 'Instead of symbol, supply one active spot_comparisons key alone. '
                                'Check gaps before passing topup_comparison to trading.personal.'},
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, []),
-    'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
-    'public': ({**BRIEF, 'condition': {**CONDITION_LOOKUP, 'description': 'Read the sources array by digest via trading.source. '
+    'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT,
+              'refresh_of': {**OBJECT, 'description': 'Host-only. Exact previous public receipt before adoption.'}}, ['market']),
+    'public': ({**BRIEF, 'btc_window': {**OBJECT, 'description': 'Closed public BTC source intervals via the native host.'},
+                'condition': {**CONDITION_LOOKUP, 'description': 'Read the sources array by digest via trading.source. '
                     'prior_review, origin and target matches have separate provenance. Use native sources only. '
                     'A filtering error is not a source failure.'}, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'source_history': obj({'version': {**BUSINESS_VERSION, 'description':

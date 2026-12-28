@@ -19,21 +19,29 @@ if (entry.entry_action === 'RETURN_FINISHED_RUN') {
 }
 ```
 
-每个后续单元第一行取 `const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))`。只加载同版入口返回的执行器。工作区、解释器、节点、原生身份、操作号和请求由它绑定。调用返回核过退出状态的业务结果，直接取字段，无需再解 `.result`。读用 `await h.get(短方法名,参数)`。写用 `await h.put(短方法名,本轮稳定英文标签,参数)`。同一意图只交一次，查 `h.state(短方法名,标签)`。明确业务拒绝先修输入，改动对应新标签。未知、已接收或运行中都先查原操作，不能用换名重交来消除未知。
+正常工具单元首行设 `// @exec: {"yield_time_ms": 90000, "max_output_tokens": 48000}`。按实际负载提高等待与输出预算，避免主动一秒让出、截断或重复取数。每个后续单元取 `const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))`。只加载同版入口返回的执行器。工作区、解释器、节点、原生身份、操作号和请求由它绑定。调用返回核过退出状态的业务结果，直接取字段，无需再解 `.result`。读用 `await h.get(短方法名,参数)`。写用 `await h.put(短方法名,本轮稳定英文标签,参数)`。同一意图只交一次，查 `h.state(短方法名,标签)`。明确业务拒绝先修输入，改动对应新标签。未知、已接收或运行中都先查原操作，不能用换名重交来消除未知。
 
 ## 同轮取证和等待
 
 1. 独立公开阶段不查个人资料、账户、个人通知、个人历史稿和旧运行目录。小时任务和补充研究走本机正式接口和结构化原件，不用网页、搜索、截图或 HTML 抓取。真实拒绝按其范围停止，未影响的工作继续。
-2. 先用 `const v=await h.open()`，同单元读 `const w=await h.get('feedback',{public_writing_inputs:true})`。`text(h.concise(v))` 核本轮变化、行情、实际证据、适用旧判断和反证。核 `w.copy_ready,w.previous_public,w.shared_public_sentences` 及待处置风险。`open` 已含 `public` 首读。只在需要时读 `v.work.holding_inputs,fund_histories,previous,cycle,review` 的具体项。读取时用足够的输出预算，按实际影响挑选原值。
+2. 只用一次 `const v=await h.open(); const w=v.writing`，入口先登记本轮，再一次返回公开取证、公共底稿与风险变化。依赖登记的调用不可先发或并行。`text(h.concise(v))` 核本轮变化、行情、实际证据、适用旧判断和反证。核 `w.copy_ready,w.previous_public,w.shared_public_sentences` 及待处置风险。`open` 已含 `public` 首读。只在需要时读 `v.work.holding_inputs,fund_histories,previous,cycle,review` 的具体项。读取时用足够的输出预算，按实际影响挑选原值。
 3. 同阶段补查用 `await h.fields('public',key,[['windows','4h'],'review'])`。`key` 是本阶段 `changes.key`。结果每项给 path、present 和存在时的 value。至多 64 条路径，数组下标用整数。`await h.get('source',{digests})` 一批核 1 到 16 个原件，按每个摘要的 status 区分缺失与需单读。不要展开全部来源。缺失、截断及 detail_required 回原件。采入新证据或依赖变化后按当前阶段重取 `{view:'work'}`，不可复用旧键。
 4. 执行器每次只传一个标准输入请求。不另写本轮脚本、请求文件和回包副本，业务正文不进 argv、store 或日志。仅在本机获准的当前原生单元处理受限回包，按本次判断输出必要项。保留真实操作顺序，可在同一个单元完成数个有依赖的调用。执行中持续跟随原生会话，外层单元让出时用原 cell 等待足够时间。不要一秒轮询。独立只读命令才用 `io.reads`，最多 16 个且并发不超过 4 个。
 5. 方法变化、失效或缺决定时重判对应项。按 changed、removed、affected、source_refresh、expired_inputs 和 review_targets 分工。价格影响现价补偿、档位和保护，经营与政策影响单位价值、兑付和退出，余额影响预留，持仓与委托影响敞口、未结和保护。仅来源刷新仍核有效性和新反证。晚到材料按实际获知时间进入下一次适用判断，重大风险立即复核，不倒填。无变化仍核到期、必发、在途、合约保护和实收。已过观察窗口的原轮只核对原操作和未结反馈。
+
+跨时只重取受影响的证据。尚未冻结时，整点后在本轮用 `const {view:v}=await h.observe()`。系统按最近闭合小时刷新公共原件，保留已核事项，核对 `v.refreshed_from,v.market_cutoff,v.review_targets,v.work.review,v.changes` 后再判。正式冻结后不换市场，个人阶段用 `h.get('personal',{view:'work'})` 重核变化和到期报价。旧 key 到期、材料刷新和原任务提前触发本身均不能作为整轮 EVIDENCE_LIMITED 的理由。后续仍有可靠的核验机会且不影响本次决定时，先完成本次判断。确需等待才等到下个可观察时刻一次，不按分钟轮询。不能提前声称已观察或错过本轮临近关窗的事项。
 
 普通轮将步骤合并为发现、进入、读公开、必要补证、独立判断、个人核对与比较、保护、组合、反馈、结束。以普通轮中位不超过 14 次模型往返检查效率。真实缺证、拒绝、应报和核销职责照常处理。不要为控制次数漏项、并发相依写入、跳过对照或提前结束。
 
 展示使用 business_version。引用只用服务返回的原 kind、object_id、version、digest。选取 market_binding 时保留源字段，不能推算编号或加展示字段。
 
 ## 原件核对
+
+常规轮直接用当前返回的业务字段做判断。固定版已包含本轮入口、请求方法和需要重新核实的事项，正常分析不用搜索程序、旧运行目录、框架同步记录或验收材料。遇到具体缺字段、原操作异常才针对缺项核实。系统已记录运行和采纳证据，日验收按完整日集中核对，原风险和当轮回执职责继续执行。
+
+多市场取证用 `const {observations,view:v}=await h.observe([{start,end,step_seconds,venues}])`，有多段就按观察事项合并在同一数组。按顺序核各项 `venues` 和新 `v.changes`，只把本轮实际采用的 `evidence` 交给 `h.market`，用 `v.changes.key`。单取 `h.btc(start,end,step_seconds,venues)` 后须重读 work。start、end 为含时区的开盘起点和不含在内的终点，按 3600 秒或 300 秒对齐；venues 明列适用的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。先核已闭合小时和实际需要的后继窗口，不为凑反馈重读整包或自行写抓取代码。缺失看每项 missing_times、failures。after_market_cutoff 需单列，不计为原快照时已知，不能把研究价当派发可执行价。
+
+时间还没到的核验，若下一实际运行仍可在关闭点前完成，且现在缺该观察不影响当前选择，列为未到期，按本轮已有事实继续完成决定。确实影响本轮且等待可在风险、取证和报告期限内取得时，一次等到实际可取证时刻，不按分钟轮询。期间不能拖延紧急预警和到期保护。
 
 先核 `review`、`windows`、`driver_requests`、`holding_inputs`、`holding_input_gaps`、已到期条件和辅助来源。按[公开取证](../skill/btc-core-strategy/references/hourly-operations.md#公开取证)只查能改变判断的原件。区分观察期、披露、取得、登记、冻结与送达。新原件用 `evidence {source,url,observed_at,retrieved_at,content}`。辅助来源仅作线索。同源不计双重支持，缺值不填零。
 

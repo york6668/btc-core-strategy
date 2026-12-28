@@ -60,5 +60,5 @@ def require_admission(config, *, runner=None):
             raise NativeUsageBlocked('native usage interlock lacks the configured automation selector; new work blocked')
     return {'enforced': True, 'allowed': True, 'measurement': value.get('measurement'),
             'assessment': value.get('assessment'), 'hard_account_spending_cap': False,
-            'native_context': ({key: native[key] for key in ('thread_id', 'root_thread_id', 'automation_id')}
+            'native_context': ({key: native[key] for key in ('thread_id', 'root_thread_id', 'automation_id', 'registered_ms')}
                                if native is not None else None)}

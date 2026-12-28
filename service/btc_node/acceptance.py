@@ -40,6 +40,22 @@ def start(db, *, release):
     return status(db)
 
 
+def _trigger_ms(pin, ref, automation):
+    # The release's entry point obtained this time from the original
+    # automation registration. Never move a late stage into another day.
+    if not automation or pin.get('run_id') != ref:
+        return None
+    times = {c.get('registered_ms') for c in pin.get('native_contexts', ())
+             if c.get('automation_id') == automation and c.get('root_thread_id') == ref
+             and c.get('thread_id') == ref}
+    if len(times) != 1:
+        return None
+    instant, = times
+    if type(instant) is int and 0 < instant <= millis(pin['started_at']):
+        return instant
+    return None
+
+
 def observe(db, method, params, result, request_digest, result_digest, at):
     """One bounded statement of consumption within the original operation transaction."""
     if method not in PHASES or not params.get('run_ref'):
@@ -47,20 +63,31 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     state = db.metadata('acceptance')
     if not state or state.get('method') != METHOD:
         return
-    day = datetime.fromtimestamp(at / 1000, JST).date()
     first = datetime.fromisoformat(state['first_full_day']).date()
-    if not 0 <= (day - first).days < state['required_days']:
+    if datetime.fromtimestamp(at / 1000, JST).date() < first:
         return
     run = params['run_ref']
+    from .trading import _registered_run
+    pin = _registered_run(db, run)
+    source = Path(db.settings['host_node_config'])
+    trigger = _trigger_ms(pin, run, json.loads(source.read_bytes()).get('automation_id'))
+    if trigger is None or trigger > at:
+        return
+    day = datetime.fromtimestamp(trigger / 1000, JST).date()
+    if not 0 <= (day - first).days < state['required_days']:
+        return
     stages = state['runs'].setdefault(day.isoformat(), {}).setdefault(run, {})
     # The binding authenticates the pair without retaining the raw operation
     # or making a second archive of account, request or response contents.
     phase = method.split('.')[1]
-    step = {'at_ms': at, 'proof': identity(method, run, request_digest, result_digest)}
+    step = {'at_ms': at, 'proof': identity(method, run, request_digest, result_digest),
+            'count': stages.get(phase, {}).get('count', 0) + 1}
     if phase == 'assess_feedback':
         step['outcome'] = params.get('outcome')
     elif phase in ('record_delivery', 'report'):
         step['status'] = result.get('status')
+        if result.get('report_id'):
+            step['report_id'] = result['report_id']
     stages[phase] = step
     db.metadata('acceptance', state, write=True)
 
@@ -84,10 +111,30 @@ def window(db, *, day):
             pin = _registered_run(db, ref)
         except FileNotFoundError:
             pin = {}
-        natural = bool(automation and pin.get('run_id') == ref and pin.get('status') == 'FINISHED' and
-                       any(c.get('automation_id') == automation and c.get('root_thread_id') == ref
-                           for c in pin.get('native_contexts', ())))
-        runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural, 'stages': stages})
+        trigger = _trigger_ms(pin, ref, automation)
+        natural = bool(trigger and millis(begin) <= trigger < millis(end))
+        complete = bool(natural and pin.get('status') == 'FINISHED' and pin.get('finished_at'))
+        reasons = []
+        if not complete:
+            reasons.append('UNVERIFIED_OR_INCOMPLETE_RUN')
+        elif any(not millis(pin['started_at']) <= stage['at_ms'] <= millis(pin['finished_at'])
+                 for stage in stages.values()):
+            reasons.append('STAGE_TIME_MISMATCH')
+        required = {'open', 'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'}
+        if required - stages.keys():
+            reasons.append('INCOMPLETE_DECISION')
+        if pin.get('receipt_links_status') != 'READ' or pin.get('unlinked_report_ids'):
+            reasons.append('UNVERIFIED_RECEIPTS')
+        outcome = stages.get('assess_feedback', {}).get('outcome')
+        if outcome not in ('SILENT', 'REPORT_REQUIRED', 'EVIDENCE_LIMITED'):
+            reasons.append('FEEDBACK_ASSESSMENT_MISSING')
+        receipt = stages.get('record_delivery', {})
+        if outcome == 'REPORT_REQUIRED' and (receipt.get('status') != 'DELIVERED' or
+                not receipt.get('report_id') or not any(item.get('report_id') == receipt['report_id']
+                                                        for item in pin.get('receipt_links', ()))):
+            reasons.append('REPORT_NOT_CONFIRMED')
+        runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural and complete,
+                     'registered_ms': trigger, 'finished_at': pin.get('finished_at'), 'gaps': reasons, 'stages': stages})
     return {'day': day, 'timezone': 'Asia/Tokyo', 'start': stamp(begin), 'end_exclusive': stamp(end),
             'runs': runs, 'capacity': next((r for r in (db.metadata('capacity.daily') or []) if r['day'] == day), None),
             'pending_now': db.rows("SELECT operation_id,status FROM operations WHERE status<>'COMMITTED'"),
@@ -138,10 +185,14 @@ def record(db, *, day, checks):
         reviewed[name] = {**check, 'evidence': evidence(db, check['evidence'])}
         if check['status'] == 'REPLAY_ONLY' and not check.get('natural_gap'):
             raise ValueError('replay-only acceptance must name missing natural coverage')
-    observed = [r for r in snapshot['runs'] if r['natural'] and
-                {'open', 'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'} <= set(r['stages'])]
-    if reviewed['cli_mcp_runtime']['status'] != 'FAIL' and not observed:
-        raise Conflict('no completed natural analysis observation occurred in this window; replay cannot replace normal operation')
+    runs = snapshot['runs']
+    if reviewed['cli_mcp_runtime']['status'] != 'FAIL' and (not runs or any(
+            set(row['gaps']) - {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED'} for row in runs)):
+        raise Conflict('verify every observed run for this full natural day, including partial runs')
+    if reviewed['report_delivery']['status'] == 'PASS' and (not runs or any(
+            {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED', 'FEEDBACK_ASSESSMENT_MISSING'}.intersection(row['gaps'])
+            for row in runs)):
+        raise Conflict('an incomplete report or receipt cannot pass the delivery check')
     state['days'][day] = {'reviewed_at': stamp(), 'checks': reviewed,
                           'snapshot_digest': db.put_blob(encode(snapshot)), 'valid': True}
     db.metadata('acceptance', state, write=True)

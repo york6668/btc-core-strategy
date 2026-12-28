@@ -97,10 +97,17 @@ def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ET
             'distributions': sorted(dividends, key=lambda v: v['ex_date'])}
 
 
-def bitstamp_window(start, end, step_seconds):
-    """A fixed BTC/USD product. The internal end is exclusive, Bitstamp's end is inclusive."""
+BTC_VENUES = {
+    'USDT': ('binance_spot', 'binance_spot_1h'), 'USDC': ('binance_usdc', None),
+    'PERP': ('binance_futures', 'binance_futures_1h'), 'OI': ('binance_futures', 'binance_oi_1h'),
+    'COINBASE': ('coinbase_spot', 'coinbase_spot_1h'), 'KRAKEN': ('kraken_spot', 'kraken_spot_1h'),
+    'BITSTAMP': ('bitstamp', None),
+}
+
+
+def btc_intervals(start, end, step_seconds):
     if type(step_seconds) is not int or step_seconds not in (300, 3600):
-        raise ValueError('use five-minute or hourly BTC/USD observations')
+        raise ValueError('use five-minute or hourly BTC observations')
     if not all(isinstance(v, (str, datetime)) for v in (start, end)):
         raise ValueError('both bounds must include a time zone')
     a, b = utc(start), utc(end)
@@ -108,6 +115,26 @@ def bitstamp_window(start, end, step_seconds):
     if (a.microsecond or b.microsecond or first < 0 or first % step_seconds or stop % step_seconds
             or not 0 < stop - first <= 240 * step_seconds):
         raise ValueError('use one to 240 whole closed intervals on UTC boundaries')
+    return first, stop
+
+
+def btc_window(query):
+    if not isinstance(query, dict) or set(query) != {'start', 'end', 'step_seconds', 'venues'}:
+        raise ValueError('request BTC venues, start, exclusive end and step_seconds')
+    venues = query['venues']
+    if (not isinstance(venues, list) or not venues or not all(isinstance(k, str) and k in BTC_VENUES for k in venues)
+            or len(set(venues)) != len(venues)):
+        raise ValueError('choose distinct BTC venues: ' + ', '.join(BTC_VENUES))
+    bounds = btc_intervals(query['start'], query['end'], query['step_seconds'])
+    if bounds[1] > utc().timestamp():
+        raise ValueError('only closed intervals are available')
+    return bounds
+
+
+def bitstamp_window(start, end, step_seconds):
+    """A fixed BTC/USD product. The internal end is exclusive, Bitstamp's end is inclusive."""
+    first, stop = btc_intervals(start, end, step_seconds)
+    a, b = utc(start), utc(end)
     count = (stop - first) // step_seconds
     return {'asset': 'BTC', 'series': 'bitstamp_1h' if step_seconds == 3600 else 'bitstamp_5m',
             'start': stamp(a), 'end': stamp(b), 'step_seconds': step_seconds,

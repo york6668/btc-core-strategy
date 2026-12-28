@@ -412,12 +412,20 @@
       saveState('COMPLETED');
       return packet.result;
     }
-    function get(name, params={}) {
+    // Enforce the public-material dependency even when callers start
+    // several operations together. Never re-submit a missing receipt.
+    let opening;
+    function open() {
+      return opening ??= request('open',{view:'work'},'open');
+    }
+    async function get(name, params={}) {
       if (!readable.includes(name)) throw Error('use put for a write');
+      if (opening) await opening;
       return request(name, params);
     }
-    function put(name, label, params) {
+    async function put(name, label, params) {
       if (readable.includes(name) || name === 'open') throw Error('use get or open');
+      if (opening) await opening;
       return request(name, params, label);
     }
     async function fields(name, key, paths) {
@@ -432,15 +440,19 @@
       const pick = (row, keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(row,k)).map(k => [k,row[k]]));
       const w = view.work;
       if (!w) throw Error('read the current work view');
-      const common = pick(view,['changes','as_of','market_cutoff','gaps','limitations','market_evidence',
+      const common = pick(view,['changes','as_of','market_cutoff','refreshed_from','gaps','limitations','market_evidence',
         'review_targets','monthly_rechecks','protection_due','assistant_review_receipt']);
       if (w.previous) {
         const {previous, cycle, review} = w;
         const values = Object.fromEntries(Object.entries(previous.valuations).map(([name,row]) =>
           [name,pick(row,['assessment','reference','price_implication','holding_value_gap','condition_ids','thesis_keys'])]));
         return {...common, windows:view.windows, drivers:view.driver_requests, pending:view.pending_forecasts,
-          prior:view.current_market, cycle, review, scenarios:previous.scenario_sources, cross_market:previous.cross_market,
+          prior:view.current_market, market_binding:w.market_binding, cycle, review, assessments:previous.assessments,
+          other_assessments:w.other_assessments, market_valid_until:previous.valid_until, run_originals:w.run_originals,
+          scenarios:previous.scenario_sources, cross_market:previous.cross_market,
           conditions:previous.conditions, valuations:values, holding_fields:view.holding_inputs,
+          writing:pick(view.writing || {}, ['copy_ready','previous_public','shared_public_sentences',
+            'public_risk_updates','legacy_review_required','market_review','condition_reviews']),
           active_research:view.research, auxiliary:view.auxiliary, followup_fields:Object.keys(w)};
       }
       return {...common,policy_status:view.policy_status,
@@ -448,6 +460,17 @@
                    'hedge','prior_topup','spot_comparisons','scenario_review','previous_choice','cloud_reviews']),
         account:pick(w.account,['reference','account_window_start','position_owner','evidence_checks','trading_bots_refresh']),
         spot:pick(w.spot,['basis','assets','native_spot','holdings']), followup_fields:Object.keys(w)};
+    }
+    async function observe(windows=[]) {
+      if (!Array.isArray(windows)) throw Error('use an array of dated BTC windows');
+      const observations = [];
+      // Each call can register evidence, so issue them in order and read
+      // the key only after all dependencies for this check are known.
+      for (const btc_window of windows) {
+        observations.push(await get('public',{btc_window}));
+      }
+      const view = await get('public',{view:'work'});
+      return {observations, view};
     }
     function market(label, key, body) {
       if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
@@ -570,7 +593,8 @@
       return result;
     }
     return {
-      open:() => request('open',{view:'work'},'open'), get, put, fields, concise, market, hedge, portfolio, books, compare,
+      open, get, put, fields, concise, observe, market, hedge, portfolio, books, compare,
+      btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
         argv:[...argv,'finish','--run-id',pin.run_id],keepOutput:false})

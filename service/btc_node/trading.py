@@ -91,11 +91,27 @@ def reference(record):
     return {key: record[key] for key in ('kind', 'object_id', 'version', 'digest')}
 
 
-def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, holding_histories=None):
+def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, holding_histories=None,
+             refresh_of=None):
+    from .trading_brief import refresh_required, HOUR
     identity_key = material_key(run['ref'])
     existing = db.metadata(identity_key)
-    if existing:
+    if existing and refresh_of is None:
         raise Conflict('use the public read operation to resume an already prepared run')
+    if refresh_of is not None:
+        if (not existing or existing.get('release') != run['method_version']
+                or refresh_of != {'type': 'BLOB', 'digest': existing['market']}):
+            raise Conflict('the original public material has changed. Read the same run with view=work')
+        if (existing.get('account_snapshot') or existing.get('market_review')
+                or not refresh_required(existing, millis(run['known_at']))):
+            raise Conflict('replace only a superseded public input before independent market adoption')
+        if (millis(market['cutoff']) != millis(run['known_at']) // HOUR * HOUR
+                or millis(market['cutoff']) <= millis(existing['public_cutoff'])):
+            raise Conflict('collect the latest closed hour from the original public sources')
+        for field, supplied in (('fund_histories', fund_histories), ('holding_inputs', holding_histories),
+                                ('bstocks', bstocks)):
+            if field in existing and supplied is None:
+                raise Conflict('a fresh collection must check the original source universe')
     from .execution import load_methods
     load_methods(release)
     from market_observation import bstock_url, validate_evidence
@@ -113,6 +129,12 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
     value = {'release': run['method_version'], 'market': market_digest,
              'btc_usd_day_lows': trading_decisions.btc_usd_day_lows(market),
              'public_known_at': run['known_at'], 'public_cutoff': market['cutoff']}
+    if existing:
+        # Retain independent observations, outstanding notices and verified
+        # receipts. The superseded public data is no longer a usable input.
+        replaced = {*value, 'auxiliary', 'fund_histories', 'holding_inputs', 'holding_input_gaps',
+                    'bstocks', 'thesis_recap_at'}
+        value.update({k: v for k, v in existing.items() if k not in replaced})
     from .reader_store import observations
     from v4.collector import capture
     try:
@@ -526,6 +548,9 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     from . import trading_decisions as decisions
     snapshot = material(db, run)
     original_binding = _assessment_binding(snapshot)
+    from .trading_brief import refresh_required
+    if refresh_required(snapshot, millis(run['known_at'])):
+        raise Conflict('new closed hour. Read trading.public with view=work, then reassess changes on this run')
     independent = not original_binding
     if original_binding and market != original_binding:
         raise Conflict('this run cannot switch its frozen market. Use trading.review for its own expired conditions '
@@ -2164,6 +2189,32 @@ def _basket_books(db, run, release, basket):
     return result
 
 
+def _btc_window_inputs(db, run, query):
+    """Use only the bound public snapshot and the originals already registered to this run."""
+    from . import binance_prices
+    start, end = binance_prices.btc_window(query)
+    snapshot = material(db, run)
+    market = db.value(snapshot['market'])
+    series = {}
+    if query['step_seconds'] == 3600:
+        for name in query['venues']:
+            _, dataset = binance_prices.BTC_VENUES[name]
+            if not dataset:
+                continue
+            observations = market['datasets'].get(dataset, {})
+            series[name] = [r for r in observations.get('rows', ())
+                            if start * 1000 <= millis(r['time']) < end * 1000 + int(name == 'OI')]
+    missing = set()
+    originals = _run_originals(db, run['ref'], millis(run['known_at']), missing)
+    selected = 'bitstamp_1h' if query['step_seconds'] == 3600 else 'bitstamp_5m'
+    fixed = snapshot.get('holding_inputs', {}).get('BTC', {}).get(selected)
+    return {'rows': series, 'market_cutoff': market['cutoff'], 'market_known_at': snapshot['public_known_at'],
+            'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
+            'holding_inputs': {'BTC': {selected: fixed}} if fixed else {},
+            'holding_input_gaps': snapshot.get('holding_input_gaps') or {},
+            'run_originals': {'sources': originals, 'unreadable_source_digests': sorted(missing)}}
+
+
 def invoke(db, method, params):
     params = dict(params)
     if method == 'trading.web_sync_status':
@@ -2224,6 +2275,14 @@ def invoke(db, method, params):
                      'forecast_settle': trading_forecasts.settle}[action]
         return operation(db, run, material(db, run), **params)
     if action == 'public':
+        if set(params) == {'btc_window'} or params in ({'view': 'work'}, {'view': 'brief'}, {}):
+            from .trading_brief import refresh_required
+            snapshot = material(db, run)
+            if refresh_required(snapshot, millis(run['known_at'])):
+                return {'refresh_of': {'type': 'BLOB', 'digest': snapshot['market']},
+                        'previous_cutoff': snapshot['public_cutoff']}
+            if 'btc_window' in params:
+                return _btc_window_inputs(db, run, params['btc_window'])
         if 'forecast_history' in params or 'forecast' in params or 'comparison_version' in params:
             snapshot = material(db, run)
             at = snapshot.get('market_review', {}).get('assessed_at') or run['known_at']
@@ -2242,10 +2301,16 @@ def invoke(db, method, params):
             if millis(at) > millis(maximum):
                 raise ValueError('public retrospective lookup exceeds the knowledge time of this assessment')
             return trading_theses.history(db, at, **query)
+        from . import trading_brief
+        snapshot = material(db, run)
         context = public_context(db, run)
         if params:
-            from . import trading_brief
-            return trading_brief.read(db, run, material(db, run), context, params)
+            view = trading_brief.read(db, run, snapshot, context, params)
+            if params.get('view') == 'work':
+                # This is the public subset only. The actual public market
+                # must be bound before its writing evidence can be read.
+                view['writing'] = feedback(db, run, release, 'feedback', {'public_writing_inputs': True})
+            return view
         return context
     if action == 'thesis_recap':
         snapshot = material(db, run)
@@ -3526,9 +3591,10 @@ def _run_originals(db, run_ref, until, missing):
     """Locate existing native receipts by exact operation and run. Retrieval is distinct from adoption."""
     key = fingerprint(run_ref.encode())
     receipts = db.rows("SELECT operation_id,request_digest,result_digest,finished_ms FROM operations "
-                       "WHERE status='COMMITTED' AND (operation_id LIKE %s OR operation_id LIKE %s OR operation_id LIKE %s) "
-                       "AND finished_ms<=%s ORDER BY finished_ms,operation_id",
-                       ('edgar:' + key + ':%', 'bitstamp:' + key + ':%', 'macro:' + key + ':%', until))
+                       "WHERE status='COMMITTED' AND (operation_id LIKE %s OR operation_id LIKE %s OR operation_id LIKE %s "
+                       "OR operation_id LIKE %s OR operation_id LIKE %s) AND finished_ms<=%s ORDER BY finished_ms,operation_id",
+                       ('edgar:' + key + ':%', 'bitstamp:' + key + ':%', 'macro:' + key + ':%',
+                        'btc-window:' + key + ':%', 'hourly:' + run_ref + ':evidence:%', until))
     by_digest = {}
     for row in receipts:
         ref = _read_source(db, row['result_digest'], missing)
@@ -3539,11 +3605,24 @@ def _run_originals(db, run_ref, until, missing):
         row = by_digest[ref['digest']]
         request = {**doc, 'run_ref': run_ref, 'retrieved_at': doc['known_at']}
         del request['known_at']
-        if (fingerprint(encode({'method': 'trading.evidence', 'params': request})) != row['request_digest']
-                or millis(ref['known_at']) > row['finished_ms']):
+        if fingerprint(encode({'method': 'trading.evidence', 'params': request})) != row['request_digest']:
+            # Manual originals can use an equivalent offset or fractional
+            # precision. Check the exact committed request before normalizing.
+            raw = _read_source(db, row['request_digest'], missing)
+            if not isinstance(raw, dict) or raw.get('method') != 'trading.evidence':
+                missing.add(ref['digest'])
+                continue
+            params = dict(raw.get('params') or {})
+            for field in ('observed_at', 'retrieved_at'):
+                if params.get(field):
+                    params[field] = stamp(params[field])
+            if params != request:
+                missing.add(ref['digest'])
+                continue
+        if millis(ref['known_at']) > row['finished_ms']:
             missing.add(ref['digest'])
             continue
-        result.append({**ref, 'url': url, 'recorded_ms': row['finished_ms']})
+        result.append({**ref, 'url': url, 'source': doc['source'], 'recorded_ms': row['finished_ms']})
     return sorted(result, key=lambda r: (r['recorded_ms'], r['digest']))
 
 

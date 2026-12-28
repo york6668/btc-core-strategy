@@ -285,6 +285,9 @@ def event_request(release, method, params, operation, call, run_key):
     if method == 'trading.public':
         if len(params) != 1 and set(params) != {'options_expiry', 'previous_options'}:
             raise ValueError('request one source at a time')
+        if 'btc_window' in params:
+            from btc_windows import request as venue_request
+            return venue_request(params['btc_window'], call, run_key)
         ready = call('trading.public', {})
         if not ready['ok']:
             return ready
@@ -434,6 +437,45 @@ def read_native_result(config, root, outcome, *, receiving_run=None):
                for key in ('started_at', 'completed_at')}}
 
 
+def _collect_public(config, release):
+    require_admission(config)
+    import market_observation
+    market = market_observation.validate_evidence(market_observation.collect())
+    sys.path.insert(0, str(release / 'service'))
+    from btc_node import binance_prices
+    evidence = {'market': market, 'fund_histories': binance_prices.fund_histories(),
+                'holding_histories': binance_prices.holding_histories(
+                    config.get('public_bstocks') or {}, cutoff=market['cutoff'])}
+    if config.get('public_bstocks'):
+        evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
+    return evidence
+
+
+def _public_read(config, release, params, send, key, *, initialize=False):
+    """Collect once per actual closed hour, only while the public phase is still open."""
+    previous = send('trading.public', params)
+    if (initialize and not previous['ok']
+            and previous.get('message') == 'prepare the same run with its original public evidence first'):
+        prepared = send('trading.open', _collect_public(config, release), 'trading-open:' + key)
+        if not prepared['ok']:
+            return prepared
+        previous = send('trading.public', params)
+    if not previous['ok'] or 'refresh_of' not in previous['result']:
+        return previous
+    old = previous['result']['refresh_of']
+    evidence = _collect_public(config, release)
+    prepared = send('trading.open', {**evidence, 'refresh_of': old},
+                    'trading-refresh:' + key + ':' + old['digest'])
+    if not prepared['ok']:
+        return prepared
+    refreshed = send('trading.public', params)
+    if refreshed['ok']:
+        if 'refresh_of' in refreshed['result']:
+            return {'ok': False, 'message': 'another hour closed. Re-read the same public work before assessment'}
+        refreshed['result']['refreshed_from'] = previous['result']['previous_cutoff']
+    return refreshed
+
+
 def request(config, run_id, arguments, stdin):
     key = hashlib.sha256(run_id.encode()).hexdigest()
     root = Path(config['release_root']).resolve()
@@ -460,12 +502,18 @@ def request(config, run_id, arguments, stdin):
     if method == 'trading.personal' and params.keys() & {'overview_check', 'futures_check'}:
         raise ValueError('本轮只用原生核对结果绑定账户。不要传网页处置字段。')
 
-    def call(name, supplied, operation=None):
+    def send(name, supplied, operation=None):
         envelope = {'method': name, 'params': {**supplied, 'run_ref': run_id}}
         if operation is not None:
             envelope['operation_id'] = operation
         response = subprocess.run(arguments, input=json.dumps(envelope).encode(), capture_output=True)
         return decode_node_response(response, operation)
+
+    def call(name, supplied, operation=None):
+        if (name == 'trading.public' and not operation and
+                (supplied in ({}, {'view': 'brief'}, {'view': 'work'}) or set(supplied) == {'btc_window'})):
+            return _public_read(config, release, supplied, send, key)
+        return send(name, supplied, operation)
 
     def personal_ready(*, refresh):
         binding = call('trading.personal_ready', {})
@@ -518,29 +566,13 @@ def request(config, run_id, arguments, stdin):
         return personal_ready(refresh=True)
 
     if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
-            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing', 'bitstamp_window', 'macro'}):
+            method == 'trading.public' and params.keys() & {'event_search', 'event_slug', 'expectation_quote', 'options_expiry', 'issuer_filing', 'bitstamp_window', 'btc_window', 'macro'}):
         return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':
         if params and params not in ({'view': 'brief'}, {'view': 'work'}):
             raise ValueError('the native collecting entry takes its inputs from the original sources')
-        previous = call('trading.public', params)
-        if previous['ok']:
-            return previous
-        if previous.get('message') != 'prepare the same run with its original public evidence first':
-            return previous
-        require_admission(config)
-        import market_observation
-        market = market_observation.validate_evidence(market_observation.collect())
-        sys.path.insert(0, str(release / 'service'))
-        from btc_node import binance_prices
-        evidence = {'market': market, 'fund_histories': binance_prices.fund_histories(),
-                    'holding_histories': binance_prices.holding_histories(
-                        config.get('public_bstocks') or {}, cutoff=market['cutoff'])}
-        if config.get('public_bstocks'):
-            evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
-        prepared = call(method, evidence, 'trading-open:' + key)
-        return call('trading.public', params) if prepared['ok'] else prepared
+        return _public_read(config, release, params, send, key, initialize=True)
 
     if method == 'trading.personal' and params.keys() & {'condition', 'followup', 'performance', 'source_history'}:
         # Exact historical reads use the service's phase check and need no policy import.

@@ -1,0 +1,174 @@
+"""Fill only the requested, closed BTC intervals. No trading or account data here."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import hashlib
+import json
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+import market_observation as market
+from btc_node.binance_prices import BTC_VENUES, btc_window
+from btc_node.codec import stamp
+
+
+def _plan(venue, first, stop, step):
+    source = BTC_VENUES[venue][0]
+    item = market.spec(venue, source, 'OI' if venue == 'OI' else 'CANDLES', step, (stop - first) // step)
+    meta = market._request_plan(item, stop)
+    return item, meta['endpoint'], meta['parameters']
+
+
+def _same_product(ref, venue, step, endpoint, first, stop):
+    """A different contract, quote unit or step is never a substitute."""
+    url = urlsplit(ref['url'])
+    if url._replace(query='').geturl() != endpoint:
+        return False
+    pairs = parse_qsl(url.query, keep_blank_values=True)
+    p = dict(pairs)
+    if len(p) != len(pairs):
+        return False
+    period = '5m' if step == 300 else '1h'
+    try:
+        if venue == 'KRAKEN':
+            if not (set(p) == {'pair', 'interval', 'since'} and p['pair'] == 'XBTUSD'
+                    and int(p['interval']) * 60 == step):
+                return False
+            lo, hi = int(p['since']), market.timestamp(ref['observed_at'])
+        elif venue == 'COINBASE':
+            if set(p) != {'granularity', 'start', 'end'} or int(p['granularity']) != step:
+                return False
+            lo, hi = market.timestamp(p['start']), market.timestamp(p['end'])
+        else:
+            field = 'period' if venue == 'OI' else 'interval'
+            if (set(p) - {field, 'symbol', 'limit', 'startTime', 'endTime'} or p.get(field) != period
+                    or p.get('symbol') != ('BTCUSDC' if venue == 'USDC' else 'BTCUSDT')):
+                return False
+            lo, hi = int(p['startTime']) / 1000, (int(p['endTime']) + int(venue != 'OI')) / 1000
+        return lo < stop and hi > first
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return False
+
+
+def _merge(result, rows, source, known, *, until):
+    """Preserve both the period of each observation and when it was obtained."""
+    used = []
+    for row in rows:
+        at = market.timestamp(row['time'])
+        if at not in result['wanted'] or market.timestamp(row.get('end', row['time'])) > until:
+            continue
+        if at in result['rows'] and result['rows'][at] != row:
+            raise ValueError('conflicting BTC observations for ' + result['venue'] + ' at ' + row['time'])
+        if at not in result['rows']:
+            used.append(row['time'])
+            result['rows'][at] = row
+    if used:
+        result['sources'].append({'source': source, 'retrieved_at': known, 'times': used})
+
+
+def _missing(result, step):
+    missing = sorted(result['wanted'] - result['rows'].keys())
+    while missing:
+        low = high = missing.pop(0)
+        while missing and missing[0] == high + step:
+            high = missing.pop(0)
+        if result['venue'] == 'OI':
+            # Open interest is an instantaneous sample. Query both ends
+            # even if only a single boundary point is missing.
+            if high == low:
+                if high < max(result['wanted']):
+                    high += step
+                else:
+                    low -= step
+        else:
+            high += step
+        yield low, high
+
+
+def _fetch(group):
+    client = market.PublicClient(timeout=6)
+    replies, blocked = [], None
+    for venue, item, endpoint, params, end in group:
+        if blocked:
+            replies.append((venue, None, None, blocked))
+            continue
+        try:
+            raw = client.read_text(endpoint, params)
+            seen = datetime.now(timezone.utc)
+            if seen.timestamp() < end:
+                raise ValueError('not closed')
+            rows = market.normalize(item, json.loads(raw), end)
+            source = {'source': 'BTC ' + venue + ' closed public window', 'url': endpoint + '?' + urlencode(params),
+                      'observed_at': stamp(datetime.fromtimestamp(end, timezone.utc)),
+                      'retrieved_at': stamp(seen), 'content': raw}
+            replies.append((venue, rows, source, None))
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+            status = getattr(exc, 'code', None)
+            error = 'HTTP_' + str(status) if status else type(exc).__name__
+            if status in (401, 403, 429):
+                blocked = error
+            replies.append((venue, None, None, error))
+    return replies
+
+
+def request(query, call, run_key):
+    from trading_client import _original, bitstamp_request
+    first, stop = btc_window(query)
+    step = query['step_seconds']
+    ready = call('trading.public', {'btc_window': query})
+    if not ready['ok']:
+        return ready
+    context = ready['result']
+    cutoff = market.timestamp(context['market_cutoff'])
+    by_host, data = {}, {}
+    for venue in query['venues']:
+        if venue == 'BITSTAMP':
+            continue
+        spec, endpoint, _ = _plan(venue, first, stop, step)
+        view = data[venue] = {'venue': venue, 'instrument': market.SOURCE_INFO[spec['source']]['instrument'],
+                              'kind': spec['kind'], 'rows': {}, 'sources': [], 'failures': [],
+                              'wanted': set(range(first, stop + int(venue == 'OI'), step))}
+        _merge(view, context['rows'].get(venue, ()), context['market_evidence'],
+               context['market_known_at'], until=cutoff)
+        for ref in context['run_originals']['sources']:
+            if not _same_product(ref, venue, step, endpoint, first, stop):
+                continue
+            original = _original(ref, call)
+            if not original['ok']:
+                return original
+            doc = original['result']
+            raw = market.normalize(spec, json.loads(doc['content']), stop)
+            _merge(view, raw['rows'], {'type': 'BLOB', 'digest': ref['digest']}, doc['known_at'],
+                   until=min(market.timestamp(doc[k]) for k in ('observed_at','known_at')))
+        for lo, hi in _missing(view, step):
+            item, endpoint, params = _plan(venue, lo, hi, step)
+            by_host.setdefault(urlsplit(endpoint).hostname, []).append((venue, item, endpoint, params, hi))
+    # Parallelize independent public reads only. Commit receipts once,
+    # serially, using the host's original writer and effect checks.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in pool.map(_fetch, by_host.values()):
+            for venue, result, source, error in batch:
+                view = data[venue]
+                if error or not result['rows']:
+                    view['failures'].append(error or 'NO_VALID_OBSERVATIONS')
+                    continue
+                token = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+                saved = call('trading.evidence', source, 'btc-window:' + run_key + ':' + token)
+                if not saved['ok']:
+                    return saved
+                _merge(view, result['rows'], saved['result'], source['retrieved_at'], until=stop)
+    for view in data.values():
+        missing = sorted(view.pop('wanted') - view['rows'].keys())
+        view['status'] = 'OBSERVED' if not missing else 'PARTIAL_COVERAGE' if view['rows'] else 'SOURCE_UNAVAILABLE'
+        view['missing_times'] = [market.iso(t) for t in missing]
+        view['after_market_cutoff'] = [row['time'] for _, row in sorted(view['rows'].items())
+                                       if market.timestamp(row.get('end', row['time'])) > cutoff]
+        view['rows'] = {row['time']: row for _, row in sorted(view['rows'].items())}
+    if 'BITSTAMP' in query['venues']:
+        bitstamp = bitstamp_request({k: v for k, v in query.items() if k != 'venues'}, context, call, run_key)
+        if not bitstamp['ok']:
+            return bitstamp
+        data['BITSTAMP'] = bitstamp['result']
+    refs = {row['source']['digest']: row['source'] for view in data.values() for row in view['sources']}
+    return {'ok': True, 'result': {'requested': query, 'market_cutoff': context['market_cutoff'],
+                                   'venues': data, 'evidence': list(refs.values())}}

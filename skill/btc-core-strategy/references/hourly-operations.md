@@ -4,6 +4,8 @@
 
 ## 公开取证
 
+对 BTC 跨市场小时或五分钟核验，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段，按原次序登记，最后重读当前公开内容和 changes.key。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
+
 公开研判先查 `holding_inputs` 和同轮 `holding_input_gaps`。`NO_RECEIPT` 仅表示未取得原件，先查原生采集是否已发起。`NATIVE_READ_FAILED` 与 `UNUSABLE_RECEIPT` 分别表示读取失败与原件不适用，只对可能改判的缺项继续查证。区块时点晚于行情截止的质押量仅作带时间的新观察，不能回填截止时点。
 
 公开研判用本轮 `holding_inputs.BTC.realized_cost` 同日完整的价格和 MVRV 核对已实现成本。若有 `review.btc_realized_cost_to_reassess`，复核最新日期、数值及估值影响。可省略重复的 `assessments.BTC_REALIZED_COST`，保留时写本轮隐含成本美元值。历史比较注明日期放在估值依据中，不把已补齐的数值继续写成缺失。

@@ -124,6 +124,7 @@
     "skill/btc-core-strategy/scripts/continuous_public_read.py",
     "skill/btc-core-strategy/scripts/decision_report.py",
     "skill/btc-core-strategy/scripts/event_contract.py",
+    "skill/btc-core-strategy/scripts/btc_windows.py",
     "skill/btc-core-strategy/scripts/market_observation.py",
     "skill/btc-core-strategy/scripts/deribit_options.py",
     "skill/btc-core-strategy/scripts/model_daily.py",

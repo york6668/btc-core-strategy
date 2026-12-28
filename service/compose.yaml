@@ -51,6 +51,7 @@ services:
     <<: *app
     profiles: [analysis]
     command: [serve]
+    mem_limit: 1536m
     healthcheck:
       test: [CMD, python, -c, "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('/run/btc/btc.sock'); s.sendall(b'{\"method\":\"status\"}\\n'); assert b'\"ok\":true' in s.recv(4096)"]
       interval: 5s
@@ -60,6 +61,7 @@ services:
     <<: *app
     profiles: [analysis]
     command: [maintenance-loop]
+    mem_limit: 1024m
     # Resume from verified phase results. Expiration needs the original approved scope.
     restart: unless-stopped
   scheduler:

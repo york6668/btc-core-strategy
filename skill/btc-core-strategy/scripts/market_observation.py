@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 UTC = timezone.utc
@@ -36,6 +36,7 @@ from model_identity import runtime_profile
 ISSUES = {'OUTSIDE_REQUESTED_WINDOW', 'UNCLOSED_OR_FUTURE', 'INVALID_SAMPLE', 'DUPLICATE_SAMPLE', 'CONFLICTING_DUPLICATE', 'SOURCE_UNAVAILABLE'}
 LIMITATIONS = ['Market patterns require model review; measurements do not establish intent or participant identity.', 'Binance spot, perpetuals, OI and funding share a source group.', 'Coinbase/Kraken price and volume do not independently confirm Binance taker flow.', 'USD and USDT quotes are separate units; no FX equivalence is assumed.', 'Missing measurements remain null; sums cover observed rows only.', 'Funding settlement schedule is not assumed; historical events are sparse, not hourly bars.']
 SOURCE_INFO = {
+    'binance_usdc': {'group': 'BINANCE', 'market': 'SPOT', 'instrument': 'BTCUSDC', 'quote_unit': 'USDC'},
     'binance_spot': {'group': 'BINANCE', 'market': 'SPOT', 'instrument': 'BTCUSDT', 'quote_unit': 'USDT'},
     'binance_futures': {'group': 'BINANCE', 'market': 'PERPETUAL', 'instrument': 'BTCUSDT', 'quote_unit': 'USDT'},
     'coinbase_spot': {'group': 'COINBASE', 'market': 'SPOT', 'instrument': 'BTC-USD', 'quote_unit': 'USD'},
@@ -154,6 +155,9 @@ class PublicClient:
         self.timeout = min(max(number(timeout, positive=True), 1), 20)
 
     def get(self, endpoint, params):
+        return json.loads(self.read_text(endpoint, params))
+
+    def read_text(self, endpoint, params):
         if endpoint not in ALLOWED_ENDPOINTS:
             raise ObservationError('endpoint is not an anonymous market-data allowlist member')
         if any(k.lower() in {'signature', 'apikey', 'api_key', 'token', 'timestamp'} for k in params):
@@ -167,7 +171,7 @@ class PublicClient:
             raw = response.read(2_000_001)
             if len(raw) > 2_000_000:
                 raise ObservationError('public response exceeds bounded size')
-        return json.loads(raw)
+        return raw.decode('utf-8')
 
 
 def spec(dataset_id, source, kind='CANDLES', interval=HOUR, count=240):
@@ -187,19 +191,19 @@ def _request_plan(s, cutoff):
     identifier, source, kind = s['dataset_id'], s['source'], s['kind']
     if source == 'coinbase_spot':
         endpoint = 'https://api.exchange.coinbase.com/products/BTC-USD/candles'
-        params = {'granularity': 3600, 'start': iso(start), 'end': iso(end)}
+        params = {'granularity': s['interval_seconds'], 'start': iso(start), 'end': iso(end)}
     elif source == 'kraken_spot':
         endpoint = 'https://api.kraken.com/0/public/OHLC'
-        params = {'pair': 'XBTUSD', 'interval': 60, 'since': start}
+        params = {'pair': 'XBTUSD', 'interval': s['interval_seconds'] // 60, 'since': start}
     elif kind == 'OI':
         endpoint = 'https://fapi.binance.com/futures/data/openInterestHist'
         # Include the boundary snapshot to measure quantity change for a full window.
-        params = {'symbol': 'BTCUSDT', 'period': '1h', 'startTime': start_ms, 'endTime': end * 1000, 'limit': 500}
+        params = {'symbol': 'BTCUSDT', 'period': {300: '5m', HOUR: '1h'}[s['interval_seconds']], 'startTime': start_ms, 'endTime': end * 1000, 'limit': 500}
     elif kind == 'FUNDING':
         endpoint = 'https://fapi.binance.com/fapi/v1/fundingRate'
         params = {'symbol': 'BTCUSDT', 'startTime': start_ms, 'endTime': end * 1000, 'limit': 1000}
     else:
-        interval = {3600: '1h', 86400: '1d', 604800: '1w'}[s['interval_seconds']]
+        interval = {300: '5m', 3600: '1h', 86400: '1d', 604800: '1w'}[s['interval_seconds']]
         if kind == 'MARK':
             endpoint = 'https://fapi.binance.com/fapi/v1/markPriceKlines'
         elif kind == 'INDEX':
@@ -208,7 +212,8 @@ def _request_plan(s, cutoff):
             endpoint = 'https://fapi.binance.com/fapi/v1/klines'
         else:
             endpoint = 'https://data-api.binance.vision/api/v3/klines'
-        params = {'pair' if kind == 'INDEX' else 'symbol': 'BTCUSDT', 'interval': interval, 'startTime': start_ms, 'endTime': end_ms, 'limit': s['count']}
+        params = {'pair' if kind == 'INDEX' else 'symbol': 'BTCUSDC' if source == 'binance_usdc' else 'BTCUSDT',
+                  'interval': interval, 'startTime': start_ms, 'endTime': end_ms, 'limit': s['count']}
     return {'endpoint': endpoint, 'parameters': params}
 
 
@@ -243,8 +248,8 @@ def normalize(s, raw, cutoff):
                 if at < start or at > end:
                     issues.append('OUTSIDE_REQUESTED_WINDOW')
                     continue
-                if at % HOUR:
-                    raise ObservationError('OI timestamp is not hourly aligned')
+                if at % interval:
+                    raise ObservationError('OI timestamp does not match its interval')
                 row = {'time': iso(at), 'quantity_btc': number(item['sumOpenInterest'], nonnegative=True), 'notional_usdt': number(item['sumOpenInterestValue'], nonnegative=True)}
             elif kind == 'FUNDING':
                 if not isinstance(item, dict) or item.get('symbol') != 'BTCUSDT':

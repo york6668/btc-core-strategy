@@ -87,6 +87,12 @@ def save(db, snapshot, *, personal=False, policies=None, market=None):
                  'factors': factors(db, snapshot, personal=personal, policies=policies, market=market)}, write=True)
 
 
+def refresh_required(snapshot, now):
+    """An independently frozen market may not be replaced by a later collection."""
+    return (not snapshot.get('market_binding') and
+            millis(snapshot['public_cutoff']) < now // HOUR * HOUR)
+
+
 def delta(db, run, snapshot, context, *, personal=False):
     phase = 'personal' if personal else 'public'
     policies = context.get('policies') if personal else None
@@ -103,15 +109,19 @@ def delta(db, run, snapshot, context, *, personal=False):
             impacts.update((new.get(k) or old[k])['affects'])
         elif new[k]['source'] != old[k]['source']:
             refreshed.append(k)
-    # No result is reusable beyond the next collection or its own closer
-    # expiry. Even an economically identical receipt gets a new identity.
-    expiry = (millis(snapshot['public_known_at']) // HOUR + 1) * HOUR
+    # A key covers the *current read* until the next clock boundary.
+    # Public evidence itself must be refreshed before adoption. A frozen
+    # decision has its own validity and never changes identity at midnight.
+    now = millis()
+    expiry = (now // HOUR + 1) * HOUR
+    stale = not personal and refresh_required(snapshot, now)
+    if stale:
+        expiry = millis(snapshot['public_cutoff']) + HOUR
     if personal:
         records = (context.get('current') or {}).values()
     else:
         records = [context.get('current_market')]
     expired_inputs = set()
-    now = millis()
     for row in records:
         for source in (row or {}, (row or {}).get('payload', {}).get('result', {})):
             if source.get('valid_until'):
@@ -121,8 +131,9 @@ def delta(db, run, snapshot, context, *, personal=False):
                 else:
                     expiry = min(expiry, valid)
     for target in context.get('review_targets', ()):
-        if target.get('close_at'):
-            expiry = min(expiry, millis(target['close_at']))
+        for point in ('review_at', 'observation_end', 'close_at'):
+            if target.get(point) and millis(target[point]) > now:
+                expiry = min(expiry, millis(target[point]))
     scope = {'phase': phase, 'run': run['ref'], 'method': method, 'release': run['method_version'],
              'window': snapshot['public_cutoff'], 'expired_inputs': sorted(expired_inputs), 'sources': new, 'market': snapshot['market'],
              'auxiliary': snapshot['auxiliary'], 'review': context.get('review'),
@@ -136,7 +147,7 @@ def delta(db, run, snapshot, context, *, personal=False):
     else:
         scope.update(market_head=_record(context.get('current_market')), theses=context.get('theses'),
                      drivers=context.get('driver_requests'))
-    return {'key': _hash(scope), 'expires_ms': expiry, 'rebuild': not same_method,
+    return {'key': _hash(scope), 'expires_ms': expiry, 'refresh_required': stale, 'rebuild': not same_method,
             'changed': changes, 'removed': sorted(old.keys() - new.keys()), 'source_refresh': refreshed,
             'affected': sorted(impacts), 'due': len(context.get('review_targets', ())),
             'expired': expiry <= now, 'expired_inputs': sorted(expired_inputs),
@@ -195,7 +206,7 @@ def read(db, run, snapshot, context, params, *, personal=False):
         raise ValueError('select exact fields with the changes.key of this public or personal brief')
     if 'key' in params and (params['key'] != changes['key'] or changes['expired']):
         if changes['expired']:
-            raise Conflict('the original window is closed. Read the uncached phase for reconciliation')
+            raise Conflict('the read window closed. Read the same phase with view=work and no old key')
         raise Conflict('dependencies changed. Re-read the current phase')
     out = {'changes': changes, 'sections': list(context)}
     if 'paths' in params:
