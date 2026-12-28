@@ -22,7 +22,9 @@ SPEC = obj({'kind': TEXT, 'object_id': TEXT, 'scope': SCOPE, 'product': {'type':
     'change_reason': TEXT, 'source_ref': TEXT, 'method_version': TEXT,
     'payload': {'type': 'object', 'description': 'Original typed business fields: region/history, hypothesis/forward window, plan/conditions, research/progress, or review/subject. No program inference of confirmation or fills.'},
     'active': {'type': 'boolean'}, 'review_at': {'type': ['string','null']},
-    'valid_until': {'type': ['string','null']}, 'correction_of': BUSINESS_VERSION, 'outcome_review': TEXT,
+    'purpose': {**TEXT, 'description': 'Required for an active analysis. Identify the current decision it informs.'},
+    'valid_until': {'type': ['string','null'], 'description': 'End of current use. Required for an active analysis.'},
+    'correction_of': BUSINESS_VERSION, 'outcome_review': TEXT,
     'dependencies': {'type': 'array', 'items': {'type': 'object', 'description':
         'ENTITY: type,kind,object_id,relation; BLOB: type,digest,relation; OBSERVATION: type,product,series,item_key,relation.'}}},
     ['kind','object_id','scope','observed_at','known_at','change_reason','source_ref','method_version','payload','dependencies'])

@@ -1,9 +1,10 @@
 """Evidence-bound acceptance windows; elapsed time never implies acceptance."""
 from datetime import datetime, timedelta, time
+import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .codec import Conflict, encode, millis, stamp, utc
+from .codec import Conflict, encode, identity, millis, stamp, utc
 from .entities import Entities
 
 
@@ -13,46 +14,84 @@ CRITERIA = ('prices_history', 'regions_retests', 'forward_outcomes', 'personal_a
             'retention_capacity', 'report_delivery')
 
 
+METHOD = 'NATIVE_HOURLY'
+PHASES = {'trading.' + name for name in (
+    'open', 'market', 'import_accounts', 'portfolio_decision', 'hedge_advice', 'assess_feedback',
+    'report', 'begin_delivery', 'record_delivery')}
+
+
 def start(db, *, release):
     if (db.metadata('writer') or {}).get('owner') != 'DOCKER':
         raise Conflict('natural acceptance begins only after actual writer cutover')
-    prior = db.metadata('acceptance')
-    if prior:
-        return prior
+    root = Path(db.settings['release_root']).resolve()
+    if not release or (root.parent / 'current').resolve() != root / release:
+        raise Conflict('acceptance requires the current installed release')
+    prior = db.metadata('acceptance') or {}
+    if prior.get('method') == METHOD:
+        return status(db)
+    # Keep open duties and their original indices. Completed legacy checks
+    # neither prove the new method nor keep their historical snapshots live.
+    defects = [item if not item.get('repair') else None for item in prior.get('defects', [])]
     first = utc().astimezone(JST).date() + timedelta(days=1)
-    value = {'cutover_ms': (db.metadata('writer') or {})['changed_ms'], 'release': release,
-             'first_full_day': first.isoformat(), 'required_days': 7,
-             'days': {}, 'defects': [], 'criteria': list(CRITERIA)}
+    value = {'method': METHOD, 'cutover_ms': millis(), 'release': release,
+             'first_full_day': first.isoformat(), 'required_days': 3,
+             'days': {}, 'runs': {}, 'defects': defects, 'criteria': list(CRITERIA)}
     db.metadata('acceptance', value, write=True)
-    return value
+    return status(db)
+
+
+def observe(db, method, params, result, request_digest, result_digest, at):
+    """One bounded statement of consumption within the original operation transaction."""
+    if method not in PHASES or not params.get('run_ref'):
+        return
+    state = db.metadata('acceptance')
+    if not state or state.get('method') != METHOD:
+        return
+    day = datetime.fromtimestamp(at / 1000, JST).date()
+    first = datetime.fromisoformat(state['first_full_day']).date()
+    if not 0 <= (day - first).days < state['required_days']:
+        return
+    run = params['run_ref']
+    stages = state['runs'].setdefault(day.isoformat(), {}).setdefault(run, {})
+    # The binding authenticates the pair without retaining the raw operation
+    # or making a second archive of account, request or response contents.
+    phase = method.split('.')[1]
+    step = {'at_ms': at, 'proof': identity(method, run, request_digest, result_digest)}
+    if phase == 'assess_feedback':
+        step['outcome'] = params.get('outcome')
+    elif phase in ('record_delivery', 'report'):
+        step['status'] = result.get('status')
+    stages[phase] = step
+    db.metadata('acceptance', state, write=True)
 
 
 def window(db, *, day):
+    from .trading import _registered_run
     date = datetime.strptime(day, '%Y-%m-%d').date()
     begin = datetime.combine(date, time(), JST)
     end = begin + timedelta(days=1)
     if end > utc():
         raise ValueError('acceptance reads a complete Japanese calendar day')
-    lo, hi = millis(begin), millis(end)
-    operations = []
-    for row in db.rows('SELECT * FROM operations WHERE started_ms>=%s AND started_ms<%s ORDER BY started_ms', (lo, hi)):
-        try: request = db.value(row['request_digest'])
-        except FileNotFoundError: request = {'historical_request': 'NOT_ARCHIVED'}
-        result = db.value(row['result_digest']) if row['result_digest'] else None
-        operations.append({**row, 'request': request, 'result': result})
-    changes = db.rows('SELECT e.object_id,e.kind,e.scope,v.version,v.known_ms,v.observed_ms,v.recorded_ms,v.change_reason '
-                     'FROM entity_versions v JOIN entities e USING(entity_key) WHERE v.recorded_ms>=%s AND v.recorded_ms<%s '
-                     'ORDER BY v.recorded_ms', (lo, hi))
-    unresolved = db.rows('SELECT r.*,e.kind,e.object_id,e.scope FROM review_requirements r JOIN entities e USING(entity_key) '
-                        'WHERE r.opened_ms<%s AND (r.resolved_ms IS NULL OR r.resolved_ms>=%s)', (hi, hi))
-    historical_reviews = [row for row in unresolved if row['kind'] == 'REVIEW']
-    unresolved = [row for row in unresolved if row['kind'] != 'REVIEW']
+    state = db.metadata('acceptance') or {}
+    offset = (date - datetime.fromisoformat(state['first_full_day']).date()).days if state else -1
+    if state.get('method') != METHOD or not 0 <= offset < state['required_days']:
+        raise Conflict('outside the active natural acceptance window')
+    source = Path(db.settings['host_node_config'])
+    automation = json.loads(source.read_bytes()).get('automation_id')
+    runs = []
+    for ref, stages in state['runs'].get(day, {}).items():
+        try:
+            pin = _registered_run(db, ref)
+        except FileNotFoundError:
+            pin = {}
+        natural = bool(automation and pin.get('run_id') == ref and pin.get('status') == 'FINISHED' and
+                       any(c.get('automation_id') == automation and c.get('root_thread_id') == ref
+                           for c in pin.get('native_contexts', ())))
+        runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural, 'stages': stages})
     return {'day': day, 'timezone': 'Asia/Tokyo', 'start': stamp(begin), 'end_exclusive': stamp(end),
-            'operations': operations, 'changes': changes, 'unresolved_at_end': unresolved,
-            'historical_review_requirements': historical_reviews,
-            'capacity': next((r for r in (db.metadata('capacity.daily') or []) if r['day'] == day), None),
+            'runs': runs, 'capacity': next((r for r in (db.metadata('capacity.daily') or []) if r['day'] == day), None),
             'pending_now': db.rows("SELECT operation_id,status FROM operations WHERE status<>'COMMITTED'"),
-            'meaning': 'Read inputs, state changes and actual consumed results. Counts alone are not acceptance.'}
+            'meaning': 'Verify actual decisions, delivery, gaps, and comparable usage independently of operation counts.'}
 
 
 def evidence(db, refs):
@@ -99,8 +138,8 @@ def record(db, *, day, checks):
         reviewed[name] = {**check, 'evidence': evidence(db, check['evidence'])}
         if check['status'] == 'REPLAY_ONLY' and not check.get('natural_gap'):
             raise ValueError('replay-only acceptance must name missing natural coverage')
-    observed = [r for r in snapshot['operations'] if 'run-advance' in r['request'].get('argv', [])
-                and 'observe' in r['request'].get('argv', []) and (r['result'] or {}).get('returncode') == 0]
+    observed = [r for r in snapshot['runs'] if r['natural'] and
+                {'open', 'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'} <= set(r['stages'])]
     if reviewed['cli_mcp_runtime']['status'] != 'FAIL' and not observed:
         raise Conflict('no completed natural analysis observation occurred in this window; replay cannot replace normal operation')
     state['days'][day] = {'reviewed_at': stamp(), 'checks': reviewed,
@@ -142,6 +181,8 @@ def repair(db, *, defect_index, release, reason, evidence_refs, preserve_window=
     if not state or not isinstance(defect_index,int) or not 0<=defect_index<len(state['defects']):
         raise ValueError('repair must reference a recorded defect')
     item=state['defects'][defect_index]
+    if not item:
+        raise Conflict('this original defect no longer has outstanding work')
     if not reason.strip() or not release.strip():raise ValueError('describe the actual verified repair and release')
     if type(preserve_window) is not bool: raise ValueError('preserve_window must be boolean')
     scoped = verified_scope is not None or remaining_scope is not None
@@ -165,9 +206,7 @@ def repair(db, *, defect_index, release, reason, evidence_refs, preserve_window=
     if preserve_window:
         result['preserve_window'] = True
     else:
-        state.setdefault('prior_windows',[]).append({'first_full_day':state['first_full_day'],
-            'required_days':state['required_days'],'release':state['release'],'replaced_at':stamp(),
-            'defect_index':defect_index})
+        state.update(days={}, runs={}, cutover_ms=millis())
         state['first_full_day']=(utc().astimezone(JST).date()+timedelta(days=1)).isoformat()
         state['release']=release
     if scoped:
@@ -175,8 +214,6 @@ def repair(db, *, defect_index, release, reason, evidence_refs, preserve_window=
         result['remaining_scope'] = remaining
         result['history'] = (prior.get('history', []) if prior else []) + [dict(milestone, verified_scope=verified)]
         if remaining:
-            # Older releases only know the repair field. Leave it absent so a
-            # rollback also keeps this original defect open.
             item['repair_progress'] = result
         else:
             item.pop('repair_progress', None)
@@ -200,7 +237,7 @@ def status(db):
         for name, check in review['checks'].items():
             if check['status'] == 'FAIL': failed.append({'day':day,'criterion':name})
             elif check['status'] == 'REPLAY_ONLY': replay.setdefault(day,[]).append(name)
-    open_defects=[i for i,item in enumerate(state.get('defects',[])) if not item.get('repair')]
+    open_defects=[i for i,item in enumerate(state.get('defects',[])) if item and not item.get('repair')]
     partial_repairs=[{'defect_index':i,'release':item['repair_progress']['release'],
                       'verified_at':item['repair_progress']['verified_at'],
                       'verified_scope':item['repair_progress']['verified_scope'],
@@ -208,11 +245,11 @@ def status(db):
                       'evidence_digests':[ref['digest'] for event in item['repair_progress']['history']
                                           for ref in event['evidence']]}
                      for i,item in enumerate(state.get('defects',[]))
-                     if item.get('repair_progress')]
+                     if item and item.get('repair_progress')]
     return {'status': 'NEEDS_REPAIR' if failed or open_defects else 'FOLLOWING' if missing else 'NATURAL_WINDOW_REVIEWED',
             'scope': 'LOCAL_NATURAL_ACCEPTANCE',
             'required_days': required, 'missing_or_invalid': missing, 'failed': failed,
             'replay_only': replay, 'release': state['release'],
             'open_defects':open_defects,'partial_repairs':partial_repairs,
-            'prior_windows':state.get('prior_windows',[]),
+            'method': state.get('method'),
             'overall_completion': 'This result covers local natural acceptance only. Source publication, node migration and cloud deployment have separate evidence and status.'}

@@ -556,8 +556,13 @@ def request(config, run_id, arguments, stdin):
         if not binding['ok'] and method != 'trading.begin_delivery':
             return binding
         if binding['ok']:
-            sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
-                       policy_only=not (method == 'trading.personal' and params.get('operation_records')))
+            project = Path(config['project_dir'])
+            bridge = Path(config['docker_service']['fact_bridge_dir'])
+            policy = sync_facts(project, bridge, allow_missing=True, policy_only=True)
+            if method == 'trading.personal' and params.get('operation_records'):
+                full = sync_facts(project, bridge, allow_missing=True)
+                if {k: v for k, v in full.items() if k != '操作记录.md'} != policy:
+                    raise ValueError('confirmed policy changed during operation capture')
             if config.get('binance_account') and not binding['result'].get('account_snapshot') and capture_account:
                 from binance_accounts import capture, restore_preview
                 check = binding['result']['futures_refresh']

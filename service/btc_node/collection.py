@@ -14,7 +14,7 @@ from . import backup, expiry_files, reader_retention
 from .codec import Conflict, encode, fingerprint, fingerprint_file, millis
 from .retention import BATCH, HASH, OLD_STORE, pages, placeholders, selected
 
-FORMAT = 'BTC_EXPIRY_V2'
+FORMAT = 'BTC_EXPIRY_V3'
 # The immutable owner and original digest form the approval boundary. Children
 # (dependencies, operation bodies, indexes) are discarded with their exact owner.
 FIELDS = {
@@ -148,7 +148,8 @@ def preview(scope, destination=None, *, files=True):
         os.chmod(path, 0o600)
         output.write(encode(header))
     try:
-        extras = {'bridge': expiry_files.bridge, 'orphans': orphans, 'replaced_backups': expiry_files.old_backups}
+        extras = {'bridge': expiry_files.bridge, 'orphans': orphans, 'replaced_backups': expiry_files.old_backups,
+                  'replaced_selections': expiry_files.old_selections}
         for name in [*FIELDS, *(extras if files else ())]:
             stream = extras[name](scope) if name in extras else candidates(scope, name)
             for group in pages(stream, lambda row: row[1]):
@@ -422,11 +423,15 @@ def _apply(db, scope, stream, recovery, selection):
             continue
         if (not page or len(page) > BATCH or len(page) > 1 and sum(size for _, size in page) > 32 * 1024 * 1024):
             raise Conflict('unexpected expiration batch size')
-        if table in ('bridge', 'replaced_backups'):
+        if table in ('bridge', 'replaced_backups', 'replaced_selections'):
             keys = [k for k, _ in page]
             with _batch(db, scope):
-                counts[table] += (expiry_files.remove_bridge(scope, keys) if table == 'bridge'
-                                  else expiry_files.retire_backups(db, keys, recovery))
+                if table == 'bridge':
+                    counts[table] += expiry_files.remove_bridge(scope, keys)
+                elif table == 'replaced_selections':
+                    counts[table] += expiry_files.retire_selections(db, keys, selection)
+                else:
+                    counts[table] += expiry_files.retire_backups(db, keys, recovery)
                 _progress(db, selection, number, counts)
             continue
         keys = [k for k, _ in page if _eligible(scope, table, k)]

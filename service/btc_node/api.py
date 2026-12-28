@@ -83,6 +83,17 @@ def _invoke(database, method, params):
                                 for name in trading.SERVICE_SOURCES}},
                 'pending_operations': database.rows("SELECT operation_id,status,started_ms FROM operations WHERE status<>'COMMITTED'"),
                 'objects': database.rows('SELECT kind,scope,COUNT(*) AS count FROM entities GROUP BY kind,scope')}
+    if method in ('object.put', 'market.freeze'):
+        spec = params['spec']
+        if spec.get('active', True) and spec['kind'] != 'REVIEW':
+            if not isinstance(spec.get('purpose'), str) or not spec['purpose'].strip():
+                raise ValueError('an analytical object needs an explicit current purpose')
+            if not spec.get('valid_until') or millis(spec['valid_until']) <= millis():
+                raise ValueError('provide the end of the current analytical use')
+            for ref in spec.get('dependencies', ()):
+                if ref.get('type') == 'ENTITY' and not objects.available(
+                        objects.get(ref['kind'], ref['object_id'], version=ref.get('version'))):
+                    raise Conflict('a new analytical use cannot cite an expired object')
     if method == 'object.get':
         selected = dict(params)
         scope = selected.pop('scope')
@@ -107,7 +118,7 @@ def _invoke(database, method, params):
         if spec['kind'] == 'ALLOCATION':
             market = spec['payload'].get('market_binding', {})
             reference = objects.get('DECISION', market.get('object_id', ''), version=market.get('version'))
-            if not reference or reference['scope'] != 'PUBLIC' or reference['digest'] != market.get('digest'):
+            if not objects.available(reference) or reference['scope'] != 'PUBLIC' or reference['digest'] != market.get('digest'):
                 raise ValueError('allocation requires the frozen independent market judgement')
         return objects.put(**params)
     if method == 'review.resolve':
@@ -240,6 +251,9 @@ def _write_operation(database, request):
     database.put_blob(encode({'method': method, 'params': params}))
     result = invoke(database, method, params)
     result_digest = database.put_blob(encode(result))
+    if method.startswith('trading.'):
+        from . import acceptance
+        acceptance.observe(database, method, params, result, request_digest, result_digest, millis())
     database.execute('INSERT INTO operations(operation_id,request_digest,status,started_ms,finished_ms,'
                      'result_digest) VALUES(%s,%s,%s,%s,%s,%s)',
                      (operation_id, request_digest, 'COMMITTED', millis(), millis(), result_digest))

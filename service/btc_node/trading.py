@@ -19,7 +19,7 @@ MARKET = 'allocation'
 SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business_versions.py', 'entities.py', 'account_storage.py', 'tasks.py',
                    'database.py', 'codec.py', 'schema.py', 'retention.py', 'collection.py', 'expiry_files.py', 'lifecycle.py', 'backup.py', 'catalog.py',
                    'reader_retention.py', 'reader_store.py', 'reader_prices.py', 'series.py', '__main__.py',
-                   'failures.py', 'fact_views.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
+                   'failures.py', 'acceptance.py', 'fact_views.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
                    'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
@@ -685,16 +685,8 @@ def frozen_market(db, run):
 
 
 def confirmed_files(db):
-    project = Path(db.settings['project'])
-    documents = {}
-    for name in fact_views.NAMES:
-        path = project / name
-        try:
-            original = path.read_bytes()
-        except FileNotFoundError:
-            continue
-        documents[name] = {'digest': fingerprint(original), 'text': original.decode('utf-8')}
-    return documents
+    return {name: {'digest': fingerprint(raw), 'text': raw.decode('utf-8')}
+            for name, raw in fact_views.sources(db).items()}
 
 
 def monthly_commitments(carried, records):

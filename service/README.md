@@ -70,9 +70,9 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 
 自然验收使用已有分析任务的真实输入、状态变化、消费结果及送达证据，不增设写入方，不因日期届满或测试标签自动通过。工程回放、实际采用与业务效果分别记录。
 
-关键缺陷以 `acceptance.defect` 保留失败和受影响窗口，实际修复复验后调用 `acceptance.repair` 绑定缺陷序号、发布及证据。它从次日重开七个完整自然日，原检查与旧窗口历史保留；未解决缺陷始终阻止自然验收通过。
+关键缺陷以 `acceptance.defect` 保留失败和受影响窗口，实际修复复验后调用 `acceptance.repair` 绑定缺陷序号、发布及证据。整体验收从正式切换次日起覆盖连续三个完整日本自然日。按原生任务身份、已结束运行、正式市场、账户、组合及反馈确认真实采用。只存需要核实的阶段凭据，不展开整日原始操作。过期检查退出，未解决缺陷按原编号承接并阻止验收通过。
 
-局部行为纠偏沿现有任务追踪。按问题所需审阅锁定真实输入、完整结果和正文消费；采纳、送达、自然执行及后继效果仍需各自实际证据。`acceptance.repair(preserve_window=true, verified_scope=[...], remaining_scope=[...])` 可在原缺陷编号下记录已修范围，`acceptance.status.partial_repairs` 回读仍待场景；未清空 `remaining_scope` 时该编号仍在 `open_defects`。后续仅能从已记录待办中逐项核实并追加证据，全部完成后才关闭该缺陷。旧的不带范围调用保持原整体关闭语义，保留窗口与历史。安装和合成测试不构成内容验收；具体接续见核心 Skill 的 runtime-maintenance.md。
+局部行为纠偏沿现有任务追踪。按问题所需审阅锁定真实输入、完整结果和正文消费；采纳、送达、自然执行及后继效果仍需各自实际证据。`acceptance.repair(preserve_window=true, verified_scope=[...], remaining_scope=[...])` 可在原缺陷编号下记录已修范围，`acceptance.status.partial_repairs` 回读仍待场景；未清空 `remaining_scope` 时该编号仍在 `open_defects`。后续仅能从已记录待办中逐项核实并追加证据，全部完成后才关闭该缺陷。整体修正重开三日窗口，局部核实不重置窗口。安装和合成测试不构成内容验收；具体接续见核心 Skill 的 runtime-maintenance.md。
 
 `acceptance.status.scope=LOCAL_NATURAL_ACCEPTANCE` 只表示本机自然验收；源码发布、采集节点迁移、云端环境发布和全新任务验证分别核实，不由本机状态推导，也不作为其他操作的一概前置条件。卖竭投影保留附件前30天原料但不将预热行写成派生观测，避免滚动导出边界撤销旧有效值。
 

@@ -223,11 +223,41 @@ class Scope:
         if isinstance(identifier, str) and identifier.startswith(('trading/report/', 'trading/feedback/')):
             self._enqueue(key('DELIVERY', identifier))
 
+    def _original_attempt(self, record):
+        """Only release a completed non-send with the receipt for that exact attempt."""
+        payload = record['payload']
+        status = payload.get('status') or {}
+        if not isinstance(status, dict) or status.get('state') != 'NOT_SENT_CONFIRMED':
+            return True
+        attempt, path = status.get('attempt') or {}, status.get('receipt') or ''
+        if (status.get('attempts') != 1 or attempt.get('delivery_id') != record['object_id']
+                or not attempt.get('attempt_id') or attempt['attempt_id'] not in status.get('attempt_records', {})
+                or not re.fullmatch('receipt-[0-9a-f]{64}[.]json', path)):
+            return True
+        from .trading_delivery import _archived_receipt
+        receipt = _archived_receipt(self.db, record['object_id'], path)
+        if not isinstance(receipt, dict):
+            return True
+        artifact = self.db.value(payload['artifact_digest'])
+        return not (receipt.get('absence_confirmed') is True and receipt.get('attempt_id') == attempt['attempt_id']
+                    and attempt.get('destination') and receipt.get('destination') == attempt['destination']
+                    and artifact.get('destination') == attempt['destination']
+                    and not (payload.get('recovery') or {}).get('attempts'))
+
     def _roots(self):
+        from .entities import Entities
         db = self.db
+        objects = Entities(db)
         for row in db.rows("SELECT entity_key,current_version,kind,object_id,valid_until_ms FROM entities "
-                "WHERE active=1 AND (object_id LIKE 'trading/%%' OR kind IN ('DELIVERY','FACT_PROJECTION','PROFILE')) "
-                "OR (kind='REVIEW' AND object_id LIKE 'trading/cycle/%%/hourly')"):
+                "WHERE active=1 AND (object_id LIKE 'trading/%%' OR kind IN ('DELIVERY','FACT_PROJECTION','PROFILE') "
+                "OR valid_until_ms>%s) OR (kind='REVIEW' AND object_id LIKE 'trading/cycle/%%/hourly')", (self.at,)):
+            if not row['object_id'].startswith('trading/'):
+                record = objects.get(row['kind'], row['object_id'])
+                if row['kind'] == 'DELIVERY':
+                    if not self._original_attempt(record):
+                        continue
+                elif not objects.available(record):
+                    continue
             # Keep authoritative inputs, live obligations and current decisions for
             # replacement. Their execution validity is enforced at the point of use.
             if row['object_id'].startswith(('trading/forecast/', 'trading/research/')) and (
@@ -442,6 +472,8 @@ class Scope:
             suffix = n.rsplit('.', 1)[-1]
             if n.startswith('failure:'):
                 continue  # Failure metadata records closure. Unresolved records use the original receipt.
+            if n.startswith('trading.send.recovery.') and not self.runs:
+                continue  # Only the original live run can attempt another recovery send.
             if n.startswith('trading.public.copy.'):
                 if n not in self.copies and not self.runs:
                     continue
@@ -459,7 +491,7 @@ class Scope:
                 continue
             elif n.startswith('trading.feedback.archive.') or n in (
                        'trading.policy.bootstrap', 'trading.legacy-continuity', 'catalog.raw-directories:strategy',
-                       'catalog.dependencies:strategy', 'rollback.export', 'import:strategy', 'acceptance'):
+                       'catalog.dependencies:strategy', 'rollback.export', 'import:strategy'):
                 continue
             self.metadata.add(n)
             self.blobs.add(row['digest'])
@@ -493,6 +525,12 @@ class Scope:
             # External configuration, real account inputs and unrelated namespaces
             # remain under their own authority. A CAS citation alone does not keep
             # every old copy of the same bytes on every former run path.
+            if (namespace in ('strategy', 'native_inputs', 'native_proofs') and r['kind'] == 'FILE'
+                    and r['expires_ms'] is not None and r['expires_ms'] <= self.at
+                    and not self.runs and Path(path).name not in self.paths):
+                # A current source citation still retains the immutable CAS
+                # bytes. It does not retain every expired draft or run path.
+                continue
             if r['kind'] == 'FILE' and path.endswith(('failure-receipt.json', '-failure.json', '-error.json')) and (
                     r['expires_ms'] is None or r['expires_ms'] > self.at):
                 self.unsettled.add(r['document_key'])
@@ -554,6 +592,9 @@ class Scope:
                     yield row
         elif table in lookup:
             column, ids = lookup[table]
+            if table in ('node_metadata', 'metadata_blobs'):
+                # Restore never inherits permission or progress from the source node.
+                ids = ids - {'maintenance.attempt', 'maintenance.daily', 'maintenance'}
             yield from selected(db, 'SELECT * FROM ' + table + ' WHERE ' + column + ' IN ', ids)
         elif table in ('entity_versions', 'revision_index', 'revision_links', 'dependencies'):
             columns = 'source_key,source_version' if table == 'dependencies' else 'entity_key,version'

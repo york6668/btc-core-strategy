@@ -169,7 +169,7 @@ def _save(db, attempt, stage, **details):
 def _selection(db, root, attempt):
     from . import backup, collection
     from .codec import fingerprint_file
-    path = root / ('expiry-' + attempt['day'] + '.jsonl.gz')
+    path = root / ('expiry-' + attempt['generation'] + '.jsonl.gz')
     preview = attempt.get('preview')
     if preview and path.is_file() and fingerprint_file(path) == preview['manifest_sha256']:
         return path
@@ -186,7 +186,7 @@ def _selection(db, root, attempt):
 
 def _recoverable(db, root, attempt):
     from . import backup
-    path = root / ('live-' + attempt['day'])
+    path = root / ('live-' + attempt['generation'])
     if not path.exists():
         backup.create(db, path)
     verified = backup.verify(path)
@@ -215,9 +215,20 @@ def daily(db):
     root = Path(db.settings['backup_directory'])
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     attempt = db.metadata('maintenance.attempt') or {}
-    if attempt.get('format') != 'LIVE_V2' or attempt.get('state') == 'COMPLETE':
-        attempt = {'day': day, 'format': 'LIVE_V2', 'attempt_id': uuid.uuid4().hex, 'started_ms': millis()}
     approved = db.settings.get('approved_expiry_sha256')
+    preview = attempt.get('preview') or {}
+    # Never carry a consent over to a new selection. Recompute an unapproved
+    # preview after a rule or day change. Never rotate an interrupted purge.
+    obsolete = (attempt.get('format') != 'LIVE_V2' or not attempt.get('generation')
+                or (preview and preview.get('format') != collection.FORMAT))
+    next_day = (attempt.get('state') == 'AWAITING_CONFIRMATION' and attempt.get('day') != day
+                and approved != preview.get('manifest_sha256'))
+    if obsolete or next_day or attempt.get('state') == 'COMPLETE':
+        if db.one('SELECT 1 FROM expiry_progress WHERE singleton=1'):
+            raise Conflict('finish the original expiration before selecting another generation')
+        identifier = uuid.uuid4().hex
+        attempt = {'day': day, 'format': 'LIVE_V2', 'attempt_id': identifier, 'started_ms': millis(),
+                   'generation': day + '-' + identifier}
     if (attempt.get('state') == 'AWAITING_CONFIRMATION'
             and approved != attempt['preview']['manifest_sha256']):
         return {'day': attempt['day'], 'state': attempt['state'], 'preview': attempt['preview']}

@@ -23,6 +23,8 @@ def _editions(saved):
 def get(db, *, document_key, version=None):
     row = db.one('SELECT namespace,path,digest,retention_class,expires_ms FROM documents WHERE document_key=%s', (document_key,))
     saved = db.metadata('failure:' + document_key)
+    if row and row['retention_class'] == 'USE_ENDED':
+        raise ValueError('this failure no longer has an active use')
     if not row and not saved:
         raise ValueError('failure document does not exist')
     if row and not is_receipt(row['path'], db.value(row['digest'])):
@@ -48,13 +50,16 @@ def listing(db, *, after=None, limit=100):
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError('failure page limit must be 1..500')
     keys = {r['document_key'] for r in db.rows(
-        "SELECT document_key FROM documents WHERE kind='FILE' AND "
+        "SELECT document_key FROM documents WHERE kind='FILE' AND retention_class<>'USE_ENDED' AND "
         "(path LIKE '%%failure-receipt.json' OR path LIKE '%%-failure.json' OR path LIKE '%%-error.json')")}
     keys.update(r['name'].split(':',1)[1] for r in db.rows("SELECT name FROM node_metadata WHERE name LIKE 'failure:%%'"))
     selected = sorted(key for key in keys if after is None or key > after)
     items = []
     for key in selected[:limit]:
-        try: items.append(get(db, document_key=key))
+        try:
+            entry = get(db, document_key=key)
+            if entry['state'] == 'OPEN':
+                items.append(entry)
         except ValueError: continue  # similarly named ordinary documents
     return {'failures':items, 'next':selected[limit-1] if len(selected)>limit else None}
 

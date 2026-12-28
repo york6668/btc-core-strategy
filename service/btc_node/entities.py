@@ -84,7 +84,16 @@ class Entities:
         end = (payload.get('result') or {}).get('valid_until') if isinstance(payload.get('result'), dict) else None
         if ((row['valid_until_ms'] is not None and row['valid_until_ms'] <= now) or (end and millis(end) <= now)):
             return None
-        if record['object_id'].startswith('trading/'):
+        if not record['object_id'].startswith('trading/'):
+            if record['kind'] in ('FACT_PROJECTION', 'PROFILE'):
+                from . import fact_views
+                return record if fact_views.current(self.db, record) else None
+            # Outstanding transfers have their own receipt protocol. An old
+            # analytical row without an actual use cannot initiate new work.
+            if (record['kind'] == 'DELIVERY' or not record.get('purpose')
+                    or not row['valid_until_ms']):
+                return None
+        else:
             from . import trading_decisions
             if record['kind'] == 'RESEARCH' and not row['valid_until_ms']:
                 return None
@@ -200,6 +209,8 @@ class Entities:
         state = {'payload': spec['payload'], 'active': bool(spec.get('active', True)),
                  'review_at': spec.get('review_at'), 'valid_until': spec.get('valid_until'),
                  'dependencies': dependencies}
+        if not object_id.startswith('trading/') and spec.get('purpose'):
+            state['purpose'] = spec['purpose']
         account = False
         if kind == 'FACT_PROJECTION':
             from . import account_storage, binance_ledger, trading_accounts
@@ -301,8 +312,9 @@ class Entities:
         cursor = rows[-1]['entity_key'] if len(rows) == limit else None
         visible = []
         for row in rows:
-            if row['kind'] in ('PLAN','DECISION') and not self.available(self.get(row['kind'], row['object_id'])):
-                continue
+            if (row['kind'] in ('PLAN','DECISION') or not row['object_id'].startswith('trading/')):
+                if not self.available(self.get(row['kind'], row['object_id'])):
+                    continue
             if row['kind'] == 'DELIVERY':
                 recovery = self.get('DELIVERY', row['object_id'])['payload'].get('recovery') or {}
                 attempts = recovery.get('attempts', [])
@@ -343,8 +355,7 @@ class Entities:
                             (scope, max(millis(), now_ms), now_ms, after or '', limit + 1))
         truncated = len(rows) > limit
         rows = rows[:limit]
-        visible = [r for r in rows if r['kind'] not in ('DECISION', 'PLAN')
-                   or self.available(self.get(r['kind'], r['object_id']))]
+        visible = [r for r in rows if self.available(self.get(r['kind'], r['object_id']))]
         return {'objects': visible, 'as_of_ms': now_ms, 'truncated': truncated,
                 'next': rows[-1]['entity_key'] if truncated else None}
 

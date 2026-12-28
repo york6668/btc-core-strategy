@@ -808,7 +808,7 @@ def import_snapshot(db, run, material, *, checks):
             uses = set()
             for purpose in ('topup', 'monthly'):
                 fact = objects.get('FACT_PROJECTION', 'confirmed:OPERATIONS:' + purpose + '/' + key, as_of=run['known_at'])
-                data = (fact or {}).get('payload', {})
+                data = (objects.available(fact) or {}).get('payload', {})
                 use = data.get('fields', {}).get('recommendation')
                 if isinstance(use, str) and use and any(ref.get('file') == '操作记录.md' and
                         key in ref.get('quote', '') and use in ref['quote'] for ref in data.get('source_refs', ())):

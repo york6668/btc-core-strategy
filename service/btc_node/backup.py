@@ -231,6 +231,9 @@ def restore(db, source):
                     if directory.is_dir() and re.fullmatch('[0-9a-f]{2}', directory.name):
                         sync_directory(directory)
                 sync_directory(db.blobs.root)
+                # A previous maintenance selection is identity-bound to the original
+                # node and must never run on the restored database.
+                db.execute("DELETE FROM node_metadata WHERE name IN ('maintenance.attempt','maintenance.daily','maintenance')")
                 # Re-evaluate purposes against the restoration time before admission.
                 trim_restored(db, Scope(db, millis()))
                 check(db)

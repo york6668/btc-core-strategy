@@ -98,8 +98,49 @@ def remove_bridge(scope, keys):
     return removed
 
 
+GENERATION = r'[0-9]{4}-[0-9]{2}-[0-9]{2}(?:-[a-f0-9]{32})?'
+BACKUP = re.compile(r'(?:live-)?' + GENERATION)
+SELECTION = re.compile('expiry-' + GENERATION + r'[.]jsonl[.]gz')
+
+
+def old_selections(scope):
+    """Retire only replaced, database-bound previews. A cursor owns its input until verified."""
+    from .collection import identity_of
+    root = scope.db.settings.get('backup_directory')
+    if not root or not Path(root).is_dir():
+        return
+    cursor = scope.db.one('SELECT selection FROM expiry_progress WHERE singleton=1') or {}
+    for path in Path(root).iterdir():
+        if not SELECTION.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+            continue
+        stat = path.stat()
+        if stat.st_mtime_ns // 1000000 >= scope.at:
+            continue
+        with gzip.open(path, 'rb') as stream:
+            header = json.loads(stream.readline(4096))
+        if (header.get('database') != identity_of(scope.db) or header.get('at_ms', scope.at) >= scope.at
+                or not str(header.get('format', '')).startswith('BTC_EXPIRY_')):
+            continue
+        digest = fingerprint_file(path)
+        if digest != cursor.get('selection'):
+            yield [path.name, digest, stat.st_mtime_ns], stat.st_size
+
+
+def retire_selections(db, keys, current):
+    from .collection import _unlink
+    root = Path(db.settings['backup_directory']).resolve(strict=True)
+    count = 0
+    for name, digest, mtime in keys:
+        if not SELECTION.fullmatch(name) or digest == current:
+            raise Conflict('cannot remove an unrelated or current selection')
+        path = root / name
+        if path.is_file() and not path.is_symlink() and path.stat().st_mtime_ns == mtime:
+            count += _unlink(path, digest)
+    return count
+
+
 def _set(db, name):
-    if not re.fullmatch(r'(?:live-)?[0-9]{4}-[0-9]{2}-[0-9]{2}', name):
+    if not BACKUP.fullmatch(name):
         raise Conflict('unrecognized recovery name')
     path = Path(db.settings['backup_directory']).resolve(strict=True) / name
     if path.is_symlink() or (path / 'objects').is_symlink() or (path / 'manifest.json').is_symlink():
@@ -114,7 +155,7 @@ def old_backups(scope):
     if not location or not Path(location).is_dir():
         return
     for entry in sorted(Path(location).iterdir()):
-        if not re.fullmatch(r'(?:live-)?[0-9]{4}-[0-9]{2}-[0-9]{2}', entry.name):
+        if not BACKUP.fullmatch(entry.name):
             continue
         root = _set(scope.db, entry.name)
         manifest = root / 'manifest.json'
