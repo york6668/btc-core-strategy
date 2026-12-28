@@ -169,7 +169,8 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
     result = {'reason': decisions._text(raw.get('reason'), 'holding thesis and measured exposure')}
     reviews = raw.get('assessments')
     if not isinstance(reviews, dict):
-        raise ValueError('assess existing exposures in spot_discipline.assessments; compare holding and reduction even for HOLD')
+        raise ValueError('spot_discipline.assessments must be an object keyed by assessment name. '
+                         'Give assets and compare holding and reduction even for HOLD')
     coverage = holding_scope(view, selected)
     required = set(coverage['required'])
     reviewed, unresolved = set(), set()

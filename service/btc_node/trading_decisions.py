@@ -98,6 +98,13 @@ def _evidence(value, *, required=True):
             if not ((isinstance(field, str) and field.strip()) or
                     (name == 'version' and type(field) is int and field > 0)):
                 raise ValueError(f'evidence[{i}] needs the exact frozen {name}')
+        if kind in ('BLOB', 'ENTITY'):
+            digest = reference['digest']
+            if kind == 'BLOB':
+                digest = digest.removeprefix('sha256:')
+            if not re.fullmatch(r'[0-9a-f]{64}', digest):
+                raise ValueError(f'evidence[{i}].digest is malformed. Take the full {kind} reference '
+                                 'from the current receipt instead of copying the digest')
     return value
 
 

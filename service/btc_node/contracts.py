@@ -168,6 +168,8 @@ MARKET_RESULT = {
                    'of participating versus waiting. Use their joint impact in the author’s scenario implications and participation decision. Keep individual group effects and the original '
                    'observations in assessments, valuations and conditions. The service derives value, crosscheck and invalidation. '
                    'Count overlapping cash-flow or discount-rate effects once. '
+                   'In work mode only, valuations[name].reviewed is a nonempty string explaining why that '
+                   'product premise holds. Only for reviewable names. Put all changes alongside reviewed. '
                    'Write each product valuation once in valuations[name] with '
                    'assessment (current-price judgement), basis (independent value comparison and downside), '
                    'evidence (exact references from this market), optional assets (defaults to name), value_zone '
@@ -399,7 +401,8 @@ TRADING_FIELDS = {
                 'work': {**TEXT, 'description': 'The changes.key of the public worksheet. Supply newly assessed '
                          'fields and one entry per applicable valuation. In REBUILD use work.valuation_facts only as '
                          'observations and submit full new assessments. Only for work.valuation_review.reviewable '
-                         'give reviewed:reason plus changes. Author the new scenarios, findings and live windows.'},
+                         'give reviewed as a reason string plus changed sibling fields. Author the new scenarios, '
+                         'findings and live windows.'},
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'An empty list records no reviews. See review.unchecked_market_conditions for distinct due '
                     'targets and market_review_progress for prior outcomes. Use review.updated_sources to locate '
@@ -460,7 +463,9 @@ TRADING_FIELDS = {
              ['relation', 'reason'])},
          'compensation': {'type': 'object', 'additionalProperties': obj({'primary': TEXT, 'alternatives': STRINGS},
                             ['primary', 'alternatives'])},
-         'decisions': {'type': 'array', 'items': obj(*PERSONAL_DECISION_FIELDS)}, 'reuse': OBJECT},
+         'decisions': {'type': 'array', 'items': obj(*PERSONAL_DECISION_FIELDS)},
+         'reuse': {**OBJECT, 'description': 'Service mapping of explicitly reviewed subjects to exact records. '
+                   'In h.portfolio supply a list of confirmed subjects or omit for full reassessment.'}},
         ['expected_version', 'market', 'conclusion', 'choice', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse', 'spot_discipline'],
     ),
     'review': ({'target': OBJECT, 'condition_id': TEXT, 'outcome': TEXT, 'explanation': TEXT, 'evidence': OBJECTS,

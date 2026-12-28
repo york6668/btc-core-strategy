@@ -680,7 +680,13 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
     changes = []
     spot = portfolio['payload'].get('spot_discipline')
     prior_spot = base.get('allocation_terms', {}).get('spot') or {}
-    impact = lambda item: {name: r['report_impact'] for name, r in item.get('assessments', {}).items() if r.get('report_impact')}
+
+    def impact(item):
+        # The same instruments can be regrouped or renamed between editions.
+        # Each instrument is covered exactly once at adoption.
+        return {asset: row['report_impact'] for row in item.get('assessments', {}).values()
+                if row.get('report_impact') for asset in row['assets']}
+
     plan_changed = bool(spot and prior_spot and any(
         spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets')))
     prior_impact, current_impact = impact(prior_spot), impact(spot or {})
@@ -693,8 +699,9 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         else:
             sources = [text for name, text in current_impact.items() if text != prior_impact.get(name)]
             sources.append(spot['reason'])
+        visible = (displayed['spot'], *trading_report.spot_lead_passages(base))
         after = next((line for source in sources for line in trading_report.sentences(source)
-                      if line not in displayed['spot']), None)
+                      if not any(line in text for text in visible)), None)
         if not after:
             raise Conflict('explain the changed holding action or risk in the adopted holding assessment')
         changes.append({'member': trading_decisions.binding(portfolio),

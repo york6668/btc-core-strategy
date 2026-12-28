@@ -2390,9 +2390,21 @@ def summary(choice):
     else:
         lines.append('本轮已确定的额外补仓合计 ' + totals['confirmed_amount'] + ' U。'
                      + ('、'.join(pending) + '的金额尚未确定，未计入合计。' if pending else ''))
+    from .trading_report import exact_passage
     for key, row in plan['groups'].items():
-        lines.append(action_text(group_actions[key]) + '。' + (row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']) +
-                     scenario_text(row, decision_only=True) + ' ' + row['reconsider_when'])
+        explanation = row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']
+        trigger = row['reconsider_when']
+        # A longer condition can begin with the whole barrier. Keep the
+        # full condition in place, including the evidence still required.
+        if trigger.startswith(explanation) and exact_passage(trigger, explanation):
+            explanation = trigger
+        paragraph = action_text(group_actions[key]) + '。' + explanation + scenario_text(row, decision_only=True)
+        # A group may already explain exactly what evidence would change its
+        # assessment. A substring, another group's text or a trial cannot
+        # substitute for this group's full condition.
+        if not (exact_passage(explanation, trigger) and exact_passage(paragraph, trigger)):
+            paragraph += ' ' + trigger
+        lines.append(paragraph)
     combined = plan.get('combined') or {}
     if 'room_after_next' in combined and sum(row['decision'] == 'BUY' for row in plan['groups'].values()) > 1:
         lines.append(f"按各组同时再补的情景，两币合计余 {Decimal(combined['room_after_next']):.2f} U。")

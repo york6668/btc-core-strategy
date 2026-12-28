@@ -499,7 +499,7 @@ def public_evidence(db, refs, *, required=True, run=None):
     snapshot = material(db, run) if run and refs else None
     known = millis(run['known_at']) if run else millis()
     verified = set()
-    for ref in refs:
+    for i, ref in enumerate(refs):
         if ref['type'] == 'BLOB':
             digest = ref['digest'].removeprefix('sha256:')
             if digest in verified:
@@ -507,7 +507,8 @@ def public_evidence(db, refs, *, required=True, run=None):
             meta = db.metadata('trading.public.' + digest)
             if (not meta or (run and not source_available(db, run, digest, meta, snapshot=snapshot))
                     or (not run and meta.get('valid_until') and millis(meta['valid_until']) <= millis())):
-                raise ValueError('unclassified or expired content cannot enter the public workflow')
+                raise ValueError(f'evidence[{i}] is unavailable for this run. Check the original public '
+                                 'source, observation time and active version')
             verified.add(digest)
         elif ref['type'] == 'ENTITY':
             owner = Entities(db).get(ref['kind'], ref['object_id'], version=ref.get('version'))
@@ -2743,11 +2744,13 @@ def checked_change(db, target, base, record, change, condition_review=None):
     elif record['object_id'] == trading_portfolio.OBJECT_ID:
         spot = record['payload'].get('spot_discipline')
         shown = trading_report.displayed_modules(base)['allocation'].get('spot', '')
+        visible = (shown, *trading_report.spot_lead_passages(base))
         sources = ([trading_portfolio.spot_action(spot), spot['reason'],
                     *(r['report_impact'] for r in spot.get('assessments', {}).values() if r.get('report_impact'))]
                    if spot else [])
         if (path != 'allocation.spot' or change['impact'] not in {'PLAN', 'RISK'} or not spot or
-                before not in shown or after in shown or not any(after in source for source in sources)):
+                not any(before in text for text in visible) or any(after in text for text in visible)
+                or not any(after in source for source in sources)):
             raise Conflict('compare the adopted spot action or risk with its actual previous display')
     else:
         subject = record['payload']['subject']
@@ -3500,13 +3503,13 @@ def feedback(db, run, release, action, params):
         open_notices = {}
         changed_notices = []
         daily_update = False
-        if purpose == 'UPDATE':
+        if purpose == 'UPDATE' or (displayed_correction and obligations):
             status = delivery.context(db, destination=target, at=run['known_at'])
-            daily_update = complete and status['daily_due']
+            daily_update = purpose == 'UPDATE' and complete and status['daily_due']
             open_notices = {item['obligation_id']: item for item in status['obligations']}
             if obligations - open_notices.keys():
                 raise Conflict('use the outstanding feedback for this destination')
-            if not obligations and event:
+            if purpose == 'UPDATE' and not obligations and event:
                 obligations.update(key for key, item in open_notices.items() if event == item['trigger_ref'])
             changed_notices = [open_notices[key] for key in sorted(obligations) if open_notices[key].get('change')]
         changes_to_show = [item['change'] for item in changed_notices]
@@ -3607,7 +3610,7 @@ def feedback(db, run, release, action, params):
                 refs, document, body, position_line)
             if bound_directions:
                 params['decision_coverage'] = {**manual, **bound_directions}
-        if purpose == 'UPDATE':
+        if purpose == 'UPDATE' or displayed_correction:
             for notice in changed_notices:
                 if notice['change']['impact'] == 'PLAN_READY':
                     continue

@@ -126,13 +126,19 @@ def sentences(source):
     return [unit for unit in units if any(c.isalnum() for c in _REFERENCES.sub('', unit))]
 
 
-def exact_passage(source, quote):
-    """Identify one unambiguous passage, including its original sentence boundaries."""
+def passage_span(source, quote):
+    """Return the unique range only when both ends are sentence boundaries."""
     if not isinstance(quote, str) or not quote.strip():
-        return False
+        return None
     spans = list(_sentence_spans(source))
     ends = {end for _, end in spans}
-    return sum(source.startswith(quote, start) and start + len(quote) in ends for start, _ in spans) == 1
+    matches = [(start, start + len(quote)) for start, _ in spans
+               if source.startswith(quote, start) and start + len(quote) in ends]
+    return matches[0] if len(matches) == 1 else None
+
+
+def exact_passage(source, quote):
+    return passage_span(source, quote) is not None
 
 
 def fully_allocated_budget(terms):
@@ -469,6 +475,22 @@ def portfolio_lead(joint):
     text = joint['text']
     reason = joint.get('reason')
     return text + ' ' + reason if reason and reason not in text else text
+
+
+def spot_lead_passages(document):
+    """Spot evidence actually displayed in the adopted lead, even after shortening the item."""
+    from .trading_portfolio import spot_action
+    joint = document.get('portfolio_conclusion') or {}
+    terms = (document.get('allocation_terms') or {}).get('spot') or {}
+    if document.get('limited') or joint.get('placement') != 'lead' or not terms.get('decision'):
+        return ()
+    lead = portfolio_lead(joint)
+    # A readback base carries the item as actually displayed. It can
+    # already omit these lines. Anchor them to the adopted terms and the
+    # verbatim lead, independently of the shortened allocation section.
+    candidates = [spot_action(terms), *(row.get('report_impact') for row in terms.get('assessments', {}).values())]
+    return tuple(text for text in dict.fromkeys(candidates)
+                 if text and exact_passage(lead, text))
 
 
 def intraday_leads(document, notices):

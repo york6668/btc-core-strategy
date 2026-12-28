@@ -411,22 +411,30 @@ def _shared_limit(document, records, protected=()):
                 common_cost.append(sentence)
     # A funding constraint can apply to all scheduled contributions even
     # when the separate extra tranche has a different economic rationale.
-    common_funding = []
+    common_funding, common_funding_risk = [], []
     if all(results[s]['decision'] == 'UNRESOLVED' and
            (results[s].get('account_constraint') or {}).get('kind') == 'FUNDING_GAP' for s in scheduled):
         for field in ('amount_reason', 'gap'):
             for line in sentences(results[scheduled[0]].get(field) or ''):
                 if (not line.endswith(('。', '！', '？', '.')) or line in paired
-                        or line in shared + criteria + common_cost + common_funding or line in source[topup]):
+                        or line in shared + criteria + common_cost + common_funding + common_funding_risk
+                        or line in source[topup]):
                     continue
-                if (all(line in sentences(results[s].get(field) or '') and sentences(source[s]).count(line) == 1
-                        and (field != 'gap' or line in sentences(results[s]['account_constraint']['reason']))
-                        and line not in sentences(results[s].get('material_risk') or '')
-                        for s in scheduled)
-                        and not any(path in {'allocation.' + s for s in scheduled} and line in quote
-                                    for path, quote in protected)):
+                if (not all(line in sentences(results[s].get(field) or '') and sentences(source[s]).count(line) == 1
+                            and (field != 'gap' or line in sentences(results[s]['account_constraint']['reason']))
+                            for s in scheduled)
+                        or any(path in {'allocation.' + s for s in scheduled} and line in quote
+                               for path, quote in protected)):
+                    continue
+                # Clarity about the risk itself must survive consolidation.
+                # A shared funding gap is a joint risk only if every basket
+                # independently adopted it as its entire risk statement.
+                risks = [results[s].get('material_risk') or '' for s in scheduled]
+                if field == 'gap' and all(risk == line for risk in risks):
+                    common_funding_risk.append(line)
+                elif not any(line in sentences(risk) for risk in risks):
                     common_funding.append(line)
-    if not shared and not criteria and not paired and not common_cost and not common_funding:
+    if not any((shared, criteria, paired, common_cost, common_funding, common_funding_risk)):
         return
     # A protected change/lead stays at its original path. If the
     # supplement owns it, reference that item from this basket only.
@@ -436,7 +444,8 @@ def _shared_limit(document, records, protected=()):
     for s in order:
         text = source[s]
         required = [*terms[s].get('required_details', ()), *terms[s].get('required_clauses', ())]
-        removed = shared + (criteria + list(paired.keys() - at_topup) if s == topup else common_cost + common_funding)
+        removed = shared + (criteria + list(paired.keys() - at_topup) if s == topup else
+                            common_cost + common_funding + common_funding_risk)
         for left, right in reversed(list(_sentence_spans(text))):
             if text[left:right] in removed:
                 text = text[:left] + text[right:]
@@ -455,6 +464,8 @@ def _shared_limit(document, records, protected=()):
             return
     if common_cost:
         cuts['allocation.' + scheduled[0]].insert(0, '各组定投的共同机会成本　' + ''.join(common_cost))
+    if common_funding_risk:
+        cuts['allocation.' + scheduled[0]].insert(0, '各组定投金额待定的共同资金风险　' + ''.join(common_funding_risk))
     if common_funding:
         cuts['allocation.' + scheduled[0]].insert(0, '各组定投金额待定的共同原因　' + ''.join(common_funding))
     if shared:
@@ -462,12 +473,19 @@ def _shared_limit(document, records, protected=()):
     return cuts
 
 
+def _can_consolidate(document):
+    if document['limited'] or document.get('pending_review'):
+        return False
+    if document.get('purpose') == 'CORRECTION':
+        return bool(document.get('corrects') and document.get('correction_reason'))
+    return document.get('purpose') in ('DAILY', 'UPDATE') and not document.get('correction_reason')
+
+
 def consolidate_observations(document, notices, coverage):
     """Deduplicate only whole, verbatim observations when freezing a new edition."""
-    from .trading_report import (_sentence_spans, displayed_modules, lead_excerpts, portfolio_lead,
-                                 sentences)
-    if (document.get('purpose') not in ('DAILY', 'UPDATE') or document['limited']
-            or document.get('pending_review') or document.get('correction_reason')):
+    from .trading_report import (_sentence_spans, displayed_modules, lead_excerpts, passage_span,
+                                 sentences, spot_lead_passages)
+    if not _can_consolidate(document):
         return False
     modules = displayed_modules(document)
     presentation = document.get('presentation') or {}
@@ -511,17 +529,18 @@ def consolidate_observations(document, notices, coverage):
             kept = sentences(result)
             previous.update(kept)
             previous.update(zip(kept, kept[1:]))
-    # The current spot action is already in the portfolio lead. Keep every
-    # asset-specific reason and any passage required by a pending notice.
-    joint = document.get('portfolio_conclusion') or {}
+    # Remove an adopted action or impact only as a whole. A protected
+    # passage stays in the specific item, even if also shown in the lead.
     spot = modules['allocation'].get('spot', '')
-    if joint.get('placement') == 'lead' and spot:
-        lead = set(sentences(portfolio_lead(joint)))
-        units = list(_sentence_spans(spot))
-        if len(units) > 1 and spot[slice(*units[0])] in lead:
-            rest = spot[units[0][1]:].strip()
-            if safe('allocation.spot', spot, rest):
-                changes['allocation.spot'] = [rest]
+    rest = spot
+    for passage in spot_lead_passages(document):
+        if span := passage_span(rest, passage):
+            left, right = span
+            reduced = ' '.join(x for x in (rest[:left].rstrip(), rest[right:].lstrip()) if x)
+            if safe('allocation.spot', spot, reduced):
+                rest = reduced
+    if rest != spot:
+        changes['allocation.spot'] = [rest]
     if not changes:
         return False
     document['presentation'] = {**presentation, 'shorten': {**presentation.get('shorten', {}), **changes}}
@@ -531,8 +550,7 @@ def consolidate_observations(document, notices, coverage):
 def consolidate_allocation(document, records, notices, coverage):
     """Preserve the full frozen copy, explicit excerpts and historical rendering."""
     from .trading_report import check_allocation_amounts, lead_excerpts
-    if (document.get('purpose') not in ('DAILY', 'UPDATE') or document['limited']
-            or document.get('pending_review') or document.get('correction_reason')):
+    if not _can_consolidate(document):
         return
     presentation = document.get('presentation', {})
     others = presentation.get('shorten', {})

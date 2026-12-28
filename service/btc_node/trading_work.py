@@ -93,8 +93,10 @@ def valuation_review(context, changes):
     reasons = [name for name, applies in (
         ('NO_PRIOR', not prior), ('METHOD_CHANGED', review.get('method_reassessment')),
         ('EXPIRED', changes['expired_inputs'])) if applies]
-    return {'mode': 'REBUILD' if reasons else 'REVIEW', 'reasons': reasons,
-            'reviewable': [] if reasons else sorted(k for k, row in prior.items() if row)}
+    reviewable = [] if reasons else sorted(k for k, row in prior.items() if row)
+    return {'mode': 'REBUILD' if reasons else 'REVIEW', 'reasons': reasons, 'reviewable': reviewable,
+            **({'reviewed': 'Nonempty string per product explaining why its prior premise still holds. '
+                            'Put changed fields next to reviewed, never inside it.'} if reviewable else {})}
 
 
 def public(context, changes):
@@ -133,9 +135,8 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
     if not isinstance(proposal, dict):
         raise ValueError('each reviewed valuation needs an edit or an explicit confirmation')
     fields = dict(proposal)
-    use = fields.pop('reviewed', None)
-    if use is not None:
-        dec._text(use, 'why the cited economic premise still holds for ' + name)
+    if 'reviewed' in fields:
+        dec._text(fields.pop('reviewed'), 'reviewed (text explaining why this product premise still holds)')
         if not base:
             raise Conflict('supply the full valuation without reviewed. See work.valuation_review and work.valuation_facts')
         renew = ((context.get('review') or {}).get('replace_inputs') or {}).get(name, {})

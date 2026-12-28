@@ -633,10 +633,11 @@
         const writing = pick(view.writing || {}, ['copy_ready','previous_public','shared_public_sentences',
           'public_risk_updates','legacy_review_required','market_review','condition_reviews']);
         if (part === 'prices') {
-          const values = Object.fromEntries(Object.entries(previous.valuations).map(([name,row]) =>
-            [name,pick(row,['assets','assessment','basis','reference','price_implication','holding_value_gap','condition_ids','thesis_keys'])]));
+          // The service has withdrawn stale terms and unreviewable prices.
+          // Read the surviving operating case and bounds before affirming it.
           return {...binding,valuation_review:w.valuation_review,valuation_facts:w.valuation_facts,
-            live_books:w.live_books,drivers:view.driver_requests,review:pick(review,pricing),valuations:values,
+            live_books:w.live_books,drivers:view.driver_requests,review:pick(review,pricing),
+            valuations:previous.valuations,scenario_sources:previous.scenario_sources,cross_market:previous.cross_market,
             holding_fields:view.holding_inputs,holding_input_gaps:view.holding_input_gaps,auxiliary:view.auxiliary,
             active_research:view.research};
         }
@@ -677,7 +678,12 @@
         protection_due:view.protection_due};
       if (part !== 'main') throw Error('personal parts: main, positions, funds, prices, scenarios');
       const inputs = Object.entries(w.market_inputs || {});
-      return {...common,policy_status:view.policy_status,
+      const refresh = hedge.account?.futures_refresh;
+      const current = refresh && {...pick(refresh,['instrument','leg','confirmed_as_of','confirmed_status','coverage',
+        'local_check','orders_through','pending_short','btc_exposure']),
+        readonly_api:refresh.readonly_api && pick(refresh.readonly_api,['symbol','completed_at','last_positions_at',
+          'commission_quote','positions','open','conditional','execution_check'])};
+      return {...common,policy_status:view.policy_status,cycle_evidence:w.cycle_evidence,
         ...pick(w,['market','market_valid_until','market_keys','previous_available','evidence','expected_version','members','policies','review',
                    'spot_comparisons','equity_references','scenario_review','previous_choice','cloud_reviews']),
         market_inputs:Object.fromEntries(inputs.filter(([k]) => !k.startsWith('valuation/') &&
@@ -688,11 +694,12 @@
           .filter(([,v]) => Object.keys(v).length)),
         account:pick(w.account,['reference','account_window_start','position_owner','evidence_checks','trading_bots_refresh']),
         planning_funds:{...pick(funds,['ledger','valuation_fx','valuation_as_of','complete','total_usd','balances','wallets',
-          'eligible','eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
+          'eligible','eligible_as_of','cash_sources','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','monthly_refs','disputed_refs','exposures']),
           spot_settlement:settlement && omit(settlement,['observed','coverage'])},
         prior_topup:omit(w.prior_topup || {},['groups','cash']), displayed_topup:w.displayed_topup,
-        hedge:{...omit(hedge,['account','market']),account:hedge.account && omit(hedge.account,['futures_refresh','native_spot','assets'])},
+        hedge:{...omit(hedge,['account','market']),account:hedge.account && {
+          ...omit(hedge.account,['futures_refresh','native_spot','assets']),futures_refresh:current}},
         spot:pick(spot,['basis','assets','native_spot','assessment_scope']),parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
     }
     function closed(view, periods) {
@@ -720,6 +727,7 @@
       // window in this call. The host validates each exact request as well.
       const checked = Date.now();
       const recent = [];
+      let closeAt = 0;
       for (const [i, window] of windows.entries()) {
         if (window && typeof window==='object' && Object.hasOwn(window,'count')) {
           if ('start' in window || 'end' in window)
@@ -728,10 +736,29 @@
           continue;
         }
         const end = window?.end;
-        if (typeof end === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(end) && Date.parse(end) > checked)
+        if (typeof end !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(end) || !(Date.parse(end) > checked)) continue;
+        const stop = Date.parse(end), start = Date.parse(window.start);
+        // A fixed, already started hourly observation can cross the hour
+        // while the request is in flight. Coalesce just this last interval,
+        // within one native command's wait budget. Never roll or shorten it.
+        if (window.step_seconds !== 3600 || stop - checked > 30000 || stop % 3600000 ||
+            typeof window.start !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(window.start) ||
+            !(0 <= start && start <= checked) || start % 3600000 || stop-start > 240*3600000 ||
+            !Array.isArray(window.venues) || !window.venues.length || new Set(window.venues).size !== window.venues.length)
           throw error('NOT_SUBMITTED','public','第 ' + (i+1) + ' 段尚未闭合，本批窗口均未提交。' +
             '核验时点 ' + new Date(checked).toISOString() + '，指定终点 ' + end + '。' +
             '在此终点前不要重试。常规对照用 h.observe([{step_seconds,count,venues}])，保留指定区间。');
+        closeAt = stop;
+      }
+      if (closeAt) {
+        const live = await get('public');
+        const left = closeAt - Date.now();
+        if (!Array.isArray(live.work?.live_books) || left > 30000 ||
+            ![closeAt-3600000,closeAt].includes(Date.parse(live.market_cutoff)))
+          throw error('NOT_SUBMITTED','public','未核实本轮未冻结的对应整点，本批窗口均未提交。');
+        if (left > 0) await new Promise(resolve => setTimeout(resolve,left));
+        if (Date.now() < closeAt)
+          throw error('NOT_SUBMITTED','public','未到原观察时点，本批窗口均未提交。');
       }
       if (recent.length) {
         const current = await get('public');
@@ -839,6 +866,39 @@
       }
       return put('assess_feedback',label,body);
     }
+    // The report author chooses purpose, recipients' outstanding items and
+    // what has changed. Take the source identities from one writing view.
+    // Preview has no write, freeze, send or acknowledgement side effects.
+    async function preview(w, input) {
+      const source = w?.writing_inputs, a = source?.allocation;
+      if (!a?.portfolio || !a.members || Array.isArray(a.members) ||
+          !Object.hasOwn(w,'base_report_id') || w.base_report_id !== (w.report_base?.report_id ?? null))
+        throw Error('use one complete feedback writing_inputs view after current adoption');
+      if (!['DAILY','UPDATE','CORRECTION'].includes(input?.purpose) ||
+          typeof input.complete !== 'boolean' || !input.reason?.trim() ||
+          !Number.isFinite(Date.parse(input.assessed_at)) || !Array.isArray(input.obligation_ids) ||
+          ['decisions','base_report_id','public_copy_id','destination'].some(k=>Object.hasOwn(input,k)))
+        throw Error('supply purpose, complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
+          'The writing view binds the base and decisions. Use the separate public procedure for limited risk.');
+      if (input.purpose === 'CORRECTION' && !input.event_ref)
+        throw Error('identify the original correction event in event_ref');
+      if (input.supersedes !== undefined &&
+          (!input.supersedes?.report_id || !input.supersedes.reason?.trim()))
+        throw Error('identify the actual report or outstanding draft being replaced with {report_id,reason}');
+      const decisions = [source.public?.decision,a.portfolio,...Object.values(a.members).map(m=>m?.source)];
+      if (source.hedge_advice) decisions.push(source.hedge_advice.source);
+      if (decisions.some(d=>!d?.kind || !d.object_id || !Number.isInteger(d.version) ||
+            !/^[0-9a-f]{64}$/.test(d.digest)) ||
+          new Set(decisions.map(d=>d.object_id)).size !== decisions.length)
+        throw Error('missing or duplicate decision identity. Refresh the adopted writing inputs.');
+      const request = {changes:{},...input,base_report_id:w.base_report_id,decisions};
+      const draft = await get('preview_report',request);
+      if (!draft?.body || draft.base_report_id !== request.base_report_id ||
+          !Number.isFinite(Date.parse(draft.assessed_at)) || !/^[0-9a-f]{64}$/.test(draft.public_copy_id))
+        throw Error('verify the preview time, original base and public copy before freezing');
+      const params = copy({...request,assessed_at:draft.assessed_at,public_copy_id:draft.public_copy_id});
+      return {draft,params};
+    }
     function market(label, key, body) {
       if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
       return put('market',label,{evidence:[],...body,work:key});
@@ -896,17 +956,29 @@
       return put('hedge_advice',label,d);
     }
     async function portfolio(label,key,body) {
-      if (!key || !Array.isArray(body?.decisions) || !Array.isArray(body?.reuse))
-        throw Error('supply the personal key, decisions array and list of confirmed reuse subjects');
-      if (Object.hasOwn(body.spot_discipline || {},'decision'))
-        throw Error('omit spot_discipline.decision. Assess each actual exposure in spot_discipline.assessments');
+      if (!key || !Array.isArray(body?.decisions))
+        throw Error('supply p.changes.key and the decisions array');
+      const {reuse:confirmed=[]} = body;
+      if (!Array.isArray(confirmed))
+        throw Error('h.portfolio takes reuse as a list of confirmed subjects. Omit it when assessing every member');
+      const assessed = body.spot_discipline?.assessments;
+      if (Object.hasOwn(body.spot_discipline || {},'decision') || !assessed ||
+          typeof assessed !== 'object' || Array.isArray(assessed))
+        throw error('NOT_SUBMITTED','portfolio_decision','spot_discipline 只交理由和逐项判断。' +
+          'assessments 用 {名称:{assets:[…],decision,…}} 映射。顶层动作由服务汇总。减持另给 reductions、cases。');
       const {work:w,current} = await get('personal',{view:'work',key});
       if (('expected_version' in body && body.expected_version !== w.expected_version) ||
           ('market' in body && ['kind','object_id','version','digest'].some(k => body.market[k] !== w.market[k])))
         throw Error('portfolio or market changed');
       const reuse = {}, reviews = copy(body.member_reviews || {});
+      // An omitted reuse list never authorizes automatic carry-over.
+      const covered = [...body.decisions.map(item => item?.subject), ...confirmed];
+      const missing = Object.keys(w.members).filter(k => !covered.includes(k));
+      if (missing.length || new Set(covered).size !== covered.length ||
+          covered.some(k=>typeof k !== 'string' || !Object.hasOwn(w.members,k)))
+        throw Error('assess each work.members subject once or explicitly confirm reuse. Missing: ' + missing.join(', '));
       const entries = body.decisions.map(item => decision(w,w.members[item.subject],item));
-      for (const subject of body.reuse) {
+      for (const subject of confirmed) {
         const v = current[subject];
         if (!w.members[subject] || !v?.digest || !reviews[subject] || Object.hasOwn(reuse,subject))
           throw Error('supply an independent review for each reused member');
@@ -997,6 +1069,28 @@
       }
       return result;
     }
+    // Use the same verified personal inputs for the author's selected
+    // baskets, contract and monthly alternatives. A gap in one quotation
+    // cannot replace another leg, currency or holding interval.
+    async function pricing(label, key, options) {
+      if (!key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
+          Object.keys(options).some(k=>!['baskets','amounts','protect','refresh'].includes(k)))
+        throw Error('use a short pricing label, current personal key and {baskets,amounts,protect,refresh}');
+      const {baskets=[],amounts={},protect=false,refresh=false} = options;
+      if (!Array.isArray(baskets) || (protect && (label+'-BTCUSDT-PERP').length > 64) ||
+          !amounts || Array.isArray(amounts) || typeof amounts !== 'object' ||
+          (!baskets.length && !Object.keys(amounts).length && !protect))
+        throw Error('select spot baskets, monthly alternatives or a contract comparison');
+      const p = await get('personal',{view:'work',key});
+      if (p.changes?.key !== key || p.changes.expired ||
+          baskets.some(k=>typeof k !== 'string' || !Object.hasOwn(p.work.spot_comparisons || {},k) ||
+                         label.length + k.length + 1 > 64) ||
+          Object.entries(amounts).some(([k,values])=>p.work.policies?.[k]?.kind !== 'MONTHLY' ||
+            !Array.isArray(values) || values.some(x=>typeof x !== 'string' || !x.trim())))
+        throw Error('check current work.spot_comparisons and each MONTHLY subject with its amount strings');
+      const q = await compare(label,baskets,protect,refresh);
+      return {p,q,monthly:await monthly(p.work,q,amounts)};
+    }
     async function monthly(work,quotes,sizes) {
       // No defaults for the analyst's proposed tranches. The service adds
       // zero and the full budget and rechecks each matching book and fee.
@@ -1020,13 +1114,53 @@
       }
       return results;
     }
+    const finish = () => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
+      argv:[...argv,'finish','--run-id',pin.run_id],keepOutput:false});
+
+    // The author explicitly asks to close a reviewed quiet cycle. The service
+    // can override silence. Then retain the assessment and continue the same
+    // run. Never close on a stale comparison, unresolved receipt or due sample.
+    async function closeIfSilent(label, check, input) {
+      const {p,f} = check || {};
+      if (input?.outcome !== 'SILENT' || !p?.changes?.key || p.changes.expired ||
+          (Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms <= Date.now()) ||
+          !f?.base_report_id || f.report_base?.report_id !== f.base_report_id)
+        throw Error('use the current h.checks() result and the explicit SILENT assessment after review');
+      const assessment = await assess(label,f,input);
+      if (assessment?.outcome !== 'SILENT') return {assessment,finished:false};
+      let next;
+      try { next = await checks(); }
+      catch (e) {
+        return {assessment,finished:false,recheck:{state:e.state || 'UNKNOWN',reason:e.message}};
+      }
+      const now = next.f, due = next.p.protection_due;
+      const empty = a=>Array.isArray(a) && !a.length;
+      const confirmed = now.feedback_assessment;
+      if (next.p.changes?.key !== p.changes.key || next.p.changes.expired ||
+          (Number.isFinite(next.p.changes.expires_ms) && next.p.changes.expires_ms <= Date.now()) ||
+          now.base_report_id !== f.base_report_id || now.report_base?.report_id !== f.base_report_id ||
+          confirmed?.outcome !== 'SILENT' || !assessment.decided_at || confirmed.decided_at !== assessment.decided_at ||
+          confirmed.reason !== assessment.reason || confirmed.recorded_by !== 'ASSESS_FEEDBACK' ||
+          now.daily_due !== false || now.portfolio_risk_update || now.allocation_correction_due ||
+          now.monthly_comparison_due || !empty(now.allocation_updates) || !empty(now.due_obligation_ids) ||
+          !empty(now.pending) || !empty(now.reconcile) || !empty(now.archived_attempts) ||
+          (now.pending_public_risks && !empty(now.pending_public_risks)) ||
+          due?.due !== 0 || !empty(due.items) || due.truncated || due.history_gap || due.unverified_receipts)
+        return {assessment,finished:false,recheck:next.summary};
+      const done = await finish();
+      let receipt;
+      try { receipt = JSON.parse(done.output); } catch (_) { /* Inspect the original command. */ }
+      if (done.state !== 'COMPLETED' || receipt?.status !== 'FINISHED' ||
+          receipt.run_id !== pin.run_id || receipt.commit !== pin.commit || !receipt.finished_at)
+        return {assessment,finished:null,operation:pick(done,['key','state','session_id','exit_code'])};
+      return {assessment,finished:true,receipt};
+    }
     return {
-      open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, copy,
-      offers, checks, sample, measured, assess,
+      open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, pricing, copy,
+      offers, checks, sample, measured, assess, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
-      finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
-        argv:[...argv,'finish','--run-id',pin.run_id],keepOutput:false})
+      closeIfSilent, finish
     };
   }
   return {client, submit, poll, run, reads, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};
