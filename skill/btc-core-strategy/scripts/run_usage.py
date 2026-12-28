@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read runtime usage and optionally update its existing defect; never estimate quota charges."""
 import argparse
+import hashlib
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 import json
@@ -16,7 +17,7 @@ FIELDS = ('input_tokens', 'cached_input_tokens', 'output_tokens')
 ORDINARY_MEDIAN_TARGET = 14
 
 
-def execution_errors(output):
+def execution_errors(output, *, thread_id=None):
     """Inspect execution envelopes, not arbitrary successful stdout or examples."""
     found = {}
 
@@ -65,6 +66,25 @@ def execution_errors(output):
                     fenced = not fenced
                     continue
                 if fenced:
+                    continue
+                # A caught trading refusal is printed as its own native
+                # text item. Match only this run's operation envelope, never
+                # documentation, a different thread, or a successful cat.
+                refusal = re.fullmatch(
+                    r'Error: hourly:([0-9a-f-]{36}):([a-z_]+):[a-zA-Z0-9_-]{1,64} '
+                    r'(REJECTED|UNKNOWN|NOT_SUBMITTED) (.+)', line)
+                if (refusal and thread_id and refusal[1] == thread_id
+                        and (failed or (line == value.strip() and location.endswith('/text')))):
+                    # Retry labels and run ids do not identify the cause.
+                    # Keep private messages out of persistent usage reports.
+                    detail = hashlib.sha256(refusal[4].encode()).hexdigest()[:16]
+                    signature = f'trading.{refusal[2]} {refusal[3]} {detail}'
+                    stopped = (refusal[2] == 'begin_delivery' and refusal[3] == 'REJECTED'
+                               and refusal[4].startswith('dispatch stopped before sending: ')
+                               and 'BTCUSDT-PERP ' in refusal[4])
+                    observed |= remember(signature, location + '/line/' + str(i + 1))
+                    if stopped:
+                        found[signature]['control'] = 'REPRICE_BEFORE_SEND'
                     continue
                 if failed and re.match(r'^[\w.]*(?:Error|Exception):', line):
                     observed |= remember(line, location + '/line/' + str(i + 1), int(terminal.group(1)) if terminal else None)
@@ -164,6 +184,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     turn_errors = {}
     errors = Counter(); aborted = set(); waits = 0; short_waits = 0; compactions = 0
     error_occurrences = []; seen_errors = set()
+    control_occurrences = []
     short_exec_calls = {}; short_exec_yields = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
@@ -176,13 +197,16 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             'research_tool_observed': False, 'delivery_tool_observed': False, 'wait_calls': 0, 'short_wait_calls': 0,
             'short_exec_calls': 0, 'short_exec_yields': 0})
     def record_errors(output, call_id, line_number, execution_id=None):
-        for error in execution_errors(output):
+        for error in execution_errors(output, thread_id=thread_id):
             key = (call_id, error['signature'])
             native_key = (execution_id, error['signature']) if execution_id else None
             if key in seen_errors or (native_key and native_key in seen_errors):
                 continue
             seen_errors.add(key)
             if native_key:seen_errors.add(native_key)
+            if error.get('control'):
+                control_occurrences.append(dict(control=error['control'], call_id=call_id, line=line_number))
+                continue
             errors[error['signature']] += 1
             owner = calls.get(call_id) or active_turn
             if owner:
@@ -305,7 +329,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     totals = {key: sum(v[key] for v in usage.values()) if usage and all(key in v for v in usage.values()) else None for key in FIELDS}
     return dict(totals, model_roundtrips=len(usage) if usage else None, tool_calls=len(calls),
                 completed=complete, completed_at=completed_at, failed_or_interrupted=bool(aborted - completed),
-                error_counts=dict(errors), error_occurrences=error_occurrences,
+                error_counts=dict(errors), error_occurrences=error_occurrences, control_occurrences=control_occurrences,
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
                 wait_calls=waits, short_wait_calls=short_waits, compactions=compactions,
                 short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields),
