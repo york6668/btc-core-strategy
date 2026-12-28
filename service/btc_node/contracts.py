@@ -1,5 +1,4 @@
 """Discoverable input contracts for business tools; payloads remain domain-owned."""
-from .trading_accounts import OVERVIEW_GAPS, WEB_GAPS
 
 
 def obj(properties, required=()):
@@ -255,7 +254,7 @@ PERSONAL_RESULT = {
                    'Leave unknown spot_change null. With verified BTC exposure, basis_sensitivity compares unchanged perpetual-minus-spot basis and the P&L shift per unit increase. Keep it conditional. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
                    'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs. '
-                   'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. Use UNRESOLVED and gap when the holdings evidence is unavailable.',
+                   'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. NOW needs an observed short, both order scopes and a verified partial amount within current ask depth. If the position is unknown compare both branches without NOW or size.',
 }
 PERSONAL_DECISION_FIELDS = (
     {'subject': TEXT, 'expected_version': BUSINESS_VERSION, 'policy_basis': TEXT,
@@ -281,13 +280,16 @@ CLOUD_REVIEW = obj({
 
 TRADING_FIELDS = {
     'book_quote': ({'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
+                    'funding_basket': {**TEXT, 'description': 'Only for a chosen stablecoin conversion after account binding. '
+                                       'Name the active basket with the actual stablecoin symbol to include its missing '
+                                       'fee in the next signed read. Omit for indicative quotes.'},
                     'basket': {**TEXT, 'description': 'Instead of symbol, supply one active spot_comparisons key alone. '
                                'Check gaps before passing topup_comparison to trading.personal.'},
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, []),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT}, ['market']),
     'public': ({'condition': {**CONDITION_LOOKUP, 'description': 'Read the sources array by digest via trading.source. '
-                    'prior_review, origin and target matches have separate provenance. Check native coverage before '
-                    'any web review. A filtering error is not a source failure.'}, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
+                    'prior_review, origin and target matches have separate provenance. Use native sources only. '
+                    'A filtering error is not a source failure.'}, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'source_history': obj({'version': {**BUSINESS_VERSION, 'description':
                     'An exact revision returns its public source_index including issuer_sources. Filter by host or match for cited sources and registered_only receipts.'},
                     'host': {**TEXT, 'description':
@@ -308,12 +310,6 @@ TRADING_FIELDS = {
                           'title/URL fragment. Use trading.source to check the scope and date of the cited original.'},
                       'before': {**BUSINESS_VERSION, 'description': 'Use next_before for earlier decisions of that subject.'}},
                       ['subject']),
-                  'overview_check': {'type': 'string', 'enum': sorted(OVERVIEW_GAPS),
-                      'description': 'Only an actual failed wallet review requested by personal_ready.evidence_checks '
-                                     'with REVIEW_WEB. Do not report a failure for an unattempted read or USE_LOWER_BOUND.'},
-                  'futures_check': {'type': 'string', 'enum': list(WEB_GAPS),
-                      'description': 'Only a failed REVIEW_WEB for futures before binding. Read personal_ready first. '
-                          'Use signed main-account positions before any authorized review.'},
                   'monthly_comparison': obj({'subject': TEXT, 'amounts': STRINGS, 'research_amounts': OBJECT,
                       'evidence': {**OBJECTS, 'description': 'Direct spot book sources for this market and run. '
                                    'Include the same sources in the monthly decision.'}}, ['subject', 'evidence']),

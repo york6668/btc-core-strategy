@@ -551,7 +551,7 @@ def bot_wallet(body):
 
 
 def spot_fee(body, pair):
-    """Use one dated, symmetric taker rate only if its payment basis is unambiguous."""
+    """Keep a dated, symmetric rate even when the payment asset is not established."""
     try:
         item = body['queries']['fee.' + pair]
         start, at = item['request_ms'], item['as_of_ms']

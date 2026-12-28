@@ -434,25 +434,6 @@ def read_native_result(config, root, outcome, *, receiving_run=None):
                for key in ('started_at', 'completed_at')}}
 
 
-def _assistant_review_source(config, response):
-    """Locate the project's private review thread only for an open, post-freeze comparison."""
-    result = response.get('result') or {}
-    if (not response.get('ok') or not result.get('market')
-            or not (result.get('account_snapshot') or {}).get('reference')
-            or not (result.get('assistant_review_receipt') or
-                    any(r.get('disposition') == 'PENDING' for r in result.get('cloud_reviews', ())))):
-        return response
-    # A scheduled run can have a different working directory from the bound project.
-    try:
-        entry = (Path(config['project_dir']) / 'AGENTS.md').read_text(encoding='utf-8')
-    except (OSError, UnicodeError):
-        return response
-    matches = re.findall(r'\[原助手活动与私聊\]\((https://chatgpt\.com/dots/[a-zA-Z0-9~-]+\?roomId=[a-zA-Z0-9-]+)\)', entry)
-    if len(matches) != 1:
-        return response
-    return {**response, 'result': {**result, 'assistant_review_source': matches[0]}}
-
-
 def request(config, run_id, arguments, stdin):
     key = hashlib.sha256(run_id.encode()).hexdigest()
     root = Path(config['release_root']).resolve()
@@ -475,6 +456,9 @@ def request(config, run_id, arguments, stdin):
     params = value.get('params', {})
     if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:
         raise ValueError('supply only the method, its parameters and the stable write identity')
+
+    if method == 'trading.personal' and params.keys() & {'overview_check', 'futures_check'}:
+        raise ValueError('本轮只用原生核对结果绑定账户。不要传网页处置字段。')
 
     def call(name, supplied, operation=None):
         envelope = {'method': name, 'params': {**supplied, 'run_ref': run_id}}
@@ -524,9 +508,11 @@ def request(config, run_id, arguments, stdin):
         if preview:
             from binance_accounts import capture
             capture(config, run, Path(config['docker_service']['fact_bridge_dir']), preview=True,
-                    local_check=status, spot_ref=main.get('spot_ref'))
+                    local_check=main.get('spot_blocked') or status, spot_ref=main.get('spot_ref'))
             # Only the service readback can establish an actionable position.
             binding = call('trading.personal_ready', {})
+            if (binding.get('result') or {}).get('evidence_checks', {}).get('account', {}).get('next') == 'RECONCILE':
+                return {'ok': False, 'error': 'Conflict', 'message': '本次主账户身份或回执尚未核清，保留原操作，不切换通道。'}
         if status and binding.get('ok') and not binding['result'].get('account_snapshot'):
             for scope in ('futures_refresh', 'trading_bots_refresh', 'spot_fees_refresh', 'main_account_refresh'):
                 if scope in binding['result']:
@@ -578,28 +564,16 @@ def request(config, run_id, arguments, stdin):
             sync_facts(Path(config['project_dir']), Path(config['docker_service']['fact_bridge_dir']), allow_missing=True,
                        policy_only=not (method == 'trading.personal' and params.get('operation_records')))
             if config.get('binance_account') and not binding['result'].get('account_snapshot') and capture_account:
-                from binance_accounts import capture, pending_reviews, restore_preview, review_scopes
+                from binance_accounts import capture, restore_preview
                 check = binding['result']['futures_refresh']
                 totals = binding['result'].get('spot_totals_refresh', {})
                 checks = binding['result'].get('evidence_checks') or {}
-                due = pending_reviews(checks, params if ordinary_personal else {})
-                for field in ('overview_check', 'futures_check'):
-                    if field in params and not review_scopes(checks, field):
-                        raise ValueError('仅在对应账户范围确需网页复查且实际未补齐时提供失败原因')
-                ready = capture(
+                capture(
                     config, run, Path(config['docker_service']['fact_bridge_dir']),
                     binding['result'].get('valuation_products', {}),
                     local_check=totals.get('local_check') or check.get('local_check'),
                     spot_ref=binding['result'].get('main_account_refresh', {}).get('spot_ref'),
-                    evidence_checks=checks,
-                    overview_check=params.get('overview_check') if ordinary_personal else None,
-                    futures_check=params.get('futures_check') if ordinary_personal else None)
-                if not ready:
-                    waiting = '、'.join(f"{field}（{'、'.join(keys)}）" for field, keys in due.items())
-                    return {'ok': False, 'error': 'Conflict',
-                            'message': waiting + ' 尚未核实，个人快照暂未绑定。'
-                            '只复查 evidence_checks 中 REVIEW_WEB 指向的缺项，回读 trading.personal_ready。'
-                            '已尝试且未能补齐时用 trading.personal 的对应字段说明实际缺口。'}
+                    evidence_checks=checks)
                 imported = call('trading.import_accounts', {}, 'trading-accounts:' + key)
                 if not imported['ok']:
                     restore_preview(run, Path(config['docker_service']['fact_bridge_dir']), imported)
@@ -612,7 +586,4 @@ def request(config, run_id, arguments, stdin):
         params = {**params, 'expected_destination': config['report_destination']}
     if method == 'trading.research' and params.get('outcome') is not None:
         params = {**params, 'outcome': read_native_result(config, root, params['outcome'], receiving_run=run)}
-    response = call(method, params, value.get('operation_id'))
-    if method == 'trading.personal' and not params.keys() & {'operation_records', 'monthly_comparison', 'topup_comparison'}:
-        return _assistant_review_source(config, response)
-    return response
+    return call(method, params, value.get('operation_id'))

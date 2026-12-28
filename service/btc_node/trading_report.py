@@ -191,7 +191,7 @@ def account_statement_text(statement, pool):
                 if Decimal(source.get('planning_extra') or '0'):
                     if source.get('unpaired_earn'):
                         parts.append(f"另有理财 {money(source['planning_extra'])} 需先核实与现货没有重叠，仅作条件测算")
-                    elif source.get('gap') == 'RECONCILE_EARN_SHARES' or source.get('ld_free') is not None:
+                    elif source.get('gap') == 'RECONCILE_EARN_SHARES' and source.get('redeemable') is not None:
                         parts.append(f"可赎额与份额相差 {money(source['planning_extra'])}，仅作条件测算")
                     else:
                         parts.append(f"另有理财 {money(source['planning_extra'])} 待核可赎额度与到账时间")
@@ -201,7 +201,10 @@ def account_statement_text(statement, pool):
             elif Decimal(source.get('planning_extra') or '0'):
                 lines.append(f"{unit} 可用额待核，理财 {money(source['planning_extra'])} 仅作条件测算。")
         for day, row in pool.get('conditional_contributions', {}).items():
-            lines.append(f"{day} 定投保留原计划，用款前还须核实 {money(row['verify_before_payment'])} 到账。")
+            if row.get('verify_before_payment') is None:
+                lines.append(f"{day} 定投保留原计划，可按期支付的金额尚无法核算。")
+            else:
+                lines.append(f"{day} 定投保留原计划，用款前还须核实 {money(row['verify_before_payment'])} 到账。")
     if not statement:
         return ' '.join(lines)
     items = statement['holdings']

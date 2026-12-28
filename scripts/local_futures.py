@@ -86,11 +86,14 @@ def enabled(digest):
     return True
 
 
-def reader(*, prepare=False):
+def reader(*, prepare=False, current_only=False):
     # Select exactly one reader before Keychain access. Never switch on a denial.
     # Only changes to the independent native transport can change its identity.
     native = digest = fingerprint_file(SOURCE)
     if not prepare and not enabled(native):
+        if current_only:
+            raise Problem('READER_ACCESS_REQUIRED' if (INSTALL / ('reader-' + native)).is_dir()
+                          else 'READER_NOT_INSTALLED')
         if enabled(binance_portfolio.ACCOUNT_READER):
             digest = binance_portfolio.ACCOUNT_READER
         elif enabled(binance_portfolio.PROFILE_READER):
@@ -425,7 +428,7 @@ def handoff(proc, command, source, blobs, *, profile=None, run_id=None, remember
 def run_reader(command, mode, blobs=None, *, candidate=False, fee_pairs=(), history_pairs=(), days=1, recent=None,
                **options):
     upgrade = mode in ('--setup', '--authorize-reader', '--adopt-reader')
-    binary, digest = reader(prepare=upgrade or candidate)
+    binary, digest = reader(prepare=upgrade or candidate, current_only=mode == '--collect')
     current = digest in (fingerprint_file(SOURCE), binance_portfolio.ACCOUNT_READER)
     # Only the owner-launched upgrade may request a Keychain dialog. A previously
     # granted ACL can be verified after an interrupted activation without UI.
@@ -526,7 +529,7 @@ def wallet_coverage(result, config):
     tracked = sorted(config.get('public_bstocks') or {})
     gaps = {name: assets.get(name, {}).get('gap') or view.get('gap') or 'BOT_DETAIL_MISSING'
             for name in tracked if assets.get(name, {}).get('quantity') is None}
-    return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY' if tracked else 'NOT_TRACKED',
+    return {'next': 'LIMITED' if gaps else 'READY' if tracked else 'NOT_TRACKED',
             'confirmed': [name for name in tracked if name not in gaps], 'gaps': gaps}
 
 
@@ -543,7 +546,7 @@ def manage(args, config, command):
             missing = '、'.join(name + ' ' + reason for name, reason in check['gaps'].items())
             status = f"密钥直查现货、理财和合约已核，机器人钱包已核 {len(check['confirmed'])} 项。"
             if missing:
-                status += '需网页补查 ' + missing + '。'
+                status += '以下分项未核实，不能据此推断余额或成本：' + missing + '。'
             edition = result.get('business_version') or f"v{result['version']}（原回执未标日期号）"
             return f"独立只读程序已启用，主账户核验通过，Docker 账本版本 {edition}。" + status
         elif args.keychain_status:

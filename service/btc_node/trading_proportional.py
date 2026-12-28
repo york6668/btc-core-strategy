@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 
 from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
 from .codec import Conflict, encode, fingerprint, millis, utc
-from .binance_ledger import current_spot_fee
+from .binance_ledger import current_spot_fee, received_fee_known
 from .trading_accounts import COMMON_EXPOSURES, STABLECOINS, STABLE_POOL, marginal_cash_yield
 
 BASKET_NAMES = {'basket-557f70cff0106ce45574': 'BTC／BNB 组', 'basket-bbb31e53212abf64dfd4': '美股与黄金组',
@@ -203,8 +203,13 @@ def capital(funds, prior, at, additions=None, *, selected=None):
         else:
             risk += min(Decimal(0), Decimal(item['adverse_change_usd'])) * left / Decimal(item['amount'])
     result.update(committed_stress_usd=amount_text(risk), unpriced_commitments=unpriced)
+    if dates is None and pool.get('scheduled_dates'):
+        result['scheduled_dates'] = sorted(pool['scheduled_dates'])
+    if conditional_dates and conditional_dates != dates:
+        # Even if neither route leaves extra cash, a dated reserve may be covered on only one route.
+        result['conditional_dates'] = conditional_dates
     if projection is not None and (base is None or projection > base):
-        result.update(conditional_base=amount_text(projection), conditional_dates=conditional_dates,
+        result.update(conditional_base=amount_text(projection),
                       funding_gaps=pool.get('funding_gaps', {}))
     return result, issued, assignments
 
@@ -270,7 +275,7 @@ def direct_pairs(basket, funds, at):
     pairs = {a: a + unit for a in basket['weights']}
     for pair in pairs.values():
         fee = funds.get('spot_fees', {}).get(pair)
-        if not current_spot_fee(fee, at) or fee.get('bnb_available') is not False:
+        if not current_spot_fee(fee, at) or not received_fee_known(fee):
             return {}
     return pairs
 
@@ -1523,8 +1528,10 @@ def payment_transitions(prior, current):
     removed = sorted(before['orders'].keys() - after['orders'].keys())
     if removed:
         lines.append('、'.join(removed) + ' 未见剩余现货买单和对应锁款，按本轮持仓重估敞口。')
-    if before['shortfall_dates'] and not after['shortfall_dates'] and not after['unknown']:
-        lines.append('按本轮已核资金和支付日，原先的定投预留缺口已补足。')
+    covered = [day for day, status in after['coverage'].items()
+               if status == 'COVERED' and before['coverage'].get(day) not in (None, 'COVERED')]
+    if covered:
+        lines.append('、'.join(covered) + ' 的定投预留已确认覆盖。')
     if before['unknown'] and not after['unknown']:
         lines.append('本轮已能按到账时间核算可用资金，仍先扣除定投和未结占用。')
     for field in ('spot_recheck', 'funding_recheck'):
@@ -1567,6 +1574,27 @@ def _order_clauses(cash):
     return [line + '。' for line in lines]
 
 
+def payment_coverage(cash):
+    """Evaluate each dated reserve against the verified path, independently of basket advice."""
+    balances = {row['date']: row.get('balance') for row in cash.get('after_contributions') or ()}
+    projected = {row['date']: row.get('balance') for row in cash.get('conditional_dates') or ()}
+    dates = sorted(set(cash.get('scheduled_dates', ())) | balances.keys() | projected.keys())
+    coverage, conditional = {}, []
+    for day in dates:
+        balance = balances.get(day)
+        if balance is None:
+            coverage[day] = 'UNKNOWN'
+        elif Decimal(balance) >= 0:
+            coverage[day] = 'COVERED'
+        elif cash.get('complete') is True:
+            coverage[day] = 'SHORTFALL'
+        else:
+            coverage[day] = 'UNPROVEN'
+            if projected.get(day) is not None and Decimal(projected[day]) >= 0:
+                conditional.append(day)
+    return coverage, conditional
+
+
 def payment_terms(plan):
     """Changes that alter capacity, settlement or exposure, independent of the cash ticker."""
     cash = plan.get('cash') or {}
@@ -1578,10 +1606,11 @@ def payment_terms(plan):
         locked = item.get('spot_locked')
         orders[unit] = {'gap': item.get('gap'), 'count': item.get('count'), 'legs': legs,
                         'locked': amount_text(Decimal(locked)) if locked is not None else None}
-    short = [row['date'] for row in cash.get('after_contributions') or () if Decimal(row['balance']) < 0]
+    coverage, projected = payment_coverage(cash)
     conditional = any(row.get('sizing_basis') == 'CONDITIONAL' and (row.get('recovery') or {}).get('conditional')
                       for row in plan['groups'].values())
-    return {'orders': orders, 'shortfall_dates': short, 'spot_recheck': sorted(cash.get('spot_recheck', ())),
+    return {'orders': orders, 'coverage': coverage, 'conditional_coverage': projected,
+            'spot_recheck': sorted(cash.get('spot_recheck', ())),
             'funding_recheck': sorted(cash.get('funding_recheck', ())), 'unknown': cash.get('base') is None,
             'conditional': ('UNPAIRED' if cash.get('unpaired_earn') else 'REDEMPTION') if conditional else None,
             'conversion': bool((plan.get('combined') or {}).get('next_conversion_needed'))}
@@ -1599,10 +1628,18 @@ def required_clauses(plan):
         clauses.append(f'扣除本批和两期定投预留后{floor}留存 {retained:,.2f} U。')
     elif cash.get('base') is None:
         clauses.append('可按期支付的补仓金额待核，未核资金不计入可用额。')
-    short = [row for row in cash.get('after_contributions') or () if Decimal(row['balance']) < 0]
-    if short:
-        first = short[0]
-        clauses.append(f"按已核资金，{first['date']} 定投仍缺 {amount_text(-Decimal(first['balance']))} U，先核到账。")
+    coverage, projected = payment_coverage(cash)
+    if projected:
+        clauses.append('、'.join(projected) + ' 的定投预留尚未确认足额，待核资金按期到账才可覆盖。')
+    limited = [day for day, status in coverage.items() if status == 'UNPROVEN' and day not in projected]
+    if limited:
+        clauses.append('、'.join(limited) + ' 的定投预留按已知来源尚不能覆盖，其他可用资金仍待核实。')
+    unknown = [day for day, status in coverage.items() if status == 'UNKNOWN']
+    if unknown:
+        clauses.append('、'.join(unknown) + ' 的定投预留尚缺可用资金或付款时点，暂无法核算。')
+    for row in cash.get('after_contributions') or ():
+        if coverage[row['date']] == 'SHORTFALL':
+            clauses.append(f"截至 {row['date']}，累计定投预留已确认不足 {amount_text(-Decimal(row['balance']))} U。")
     if cash.get('spot_recheck'):
         clauses.append('、'.join(cash['spot_recheck']) + ' 同轮现货可用额下降，按较低值计算，核清去向再释放预留。')
     if cash.get('funding_recheck'):

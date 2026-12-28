@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 # Share the scope definitions and response decoding with the installed service.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'service'))
-from btc_node.trading_accounts import OVERVIEW_GAPS, PREVIEW_CHANGED, READS, WEB_GAPS, native_blocked, pending_reviews, read_scope, review_scopes
+from btc_node.trading_accounts import PREVIEW_CHANGED, READS, native_blocked, read_scope
 
 
 def now():
@@ -139,13 +139,9 @@ def restore_preview(run, bridge, response):
         os.replace(path, pending)
 
 
-def capture(config, run, bridge, products=None, *, futures_check=None, local_check=None,
-            preview=False, overview_check=None, spot_ref=None, evidence_checks=None):
-    """Leave the spot preview intact while waiting for the wallet read or a confirmed read gap."""
-    if futures_check is not None and (not isinstance(futures_check, str) or futures_check not in WEB_GAPS):
-        raise ValueError('futures_check accepts a browser read problem only, never an account value')
-    if overview_check is not None and (not isinstance(overview_check, str) or overview_check not in OVERVIEW_GAPS):
-        raise ValueError('overview_check accepts a browser read problem only, never an account value')
+def capture(config, run, bridge, products=None, *, local_check=None,
+            preview=False, spot_ref=None, evidence_checks=None):
+    """Keep a single native receipt from preview through binding and any interrupted import."""
     key = hashlib.sha256(run['run_id'].encode()).hexdigest()
     directory = bridge / 'accounts'
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -180,18 +176,6 @@ def capture(config, run, bridge, products=None, *, futures_check=None, local_che
         if local_check is not None:
             receipt['local_check'] = local_check
         if not preview:
-            # A rejected import can return to the same preview with a genuine
-            # failure on one scope. Never apply it to the other wallet.
-            outcomes = {'overview_check': overview_check, 'futures_check': futures_check}
-            for field, outcome in outcomes.items():
-                if outcome and not review_scopes(evidence_checks, field):
-                    raise ValueError('unexpected browser outcome outside the original scope')
-                if outcome:
-                    receipt[field] = outcome
-                elif not review_scopes(evidence_checks, field):
-                    receipt.pop(field, None)
-            if pending_reviews(evidence_checks, receipt):
-                return False
             from btc_node import binance_prices
             from btc_node.trading_accounts import SPOT_EARN_ASSETS
             symbols = dict(products or {})

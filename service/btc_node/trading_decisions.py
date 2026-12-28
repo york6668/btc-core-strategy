@@ -2476,6 +2476,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         if observed and 'BTC' in judgement['hedged_assets']:
             trading_hedge.validate_direction(choice, view.get('futures_refresh'), measured, partial_cover)
         if can_cover:
+            if result.get('cover_timing') == 'NOW' and not trading_hedge.can_cover_now(view.get('futures_refresh'), measured):
+                raise Conflict('confirm the position, both order scopes, remaining cover and decision ask before NOW')
             judgement.update(_cover_terms(database, result, market_inputs, at, instrument, currency))
         judgement['reason'] = _text(result.get('reason'), 'why this hedge direction fits now and what would change it')
         if observed and absent and choice == 'KEEP':

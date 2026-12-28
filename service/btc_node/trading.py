@@ -934,6 +934,41 @@ def assistant_receipt(db, run, report_id=None):
         return
 
 
+def _funding_target(scope, basket):
+    policy = scope.get('basket-topup') or {}
+    if policy.get('inputs', {}).get('opportunity_basis') == 'DISCOUNT_RECOVERY':
+        return policy.get('baskets', {}).get(basket, {}).get('currency')
+
+
+def _conversion_pair(db, previous, scope, at):
+    """Use the prior bound route only for the next fee read, never as a live price or a history grant."""
+    if not previous or not previous.get('source_ref'):
+        return None
+    prior = db.metadata(material_key(previous['source_ref'])) or {}
+    route = prior.get('conversion_fee_route')
+    if (not route or prior.get('account_snapshot') != reference(previous)
+            or _funding_target(scope, route['basket']) != route['to']
+            or millis(route['known_at']) > millis(at)):
+        return None
+    meta = db.metadata('trading.public.' + route['source']['digest'].removeprefix('sha256:')) or {}
+    if meta.get('execution_basis') != {'run': previous['source_ref'], 'market': prior.get('market_binding')}:
+        return None
+    return _stable_instrument(meta.get('direct_book_receipt') or {})
+
+
+def _stable_instrument(receipt):
+    try:
+        rows = json.loads(receipt['exchange_info']['content'])['symbols']
+        row, = rows
+        base, unit = row['baseAsset'], row['quoteAsset']
+        if ({base, unit} == set(trading_accounts.STABLECOINS) and row['symbol'] == base + unit
+                and row['status'] == 'TRADING' and 'LIMIT' in row['orderTypes']):
+            return base, unit
+    except (ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def account_readiness(db, run, release):
     market = frozen_market(db, run)
     binding = reference(market)
@@ -971,8 +1006,9 @@ def account_readiness(db, run, release):
                      or any(g.get('earn_increment') for g in totals.get('gaps', {}).values()))):
             floor = trading_accounts._cash_floor(db, run, initial, scope, market, account.get('web', {}))
         main = trading_accounts.account_refresh(web, run, initial, scope, valuation_products)
+        conversion = _conversion_pair(db, previous, scope, run['known_at'])
         fees = trading_accounts.spot_fees_refresh(account.get('web', {}), scope, valuation_products,
-                                                   run['known_at'])
+                                                  run['known_at'], conversion_pair=conversion)
     refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
                                                run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
                                                local_check=account.get('local_check'))
@@ -1546,16 +1582,17 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                 paid[key] = Decimal(paid.get(key, '0')) + Decimal(frozen)
             recommended = sum(max(Decimal(0), Decimal(c['amount']) - Decimal(paid.get(s + '-' + day, '0')))
                               for s, _, c in selected)
+            capacity = (max(Decimal(0), Decimal(row['contribution']) + Decimal(row['balance']) + saved)
+                        if row else None)
+            if recommended and (capacity is None or recommended > capacity):
+                if capacity is not None and stable_funds['pool'].get('complete') is True:
+                    raise Conflict('the combined scheduled amounts exceed the observed shared cash at ' + day)
+                # An unknown starting point or missing date is not a zero balance or a proven deficit.
+                assessed['cash_pool'].setdefault('conditional_contributions', {})[day] = {
+                    'scheduled': trading_accounts.number(recommended),
+                    'confirmed': trading_accounts.number(capacity) if capacity is not None else None,
+                    'verify_before_payment': trading_accounts.number(recommended - capacity) if capacity is not None else None}
             if row:
-                capacity = max(Decimal(0), Decimal(row['contribution']) + Decimal(row['balance']) + saved)
-                if recommended > capacity:
-                    if stable_funds['pool']['complete']:
-                        raise Conflict('the combined scheduled amounts exceed the observed shared cash at ' + day)
-                    # Keep the existing long-term schedule, without representing it as funded.
-                    assessed['cash_pool'].setdefault('conditional_contributions', {})[day] = {
-                        'scheduled': trading_accounts.number(recommended),
-                        'confirmed': trading_accounts.number(capacity),
-                        'verify_before_payment': trading_accounts.number(recommended - capacity)}
                 saved += sum(max(Decimal(0), Decimal(p['budget']) - max(Decimal(c['amount']), Decimal(paid.get(s + '-' + day, '0'))))
                              for s, p, c in selected)
             continue
@@ -2002,8 +2039,14 @@ def import_local_futures(db, params):
             from .binance_costs import products
             # Check eligibility, not whether a simultaneous update has since filled the gap.
             scope = run_policies(db, run, release)[0]
-            eligible = trading_accounts.spot_fees_refresh({}, scope, products(previous), run['known_at'])
-            if not set(pairs + requested) <= set(eligible['pairs']):
+            eligible = set(trading_accounts.spot_fees_refresh({}, scope, products(previous), run['known_at'])['pairs'])
+            fee_scope = eligible.copy()
+            if set(pairs) - eligible:
+                snapshot = Entities(db).get('FACT_PROJECTION', trading_accounts.OWNER, as_of=run['known_at'])
+                conversion = _conversion_pair(db, snapshot, scope, run['known_at'])
+                if conversion:
+                    fee_scope.add('_'.join(conversion))
+            if not set(pairs) <= fee_scope or not set(requested) <= eligible:
                 raise Conflict('unexpected Binance commission pair for this trading run')
         reader = reader_release(release, pairs, collector=collector, history_pairs=history, days=days, recent=recent)
         return {**reader, 'binding': binding, 'earliest_ms': earliest}
@@ -2177,6 +2220,14 @@ def invoke(db, method, params):
             if not covered:
                 raise Conflict('refresh only a product assessed in this frozen market')
             execution_basis = {'market': bound, 'run': run['ref']}
+        if 'funding_basket' in params:
+            if (not bound or pair not in ('USDCUSDT', 'USDTUSDC')
+                    or params.keys() - {'symbol', 'funding_basket', 'levels'}):
+                raise Conflict('identify a native stablecoin book after freezing the market')
+            ref = trading_accounts.run_reference(db, run)
+            target = _funding_target(run_policies(db, run, release)[0], params['funding_basket'])
+            if not ref or target not in trading_accounts.STABLECOINS:
+                raise Conflict('bind the main account and identify the active basket requiring conversion')
         content, receipt = (perpetual_book() if perpetual else equity_book(pair) if equity
                             else spot_book(pair, params.get('levels', 20)))
         if equity and bound:
@@ -2190,6 +2241,14 @@ def invoke(db, method, params):
                     receipt['equity_info'] = info
         contract = book(content, receipt) if perpetual else None
         evidence = _record_book(db, run, content, receipt, execution_basis, contract)
+        if 'funding_basket' in params:
+            instrument = _stable_instrument(receipt)
+            if not instrument or ''.join(instrument) != pair:
+                raise Conflict('verify the actual base and quote assets of the conversion route')
+            original = material(db, run)
+            route = {'basket': params['funding_basket'], 'to': target, 'source': evidence,
+                     'known_at': receipt['received_at']}
+            db.metadata(material_key(run['ref']), {**original, 'conversion_fee_route': route}, write=True)
         return {'source': evidence, 'quote': content, 'receipt': receipt, **({'contract': contract} if contract else {})}
     if action == 'source':
         material(db, run)

@@ -841,8 +841,8 @@ def _hedge_tradeoff(unit, status):
 def _pending_contracts(api):
     counts, effects = [], set()
     for key, title in (('open', '普通委托'), ('conditional', '条件委托')):
-        data = api[key]
-        if data.get('gap'):
+        data = api.get(key) or {}
+        if not trading_accounts.orders_verified(data):
             counts.append(title + '待核')
             continue
         clock = utc(data['as_of']).astimezone(DAY).strftime('%H:%M:%S')
@@ -881,7 +881,7 @@ def _futures_observation(policy, *, brief=False):
         if current.get('source') == 'BINANCE_API_READONLY':
             api = check.get('readonly_api') or {}
             if api.get('positions', {}).get('as_of') == current['as_of'] and not api['positions'].get('gap'):
-                if brief and all(not api[k].get('gap') and api[k].get('target_count') == 0
+                if brief and all(trading_accounts.orders_verified(api.get(k)) and api[k]['target_count'] == 0
                                  and millis(api[k]['as_of']) // 60000 == millis(current['as_of']) // 60000
                                  for k in ('open', 'conditional')):
                     return text + 'BTCUSDT 普通委托和条件委托均为 0。'
@@ -889,7 +889,7 @@ def _futures_observation(policy, *, brief=False):
                 pending = check.get('pending_short') or {}
                 if pending.get('gap'):
                     text += '未结数量或关联委托待核。'
-                elif pending and any(api[k].get('target_count') for k in ('open', 'conditional')):
+                elif pending and any((api.get(k) or {}).get('target_count') for k in ('open', 'conditional')):
                     text += (f"若相应委托成交，空单可能为 {pending['minimum_short_btc']}–"
                              f"{pending['maximum_short_btc']} BTC，另可回补最多 {pending['coverable_btc']} BTC。")
             else:
@@ -915,7 +915,7 @@ def _futures_observation(policy, *, brief=False):
             'KEYCHAIN_LOCKED': '本机钥匙串暂不可读。',
             'IMPORT_UNCONFIRMED': '本机未确认只读回执入库。'
         }.get(local, '本机只读查询本轮未完成。')
-    if api and (brief or any(api[key].get('target_count') for key in ('open', 'conditional'))):
+    if api and (brief or any((api.get(key) or {}).get('target_count') for key in ('open', 'conditional'))):
         text += _pending_contracts(api)
     if gap in ('LATER_TRADE', 'POSITION_CONFLICT'):
         reason = '仓位取数期间或之后还有成交' if gap == 'LATER_TRADE' else '同一时点的两份仓位记录不一致'
@@ -930,7 +930,7 @@ def _futures_observation(policy, *, brief=False):
                 and prior['positions'].get('as_of') == observation['as_of'] and not prior['positions'].get('gap')):
             counts = []
             for key, label in (('open', '普通委托'), ('conditional', '条件委托')):
-                data = prior[key]
+                data = prior.get(key) or {}
                 if 'target_count' in data and not data.get('gap'):
                     when = utc(data['as_of']).astimezone(DAY).strftime('%m/%d %H:%M:%S')
                     counts.append(f"{label} {data['target_count']} 条（{when} JST）")
@@ -963,9 +963,12 @@ def silent_hedge_review(record, *, at, current):
 
 def _main_hedge_line(payload, choice, transition, *, brief=False):
     status = payload['policy']['position_status']
+    unit = payload['result'].get('unit_assessment') or {}
+    executable = (status == 'PRESENT'
+                  and trading_hedge.can_cover_now(payload['policy'].get('futures_refresh'), unit))
+    pending_cover = '先核实余仓、两类委托和可成交报价，再定首次回补时点与数量'
     if payload['policy'].get('review_focus') == trading_decisions.SHORT_REVIEW:
         result = payload['result']
-        unit = result.get('unit_assessment') or {}
         branches = result.get('conditional_actions')
         if 'research_price' in unit:
             quote = unit.get('decision_quote')
@@ -1008,12 +1011,13 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
                     'KEEP': '保留现有保护', 'INCREASE': '考虑加强保护', 'REDUCE': '考虑减弱保护', 'EXIT': '考虑解除保护'}[choice]
                 if choice == 'REDUCE':
                     zone = result.get('value_zone', {})
-                    action += {'NOW': '，现价先回补部分', 'ON_SIGNAL': '，首次回补等下述信号',
+                    action += {'NOW': '，现价先回补部分' if executable else '，' + pending_cover,
+                               'ON_SIGNAL': '，首次回补等下述信号',
                                'AT_ZONE': f"，首次回补看 {zone.get('lower')}–{zone.get('upper')} USDT"}[result['cover_timing']]
             sensitivity = unit.get('protection', {}).get('btc_sensitivity') or {}
             if choice == 'INCREASE' and (not sensitivity or sensitivity.get('opening_limit', {}).get('gaps')):
                 action += '，仅作方向判断，敞口或保证金与费用条件核清后再定量'
-            if choice == 'REDUCE' and sensitivity.get('partial_cover_btc'):
+            if choice == 'REDUCE' and executable:
                 action += f"（以首次回补 {sensitivity['partial_cover_btc']} BTC 作比较）"
             if choice == 'EXIT' and sensitivity and not sensitivity.get('exit_depth_covers_short'):
                 action += '，已有委托或卖一深度限制一次性回补'
@@ -1055,7 +1059,7 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
             result = payload['result']
             timing = result.get('cover_timing')
             if timing == 'NOW':
-                action += '，现价可先回补部分' if web else '，若原空单仍在，现价可先回补部分'
+                action += '，现价可先回补部分' if executable else '，' + pending_cover
             elif timing == 'AT_ZONE':
                 zone = result['value_zone']
                 action += ('，可在 ' if web else '，若原空单仍在，可在 ') + f"{zone['lower']}–{zone['upper']} {zone['quote_unit']} 区间先回补"
@@ -1085,11 +1089,11 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
         elif timing == 'ON_SIGNAL':
             action = '先等待下述市场信号，再复评首次回补'
         else:
-            action = '建议按当前合约价先回补一部分'
+            action = '建议按当前合约价先回补一部分' if executable else pending_cover
     else:
         action = {'KEEP': '建议保留现有保护，目前无需调整',
                   'INCREASE': '建议增加保护', 'EXIT': '建议退出这笔保护'}[choice]
-    if conditional and (choice in ('EXIT', 'INCREASE') or (choice == 'REDUCE' and result['cover_timing'] == 'NOW')):
+    if conditional and choice in ('EXIT', 'INCREASE'):
         action += '，操作前先核实主账户合约余仓'
     line = subject + action + ('（' + transition + '）' if transition else '') + '。'
     unit = result['unit_assessment']
@@ -1437,8 +1441,16 @@ def direction_change(previous, record):
 
     def pending_effect(refresh):
         pending = refresh.get('pending_short') or {}
-        return (pending.get('possible_increase_btc', '0'), pending.get('possible_cover_btc', '0'),
-                bool(pending.get('may_reverse')), bool(pending.get('close_all')))
+        api = refresh.get('readonly_api') or {}
+        scopes = []
+        for field in ('open', 'conditional'):
+            part = api.get(field)
+            # Retain the other scope's terms when one side is missing. Ignore sampling clocks.
+            scopes.append(sorted(encode(order) for order in part.get('pending', ()))
+                          if trading_accounts.orders_verified(part) else None)
+        bounds = tuple(pending.get(key) for key in ('possible_increase_btc', 'possible_cover_btc',
+                       'minimum_short_btc', 'maximum_short_btc', 'coverable_btc', 'may_reverse', 'close_all'))
+        return scopes, bool(pending.get('gap')), bounds
 
     if (pending_effect(earlier) != pending_effect(current) or any(
             earlier[k] != current[k] for k in ('instrument', 'product', 'leg') if k in earlier and k in current)):

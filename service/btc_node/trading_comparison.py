@@ -192,7 +192,7 @@ def _monthly_spot_summary(base, unit, differences):
 def monthly_spot(db, run, market, policy, inputs, paths, evidence):
     """Reference at current direct spot quotes. No forecast of the plan-date execution price."""
     from . import trading_entry as entry
-    from .binance_ledger import current_spot_fee
+    from .binance_ledger import current_spot_fee, received_fee_known
     unit, weights = policy['currency'], policy['inputs']['weights']
     funds = policy.get('planning_funds') or {}
     tariffs = funds.get('spot_fees', {})
@@ -211,8 +211,22 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence):
             gaps.setdefault(asset, 'MISSING_BOOK')
         elif not books[asset].get('filters', {}).get('LOT_SIZE'):
             gaps[asset] = 'MISSING_LOT_SIZE'
-        elif not current_spot_fee(fee, at) or fee.get('bnb_available') is not False:
+        elif not current_spot_fee(fee, at):
             gaps[asset] = 'FEE_UNCONFIRMED'
+        elif not received_fee_known(fee):
+            gaps[asset] = 'FEE_ASSET_UNCONFIRMED'
+            sources[asset].update(taker_pct=fee['taker_pct'], fee_as_of=fee['as_of'])
+            # Quote-equivalent cost on each supported gross fill. Do not infer net receipt.
+            estimates = {}
+            for key, path in paths.items():
+                amount = Decimal(path['assets'][asset])
+                if not amount:
+                    continue
+                fill = entry.order_fill(books[asset], amount, 100, funds, unit)
+                if fill['covered']:
+                    estimates[key] = dec._amount_text(Decimal(fill['notional']) * Decimal(fee['taker_pct']) / 100)
+            if estimates:
+                sources[asset]['entry_fee_by_path'] = estimates
     eligible = {a: w for a, w in weights.items() if a not in gaps}
     if not eligible:
         return {**result, 'gaps': gaps}

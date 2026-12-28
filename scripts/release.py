@@ -475,6 +475,27 @@ def trading_request(config, run_id):
     return request(config, run_id, data_arguments(config, 'data'), sys.stdin.buffer)
 
 
+def active_trading_caller(config, thread):
+    """Keep a live hourly execution and its researchers out of the browser receiver."""
+    if not thread:
+        return False
+    with locked(config) as root:
+        active = {context['thread_id'] for path in (root / 'runs').glob('*.json')
+                  if (run := read(path)).get('status') == 'ACTIVE'
+                  for context in run.get('native_contexts', ())}
+    if not active or thread in active:
+        return thread in active
+    from run_usage import native_threads, usage_database
+    _, parents = native_threads(usage_database(configured=config.get('codex_state_db')))
+    seen = set()
+    while thread in parents and thread not in seen:
+        seen.add(thread)
+        thread = parents[thread]
+        if thread in active:
+            return True
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--node-config', required=True)
@@ -504,7 +525,7 @@ def main():
     portfolio.add_argument('--sha256', help='independent digest from the GitHub Actions artifact record')
     portfolio.add_argument('--run-id', help='GitHub run ID of the successful manual check')
     portfolio.add_argument('--attempt', help='GitHub run attempt for the artifact')
-    web = sub.add_parser('web-sync', help='Capture a signed-in Binance browser observation on this node')
+    web = sub.add_parser('web-sync', help='Receive scoped major-risk evidence after the original hourly run has finished')
     web.add_argument('--trades', type=Path, help='original futures trade CSV or ZIP from the same browser account')
     web.add_argument('--positions', type=Path, help='matching Binance position history export')
     web.add_argument('--orders', type=Path, help='Binance order history export, alone or with matching trades')
@@ -537,6 +558,8 @@ def main():
             response = subprocess.run(data_arguments(config, 'data'), input=b'{"method":"trading.web_sync_status","params":{}}', capture_output=True)
             print(response.stdout.decode().strip())
             return response.returncode
+        if not args.resume and active_trading_caller(config, os.environ.get('CODEX_THREAD_ID')):
+            raise ValueError('本轮只用原生资料。先独立完成风险处置和报告，不在小时任务中启动网页接收。')
         result = receive(config, data_arguments(config, 'data'), trade_file=args.trades, position_file=args.positions,
                          order_file=args.orders, resume=args.resume,
                          finance_files={name:getattr(args, name) for name in FINANCE_FILES})

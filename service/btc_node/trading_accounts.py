@@ -13,7 +13,7 @@ from .entities import Entities
 
 # The agent account is the credential for this explicitly main-account read.
 READS = {'main_spot': ('sub_account.getMainAccountAsset', {'quoteAsset': 'USDT'})}
-# These are outcomes of an attempted read, never substitutes for a position or a fill.
+# Historical snapshots can contain an actual failed page read. Never request it at binding.
 WEB_GAPS = {
     'VERIFICATION_REQUIRED': '币安网页要求本人安全验证',
     'LOGIN_REQUIRED': '币安主账户网页需要重新登录',
@@ -23,7 +23,6 @@ WEB_GAPS = {
     'POSITIONS_INCOMPLETE': '网页未能完整读取合约仓位',
     'IMPORT_FAILED': '本机未确认收到新仓位',
 }
-OVERVIEW_GAPS = (set(WEB_GAPS) - {'POSITIONS_INCOMPLETE'}) | {'OVERVIEW_INCOMPLETE'}
 LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
                            'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
@@ -116,7 +115,7 @@ def frozen_btc_mark(market, digest):
                 'source': 'binance_spot_1h', 'market_digest': digest}
 
 
-def spot_fees_refresh(web, policies, products, at):
+def spot_fees_refresh(web, policies, products, at, *, conversion_pair=None):
     """Only refresh the dated spot pairs used for active original-weight recovery comparisons."""
     fees = web.get('spot_fees', {})
     pairs = set()
@@ -130,12 +129,18 @@ def spot_fees_refresh(web, policies, products, at):
             for asset in basket['weights']:
                 if products.get(asset) == 'SPOT':
                     pairs.add((asset, unit))
-    missing = [f'{asset}_{unit}' for asset, unit in sorted(pairs)
+    if conversion_pair:
+        pairs.add(conversion_pair)
+    missing = [f'{asset}_{unit}' for asset, unit in sorted(pairs, key=lambda p: (p != conversion_pair, p))
                if not binance_ledger.current_spot_fee(fees.get(asset + unit), at)]
-    return {'next': 'CHECK_MAIN_WEB' if missing else 'READY' if pairs else 'NOT_TRACKED', 'pairs': missing}
+    uncertain = [f'{asset}_{unit}' for asset, unit in sorted(pairs)
+                 if binance_ledger.current_spot_fee(fees.get(asset + unit), at)
+                 and not binance_ledger.received_fee_known(fees[asset + unit])]
+    return {'next': 'LIMITED' if missing or uncertain else 'READY' if pairs else 'NOT_TRACKED',
+            'pairs': missing, 'unverified_fee_asset': uncertain}
 
 
-def _bot_trade_checks(history, previous, selected, gaps, trades):
+def _bot_trade_checks(history, previous, selected, gaps, trades, *, activity=None):
     """Match changes in the bot slice only. A balance never establishes a fill or spendable cash."""
     account = (previous or {}).get('payload', {})
     prior = account.get('trading_bots_refresh', {}) if account.get('position_owner') == 'MAIN' else {}
@@ -145,39 +150,61 @@ def _bot_trade_checks(history, previous, selected, gaps, trades):
         result['last_observations'] = {a: last[a] for a in sorted(gaps) if a in last}
     # Carry each open interval across unchanged or unavailable reads. Do not
     # move the deadline forward each hour or net two opposite changes together.
-    checks = [dict(c) for c in prior.get('trade_checks', ()) if c['next'] == 'CHECK_BOT_HISTORY']
+    checks = {(c['asset'], c['from'], c['through']): dict(c) for c in prior.get('trade_checks', ())
+              if c['next'] in ('CHECK_BOT_HISTORY', 'CHECK_MOVEMENTS')}
     for asset, current in selected.items():
         old = last.get(asset)
         if not old or millis(old['as_of']) >= millis(current['as_of']):
             continue
         change = Decimal(current['quantity']) - Decimal(old['quantity'])
         if change or trades.get(asset, 0) > millis(old['as_of']):
-            checks.append({'asset': asset, 'from': old['as_of'], 'through': current['as_of'],
-                           'quantity_change': number(change), 'next': 'CHECK_BOT_HISTORY'})
+            checks.setdefault((asset, old['as_of'], current['as_of']),
+                              {'asset': asset, 'from': old['as_of'], 'through': current['as_of'],
+                               'quantity_change': number(change), 'next': 'CHECK_BOT_HISTORY'})
     if not checks:
         return result
     from .binance_costs import movements
-    effects = None
-    for check in checks:
+    effects = transfers = None
+    activity = activity or {}
+    for check in checks.values():
         left, right = millis(check['from']), millis(check['through'])
         if not any(millis(a) <= left and right <= millis(b) for a, b in history.get('windows', ())):
             continue
         if effects is None:
             effects, _ = movements({'bot_trades': history}, stock_rows=[])
-        net = Decimal(0)
-        for when, quantity, _, _ in effects.get(check['asset'], ()):
+            # An internal transfer moves this wallet, but is neither a fill nor a change in total cost.
+            # Never add the statement's Transaction rows again on top of the bot fills.
+            transfers = {}
+            for row in activity.get('records', {}).values():
+                if row['wallet'] == 'Strategy' and (row['operation'].startswith('Transfer Between ')
+                                                    or row['operation'] == 'Inter-Wallet Transfer'):
+                    transfers.setdefault(row['asset'], []).append((row['time'], Decimal(row['delta'])))
+        asset = check['asset']
+        net = moved = Decimal(0)
+        for field in ('reason', 'net_traded', 'net_transferred', 'unexplained'):
+            check.pop(field, None)
+        events = [(when, quantity, False) for when, quantity, _, _ in effects.get(asset, ())]
+        events.extend((when, quantity, True) for when, quantity in transfers.get(asset, ()))
+        for when, quantity, transfer in events:
             start = millis(when)
-            # The execution page displays seconds, the verified reads have milliseconds.
+            # Exported events have second precision, whereas the wallet observations have milliseconds.
             if start <= left <= start + 999 or start <= right <= start + 999:
                 check.update(next='CHECK_MOVEMENTS', reason='OBSERVATION_OVERLAP')
                 break
             if left < start < right:
-                net += quantity
+                if transfer:
+                    moved += quantity
+                else:
+                    net += quantity
         else:
-            residual = Decimal(check['quantity_change']) - net
+            residual = Decimal(check['quantity_change']) - net - moved
             check.update(next='CHECK_MOVEMENTS' if residual else 'MATCHED',
                          net_traded=number(net), unexplained=number(residual))
-    result['trade_checks'] = checks
+            if moved:
+                check['net_transferred'] = number(moved)
+                if not any(millis(a) <= left and right <= millis(b) for a, b in activity.get('windows', ())):
+                    check.update(next='CHECK_MOVEMENTS', reason='TRANSFER_WINDOW_INCOMPLETE')
+    result['trade_checks'] = list(checks.values())
     return result
 
 
@@ -251,9 +278,10 @@ def trading_bots_refresh(ledger, material, at, *, previous=None):
     related = {a: ref['symbol'] for a, ref in underlying.items() if ref['market'] == 'US'
                and kinds.get(ref['symbol']) == 'EQUITY'
                and Decimal(current.get(ref['symbol'], rows.get(ref['symbol'], {})).get('quantity', '0')) > 0}
-    return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY' if selected else 'NOT_TRACKED',
+    return {'next': 'LIMITED' if gaps else 'READY' if selected else 'NOT_TRACKED',
             'observations': selected, 'gaps': gaps, 'web_fallback': fallback,
-            **_bot_trade_checks(history, previous, selected, gaps, trades),
+            **_bot_trade_checks(history, previous, selected, gaps, trades,
+                                activity=ledger.get('finance', {}).get('account_activity')),
             'overview_as_of': overview.get('as_of'),
             'related_stocks': related}
 
@@ -328,6 +356,13 @@ def account_refresh(web, run, material, policies, products):
         result['recent_pair'] = follow
     api = payload.get('main_api', {})
     if not main:
+        origin = api.get('origin') or {}
+        spot = api.get('spot.account') or {}
+        if (origin.get('binding') == fingerprint(run['ref'].encode()) and native_blocked(spot.get('gap'))
+                and spot.get('requested_at') and opened
+                and millis(opened) <= millis(spot['requested_at']) <= millis(origin['completed_at']) <= millis(run['known_at'])):
+            # A successful overall receipt cannot override a refusal for this particular endpoint.
+            result['spot_blocked'] = spot['gap']
         orders = binance_spot.current_orders(payload, run['ref'], opened, run['known_at'])
         if orders:
             result['spot_open'] = binance_spot.scope_status(orders)
@@ -488,8 +523,8 @@ def spot_totals_refresh(db, run, material, web, bots):
             item['total_as_of'] = row['as_of']
     if spot['status'] != 'CURRENT' and not (overview.get('complete') and overview.get('unfiltered')
                                             and millis(overview['as_of']) >= millis(spot['as_of'])):
-        # A total can be recovered from the web. It cannot establish spendable spot cash.
-        return {'next': 'CHECK_MAIN_WEB', 'gaps': gaps, 'reason': 'MAIN_SPOT_UNAVAILABLE',
+        # A dated wallet total cannot establish spendable spot cash.
+        return {'next': 'LIMITED', 'gaps': gaps, 'reason': 'MAIN_SPOT_UNAVAILABLE',
                 'main_spot': spot['status'], 'as_of': spot['as_of'], 'local_check': receipt.get('local_check')}
     sources, _ = cash_observation({'scopes': scopes, 'web': web,
                                    'account_window_start': material['market_review']['assessed_at']})
@@ -504,8 +539,8 @@ def spot_totals_refresh(db, run, material, web, bots):
         if sources[unit].get('check_earn_wallet') and unit not in gaps:
             gaps[unit] = {'reason': 'RECONCILE_EARN_SHARES', 'total_as_of': overview.get('assets', {}).get(unit, {}).get('as_of'),
                           'changed_as_of': sources[unit]['earn_as_of']}
-    return {'next': 'CHECK_MAIN_WEB' if gaps else 'READY', 'gaps': gaps,
-            'funding_next': 'CHECK_REDEMPTION_LIMIT' if verify else 'CHECK_TRANSFER' if any(
+    return {'next': 'LIMITED' if gaps else 'READY', 'gaps': gaps,
+            'funding_next': 'LIMITED' if verify else 'CHECK_TRANSFER' if any(
                 s.get('gap') == 'PENDING_CREDIT' or s.get('spot_recheck') or s.get('funding_recheck')
                 for s in sources.values()) else (
                     'RECONCILE_EARN_SHARES' if differences else 'USE_VERIFIED_COMPONENTS'),
@@ -597,13 +632,15 @@ def verified_floor(funds, cash, schedule, open_baskets):
 
 def native_blocked(status):
     return status in ('ACCOUNT_MISMATCH', 'IDENTITY_CHANGED', 'IDENTITY_UNAVAILABLE', 'READ_ONLY_NOT_VERIFIED',
-                      'READER_ACCESS_REQUIRED', 'HTTP_401', 'HTTP_403', 'BINANCE_-2015', 'UNSAFE_PATH')
+                      'CANCELLED', 'KEYCHAIN_LOCKED', 'KEYCHAIN_UNAVAILABLE', 'INVALID_CREDENTIAL',
+                      'READER_ACCESS_REQUIRED', 'READER_CHECK_FAILED',
+                      'HTTP_401', 'HTTP_403', 'BINANCE_-2014', 'BINANCE_-2015', 'UNSAFE_PATH')
 
 
 def evidence_checks(main, totals, futures, bots, fees, *, pinned=False, floor=None):
-    """One proposed next step per scope. Refresh hints and prior web sources are not browser requests."""
+    """Separate pending native work from missing evidence. A gap never schedules a browser read."""
     checks = {}
-    status = totals.get('local_check') or futures.get('local_check')
+    status = main.get('spot_blocked') or totals.get('local_check') or futures.get('local_check')
     preview = totals.get('next') != 'READ_MAIN_SPOT'
     signed = bool(main.get('spot_ref'))
     def check(name, action, reason, affects, missing=None):
@@ -618,8 +655,12 @@ def evidence_checks(main, totals, futures, bots, fees, *, pinned=False, floor=No
     if status == 'IMPORT_UNCONFIRMED' and not signed:
         check('account', 'RECONCILE', status, 'ORIGINAL_IMPORT')
         return checks
-    if native_blocked(status):
-        check('account', 'LIMITED', status, 'MAIN_ACCOUNT')
+    if main.get('spot_blocked') and not preview:
+        check('account', 'READ_NATIVE', 'RECORD_SPOT_LIMIT', 'SPOT_PREVIEW', ['main_spot'])
+        return checks
+    if native_blocked(status) and not main.get('spot_blocked'):
+        identity = status in ('ACCOUNT_MISMATCH', 'IDENTITY_CHANGED', 'IDENTITY_UNAVAILABLE', 'READ_ONLY_NOT_VERIFIED')
+        check('account', 'RECONCILE' if identity else 'LIMITED', status, 'MAIN_ACCOUNT')
         return checks
     if not preview:
         if not signed and not status and main.get('next') == 'READ_MAIN_API':
@@ -633,45 +674,50 @@ def evidence_checks(main, totals, futures, bots, fees, *, pinned=False, floor=No
     for key, reason in main.get('gaps', {}).items():
         check('main.' + key, 'LIMITED', reason, 'SCOPED_ACCOUNT_HISTORY', [key])
     for asset, reason in bots.get('gaps', {}).items():
-        check('bot.' + asset, 'RECONCILE' if reason == 'BOT_WALLET_CONFLICT' else 'REVIEW_WEB',
+        check('bot.' + asset, 'RECONCILE' if reason == 'BOT_WALLET_CONFLICT' else 'LIMITED',
               reason, 'HOLDING', [asset])
     for row in bots.get('trade_checks', ()):
         if row['next'] == 'MATCHED':
             continue
-        key = 'bot_history.' + row['asset'] + '.' + row['from']
-        check(key, 'REVIEW_WEB' if row['next'] == 'CHECK_BOT_HISTORY' else 'RECONCILE',
+        key = 'bot_history.' + row['asset'] + '.' + row['from'] + '.' + row['through']
+        check(key, 'LIMITED' if row['next'] == 'CHECK_BOT_HISTORY' else 'RECONCILE',
               row.get('reason', row['next']), 'COST', [row['asset'], row['from'], row['through']])
     for pair in fees.get('pairs', ()):
-        check('fee.' + pair, 'REVIEW_WEB', 'FEE_UNAVAILABLE', 'EXECUTABLE_COST', [pair])
+        check('fee.' + pair, 'LIMITED', 'FEE_UNAVAILABLE', 'EXECUTABLE_COST', [pair])
+    for pair in fees.get('unverified_fee_asset', ()):
+        check('fee.' + pair, 'LIMITED', 'FEE_ASSET_UNCONFIRMED', 'NET_QUANTITY', [pair])
     position_current = (futures.get('coverage') in ('MAIN_API_AS_OF', 'MAIN_WEB_AS_OF', 'MAIN_WEB_CONTINUOUS')
                         and futures.get('confirmed_status') in ('ABSENT', 'PRESENT'))
     if not position_current:
         gap = futures.get('gap') or 'POSITION_UNVERIFIED'
-        check('futures', 'RECONCILE' if gap == 'POSITION_CONFLICT' else 'REVIEW_WEB',
+        check('futures', 'RECONCILE' if gap == 'POSITION_CONFLICT' else 'LIMITED',
               gap, 'PROTECTION_SIZE', ['BTCUSDT', 'SHORT'])
     else:
         check('futures', 'USE', 'VERIFIED_POSITION', 'PROTECTION_SIZE')
     for field in ('open', 'conditional'):
-        data = (futures.get('readonly_api') or {}).get(field, {})
-        if data.get('gap'):
-            check('futures.' + field, 'LIMITED', data['gap'], 'PENDING_ORDERS', [field])
+        data = (futures.get('readonly_api') or {}).get(field) or {}
+        if not orders_verified(data):
+            check('futures.' + field, 'LIMITED', data.get('gap') or 'CHECK_PENDING_ORDERS',
+                  'PENDING_ORDERS', [field])
+    if main.get('spot_blocked'):
+        check('account', 'LIMITED', status, 'SPOT_CASH', ['main_spot'])
     if totals.get('reason') == 'MAIN_SPOT_UNAVAILABLE':
-        check('overview', 'REVIEW_WEB', totals['reason'], 'HOLDING_ONLY', ['main_spot'])
+        check('overview', 'LIMITED', totals['reason'], 'HOLDING_ONLY', ['main_spot'])
     for asset, item in totals.get('gaps', {}).items():
         if item.get('earn_increment') and signed and floor:
             check('total.' + asset, 'USE_LOWER_BOUND', floor['reason'], 'SETTLEMENT', [asset])
             checks['total.' + asset].update(total_gap=item['reason'], **item['earn_increment'])
         elif item['reason'] != 'RECONCILE_EARN_SHARES':
-            check('total.' + asset, 'REVIEW_WEB', item['reason'], 'HOLDING', [asset])
+            check('total.' + asset, 'LIMITED', item['reason'], 'HOLDING', [asset])
     for unit, src in totals.get('cash_sources', {}).items():
         gap = src.get('gap')
         if gap == 'RECONCILE_EARN_SHARES' and src.get('check_earn_wallet'):
             if floor:
                 check('earn.' + unit, 'USE_LOWER_BOUND', floor['reason'], 'SETTLEMENT', [unit])
             else:
-                check('earn.' + unit, 'REVIEW_WEB', gap, 'SETTLEMENT', [unit])
+                check('earn.' + unit, 'LIMITED', gap, 'SETTLEMENT', [unit])
         elif gap == 'VERIFY_REDEMPTION_AND_CREDIT_TIME':
-            check('redemption.' + unit, 'USE_LOWER_BOUND' if floor else 'REVIEW_WEB',
+            check('redemption.' + unit, 'USE_LOWER_BOUND' if floor else 'LIMITED',
                   floor['reason'] if floor else gap, 'SETTLEMENT', [unit])
         elif gap and not (gap == 'RECONCILE_EARN_SHARES' and
                           totals.get('gaps', {}).get(unit, {}).get('earn_increment')):
@@ -679,40 +725,21 @@ def evidence_checks(main, totals, futures, bots, fees, *, pinned=False, floor=No
     return checks
 
 
-def review_scopes(checks, field):
-    # Only the two existing, read-only failure fields have browser outcomes.
-    scopes = {'overview_check': ('earn.', 'overview', 'total.', 'bot.', 'redemption.'),
-              'futures_check': ('futures',)}[field]
-    return [key for key, item in checks.items() if key.startswith(scopes) and item['next'] == 'REVIEW_WEB']
-
-
-def pending_reviews(checks, outcomes):
-    """Only original overview and futures reads have a browser failure field."""
-    return {field: keys for field in ('overview_check', 'futures_check')
-            if not outcomes.get(field) and (keys := review_scopes(checks, field))}
-
-
 PREVIEW_CHANGED = 'the wallet preview changed; reconcile only the affected wallet before binding'
 
 
 def final_checks(checks, receipt):
-    checks = {key: dict(item) for key, item in checks.items()}
+    """Bind verified components even when the native sources cannot answer every question."""
     if checks['account']['next'] in ('READ_NATIVE', 'RECONCILE'):
         raise Conflict('resolve the original native account read before binding')
-    if pending_reviews(checks, receipt):
-        raise Conflict(PREVIEW_CHANGED)
-    for field in ('overview_check', 'futures_check'):
-        awaiting = review_scopes(checks, field)
-        failure = receipt.get(field)
-        if failure and not awaiting:
-            raise Conflict('a browser outcome must belong to an outstanding review scope')
-        if failure:
-            for key in awaiting:
-                checks[key].update(next='LIMITED', browser_gap=failure)
-    for entry in checks.values():
-        if entry['next'] in ('REVIEW_WEB', 'RECONCILE'):
-            entry.update(next='LIMITED', unresolved=True)
-    return checks
+    if (native_blocked(checks['account'].get('reason'))
+            and receipt.get('scopes', {}).get('main_spot', {}).get('status') == 'CURRENT'):
+        raise Conflict('a denied account scope cannot be replaced by another lookup')
+    if 'overview_check' in receipt or 'futures_check' in receipt:
+        raise ValueError('a browser outcome is not an input to an hourly account snapshot')
+    # A product-level disagreement blocks only that fact. Keep its evidence and original reason.
+    return {key: ({**item, 'next': 'LIMITED', 'unresolved': True} if item['next'] == 'RECONCILE'
+                  else dict(item)) for key, item in checks.items()}
 
 
 def import_snapshot(db, run, material, *, checks):
@@ -725,21 +752,12 @@ def import_snapshot(db, run, material, *, checks):
     payload = {'connector': 'BINANCE_API_READONLY' if native_source else 'Binance Account',
                'position_owner': 'MAIN', 'scopes': scopes,
                'account_window_start': material['market_review']['assessed_at']}
-    # Recompute at import. A client cannot mark an unverified delta safe by
-    # omitting it from the preview or by claiming a successful browser read.
+    # account_readiness recomputes these at import using the service's original facts.
     payload['evidence_checks'] = final_checks(checks, receipt)
-    if 'overview_check' in receipt:
-        if receipt['overview_check'] not in OVERVIEW_GAPS:
-            raise ValueError('invalid outcome of main account overview check')
-        payload['overview_check'] = receipt['overview_check']
     if 'local_check' in receipt:
         if not valid_local_check(receipt['local_check']):
             raise ValueError('invalid outcome of local futures check')
         payload['local_check'] = receipt['local_check']
-    if 'futures_check' in receipt:
-        if receipt['futures_check'] not in WEB_GAPS:
-            raise ValueError('invalid outcome of main account browser check')
-        payload['futures_check'] = receipt['futures_check']
     web = objects.get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
     if web:
         scopes['main_spot']['quantity_changes'] = _spot_changes(
@@ -753,7 +771,7 @@ def import_snapshot(db, run, material, *, checks):
         if native_source:
             from .binance_spot import components
             if web['payload'].get('main_api', {}).get('origin', {}).get('run_id') != 'local:' + scopes['main_spot']['receipt_digest']:
-                raise Conflict('the main-account projection changed during snapshot capture')
+                raise Conflict(PREVIEW_CHANGED)
             wallet_gaps = {}
             scopes['main_spot']['verified_wallets'] = components(payload['web'], scopes['main_spot'], gaps=wallet_gaps)
             if wallet_gaps:
@@ -1554,7 +1572,7 @@ def position_evidence(web, opened_at, at):
 def valid_local_check(value):
     # Never accept free text, credentials, positions or an asserted balance here.
     return isinstance(value, str) and (value in {
-        'IMPORTED', 'NOT_CONFIGURED', 'KEYCHAIN_LOCKED', 'KEYCHAIN_UNAVAILABLE', 'INVALID_CREDENTIAL',
+        'IMPORTED', 'NOT_CONFIGURED', 'CANCELLED', 'KEYCHAIN_LOCKED', 'KEYCHAIN_UNAVAILABLE', 'INVALID_CREDENTIAL',
         'READER_TIMEOUT', 'READER_NOT_INSTALLED', 'READER_CHECK_FAILED', 'READER_FAILED', 'UNSAFE_PATH',
         'INVALID_QUERY_PLAN', 'READER_ACCESS_REQUIRED',
         'ACCOUNT_MISMATCH', 'IDENTITY_UNAVAILABLE', 'IDENTITY_CHANGED', 'READ_ONLY_NOT_VERIFIED',
@@ -1567,7 +1585,7 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None, local_check=N
     evidence = position_evidence(web, opened_at, at)
     observed = evidence.get('position_observation')
     last = observed or evidence.get('last_verified_position') or {}
-    result = {'next': 'PINNED' if pinned else 'READY' if observed else 'CHECK_MAIN_WEB',
+    result = {'next': 'PINNED' if pinned else 'READY' if observed else 'LIMITED',
               'product': 'USD-M', 'instrument': 'BTCUSDT', 'leg': 'SHORT',
               'confirmed_as_of': last.get('as_of'), 'confirmed_status': last.get('status'),
               'coverage': evidence.get('coverage', 'NO_OBSERVATION')}
@@ -1613,6 +1631,14 @@ def futures_refresh(web, opened_at, at, *, pinned=False, gap=None, local_check=N
     return result
 
 
+def orders_verified(part):
+    """A missing or truncated scope is never a zero count."""
+    orders = (part or {}).get('pending', [])
+    return bool(part and part.get('as_of') and not part.get('gap') and type(part.get('target_count')) is int
+                and type(part.get('count')) is int and part['count'] >= part['target_count']
+                and isinstance(orders, list) and part['target_count'] == len(orders))
+
+
 def _pending_short(api, short):
     """Upper bounds for two separate fill paths. A possible cover never finances a new short."""
     increase = close = Decimal(0)
@@ -1621,7 +1647,7 @@ def _pending_short(api, short):
     for name in ('open', 'conditional'):
         part = api.get(name) or {}
         orders = part.get('pending', ())
-        if (part.get('gap') or part.get('target_count') != len(orders)):
+        if not orders_verified(part):
             return {'gap': 'CHECK_PENDING_ORDERS'}
         for order in orders:
             if order.get('linked_open') is True:

@@ -272,6 +272,28 @@ def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):
                                 'quote_at': quote['observed_at'], 'scenarios': rows}}
 
 
+def can_cover_now(refresh, unit):
+    """The first cover must fit both the uncommitted short and this decision's ask."""
+    from .trading_accounts import orders_verified
+    refresh = refresh or {}
+    api = refresh.get('readonly_api') or {}
+    pending = refresh.get('pending_short') or {}
+    exposure = refresh.get('btc_exposure') or {}
+    quote = unit.get('decision_quote') or {}
+    sizing = (unit.get('protection') or {}).get('btc_sensitivity') or {}
+    partial = sizing.get('partial_cover_btc')
+    if (refresh.get('confirmed_status') != 'PRESENT' or refresh.get('gap') or exposure.get('gap')
+            or not all(orders_verified(api.get(field)) for field in ('open', 'conditional'))
+            or pending.get('gap') or pending.get('may_reverse') or not pending.get('coverable_btc')
+            or not exposure.get('short_btc') or not exposure.get('coverable_btc')
+            or unit.get('quote_gap') or not quote.get('askQty') or not quote.get('askPrice')
+            or not quote.get('observed_at') or sizing.get('quote_at') != quote['observed_at'] or not partial):
+        return False
+    size = Decimal(partial)
+    return (0 < size < Decimal(exposure['short_btc']) and size <= Decimal(quote['askQty'])
+            and size <= Decimal(exposure['coverable_btc']) and size <= Decimal(pending['coverable_btc']))
+
+
 def validate_direction(choice, refresh, unit, partial_cover):
     exposure = (refresh or {}).get('btc_exposure') or {}
     if not exposure or exposure.get('gap'):
@@ -287,7 +309,7 @@ def validate_direction(choice, refresh, unit, partial_cover):
         raise Conflict('no current capacity for incremental protection')
     if choice == 'REDUCE' and view and partial_cover is None:
         raise ValueError('give protection.partial_cover_btc for a first reduction within ask depth')
-    if partial_cover is not None and not view.get('partial_cover_btc'):
+    if partial_cover is not None and not can_cover_now(refresh, unit):
         raise Conflict('a quantified cover comparison requires current position, BTC exposure and decision book')
 
 

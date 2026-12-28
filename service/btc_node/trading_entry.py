@@ -7,7 +7,7 @@ import re
 from decimal import Decimal
 
 from .codec import Conflict, millis, utc
-from .binance_ledger import current_spot_fee
+from .binance_ledger import current_spot_fee, received_fee_known
 from . import trading_decisions as dec
 
 
@@ -565,6 +565,8 @@ def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
             actual = funds.get('spot_fees', {}).get(asset + unit, {})
             if not current_spot_fee(actual, at):
                 raise Conflict('the synchronized main account has no applicable taker rate for this pair')
+            if not received_fee_known(actual):
+                raise Conflict('use the verified rate for cost only until the fee asset establishes net quantity')
             model['legs'][asset] = {**actual, 'rate_pct': actual['taker_pct'], 'minimum': '0', 'currency': unit}
             continue
         source, quote = item.get('source') or {}, item.get('quote')
@@ -631,6 +633,8 @@ def fee_terms(db, raw, weights, funds, currency, at, *, execution_basis=None):
             commission = funds.get('spot_fees', {}).get(base + unit, {})
             if not current_spot_fee(commission, at):
                 raise Conflict('price the main-account conversion fee for this pair')
+            if not received_fee_known(commission):
+                raise Conflict('verify the payment asset before sizing net conversion proceeds')
             model['conversion'] = {'from': funding, 'to': target, 'offer': quote, 'commission': commission}
         elif conversion:
             raise Conflict('there is no additional stablecoin exchange on this route')
@@ -645,7 +649,7 @@ def size_cost(model, amount, weights, funds):
     # For a direct spot buy without BNB payment the commission is deducted from
     # the received asset. Its quote equivalent is a cost, not a second cash debit.
     received_fee = (not conversion and not model.get('equity_conversion')
-                    and all(t.get('scope') == 'MAIN' and t.get('bnb_available') is False
+                    and all(t.get('scope') == 'MAIN' and received_fee_known(t)
                             and t['currency'] == funding for t in model['legs'].values()))
     fx_cost = Decimal(0)
     conversion_view = None

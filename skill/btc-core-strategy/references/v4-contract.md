@@ -12,7 +12,7 @@
 
 不可变证据归档由 `storage.archive_evidence` 单一负责，使用 `evidence/` 下的归档锁；正式写入与研究登记已有项目锁时只按“项目→证据”顺序进入，不重入项目锁。独立归档只取证据锁，不反向申请项目锁；新旧策略写入同样复用这个归档入口，保留完整原件验证、原子目录发布及身份核对。归档成功不是研究完成或策略采用，损坏原件及拷贝期间身份变化继续拒绝。
 
-原生行情工具没有返回底层供应商网址时，不猜绑网页。仅支持明确的来源定位符 `tool://web.run/finance`：它标识实际工具接口，不是HTTPS供应商地址。raw使用 `BTC_NATIVE_FINANCE_CAPTURE_V1`，保存完整原生capture（started/ended/results）、与其中唯一成功quotes结果逐字相同的native_response，underlying_provider/provenance_url必须为null；semantics固定为 `TOOL_REPORTED_QUOTES_NOT_EXECUTION_OR_INDEPENDENT_VENDOR_VERIFICATION`。程序核真实查询时钟、成功行情格式、原件摘要与范围，其他tool定位符仍拒绝。
+以下只解释旧回执，小时任务不发起网页调用。原生行情工具没有返回底层供应商网址时，不猜绑网页。仅支持明确的来源定位符 `tool://web.run/finance`：它标识实际工具接口，不是HTTPS供应商地址。raw使用 `BTC_NATIVE_FINANCE_CAPTURE_V1`，保存完整原生capture（started/ended/results）、与其中唯一成功quotes结果逐字相同的native_response，underlying_provider/provenance_url必须为null；semantics固定为 `TOOL_REPORTED_QUOTES_NOT_EXECUTION_OR_INDEPENDENT_VENDOR_VERIFICATION`。程序核真实查询时钟、成功行情格式、原件摘要与范围，其他tool定位符仍拒绝。
 
 该来源的PUBLIC_RAW只表示原始工具响应；origin始终是 `UNESTABLISHED:web.run.finance`，不增加独立供应商票数、不证明发行商报价、NAV、产品资格或执行价。source.start/end/retrieved_at绑定查询时段，成交时间与延时须另从原响应如实解释；不能用取数时间替代报价时间或把未知delay flag说成实时。观察到约15分钟时差时保留这一事实，未知年份、时区、供应商及场所限制不能靠元数据补成已验证。股票ETF、指数、证券服务内报价与永续不得互换。
 

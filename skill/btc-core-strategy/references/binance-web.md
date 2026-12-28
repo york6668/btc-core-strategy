@@ -1,16 +1,20 @@
-# 主账户合约、机器人钱包只读核对与网页对账
+# 主账户只读核对与重大风险后置复查
 
-先读 `trading.personal_ready.evidence_checks`。以本轮固定版本、对象和原件为准，每个事实范围只执行服务返回的下一步。`USE` 复用已核结果。`READ_NATIVE` 仅由原入口按需读取，先用独立只读程序，再按覆盖范围取主账户现货原件。`RECONCILE` 核原回执和冲突，不换路径。`USE_LOWER_BOUND` 只用已证下限，保留未核增量。`LIMITED` 限制受影响的判断。仅 `REVIEW_WEB` 表示原生失败或不覆盖且仍需网页复查，按 `missing` 中的币种、产品或区间合并同一次读取，成功后同步 Docker 并重读本入口。旧 `next`、`web_fallback`、页面链接和上轮网页来源只提供上下文。不得据此查登录、并发开页、替代原操作或自动扩至其他产品。 各节是在获准复查后使用的操作。实际收益完整记账。仅在候选排序确会改变时，按相应本金、期限及分档估算边际收益，页面最高利率仅作敏感性上限。
+## 小时任务绑定
+
+依照[小时任务取证顺序](../../../tasks/hourly.md#同轮取证和等待)，公开冻结后读 `trading.personal_ready`。沿用本机钥匙串中已授权的主账户只读密钥及当前 Reader。一次签名采集可含多项查询。只读程序核账户和权限，Docker 核程序、清单、回执、时点和运行身份。模型不接触密钥。`trading.web_sync_status {match_main}` 只读本地身份。已有签名 `spot_ref` 时不再取同一余额。只有缺签名现货、原操作已核且身份与权限允许时，才由原适配器调用 `sub_account.getMainAccountAsset` 补主账户现货，不能补机器人、理财和合约。
+
+每个 `evidence_checks` 范围按 `reason`、`affects` 和 `missing` 确定影响。`USE` 沿原回执。`READ_NATIVE` 用原入口完成尚未完成的读取并核收，不循环。`USE_LOWER_BOUND` 只用已证下限。`LIMITED` 保留该范围已核部分及缺项，其他事实照常绑定。`RECONCILE` 核原操作，同一事实冲突隔离该项，整户身份或原导入未明时不将其当作已核新账户。身份不符、权限拒绝或只读权限未证时不换账户或通道。旧网页来源、链接及 `web_fallback` 都不触发访问。绑定后核 `account_snapshot` 与 `spot_totals_refresh.bound_checks`。
 
 预览和绑定都核对原运行、市场以及钱包覆盖。若服务明确拒绝绑定并要求重核付款钱包，客户端保留同轮现货原件，重读 `trading.personal_ready` 后只处理新缺项。若导入超时、断连或结果未明，沿原操作核收，禁止重采或改写原件。已绑定时保持原快照。
 
 ## 用户临时查仓
 
-在原分析节点运行 `btc-core portfolio-sync --refresh-keychain`。它通过与原任务相同的 Mac 专用程序读取钥匙串，核实主账户与权限，直接向币安只读查询。无需网页会话、GitHub 运行、首次设置或新交易轮次。已固定的个人快照保持原样。
+先核已有原件。只有需要新读数且原生能提供时，才在原分析节点运行 `btc-core portfolio-sync --refresh-keychain`。它通过与原任务相同的 Mac 专用程序读取钥匙串，核实主账户与权限，直接向币安只读查询。无需网页会话、GitHub 运行、首次设置或新交易轮次。已固定的个人快照保持原样。
 
 查全部资产时核对 `main_api.inventory` 的钱包清单、资产分项、时间和缺口，再核对 `main_api.scopes` 的现货、活期、定期和赎回范围。该合计只来自同次密钥回执。资金账户的股票用结算代码 `EQ_<股票代码>` 对应原股，保留 `wallet_asset` 以便反查。机器人股票代币单列。理财凭证可以少于活期，核对后只计理财钱包一次。资产代码冲突、余额无法对平或缺钱包时只报告能核实的范围，不把未核项写成零。股票规则缺少最小数量只限制相应交易测算，不据此否定持仓。数量、可用额、估值和成交成本分开说明时间及来源。
 
-回读本机 Docker 的版本和 `short`。只在同次 U 本位仓位完整且无后续冲突时，按 `as_of` 报 BTCUSDT 空单状态及实际数量。两类合约的 `positions`、`open`、`conditional` 分别核对，`count` 为各范围全部合约，`target_count` 只含所列 BTC 合约。两段七天 `history` 只覆盖对应 BTC 合约。单项失败保留具体缺口。入库响应不明时按提示用 `btc-core portfolio-sync --resume <原回执摘要>` 接续。接续只确认原时点，不能当成再次查询。需要补核时使用下文网页入口，保留密钥路径的具体问题。
+回读本机 Docker 的版本和 `short`。只在同次 U 本位仓位完整且无后续冲突时，按 `as_of` 报 BTCUSDT 空单状态及实际数量。两类合约的 `positions`、`open`、`conditional` 分别核对，`count` 为各范围全部合约，`target_count` 只含所列 BTC 合约。两段七天 `history` 只覆盖对应 BTC 合约。单项失败保留具体缺口。入库响应不明时按提示用 `btc-core portfolio-sync --resume <原回执摘要>` 接续。接续只确认原时点，不能当成再次查询。保留实际缺项和影响范围。
 
 ## 底层持仓合计
 
@@ -20,37 +24,34 @@
 
 按[活期赎回历史](https://developers.binance.com/en/docs/catalog/investment-and-services-simple-earn/api/rest-api/flexible-locked)的 `redeemId` 识别赎回，逐笔核币种、金额、时间、状态与目标钱包。签名回执可能没有 `projectId`。此时保留可核对的赎回和额度扣减，具体产品未知，不按币种猜测产品。跨轮读到同一笔不能再计入资金，`PAID` 也不能替代到账钱包的可用额。定期持仓另核。
 
-`earn_backing` 保留签名现货、活期、赎回与钱包分项的来源、上限和时间。仅 `earn.<币种>` 或 `redemption.<币种>` 为 `REVIEW_WEB` 时，分别核对应钱包或额度和到账条件。总量不能证明可赎。核实后按有效分项和可支付上限取小，重读 `included`。不为利息归因或展示尾数补查。
+`earn_backing` 保留现货、活期、赎回和钱包分项的来源、上限与时间。旧预览须满足同一 UTC 日、未满 24 小时、与同轮签名资料一致等校验。资格和本金不证明剩余额度或到账。`redemption.<币种>` 未核时不增加 `included`，去重后的待核增量只进 `planning_extra`。定期的到期、提前赎回及赎回量仅在有该产品原件并确认时间单位和可付款条件后使用。
 
-合并核对 `total.<币种>` 和理财时，若签名钱包后读取到略高的可赎分项，先按完整分项、前后锁定、转入转出、逐币付款日和未结占用核下限。`USE_LOWER_BOUND` 保留未确认的增量、两次时间和总量缺口，不因旧总览有过变化而再查或把增量加到可用额。出现实际减少、付款或规模可能改变时，按本次 `REVIEW_WEB` 涉及的字段核对。客户端和绑定端都核同一项的结果。只给实际失败的范围记相应的 `overview_check` 或 `futures_check`。
+合并核对 `total.<币种>` 和理财时，若签名钱包后读取到略高的可赎分项，先按完整分项、前后锁定、转入转出、逐币付款日和未结占用核下限。`USE_LOWER_BOUND` 保留未确认的增量、两次时间和总量缺口，不因旧总览有过变化而再查或把增量加到可用额。实际减少或规模可能改变时重新比较已核和条件两条路径。客户端和服务核同一项的结果，不传网页处置字段。
 
-同轮现货先读、理财后读时，先核两笔金额能否同时成立。`spot_recheck` 保留较早的现货可用额和复核时间，已按较低可用额计算，核清变动再释放未用预留。`unpaired_earn` 是可能与现货重叠的部分，已包含在 `planning_extra`，只作条件测算。其余已核现货、可按期到账的理财与可转资金照计。仅当差额影响取舍才说明两档余力及核实条件，不为尾差重复查网页。
+同轮现货先读、理财后读时，先核两笔金额能否同时成立。`spot_recheck` 保留较早的现货可用额和复核时间，已按较低可用额计算，核清变动再释放未用预留。`unpaired_earn` 是可能与现货重叠的部分，已包含在 `planning_extra`，只作条件测算。其余已核现货、可按期到账的理财与可转资金照计。仅当差额影响取舍才说明两档余力及核实条件，不为尾差追加取证。
 
 资金账户按同币种完整分项中明确可转的金额计入。`funding_recheck` 表示划转前后的读数不能同时相加，已从可用和条件额度中剔除重叠部分。同轮较晚的完整分项中，若理财已转入保证金等不可用钱包，不能沿用较早的 LD 份额。若完整分项不再列出理财，先剔除原读数并复核，不能把总量与分项之间的尾差当作可用余额。分项不全时不据此认定理财已转出。先核同轮资金去向，再释放相关未用预留。赎回到资金账户时，核 `PAID` 后的理财净额、可赎额度和钱包分项。已扣的本金不能再从剩余可赎额里扣一次，当日已用额度仍照计。
 
 公开判断冻结后，`trading.personal_ready` 先核对主账户现货和 LD 理财分项。部分产品没有包含在 LD 余额中。按 `spot_totals_refresh` 判断哪些旧总量已被新的分项变化推翻。账本保留总量观察时间和变动时间。每次绑定沿用同轮原件，不因补核重复请求现货。
 
-1. 仅 `overview`、`total.<资产>`、`bot.<资产>` 或需总览的 `earn.<币种>` 为 `REVIEW_WEB` 时补总览。按下文 `binanceWebAccess(dashboard)` 核已登录主账户。用 `binanceOverview(wallet)` 读取[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)全部资产及钱包明细，确认小额资产未隐藏。若本轮也需机器人钱包核对，复用同一份总览。经原 `btc-core web-sync` 与 `binanceSave(receiver, dashboard, access.identity, {overview})` 送入 Docker。重读上述入口，以各资产实际观察时间核对 `gaps`。
-2. 实际复查仍未补齐时，首次 `trading.personal` 按真实原因带 `overview_check`。可用 `VERIFICATION_REQUIRED`、`LOGIN_REQUIRED`、`IDENTITY_UNAVAILABLE`、`ACCOUNT_MISMATCH`、`BROWSER_UNAVAILABLE`、`OVERVIEW_INCOMPLETE` 或 `IMPORT_FAILED`。需要本人验证时停止网页操作，保留已核分项及上次总量各自的时间，继续本轮。总览恢复不能替代现货可用额、实际赎回限制或成交成本核验。`PINNED` 后不改绑。只关闭自己打开的标签。
+预览和正式导入核同一对象。可用下限与持有总量分别核算。未核部分保留最后真实时点。上轮整组总值不能代替当前分项，未知不作零。
 
 ## 机器人钱包核对
 
 公开判断冻结后，`trading.personal_ready` 分开核对合约、机器人钱包与到期的个人现货费率。独立程序用同一主账户只读密钥查[钱包明细](https://developers.binance.com/en/docs/catalog/core-trading-wallet/api/rest-api/asset#query-user-wallet-balance-user_data)，请求 `needBalanceDetail=true`，旧版只保留 Trading Bots。新版也核其他钱包明细，按钱包与 LD、现货、理财分项去重。逐项核科技组的自由量、锁定量、受限项、账户身份及时间。和当前现货分项按底层资产合并一次，机器人资金不进入可用现金池。钱包 BTC 折算总额无法换算出单项数量。主账户现货、合约回执和机器人历史成交各有自己的覆盖范围。
 
 1. 按 `trading_bots_refresh.observations` 逐项核对来源、数量和时间。`READY` 允许同一轮混合来源，只有 `MACOS_KEYCHAIN` 计入本机直查。`web_fallback` 说明各项沿用了哪些网页核对及原因。密钥数量与稍后网页一致时保留密钥来源。发生冲突、缺项或有更新成交时，按该资产重新核对。`PINNED` 沿原版本接续。合约缺项按下节处理。
-2. 仅 `bot.<资产>` 为 `REVIEW_WEB` 时复查。沿下文原桌面浏览器和 `btc-core web-sync` 接收入口，用 `binanceWebAccess(dashboard)` 核对已登录主账户，在[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)用 `binanceOverview(wallet)` 读取完整资产和钱包分项，核[交易机器人](https://www.binance.com/zh-CN/my/wallet/account/trading-bots)对应项。以 `binanceSave(receiver, dashboard, access.identity, {overview})` 原样同步。无需为读取明细新增授权或手动工作流。登录或验证失效只说明该范围，保留已核合约和其他资产。
-3. 余额与成交分开核对。即使余额 `READY`，也查 `trading_bots_refresh.trade_checks`。仅对 `bot_history` 中 `REVIEW_WEB` 的未覆盖项合并 `from` 至 `through`，已核区间不重复查。先核本机签名资料、同账户原生来源及已有区间。主账户普通现货记录不能填补机器人明细。确实无法覆盖且会影响判断时，才在[现货机器人成交](https://www.binance.com/zh-CN/my/orders/trading-bots/tradehistory)按页面时区覆盖起止日期，核全部标的、双向和全部页，用 `binanceBotHistory(tab)` 读取，另用一次本机接收入口送 `{bot_history: history}`。重读后 `MATCHED` 只说明对应代币净成交扣费后与钱包变动相符。`CHECK_MOVEMENTS` 按下文核同秒边界或未解释差额。若成交晚于持仓核验，须有更晚的余额才能确认当前数量。不要把净卖出当新增可调配资金。
-4. 入库后在个人快照绑定前重读 `trading.personal_ready`。原件冲突、未能核验、只收到折算总额或缺少分项时，保留可确认数量、时间、明确缺项及其影响，按条件评估补仓和共同下跌。不能沿用上轮整组总值当本轮实核。只关闭本次打开的标签。
-
-若代币变化无法由交易解释，查[主账户资金流水总览](https://www.binance.com/zh-CN/my/wallet/history/overview)。在全部资产、同一秒完整两侧均可见的页面用 `binanceStockConversion(tab, 页面所示时间)` 读[股票和代币兑换](https://www.binance.com/en/support/faq/detail/f0d41139fadc4790bf9a4c0c7bce2e88)，以 `{stock_conversion: movement}` 同步到本机。采用两侧实际数量，不补造交易、现金或成本，不延长完整流水区间。按已核原股和代币各自的货币、时间、报价与情景分别算损益，合并同一标的风险，正式篮子的权重不变。
+2. 缺当前机器人余额时保留该资产最后实核。核对时点须晚于最新成交才可恢复实际持仓，其他已核资产照计。
+3. 余额有效也核 `trade_checks`。`CHECK_BOT_HISTORY` 和 `CHECK_MOVEMENTS` 按资产、`from` 和 `through` 延续。仅核原区间的机器人净成交、手续费与该钱包划转。普通现货不能补机器人成交。余额不变不能销差。同秒重叠或残差未解时保留成本限制。`MATCHED` 仅说明原区间净变化勾稽，不能据净卖出增加可用款。
+4. 按已证敞口评估共同下跌。未知历史成本限制对应盈亏和摊薄均价，仍可独立计算新批成本。
 
 ## 现货费率核对
 
-原配比补仓按交易对使用主账户吃单费率。每期从 UTC 08:00 开始。仅对策略所用且缺少当期证据的交易对，先查[个人费率](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints#query-commission-rates-user_data)，逐项核标准费、税费、特别费、买卖方向和折扣。费率不对称、折扣扣费条件不明或接口失败时，仅为缺项补查网页。合约和机器人余额各自独立生效。
+原配比补仓按交易对使用主账户吃单费率。每期从 UTC 08:00 开始。仅对策略所用且缺少当期证据的交易对，先查[个人费率](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints#query-commission-rates-user_data)，逐项核标准费、税费、特别费、买卖方向和折扣。费率不对称、折扣不明或接口失败时保留对应缺项。合约和机器人余额各自独立生效。
 
-1. 公开冻结后先查 `trading.personal_ready`。仅补 `fee.<交易对>` 中 `REVIEW_WEB` 指出的当期交易对。有合约或钱包实数先保存。使用同一个已核主账户，按下文 `binanceWebAccess(dashboard)` 确认 READY。不要开启其他会话或尝试代做验证。
-2. 用本次新开的空白标签调用 `const fees=await binanceSpotFeeBatch(tab,spot_fees_refresh.pairs)`。它按交易对只读“手续费等级”，核对当前币对、吃单行和 BNB 可用条件。查看 gaps，只提交已核行。遇到登录或验证要求停在该步。勿修改抵扣开关、下单或改变任何交易设置。
-3. 若 `fees.spot_fees` 有值，单独运行一次 `btc-core web-sync`，用 `binanceSave(receiver,dashboard,access.identity,{spot_fees:fees.spot_fees})` 交给本机。回读 `trading.personal_ready`，只关闭本次打开的标签。READY 表示当期费率已观察，实际收费币种和能否按普通费率计算仍看补仓预览。剩余缺项按证据列明条件和代价。已 PINNED 的快照不重绑。
+本轮缺少适用费率才以原清单读取。只证费率而未证扣费资产时保留成本估算，`FEE_ASSET_UNCONFIRMED` 限制依赖净到账的数量，不推定 BNB 为零。一般参考费率仅供试算。直接买入逐腿验证费用、最小量、交易时段和深度，固定配比下大档不足仍可验小档。
+
+只在绑定后已确定实际付款需要换币时，`trading.book_quote` 用真实稳定币交易对 `symbol` 和目标组 `funding_basket`。普通报价不传该字段。服务核有效政策及交易规则的基础币、计价币和交易状态，只将该原件所证的币对加入下一次有效签名费率范围，不增加历史权限。费率仍有效就复用。缺费率或深度只作条件测算，不重开已绑定轮。
 
 ## 每轮保护建议之前
 
@@ -58,11 +59,7 @@
 
 `readonly_api.channel` 区分 `MACOS_KEYCHAIN` 和 `GITHUB_MANUAL`。`local_check` 记录本轮本机读取结果，`NOT_CONFIGURED` 仅指本机钥匙串没有这项配置。接口受限、账户不符、需交互或无法确认入库时保留准确缺口，身份不符、导入未明或明确拒绝时停止对应复查，禁止例行查登录。不能因导入成功推断某项必然完整，不能把缺失、限流或历史截断当成零。
 
-公开冻结后读 `trading.personal_ready`，采用有效的 `position_observation`。`PINNED` 沿原账本，历史实核保留原时点。仅当 `evidence_checks.futures.next` 为 `REVIEW_WEB` 时在首次绑定前执行下列仓位复查。
-
-1. 用当前节点已有的原生 Chrome 或桌面浏览器工具，优先复用常用登录会话。没有现成标签就用同一浏览器打开[主账户总览](https://www.binance.com/zh-CN/my/dashboard)。不要据昨天登录过或曾经超时推断今天状态。加载完成后，用当前发布的[网页读取程序](../scripts/binance_web_capture.js)在原生浏览器会话内调用 `const access=await binanceWebAccess(dashboard)`，只显示 `access.status`。用户标识、表格和回执只保留在本机。遇到验证提示停在该步，不代做验证，不重试登录，不传凭据。
-2. `READY` 时先核[U 本位仓位](https://www.binance.com/zh-CN/futures/BTCUSDT)全合约、原币、方向、数量和开仓均价。运行 `const positions=await binancePositions(futures)`。核当前委托卡和订单、成交历史，勿把委托数当成仓位。先把成功的仓位单独送本机。运行 `btc-core web-sync`，在同一浏览器打开返回的临时本机接收页，执行 `await binanceSave(receiver,dashboard,access.identity,{positions})`。核回执和 `trading.personal_ready` 的覆盖类型、时点与状态，按主账户实际空单给一项适用建议。仅对原生不能覆盖且影响判断的获准区间沿下节补该产品历史。等待导出不耽误已核仓位入库。币本位和 U 本位分别存证。每次只关闭自己临时开的标签，保留用户会话。
-3. 如果没有本轮实核，首次 `trading.personal` 的 params 带 `futures_check`。按页面真实返回使用 `VERIFICATION_REQUIRED`、`LOGIN_REQUIRED`、`IDENTITY_UNAVAILABLE`。仅在节点没有获准的桌面工具或无法连接时用 `BROWSER_UNAVAILABLE`。账户不符、表格不完整、入库未确认分别用 `ACCOUNT_MISMATCH`、`POSITIONS_INCOMPLETE`、`IMPORT_FAILED`。只记录核对问题，任何参数都不能确认仓位、代填成交或解除验证。已有当轮仓位从已核版本读取，不传成功标志。及时继续现货和合约分析，下轮再按本轮机会查。
+按有效 `position_observation` 和两类委托核保护。`PINNED` 沿原账本。缺仓位保留有仓与无仓两支。漏一类委托、余量或关联不明时，保留已核另一类及单位得失，不给即时调整量。
 
 ## 用户在 Mac 上首次配置或更换只读密钥
 
@@ -76,7 +73,7 @@
 
 原独立程序与扩展程序均分开查 U 本位、[币本位保证金](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-coin-m-futures/api/rest-api/account)。按产品查看 `margin_assets` 的币种、余额、可用额和时间。联合保证金可用额不得相加，合约余额不得直接作现货现金。核对[条件单](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)触发后的实际普通委托。能按编号、合约、仓位方向和买卖方向关联时，只计普通委托未结量。已触发但关联不清时保留缺口。
 
-主账户现货可用与锁定按币种分开。现货委托和余额须在同一轮公开冻结后核对。已核挂单说明锁定款用途，只有实际成交才能改变已持有数量。现货订单单项成功不能证明历史成交、解冻或在途状态。缺项优先用原主账户只读接口补核，网页只补影响决定的缺口。即使现货可用为零，也要计入已确认可按期到账的理财和其他可转资金，保留来源、时间与币种。
+主账户现货可用与锁定按币种分开。现货委托和余额须在同一轮公开冻结后核对。已核挂单说明锁定款用途，只有实际成交才能改变已持有数量。现货订单单项成功不能证明历史成交、解冻或在途状态。缺项沿主账户只读回执限制对应判断。即使现货可用为零，也要计入已确认可按期到账的理财和其他可转资金，保留来源、时间与币种。
 
 扩展程序在完成账户核对后，按 `account.json` 的 `equity_symbols` 逐项向币安查询[美股交易规则](https://developers.binance.com/en/docs/catalog/advanced-trading-stocks-trading/api/rest-api/market-data)。只读请求只带原密钥请求头，无交易签名。查看 `main_api.equity_rules` 的各自时点、状态及缺项。个别规则缺失不影响已核资金、合约和机器人钱包。修改支持范围内的股票代码沿用程序授权，旧版回执不补造规则。盘口只附同轮对应证券的公开参数，不附账户信息。
 
@@ -89,15 +86,46 @@
 3. 用 `btc-core web-sync --status` 看两个产品各自的 `readonly_api` 和网页记录。接口主仓位、普通委托和条件委托分开，`target_count` 只计各自的 BTC 合约。近两周只查 BTCUSDT 和 BTCUSD_PERP 的普通委托及逐笔。达到返回上限时保留已读记录和缺口，不延长网页的全产品区间。未成交委托有保留期限，未返回不能证明从未挂过。币本位张数不与 U 本位数量相加。
 4. 本轮直接核到主账户持仓才可用 `MAIN_API_AS_OF`。接口与网页择有依据的最新时点。同一时点冲突、读取期间或之后出现新成交，先复核仓位。失败不能清零历史仓位。限流、权限或地区受限只记录实情，不改白名单、授权或访问地点。
 
+## 重大风险后置复查
+
+[小时任务](../../../tasks/hourly.md#同轮取证和等待)先按公开或个人权限处理风险和报告并独立结束。后置复查不属于该轮，不开新线程、常驻进程或调度。只有已有获准本地交互才可能执行。先从原 `btc-core status`、原运行终态与原风险记录确认已结束、受影响的主账户和产品、潜在重大损失、尚有效的处置期限和此前已核范围。没有执行机会则保留限制，不声称已排队。
+
+本机接收入口拒绝由活动小时任务及其研究调用新开网页接收。查询本地覆盖和核收原有回执不新开接收页。以下条件须同时成立。
+
+1. 已核风险仍可能造成重大资金损失、必要付款实际受阻或保护严重不足，能说明对象、后果和时限。普通数据缺项、接口失败、临近用款、过期额度、市场波动和收益变化均不能单独成立。
+2. 核过原签名和同账户已有资料，仍缺决定处置的具体字段。用 `btc-core web-sync --status` 只查本机覆盖。若原生可解、身份不符、权限拒绝、原操作在途、导入未明或已核同一事件，停止对应访问。没有新事实不重查。
+3. 获准的特定页面能直接证明该字段，且两种结果会改变实际处置。先明确各自的选择。例如已有新成交而完整仓位仍缺，若保护仍在则重算覆盖，若已空仓则比较保持空仓与新开。资产总数无法判明时不开总览。
+
+满足以上条件才按下列对应片段读取最小范围。仅核原账户、产品和区间，不串行遍历。登录、验证或访问失败即停，不重试、不改道。核原件时间、完整性、摘要及 Docker 导入结果。再核更晚的成交、委托和资金变化。只供后续未绑定、时间适用的轮次使用，不改原快照。推翻已实收的重要建议时沿原风险或更正义务处理，其余只更新证据。
+
+### 本次风险涉及合约仓位
+
+1. 用当前节点已有的原生 Chrome 或桌面浏览器工具，优先复用常用登录会话。没有现成标签就用同一浏览器打开[主账户总览](https://www.binance.com/zh-CN/my/dashboard)。不要据昨天登录过或曾经超时推断今天状态。加载完成后，用当前发布的[网页读取程序](../scripts/binance_web_capture.js)在原生浏览器会话内调用 `const access=await binanceWebAccess(dashboard)`，只显示 `access.status`。用户标识、表格和回执只保留在本机。遇到验证提示停在该步，不代做验证，不重试登录，不传凭据。
+2. `READY` 时先核[U 本位仓位](https://www.binance.com/zh-CN/futures/BTCUSDT)全合约、原币、方向、数量和开仓均价。运行 `const positions=await binancePositions(futures)`。核当前委托卡和订单、成交历史，勿把委托数当成仓位。先把成功的仓位单独送本机。运行 `btc-core web-sync`，在同一浏览器打开返回的临时本机接收页，执行 `await binanceSave(receiver,dashboard,access.identity,{positions})`。核 Docker 原回执、覆盖类型、时点与状态。只在同一重大风险仍缺该产品原区间时沿下节处理。等待导出不耽误已核仓位入库。币本位和 U 本位分别存证。每次只关闭自己临时开的标签，保留用户会话。
+
+### 本次风险涉及钱包或流水
+
+按上述 `binanceWebAccess(dashboard)` 核已登录主账户。用 `binanceOverview(wallet)` 读取[钱包总览](https://www.binance.com/zh-CN/my/wallet/account/overview)全部资产及钱包明细，确认小额资产未隐藏。若本次也需机器人钱包核对，复用同一份总览。经原 `btc-core web-sync` 与 `binanceSave(receiver, dashboard, access.identity, {overview})` 送入 Docker。回读本地覆盖，以各资产实际观察时间核对 `gaps`。
+
+若代币变化无法由交易解释，查[主账户资金流水总览](https://www.binance.com/zh-CN/my/wallet/history/overview)。在全部资产、同一秒完整两侧均可见的页面用 `binanceStockConversion(tab, 页面所示时间)` 读[股票和代币兑换](https://www.binance.com/en/support/faq/detail/f0d41139fadc4790bf9a4c0c7bce2e88)，以 `{stock_conversion: movement}` 同步到本机。采用两侧实际数量，不补造交易、现金或成本，不延长完整流水区间。按已核原股和代币各自的货币、时间、报价与情景分别算损益，合并同一标的风险，正式篮子的权重不变。
+
+### 本次风险涉及个人费率
+
+用本次新开的空白标签调用 `const fees=await binanceSpotFeeBatch(tab,spot_fees_refresh.pairs)`。它按交易对只读“手续费等级”，核对当前币对、吃单行和 BNB 可用条件。查看 gaps，只提交已核行。遇到登录或验证要求停在该步。勿修改抵扣开关、下单或改变任何交易设置。
+
+若 `fees.spot_fees` 有值，单独运行一次 `btc-core web-sync`，用 `binanceSave(receiver,dashboard,access.identity,{spot_fees:fees.spot_fees})` 交给本机。核对本地原回执，只关闭本次打开的标签。READY 表示当期费率已观察，实际收费币种和能否按普通费率计算仍看补仓预览。剩余缺项按证据列明条件和代价。已 PINNED 的快照不重绑。
+
 ## 独立对账及历史回补
+
+以下操作只适用于上述后置条件内的具体重大风险。已有原件可用就不访问网页。只选择能改变处置的字段和原区间。
 
 按 `btc-core web-sync --status` 中两产品各自的成交、`orders` 和 `position_history` 窗口补缺。每项的 `gaps` 仅列中间断档，`uncovered_tail` 是最后覆盖截止到查询时点的未覆盖段，起点为空表示缺原始窗口。先取待补各项最早断档的交界日，不能仅凭成交覆盖推断已核委托。当前仓位有单独的实核时间，委托页显示的数量是该页全合约计数。委托历史可单独执行 `btc-core web-sync --orders "<币安原始订单历史>"`，用 `binanceExport` 核该批订单行，以 `download={...orders,as_of:new Date().toISOString()}` 单独送本机。只有原始成交能延长逐笔覆盖。聊天可提示核对，余额、可用资金、开仓成本、成交和实际仓位均取账户原件。
 
 在每个产品的 `orders.execution_check` 中，先核关联委托数与成交笔数，再核执行量。按合约和订单号汇总委托导出申请秒之前的原始成交。申请当秒及之后的成交只计入关联和后续笔数。正数相等才能计入 `positive_quantity_matched`。成交多于订单表执行量时，`fills_exceed_reported` 记录差异。订单表执行量更大时，`reported_awaiting_fills` 提示核对成交覆盖。两表均未见执行量也不能证明今天仍在挂单。出现差异时，保留两份原件并按对应时段复核。仅在影响仓位或成本判断时写入个人建议。
 
-1. 从当前节点执行 `btc-core web-sync --status` 查看已覆盖的半开时间区间、缺口和上次成功时间。首次取下载中心允许的历史窗，老于该窗口的历史保留未覆盖。后续按 U 本位、币本位各自的首个缺口或上次覆盖终点所在日期开始，按网页允许的跨度分窗，包含交界日。已有原件和同一范围的已生成文件可以复用。单独采资产或仓位时可直接运行 `btc-core web-sync`。
+1. 仅取该事件涉及产品的未覆盖区间。保持原时区和必要交界日，不因历史未齐扩到其他产品或时段。
 2. 在用户已登录的桌面浏览器按本次复查范围打开必要的主账户身份页及对应钱包或产品页。用当前发布 [网页读取程序](../scripts/binance_web_capture.js) 的函数在原生 CUA 工具中读取网页。代码来自本机固定发布文件。用 `binanceIdentity(dashboard)` 取得当前身份，`binanceOverview(wallet)` 取得以美元计值的资产及钱包分项，`binancePositions(futures)` 仅读所涉产品全部当前仓位。“隐藏其他合约”须为未勾选。需要时在普通网页界面切换数量到原币。只展开资产、仓位和历史明细。美元显示读取结束后恢复原币种。单个页面失效仍提交其他已完成范围。无有效登录就结束本次网页读取，日常决策继续。
-3. 打开币安数据下载中心，选择 U 本位的交易历史、订单历史及持仓历史。先选产品类型，再选择需要的日期、页面时区、CSV，核对生成行的日期。按币本位重复上述读取。首次渲染的钱包行数可能少于实际资产数，读取程序会沿滚动区域加载到末行。用币安的下载按钮取回各产品对应的原始 CSV 或 ZIP。原件仅留在本机。持仓历史提供仓位周期及结算口径，委托只用于关联成交。写入前在下载中心核对所选文件对应的类型、日期范围和账户。
+3. 打开币安数据下载中心，只选择该产品需要的历史。先选产品类型，再选择需要的日期、页面时区、CSV，核对生成行的日期。首次渲染的钱包行数可能少于实际资产数，读取程序会沿滚动区域加载到末行。用币安的下载按钮取回各产品对应的原始 CSV 或 ZIP。原件仅留在本机。持仓历史提供仓位周期及结算口径，委托只用于关联成交。写入前在下载中心核对所选文件对应的类型、日期范围和账户。
 4. 运行 `btc-core web-sync --trades "<原始成交文件>" --orders "<对应委托文件>" --positions "<对应持仓文件>"`。后两项按当前可读的原件提供。用同一桌面浏览器打开命令给出的一次性本机地址。保持网页读取结果在 CUA 变量内，直接提交本机接收页。不得把聊天正文、报告、手抄数值或自行重建的导出文件作为输入。
 5. 例如 `const tr = await binanceExport(downloadTab, "合约 - 交易历史", period, requested, product)`。period 和 requested 分别取所选生成行的日期区间与申请时间，product 取生成时选中的 USD-M 或 COIN-M。两个产品的行标签可以完全相同，使用申请时间定位原件。对已下载的订单历史和持仓历史分别调用同一函数，保存为 orders 和 cycles。以 `download = {...tr, as_of:new Date().toISOString(), exports:{orders,cycles}}` 加入同批事实。按成功读取的页面运行 `await binanceSave(receiver, dashboard, identity, {overview, positions, download})`。该函数重新核对 UID。没有对应原件就省略该数据项。有额外已核对的持仓历史卡片可保留网页显示值，同币安导出的结算盈亏分别登记。
 6. 主机逐项显示 Docker 导入结果。服务暂时不可达时以 `btc-core web-sync --resume <原回执摘要>` 接续。返回状态为已导入后用 `--status` 核对覆盖区间。已入库成交按币安交易 ID 去重。当前仓位、逐笔成交、闭合周期和账户策略各自有来源与时点。
@@ -118,8 +146,9 @@ U 本位线性合约的闭合周期使用币安原始成交 ID、汇总平仓量
 
 已有补仓建议需要对账时，读取实际原币扣款或原币理财确认到账日期的币安单笔资金明细。用 binanceCashDetail(tab,detail,fields) 读取可见的原始详情，按 cash_activity 一起导入。fields 为 reference（完整交易号）、kind（SPEND 或 MATURITY）、currency、quantity、asset、settles_at、time_text，页面另列时区时给 display_offset。客户自定义单号可用 recommendation。其他交易号的用途只有在操作记录明确列出该号和建议 ID 时才能由现有 facts.project 的 OPERATIONS 对象 topup/<交易号> 关联。股票美元成交额与稳定币实际扣款各按其凭据入库。未取得扣款与用途关联时保留原占用。定期资金须有本息之外可确认的同币本金、到账日和已确认赎回状态，撤销时同步同一笔原记录。
 
-
 ## 主账户成交与资金历史
+
+仅在[重大风险后置复查](#重大风险后置复查)指向该区间时使用下列原件读取方法，不为盈亏归因、理财尾差或一般历史缺页启动网页。
 
 先取得资产观察时点，再取得覆盖该时点的成交、资金和相关产品历史。导出窗口截止早几十秒也不假定无交易；用后续原始流水补齐。覆盖按资产及真实业务范围判定：机器人只限制实际涉及或无法排除依赖的资产。完整资金流水可证明某个已覆盖成交窗之后没有相关交易，但不能凭页面刷新或没有看到成交延长历史窗口。
 

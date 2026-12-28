@@ -662,6 +662,11 @@ def current_spot_fee(fee, at):
     return start <= millis(fee['as_of']) <= cutoff
 
 
+def received_fee_known(fee):
+    """A confirmed rate alone need not identify which asset pays a nonzero commission."""
+    return fee.get('bnb_available') is False or Decimal(fee['taker_pct']) == 0
+
+
 def spot_fees(item):
     """Bind each authenticated quote to its own pair, taker side and observation time."""
     rows = item.get('rows', [item])
