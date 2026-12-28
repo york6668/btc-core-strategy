@@ -85,7 +85,19 @@ def live_premises(db, run, snapshot, record):
     return {**record, 'payload': payload}, renew
 
 
-def public(context):
+def valuation_review(context, changes):
+    """One answer for the worksheet, exact-path reads and the adopting transaction."""
+    current = context.get('current_market') or {}
+    prior = current.get('payload', {}).get('result', {}).get('valuations') or {}
+    review = context.get('review') or {}
+    reasons = [name for name, applies in (
+        ('NO_PRIOR', not prior), ('METHOD_CHANGED', review.get('method_reassessment')),
+        ('EXPIRED', changes['expired_inputs'])) if applies]
+    return {'mode': 'REBUILD' if reasons else 'REVIEW', 'reasons': reasons,
+            'reviewable': [] if reasons else sorted(k for k, row in prior.items() if row)}
+
+
+def public(context, changes):
     current = context.get('current_market') or {}
     prior = current.get('payload', {}).get('result', {})
     cycle = {}
@@ -95,10 +107,21 @@ def public(context):
         cycle[key] = {'target': dec.binding(thesis), 'premise': omit(thesis['payload'], 'replaces'),
                       'latest': select(check, 'outcome', 'reason', 'observed_response', 'pending', 'assessed_at')}
     assessments = prior.get('assessments', {})
+    eligibility = valuation_review(context, changes)
+    values = prior.get('valuations') or {}
+    # Expose the original observations separately. Recomputing the thesis
+    # must not force another network request or silently adopt an old view.
+    facts = {}
+    for name, row in values.items():
+        if name not in eligibility['reviewable']:
+            observation = (row.get('holding_case') or {}).get('observation')
+            facts[name] = {**select(row, 'assets', 'reference', 'thesis_keys'),
+                           **({'observation': observation} if observation else {})}
     summary = {**select(prior, 'scenario_sources', 'cross_market', 'conditions', 'valid_until'),
                'assessments': select(assessments, 'BTC', 'SPX', 'NDX', 'BTCUSDT-PERP'),
-               'valuations': {k: _series(v) for k, v in prior.get('valuations', {}).items()}}
+               'valuations': {k: _series(values[k]) for k in eligibility['reviewable']}}
     return {'previous': summary, 'cycle': cycle, 'review': context.get('review'),
+            'valuation_review': eligibility, 'valuation_facts': facts,
             'market_binding': dec.binding(current) if current else None,
             'other_assessments': list(omit(assessments, *summary['assessments'])),
             **select(context, 'holding_inputs', 'fund_histories', 'fund_flow_basis', 'run_originals', 'live_books')}
@@ -114,7 +137,7 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
     if use is not None:
         dec._text(use, 'why the cited economic premise still holds for ' + name)
         if not base:
-            raise Conflict('no live premise to confirm for ' + name)
+            raise Conflict('supply the full valuation without reviewed. See work.valuation_review and work.valuation_facts')
         renew = ((context.get('review') or {}).get('replace_inputs') or {}).get(name, {})
         missing = sorted((renew.keys() & {'reference', 'holding_case', 'basis', 'price_implication', 'assessment'})
                          - fields.keys())
@@ -133,6 +156,7 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
             bound = fields.get(key) or {}
             if bound.get('valid_until') and millis(bound['valid_until']) <= millis(run['known_at']):
                 raise Conflict(name + ' needs a current ' + key + ' or an explicit economic gap')
+    dec.check_risk_state(fields.get('holding_case'), fields.get('holding_estimate'))
     refs = fields.pop('evidence', [])
     if not isinstance(refs, list):
         raise ValueError('supply valuation evidence as a list')
@@ -198,9 +222,9 @@ def market(db, run, params):
     if body.keys() & {'scenario_sources', 'crosscheck', 'invalidation', 'value'}:
         raise ValueError('submit scenarios and findings. Derived prose is supplied by the decision service')
     prior = old.get('valuations', {})
-    reprice = bool(changes['expired_inputs'] or (context.get('review') or {}).get('method_reassessment'))
+    reviewable = valuation_review(context, changes)['reviewable']
     expanded = dec.check_fields({name: lambda k=name, value=item: _valuation(
-        db, run, snapshot, context, k, value, None if reprice else prior.get(k))
+        db, run, snapshot, context, k, value, prior[k] if k in reviewable else None)
         for name, item in values.items()})
     body['valuations'] = expanded
     if set(body.get('assessments', {})).intersection(expanded):
@@ -261,7 +285,7 @@ def personal(context, snapshot):
     selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
-    holding = {**select(holdings, 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios'),
+    holding = {**select(holdings, 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope'),
                'holdings': {asset: omit(row, 'acquisition_cost') for asset, row in holdings.get('holdings', {}).items()}}
     costs = account.get('cost_account') or {}
     return {'members': members, 'expected_version': (portfolio or {}).get('version', 0),

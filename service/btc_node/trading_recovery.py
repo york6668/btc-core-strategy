@@ -101,7 +101,7 @@ def review_criteria(conditions, refs, *, terms=None):
     available = {c['id']: c for c in conditions}
     if (not isinstance(refs, list) or not refs or any(not isinstance(key, str) or key not in available for key in refs)
             or len(set(refs)) != len(refs)):
-        raise ValueError('link the next economic check to this decision’s registered condition_ids')
+        raise ValueError('link recovery.condition_ids to this decision’s registered tests. For UNRESOLVED with no dated test or watch, use [] with recovery.reconsider_when')
     checks = [available[key] for key in refs]
     if terms is not None:
         for check in checks:
@@ -111,7 +111,35 @@ def review_criteria(conditions, refs, *, terms=None):
     return list(dict.fromkeys(c['criterion'] for c in checks))
 
 
-def assessment(db, raw, terms, conditions, previous, at, action, record=None):
+def recovery_trigger(raw, action, conditions, terms, *, watch=False):
+    """A factual change may reopen an unresolved decision without scheduling an observation."""
+    if not isinstance(raw, dict):
+        raise ValueError('supply the group recovery comparison and its own trigger')
+    refs = raw.get('condition_ids')
+    if refs == [] and action == 'UNRESOLVED' and not watch:
+        change = decisions._text(raw.get('reconsider_when'), 'the observable change that would resolve this group')
+        return [], change
+    if 'reconsider_when' in raw:
+        raise ValueError('use recovery.reconsider_when only for an unresolved group without a dated test or watch')
+    return refs, ' '.join(review_criteria(conditions, refs, terms=terms))
+
+
+def adopted_criteria(group, conditions):
+    """An expired scheduled check must never become an undated one by losing its id."""
+    recovery = group.get('recovery') or {}
+    ids = recovery.get('condition_ids')
+    if recovery.get('trigger_kind') == 'EVIDENCE_CHANGE':
+        change = group.get('reconsider_when')
+        if (ids == [] and group.get('decision') == recovery.get('stance') == 'UNRESOLVED'
+                and not group.get('watch') and isinstance(change, str) and change.strip()):
+            return [change]
+        return []
+    if not ids or not set(ids) <= {c['id'] for c in conditions}:
+        return []
+    return review_criteria(conditions, ids)
+
+
+def assessment(db, raw, terms, conditions, previous, at, action, record=None, *, watch=False):
     if not isinstance(raw, dict):
         raise ValueError('compare participating now, waiting for price and waiting for evidence in recovery')
     stance = raw.get('stance')
@@ -124,9 +152,10 @@ def assessment(db, raw, terms, conditions, previous, at, action, record=None):
                                  ('now', 'wait_price', 'wait_evidence')}}
     if action != 'UNRESOLVED' or raw.get('basis'):
         result['basis'] = decisions._ranking_basis(db, terms, raw.get('basis'), at)
-    refs = raw.get('condition_ids')
-    criteria = review_criteria(conditions, refs, terms=terms)
+    refs, trigger = recovery_trigger(raw, action, conditions, terms, watch=watch)
     result['condition_ids'] = refs
+    if not refs:
+        result['trigger_kind'] = 'EVIDENCE_CHANGE'
     prior = (previous or {}).get('recovery') or {}
     if prior.get('change_ref'):
         result['change_ref'] = prior['change_ref']
@@ -172,7 +201,7 @@ def assessment(db, raw, terms, conditions, previous, at, action, record=None):
         elif target['kind'] != 'DECISION' or target['scope'] != 'PUBLIC':
             raise Conflict('a revised valuation requires its original public judgement')
         result['change_ref'] = ref
-    return result, ' '.join(criteria)
+    return result, trigger
 
 
 def _period(offer, terms):

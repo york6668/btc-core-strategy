@@ -1413,7 +1413,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             result['position_review'] = trading_recovery.position_review(basket['weights'], funds, at)
             result['recovery'], result['reconsider_when'] = trading_recovery.assessment(
                 db, {**(row.get('recovery') or {}), 'basket': group}, terms, judgement['conditions'],
-                prior.get('groups', {}).get(group), at, action, previous)
+                prior.get('groups', {}).get(group), at, action, previous, watch=bool(row.get('watch')))
         else:
             result['reconsider_when'] = decisions._text(row.get('reconsider_when'), 'observable condition for the next assessment')
         if action == 'UNRESOLVED':

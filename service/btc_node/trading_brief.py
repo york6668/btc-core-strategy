@@ -244,7 +244,7 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
     sections = {}
     if params['view'] == 'work' or 'work' in roots:
         from . import trading_work
-        sections['work'] = trading_work.personal(context, snapshot) if personal else trading_work.public(context)
+        sections['work'] = trading_work.personal(context, snapshot) if personal else trading_work.public(context, changes)
     if not personal and public_writing and (params['view'] == 'work' or 'writing' in roots):
         sections['writing'] = public_writing()
     out = {'changes': changes, 'sections': [*context, *sections]}

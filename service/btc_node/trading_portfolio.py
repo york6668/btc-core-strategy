@@ -117,6 +117,51 @@ def holding_scenarios(view, selected, at):
     return result
 
 
+def holding_scope(view, selected):
+    """The account determines coverage. A rounded web mark never removes an instrument."""
+    holdings = view.get('holdings', {})
+    required = {a for a, row in holdings.items() if a not in trading_accounts.STABLECOINS and held_exposure(row)}
+    by_valuation = {}
+    unmatched = set(required)
+    for key, value in selected.items():
+        if not key.startswith('valuation/'):
+            continue
+        peers = set(value.get('assets', ()))
+        for group in trading_accounts.COMMON_EXPOSURES.values():
+            if peers.intersection(group):
+                peers.update(group)
+        unmatched.difference_update(peers)
+        if peers & required and value.get('reference') and value.get('assessment'):
+            by_valuation[key] = sorted(peers & required)
+    # An observed carrying amount is evidence of scale only. Assess the
+    # combined amount before rounding; never round an individual lot away.
+    positions = view.get('risk_account', {}).get('cost_account', {}).get('positions', {})
+    start = view.get('account_window_start')
+    observations, total = {}, Decimal(0)
+    for asset in sorted(unmatched):
+        row, pos = holdings[asset], positions.get(asset, {})
+        quality = pos.get('quality') or {}
+        if (not start or row.get('quantity_basis') != 'VERIFIED_WALLETS' or row.get('newer_component_change')
+                or not row.get('as_of') or not pos.get('mark_as_of') or row['as_of'] != pos.get('quantity_as_of')
+                or min(millis(row['as_of']), millis(pos['mark_as_of'])) < millis(start)
+                or any((quality.get(k) or {}).get('status') != 'OBSERVED' for k in ('quantity', 'valuation'))):
+            continue
+        qty = Decimal(row.get('quantity') or '0')
+        price = Decimal(pos.get('price_usd') or '0')
+        if not (qty > 0 and price > 0 and qty == Decimal(pos.get('quantity') or '0')):
+            continue
+        amount = qty * price
+        if amount >= Decimal('0.005'):
+            continue
+        total += amount
+        observations[asset] = {**{k: pos[k] for k in ('quantity', 'quantity_as_of', 'price_usd', 'mark_as_of')},
+                               'value_usd': trading_accounts.number(amount)}
+    result = {'required': sorted(required), 'by_valuation': by_valuation}
+    if observations and total < Decimal('0.005'):
+        result.update(observed_size=observations, combined_usd=trading_accounts.number(total))
+    return result
+
+
 def holding_discipline(raw, view, selected, scope=None, *, at):
     if not isinstance(raw, dict) or raw.get('decision') not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
         raise ValueError('assess the existing spot holdings separately using spot_discipline.decision and reason')
@@ -125,9 +170,8 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
     reviews = raw.get('assessments')
     if not isinstance(reviews, dict):
         raise ValueError('assess existing exposures in spot_discipline.assessments; compare holding and reduction even for HOLD')
-    required = {a for a,h in view.get('holdings', {}).items() if a not in trading_accounts.STABLECOINS
-                and held_exposure(h)
-                and (h.get('last_web_value_usd') is None or Decimal(h['last_web_value_usd']) > 0)}
+    coverage = holding_scope(view, selected)
+    required = set(coverage['required'])
     reviewed, unresolved = set(), set()
     normalized = {}
     impaired = {asset for key, v in selected.items() if key.startswith('valuation/')
@@ -136,9 +180,13 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
     for name, review in reviews.items():
         if not isinstance(review, dict) or not isinstance(review.get('assets'), list):
             raise ValueError('each holding assessment identifies its actual assets')
+        if not review['assets'] or not all(isinstance(a, str) for a in review['assets']):
+            raise ValueError('identify each instrument in work.spot.assessment_scope.required')
         assets = set(review['assets'])
-        if not assets or not assets <= required or assets & reviewed or len(assets) != len(review['assets']):
-            raise ValueError('assess each positive non-cash exposure exactly once')
+        if not assets <= required or assets & reviewed or len(assets) != len(review['assets']):
+            raise ValueError('assess each instrument exactly once. Outside scope: ' + ', '.join(sorted(assets - required))
+                             + '. Repeated: ' + ', '.join(sorted((assets & reviewed) |
+                                 {a for a in assets if review['assets'].count(a) > 1})))
         reviewed.update(assets)
         action = review.get('decision')
         if action not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
@@ -152,14 +200,18 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
             if action != 'UNRESOLVED' and (valuation.get('holding_case') or {}).get('state') != 'IMPAIRED':
                 raise Conflict('assess the impaired position using the actual impairment evidence')
         source = {}
-        if action != 'UNRESOLVED':
-            peers = set(valuation.get('assets', ()))
-            for group in trading_accounts.COMMON_EXPOSURES.values():
-                if peers.intersection(group):
-                    peers.update(group)
-            if (not assets <= peers or not valuation.get('reference')
-                    or review.get('quote') != valuation.get('assessment')):
-                raise Conflict('bind holding and reduction comparisons to the frozen valuation for this exposure')
+        if 'basis' in review:
+            limited = coverage.get('observed_size', {})
+            if (review['basis'] != 'OBSERVED_SIZE' or action != 'HOLD' or not assets <= limited.keys()
+                    or 'source' in review or 'quote' in review):
+                raise Conflict('use OBSERVED_SIZE only for an explicit HOLD of observed_size assets without a valuation claim')
+            source = {'basis': 'OBSERVED_SIZE', 'observed_size': {a: limited[a] for a in sorted(assets)}}
+        elif action != 'UNRESOLVED':
+            peers = coverage['by_valuation'].get(review.get('source'), ())
+            if not assets.issubset(peers) or review.get('quote') != valuation.get('assessment'):
+                raise Conflict('bind ' + ', '.join(sorted(assets)) + ' to one source in '
+                               'work.spot.assessment_scope.by_valuation and its exact assessment. '
+                               'Assess any uncovered instrument separately')
             source = {'source': review['source'], 'quote': review['quote']}
         else:
             unresolved.update(assets)

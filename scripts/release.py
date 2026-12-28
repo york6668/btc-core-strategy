@@ -571,10 +571,13 @@ def main():
         if not args.names:
             print(json.dumps(sorted(TRADING_FIELDS)))
             return 0
+        unknown = set(args.names) - TRADING_FIELDS.keys()
+        if unknown:
+            matches = {k: [n for n, (fields, _) in TRADING_FIELDS.items() if k in fields] for k in sorted(unknown)}
+            print(json.dumps({'unknown': matches, 'methods': sorted(TRADING_FIELDS)}))
+            return 2
         specs = {}
         for name in dict.fromkeys(args.names):
-            if name not in TRADING_FIELDS:
-                raise ValueError('select from the trading-fields directory')
             fields, required = TRADING_FIELDS[name]
             specs[name] = {'required': required, 'fields': fields}
         print(json.dumps(specs, ensure_ascii=False, separators=(',', ':')))

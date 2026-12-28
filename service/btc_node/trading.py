@@ -1046,6 +1046,7 @@ def portfolio_holdings(db, account_ref):
     account = trading_accounts.snapshot(db, account_ref)
     view = trading_accounts.member_view(account, account_ref, 'portfolio', {'kind': 'PORTFOLIO', 'inputs': {}})
     risk = trading_accounts.planning_funds(account, {})
+    view['account_window_start'] = account.get('account_window_start')
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
     return view
 
@@ -1070,6 +1071,9 @@ def holding_risk_basis(view, inputs, at):
                     risks[name]['bounds_expired'] = True
             if value.get('thesis_refs'):
                 risks[name]['thesis_refs'] = value['thesis_refs']
+    coverage = trading_portfolio.holding_scope(view, inputs)
+    # A refreshed clock alone cannot change the economic question.
+    risks['spot_scope'] = {**coverage, 'observed_size': sorted(coverage.get('observed_size', ()))}
     return fingerprint(encode(risks))
 
 
@@ -1241,6 +1245,7 @@ def personal_context(db, run, release):
             visible[subject] = decisions.analysis_view(record, run['known_at'])
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref)
+    holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
     if (active and (discipline.get('basis') != holding_view.get('basis') or
@@ -1460,7 +1465,7 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
             return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
     topup_plan = result.get('topup') or {}
     if not frozen_display and payload['policy'].get('opportunity_basis') == 'DISCOUNT_RECOVERY':
-        from .trading_recovery import review_criteria
+        from .trading_recovery import adopted_criteria
         if topup_plan.get('decision_version') != 3:
             return {**state, 'status': 'NEEDS_REVIEW', 'review_dated_cash_and_entire_basket': True}
         if topup_plan.get('issued'):
@@ -1480,7 +1485,8 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
                 return {**state, 'status': 'NEEDS_REVIEW', 'review_access_and_exit': True}
             if 'assessment' not in recovery:
                 return {**state, 'status': 'NEEDS_REVIEW', 'distinguish_missing_value_from_waiting': True}
-            if group['reconsider_when'] != ' '.join(review_criteria(result['conditions'], recovery['condition_ids'])):
+            criteria = adopted_criteria(group, result['conditions'])
+            if not criteria or group.get('reconsider_when') != ' '.join(criteria):
                 return {**state, 'status': 'NEEDS_REVIEW', 'review_basket_conditions': True}
             if (group.get('decision') in ('BUY', 'WAIT') and recovery['assessment'] != 'IMPAIRED'
                     and 'comparison' not in recovery
@@ -3164,8 +3170,15 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
     if earlier.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in earlier:
         chosen = {**earlier, 'recorded_by': 'ASSESS_FEEDBACK'}
     else:
-        evidence = ([{'type': 'BLOB', 'digest': support['event_ref']}] if support else
-                    snapshot.get('market_review', {}).get('evidence') or [{'type': 'ENTITY', **snapshot['market_binding']}])
+        # The public judgement already owns its historical observations.
+        # A new report cannot turn an expired decision book into a live quote.
+        if support:
+            evidence = [{'type': 'BLOB', 'digest': support['event_ref']}]
+        else:
+            market = reference(frozen_market(db, run))
+            if market != _assessment_binding(snapshot):
+                raise Conflict('freeze this report against the same independently assessed public judgement')
+            evidence = [{'type': 'ENTITY', **market}]
         chosen = {'outcome': 'REPORT_REQUIRED', 'reason': plain(reason, 'why this report is due'),
                   'evidence': public_evidence(db, evidence, run=run), 'decided_at': run['known_at'], 'recorded_by': 'REPORT_FREEZE'}
         if earlier.get('unchanged_spot_risk'):
@@ -3177,7 +3190,8 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
         digest = event.removeprefix('sha256:')
         if (db.metadata('trading.public.' + digest) and not any(
                 ref['type'] == 'BLOB' and ref['digest'].removeprefix('sha256:') == digest for ref in chosen['evidence'])):
-            chosen['evidence'] = [*chosen['evidence'], {'type': 'BLOB', 'digest': digest}]
+            event_source = public_evidence(db, [{'type': 'BLOB', 'digest': digest}], run=run)
+            chosen['evidence'] = [*chosen['evidence'], *event_source]
     return {**chosen, 'purpose': purpose, 'base_report_id': (base or {}).get('report_id'),
             'obligation_ids': sorted(obligations), 'decisions': decisions}
 

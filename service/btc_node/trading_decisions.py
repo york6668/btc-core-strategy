@@ -25,7 +25,7 @@ REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V8'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V9'
 MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V3'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
@@ -1480,6 +1480,20 @@ def account_constraint(result, policy, selected=None, *, at=None):
             'reason': _text(constraint.get('reason'), 'how this exposure or cash constraint changes the contribution')}
 
 
+def unresolved_contribution(target, group, budget, unit, risk, reason, gap, opportunity_cost):
+    """Keep the amount and each distinct whole statement of this one decision."""
+    from .trading_report import _sentence_spans
+    parts = [f"{target} {group} 组基准 {budget} {unit}，本期金额待复评。"]
+    seen = set()
+    for source in (risk, reason, gap, opportunity_cost):
+        for left, right in _sentence_spans(source):
+            line = source[left:right]
+            if line not in seen:
+                seen.add(line)
+                parts.append(line)
+    return ' '.join(parts)
+
+
 def scheduled_contribution(database, result, judgement, policy, selected, run, previous):
     schedule = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])
     target = schedule['planned_date']
@@ -1512,8 +1526,8 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
             judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
                                                     states={'IMPAIRED', 'OPEN_RISK', 'UNESTABLISHED'})
         reason = _text(result.get('reason'), 'why the outstanding risk could change the scheduled amount')
-        judgement.update(amount=None, material_risk=risk, reason=f"{target} {group} 组基准 {budget} {unit}，本期金额待复评。"
-                         + ' '.join(dict.fromkeys((risk, reason, judgement['gap'], judgement['opportunity_cost']))))
+        judgement.update(amount=None, material_risk=risk, amount_reason=reason, reason=unresolved_contribution(
+            target, group, budget, unit, risk, reason, judgement['gap'], judgement['opportunity_cost']))
         return
     amount = _decimal(result.get('amount'), 'recommended contribution')
     if choice == 'CONTINUE' and amount == Decimal(budget):
@@ -1891,6 +1905,16 @@ def _share_scenarios(database, terms, sources):
     return result
 
 
+def check_risk_state(case, estimate):
+    if not isinstance(case, dict) or not isinstance(estimate, dict) or case.get('state') == 'OPEN_RISK':
+        return
+    if (estimate.get('risk_value') is not None
+            or any(isinstance(estimate.get(k), dict) and 'risk_value' in estimate[k]
+                   for k in ('ranges', 'share_terms'))):
+        raise ValueError('risk_value only prices OPEN_RISK. Keep the independently assessed holding state, '
+                         'replace the estimate without residual terms or explain the value gap')
+
+
 def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, anchors=None, at=None):
     allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'thesis_keys',
                'value_drivers',
@@ -2047,10 +2071,11 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
                 raise ValueError('supply an expiring, positive price below conservative holding value')
             item['holding_estimate'].update(discount_ceiling=_amount_text(ceiling), discount_basis=_text(
                 estimate.get('discount_basis'), 'why the discount covers the remaining uncertainty'))
+        check_risk_state(item['holding_case'], estimate)
         if estimate.get('risk_value') is not None:
             residual = _decimal(estimate['risk_value'], 'remaining value conditional on the open risk')
             residual_range = estimate.get('ranges', {}).get('risk_value', {})
-            if (item['holding_case']['state'] != 'OPEN_RISK' or not adverse <= residual <= base
+            if (not adverse <= residual <= base
                     or not adverse <= Decimal(residual_range.get('low', residual)) <= residual
                     or not residual <= Decimal(residual_range.get('high', residual)) <= base):
                 raise ValueError('price an open risk explicitly inside the adverse-to-base range')
@@ -2300,20 +2325,20 @@ def overlay_review_conditions(result, policy, selected, subject):
     values = result.get('conditions')
     if not isinstance(values, list):
         raise ValueError('supply the economic review conditions for this investment purpose')
+    asset = policy['inputs'].get('asset') or policy['inputs'].get('product')
+    if not asset and subject in (POSITION_SUBJECT, 'independent-opportunity'):
+        asset = 'BTC'
+    allowed = {name for name, item in selected.items() if not sources or name in sources
+               or (name.startswith('valuation/') and asset in item.get('assets', ()))}
     conditions = []
     for value in values:
         if not isinstance(value, dict):
             raise ValueError('identify the frozen observation that reopens the overlay decision')
         source = value.get('review_of', sources[0] if sources else None)
-        if not isinstance(source, str) or source not in selected:
-            raise ValueError('bind the review to the overlay assessment or an underlying valuation from market_refs')
+        if not isinstance(source, str) or source not in allowed:
+            raise ValueError('choose review_of from the frozen basis or its underlying valuation in market_refs: '
+                             + ', '.join(sorted(allowed)) + '. For a standalone trigger with a basis omit review_of')
         observed = selected[source]
-        asset = policy['inputs'].get('asset') or policy['inputs'].get('product')
-        if not asset and subject in (POSITION_SUBJECT, 'independent-opportunity'):
-            asset = 'BTC'
-        if (sources and source not in sources
-                and (not source.startswith('valuation/') or asset not in observed.get('assets', ()))):
-            raise ValueError('choose the source for this overlay or its underlying valuation')
         cid = value.get('market_condition')
         if cid is None:
             if short:

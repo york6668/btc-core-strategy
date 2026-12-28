@@ -244,7 +244,7 @@ PERSONAL_RESULT = {
                    'Decide each group independently. UNRESOLVED has no amount. Reserve only verified purchases. '
                    'For opportunity_basis=DISCOUNT_RECOVERY each group supplies recovery:{stance,basis?:{source,quote},now,wait_price,wait_evidence,condition_ids,review_ref?}. '
                    'BUY stance is VALUE or CONFIRMATION, WAIT stance is WAIT_PRICE, WAIT_EVIDENCE, PAUSED or REVALUE, and UNRESOLVED stance is UNRESOLVED. '
-                   'For DISCOUNT_RECOVERY omit reconsider_when. It is derived from the basket’s own registered criteria linked by condition_ids. Explain the cost of waiting for price or evidence for the extra tranche independently of monthly switch_when. Other policies require reconsider_when. '
+                   'For DISCOUNT_RECOVERY use the basket’s own registered criteria. Only UNRESOLVED without a dated test or watch may give recovery.condition_ids=[] plus recovery.reconsider_when as the observable change that would resolve this group. Explain the cost of waiting for price or evidence for the extra tranche independently of monthly switch_when. Other policies require reconsider_when. '
                    'BUY includes opportunity_id,tranche_id,reserve_until,size_reason,pct and executable basket_comparison with fees. Give recovery.loss_capacity={lower_usd,upper_usd?,basis}, minimum_edge_pct, discount_basis, scale_up_reason if a larger size exists and basket_tradeoff if above an ideal. Test principal after fees and joint losses including next tranche. '
                    'VALUE can be first assessed now. CONFIRMATION needs the registered watch and its later observation. For the same thesis keep opportunity_id, reprice a later cheaper quote and verify improved after-cost discount. Changed value needs increment_basis:{source,quote} and a value cut needs revaluation. '
                    'Review material changes with trading.review, judgement_change.source=basket/<basket_id> or the public valuation, then attach recovery.review_ref. '
@@ -270,7 +270,8 @@ PERSONAL_RESULT = {
                    'When the policy includes account_view, bind result.account_effect {basis,assessment} to its basis and explain the effect of the scoped assets or coverage on this decision. '
                    'Use account_view.holdings by underlying asset for both allocation and hedge; native and same-asset Earn balances count together once. '
                    'Known BTC units establish BTC exposure even without a USDT mark or a known futures size. Use a frozen matching spot quote for a labeled estimate as needed. '
-                   'For trading.hedge_advice omit conditions[].criterion. The service derives it from unit_assessment.reassess_when or the named market_condition. '
+                   'For trading.hedge_advice omit conditions[].criterion. Omit review_of for independent '
+                   'reassess_when. For a market_condition cite its underlying valuation as review_of in market_refs. '
                    'Use main holdings once, frozen research and the current BTCUSDT-PERP decision book. Supply hedged_assets (underlying symbols), exposure_basis (a frozen source and quote for each non-BTC hedge constituent), '
                    'direction_comparison by feasible action (flat KEEP/INCREASE, held or uncertain also REDUCE/EXIT). LAST_VERIFIED and UNKNOWN need conditional_actions keyed ABSENT and PRESENT with decision and reason. '
                    'Give the decisive tradeoff in each reason. The service renders the main-account observation, time, premise, action, comparisons and expiry separately. '
@@ -393,7 +394,8 @@ TRADING_FIELDS = {
                     'it here and explain why the judgement holds.'},
                 'result': MARKET_RESULT, 'expected_version': BUSINESS_VERSION,
                 'work': {**TEXT, 'description': 'The changes.key of the public worksheet. Supply newly assessed '
-                         'fields and one entry per applicable valuation. To reuse only its verified economic premise '
+                         'fields and one entry per applicable valuation. In REBUILD use work.valuation_facts only as '
+                         'observations and submit full new assessments. Only for work.valuation_review.reviewable '
                          'give reviewed:reason plus changes. Author the new scenarios, findings and live windows.'},
                 'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
                 'condition_reviews': {**OBJECTS, 'description': 'An empty list records no reviews. See review.unchecked_market_conditions for distinct due '
@@ -440,7 +442,7 @@ TRADING_FIELDS = {
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},
-         'spot_discipline': {**OBJECT, 'description': 'Independent existing spot decision {decision:HOLD/REDUCE/UNRESOLVED,reason,assessments:{name:{assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations,source?,quote?,report_impact?}},reductions?,cases?}. Cover each positive non-cash exposure exactly once, individually or by shared exposure; compare HOLD with feasible REDUCE and applicable protection, fees, upside forgone and proceeds use. Bind resolved assessments to a frozen valuation source and its exact assessment quote. UNRESOLVED identifies the dependent scope and requires report_impact. Include material data limitations in report_impact beside the action. Each reduction gives actual instrument quantity and cases[asset]={source,quote,tradeoff}. Historical cost does not determine forward risk or mechanically trigger either action.'},
+         'spot_discipline': {**OBJECT, 'description': 'Independent existing spot decision {decision:HOLD/REDUCE/UNRESOLVED,reason,assessments:{name:{assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations,source?,quote?,report_impact?}},reductions?,cases?}. Cover every work.spot.assessment_scope.required asset once using by_valuation or UNRESOLVED. For observed_size only, a HOLD on size alone uses basis=OBSERVED_SIZE without source or quote. For economic cases compare HOLD with feasible REDUCE and applicable protection, fees, upside forgone and proceeds use. Bind economically resolved assessments to a frozen valuation source and its exact assessment quote. UNRESOLVED identifies the dependent scope and requires report_impact. Include material data limitations in report_impact beside the action. Each reduction gives actual instrument quantity and cases[asset]={source,quote,tradeoff}. Historical cost does not determine forward risk or mechanically trigger either action.'},
          'member_reviews': {'type': 'object',
                             'description': 'For a newly assessed monthly member, compare the actual dated amount. '
                              'CONTINUE or REPRICE with the same holding risk and amount can apply individual '

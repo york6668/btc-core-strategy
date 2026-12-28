@@ -395,7 +395,24 @@ def _shared_limit(document, records, protected=()):
                     and not any(path in {'allocation.' + s for s in scheduled} and sentence in quote
                                 for path, quote in protected)):
                 common_cost.append(sentence)
-    if not shared and not criteria and not paired and not common_cost:
+    # A funding constraint can apply to all scheduled contributions even
+    # when the separate extra tranche has a different economic rationale.
+    common_funding = []
+    if all(results[s]['decision'] == 'UNRESOLVED' and
+           (results[s].get('account_constraint') or {}).get('kind') == 'FUNDING_GAP' for s in scheduled):
+        for field in ('amount_reason', 'gap'):
+            for line in sentences(results[scheduled[0]].get(field) or ''):
+                if (not line.endswith(('。', '！', '？', '.')) or line in paired
+                        or line in shared + criteria + common_cost + common_funding or line in source[topup]):
+                    continue
+                if (all(line in sentences(results[s].get(field) or '') and sentences(source[s]).count(line) == 1
+                        and (field != 'gap' or line in sentences(results[s]['account_constraint']['reason']))
+                        and line not in sentences(results[s].get('material_risk') or '')
+                        for s in scheduled)
+                        and not any(path in {'allocation.' + s for s in scheduled} and line in quote
+                                    for path, quote in protected)):
+                    common_funding.append(line)
+    if not shared and not criteria and not paired and not common_cost and not common_funding:
         return
     # A protected change/lead stays at its original path. If the
     # supplement owns it, reference that item from this basket only.
@@ -405,7 +422,7 @@ def _shared_limit(document, records, protected=()):
     for s in order:
         text = source[s]
         required = [*terms[s].get('required_details', ()), *terms[s].get('required_clauses', ())]
-        removed = shared + (criteria + list(paired.keys() - at_topup) if s == topup else common_cost)
+        removed = shared + (criteria + list(paired.keys() - at_topup) if s == topup else common_cost + common_funding)
         for left, right in reversed(list(_sentence_spans(text))):
             if text[left:right] in removed:
                 text = text[:left] + text[right:]
@@ -424,6 +441,8 @@ def _shared_limit(document, records, protected=()):
             return
     if common_cost:
         cuts['allocation.' + scheduled[0]].insert(0, '各组定投的共同机会成本　' + ''.join(common_cost))
+    if common_funding:
+        cuts['allocation.' + scheduled[0]].insert(0, '各组定投金额待定的共同原因　' + ''.join(common_funding))
     if shared:
         cuts['allocation.' + order[0]].insert(0, '各组定投与额外补仓的共同限制　' + ''.join(shared))
     return cuts

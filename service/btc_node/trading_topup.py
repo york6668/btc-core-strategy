@@ -949,7 +949,7 @@ def check_cash_claim(text, review, *, joint=False):
 
 
 def check_joint_sizing(conclusion, records):
-    from .trading_recovery import review_criteria
+    from .trading_recovery import adopted_criteria
 
     switches = {''.join(value.split()) for row in records.values() if row['payload']['policy']['kind'] == 'MONTHLY'
                 for field in ('comparison_at_price', 'risk_acceptance')
@@ -967,9 +967,11 @@ def check_joint_sizing(conclusion, records):
             for field in ('now', 'wait_price', 'wait_evidence'):
                 if ''.join(recovery[field].split()) in switches:
                     copied.append(f'{basket}.recovery.{field}')
-            if any(''.join(text.split()) in switches
-                   for text in review_criteria(result['conditions'], recovery['condition_ids'])):
-                copied.append(f'{basket}.condition_ids (criterion)')
+            criteria = adopted_criteria(group, result['conditions'])
+            if not criteria:
+                raise Conflict('reassess the outstanding condition of ' + basket)
+            if any(''.join(text.split()) in switches for text in criteria):
+                copied.append(f'{basket}.reconsider_when')
     if copied:
         raise Conflict('explain the extra tranche’s own price, evidence and cost of waiting independently '
                        'of the scheduled contribution switch_when in ' + ', '.join(copied))

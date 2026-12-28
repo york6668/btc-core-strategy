@@ -456,7 +456,7 @@
       if (!names.length) return [...Object.keys(guides),...topics];
       const sections = [];
       for (const name of new Set(names)) {
-        if (!Object.hasOwn(guides,name) && !topics.includes(name)) throw Error('choose from await h.guide()');
+        if (!Object.hasOwn(guides,name) && !topics.includes(name)) throw Error('choose an exact heading: ' + [...Object.keys(guides),...topics].join(', '));
         const file = guides[name] || reference+'hourly-operations.md';
         if (!manuals.has(file)) {
           const r = await tools.exec_command({cmd:'/bin/cat '+quote(pin.release+'/'+file),
@@ -486,8 +486,15 @@
         throw Error('select up to six short method names from await h.spec()');
       const r = await tools.exec_command({cmd:[...argv,'trading-fields',...selected].map(quote).join(' '),
         workdir:pin.project_dir, login:false, yield_time_ms:30000, max_output_tokens:60000});
-      if (r.exit_code !== 0 || !r.output || r.output.startsWith('Warning: truncated output'))
-        throw Error('read the pinned contracts using fewer names from await h.spec()');
+      if (r.exit_code === 2 && r.output?.startsWith('{"unknown":')) {
+        const {unknown,methods} = JSON.parse(r.output);
+        throw Error('h.spec takes method names. Unknown methods and their matching fields by method: ' +
+          JSON.stringify(unknown) + '. Available: ' + methods.join(', '));
+      }
+      if (r.output?.startsWith('Warning: truncated output'))
+        throw Error('the field definitions were truncated. Select fewer methods at a time');
+      if (r.exit_code !== 0 || !r.output)
+        throw Error('unable to read the pinned field definitions. Check the original command status');
       return JSON.parse(r.output);
     }
     let opening;
@@ -495,7 +502,10 @@
       return opening ??= request('open',{view:'work'},'open');
     }
     async function get(name, params={}) {
-      if (!readable.includes(name)) throw Error('use put for a write');
+      if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
+        "Read an existing public source with h.get('source',{digest})");
+      if (!readable.includes(name)) throw Error('h.get reads ' + readable.join(', ') +
+        '. For a write use h.put(method,label,params) after checking h.spec()');
       if (opening) await opening;
       if (['public','personal'].includes(name) && params && typeof params === 'object' &&
           !Array.isArray(params) && !Object.keys(params).length) params = {view:'work'};
@@ -574,6 +584,35 @@
           'position_confirmation','position_coverage','gap','valid_until','conditional_actions','cover_timing','value_zone']),
         parts:['base','positions'],source:'writing_inputs'};
     }
+    function adopted(reply) {
+      // Return the actual binding and decision, never a guessed status. In
+      // particular, adoption or a frozen draft is not a delivery receipt.
+      const record = reply?.market_binding ? reply.market : reply;
+      const payload = record?.payload;
+      if (!record?.digest || !payload || !record.kind || !Number.isInteger(record.version))
+        throw Error('use the successful market, portfolio or independent hedge receipt');
+      const identity = pick(record,['kind','object_id','version','digest','business_version']);
+      const common = {identity, ...pick(reply,['version_labels','notification_status'])};
+      if (reply.market_binding) {
+        if (!['kind','object_id','version','digest'].every(k => reply.market_binding[k] === identity[k]))
+          throw Error('verify the original public decision and its binding before reading the account');
+        return {...common,market_binding:reply.market_binding,method:payload.market_method,
+          ...pick(payload.result,['valid_until','conclusion','conditions','perpetual_close']),
+          valuations:Object.keys(payload.result.valuations || {})};
+      }
+      if (payload.choice && payload.decisions)
+        return {...common, ...pick(payload,['allocation_method','market','decisions','choice','unavailable_members']),
+          spot:pick(payload.spot_discipline || {},['decision','reason','reductions','unresolved_assets'])};
+      if (payload.result && payload.subject) {
+        const unit = payload.result.unit_assessment;
+        return {...common,...pick(payload,['subject','allocation_method','market']),
+          ...pick(payload.result,['decision','reason','valid_until','conditions','report_focus','gap',
+            'conditional_actions','cover_timing','value_zone']),
+          unit:unit && pick(unit,['research_at','research_price','research_interval_seconds','decision_quote',
+            'reassess_when','readback_limits','switch_prices','quote_gap'])};
+      }
+      throw Error('inspect the original decision receipt');
+    }
     function concise(view, part='main') {
       if (Object.hasOwn(view,'base_report_id') && !view.work) return feedbackView(view,part);
       // A projection only. Use the unmodified work object for submissions.
@@ -592,7 +631,8 @@
         if (part === 'prices') {
           const values = Object.fromEntries(Object.entries(previous.valuations).map(([name,row]) =>
             [name,pick(row,['assets','assessment','basis','reference','price_implication','holding_value_gap','condition_ids','thesis_keys'])]));
-          return {...binding,live_books:w.live_books,drivers:view.driver_requests,review:pick(review,pricing),valuations:values,
+          return {...binding,valuation_review:w.valuation_review,valuation_facts:w.valuation_facts,
+            live_books:w.live_books,drivers:view.driver_requests,review:pick(review,pricing),valuations:values,
             holding_fields:view.holding_inputs,holding_input_gaps:view.holding_input_gaps,auxiliary:view.auxiliary,
             active_research:view.research};
         }
@@ -610,9 +650,11 @@
         return {...common,windows:comparison(view.windows),pending:view.pending_forecasts,prior,
           market_binding:w.market_binding,live_books:w.live_books,replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
-          pricing_checks:Object.keys(pick(review,pricing)),valuation_keys:Object.keys(previous.valuations),
+          pricing_checks:Object.keys(pick(review,pricing)),valuation_review:w.valuation_review,
+          valuation_keys:[...Object.keys(previous.valuations),...Object.keys(w.valuation_facts || {})],
           other_assessments:w.other_assessments,
-          paths:{edited:'work.previous.valuations',original:'current_market.payload.result.valuations',
+          paths:{...(w.valuation_review?.reviewable.length ? {reviewable:'work.previous.valuations'} : {}),
+                 observations:'work.valuation_facts',original_fields:['current_market','payload','result','valuations'],
                  prior_assessments:'current_market.payload.result.assessments',writing:'writing',index:'source_index'},
           writing:pick(writing,['copy_ready','public_risk_updates','legacy_review_required','market_review','condition_reviews']),
           research_count:view.research?.length,parts:['prices','base'],followup_fields:Object.keys(w)};
@@ -627,7 +669,7 @@
       if (part === 'funds') return {...binding,planning_funds:funds,prior_topup:w.prior_topup};
       if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
         market_keys:w.market_keys,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
-        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','holdings']),
+        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','assessment_scope','holdings']),
         protection_due:view.protection_due};
       if (part !== 'main') throw Error('personal parts: main, positions, funds, prices, scenarios');
       const inputs = Object.entries(w.market_inputs || {});
@@ -647,7 +689,7 @@
           spot_settlement:settlement && omit(settlement,['observed','coverage'])},
         prior_topup:omit(w.prior_topup || {},['groups','cash']),
         hedge:{...omit(hedge,['account','market']),account:hedge.account && omit(hedge.account,['futures_refresh','native_spot','assets'])},
-        spot:pick(spot,['basis','assets','native_spot']),parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
+        spot:pick(spot,['basis','assets','native_spot','assessment_scope']),parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
     }
     function closed(view, periods) {
       // Unscheduled comparisons end at an already closed interval. Never
@@ -843,7 +885,7 @@
       return results;
     }
     return {
-      open, get, put, fields, guide, spec, concise, closed, observe, market, hedge, portfolio, books, compare, monthly, copy,
+      open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, copy,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
