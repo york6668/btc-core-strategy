@@ -2803,7 +2803,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                         effect = delivery.direction_change(prior, record)
                         automatic = (notification == {'reason': delivery.DEFAULT_DIRECTION_REASON}
                                      and trigger_ref is None and condition_review is None)
-                        if automatic and effect in ('SAME', 'FUNDING_BASIS_ONLY', 'SENSITIVITY_ONLY'):
+                        if automatic and effect in ('SAME', 'FUNDING_BASIS_ONLY'):
                             if effect == 'SAME':
                                 delivery.reconcile_direction_basis(db, target, previous, prior, record)
                             return 'ASSESSMENT_ONLY'

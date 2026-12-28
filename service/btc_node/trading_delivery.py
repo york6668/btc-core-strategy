@@ -1462,18 +1462,11 @@ def direction_change(previous, record):
     if (pending_effect(earlier) != pending_effect(current) or any(
             earlier[k] != current[k] for k in ('instrument', 'product', 'leg') if k in earlier and k in current)):
         return 'CHANGED'
-    # A pair of mutually exclusive paths has no known probability weights.
-    # Its sum is a repricing trigger, never by itself a second push.
-    def same_paths(include_pair):
-        return (trading_hedge.sensitivities(old.get('scenarios', []), policy=lp, include_pair=include_pair)
-                == trading_hedge.sensitivities(new.get('scenarios', []), policy=rp, include_pair=include_pair))
-
-    if trading_hedge.taker_reversal(old, lp, successor=right, include_pair=False):
+    if trading_hedge.taker_reversal(old, lp, successor=right):
         return 'CHANGED'
-    if same_paths(False):
-        if same_paths(True) and not trading_hedge.taker_reversal(old, lp, successor=right):
-            return 'SAME'
-        return 'SENSITIVITY_ONLY'
+    if (trading_hedge.sensitivities(old.get('scenarios', []), policy=lp)
+            == trading_hedge.sensitivities(new.get('scenarios', []), policy=rp)):
+        return 'SAME'
     if (earlier.get('pending_short') and current.get('pending_short')
             and trading_hedge.same_before_funding(left, right)):
         return 'FUNDING_BASIS_ONLY'
@@ -1510,17 +1503,23 @@ def position_update_basis(db, target, base, record, at):
         calculated = trading_hedge._taker_reference(policy.get('futures_refresh') or {}, quote, rows).get(side, {})
         if any(k not in calculated or calculated[k] != shown.get(k) for k in cases):
             return ''
-        down, rebound = (Decimal(calculated[k]) for k in cases)
-        if down <= 0 or rebound >= 0:
-            return ''
         boundaries.append((unit['horizon'], *(Decimal(selected[k]['exit_price']) for k in cases)))
-        margins.append(down + rebound)
-    if boundaries[0] != boundaries[1] or margins[0] * margins[1] >= 0 or any(abs(n) < Decimal('0.005') for n in margins):
+        margins.append({k: Decimal(calculated[k]) for k in cases})
+    if boundaries[0] != boundaries[1]:
         return ''
     action = '新开保护' if side == 'open' else '续持相对立即回补'
-    return (f'按相同的续跌和反弹价位，每 BTC {action}的续跌收益减去反弹代价，'
-            f'从 {margins[0]:+,.2f} USDT 变为 {margins[1]:+,.2f} USDT。'
-            '按主账户吃单费率估算，未计滑点和资金费。')
+    # Never display a sign change as two rounded zeroes.
+    def signed(value):
+        return f"{value:+,.2f}" if abs(value) >= Decimal('0.005') or not value else f"{value:+f}"
+
+    crossings = []
+    for role, label in (('CONTINUATION', '续跌至'), ('REBOUND', '反弹至')):
+        before, after = (recorded[role] for recorded in margins)
+        if trading_hedge._sign(before) == trading_hedge._sign(after):
+            continue
+        crossings.append(f"{label} {selected[role]['exit_price']} USDT 时，每 BTC {action}的参考差额"
+                         f"从 {signed(before)} 变为 {signed(after)} USDT。")
+    return (''.join(crossings) + '按主账户吃单费率估算，未计滑点和资金费。') if crossings else ''
 
 
 def _unassigned_direction(item):
@@ -1582,7 +1581,7 @@ def repriced_coverage(db, run_ref, notices, decisions, document, body, line):
         prior = old['payload']
         snapshot = (plan.get('account_basis') or {}).get('snapshot')
         if (snapshot and (prior.get('account_basis') or {}).get('snapshot') == snapshot
-                and prior['policy'] == plan['policy'] and direction_change(old, record) in ('SAME', 'SENSITIVITY_ONLY')
+                and prior['policy'] == plan['policy'] and direction_change(old, record) == 'SAME'
                 and prior['result']['decision'] == plan['result']['decision']):
             coverage[item['obligation_id']] = {'excerpt': line}
     return coverage

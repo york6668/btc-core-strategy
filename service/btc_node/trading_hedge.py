@@ -236,7 +236,11 @@ def _taker_reference(refresh, quote, scenarios):
     return result
 
 
-def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None, include_pair=True):
+def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None):
+    return bool(_taker_crossings(unit, policy, successor=successor, dispatch_quote=dispatch_quote))
+
+
+def _taker_crossings(unit, policy, *, successor=None, dispatch_quote=None):
     """Use comparable signed-fee estimates when full costs were unknown on both sides."""
     def reference(unit, policy, book=None):
         if not (unit.get('protection') or {}).get('btc_sensitivity'):
@@ -246,22 +250,18 @@ def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None, include
 
     left = reference(unit, policy)
     if not left:
-        return False
+        return set()
     if successor is not None:
         unit = successor['result'].get('unit_assessment') or {}
         policy = successor['policy']
     right = reference(unit, policy, dispatch_quote)
     roles = {'CONTINUATION', 'REBOUND'}
     compared = roles | {'RETEST'} if dispatch_quote else roles
+    crossed = set()
     for side in left.keys() & right.keys():
         a, b = left[side], right[side]
-        shared = a.keys() & b.keys()
-        if (include_pair and roles <= shared
-                and _sign(sum(Decimal(a[k]) for k in roles)) != _sign(sum(Decimal(b[k]) for k in roles))):
-            return True
-        if any(_sign(a[k]) != _sign(b[k]) for k in shared & compared):
-            return True
-    return False
+        crossed.update(k for k in a.keys() & b.keys() & compared if _sign(a[k]) != _sign(b[k]))
+    return crossed
 
 
 def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):
@@ -384,9 +384,8 @@ def _sign(x):
     return None if x is None else (1 if Decimal(x) > 0 else -1 if Decimal(x) < 0 else 0)
 
 
-def sensitivities(rows, *, dispatch=False, policy=None, include_pair=True):
-    """A scale-free change test, never a probability or an instruction to trade."""
-    result = []
+def sensitivities(rows, *, dispatch=False, policy=None):
+    """Check each feasible payoff. Mutually exclusive paths have no implicit weights."""
     roles = {s.get('role'): s for s in rows}
     fields = ('net_per_btc', 'hold_minus_cover_per_btc', 'open_before_funding_per_btc',
               'hold_before_funding_per_btc')
@@ -396,14 +395,8 @@ def sensitivities(rows, *, dispatch=False, policy=None, include_pair=True):
     if (policy and policy.get('position_account') == 'MAIN' and policy.get('position_status') == 'ABSENT'
             and confirmation.get('status') == 'ABSENT' and confirmation.get('source') in dec.MAIN_POSITION_SOURCES):
         fields = ('net_per_btc', 'open_before_funding_per_btc')
-    for field in fields:
-        pair = [roles.get(role, {}).get(field) for role in ('CONTINUATION', 'REBOUND')]
-        result.append([_sign(n) for n in pair])
-        if include_pair:
-            result.append(_sign(sum(map(Decimal, pair))) if None not in pair else None)
-        if dispatch:
-            result.append(_sign(roles.get('RETEST', {}).get(field)))
-    return result
+    paths = ('CONTINUATION', 'REBOUND', 'RETEST') if dispatch else ('CONTINUATION', 'REBOUND')
+    return {role: tuple(_sign(roles.get(role, {}).get(field)) for field in fields) for role in paths}
 
 
 def same_before_funding(left, right):
@@ -533,10 +526,14 @@ def _reprice(result, quote, policy):
         for side in ('bidPrice', 'askPrice'):
             if _sign(Decimal(prior[side]) - Decimal(limit)) != _sign(Decimal(quote[side]) - Decimal(limit)):
                 return revised, {'reason': 'PRICE_LEVEL', 'limit': limit, 'side': side}
-    # Older decisions did not persist pre-funding amounts. Compare both books on the same cost basis.
-    if (sensitivities(priced(prior), dispatch=True, policy=policy) != sensitivities(revised, dispatch=True, policy=policy)
-            or taker_reversal(unit, policy, dispatch_quote=quote)):
-        return revised, {'reason': 'SENSITIVITY'}
+    # Recompute each alternative with its original costs. A fee reference
+    # is useful where full execution costs could not be observed.
+    before = sensitivities(priced(prior), dispatch=True, policy=policy)
+    after = sensitivities(revised, dispatch=True, policy=policy)
+    crossed = {role for role in before if before[role] != after[role]}
+    crossed.update(_taker_crossings(unit, policy, dispatch_quote=quote))
+    if crossed:
+        return revised, {'reason': 'SENSITIVITY', 'paths': sorted(crossed)}
     return revised, None
 
 
@@ -555,6 +552,8 @@ def check_price(result, quote, at, *, policy=None):
         # Never include private quantities or position limits in this error.
         reason = changed['reason']
         boundary = (f" {changed['side']} limit {changed['limit']}" if 'side' in changed else '')
+        if changed.get('paths'):
+            boundary = ' ' + '/'.join(changed['paths'])
         raise Conflict(f"dispatch stopped before sending: {reason}{boundary}, BTCUSDT-PERP "
                        f"{quote['bidPrice']}/{quote['askPrice']} at {quote['observed_at']}. "
                        "Read a new book, reassess and supersede the unsent report")
