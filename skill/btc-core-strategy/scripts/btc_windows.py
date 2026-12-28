@@ -113,7 +113,14 @@ def _fetch(group):
 
 def request(query, call, run_key):
     from trading_client import _original, bitstamp_request
-    first, stop = btc_window(query)
+    # Only this validation precedes all service, source and evidence calls.
+    # Never classify failures after the first call as unsubmitted.
+    try:
+        first, stop = btc_window(query)
+    except (ValueError, OverflowError, OSError):
+        return {'ok': False, 'error': 'INVALID_BTC_WINDOW', 'effect': 'NOT_SUBMITTED',
+                'message': '本段取证尚未提交。核对时区、互异场所和已闭合的整点或五分钟边界，限 1 至 240 根。'
+                           '普通对照使用 h.closed，指定观察期保留原起止。'}
     step = query['step_seconds']
     ready = call('trading.public', {'btc_window': query})
     if not ready['ok']:

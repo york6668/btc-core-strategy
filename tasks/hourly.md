@@ -34,7 +34,7 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 本轮按已闭合数据决策。上一版曾取的整点后五分钟、十分钟行情只说明当时发生了什么，不产生本轮等待。无明确到期条件时不预定未来整点或后继柱，不用 setTimeout 或反复 wait 延后本轮。当前事实确需对照时，把所需品种、粒度和根数交 `h.closed(v,[{step_seconds:300,count:2,venues}])`。程序依据本次服务读取时点计算已闭合窗口，多段可直接传给 `h.observe`。迟到数据保留真实时点。
 
-已有明确观察起止的多市场取证用 `const {observations,view:v}=await h.observe([{start,end,step_seconds,venues}])`，有多段就按观察事项合并在同一数组。`observations[i].venues[name].rows` 是按时间排序的对象，最后一条用 `Object.values(rows).at(-1)`，先核实际时点与缺口。按顺序核各项 `venues` 和新 `v.changes`，只把本轮实际采用的 `evidence` 交给 `h.market`，用 `v.changes.key`。单取 `h.btc(start,end,step_seconds,venues)` 后须重读 work。start、end 为含时区的开盘起点和不含在内的终点，按 3600 秒或 300 秒对齐；venues 明列适用的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。先核已闭合小时和实际需要的后继窗口，不为凑反馈重读整包或自行写抓取代码。缺失看每项 missing_times、failures。after_market_cutoff 需单列，不计为原快照时已知，不能把研究价当派发可执行价。
+已有明确观察起止的多市场取证用 `const {observations,view:v}=await h.observe([{start,end,step_seconds,venues}])`，有多段就按观察事项合并在同一数组。若有尚未闭合的终点，h.observe 在登记前提示段号，整批窗口均未提交。已闭合项可独立处理。指定区间不得截短或倒填，普通对照用 h.closed。`observations[i].venues[name].rows` 是按时间排序的对象，最后一条用 `Object.values(rows).at(-1)`，先核实际时点与缺口。按顺序核各项 `venues` 和新 `v.changes`，只把本轮实际采用的 `evidence` 交给 `h.market`，用 `v.changes.key`。单取 `h.btc(start,end,step_seconds,venues)` 后须重读 work。start、end 为含时区的开盘起点和不含在内的终点，按 3600 秒或 300 秒对齐；venues 明列适用的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。先核已闭合小时和实际需要的后继窗口，不为凑反馈重读整包或自行写抓取代码。缺失看每项 missing_times、failures。after_market_cutoff 需单列，不计为原快照时已知，不能把研究价当派发可执行价。
 
 每项新问题给 `id,criterion,review_at,observation_end,close_at` 及会改变的决定。按最后一个实际观察、披露时差和取证机会定界。只评窗口内事实，确有机会才在关闭前给 next_review_at，关闭即退出。市场无额外定时验证时明确 `conditions:[]`，继续写可推翻结论的 risks 和有效期。不得专为每小时复查或为通过校验新造窗口。
 

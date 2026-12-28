@@ -438,7 +438,8 @@
         throw error('UNKNOWN', key, reading + ', check native session ' + session_id + ' and original operation');
       }
       if (!packet.ok) {
-        const state = packet.effect === 'UNKNOWN' ? 'UNKNOWN' : 'REJECTED';
+        const state = packet.effect === 'UNKNOWN' ? 'UNKNOWN' :
+          (read && packet.effect === 'NOT_SUBMITTED' ? 'NOT_SUBMITTED' : 'REJECTED');
         saveState(state);
         throw error(state, key, String(packet.message || packet.error || 'check receipt').slice(0,600));
       }
@@ -715,6 +716,15 @@
     }
     async function observe(windows=[]) {
       if (!Array.isArray(windows)) throw Error('use an array of dated BTC windows');
+      // A later unclosed interval must not partially register an earlier
+      // window in this call. The host validates each exact request as well.
+      const checked = Date.now();
+      for (const [i, window] of windows.entries()) {
+        const end = window?.end;
+        if (typeof end === 'string' && /(?:Z|[+-]\d\d:\d\d)$/.test(end) && Date.parse(end) > checked)
+          throw error('NOT_SUBMITTED','public','第 ' + (i+1) + ' 段尚未闭合，本批窗口均未提交。' +
+            '普通对照用 h.closed(v,periods)，指定观察期到期后按原区间核验。');
+      }
       const observations = [];
       // Each call can register evidence, so issue them in order and read
       // the key only after all dependencies for this check are known.
