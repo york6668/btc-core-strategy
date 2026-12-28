@@ -331,7 +331,10 @@ TRADING_FIELDS = {
         {'key': TEXT, 'version': BUSINESS_VERSION, 'as_of': TIME, 'after': BUSINESS_VERSION,
          'stream': {'type': 'string', 'enum': ['THESES', 'REVIEWS', 'RECAPS']},
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['key'])}, []),
-    'personal_ready': ({'baskets': {**STRINGS, 'description': 'Active cash baskets to check for unexpired same-run books. Never includes a contract dispatch quote.'}}, []),
+    'personal_ready': ({
+        'baskets': {**STRINGS, 'description': 'Active cash baskets to check for unexpired same-run books.'},
+        'protection_book': {'type': 'boolean', 'description': 'Latest unused BTCUSDT-PERP decision quote under 60 seconds old '
+                            'for the bound market, policy and account. Never a dispatch quote.'}}, []),
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({**BRIEF, 'condition': CONDITION_LOOKUP, 'followup': OBJECT,

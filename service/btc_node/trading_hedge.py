@@ -84,18 +84,27 @@ def book(content, receipt):
             **{k: dec._amount_text(v) for k, v in values.items()}}
 
 
-def decision_quote(db, source, market, run_ref, at):
+def decision_quote(db, source, market, run_ref, at, *, policy_basis):
     if not isinstance(source, dict) or source.get('type') != 'BLOB' or not isinstance(source.get('digest'), str):
         raise ValueError('use decision_quote=source from trading.book_quote for BTCUSDT-PERP')
     digest = source['digest'].removeprefix('sha256:')
     meta = db.metadata('trading.public.' + digest) or {}
     if (not market or not run_ref or meta.get('execution_basis') != {'market': market, 'run': run_ref}
-            or not meta.get('direct_book_receipt') or meta.get('digest') != digest):
+            or not meta.get('direct_book_receipt') or meta.get('digest') != digest
+            or not meta.get('valid_until') or millis(meta['valid_until']) <= millis(at)):
         raise Conflict('re-quote the contract in this run after freezing the independent market')
+    from .trading import material_key
+    snapshot = db.metadata(material_key(run_ref)) or {}
+    account = snapshot.get('account_snapshot')
+    current = snapshot.get('latest_books', {}).get('execution/BTCUSDT-PERP')
+    if (not account or not policy_basis or snapshot.get('market_binding') != market
+            or snapshot.get('protection_basis') != {'account': account, 'policy': policy_basis}
+            or not current or current['digest'] != digest):
+        raise Conflict('use a fresh contract book for this account, policy and assessment')
     evidence = db.value(digest)
     quote = book(evidence['content'], meta['direct_book_receipt'])
     if (evidence['url'] != binance_prices.BTC_PERPETUAL_BOOK or millis(quote['received_at']) > millis(at)
-            or millis(at) - millis(quote['observed_at']) > 15 * 60_000):
+            or millis(at) - millis(quote['observed_at']) >= 15 * 60_000):
         raise Conflict('refresh the decision book in the current personal phase')
     return {**quote, 'source': {'type': 'BLOB', 'digest': digest}}
 

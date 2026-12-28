@@ -820,13 +820,14 @@
       if (!Array.isArray(baskets) || new Set(baskets).size !== baskets.length ||
           !baskets.every(k => typeof k === 'string' && /^[a-zA-Z0-9_-]+$/.test(k)))
         throw Error('use distinct current spot_comparisons keys');
-      if (typeof refresh !== 'boolean') throw Error('use refresh=true for a new basket receipt');
-      const ready = await get('personal_ready',baskets.length && !refresh ? {baskets} : {});
+      if (typeof refresh !== 'boolean' || typeof protect !== 'boolean') throw Error('use protect and refresh as booleans');
+      const ready = await get('personal_ready',refresh ? {} : {
+        ...(baskets.length ? {baskets} : {}), ...(protect ? {protection_book:true} : {})});
       if (!ready.account_snapshot) throw Error('read bound personal work before pricing execution');
       const rows = {}, gaps = {};
       for (const basket of [...baskets,...(protect ? [null] : [])]) {
         const key = basket ?? 'BTCUSDT-PERP';
-        const prior = basket && !refresh && ready.basket_books?.[basket];
+        const prior = !refresh && (basket ? ready.basket_books?.[basket] : ready.protection_book);
         if (prior && Date.parse(prior.valid_until) > Date.now()) {
           rows[key] = prior;
           continue;
@@ -846,6 +847,7 @@
       if (rows['BTCUSDT-PERP']) {
         const {contract,source} = rows['BTCUSDT-PERP'];
         result.contract = {contract,source};
+        if (rows['BTCUSDT-PERP'].valid_until) result.contract.reused_until = rows['BTCUSDT-PERP'].valid_until;
       }
       for (const basket of baskets) {
         if (!rows[basket]) continue;

@@ -28,6 +28,10 @@ def observed(db, raw, valuation, at, after, *, execution_basis=None):
                 execution_basis and source.get('type') == 'BLOB' and 'sample' not in source
                 and (db.metadata('trading.public.' + source['digest'].removeprefix('sha256:')) or {}).get('execution_basis') == execution_basis)):
         raise Conflict('use the frozen valuation source or a native execution quote bound to this run and market')
+    if source.get('type') == 'BLOB' and 'sample' not in source:
+        meta = db.metadata('trading.public.' + source['digest'].removeprefix('sha256:')) or {}
+        if meta.get('direct_book_receipt') and (not meta.get('valid_until') or millis(meta['valid_until']) <= millis(at)):
+            raise Conflict('the quoted book expired or was replaced; use the current quote for this instrument')
     quote = dec._text(raw.get('quote'), 'verbatim product observation')
     timing = dec._quoted_observation(db, source, quote, with_time=True)
     if not timing or not after < timing['observed_ms'] <= timing.get('known_ms', millis(at)) <= millis(at):

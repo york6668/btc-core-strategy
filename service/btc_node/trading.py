@@ -1030,6 +1030,10 @@ def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal)
     advice = adopt_personal(db, run, market, {subject: scope[subject]}, **proposal)
     reviews = {subject: {'public_review_basis': public_review_basis, 'reason': advice['payload']['result']['reason']}}
     trading_portfolio.resolve_public_changes(db, advice, {subject: advice}, reviews, run)
+    # Once adopted, a subsequent assessment must obtain its own book.
+    snapshot = material(db, run)
+    if 'protection_basis' in snapshot:
+        db.metadata(material_key(run['ref']), {k: v for k, v in snapshot.items() if k != 'protection_basis'}, write=True)
     return advice
 
 
@@ -2265,7 +2269,7 @@ def import_local_futures(db, params):
     return binance_ledger.import_receipt(db, params['receipt'], resolve_local=resolve_local)
 
 
-def _record_book(db, run, content, receipt, execution_basis, contract=None):
+def _record_book(db, run, content, receipt, execution_basis, *, instrument, contract=None, policy_basis=None):
     end = receipt['received_at']
     evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',
                                  url=receipt['url'], observed_at=contract['observed_at'] if contract else receipt['requested_at'],
@@ -2276,7 +2280,26 @@ def _record_book(db, run, content, receipt, execution_basis, contract=None):
             'valid_until': stamp(datetime.fromtimestamp(millis(observed) / 1000 + 900, timezone.utc))}
     if execution_basis:
         meta['execution_basis'] = execution_basis
+    # Repricing in the execution phase cannot rewrite the evidence of
+    # independent valuation. Within a phase one instrument has one live book.
+    context = material(db, run)
+    slot = ('execution/' if execution_basis else 'research/') + instrument
+    current = dict(context.get('latest_books') or {})
+    old = (current.get(slot) or {}).get('digest')
+    if old and old != evidence['digest']:
+        previous_key = 'trading.public.' + old
+        prior = db.metadata(previous_key) or {}
+        if (prior.get('digest') == old and prior.get('run') == meta['run']
+                and prior.get('execution_basis') == execution_basis and prior.get('direct_book_receipt')
+                and prior.get('valid_until') and millis(prior['valid_until']) > millis(end)):
+            db.metadata(previous_key, {**prior, 'valid_until': end}, write=True)
     db.metadata(key, meta, write=True)
+    current[slot] = evidence
+    updates = {'latest_books': current}
+    if contract:
+        # Account and policy bindings stay out of public evidence.
+        updates['protection_basis'] = {'account': context.get('account_snapshot'), 'policy': policy_basis}
+    db.metadata(material_key(run['ref']), {**context, **updates}, write=True)
     return evidence
 
 
@@ -2305,7 +2328,7 @@ def _basket_books(db, run, release, basket):
             except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
                 gaps[asset] = {'pair': pairs[asset], 'error': type(exc).__name__, 'reason': str(exc)[:240]}
                 continue
-            books[asset] = _record_book(db, run, content, receipt, basis)
+            books[asset] = _record_book(db, run, content, receipt, basis, instrument='spot/' + pairs[asset])
     result = {'basket': basket, 'books': books, 'gaps': gaps}
     if not gaps:
         result['topup_comparison'] = {'basket': basket, 'books': books}
@@ -2494,7 +2517,13 @@ def invoke(db, method, params):
                 if info:
                     receipt['equity_info'] = info
         contract = book(content, receipt) if perpetual else None
-        evidence = _record_book(db, run, content, receipt, execution_basis, contract)
+        instrument = pair if perpetual else ('equity/' if equity else 'spot/') + pair
+        policy_basis = None
+        if perpetual:
+            scope, _ = run_policies(db, run, release)
+            policy_basis = scope.get(trading_policy.POSITION_SUBJECT, {}).get('basis')
+        evidence = _record_book(db, run, content, receipt, execution_basis, instrument=instrument,
+                                contract=contract, policy_basis=policy_basis)
         if 'funding_basket' in params:
             instrument = _stable_instrument(receipt)
             if not instrument or ''.join(instrument) != pair:
@@ -2617,6 +2646,11 @@ def invoke(db, method, params):
         ready = account_readiness(db, run, release)
         if params.get('baskets') and ready['account_snapshot']:
             ready['basket_books'] = _current_basket_books(db, run, ready['market'], params['baskets'])
+        if params.get('protection_book') and ready['account_snapshot']:
+            scope, _ = run_policies(db, run, release)
+            policy = scope.get(trading_policy.POSITION_SUBJECT)
+            if policy:
+                ready['protection_book'] = _current_protection_book(db, run, ready['market'], policy['basis'])
         return ready
     if action == 'import_accounts':
         ready = account_readiness(db, run, release)
@@ -3741,6 +3775,30 @@ def _registered_sources(db, digests, until, missing, *, after=-1, market_receipt
                 missing.add(digest)
                 continue
             yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
+
+
+def _current_protection_book(db, run, market, policy_basis):
+    """Reuse one uncommitted quote across field reads only while it is still live."""
+    from .trading_hedge import decision_quote
+    snapshot = material(db, run)
+    source = snapshot.get('latest_books', {}).get('execution/BTCUSDT-PERP')
+    if not source or not snapshot.get('protection_basis'):
+        return None
+    meta = db.metadata('trading.public.' + source['digest']) or {}
+    if not meta.get('observed_at') or not db.blobs.path(source['digest']).is_file():
+        return None
+    # Never automatically select a quote older than the live pricing
+    # window. An explicitly cited assessment retains its original clock.
+    until = millis(meta['observed_at']) + 60_000
+    if max(millis(run['known_at']), millis()) >= until:
+        return None
+    try:
+        quote = decision_quote(db, source, market, run['ref'], run['known_at'], policy_basis=policy_basis)
+    except Conflict:
+        return None
+    quote.pop('source')
+    return {'contract': quote, 'source': source,
+            'valid_until': stamp(datetime.fromtimestamp(until / 1000, timezone.utc))}
 
 
 def _current_basket_books(db, run, market, baskets):

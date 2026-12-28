@@ -2664,7 +2664,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         if bool(unit.get('decision_quote')) == bool(unit.get('quote_gap')):
             raise ValueError('supply decision_quote from this run’s BTCUSDT-PERP book or a concrete quote_gap')
         if unit.get('decision_quote'):
-            quote = trading_hedge.decision_quote(database, unit['decision_quote'], market, run_ref, at)
+            quote = trading_hedge.decision_quote(database, unit['decision_quote'], market, run_ref, at,
+                                                   policy_basis=policy['basis'])
             measured['decision_quote'] = quote
             price = Decimal(quote['bidPrice'])
         else:
