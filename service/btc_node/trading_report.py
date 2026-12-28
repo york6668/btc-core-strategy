@@ -175,7 +175,7 @@ def account_statement_text(statement, pool):
     lines = []
     if pool:
         lines.append(f"USDC＋USDT 按 1:1 合计，账户余额 {money(pool['balance'])}（{when(pool.get('balance_as_of'))}），已核可调配 {money(pool['eligible'])}，"
-                     f"已建议待扣 {money(pool['outstanding'])}。")
+                     f"未结及待核预留 {money(pool['outstanding'])}。")
         for unit, source in pool.get('sources', {}).items():
             if source.get('included') is not None:
                 parts = [f"现货可用 {money(source['spot_free'])}"] if source.get('spot_free') is not None else []
@@ -200,11 +200,8 @@ def account_statement_text(statement, pool):
                 lines.append(f"{unit} 计入 {money(source['included'])}，" + '，'.join(parts) + '。')
             elif Decimal(source.get('planning_extra') or '0'):
                 lines.append(f"{unit} 可用额待核，理财 {money(source['planning_extra'])} 仅作条件测算。")
-        for day, row in pool.get('conditional_contributions', {}).items():
-            if row.get('verify_before_payment') is None:
-                lines.append(f"{day} 定投保留原计划，可按期支付的金额尚无法核算。")
-            else:
-                lines.append(f"{day} 定投保留原计划，用款前还须核实 {money(row['verify_before_payment'])} 到账。")
+        if pool.get('monthly_rechecks'):
+            lines.append('上期待核款仅作资金预留，不追加定投指令。')
     if not statement:
         return ' '.join(lines)
     items = statement['holdings']
@@ -442,13 +439,11 @@ def choice_text(choice):
         elif row['kind'] == 'MONTHLY':
             day = row['planned_date'] or '日期待核'
             if row['decision'] == 'UNRESOLVED':
-                phrase = '金额未定'
+                phrase = '到款待核，金额未定' if row.get('funding_unverified') else '金额未定'
             elif row['decision'] == 'SKIP':
                 phrase = '本期不投'
             elif row['decision'] == 'DEFER':
                 phrase = '暂缓' + ('至 ' + row['defer_until'] if row.get('defer_until') else '')
-            elif row['conditional']:
-                phrase = '须先核清到款，暂不执行'
             else:
                 phrase = row['amount'] + ' ' + row['currency']
             schedule.setdefault((day, phrase), []).append(row['label'])

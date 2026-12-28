@@ -182,6 +182,8 @@ findings.risks 说明可观察的失效条件及后果，必须给出。仅在�
 
 review_targets 列出其余目标。若有 also_due，按决策方法检查其中的历史版本。同一后置事实支持相同结论的项，随主项 `trading.review` 传 also_due 原引用数组。核对 also_reviewed 与主项回执，覆盖到的版本不重复提交。只限 KEEP，PARTIAL 给共同 next_review_at。证据不同、未决、改判、有独立兑现期或独立提醒时分开。不要为更换复查钟重建相同条件。缺证保留原待核，不用延期替代复核，不因历史积压耽误有时效的独立判断和应发报告。
 
+先看 `policies[subject].funding_check` 的 planned_date、eligible、scheduled 和 status。这是同日共用额度，不能每组各用一遍。缺到款证明且影响决定时，UNVERIFIED 可用 `decision:"UNRESOLVED"`、`account_constraint:{kind:"FUNDING_GAP",reason}` 和 gap、risk、opportunity_cost、reason、account_effect、valid_until、conditions，不填建议金额或杜撰受损依据。h.portfolio 将已评估的 account_effect 和约束绑定本次成员账户。已证短缺才用 FUNDING。按产品风险未决时才取 risk_sources 中本组实际受影响的估值并给 case_basis、material_risk。UNESTABLISHED 须说明未证事实如何改变金额，INTACT 不能充当风险例外。减额与跳过仍须有充分依据。期限结束后只核资金，pool.monthly_rechecks 不产生新的指令。
+
 月度组取 `policies[subject].planned_date` 作为本期标识写入 result。常态给 CONTINUE、政策足额 amount 和决定性 reason。每段理由回答计划日这笔资金承担的风险、可承受原因和改额条件。普通行情中的提前入场测算另属独立机会。日内下跌、报价陈旧或缺少完美入场点各自只影响其能证明的事实。休市使用最后可靠报价及其时点，在下一可比时段核价。政策日以后面向下一期。若该组返回 deferred_until 和 deferral_source，则按返回的 planned_date 复评本期基准与现时重大风险，并在原截止前决定继续暂缓、恢复或结束。上海月初零时可作为上一期暂缓的排他上界，届时转向下一期。同一组合可以同时有两个不同月份的计划。
 
 重大风险足以改变跨月积累时，按同一投资期限比较基准、减额和零投入。在 result 填 material_risk、comparisons、runner_up_amount、price_basis、comparison_at_price。后者含 holding_period、ranking_basis {source,quote}、switch_when，另给共同情景 horizon、定投日后的收益检查点 checkpoint 和 cases，证据不足写 gap。ranking_basis 的 source 用 valuation/<名称>，quote 用组内受影响标的正式 assessment 全文，市场受损路径使用 IMPAIRED。资金不足用 account_constraint {kind:FUNDING,basis:account_view.basis,reason}，核对同日所有组及较早用款的合计，仅在完整资金依据确立了缺口时引用。集中例外另给 exposure（见 planning_funds.exposures）、足额/部分/零三档 comparisons。已确认的敞口上限用 policy_limit_pct。市场导致的集中风险用 risk_basis {source,quote} 引用受影响标的 OPEN_RISK 或 IMPAIRED 持有理由，risk_tradeoff 及 comparison_at_price.cases 说明不利、恢复路径与等待代价。允许 review_of=account。result.reason 说明这项风险为何值得偏离政策、在最强反例下放弃什么，以及该组权重为何支持所选金额。测算留在 comparisons 和 cases。部分投入写 amount_basis。暂缓用 DEFER、defer_until 及期限内的复评条件，跳过用 SKIP、month_close_reason。已观察到具体重大风险、但关键证据不足以确定金额，受影响组用 UNRESOLVED、amount:null、gap 和 reason，以 case_basis {source,quote} 绑定组内 OPEN_RISK 或 IMPAIRED 的公开估值。有 OPEN_RISK 或 IMPAIRED 仍足额，同样比较零、合理部分和足额，给 comparisons、runner_up_amount、price_basis、comparison_at_price、case_basis 与 risk_acceptance {reason,switch_when}。若存在仅减部分成分的备选，附 research_amounts、research_reason，另算同额原配比。按固定方法的“定投金额怎么比”检查逐项差额。reason 说明该风险经原权重传导，对计划日这笔资金的持有期影响及仍可承受的依据，switch_when 说明什么观察足以改变计划金额。两句直接进入配置段。按各计划月份分别汇总留存。
@@ -255,6 +257,8 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 原空单可能仍在且评估方向为减弱保护时，另填 result.cover_timing。NOW 表示现价先减；AT_ZONE 表示等有依据的首次回补区间，value_zone 给 lower、upper、quote_unit 和 basis {source,quote}，从已冻结的本合约判断摘取支持上下沿的价带原句；ON_SIGNAL 表示当前只给观察参考，在 reassess_when 写清应等的观察。现货失效位可以触发重评。review 标出 holdings_hedge_reassessment_required、execution_premise_to_retire 或 unit_contract_assessment_required 时，丢弃对应旧理由及条件链，用本期市场证据重新定价；其它仍适用成员按原决定继续。reprice_hedge 表示所引报价或周期依据已变，按新原件重新采用判断，动作可以相同。需要追溯一个有效经济条件时，predecessor 引本期上次有效成员与该条件；重提成员时勿复制旧版条件已有的更早来源作为本次来源。
 
 常规空单栏写明已采纳的方向、决定性理由和影响本轮行动的条件。采用独立对冲建议已裁决的敞口、单位合约得失及改判条件。需要追溯某轮理由或执行安排时，从 trading.feedback 的 previous_display.decision 取得当次展示确切成员，沿 object.get 的个人历史读取接口传该版本及冻结市场绑定，读取内部比较、参考价和条件；追问某份公开风险稿中沿用的方向时，从该次确认报告的 `document.base_report_id` 找到作出判断的当期底稿。首次风险稿从 `document.seed_sources.portfolio` 回查精确的组合和成员版本。询问现在如何处理时，按当前适用证据复评。
+
+复价后仍按已核实际持仓和已核委托重判。明确已核的仓位不再写假设有仓或假设没仓。不用用户是否成交做改判前提。实仓范围不明时将执行条件分给 conditional_actions 的 ABSENT 和 PRESENT，实际状态保持未核，不能据此认定原建议已执行。
 
 核对 CONFIRM 返回的 hedge_readback 和对冲作者读取的 review.hedge_readback。若核收后已越界、过期或无法核价，结语保留已核仓位及时间，说明原测算的限制，不能继续引用原方向和金额作为当前建议。原任务按最新有效证据优先重评，已过期或需更新独立市场时由下一自然轮接续。动作不变也要核实关键理由。行情变化和取价失败均不改变送达事实，不因此重发。
 
@@ -371,7 +375,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 公开风险先行投递时，在同一获准工具编排内解析回执、把原请求字节直接交给已核目的地，回读正文在该编排内核对并登记。公开研判上下文只接收投递身份、状态和核对结果，不打印 request_body、个人段落或完整回读。按[正式服务的原生投递回执接口](../../../service/README.md#原生投递回执)登记工具受理、绑定实际原请求并核对其完成正文。投递回执和源稿保留原身份。效果无法确认时沿原尝试保留 UNKNOWN。明确拒绝时只停止对应发送，沿原证据保留义务。失败及未知范围、回读和更正按[当前交付方法](market-reporting.md#当前交付)处理。
 
-核收的 `review` 必须带 `reviewer_role="MAIN"`、实际 `agent_id`、`source_hash` 取冻结的 body_hash、`display_hash` 按实际展示全文 UTF-8 算 SHA-256。`bindings=[]`、`checks={}`，`unresolved_issues` 是如实列出的未决问题。URL 被平台改写时也不能把两份哈希相互套用。核收时 `assistant.tool_calls` 给同一原生回合的实际调用列表，已核无调用给 `[]`。类型错误只修回读材料，核实原请求和完成回合再按原身份 CONFIRM。不能凭计数认定无调用，也不能因此换稿重发。
+核收的 `review` 必须带 `reviewer_role="MAIN"`、实际 `agent_id`、`source_hash` 取冻结的 body_hash、使用固定客户端可省略 `display_hash`，客户端按实际 assistant.body 全文的 UTF-8 字节生成 SHA-256，服务对原展示独立核对。已传摘要不会被覆盖。`bindings=[]`、`checks={}`，`unresolved_issues` 是如实列出的未决问题。URL 被平台改写时也不能把两份哈希相互套用。核收时 `assistant.tool_calls` 给同一原生回合的实际调用列表，已核无调用给 `[]`。类型错误只修回读材料，核实原请求和完成回合再按原身份 CONFIRM。不能凭计数认定无调用，也不能因此换稿重发。
 
 原生回合标记完成但正文尚未出现、只有开头、仍在增长或回读截断时，及时按原尝试和真实回读时间登记 UNKNOWN，record_refs 列入实际核到的原请求或回复身份。保留原请求并有界回读，期间不重发、不代停生成。已取得全文或有明确终止证据后，按[原生投递回执](../../../service/README.md#原生投递回执)处理。核到全文时保护已过期，单列原期限与当前复评，不把旧方向当成当前建议。
 

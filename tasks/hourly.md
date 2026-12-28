@@ -57,12 +57,13 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 
 ### 个人决定的原件
 
-用 `await h.guide('保护')` 核实际字段，`h.hedge(标签,个人key,{market_refs,result,evidence})` 单独提交。有仓比较增、持、减、退，实核无仓比较 KEEP、INCREASE。unit_assessment 的 basis、cycle_basis 用本人选定的 {source,quote} 及其 market_refs，current_price 来自合约研究原句，decision_quote 来自当期 contract.source。protection.alternative 须为另一可行动作。独立保护条件用本次 reassess_when。引用 market_condition 只用 linked_conditions 对应 valuation 的待核 ID，review_of 为该 valuation 键并列进 market_refs。
+用 `await h.guide('保护')` 核实际字段，`h.hedge(标签,个人key,{market_refs,result,evidence})` 单独提交。有仓比较增、持、减、退，实核无仓比较 KEEP、INCREASE。复价用已核实际状态。只有仓位未知才按 conditional_actions 分支，不推定本人曾经执行。unit_assessment 的 basis、cycle_basis 用本人选定的 {source,quote} 及其 market_refs，current_price 来自合约研究原句，decision_quote 来自当期 contract.source。protection.alternative 须为另一可行动作。独立保护条件用本次 reassess_when。引用 market_condition 只用 linked_conditions 对应 valuation 的待核 ID，review_of 为该 valuation 键并列进 market_refs。
 
 用 `h.portfolio(标签,当前个人key,{conclusion,choice,primary,alternatives,interactions,compensation,spot_discipline,decisions,reuse,member_reviews})` 交全部成员。保护或其他前置结果变化后用 `h.get("personal",{view:"work"})` 更新 key 和受影响内容。decisions 数组每项给 `subject,market_refs,result,evidence`。reuse 为已逐项复核的原成员 subject 数组。服务按本次实际选定的版本引用和 member_reviews 绑定政策、复评与版本，不能把未读的原文当作已核。`member_reviews[subject]` 给 relation 和 reason。先核 public_changes.causes 和仍有效的风险，必要时重新采纳，别把整份旧记录当引用。`interactions` 每条给 subject、depends_on、reason。每项额外安排的 compensation 与组合各给 primary 和与市场备选等长的 alternatives。`spot_discipline.assessments` 逐项给 assets、decision、source、reason、countercase、alternative、tradeoff、reconsider_when、limitations。用实际 valuation/名称作持有和减持的来源，程序绑定已核的完整原句。
 
 按 `await h.guide('定投与存量','补仓与资金','组合采用')` 核适用字段。仅查有差异的章节。方法更新逐项重评，原签名、未结占用和实收按原件核。
 
+- 定投按组核 policies[subject].funding_check 与 risk_sources。同日资金只用一次。如果支付能力是关键缺口，UNVERIFIED 时用 `decision:'UNRESOLVED',account_constraint:{kind:'FUNDING_GAP',reason}`，给 gap、reason、risk、opportunity_cost 和 account_effect.assessment，金额留空。h.portfolio 绑定账户依据。产品风险未决按组内实际 OPEN_RISK、IMPAIRED 或 UNESTABLISHED 给 material_risk、case_basis。改了行动、付款条件或分组用 REVISE，仍未决可用 UNRESOLVED。单纯改价且条款不变才用 REPRICE。
 - 定投逐组按生效日期与预算比较零、小额、足额和等待。低点补仓另算。用同一账本比较现在、第一期后、第二期后的金额。只有到期前确定到账才可用。按[定投与存量](../skill/btc-core-strategy/references/hourly-operations.md#定投与存量)及[补仓与资金](../skill/btc-core-strategy/references/hourly-operations.md#补仓与资金)重算候选。
 - 每组给 `economics={thesis,value,direction,tradeoff}`，`access={RIGHTS,CREDIT,EXIT}` 各给 status、reason、recheck，已核结论另给 source、quote、valid_until。一次登记所有限制。允许首批承受浮亏。比较整组小档、大档、分批、等价格和等证据。BUY 只用可执行预算，WAIT 须有充分排除依据，UNRESOLVED 金额未知。条件档不占用资金。
 - 独立用 `hedge_advice` 比较不开、部分保护、加强保护和已有空单的增减。按[保护](../skill/btc-core-strategy/references/hourly-operations.md#保护)核真实现货敞口、合约仓位、普通和条件委托、反弹回吐、资金费、双边成本。决策报价查 15 分钟，保护派发前再核 60 秒及原建议有效期。超时或越界重新判断。
@@ -70,9 +71,9 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 
 ## 报告、投递和下一轮
 
-先用 `const f=await h.get("feedback");text(h.concise(f))` 核应发义务、原尝试、实际展示全文和日报。完整底稿在 f.report_base。`assess_feedback` 只按真实证据给 REPORT_REQUIRED、EVIDENCE_LIMITED 或 SILENT。动作、金额、时机、重大风险或限制改变要报告。紧急风险和错误建议优先。仅刷新价格或微小收益且不影响选择时可静默。保护复价变号先重判，只有参考合计变号且无实质影响，不重复发报。重要风险或限制改变须明确登记通知。逐项核 portfolio_risk_update、allocation_updates 和已有义务。
+先用 `const f=await h.get("feedback");text(h.concise(f))` 核应发义务、原尝试、实际展示全文和日报。完整底稿在 f.report_base。`assess_feedback` 的 evidence 只用本轮真实公开依据，核实后可用 p.work.evidence。账户、组合和私人决定由服务单独绑定。只按真实证据给 REPORT_REQUIRED、EVIDENCE_LIMITED 或 SILENT。动作、金额、时机、重大风险或限制改变要报告。紧急风险和错误建议优先。仅刷新价格或微小收益且不影响选择时可静默。保护复价变号先重判，只有参考合计变号且无实质影响，不重复发报。重要风险或限制改变须明确登记通知。逐项核 portfolio_risk_update、allocation_updates 和已有义务。
 
-成稿用 `const w=await h.get("feedback",{writing_inputs:true});text(h.concise(w))` 核正式成员原句、组别、金额、未决和期限。`h.concise(w,"base")` 给原实收各段和公开依据，`h.concise(w,"positions")` 给持仓与保护。按需取 w.writing_inputs 内的原试算及账本，金额只取已采用决定。按 `await h.guide("成稿与实收")` 核投递。首屏给已采纳首选、金额、理由、最强备选、风险和改判条件。六项实质内容沿用准确实收原句，合并公共限制。`h.get('preview_report',参数)` 预览，同一输入 `h.put('report',标签,参数)` 冻结。不可为精简文本重提组合或清空试算。仅 begin_delivery 首次明确 ready_to_send 才向原目的地发送一次。record_delivery 核目标实际全文、正式决定及原回执。未知只查原尝试。
+成稿用 `const w=await h.get("feedback",{writing_inputs:true});text(h.concise(w))` 核正式成员原句、组别、金额、未决和期限。`h.concise(w,"base")` 给原实收各段和公开依据，`h.concise(w,"positions")` 给持仓与保护。按需取 w.writing_inputs 内的原试算及账本，金额只取已采用决定。按 `await h.guide("成稿与实收")` 核投递。首屏给已采纳首选、金额、理由、最强备选、风险和改判条件。六项实质内容沿用准确实收原句，合并公共限制。`h.get('preview_report',参数)` 预览，同一输入 `h.put('report',标签,参数)` 冻结。不可为精简文本重提组合或清空试算。仅 begin_delivery 首次明确 ready_to_send 才向原目的地发送一次。record_delivery 核目标实际全文、正式决定及原回执。核收从 f.reconcile 按原 report_id 和 attempt_id 找原尝试。CONFIRM 的 review 提供冻结 source_hash，省略 display_hash 由客户端用实际展示全文计算。未知只查原尝试。
 
 ### 历史复评和本轮反馈
 

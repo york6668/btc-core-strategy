@@ -327,9 +327,13 @@ def compare_members(database, prior_refs, records, reuse, reviews):
                 raise ValueError('a new or revised arrangement requires a newly assessed decision')
             if relation in ('CONTINUE', 'READY') and prior_choice != current_choice:
                 raise ValueError('changed action, amount, month or established price terms need a revised assessment')
-            if relation == 'REPRICE' and any(prior_choice.get(k) != current_choice.get(k)
-                                             for k in ('decision', 'amount', 'currency', 'month', 'conditional_actions', 'plan_steps', 'groups', 'payment')):
-                raise ValueError('repricing the same arrangement must preserve its action and size')
+            if relation == 'REPRICE':
+                different = [key for key in ('decision', 'amount', 'currency', 'month', 'planned_date', 'defer_until',
+                                              'cover_timing', 'conditional_actions', 'plan_steps', 'groups', 'payment')
+                             if prior_choice.get(key) != current_choice.get(key)]
+                if different:
+                    raise ValueError(subject + ' changed ' + ', '.join(different)
+                                     + '. Review the new terms with REVISE or UNRESOLVED, not REPRICE')
             if relation == 'ADDITIONAL' and decisions.binding(current_record) == previous:
                 raise ValueError('an additional action must be a separately assessed choice')
             if (relation == 'ADDITIONAL' and current_record['payload']['policy']['kind'] == 'OPPORTUNITY'
@@ -487,8 +491,10 @@ def joint_choice(conclusion, arguments, records, assessed):
         elif policy['kind'] == 'MONTHLY':
             order.update(label=BASKET_NAMES.get(subject, '／'.join(policy['weights']) + ' 组'),
                          planned_date=result.get('planned_date'), defer_until=result.get('defer_until'))
-            date = order['planned_date']
-            order['conditional'] = date in (assessed.get('cash_pool') or {}).get('conditional_contributions', {})
+            if (result.get('account_constraint') or {}).get('kind') == 'FUNDING_GAP':
+                if result['decision'] != 'UNRESOLVED' or result.get('amount') is not None:
+                    raise Conflict('unverified funding cannot create a contribution instruction')
+                order['funding_unverified'] = True
         elif policy['kind'] == 'OPPORTUNITY':
             order['asset'] = policy['asset']
         instructions[subject] = order

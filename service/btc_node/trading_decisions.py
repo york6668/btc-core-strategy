@@ -25,7 +25,7 @@ REVIEW_PREFIX = 'trading/review/'
 HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V6'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V7'
 MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V2'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
@@ -1372,6 +1372,36 @@ def planned_date(policy, at, previous=None):
     return contribution_schedule(policy, at, previous)['planned_date']
 
 
+def contribution_funding(funds, unit, day, at):
+    """Payability of the common policy day. Only the reconciled lower bound is spendable."""
+    from .trading_accounts import STABLECOINS
+    from .trading_topup import cash_forecast
+    pool = funds.get('pool') or {}
+    if unit in STABLECOINS:
+        result = {'planned_date': day, 'currency': pool.get('currency'), 'scheduled': None, 'eligible': None}
+        if not at or pool.get('outstanding') is None or not pool.get('scheduled_dates'):
+            return {**result, 'status': 'UNVERIFIED'}
+        result['scheduled'] = pool['scheduled_dates'].get(day)
+        if pool.get('eligible') is None:
+            return {**result, 'status': 'UNVERIFIED'}
+        rows = cash_forecast(funds, Decimal(pool['outstanding']), Decimal(0), at)
+        row = next((r for r in rows or () if r['date'] == day), None)
+        if row is None:
+            return {**result, 'status': 'UNVERIFIED'}
+        scheduled = Decimal(row['contribution'])
+        available = max(Decimal(0), scheduled + Decimal(row['balance']))
+        complete = pool.get('complete') is True
+    else:
+        result = {'planned_date': day, 'currency': unit, 'scheduled': (funds.get('monthly') or {}).get(unit),
+                  'eligible': (funds.get('eligible') or {}).get(unit)}
+        if result['scheduled'] is None or result['eligible'] is None:
+            return {**result, 'status': 'UNVERIFIED'}
+        available, scheduled = Decimal(result['eligible']), Decimal(result['scheduled'])
+        complete = (funds.get('funding_coverage') or {}).get(unit) is True
+    return {**result, 'eligible': _amount_text(available),
+            'status': 'COVERED' if available >= scheduled else 'SHORTFALL' if complete else 'UNVERIFIED'}
+
+
 def account_constraint(result, policy, selected=None, *, at=None):
     constraint = result.get('account_constraint')
     if constraint is None:
@@ -1382,22 +1412,14 @@ def account_constraint(result, policy, selected=None, *, at=None):
         raise Conflict('bind the account exception to the reconciled whole-account snapshot')
     kind = constraint.get('kind')
     unit = policy['currency']
-    if kind == 'FUNDING':
-        from .trading_accounts import STABLECOINS
-        if unit in STABLECOINS:
-            from .trading_topup import cash_forecast
-            pool = funds['pool']
-            forecast = cash_forecast(funds, Decimal(pool['outstanding']), Decimal(0), at)
-            row = next((v for v in forecast or () if v['date'] == result.get('planned_date')), None)
-            if not row or not pool['complete'] or Decimal(row['balance']) >= 0:
-                raise ValueError('the reconciled shared cash does not establish a dated contribution shortfall')
-            capacity = max(Decimal(0), Decimal(row['balance']) + Decimal(row['contribution']))
-            facts = {'eligible': _amount_text(capacity), 'scheduled': row['contribution'], 'currency': pool['currency']}
-        else:
-            eligible = funds['eligible'].get(unit)
-            if not funds.get('funding_coverage', {}).get(unit) or eligible is None or Decimal(eligible) >= Decimal(funds['monthly'][unit]):
-                raise ValueError('the reconciled wallets do not establish a shortfall for the scheduled currency')
-            facts = {'eligible': eligible, 'scheduled': funds['monthly'][unit], 'currency': unit}
+    if kind in ('FUNDING', 'FUNDING_GAP'):
+        facts = contribution_funding(funds, unit, result.get('planned_date'), at)
+        if kind == 'FUNDING_GAP':
+            if (result.get('decision') != 'UNRESOLVED' or result.get('amount') is not None
+                    or facts['status'] != 'UNVERIFIED'):
+                raise ValueError('FUNDING_GAP needs unverified coverage, UNRESOLVED and no amount')
+        elif facts['status'] != 'SHORTFALL':
+            raise ValueError('a confirmed funding shortfall requires complete dated coverage')
     elif kind == 'CONCENTRATION':
         group = constraint.get('exposure')
         from .trading_accounts import risk_groups
@@ -1482,10 +1504,11 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     if choice == 'UNRESOLVED':
         if result.get('amount') is not None:
             raise ValueError('an unresolved major risk has no selected contribution')
-        risk = _text(result.get('material_risk'), 'which material risk could reverse the scheduled allocation')
+        risk = _text(result.get('material_risk') or (constraint or {}).get('reason'),
+                     'which material risk could reverse the scheduled allocation')
         if not constraint:
             judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
-                                                    states={'IMPAIRED', 'OPEN_RISK'})
+                                                    states={'IMPAIRED', 'OPEN_RISK', 'UNESTABLISHED'})
         reason = _text(result.get('reason'), 'why the outstanding risk could change the scheduled amount')
         judgement.update(amount=None, material_risk=risk, reason=f"{target} {group} 组基准 {budget} {unit}，本期金额待复评。"
                          + ' '.join(dict.fromkeys((risk, reason, judgement['gap'], judgement['opportunity_cost']))))
@@ -2136,8 +2159,8 @@ def _decision_case(selected, anchor, policy, *, states=None, subject=None):
     if assets and assets.isdisjoint(valuation['assets']):
         raise ValueError('the economic reason must cover an asset in this policy')
     if states and case['state'] not in states:
-        raise ValueError('the public holding-period judgement does not support this exception; use the scheduled '
-                         'contribution for ordinary volatility, or reassess a concrete material impairment upstream')
+        raise ValueError(name + ' is ' + case['state'] + ', this choice requires ' + ' or '.join(sorted(states))
+                         + '. Use the actual affected product. Reconcile a funding gap separately from investment risk.')
     return {**anchor, 'state': case['state']}
 
 

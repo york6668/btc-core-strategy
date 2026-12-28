@@ -665,6 +665,18 @@
       for (const k of ['subject','expected_version','policy_basis']) {
         if (k in item && item[k] !== member[k]) throw Error('changed member ' + k);
       }
+      const account = member.account_basis ?? member.account?.basis;
+      const effect = item.result.account_effect;
+      if (account && effect) {
+        if ('basis' in effect && effect.basis !== account) throw Error('changed account view for ' + member.subject);
+        item = {...item,result:{...item.result,account_effect:{...effect,basis:account}}};
+      }
+      const constraint = item.result.account_constraint;
+      if (constraint && work.policies?.[member.subject]?.kind === 'MONTHLY') {
+        if (!member.account_basis || ('basis' in constraint && constraint.basis !== member.account_basis))
+          throw Error('changed account basis for ' + member.subject);
+        item = {...item,result:{...item.result,account_constraint:{...constraint,basis:member.account_basis}}};
+      }
       const evidence = [...work.evidence];
       for (const ref of item.evidence || [])
         if (!evidence.some(r => JSON.stringify(r) === JSON.stringify(ref))) evidence.push(ref);

@@ -476,6 +476,22 @@ def _public_read(config, release, params, send, key, *, initialize=False):
     return refreshed
 
 
+def with_readback_hash(params):
+    """Hash the original native response, never a preview or normalized rendering."""
+    if params.get('action') not in ('CONFIRM', 'CONFIRM_ARCHIVED'):
+        return params
+    receipt = params.get('receipt')
+    if not isinstance(receipt, dict):
+        return params
+    assistant, review = receipt.get('assistant'), receipt.get('review')
+    if (not isinstance(review, dict) or 'display_hash' in review or not isinstance(assistant, dict)
+            or assistant.get('role') != 'assistant' or assistant.get('completed') is not True
+            or not isinstance(assistant.get('body'), str) or not assistant['body'].strip()):
+        return params
+    digest = hashlib.sha256(assistant['body'].encode('utf-8')).hexdigest()
+    return {**params, 'receipt': {**receipt, 'review': {**review, 'display_hash': digest}}}
+
+
 def request(config, run_id, arguments, stdin):
     key = hashlib.sha256(run_id.encode()).hexdigest()
     root = Path(config['release_root']).resolve()
@@ -499,6 +515,8 @@ def request(config, run_id, arguments, stdin):
     if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:
         raise ValueError('supply only the method, its parameters and the stable write identity')
 
+    if method == 'trading.record_delivery':
+        params = with_readback_hash(params)
     if method == 'trading.personal' and params.keys() & {'overview_check', 'futures_check'}:
         raise ValueError('本轮只用原生核对结果绑定账户。不要传网页处置字段。')
 
