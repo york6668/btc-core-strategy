@@ -454,14 +454,14 @@
     const guides = {'项目':'project-methods/AGENTS.md','闭环':reference+'closed-loop.md','决定':reference+'effective-decisions.md',
                     '因子':'project-methods/价值因子.md'};
     const topics = ['公开取证','市场采用','市场字段','产品估值','周期核对','账户与成本','定投与存量','补仓与资金',
-                    '保护','组合采用','有效复评','成稿与实收'];
+                    '保护','组合采用','有效复评','成稿与实收','原生投递回执'];
     const manuals = new Map();
     async function guide(...names) {
       if (!names.length) return [...Object.keys(guides),...topics];
       const sections = [];
       for (const name of new Set(names)) {
         if (!Object.hasOwn(guides,name) && !topics.includes(name)) throw Error('choose an exact heading: ' + [...Object.keys(guides),...topics].join(', '));
-        const file = guides[name] || reference+'hourly-operations.md';
+        const file = guides[name] || (name === '原生投递回执' ? 'service/README.md' : reference+'hourly-operations.md');
         if (!manuals.has(file)) {
           const r = await tools.exec_command({cmd:'/bin/cat '+quote(pin.release+'/'+file),
             workdir:pin.project_dir,max_output_tokens:50000,yield_time_ms:30000});
@@ -474,7 +474,7 @@
           sections.push(document.trim());
           continue;
         }
-        const level = ['市场字段','产品估值','周期核对'].includes(name) ? '### ' : '## ';
+        const level = ['市场字段','产品估值','周期核对','原生投递回执'].includes(name) ? '### ' : '## ';
         const block = document.split(level === '### ' ? /(?=^#{2,3} )/m : /(?=^## )/m)
           .find(t => t.startsWith(level+name+'\n'));
         if (!block) throw Error('missing section '+name+' in '+file);
@@ -508,6 +508,9 @@
     async function get(name, params={}) {
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
         "Read an existing public source with h.get('source',{digest})");
+      if (name === 'feedback' && params && Object.hasOwn(params,'view'))
+        throw error('NOT_SUBMITTED','feedback',"use h.get('feedback') with no view, {writing_inputs:true} " +
+          "to draft, or await h.checks() for personal work, feedback and summary together");
       if (!readable.includes(name)) throw Error('h.get reads ' + readable.join(', ') +
         '. For a write use h.put(method,label,params) after checking h.spec()');
       if (opening) await opening;
@@ -998,6 +1001,16 @@
         if (!issue.source || !['REDUCE','HOLD'].includes(issue.decision)) continue;
         const value = w.market_inputs[issue.source]?.assessment;
         if (!value || ('quote' in issue && value !== issue.quote)) throw Error('frozen spot assessment changed');
+        const scope = w.spot.assessment_scope;
+        const marks = scope.by_account_mark?.[issue.source];
+        if (marks || issue.basis === 'ACCOUNT_MARK') {
+          const asset = Object.keys(marks || {})[0];
+          if (!asset || issue.decision !== 'HOLD' || issue.basis !== 'ACCOUNT_MARK' ||
+              issue.assets?.length !== 1 || issue.assets[0] !== asset)
+            throw error('NOT_SUBMITTED','portfolio_decision',
+              'by_account_mark 只支持原资产的持有比较。核现值、两档情景、代价和限制。' +
+              '确认缺少可成交价不改持有时明选 basis=ACCOUNT_MARK，否则重新比较并说明待核影响。');
+        }
         issue.quote = value;
       }
       return put('portfolio_decision',label,{...body,spot_discipline:spot,decisions:entries, reuse,

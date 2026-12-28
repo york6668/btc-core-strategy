@@ -190,7 +190,7 @@
   "content_contract": {
     "node_schema": 2,
     "market_method": "BOUNDED_DRIVER_VALUATION_V3",
-    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V11",
+    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V12",
     "recovery": "BTC_LIVE_RECOVERY_V2"
   }
 }

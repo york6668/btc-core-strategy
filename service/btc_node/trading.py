@@ -1086,7 +1086,10 @@ def holding_risk_basis(view, inputs, at):
                     risks[name]['bounds_expired'] = True
             if value.get('thesis_refs'):
                 risks[name]['thesis_refs'] = value['thesis_refs']
-    coverage = trading_portfolio.holding_scope(view, inputs)
+    coverage = trading_portfolio.holding_scope(view, inputs, at=at)
+    for marks in coverage.get('by_account_mark', {}).values():
+        for asset, mark in marks.items():
+            marks[asset] = {k: mark[k] for k in ('quantity', 'price_usd', 'base_change_usd', 'adverse_change_usd')}
     # A refreshed clock alone cannot change the economic question.
     risks['spot_scope'] = {**coverage, 'observed_size': sorted(coverage.get('observed_size', ()))}
     return fingerprint(encode(risks))
@@ -1273,7 +1276,7 @@ def personal_context(db, run, release):
             visible[subject] = decisions.analysis_view(record, run['known_at'])
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref)
-    holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs)
+    holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'])
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
     if (active and (discipline.get('basis') != holding_view.get('basis') or

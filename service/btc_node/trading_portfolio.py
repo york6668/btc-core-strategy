@@ -117,11 +117,62 @@ def holding_scenarios(view, selected, at):
     return result
 
 
-def holding_scope(view, selected):
+def _observed_position(view, asset):
+    row = view['holdings'][asset]
+    pos = view.get('risk_account', {}).get('cost_account', {}).get('positions', {}).get(asset, {})
+    start = view.get('account_window_start')
+    quality = pos.get('quality') or {}
+    if (not start or row.get('quantity_basis') != 'VERIFIED_WALLETS' or row.get('newer_component_change')
+            or not row.get('as_of') or not pos.get('mark_as_of') or row['as_of'] != pos.get('quantity_as_of')
+            or min(millis(row['as_of']), millis(pos['mark_as_of'])) < millis(start)
+            or any((quality.get(k) or {}).get('status') != 'OBSERVED' for k in ('quantity', 'valuation'))):
+        return None
+    qty = Decimal(row.get('quantity') or '0')
+    price = Decimal(pos.get('price_usd') or '0')
+    if not (qty > 0 and price > 0 and qty == Decimal(pos.get('quantity') or '0')):
+        return None
+    return {k: pos[k] for k in ('quantity', 'quantity_as_of', 'price_usd', 'mark_as_of')}
+
+
+def _holding_mark(view, value, required, at):
+    """A private mark supports a holding comparison, never an executable price."""
+    from .trading_entry import expired_value
+    from .trading_topup import held_group_change
+    case = value.get('holding_case') or {}
+    observed = case.get('observation') or {}
+    estimate = value.get('holding_estimate') or {}
+    asset = estimate.get('asset')
+    if (asset not in required or asset not in value.get('assets', ()) or not value.get('assessment')
+            or case.get('state') not in ('INTACT', 'OPEN_RISK', 'IMPAIRED')
+            or not observed.get('quote') or not observed.get('source')
+            or observed['source'] not in value.get('evidence', ())):
+        return None
+    pos = _observed_position(view, asset)
+    if not pos or any(expired_value(estimate, point) for point in (at, pos['mark_as_of'], pos['quantity_as_of'])):
+        return None
+    fx = view['risk_account'].get('valuation_fx', {})
+    unit = estimate.get('currency')
+    if unit != 'USD':
+        rate = fx.get(unit) or {}
+        if (not rate.get('as_of') or millis(rate['as_of']) < millis(view['account_window_start'])
+                or Decimal(rate.get('price_usd') or '0') <= 0 or expired_value(estimate, rate['as_of'])):
+            return None
+        pos['fx'] = {unit: rate}
+    horizon = ('检查点 ' + str(estimate['checkpoint'])) if estimate.get('checkpoint') else estimate.get('horizon')
+    for name in ('base', 'adverse'):
+        scenario = held_group_change({asset: pos}, {asset: estimate}, horizon, fx, estimate.get('horizon_days'), name)
+        if scenario['change_usd'] is None or scenario['covered_assets'] != [asset]:
+            return None
+        pos[name + '_change_usd'] = scenario['change_usd']
+    pos['liquidation_cost_included'] = False
+    return {asset: pos}
+
+
+def holding_scope(view, selected, *, at):
     """The account determines coverage. A rounded web mark never removes an instrument."""
     holdings = view.get('holdings', {})
     required = {a for a, row in holdings.items() if a not in trading_accounts.STABLECOINS and held_exposure(row)}
-    by_valuation = {}
+    by_valuation, by_account_mark = {}, {}
     unmatched = set(required)
     for key, value in selected.items():
         if not key.startswith('valuation/'):
@@ -133,30 +184,24 @@ def holding_scope(view, selected):
         unmatched.difference_update(peers)
         if peers & required and value.get('reference') and value.get('assessment'):
             by_valuation[key] = sorted(peers & required)
-    # An observed carrying amount is evidence of scale only. Assess the
-    # combined amount before rounding; never round an individual lot away.
-    positions = view.get('risk_account', {}).get('cost_account', {}).get('positions', {})
-    start = view.get('account_window_start')
+        elif value.get('reference') is None and peers & required:
+            mark = _holding_mark(view, value, required, at)
+            if mark:
+                by_account_mark[key] = mark
+    # Compare the combined carrying amount before rounding tiny balances.
     observations, total = {}, Decimal(0)
     for asset in sorted(unmatched):
-        row, pos = holdings[asset], positions.get(asset, {})
-        quality = pos.get('quality') or {}
-        if (not start or row.get('quantity_basis') != 'VERIFIED_WALLETS' or row.get('newer_component_change')
-                or not row.get('as_of') or not pos.get('mark_as_of') or row['as_of'] != pos.get('quantity_as_of')
-                or min(millis(row['as_of']), millis(pos['mark_as_of'])) < millis(start)
-                or any((quality.get(k) or {}).get('status') != 'OBSERVED' for k in ('quantity', 'valuation'))):
+        pos = _observed_position(view, asset)
+        if not pos:
             continue
-        qty = Decimal(row.get('quantity') or '0')
-        price = Decimal(pos.get('price_usd') or '0')
-        if not (qty > 0 and price > 0 and qty == Decimal(pos.get('quantity') or '0')):
-            continue
-        amount = qty * price
+        amount = Decimal(pos['quantity']) * Decimal(pos['price_usd'])
         if amount >= Decimal('0.005'):
             continue
         total += amount
-        observations[asset] = {**{k: pos[k] for k in ('quantity', 'quantity_as_of', 'price_usd', 'mark_as_of')},
-                               'value_usd': trading_accounts.number(amount)}
+        observations[asset] = {**pos, 'value_usd': trading_accounts.number(amount)}
     result = {'required': sorted(required), 'by_valuation': by_valuation}
+    if by_account_mark:
+        result['by_account_mark'] = by_account_mark
     if observations and total < Decimal('0.005'):
         result.update(observed_size=observations, combined_usd=trading_accounts.number(total))
     return result
@@ -171,7 +216,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
     if not isinstance(reviews, dict):
         raise ValueError('spot_discipline.assessments must be an object keyed by assessment name. '
                          'Give assets and compare holding and reduction even for HOLD')
-    coverage = holding_scope(view, selected)
+    coverage = holding_scope(view, selected, at=at)
     required = set(coverage['required'])
     reviewed, unresolved = set(), set()
     normalized = {}
@@ -201,7 +246,14 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
             if action != 'UNRESOLVED' and (valuation.get('holding_case') or {}).get('state') != 'IMPAIRED':
                 raise Conflict('assess the impaired position using the actual impairment evidence')
         source = {}
-        if 'basis' in review:
+        if review.get('basis') == 'ACCOUNT_MARK':
+            marks = coverage.get('by_account_mark', {}).get(review.get('source'), {})
+            if action != 'HOLD' or assets != marks.keys() or review.get('quote') != valuation.get('assessment'):
+                raise Conflict('ACCOUNT_MARK only supports an explicit HOLD of the matched instrument. '
+                               'Use by_account_mark with its exact frozen assessment and current scope')
+            source = {'basis': 'ACCOUNT_MARK', 'account_mark': marks,
+                      'source': review['source'], 'quote': review['quote']}
+        elif 'basis' in review:
             limited = coverage.get('observed_size', {})
             if (review['basis'] != 'OBSERVED_SIZE' or action != 'HOLD' or not assets <= limited.keys()
                     or 'source' in review or 'quote' in review):
@@ -210,6 +262,10 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
         elif action != 'UNRESOLVED':
             peers = coverage['by_valuation'].get(review.get('source'), ())
             if not assets.issubset(peers) or review.get('quote') != valuation.get('assessment'):
+                if action == 'HOLD' and assets == coverage.get('by_account_mark', {}).get(review.get('source'), {}).keys():
+                    raise Conflict('compare the current account mark and the frozen base and adverse cases. '
+                                   'Explicitly choose basis=ACCOUNT_MARK only if the missing executable price '
+                                   'does not change HOLD. Otherwise reassess as UNRESOLVED')
                 raise Conflict('bind ' + ', '.join(sorted(assets)) + ' to one source in '
                                'work.spot.assessment_scope.by_valuation and its exact assessment. '
                                'Assess any uncovered instrument separately')

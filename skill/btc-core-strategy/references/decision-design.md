@@ -329,7 +329,7 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 
 历史浮盈亏为当前市值减剩余取得成本；未来情景变化为已核数量乘情景价与当前价之差，另计适用费用、汇率及保护效果。`forward_scenarios` 和 `existing_forward_adverse` 不依赖取得成本；成本未知不应令可靠数量和估值的未来风险变空。缺少数量、估值或相关情景时只限制对应敞口。QQQ、QQQM 分别记成本，采用同一指数冲击作为代理时保留说明；跨资产或期限不同的变化不直接相加。
 
-`spot_discipline.assessments` 按实际正持仓逐项或共同敞口登记，每项含 `assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations`。`HOLD` 与 `REDUCE` 均解释原投资理由、最强反证、可行减持及适用保护的比较，说明减少的风险、放弃的上涨、费用与资金用途。已裁决项以 `source,quote` 绑定冻结估值；无法解决且会改变选择的项给 `UNRESOLVED` 和 `report_impact`，其他项继续判断。重要核算或持仓限制也用 `report_impact` 写在对应动作旁。只提交逐项动作、总体理由和必要的减持明细。程序核完全部范围后汇总，有减持按实际数量列出，否则仅对已决定持有的部分给出持有。两种情形都列出仍待核资产。全部待核或没有可评估项时不推断持有。减持另以 `cases` 绑定实际数量和取舍。不以浮亏触发减持或补仓，也不要求先发生基本面恶化才能比较减持。
+`spot_discipline.assessments` 按实际正持仓逐项或共同敞口登记，每项含 `assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations`。`HOLD` 与 `REDUCE` 均解释原投资理由、最强反证、可行减持及适用保护的比较，说明减少的风险、放弃的上涨、费用与资金用途。有估值依据的裁决以 `source,quote` 绑定冻结估值。缺公开参考价时，核对 `by_account_mark` 中同品种的直接持仓、市值、风险情景及假设。只有明确比较后缺价仍不改持有，才以 `basis=ACCOUNT_MARK` 绑定原资产及估值，限 HOLD。该金额不具备成交含义。无法解决且会改变选择的项给 `UNRESOLVED` 和 `report_impact`，其他项继续判断。重要核算或持仓限制也用 `report_impact` 写在对应动作旁。只提交逐项动作、总体理由和必要的减持明细。程序核完全部范围后汇总，有减持按实际数量列出，否则仅对已决定持有的部分给出持有。两种情形都列出仍待核资产。全部待核或没有可评估项时不推断持有。减持另以 `cases` 绑定实际数量和取舍。不以浮亏触发减持或补仓，也不要求先发生基本面恶化才能比较减持。
 
 复用存量比较时，逐项核对 `reason,countercase,alternative,tradeoff,report_impact` 中的数量、风险金额和减持效果，均以本轮绑定账户及 `holding_scenarios` 的同一估值为依据。只更新 tradeoff 不足以完成复评。提交后回读正式 `spot_discipline.forward_scenarios`，再核这些文字及待发正文；写为“本轮”“当前”的金额必须属于该版计算。引用原实收数值作历史比较时明确原报告和时点。行情小变动未改变选择或重要限制时，可正常静默，保留原报告的原判断时间，不将旧金额重新声明为本轮结果。
 
