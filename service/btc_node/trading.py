@@ -1313,7 +1313,7 @@ def personal_context(db, run, release):
             'cloud_reviews': reviews,
             **({'assistant_review_receipt': receipt} if receipt else {}),
             'scenario_review': trading_portfolio.scenario_review(db, active, market),
-            'protection_due': trading_outcomes.due_protection(db, run['known_at']) if account_ref else None,
+            'protection_due': trading_outcomes.due_protection(db, run) if account_ref else None,
             'review': review, 'review_targets': targets, 'monthly_rechecks': monthly}
 
 

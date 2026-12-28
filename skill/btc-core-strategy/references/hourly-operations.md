@@ -288,7 +288,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 个人阶段用 `trading.personal {performance:{from_at,kind?,limit?}}` 核实收与待评窗口。小时轮承接最近实收的到期保护，日报按原期限回查补仓与定投。较早的保护若因实收时间冲突暂留 DUE_UNASSESSED，起点可核实后沿原回执和原截止补核，不能用较晚建议代替。处理 DUE_UNASSESSED 时按“保护、减持与事后收益”取样并以 `trading.review` 的 outcome=MEASURED 单独记账。汇总时核 opportunity_counts，按需以 grouped=true 展开同一计划、机会或保护期限内的修订。复核样本时保留原截止，费用不明留缺，重复、未到期或仅研究价的记录不能算作有效胜率。复盘不改旧条件、不触发补发，不阻塞有时效的现价判断。
 
-现价判断先行。读取 `trading.personal` 的 protection_due，逐条把 items[].comparison 原样交给 `trading.book_quote` 的 comparison，symbol 用 BTCUSDT-PERP。按原实收时点和截止逐版取样，交 `trading.review` 的 MEASURED，再查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
+现价判断先行。读取 `trading.personal` 的 protection_due，由 `await h.sample(标签,item)` 按原实收和截止逐版取样。当前同一运行已取的原件直接在 items[].sample，复核时使用原件。只有仍待测且没有原件时才将原 comparison 交给 `trading.book_quote` 的 BTCUSDT-PERP。遇 sample_gap 核原操作，不重复取。核对费用、实际限制及改判依据后用 `await h.measured(标签,item,解释)` 绑定原件提交 MEASURED，查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
 
 日报另用同一 performance 指定 kind=SPOT，逐项核实收中存量续持与减持的原期限，按原组合 target 和 condition_id 登记已到期的每单位对照。缺独立估值、只有相关产品、未到期或费用不全的分开说。价格代理和未核实可卖数量不作已实现净回报。
 
@@ -316,7 +316,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 申请静默且有分组时，在 `trading.assess_feedback` 同时传 `history_review={basis,comparisons,combined_effect}`。basis 取本轮原值，comparisons 各项给 `{groups:[组号],if_supported,if_refuted,unchanged_because}`，每个组号恰好一次。可从 groups 按 kind、subject 和实际传导筛选组号，按需要从 checks 回到原题。机制、边界和判断一致才共用一段说明。比较有依据的两端，给出仍不改判的独立约束和适用范围。combined_effect 写明叠加后对持有、可付档位、保护、等待条件及原建议效力的判断。evidence 包含本轮 `market_evidence` 或正式公开市场实体及实际依据。新证据、账户、决定或实收变化时重读重判。静默只登记本轮影响，未完成复评仍按原题、原期限继续。
 
-当 `trading.feedback` 把存量说明的数值刷新或文字修正列为风险变更，核同一目的地的实收正文和本轮已采纳的全部相关持仓比较。若行动、影响决策的风险、重要限制及改判依据均实质沿用，`trading.assess_feedback` 可附 `unchanged_spot_risk {base_report_id,portfolio,reason}`。portfolio 用本轮正式组合的完整引用，reason 写清可回查的对照依据。即使别处证据受限，也须单独核这项变化并在确认等义时提交该对照和依据。该复核只作用于该实收与该组合之间的存量风险说明。实际动作变化、实收纠错、日报和其他有效反馈照常处理。有实质风险变化时采用当前比较中的风险原句。
+当 `trading.feedback` 把存量说明的数值刷新或文字修正列为风险变更，核同一目的地的实收正文和本轮已采纳的全部相关持仓比较。若行动、影响决策的风险、重要限制及改判依据均实质沿用，向 `h.assess(标签,f,参数)` 提交明确的 same_spot_reason 说明对照依据，接口从对应的 f.allocation_updates 中取 allocation.spot 的唯一 RISK 条目，将 change.base_report_id、member 和已核理由交给 `trading.assess_feedback` 的 unchanged_spot_risk。不得用成员显示名、上次版本或带有额外字段的组合摘要代替该精确绑定。即使别处证据受限，也须单独核这项变化并在确认等义时提交该对照和依据。该复核只作用于该实收与该组合之间的存量风险说明。实际动作变化、实收纠错、日报和其他有效反馈照常处理。有实质风险变化时采用当前比较中的风险原句。
 
 `trading.personal` 返回的 `scenario_review` 列出当前市场与已采纳组合原市场的主情景、竞争路径及其绑定。changed_findings 对照有变化的综合判断、各市场定价、机会、交叉验证和失效条件。若原组合只列金额或单个市场，或原对冲只填下次检查时间，分别由对应作者用目前可知证据重评原问题，并注明仍缺的经济依据。即使情景或科技组沿用，也要判断这些证据是否改变整体承担的风险、等待代价或改判条件。实质变化时，用 `trading.portfolio_decision` 采纳当前组合比较，适用成员可继续 reuse。仅措辞变化时，沿用已采纳的比较；静默理由说明本轮市场变化对现有取舍的实际影响。原依据缺失、竞争路径数量改变或曾经的主情景降为备选、备选升为主情景时，通过组合入口重评。用 `trading.assess_feedback {outcome,reason,evidence}` 记录本轮实际结论，证据或交付受限用 EVIDENCE_LIMITED。正式冻结应发报告时，同一事务会保存应发时点、理由、证据、所涉义务及决定。盘中应发评估的 reason 用读者能直接理解的文字，写清相对上次实收哪项证据改变了判断，受影响的组和金额怎样处理。金额相同时交代为何仍维持。预览与冻结沿用这段已采纳的判断。由资金或估值比较发现应发、或直接出稿时，用 report 的 reason 给出同样的取舍。变更引用继续绑定原决定中的确切依据。已明确登记的应发评估沿用原时点和理由；直接冻结则使用成稿的实际理由及本轮已核依据。预览保持只读。下一轮从实收底稿的 feedback_assessment 查看上次为何通知。已核实的显著风险可在受影响的研究未采纳时先作有界反馈。
 

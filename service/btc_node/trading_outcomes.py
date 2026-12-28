@@ -1142,9 +1142,48 @@ def _coverage(items, identities, results, known):
     return list(totals.values())
 
 
-def due_protection(db, at):
+def _collected_samples(db, run, items):
+    """Expose a committed sample only for the exact, still unmeasured window in this run."""
+    if not items:
+        return
+    from .trading import _read_source
+    known = millis(run['known_at'])
+    pending = {encode(item['comparison']): item for item in items}
+    missing = set()
+    for op in db.rows("SELECT request_digest,result_digest FROM operations WHERE status='COMMITTED' "
+                      "AND operation_id LIKE %s AND finished_ms<=%s ORDER BY finished_ms DESC,operation_id",
+                      ('hourly:' + run['ref'] + ':book_quote:%', known)):
+        req = _read_source(db, op['request_digest'], missing) or {}
+        params = req.get('params') or {}
+        if (req.get('method') != 'trading.book_quote' or params.get('run_ref') != run['ref']
+                or params.get('symbol') != 'BTCUSDT-PERP' or 'comparison' not in params):
+            continue
+        query = params['comparison']
+        item = pending.pop(encode(query), None)
+        if not item:
+            continue
+        try:
+            record = dec._bound_record(Entities(db), query['target'])
+            term = require_window(record, query['condition_id'], {**query, 'kind': 'HEDGE'}, known)
+            receipt = db.value(op['result_digest'])
+            observed = receipt['benchmark_comparison']
+            anchor = receipt['anchor']
+            if (term['due_ms'] != millis(item['due_at']) or anchor['eligible_ms'] != millis(item['eligible_at'])
+                    or any(query[k] != anchor.get(k) or query[k] != observed.get(k) for k in ('clock', 'report_id'))):
+                raise Conflict('wrong hedge comparison window')
+            hedge_sample(db, record, observed, anchor, term['due_ms'], query['condition_id'], known, receipt['evidence'])
+            item['sample'] = receipt
+        except (KeyError, TypeError, ValueError, OSError, Conflict) as problem:
+            # The original operation exists. Never suggest running it again.
+            item['sample_gap'] = type(problem).__name__
+        if not pending:
+            break
+
+
+def due_protection(db, run):
     """Surface unmeasured delivered windows, including superseded versions. No sampling or review here."""
     from .trading import destination
+    at = run['known_at']
     start = db.one("SELECT MIN(e.first_identified_ms) AS first_ms FROM revision_index i "
                    "JOIN entities e ON e.entity_key=i.entity_key AND i.version=e.current_version "
                    "WHERE i.required_until_ms>%s AND e.kind='DELIVERY' "
@@ -1164,6 +1203,7 @@ def due_protection(db, at):
     items = [{'comparison': {k: item[k] for k in ('target', 'condition_id', 'report_id', 'clock')},
               'eligible_at': timestamp(item['eligible_ms']), 'due_at': timestamp(item['due_ms'])}
              for item in pending[:12]]
+    _collected_samples(db, run, items)
     return {'as_of': at, 'from_at': since, 'due': due, 'items': items, 'truncated': len(items) < due,
             'unverified_receipts': history['excluded'].get('unverified_receipts', 0)}
 

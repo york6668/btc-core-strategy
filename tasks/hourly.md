@@ -4,16 +4,16 @@
 
 ## 使用统一入口
 
-项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，在本轮只存 pin 和 adapter。只展示 `Object.values(e.guidance).join("\n\n")`，已读任务和 Skill 不重读。
+项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，在本轮只存 pin 和 adapter。只展示 `Object.values(e.guidance).join("\n\n")`，取数前一次读全同版任务、Skill、项目方法、闭环、有效决定和价值因子。按该版本执行，已读不重读。
 
 固定使用以下单元开头。短操作一完成就返回，首行等待上限避免再花一次模型往返取同一结果。
 
 ```javascript
-// @exec: {"yield_time_ms":90000,"max_output_tokens":24000}
+// @exec: {"yield_time_ms":90000,"max_output_tokens":32000}
 const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 ```
 
-用 `h.copy(对象)` 复制当前 JSON 数据。本机单元无 structuredClone、Buffer 或 Node 模块。`await h.guide()` 返回章节名数组，直接选名。`await h.guide(章节名)` 返回正文字符串，`await h.spec()` 查接口目录。`text(await h.spec('personal','portfolio_decision','hedge_advice'))` 给同版服务实际字段、必填项和嵌套说明。返回按短方法名索引的对象，查 `(await h.spec('hedge_advice')).hedge_advice.fields.result.description` 读该字段说明，不对对象作字符串切片。仅查需要的接口。performance 等是 personal 的字段。查询接口时用方法名，取字段用 h.fields 或相应方法的参数。下文方法会自动补齐已说明的绑定字段。取数前单独用一个单元 `text(await h.guide('项目','闭环','决定','因子'))` 读同版方法，保留首行预算。下文给出的章节名直接传给 h.guide，可与相应阶段合并。只查适用段，不逐次查源码、运行目录、历史验证和整份手册。
+用 `h.copy(对象)` 复制当前 JSON 数据。本机单元无 structuredClone、Buffer 或 Node 模块。`await h.guide()` 返回章节名数组，直接选名。`await h.guide(章节名)` 返回正文字符串，`await h.spec()` 查接口目录。`text(await h.spec('personal','portfolio_decision','hedge_advice'))` 给同版服务实际字段、必填项和嵌套说明。返回按短方法名索引的对象，查 `(await h.spec('hedge_advice')).hedge_advice.fields.result.description` 读该字段说明，不对对象作字符串切片。仅查需要的接口。performance 等是 personal 的字段。查询接口时用方法名，取字段用 h.fields 或相应方法的参数。下文方法会自动补齐已说明的绑定字段。上述六份方法在入口已读，补充章节与对应阶段一起读。下文章节名直接传给 h.guide。只查适用段，不逐次查源码、运行目录、历史验证和整份手册。
 
 ## 同轮取证和等待
 
@@ -24,7 +24,18 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 公开未冻结跨整点，用同轮 `const {view:v}=await h.observe()`，核 refreshed_from、market_cutoff 和新反证。补证或键过期重取对应阶段的 work。冻结后不换市场，核个人决定和报价时效。以上情形不能直接结束本轮。旧轮仅核原操作与未结反馈。
 
-普通轮按真实依赖合并为以下单元，核中位不超过 14 次。入口、项目方法、公开主视图和 prices、到期核验及补证、市场冻结和核实个人读取条件、个人 work 和比较、持仓保护、更新个人 key 及组合、反馈、评估、结束。无须新证据或报告时跳过对应取数与成稿。已掌握的字段按固定入口填写。涉及实际取舍才增加核对，单次内层调用按依赖顺序 await，不将一次取数拆成多次模型往返。工具让出后沿原 cell 充分等待。未到期且下轮仍能核验的事项不阻塞当前判断。若缺某次观察确实会改变本轮决定，并能在风险与送达期限前取得，按目标时刻减当前时间，一次等待相应毫秒。不得按秒或分钟轮询、倒填或错过原窗口。
+普通轮按下列依赖组织调用，核模型往返中位不超过 14 次。每行可在一次 functions.exec 内按顺序 await。仅执行适用项，实际有变更时补足取证和研判。
+
+1. 主入口顺序核 status 和 enter，读全同版方法。原生身份、回执和终态以入口为准。
+2. `const v=await h.open();text(h.concise(v));text(h.concise(v,'prices'))`。同时核本轮缺口所需章节。若读取时已跨整点，一次刷新未冻结输入。
+3. 只为影响判断的缺口合并取证，同单元按序读所需原件和本轮新报价、核闭合窗口、更新工作视图。只取一次适用接口定义。补证后用新键。
+4. 形成独立市场决定，提交及核 h.adopted。确认本轮市场绑定后再读个人 work。保护和个人判断按实际依赖排序。
+5. 一次读本人情况、当前需要的比较和有关补充章节。以 `const p=await h.get('personal')` 的真实字段比较整组，用同份 q 接续 h.monthly。无需为猜测字段名反复读全包。核原仓、资金、未决、周期引文和上次实际展示。
+6. 分别提交个人组合及保护，检查采纳。下一项受前项影响才重新分析。取数与采用尽量在同单元按序进行。跨单元用当前 work 和有效键核对依赖，不缓存业务正文。
+7. 组合与保护采纳后一次 `const {p,f,summary}=await h.checks();text(summary)`。核到期待办、实收和变动。仅在需要时先取保护样本，逐项判断，再交复评及读回。不要在原观察时刻前反复查询。
+8. 用 h.assess 交明确选择，核正式返回。仅在需要交付或核收时进入成稿和投递。静默且无未结任务时同单元核回执并 h.finish。按结束回执汇报本轮结果，不再为已确认的结果查询本地库、进程或状态。
+
+同单元按真实依赖顺序 await。未拿到关键材料或出现异常时保留独立核对，不为控制次数跳过判断、风险或送达。工具让出后沿原 cell 充分等待。未到期且下轮仍能核验的事项不阻塞当前判断。若缺某次观察确实会改变本轮决定，并能在风险与送达期限前取得，按目标时刻减当前时间，一次等待相应毫秒。不得按秒或分钟轮询、倒填或错过原窗口。
 
 展示使用 business_version。引用只用服务返回的原 kind、object_id、version、digest。选取 market_binding 时保留源字段，不能推算编号或加展示字段。
 
@@ -76,11 +87,13 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 
 ## 报告、投递和下一轮
 
-先用 `const f=await h.get("feedback");text(h.concise(f))` 核应发义务、原尝试、实际展示全文和日报。完整底稿在 f.report_base。`assess_feedback` 的 evidence 只用本轮真实公开依据，核实后可用 p.work.evidence。账户、组合和私人决定由服务单独绑定。只按真实证据给 REPORT_REQUIRED、EVIDENCE_LIMITED 或 SILENT。动作、金额、时机、重大风险或限制改变要报告。紧急风险和错误建议优先。仅刷新价格或微小收益且不影响选择时可静默。保护复价逐一核对续跌、反弹和复测。各自差额变号或触及决策边界先重判。互斥情景的差额不相加。重要风险或限制改变须明确登记通知。逐项核 portfolio_risk_update、allocation_updates 和已有义务。
+完成个人决定后用 `const {p,f,summary}=await h.checks();text(summary)`，依次返回个人 work、反馈和当前要核的摘要。独立核反馈或个人信息受限时只用 `const f=await h.get("feedback");text(h.concise(f))`。核应发义务、原尝试、实际展示全文和日报。完整底稿在 f.report_base。用 `await h.assess(标签,f,{outcome,reason,evidence})`，按需要另给 history_review 或 evidence_limit。f.allocation_updates 中若只有存量风险说明换了措辞或数字，核对实收及当前全部受影响持仓后才可在参数内加 `same_spot_reason`，写明经济含义未变的依据。原实收和组合引用从本次 allocation.spot 的 RISK 条目取，行动改变、重要限制改变和其他通知仍要报告。evidence 只用本轮真实公开依据，核实后可用 p.work.evidence。账户、组合和私人决定由服务单独绑定。只按真实证据给 REPORT_REQUIRED、EVIDENCE_LIMITED 或 SILENT。动作、金额、时机、重大风险或限制改变要报告。紧急风险和错误建议优先。仅刷新价格或微小收益且不影响选择时可静默。保护复价逐一核对续跌、反弹和复测。各自差额变号或触及决策边界先重判。互斥情景的差额不相加。重要风险或限制改变须明确登记通知。逐项核 portfolio_risk_update、allocation_updates 和已有义务。
 
 成稿用 `const w=await h.get("feedback",{writing_inputs:true});text(h.concise(w))` 核正式成员原句、组别、金额、未决和期限。`h.concise(w,"base")` 给原实收各段和公开依据，`h.concise(w,"positions")` 给持仓与保护。按需取 w.writing_inputs 内的原试算及账本，金额只取已采用决定。按 `await h.guide("成稿与实收")` 核投递。首屏给已采纳首选、金额、理由、最强备选、风险和改判条件。六项实质内容沿用准确实收原句，合并公共限制。`h.get('preview_report',参数)` 预览，同一输入 `h.put('report',标签,参数)` 冻结。不可为精简文本重提组合或清空试算。仅 begin_delivery 首次明确 ready_to_send 才向原目的地发送一次。record_delivery 核目标实际全文、正式决定及原回执。核收从 f.reconcile 按原 report_id 和 attempt_id 找原尝试。CONFIRM 的 review 提供冻结 source_hash，省略 display_hash 由客户端用实际展示全文计算。未知只查原尝试。
 
 ### 历史复评和本轮反馈
+
+对 `p.protection_due.items` 中核验窗口仍有效的到期项，用 `const item=await h.sample(标签,原项);text(item.sample)`。有同轮原样本直接读，无样本才取。后续用 h.checks 查同一项的 sample，按原目标、条件、实收、起止核对。作者评估后用 `await h.measured(标签,item,解释)` 提交，再核原窗口。sample_gap 表示已取样但凭据待核，不能另取同一份。
 
 事前确定同预算、同期限、最强备选、成本口径、应观察事实及关闭时间。只核有效窗口内仍能影响决定的事项。`history_scope` 有有效分组时才提交对应比较，关窗且缺证直接退出。缺真实费率或滑点不能宣称完整收益，不以用户是否成交评价建议。按[有效复评](../skill/btc-core-strategy/references/hourly-operations.md#有效复评)归因并修正实际受影响的方法和建议。静默只引用本轮已核的 silent_hedge。
 

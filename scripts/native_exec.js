@@ -734,6 +734,53 @@
       const view = await get('public',{view:'work'});
       return {observations, view};
     }
+    // Combine only the two reads needed after a decision. All material
+    // stays in this cell. Neither a count nor a previous report decides
+    // whether the new risk calls for action or a message.
+    async function checks() {
+      const p = await get('personal');
+      const f = await get('feedback');
+      const summary = {feedback:concise(f), ...pick(p,['review_targets','monthly_rechecks','protection_due']),
+        market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
+        hedge:pick(p.work.hedge || {},['review','expected_version']),
+        portfolio_version:p.work.expected_version};
+      return {p,f,summary};
+    }
+    async function sample(label, item) {
+      if (!item?.comparison?.target || !item.comparison.condition_id || !item.due_at || !item.eligible_at)
+        throw Error('select the original item from protection_due.items');
+      if (item.sample_gap) throw Error('reconcile the original protection sample before proceeding');
+      if (item.sample) return item;
+      const sample = await put('book_quote',label,{symbol:'BTCUSDT-PERP',comparison:item.comparison});
+      return {...item,sample};
+    }
+    async function measured(label, item, explanation) {
+      const {comparison:c,sample:s} = item || {};
+      const b = s?.benchmark_comparison;
+      if (!c?.target || !c.condition_id || item.sample_gap || !b || b.kind !== 'HEDGE' ||
+          !b.sample_digest || !s.evidence?.length || !s.anchor || !explanation?.trim() ||
+          b.clock !== c.clock || b.report_id !== c.report_id ||
+          s.anchor.clock !== c.clock || s.anchor.report_id !== c.report_id ||
+          s.anchor.eligible_ms !== Date.parse(item.eligible_at) ||
+          !Number.isFinite(Date.parse(item.due_at)) || Date.parse(b.end_at) !== Date.parse(item.due_at))
+        throw Error('verify this exact delivered window, the original sample and its interpretation');
+      return put('review',label,{target:c.target,condition_id:c.condition_id,outcome:'MEASURED',
+        evidence:s.evidence,benchmark_comparison:b,explanation});
+    }
+    async function assess(label, f, input) {
+      const {same_spot_reason,...body} = input;
+      if (same_spot_reason !== undefined) {
+        const spot = (f?.allocation_updates || []).filter(x=>x.change?.path === 'allocation.spot');
+        const {change,member} = spot[0] || {};
+        if (spot.length !== 1 || change.impact !== 'RISK' || !change.base_report_id ||
+            change.base_report_id !== f.base_report_id || f.report_base?.report_id !== f.base_report_id ||
+            !member?.digest || !member.kind || !member.object_id || !member.version ||
+            !same_spot_reason?.trim() || 'unchanged_spot_risk' in body)
+          throw Error('compare the last actual spot display with this exact portfolio and risk update');
+        body.unchanged_spot_risk = {base_report_id:change.base_report_id,portfolio:member,reason:same_spot_reason};
+      }
+      return put('assess_feedback',label,body);
+    }
     function market(label, key, body) {
       if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
       return put('market',label,{evidence:[],...body,work:key});
@@ -916,6 +963,7 @@
     }
     return {
       open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, copy,
+      checks, sample, measured, assess,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,

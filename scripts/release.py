@@ -290,10 +290,10 @@ def native_entry(config):
         return None
     return {'run_id': scope['root_thread_id'], 'automation_id': scope['automation_id'],
             'next': 'enter --run-id ' + scope['root_thread_id'] + ' --briefing',
-            'read': '每个单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":24000}。'
-                    '内层命令 max_output_tokens 60000。解析一次 JSON，存 pin 和 adapter。'
-                    '只展示 Object.values(e.guidance).join("\\n\\n")，即原 task、skill 全文。'
-                    '按任务用 h.guide 读取项目与同版方法，h.spec 取接口，正文不入 store。'}
+            'read': '首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
+                    '内层 yield_time_ms 30000、max_output_tokens 60000。会话未完成只取原输出，解析一次 JSON，存 pin 和 adapter。'
+                    '只展示 Object.values(e.guidance).join("\\n\\n")，即同版六份方法原文。'
+                    '按需用 h.guide 补读章节，h.spec 取接口，正文不入 store。'}
 
 
 def briefing(result):
@@ -302,9 +302,11 @@ def briefing(result):
         return result
     release = Path(result['release'])
     refs = release / 'skill/btc-core-strategy/references'
-    # Keep startup small even under the default outer tool budget. The
-    # mandatory project guide is read from this pin before any data.
-    paths = [release / 'tasks/hourly.md', refs.parent / 'SKILL.md']
+    # A single handoff of the pinned texts required before collecting data.
+    # Optional chapters and field definitions stay on demand.
+    project = release / 'project-methods'
+    paths = [release / 'tasks/hourly.md', refs.parent / 'SKILL.md', project / 'AGENTS.md',
+             refs / 'closed-loop.md', refs / 'effective-decisions.md', project / '价值因子.md']
     return {'run_id': result['run_id'], 'entry_action': result['entry_action'],
             'task': str(paths[0]), 'skill': str(paths[1]), 'methods': str(release / 'project-methods'),
             'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
