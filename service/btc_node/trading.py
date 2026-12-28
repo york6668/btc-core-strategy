@@ -1321,6 +1321,8 @@ def personal_context(db, run, release):
     return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
             'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
+            'equity_references': trading_proportional.equity_references(
+                db, scope.get('basket-topup'), inputs, run['known_at'], run['ref']),
             'cycle_evidence': decisions.cycle_evidence(db, inputs, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))

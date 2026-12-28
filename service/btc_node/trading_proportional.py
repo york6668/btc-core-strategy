@@ -3,7 +3,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_FLOOR, ROUND_CEILING
 from zoneinfo import ZoneInfo
 
 from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
-from .codec import Conflict, encode, fingerprint, millis, utc
+from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .trading_policy import require_current_topup
 from .binance_ledger import current_spot_fee, received_fee_known
 from .trading_accounts import COMMON_EXPOSURES, STABLECOINS, STABLE_POOL, marginal_cash_yield
@@ -1044,6 +1044,8 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
         levels = compare_offer(terms, case)
         if levels:
             case['value_comparison'] = levels
+    if recovery:
+        result['value_support'] = value_support(cases)
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
 
 
@@ -1332,6 +1334,100 @@ def product_checks(db, raw, at, *, executable):
     return result
 
 
+def value_support(cases):
+    """Keep price compensation independent of funding, execution permission and risk appetite."""
+    net = []
+    positive = []
+    ceilings = []
+    for case in cases:
+        execution = case.get('execution_gaps') or {}
+        if (case.get('price_basis') != 'OFFER' or not case.get('depth_covers_size')
+                or not case.get('charges') or set(execution) - {'funding'}):
+            continue
+        if (case.get('supported_edge_pct') is not None and case.get('net_after_exit')
+                and not case.get('risk_value_gaps') and not case.get('valuation_gaps')):
+            net.append(case['pct'])
+            if Decimal(case['supported_edge_pct']) > 0:
+                positive.append(case['pct'])
+        attribution = case.get('attribution') or {}
+        bounds = attribution.get('paired_net_exits') or attribution.get('bounded_base_change')
+        if bounds and bounds.get('high') is not None and Decimal(bounds['high']) <= 0:
+            ceilings.append(case['pct'])
+    excludes = bool(cases) and len(ceilings) == len(cases)
+    allowed = ['UNKNOWN']
+    if excludes or (net and len(net) == len(cases)):
+        allowed.append('INSUFFICIENT')
+    if positive and not excludes:
+        allowed.append('ATTRACTIVE')
+    return {'allowed': allowed, 'net_pcts': net, 'positive_pcts': positive, 'upper_excludes': excludes}
+
+
+def equity_reference(db, basket, terms, at, run_ref):
+    """A weighted gross USD sensitivity, never an executable size, amount or FX assumption."""
+    # Only actual independent equity asks can enter this comparison. A mark,
+    # basket currency, stablecoin or token with a similar name cannot proxy one.
+    legs = {}
+    days = None
+    total = {'base': Decimal(0), 'adverse': Decimal(0)}
+    risk_gaps = []
+    for asset, weight in basket['weights'].items():
+        values = [v for v in terms.values() if v.get('assets') == [asset]]
+        if len(values) != 1:
+            return None
+        valuation = values[0]
+        est = valuation.get('holding_estimate') or {}
+        if (est.get('asset') != asset or est.get('currency') != 'USD' or not est.get('horizon_days')
+                or any(est.get(k) is None for k in total)):
+            return None
+        if days is not None and days != est['horizon_days']:
+            return None
+        days = est['horizon_days']
+        ref = valuation.get('reference') or {}
+        src = ref.get('source') or {}
+        if src.get('type') != 'BLOB' or 'sample' in src or src not in valuation.get('evidence', ()):
+            return None
+        digest = src['digest'].removeprefix('sha256:')
+        meta = db.metadata('trading.public.' + digest) or {}
+        receipt = meta.get('direct_book_receipt') or {}
+        if (not receipt.get('regular_session') or meta.get('execution_basis') or meta.get('run') != identity(run_ref)
+                or not meta.get('valid_until') or millis(meta['valid_until']) <= millis(at)):
+            return None
+        try:
+            record = db.value(digest)
+            if not isinstance(record, dict) or not record.get('content'):
+                return None
+            raw = {'source': src, 'asset': asset, 'price': ref.get('quote'), 'currency': 'USD',
+                   'quote': record['content']}
+            offer = trading_entry.ask(db, raw, valuation, asset, at, 0)
+        except (OSError, ValueError, Conflict):
+            return None
+        if not offer.get('session_verified') or Decimal(offer['price']) <= 0:
+            return None
+        for scenario in total:
+            total[scenario] += Decimal(str(weight)) * (Decimal(str(est[scenario])) / Decimal(offer['price']) - 1)
+        state = (valuation.get('holding_case') or {}).get('state')
+        if state != 'INTACT' and (state != 'OPEN_RISK' or est.get('risk_value') is None):
+            risk_gaps.append(asset)
+        legs[asset] = {'source': src, 'ask': offer['price'], 'observed_ms': offer['observed_ms'],
+                       'valid_until': meta['valid_until']}
+    if not legs:
+        return None
+    return {'currency': 'USD', 'horizon_days': days, 'legs': legs, 'risk_value_gaps': sorted(risk_gaps),
+            'gross_pct': {k: amount_text(v) for k, v in total.items()}}
+
+
+def equity_references(db, policy, selected, at, run_ref):
+    if not policy:
+        return {}
+    result = {}
+    for key, basket in policy['baskets'].items():
+        terms = topup.basket_valuations(selected, basket, policy.get('planning_funds'))
+        screen = equity_reference(db, basket, terms, at, run_ref)
+        if screen:
+            result[key] = screen
+    return result
+
+
 def decision_factors(row, result, cash, cases, access):
     """Preserve every independent restriction, including those left after funding is resolved."""
     raw = row.get('economics') or {}
@@ -1341,6 +1437,12 @@ def decision_factors(row, result, cash, cases, access):
     if not isinstance(raw, dict) or any(raw.get(k) not in states for k, states in codes.items()):
         raise ValueError('assess economics.thesis, value and personal direction independently of execution')
     factors = {k: raw[k] for k in codes}
+    support = value_support(cases)
+    if factors['value'] not in support['allowed']:
+        raise Conflict('economics.value requires a supported net comparison for the whole basket. '
+                       'Gross scenarios, an unverified cost or missing risk values do not prove insufficient value. '
+                       'Review value_support.allowed: ' + ', '.join(support['allowed']))
+    factors['value_support'] = support
     factors['tradeoff'] = decisions._text(raw.get('tradeoff'), 'best alternative and error cost at the same horizon')
     review = result.get('recovery', {})
     if review.get('assessment') == 'IMPAIRED' and factors['thesis'] != 'IMPAIRED':
@@ -1594,6 +1696,12 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             result.update(planned_pct=amount_text(pct), planned_amount=amount_text(amount))
         if recovery:
             result['economics'] = decision_factors(row, result, cash, cases, access)
+            if not cases:
+                indicative = equity_reference(db, basket, terms, at, run_ref)
+                if indicative:
+                    # Bind the comparison to the decision without carrying an executable book forward.
+                    result['equity_reference'] = {'as_of': at, **{key: val for key, val in indicative.items()
+                                                                 if key != 'legs'}}
         groups[group] = result
     if total_pct > 100 or (base is not None and total > base):
         raise Conflict('the simultaneous recommendations exceed the shared available cash')
@@ -1724,6 +1832,28 @@ def _constraint_label(value):
     return {'IMPAIRED': '持有逻辑受损', 'NO_FREE_CASH': '无可用资金', 'RANGE_CROSSES_COST': '价值区间跨越净成本',
             'LEFT_ENTRY': '按价值买入', 'CONFIRMED_ENTRY': '确认后买入',
             **_TRANSITIONS['stance'][1]}[value]
+
+
+def value_corrections(before, prior, current, passage):
+    """Correct only a verdict actually displayed from a prior unsupported comparison."""
+    term, words = _TRANSITIONS['value']
+    corrections = []
+    for group, shown in before.items():
+        prior_row = prior.get('groups', {}).get(group) or {}
+        old = (prior_row.get('economics') or {}).get('value')
+        now = (current.get('groups', {}).get(group) or {}).get('economics') or {}
+        label = shown.get('label')
+        if (not label or not now.get('value_support') or now.get('value') not in words
+                or old not in ('ATTRACTIVE', 'INSUFFICIENT') or shown.get('value') != old
+                or old in value_support(prior_row.get('cases') or [])['allowed']):
+            continue
+        prefixes = [term + '为', *(term + '由“' + w + '”改为' for w in words.values())]
+        if not any(label + '的' in line and any(p + '“' + words[old] + '”' in line for p in prefixes)
+                   for line in passage.split('。')):
+            continue
+        corrections.append(label + '此前把新增价值判为“' + words[old] +
+                           '”，当时的整组含费比较和价值边界不足以支持该判断。本次为“' + words[now['value']] + '”。')
+    return corrections
 
 
 def group_update(before, plan):

@@ -214,6 +214,10 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 用 `h.compare` 逐组收录当前市场的报价。`trading.personal_ready` 指定 baskets 时返回原轮原市场仍在有效期的完整现货组，沿用最先到期的那条时限。复价显式传第四个参数 true 并用新操作标签。定投用 `h.monthly(p.work,q,各组试算额)` 在同产品、同币种下使用这些回执。部分报价仅在已取得的腿生效。无报价时月度预览仍返回政策金额路径和执行缺口，实际采用须另核原件。
 
+补仓的新增价值核 `value_support`。净比较仅计原配比、同档完整深度和可核双边成本下可用的整组估值。`net_pcts` 给已核比例，`positive_pcts` 给风险调整后有正净余量的比例，`upper_excludes` 核各档有依据的上限。`allowed` 限定可成立的结论，未指定取舍。若只有 `UNKNOWN`，写出待核内容和足以改变判断的证据。不得因支付、渠道或风险未核而断言新增价值不足。已核的硬限制可以独立决定暂停。
+
+`work.equity_references[组]` 只在组内原证券均有当轮有效常规盘美元卖一、同期限和独立估值时提供。`gross_pct.base` 与 `gross_pct.adverse` 以原权重计算，不含费用、换汇、手数、滑点、退出及后续持仓风险调整。`risk_value_gaps` 为所缺风险估值。未做含费试算的档位不写金额比较。新报价到期后按实际条件另核。
+
 预览和正式判断使用同一份 books、fees、sizes 等原输入。不要把 previous_groups 的 recovery 计算结果当作新输入。预览 cases 为空时先看报价 gaps 和 trade_band.gap，补当轮报价或用有依据的 sizes（pct、cost_pct、cost_basis）试算参考档。连参考档也无法核算时，写明 recovery.path_gap 中的具体报价、数量、费率或资金缺口及影响，now 只陈述已核结果。没有实际档位不引用上次金额、打平值或档间差额。估值缺口、渠道风险和本轮没有金额试算分别说明。
 
 缺值时读 attribution.missing_exit_break_even，分别核风险持续和压力下原配比整组打平所需的退出净额。单项可按净得数量换算，缺多项只列合计。两项组合有 relative_exit 时，在同情景下将 required_ratio 与公开研究的同期限比价对照，另查有依据的等待收益。按 direction_checks 原顺序核对 sensitivity_at_or_above 与有等待收益依据时的 sensitivity_at_or_above_vs_wait。highest_high 指有无任一排列达到门槛，high_without_peak_overlap 再剔除最高窗口和全部重叠期，缺字段是缺对照。若结论依赖同一波行情，指出支撑重现的独立理由或保留缺口。核对哪些历史条件仍适用。打平值和样本极值不回填估值。区间跨过成本且缺乏独立中枢时按 UNRESOLVED 说明待核因素，若另有决定性排除依据，给 exclusion_basis 与 recovery.gap_effect。用 recovery.comparison.net_advantage_by_case 看首选相对备选的扣费金额差。追加复算上批净得数量的当前成本，核总压力和下一批余力。估值或期限改变时给新 increment_basis 和 revaluation，不能把期限变动写成价格优势。
@@ -331,6 +335,8 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 资金充足只在它解释本轮选择时提及一次。资金不足要点明受影响的政策日、组别、原额、改后金额及差额。1:1 折算、钱包时点、原币费用与各档现金路径随同轮账本可查。此前实收因口径错误给出错误判断时，说明其实际影响。
 
 写 `assess_feedback.reason` 和盘中首段时，比较前稿对应条目的判断和本次新证据。公开及个人底稿的 `judgement_times` 是各条判断的采纳时间，行情时段要回到当时的成交或收盘记录。个人底稿的 `assessed_at` 是整稿评估时间，`completed_at` 是平台标注的完成时间，`receipt_checked_at` 是核回执时间。若曾回读不全，按 `last_unconfirmed_at` 和 `full_readback_at` 区分待核与全文确认。前稿判断到核收之间发生的行情变化，按实际发生顺序说明。没有收件时的独立行情证据时，写前稿依据和变化发生时间，不把前稿观察归到收件时，也不推定用户何时看到。
+
+`allocation_correction_due` 指向上次确实展示且依据不足的结论。核新组别、原实收正文和采用的决定。确认错误后以 CORRECTION 为用途，event_ref 为对应实收 report_id。reason 写明原判断、缺的依据、当前结论及对行动的影响。合并同轮常规变化，核实所有 obligation_ids，按原目的地回读。没有实收或只是新情况发生，不据此追发更正。
 
 在正式组合已经能解释分批和留存、最近实收还没交代这项比较时，trading.feedback 会给 monthly_comparison_due 并指出原报告。按原事件发 CORRECTION，向原目的地交付该组定额、决定性理由和换位条件。trading.assess_feedback 返回 REPORT_REQUIRED 后完成原报告职责；已实收过等义判断且行动安排相同时，按新变化决定是否需要再送。
 

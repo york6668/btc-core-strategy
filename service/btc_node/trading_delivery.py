@@ -447,8 +447,10 @@ def _edition_correction(db, base, portfolio, market):
                     and review.get('account_known_unrealized_usd') is not None):
                 return {'report_id': base['report_id'], 'subjects': [subject], 'policy_scope': True,
                         'reason': '上份实收补仓决定使用了资产页显示的盈亏。本次已按实际成交、费用和可核实的存量成本重新评估金额。'}
+            from .trading_proportional import value_corrections
             recovered = recovered_account_quotes(db, old, now)
-            corrections = []
+            corrections = value_corrections(terms.get('groups') or {}, old['result'].get('topup') or {},
+                                            now['result'].get('topup') or {}, passage)
             old_cost = old_funds.get('cost_account') or {}
             new_cost = (now.get('account_basis') or {}).get('planning_funds', {}).get('cost_account') or {}
             reward = new_cost.get('booked_cash_results', {}).get(REALTIME_REWARD) or {}

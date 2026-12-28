@@ -679,7 +679,7 @@
       const inputs = Object.entries(w.market_inputs || {});
       return {...common,policy_status:view.policy_status,
         ...pick(w,['market','market_valid_until','market_keys','previous_available','evidence','expected_version','members','policies','review',
-                   'spot_comparisons','scenario_review','previous_choice','cloud_reviews']),
+                   'spot_comparisons','equity_references','scenario_review','previous_choice','cloud_reviews']),
         market_inputs:Object.fromEntries(inputs.filter(([k]) => !k.startsWith('valuation/') &&
           !['primary','alternatives','crosscheck'].includes(k) && !k.startsWith('thesis/'))),
         valuation_keys:inputs.filter(([k]) => k.startsWith('valuation/')).map(([k]) => k),
@@ -987,7 +987,8 @@
               k => Object.hasOwn(c,k)).map(k => [k,c[k]])));
           result.groups[basket] = {request:q,reused_until:rows[basket].valid_until ?? null,
             sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
-            trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,cases};
+            trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,
+            value_support:v.value_support,cases};
         } catch (err) {
           if (err.state !== 'REJECTED') throw err;
           gaps[basket] = err.message;
