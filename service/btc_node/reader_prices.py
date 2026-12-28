@@ -45,8 +45,13 @@ def _project_receipts(db, rows, read_raw, limit):
             raise Conflict('archived reader attachment checksum mismatch')
         digest = db.put_blob(raw)
         try:
+            from market_reader import report_asset
             bundle = contract.decode_bundle(raw)
-            observation = contract.auxiliary_observation(bundle, row['parent_text'])
+            asset = report_asset(row['parent_text'])
+            observation = (contract.auxiliary_observation(bundle, row['parent_text'])
+                           if asset and bundle.get('asset_id') == asset else None)
+            if observation and observation.get('asset_id', asset) != asset:
+                observation = None
         except (ValueError, TypeError, KeyError, UnicodeError):
             observation = None
         outcome = 'READER_PRICES_V1'
@@ -55,7 +60,6 @@ def _project_receipts(db, rows, read_raw, limit):
             gaps.append({'message_id': row['message_id'], 'reason': 'invalid auxiliary attachment',
                          'original_digest': digest})
         else:
-            asset = observation.get('asset_id') or bundle.get('asset_id', 'BTC')
             available = row['raw_available_at'] if 'raw_available_at' in row.keys() else None
             # Old failed downloads have no successful-read clock. Their first
             # validated projection is a conservative bound, not a past fact.

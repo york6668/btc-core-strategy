@@ -174,21 +174,15 @@ def main():
     for name in ('init', 'serve', 'request', 'mcp', 'maintenance', 'maintenance-loop', 'scheduler-loop',
                  'capacity-audit', 'reader-poll'):
         sub.add_parser(name)
+    p = sub.add_parser('expiry-preview')
+    p.add_argument('--manifest', required=True)
+    p = sub.add_parser('expiry-apply')
+    p.add_argument('--manifest', required=True)
+    p.add_argument('--approved-sha256', required=True)
+    p.add_argument('--recovery', required=True)
     p = sub.add_parser('reader-cutover')
     p.add_argument('--checkpoint-ms', type=int, required=True)
-    for name in ('import', 'compare', 'restore'):
-        p = sub.add_parser(name)
-        p.add_argument('--namespace', required=True)
-        p.add_argument('--root', required=True)
-    p = sub.add_parser('append-dependencies')
-    p.add_argument('--root', required=True)
-    p.add_argument('--manifest', required=True)
-    p.add_argument('--check-only', action='store_true')
-    p = sub.add_parser('materialize-dependencies')
-    p.add_argument('--manifest', required=True)
-    p.add_argument('--check-only', action='store_true')
-    p = sub.add_parser('writer'); p.add_argument('owner', choices=('HOST', 'DOCKER'))
-    p = sub.add_parser('project'); p.add_argument('--release', required=True)
+    sub.add_parser('select-docker-writer')
     for name in ('backup','restore-database'):
         p = sub.add_parser(name); p.add_argument('--directory',required=True)
     args = parser.parse_args()
@@ -215,9 +209,23 @@ def main():
             database.close()
         print(json.dumps(result, ensure_ascii=False))
         return 0
-    if args.command in {'import', 'compare', 'restore', 'append-dependencies', 'materialize-dependencies', 'writer', 'project', 'backup', 'restore-database'}:
+    if args.command in {'select-docker-writer', 'backup', 'restore-database'}:
         from .admin import run
         print(json.dumps(run(settings, args.command, args), ensure_ascii=False))
+        return 0
+    if args.command in ('expiry-preview', 'expiry-apply'):
+        from . import backup, collection
+        database = Database(settings)
+        try:
+            if args.command == 'expiry-preview':
+                with backup.snapshot(database) as scope:
+                    result = collection.preview(scope, args.manifest)
+            else:
+                result = collection.apply(database, args.manifest, approved_digest=args.approved_sha256,
+                                          recovery=args.recovery)
+            print(json.dumps(result, ensure_ascii=False))
+        finally:
+            database.close()
         return 0
     if args.command == 'request':
         request = json.load(sys.stdin)
@@ -236,11 +244,6 @@ def main():
     finally:
         database.close()
     if args.command == 'serve':
-        if settings.get('compatibility_root'):
-            compatibility = Path(settings['project']) / '.strategy'
-            if not compatibility.exists() and not compatibility.is_symlink():
-                compatibility.parent.mkdir(parents=True, exist_ok=True)
-                compatibility.symlink_to(settings['compatibility_root'], target_is_directory=True)
         serve(settings)
     elif args.command == 'scheduler-loop':
         scheduler_loop(settings)
@@ -252,12 +255,14 @@ def main():
         finally:
             db.close()
     elif args.command.startswith('maintenance'):
-        from .lifecycle import daily, loop_daily
+        from .lifecycle import loop_daily, retryable
+        delay = 60
         while True:
             db = None
             try:
                 db = Database(settings)
-                result = loop_daily(db) if args.command == 'maintenance-loop' else daily(db)
+                result = loop_daily(db)
+                delay = 120 if result['state'] in ('WAITING_FOR_WRITER', 'FAULT_REVIEW') else 3600
                 print(json.dumps(result, ensure_ascii=False), flush=True)
             except Exception as error:
                 if args.command != 'maintenance-loop':
@@ -266,22 +271,19 @@ def main():
                     try: db.close()
                     except Exception: pass
                     db = None
-                if not (isinstance(error, Conflict) and str(error) in {
-                        'known maintenance defect blocks daily work',
-                        'interrupted maintenance attempt requires fault review'}):
-                    try: record_maintenance_failure(settings, error)
-                    except Exception: pass
+                if not retryable(error):
+                    try:
+                        record_maintenance_failure(settings, error)
+                    except Exception as recording_error:
+                        traceback.print_exception(recording_error)
                 traceback.print_exception(error)
-                # Stay idle until a reviewed repair and explicit process
-                # restart. Docker may revive this service after host reboot;
-                # the persistent attempt/fault gate prevents backup replay.
-                while True: time.sleep(3600)
+                delay = min(900, max(60, delay * 2))
             finally:
                 if db is not None:
                     db.close()
             if args.command != 'maintenance-loop':
                 break
-            time.sleep(3600)
+            time.sleep(delay)
     return 0
 
 

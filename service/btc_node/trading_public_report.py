@@ -198,7 +198,8 @@ def _public_reviews(db, run, snapshot):
         reviews.append({'origin': target, 'condition_id': condition['id'], 'criterion': condition['criterion'],
                         'review_ref': ref, 'known_ms': record['known_ms'],
                         'outcome': review['outcome'], 'impact': review.get('impact'), 'explanation': review['explanation'],
-                        'review_at': condition['review_at'], 'observation_end': condition.get('observation_end'),
+                        'review_at': condition['review_at'], 'observation_end': condition['observation_end'],
+                        'close_at': condition['close_at'],
                         'next_review_at': review.get('next_review_at'), 'evidence': evidence_refs(evidence)})
     return reviews
 

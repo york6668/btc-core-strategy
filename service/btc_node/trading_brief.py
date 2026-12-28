@@ -1,0 +1,221 @@
+"""Bounded reads of the frozen evidence. Differences identify work, never choose an investment."""
+from __future__ import annotations
+
+from .codec import Conflict, encode, fingerprint, millis
+from .retention import HOUR
+from . import trading_decisions as decisions
+
+# Observation dates, coverage, settlement dates, issuer revisions, order and
+# wallet status all matter. Only transport-specific metadata can be ignored
+# when comparing otherwise identical measurements, never for cache identity.
+TRANSPORT = {'retrieved_at', 'received_at', 'raw_available_at', 'captured_at', 'receipt_digest',
+             'checked_at', 'retrieval_id', 'source_version', 'run_id', 'request_id', 'last_checked_ms'}
+
+
+def _hash(value):
+    return fingerprint(encode(value))
+
+
+def _economic(value):
+    if isinstance(value, list):
+        return [_economic(r) for r in value]
+    if not isinstance(value, dict):
+        return value
+    if set(value) <= {'type', 'digest'} and value.get('type') == 'BLOB':
+        return 'RECEIPT'
+    return {k: _economic(v) for k, v in value.items() if k not in TRANSPORT}
+
+
+def _take(row, keys):
+    return {k: row[k] for k in keys if k in row}
+
+
+def factors(db, snapshot, *, personal=False, policies=None, market=None):
+    """One set of numeric/semantic hashes per adopted phase, no snapshot history."""
+    rows = {}
+
+    def add(label, value, effects):
+        rows[label] = {'value': _hash(_economic(value)), 'source': _hash(value), 'affects': effects}
+
+    if not personal:
+        evidence = db.value(snapshot['market'])
+        for name, series in evidence['windows'].items():
+            for instrument, item in series.items():
+                add(name + '/' + instrument, item, ['MARKET', 'BTC', 'PROTECTION'])
+        add('availability', [evidence['gaps'], evidence['limitations']], ['EVIDENCE', 'RISK'])
+        for name, v in snapshot.get('fund_histories', {}).items():
+            add('fund/' + name, v, [name, 'VALUATION', 'PRICE'])
+        for name, v in (snapshot.get('bstocks') or {}).get('quotes', {}).items():
+            add('quote/' + name, v, [name, 'PRICE', 'AFTER_COST'])
+        for name, v in snapshot.get('holding_inputs', {}).items():
+            for field, evidence in v.items():
+                add(name + '/' + field, evidence, [name, 'VALUATION'])
+        for name, item in db.value(snapshot['auxiliary']).get('assets', {}).items():
+            add('auxiliary/' + name, item, [name, 'INDEPENDENT_CHECK'])
+        add('events', snapshot.get('event_forecasts', {}), ['EVENT', 'RISK'])
+        add('input_gaps', snapshot.get('holding_input_gaps', {}), ['EVIDENCE'])
+        return rows
+    from . import trading_accounts
+    account = trading_accounts.snapshot(db, snapshot.get('account_snapshot')) or {}
+    for name, policy in (policies or {}).items():
+        add('policy/' + name, _take(policy, ('source', 'basis', 'kind', 'inputs', 'weights',
+                                           'planned_date', 'deferred_until', 'amount')), [name, 'POLICY'])
+    for name, scope in account.get('scopes', {}).items():
+        add('scope/' + name, _take(scope, ('status', 'wallet_gaps', 'gaps', 'reason')), ['ACCESS', 'RISK'])
+        for field, value in (scope.get('view') or {}).items():
+            if field in ('balances', 'assets', 'funding', 'earn'):
+                add(name + '/' + field, value, ['FUNDING', 'RESERVES', 'EXPOSURE', 'SIZING'])
+            elif 'order' in field or 'position' in field:
+                add(name + '/' + field, value, ['UNSETTLED', 'EXPOSURE', 'PROTECTION'])
+            else:
+                add(name + '/' + field, value, ['ACCOUNT', 'RISK'])
+    add('wallets', account.get('web'), ['FUNDING', 'UNSETTLED', 'EXPOSURE'])
+    add('cost', account.get('cost_account'), ['HOLDINGS', 'PROTECTION'])
+    for field, value in (market or {}).items():
+        if field.startswith('valuation/'):
+            add(field, value, [field.partition('/')[2], 'VALUE', 'SIZING'])
+        else:
+            add('market/' + field, value, ['RISK', 'PROTECTION'])
+    return rows
+
+
+def save(db, snapshot, *, personal=False, policies=None, market=None):
+    phase = 'personal' if personal else 'public'
+    method = decisions.ALLOCATION_METHOD if personal else decisions.MARKET_METHOD
+    db.metadata('trading.baseline.' + phase,
+                {'method': method, 'release': snapshot['release'],
+                 'factors': factors(db, snapshot, personal=personal, policies=policies, market=market)}, write=True)
+
+
+def delta(db, run, snapshot, context, *, personal=False):
+    phase = 'personal' if personal else 'public'
+    policies = context.get('policies') if personal else None
+    market = context.get('market_inputs') if personal else None
+    method = decisions.ALLOCATION_METHOD if personal else decisions.MARKET_METHOD
+    previous = db.metadata('trading.baseline.' + phase) or {}
+    same_method = previous.get('method') == method and previous.get('release') == run['method_version']
+    old = previous.get('factors', {}) if same_method else {}
+    new = factors(db, snapshot, personal=personal, policies=policies, market=market)
+    changes, refreshed, impacts = [], [], set()
+    for k in sorted(old.keys() | new.keys()):
+        if k not in old or k not in new or old[k]['value'] != new[k]['value']:
+            changes.append(k)
+            impacts.update((new.get(k) or old[k])['affects'])
+        elif new[k]['source'] != old[k]['source']:
+            refreshed.append(k)
+    # No result is reusable beyond the next collection or its own closer
+    # expiry. Even an economically identical receipt gets a new identity.
+    expiry = (millis(snapshot['public_known_at']) // HOUR + 1) * HOUR
+    if personal:
+        records = (context.get('current') or {}).values()
+    else:
+        records = [context.get('current_market')]
+    expired_inputs = set()
+    now = millis()
+    for row in records:
+        for source in (row or {}, (row or {}).get('payload', {}).get('result', {})):
+            if source.get('valid_until'):
+                valid = millis(source['valid_until'])
+                if valid <= now:
+                    expired_inputs.add(row['object_id'])
+                else:
+                    expiry = min(expiry, valid)
+    for target in context.get('review_targets', ()):
+        if target.get('close_at'):
+            expiry = min(expiry, millis(target['close_at']))
+    scope = {'phase': phase, 'run': run['ref'], 'method': method, 'release': run['method_version'],
+             'window': snapshot['public_cutoff'], 'expired_inputs': sorted(expired_inputs), 'sources': new, 'market': snapshot['market'],
+             'auxiliary': snapshot['auxiliary'], 'review': context.get('review'),
+             'evidence': context.get('run_originals'), 'research': context.get('research'),
+             'market_binding': snapshot.get('market_binding'), 'expires_ms': expiry}
+    if personal:
+        scope.update(account=snapshot.get('account_snapshot'), policies=policies,
+                     current=context.get('current'), portfolio=context.get('portfolio'))
+    return {'key': _hash(scope), 'expires_ms': expiry, 'rebuild': not same_method,
+            'changed': changes, 'removed': sorted(old.keys() - new.keys()), 'source_refresh': refreshed,
+            'affected': sorted(impacts), 'due': len(context.get('review_targets', ())),
+            'expired': expiry <= now, 'expired_inputs': sorted(expired_inputs),
+            'reassess': bool(changes or expired_inputs or not same_method or context.get('review_targets'))}
+
+
+def _project(context, paths):
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 64:
+        raise ValueError('supply 1 to 64 exact field paths for one phase')
+    out = []
+    for path in paths:
+        if not isinstance(path, list) or not 1 <= len(path) <= 16:
+            raise ValueError('a field path is an array of field names and nonnegative offsets')
+        item = context
+        for name in path:
+            if isinstance(name, str) and isinstance(item, dict) and name in item:
+                item = item[name]
+            elif type(name) is int and isinstance(item, list) and 0 <= name < len(item):
+                item = item[name]
+            else:
+                out.append({'path': path, 'present': False})
+                break
+        else:
+            out.append({'path': path, 'present': True, 'value': item})
+    return out
+
+
+def _record(row):
+    if not row:
+        return None
+    result = row.get('payload', {}).get('result', {})
+    return {**_take(row, ('kind', 'object_id', 'version', 'digest', 'valid_until', 'known_ms')),
+            **_take(result, ('primary', 'conclusion', 'decision', 'amount', 'reason', 'valid_until',
+                             'planned_date', 'invalidation', 'findings', 'risk', 'value'))}
+
+
+def _window(series):
+    measurements = series.get('measurements')
+    if len(encode(measurements)) <= 800:
+        return series
+    brief = {k: v for k, v in series.items() if k != 'measurements'}
+    brief['measurement_fields'] = list(measurements) if isinstance(measurements, dict) else []
+    brief['detail_required'] = True
+    if isinstance(measurements, dict):
+        brief['measurements'] = {k: v for k, v in measurements.items() if not isinstance(v, (dict, list))}
+    return brief
+
+
+def read(db, run, snapshot, context, params, *, personal=False):
+    if params.keys() - {'view', 'paths', 'key'} or params.get('view') != 'brief':
+        raise ValueError('use view=brief, optional paths and the same phase key')
+    changes = delta(db, run, snapshot, context, personal=personal)
+    if 'paths' in params and 'key' not in params:
+        raise ValueError('select exact fields with the changes.key of this public or personal brief')
+    if 'key' in params and (params['key'] != changes['key'] or changes['expired']):
+        if changes['expired']:
+            raise Conflict('the original window is closed. Read the uncached phase for reconciliation')
+        raise Conflict('dependencies changed. Re-read the current phase')
+    out = {'changes': changes, 'sections': list(context)}
+    if 'paths' in params:
+        return {**out, 'fields': _project(context, params['paths'])}
+    out.update(_take(context, ('as_of', 'market_cutoff', 'review_targets', 'monthly_rechecks',
+                              'protection_due', 'market', 'market_evidence', 'auxiliary_evidence',
+                              'driver_requests', 'gaps', 'limitations', 'btc_usd_day_lows', 'bstocks',
+                              'holding_input_gaps', 'pending_forecasts', 'assistant_review_receipt')))
+    if personal:
+        out.update(current={k: _record(r) for k, r in context['current'].items()},
+                   portfolio=_record(context.get('portfolio')), policy_status=context['policy_status'],
+                   policies={k: _take(v, ('kind', 'basis', 'source', 'planned_date', 'deferred_until',
+                                          'amount', 'weights', 'currency')) for k, v in context['policies'].items()},
+                   account_snapshot=_take(context.get('account_snapshot') or {},
+                                          ('reference', 'position_owner', 'account_window_start', 'evidence_checks')),
+                   review={k: _take(v, ('status', 'reason', 'assessment_gap', 'review_at', 'expired'))
+                           for k, v in context['review'].items()})
+    else:
+        out.update(current_market=_record(context.get('current_market')),
+                   review=_take(context.get('review') or {}, ('status', 'method_reassessment',
+                               'market_review_progress', 'valuation_questions', 'valuation_research_to_compare',
+                               'valuations_to_compare', 'unreadable_source_digests')),
+                   windows={period: {k: _window(v) for k, v in rows.items()}
+                            for period, rows in context['windows'].items()},
+                   auxiliary={k: _take(v, ('status', 'generated_at', 'reasons', 'transport'))
+                              for k, v in context.get('auxiliary', {}).get('assets', {}).items()},
+                   theses={k: list(v) for k, v in context.get('theses', {}).items()},
+                   holding_inputs={k: list(v) for k, v in context.get('holding_inputs', {}).items()},
+                   research=[_record(r) for r in context.get('research', [])])
+    return out

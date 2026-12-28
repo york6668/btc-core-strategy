@@ -21,7 +21,7 @@ WRITES = {'object.put', 'review.resolve', 'prices.register', 'prices.ingest', 'p
           'model.deep.claim', 'model.deep.finish', 'model.deep.reconcile', 'model.defect.open', 'model.defect.resolve',
           'task.submit', 'task.assess', 'task.start', 'task.finish', 'task.reconcile', 'task.repair',
           'schedule.tick', 'schedule.claim'} | trading.WRITES
-HOST_METHODS = {'core.execute', 'core.recover', 'reader.status', 'host.capacity'}
+HOST_METHODS = {'core.recover', 'reader.status', 'host.capacity'}
 
 
 def invoke(database, method, params):
@@ -45,7 +45,7 @@ def _invoke(database, method, params):
             owner=objects.get(params['kind'],params['object_id'])
             personal=bool(owner and owner['scope']=='PERSONAL')
         if personal:
-            bound=objects.get('DECISION',binding['object_id'],version=binding['version']) if binding else None
+            bound=objects.available(objects.get('DECISION', binding['object_id'], version=binding['version'])) if binding else None
             if not bound or bound['scope']!='PUBLIC' or bound['digest']!=binding['digest']:
                 raise ValueError('freeze independent market judgement before reading personal objects')
     if method.startswith('acceptance.'):
@@ -76,7 +76,8 @@ def _invoke(database, method, params):
     if method == 'status':
         return {'schema': database.one('SELECT version FROM node_schema WHERE singleton=1')['version'],
                 'writer': database.metadata('writer'),
-                'trading': {'active': database.metadata(trading.trading_archive.ARCHIVE) is not None,
+                'trading': {'active': database.one("SELECT 1 FROM entities WHERE kind='DECISION' AND object_id=%s",
+                                                       ('trading/market/allocation',)) is not None,
                             'service_sources': {
                                 name: fingerprint((Path(__file__).parent / name).read_bytes())
                                 for name in trading.SERVICE_SOURCES}},
@@ -88,7 +89,7 @@ def _invoke(database, method, params):
         result = objects.get(**selected)
         if result and result['scope'] != scope:
             raise ValueError('object belongs to a different analysis phase')
-        return result
+        return objects.available(result)
     if method == 'object.list':
         return objects.list(**params)
     if method == 'object.history':
@@ -150,7 +151,7 @@ def _invoke(database, method, params):
                 'due': objects.due(scope='PUBLIC'), 'personal_inputs': 'WITHHELD'}
     if method == 'context.personal':
         binding = params['market_binding']
-        frozen = objects.get('DECISION', binding['object_id'], version=binding['version'])
+        frozen = objects.available(objects.get('DECISION', binding['object_id'], version=binding['version']))
         if not frozen or frozen['scope'] != 'PUBLIC' or frozen['digest'] != binding['digest']:
             raise ValueError('freeze independent market judgement before requesting personal context')
         return {'market': frozen, 'objects': objects.list(scope='PERSONAL'),
@@ -159,7 +160,7 @@ def _invoke(database, method, params):
     if method == 'facts.project':
         supplied = dict(params)
         binding = supplied.pop('market_binding')
-        frozen = objects.get('DECISION', binding['object_id'], version=binding['version'])
+        frozen = objects.available(objects.get('DECISION', binding['object_id'], version=binding['version']))
         if not frozen or frozen['scope'] != 'PUBLIC' or frozen['digest'] != binding['digest']:
             raise ValueError('freeze independent market judgement before extracting personal facts')
         from .fact_views import project
@@ -172,14 +173,8 @@ def _invoke(database, method, params):
 
 def dispatch(settings, request):
     method, params = request['method'], request.get('params', {})
-    if method == 'core.execute':
-        from .execution import execute
-        return execute(settings, request)
     if method == 'core.recover':
-        if 'original_request' in params:
-            return recover_reconciliation(settings, **params)
-        from .execution import recover
-        return recover(settings, params['operation_id'], run=params.get('run'), run_ref=params.get('run_ref'))
+        return recover_reconciliation(settings, **params)
     if method == 'host.capacity':
         db=Database(settings)
         try:
@@ -189,7 +184,7 @@ def dispatch(settings, request):
                 prior=[r for r in history if r['day'] != params['day']]
                 if prior:
                     params={**params,'mysql_growth_bytes':params['mysql_allocated_bytes']-prior[-1]['mysql_allocated_bytes']}
-                db.metadata('capacity.host.daily',(prior+[params])[-401:],write=True)
+                db.metadata('capacity.host.daily',(prior+[params])[-2:],write=True)
                 return {'recorded_day':params['day']}
         finally:db.close()
     if method == 'reader.status':
@@ -227,6 +222,7 @@ def _write_operation(database, request):
         raise Conflict('comparison mode is read only; the Docker writer has not been activated')
     if database.one("SELECT operation_id FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
         raise Conflict('recover the interrupted core operation before another business write')
+    database.reject_completed(operation_id)
     prior = database.one('SELECT * FROM operations WHERE operation_id=%s', (operation_id,))
     if prior:
         if prior['request_digest'] != request_digest:

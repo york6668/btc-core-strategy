@@ -12,63 +12,104 @@ def projection_summary(result):
             'gap_count': len(result['gaps'])}
 
 
-def expire_receipts(db, *, cutoff_ms, apply):
-    result = {'eligible': 0, 'eligible_bytes': 0, 'retired': 0, 'unlinked_blobs': 0, 'unlinked_bytes': 0}
+def expired(db):
+    """A successfully extracted, superseded attachment no longer serves the reader."""
     if not native(db):
-        return result
-    if apply:
-        # Older diagnostic summaries accidentally pinned every receipt from
-        # the last batch. The projection and formal citations have separate
-        # durable records; the operational summary needs no content pointers.
-        previous = db.metadata(PROJECTION_SUMMARY)
-        if previous and 'gaps' in previous:
-            db.metadata(PROJECTION_SUMMARY, projection_summary(previous), write=True)
-
-    # Require the exact payload to have been handled by the history projector.
-    # Leave unresolved current orphans alone: their payload may be the only
-    # way the reader identifies their asset and prevents an older fallback.
-    cutoff = cutoff_ms / 1000
-    rows = db.rows(
-        'SELECT a.chat_id,a.message_id,a.revision,a.raw_digest,a.download_attempts,a.raw_available_at,'
-        'b.byte_length FROM collector_attachments a JOIN blobs b ON b.digest=a.raw_digest '
+        return
+    from .reader_store import reader_module
+    report_asset = reader_module(db.settings, 'market_reader').report_asset
+    latest = {}
+    for r in db.iter_rows('SELECT chat_id,message_id,text FROM collector_messages '
+                          'WHERE text IS NOT NULL ORDER BY message_id DESC'):
+        asset = report_asset(r['text'])
+        if asset:
+            latest.setdefault((r['chat_id'], asset), r['message_id'])
+    projected = {r['document_key']: r['digest'] for r in db.iter_rows(
+        "SELECT document_key,digest FROM projection_sources WHERE outcome IN ('READER_PRICES_V1','READER_INVALID_V1')")}
+    newest = {(row['chat_id'], row['parent_id']): row['latest'] for row in db.iter_rows(
+        'SELECT a.chat_id,a.parent_id,MAX(a.message_id) latest FROM collector_attachments a '
+        'JOIN collector_messages m ON a.chat_id=m.chat_id AND a.message_id=m.message_id AND a.revision=m.revision '
+        'GROUP BY a.chat_id,a.parent_id')}
+    for r in db.iter_rows(
+        'SELECT a.chat_id,a.message_id,a.revision,a.parent_id,a.raw_digest,p.text,b.byte_length,'
+        'm.revision AS current_revision FROM collector_attachments a LEFT JOIN blobs b ON b.digest=a.raw_digest '
         'LEFT JOIN collector_messages p ON p.chat_id=a.chat_id AND p.message_id=a.parent_id '
-        'LEFT JOIN collector_messages m ON m.chat_id=a.chat_id AND m.message_id=a.message_id AND m.revision=a.revision '
-        'WHERE a.received_at<%s AND (a.raw_available_at IS NULL OR a.raw_available_at<%s) '
-        'AND (p.text IS NOT NULL OR m.message_id IS NULL) '
-        'AND NOT EXISTS(SELECT 1 FROM series_originals s WHERE s.original_digest=a.raw_digest) '
-        "AND NOT EXISTS(SELECT 1 FROM dependencies d WHERE d.target_type='BLOB' AND d.target_key=a.raw_digest)",
-        (cutoff, cutoff))
-    if not rows:
-        return result
-    projected = {r['document_key']: r for r in db.iter_rows(
-        'SELECT document_key,digest,projected_ms FROM projection_sources '
-        "WHERE outcome IN ('READER_PRICES_V1','READER_INVALID_V1')")}
-    retired_blobs = {}
-    for row in rows:
-        key = (row['chat_id'], row['message_id'], row['revision'])
-        proof = projected.get(identity('reader-prices', *key))
-        if not proof or proof['digest'] != row['raw_digest']:
+        'LEFT JOIN collector_messages m ON m.chat_id=a.chat_id AND m.message_id=a.message_id'):
+        key = (r['chat_id'], r['message_id'], r['revision'])
+        if r['raw_digest'] and projected.get(identity('reader-prices', *key)) != r['raw_digest']:
             continue
-        if row['download_attempts'] and row['raw_available_at'] is None and proof['projected_ms'] >= cutoff_ms:
-            continue  # For a delayed legacy download, projection bounds first availability.
-        result['eligible'] += 1
-        retired_blobs[row['raw_digest']] = row['byte_length']
-        if apply:
-            # The receipt remains as a tombstone. No download retry, no older
-            # attachment substituted for this report, and no change to cursor.
-            result['retired'] += db.execute(
-                'UPDATE collector_attachments SET raw_digest=NULL,file_id=\'\',file_unique_id=NULL,'
-                "download_status='expired',download_error=NULL,download_retry_at=0 "
-                'WHERE chat_id=%s AND message_id=%s AND revision=%s AND raw_digest=%s',
-                (*key, row['raw_digest']))
-    result['eligible_bytes'] = sum(retired_blobs.values())
-    if not apply:
-        return result
-    for digest, size in retired_blobs.items():
-        if db.execute('DELETE FROM collector_blobs WHERE digest=%s AND NOT EXISTS('
-                      'SELECT 1 FROM collector_attachments WHERE raw_digest=%s)', (digest, digest)):
-            # The global CAS collector below checks other references, backs
-            # off for the recycling grace, and physically unlinks the file.
-            result['unlinked_blobs'] += 1
-            result['unlinked_bytes'] += size
-    return result
+        if r['revision'] == r['current_revision']:
+            if r['text'] is None:
+                continue  # Orphan can still determine the newest symbol.
+            asset = report_asset(r['text'])
+            if not asset or (r['parent_id'] >= latest.get((r['chat_id'], asset), r['parent_id'])
+                             and newest.get((r['chat_id'], r['parent_id'])) == r['message_id']):
+                continue
+        yield key, r['raw_digest'], r['byte_length'] or 0
+
+
+# Unrelated Telegram messages are not owned by the market collector. Only
+# positive report identities can retire their text and derived evidence.
+DETAILS = {
+    'collector_validation_history': ('validation_id', 'chat_id', 'message_id', 'revision'),
+    'collector_download_failures': ('chat_id', 'message_id', 'revision', 'attempt'),
+    'message_revisions': ('revision_id', 'chat_id', 'message_id', 'content_fingerprint'),
+    'collector_revisions': ('chat_id', 'message_id', 'revision'),
+    'messages': ('chat_id', 'message_id', 'last_seen_at_utc'),
+    'collector_updates': ('update_id', 'digest', 'status'),
+    'collector_messages': ('chat_id', 'message_id', 'revision', 'update_id'),
+}
+PRIMARY = {'messages': 2, 'collector_messages': 2, 'collector_revisions': 3, 'collector_download_failures': 4}
+
+
+def obsolete_messages(db, receipts):
+    discard = {k: set() for k in DETAILS}
+    if not native(db):
+        return discard
+    from .reader_store import reader_module
+    report_asset = reader_module(db.settings, 'market_reader').report_asset
+    def topic(text):
+        if (text or '').startswith(('🏛 公共宏观与事件简报 ', '🏛 公共宏观简报 ')):
+            return 'COMMON'
+        return report_asset(text)
+
+    latest, parents, children, retained = {}, set(), set(), set()
+    for row in db.iter_rows('SELECT chat_id,message_id,text FROM collector_messages WHERE text IS NOT NULL '
+                            'ORDER BY message_id DESC'):
+        symbol = topic(row['text'])
+        if symbol:
+            marker = row['chat_id'], symbol
+            if marker in latest:
+                parents.add((row['chat_id'], row['message_id']))
+            else:
+                latest[marker] = row['message_id']
+    for r in db.iter_rows('SELECT chat_id,message_id,parent_id,revision,download_status FROM collector_attachments'):
+        key = r['chat_id'], r['message_id'], r['revision']
+        if key in receipts or r['download_status'] == 'expired':
+            children.add(key[:2])
+        else:
+            retained.update((key[:2], (r['chat_id'], r['parent_id'])))
+    stale = (parents | children) - retained
+    updates = set()
+    for r in db.iter_rows('SELECT chat_id,message_id,revision,update_id FROM collector_messages'):
+        if (r['chat_id'], r['message_id']) in stale:
+            discard['collector_messages'].add(tuple(r[k] for k in DETAILS['collector_messages']))
+            updates.add(r['update_id'])
+    for r in db.iter_rows('SELECT chat_id,message_id,last_seen_at_utc,current_text FROM messages'):
+        symbol = topic(r['current_text'])
+        chat, msg = r['chat_id'], r['message_id']
+        if symbol and msg < latest.get((chat, symbol), msg) and (chat, msg) not in retained:
+            stale.add((chat, msg))
+            discard['messages'].add((chat, msg, r['last_seen_at_utc']))
+    for table in ('collector_revisions', 'message_revisions', 'collector_validation_history', 'collector_download_failures'):
+        fields = DETAILS[table]
+        for row in db.iter_rows('SELECT ' + ','.join(fields) + ' FROM ' + table):
+            msg = row['chat_id'], row['message_id']
+            if msg in stale or ('revision' in row and (*msg, row['revision']) in receipts):
+                discard[table].add(tuple(row[k] for k in fields))
+    # Only the confirmed reader cursor is allowed to retire dedup evidence.
+    for r in db.iter_rows("SELECT u.update_id,u.digest,u.status FROM collector_updates u JOIN sync_state s "
+                          "ON s.singleton_id=1 AND u.update_id<s.last_update_id WHERE u.status='stored'"):
+        if r['update_id'] in updates:
+            discard['collector_updates'].add((r['update_id'], r['digest'], r['status']))
+    return discard

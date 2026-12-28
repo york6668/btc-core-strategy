@@ -132,11 +132,6 @@ class ReaderConnection:
         if sql == 'SELECT raw FROM collector_blobs WHERE digest=?':
             row = self.db.one('SELECT digest FROM collector_blobs WHERE digest=%s', params)
             return Rows([{'raw': self.db.blobs.get(row['digest'])}] if row else [])
-        if sql.startswith('SELECT b.raw FROM collector_attachments a JOIN collector_blobs b '):
-            row = self.db.one('SELECT b.digest FROM collector_attachments a JOIN collector_blobs b '
-                              'ON a.raw_digest=b.digest WHERE a.file_unique_id=%s '
-                              'ORDER BY a.raw_available_at,a.message_id LIMIT 1', params)
-            return Rows([{'raw': self.db.blobs.get(row['digest'])}] if row else [])
         if sql == 'INSERT OR IGNORE INTO collector_blobs VALUES (?,?)':
             digest = self.db.put_blob(params[1])
             if digest != params[0]:
@@ -156,6 +151,8 @@ class ReaderConnection:
         sql = sql.replace('MAX(last_update_id,', 'GREATEST(last_update_id,').replace('?', '%s')
         if sql.startswith('SELECT '):
             return Rows(self.db.rows(sql, params))
+        if 'sync_state' not in sql:
+            self.db.content_changed()
         self.db.execute(sql, params)
         return Rows([])
 

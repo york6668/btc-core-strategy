@@ -864,7 +864,7 @@ def _compare_relative_history(db, result, cases, market, run_ref):
 def _retain_partial_comparison(group, cases):
     """Expose an existing sensitivity to the reviewer, without declaring a discount or changing the action."""
     review = group['recovery']
-    if group['decision'] == 'UNRESOLVED' and review.get('assessment') == 'VALUATION_UNKNOWN':
+    if group['decision'] == 'UNRESOLVED' and 'VALUATION_UNKNOWN' in review.get('constraints', ()):
         for case in sorted(cases, key=lambda c: Decimal(c['amount'])):
             hurdle = case.get('attribution', {}).get('missing_exit_break_even', {})
             if not hurdle or case.get('execution_gaps') or any(
@@ -879,7 +879,7 @@ def _retain_partial_comparison(group, cases):
                 review['missing_exit'] = {'amount': case['amount'], 'case': scenario,
                                           'assets': case['attribution']['missing'], **hurdle[scenario]}
                 break
-    if (not cases or group['decision'] != 'UNRESOLVED' or review.get('assessment') != 'VALUATION_UNKNOWN'
+    if (not cases or group['decision'] != 'UNRESOLVED' or 'VALUATION_UNKNOWN' not in review.get('constraints', ())
             or review.get('conditional') or group.get('research_only')):
         return
     case = min(cases, key=lambda c: Decimal(c['amount']))
@@ -1246,6 +1246,118 @@ def incremental_size(cases, pct):
     return margins
 
 
+def aggregate(groups):
+    """An unresolved basket has no amount. Only independently cleared purchases are issued."""
+    if not groups or any(r['decision'] not in ('BUY', 'WAIT', 'UNRESOLVED') for r in groups.values()):
+        raise ValueError('give an independent action for each scheduled basket')
+    pending = sorted(k for k, r in groups.items() if r['decision'] == 'UNRESOLVED')
+    buys = {k: r['amount'] for k, r in groups.items() if r['decision'] == 'BUY'}
+    if any(v is None or Decimal(v) <= 0 for v in buys.values()):
+        raise Conflict('each committed basket must have a positive known amount')
+    if any(r.get('amount') is not None for r in groups.values() if r['decision'] == 'UNRESOLVED'):
+        raise Conflict('an unresolved basket cannot have a committed amount')
+    confirmed = sum((Decimal(x) for x in buys.values()), Decimal(0))
+    action = 'BUY' if buys else 'UNRESOLVED' if pending else 'WAIT'
+    return action, {'confirmed_amount': None if action == 'UNRESOLVED' else amount_text(confirmed),
+                    'approved_groups': buys, 'pending_groups': pending,
+                    'conditional_amounts': {k: c['amount'] for k in pending
+                                            if (c := groups[k].get('recovery', {}).get('conditional'))}}
+
+
+def product_checks(db, raw, at, *, executable):
+    """Rights never follow from a price, funding balance or the valuation of the underlying."""
+    if not isinstance(raw, dict) or set(raw) != {'RIGHTS','EXIT','CREDIT'}:
+        raise ValueError('check custody/return rights, counterparty credit and exit terms separately: RIGHTS, CREDIT, EXIT')
+    result = {}
+    for kind, detail in raw.items():
+        if not isinstance(detail, dict) or detail.get('status') not in {'VERIFIED','BLOCKED','UNKNOWN'}:
+            raise ValueError('give VERIFIED, BLOCKED or UNKNOWN for each product access check')
+        status = detail['status']
+        entry = {'status': status, 'reason': decisions._text(detail.get('reason'), kind + ' basis'),
+                 'recheck': decisions._text(detail.get('recheck'), 'what changes the ' + kind + ' finding')}
+        if status != 'UNKNOWN':
+            source = detail.get('source') or {}
+            digest = source.get('digest', '').removeprefix('sha256:')
+            meta = db.metadata('trading.public.' + digest) if source.get('type') == 'BLOB' else None
+            quote = decisions._text(detail.get('quote'), kind + ' original passage')
+            if (not meta or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
+                    or meta.get('direct_book_receipt') or meta.get('digest') != digest
+                    or millis(meta['known_at']) > millis(at) or quote not in db.value(digest)['content']):
+                raise Conflict('bind the exact dated product terms, known before this assessment: ' + kind)
+            expiry = detail.get('valid_until')
+            if (not expiry or millis(expiry) <= max(millis(at), millis())
+                    or meta.get('valid_until') and millis(expiry) > millis(meta['valid_until'])):
+                raise Conflict('recheck expired product terms: ' + kind)
+            entry.update(source={'type':'BLOB','digest':digest}, quote=quote, valid_until=expiry)
+        result[kind] = entry
+    failed = [k for k, v in result.items() if v['status'] != 'VERIFIED']
+    if executable and failed:
+        raise Conflict('the purchase depends on unresolved or blocked conditions: ' + ', '.join(failed))
+    return result
+
+
+def decision_factors(row, result, cash, cases, access):
+    """Preserve every independent restriction, including those left after funding is resolved."""
+    raw = row.get('economics') or {}
+    codes = {'thesis': ('INTACT','WEAKENED','IMPAIRED','UNKNOWN'),
+             'value': ('ATTRACTIVE','INSUFFICIENT','UNKNOWN'),
+             'direction': ('ADD','HOLD','REDUCE','PAUSE','UNKNOWN')}
+    if not isinstance(raw, dict) or any(raw.get(k) not in states for k, states in codes.items()):
+        raise ValueError('assess economics.thesis, value and personal direction independently of execution')
+    factors = {k: raw[k] for k in codes}
+    factors['tradeoff'] = decisions._text(raw.get('tradeoff'), 'best alternative and error cost at the same horizon')
+    review = result.get('recovery', {})
+    if review.get('assessment') == 'IMPAIRED' and factors['thesis'] != 'IMPAIRED':
+        raise Conflict('reassess the damaged holding thesis before considering additions')
+    reasons = {}
+    for kind, entry in access.items():
+        if entry['status'] != 'VERIFIED':
+            reasons[kind] = entry['status']
+    if factors['thesis'] in ('IMPAIRED','UNKNOWN'):
+        reasons['THESIS'] = factors['thesis']
+    if result.get('valuation_gaps'):
+        reasons['VALUATION'] = sorted(result['valuation_gaps'])
+    if review.get('risk_value_gaps'):
+        reasons['RISK_VALUE'] = review['risk_value_gaps']
+    if cash.get('base') is None or result.get('sizing_basis') == 'CONDITIONAL':
+        reasons['FUNDING'] = 'UNPROVEN'
+    elif not Decimal(cash['base']):
+        reasons['FUNDING'] = 'NO_CAPACITY' if cash.get('complete') else 'UNPROVEN'
+    tests = []
+    if not cases:
+        reasons['NET_PRICE'] = 'NO_COMPARABLE_SIZE'
+    else:
+        tests = [c for c in cases if c['pct'] == result.get('planned_pct')] if result['decision']=='BUY' else cases
+        if not tests or not any(c.get('depth_covers_size') and not any(
+                gap['kind'] != 'IDEAL' for gap in c.get('price_gaps', {}).values()) for c in tests):
+            reasons['NET_PRICE'] = 'DEPTH_OR_QUOTE'
+        if tests and all(c['capacity'].get('combined_change_usd') is None for c in tests):
+            reasons['EXPOSURE'] = 'INCOMPLETE'
+        if tests and all(c.get('execution_gaps') for c in tests):
+            reasons['EXECUTION'] = sorted({key for c in tests for key in c['execution_gaps']})
+    if result['decision'] == 'BUY':
+        unsupported = [asset for c in tests for asset, row in c.get('value_comparison', {}).items()
+                       if row['comparison'] == 'BELOW_THRESHOLD']
+        if unsupported:
+            raise Conflict('even the supported upper bound falls below the selected net cost and compensation: '
+                           + ', '.join(unsupported))
+    if result['decision'] == 'BUY' and (reasons or factors['value'] != 'ATTRACTIVE' or factors['direction'] != 'ADD'):
+        raise Conflict('resolve every constraint and establish the incremental value before buying')
+    if result['decision'] == 'WAIT' and (factors['value'] == 'UNKNOWN' or factors['direction'] == 'UNKNOWN'):
+        if (not result.get('exclusion_basis') and not review.get('upper_bound_excludes_entry')
+                and 'BLOCKED' not in reasons.values()
+                and factors['thesis'] != 'IMPAIRED' and reasons.get('FUNDING') != 'NO_CAPACITY'):
+            raise Conflict('unknown value or direction cannot decide waiting without an independent exclusion')
+    blocked = ('BLOCKED' in reasons.values() or reasons.get('FUNDING') == 'NO_CAPACITY')
+    execution = {k: v for k, v in reasons.items()
+                 if k in {'RIGHTS','EXIT','CREDIT','FUNDING','NET_PRICE','EXECUTION'}}
+    factors.update(access=access, restrictions=reasons,
+                   execution='BLOCKED' if blocked else 'UNKNOWN' if execution else 'VERIFIED',
+                   after_funding=[k for k in reasons if k != 'FUNDING' and
+                                  (k != 'EXECUTION' or set(reasons[k]) - {'funding'})])
+    return factors
+
+
 def assess(db, policy, proposal, judgement, selected, market, previous, at, run_ref):
     plan = proposal.get('topup') or {}
     inputs = plan.get('groups')
@@ -1256,6 +1368,11 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
     retention = decisions._text(plan.get('retention_reason'), 'why the combined exposure and value of waiting justify this total')
     prior_payload = (previous or {}).get('payload', {})
     prior = prior_payload.get('result', {}).get('topup', {})
+    if prior.get('decision_version') != 3:
+        # Only the live encumbrances can cross the cutover. Reconcile them
+        # with the signed ledger below before pricing any fresh decision.
+        prior = {k: prior[k] for k in ('issued', 'settlements') if k in prior}
+        previous = None
     funds = policy.get('planning_funds', {})
     cash, issued, assignments = capital(funds, prior, at, plan.get('settlements'), selected=selected)
     effect = proposal.get('account_effect')
@@ -1357,10 +1474,17 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             compare_entries(row, cases, funds, basket, terms, sizing_cash, at, books, fees, offer,
                             group=group, basis=policy.get('basis'), previous=previous)
             _compare_relative_history(db, result, cases, market, run_ref)
+            from .trading_valuation import compare_offer
+            for case in cases:
+                levels = compare_offer(terms, case)
+                if levels:
+                    case['value_comparison'] = levels
             candidate = research_choice(row, cases)
             if candidate:
                 result['research_only'] = candidate
-            trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at)
+            access = product_checks(db, row.get('access'), at, executable=False)
+            trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at,
+                                            access=access, cash=cash)
             _retain_partial_comparison(result, cases)
         else:
             opposed = any(min(Decimal(v) for v in r['advantage'].values()) < 0 < max(Decimal(v) for v in r['advantage'].values())
@@ -1433,18 +1557,20 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                 result['book_sources'] = {asset: leg['offer']['source'] for asset, leg in books.items()}
         if pct:
             result.update(planned_pct=amount_text(pct), planned_amount=amount_text(amount))
+        if recovery:
+            result['economics'] = decision_factors(row, result, cash, cases, access)
         groups[group] = result
     if total_pct > 100 or (base is not None and total > base):
         raise Conflict('the simultaneous recommendations exceed the shared available cash')
-    actions = {row['decision'] for row in groups.values()}
-    action = 'BUY' if 'BUY' in actions else 'UNRESOLVED' if actions == {'UNRESOLVED'} else 'WAIT'
+    action, summary = aggregate(groups)
     if judgement['decision'] != action:
-        raise ValueError('aggregate the group actions: BUY if any buys, UNRESOLVED if all unresolved, otherwise WAIT')
+        raise ValueError('basket aggregate is ' + action + ': only confirmed purchases count; a pending group cannot mean WAIT')
     if proposal.get('amount') is not None and (action == 'UNRESOLVED' or decisions._decimal(proposal['amount'], 'total recommended cash') != total):
         raise Conflict('the total must equal the newly recommended amounts across groups')
     outstanding = Decimal(cash['pending_topups']) + total
     judgement.update(amount=None if action == 'UNRESOLVED' else amount_text(total),
-                     topup={'decision_version': 2, 'cash': cash, 'groups': groups, 'recommended_total': amount_text(total), 'issued': issued, 'settlements': assignments,
+                     topup={'decision_version': 3, 'cash': cash, 'groups': groups, **summary,
+                            'issued': issued, 'settlements': assignments,
                             'outstanding': {STABLE_POOL: amount_text(outstanding)}, 'total_pct': amount_text(total_pct),
                             'retained': amount_text(base - total) if base is not None else None,
                             'retention_reason': retention, 'combined': combined_allocation(groups, funds, cash, total, at, recovery=recovery)})
@@ -1459,6 +1585,8 @@ def actions(plan):
     for key, row in plan['groups'].items():
         selected = {k: row[k] for k in ('decision', 'currency', 'amount', 'weights')}
         selected['label'] = BASKET_NAMES.get(key, '／'.join(row['weights']) + ' 组')
+        if row.get('economics'):
+            selected.update({k: row['economics'][k] for k in ('thesis', 'value', 'direction', 'execution', 'restrictions')})
         if row['decision'] == 'BUY':
             selected.update(pct=row['planned_pct'], tranche_id=row.get('tranche_id') or row['watch']['id'])
         if row.get('recovery'):
@@ -1467,6 +1595,7 @@ def actions(plan):
             selected['change_ref'] = row['recovery'].get('change_ref')
             if row['recovery'].get('assessment'):
                 selected['assessment'] = row['recovery']['assessment']
+                selected['constraints'] = sorted(row['recovery'].get('constraints', ()))
                 selected['valuation_gaps'] = sorted(row.get('valuation_gaps', {}))
                 selected['decisive_source'] = (row['recovery'].get('basis') or {}).get('source')
                 selected['risk_value_gaps'] = row['recovery'].get('risk_value_gaps', [])
@@ -1476,7 +1605,7 @@ def actions(plan):
                                         'assets': study['candidate']['assets']}
             if row['recovery'].get('conditional'):
                 selected['conditional_pct'] = row['recovery']['conditional']['pct']
-            if plan.get('decision_version') == 2:
+            if plan.get('decision_version') == 3:
                 conditional = row['recovery'].get('conditional')
                 if conditional:
                     selected['conditional_amount'] = conditional['amount']
@@ -1507,6 +1636,28 @@ def decision_terms(groups):
             item['research'] = {k: v for k, v in item['research'].items() if k != 'pct'}
         terms[k] = item
     return terms
+
+
+def changed_groups(before, after):
+    """Compare actual instructions and risk states. A new evidence id or a
+    newly recorded field alone is not a change in the reader's decision."""
+    if not before or not after or before.keys() != after.keys():
+        return before != after
+    material = {'decision', 'currency', 'weights', 'amount', 'stage', 'reserve_until',
+                'stance', 'assessment', 'valuation_gaps', 'risk_value_gaps', 'review_existing',
+                'funding_basis', 'thesis', 'value', 'direction', 'execution', 'restrictions', 'constraints'}
+    for subject, prior in before.items():
+        current = after[subject]
+        for key in material:
+            if key in ('thesis', 'value', 'direction', 'execution', 'restrictions', 'constraints') and key not in prior:
+                # Only the first assessment under the new contract can lack
+                # comparable terms. A definite new exclusion is reportable.
+                if key == 'execution' and current.get(key) == 'BLOCKED':
+                    return True
+                continue
+            if prior.get(key) != current.get(key):
+                return True
+    return False
 
 
 def action_text(row):
@@ -1785,7 +1936,7 @@ def entry_text(group):
 
 
 def required_details(plan):
-    if plan.get('decision_version') != 2:
+    if plan.get('decision_version') != 3:
         return []
     clauses = []
     for group in plan['groups'].values():
@@ -1794,7 +1945,7 @@ def required_details(plan):
         review = group['recovery']
         if (review.get('edge_pct') or review.get('conditional') or group.get('research_only')
                 or review.get('partial_comparison_pct') or review.get('missing_exit')
-                or review.get('assessment') in ('IMPAIRED', 'RANGE_CROSSES_COST')):
+                or 'IMPAIRED' in review.get('constraints', ()) or 'RANGE_CROSSES_COST' in review.get('constraints', ())):
             detail = scenario_text(group)
             if detail:
                 clauses.append(detail)
@@ -1842,7 +1993,7 @@ def scenario_text(group):
                 label = '风险持续' if support == 'HOLDING_RISK' else '基准'
                 lines.append(f"同预算下，{label}和压力情景中首选相对备选的净差额分别为 "
                              f"{Decimal(diff[support]):+.2f}、{Decimal(diff['ADVERSE']):+.2f} {group['currency']}，留存按本金计。")
-        if group['recovery'].get('assessment') == 'RANGE_CROSSES_COST':
+        if 'RANGE_CROSSES_COST' in group['recovery'].get('constraints', ()):
             measured = next(c for c in group['cases'] if c.get('range_assessment', {}).get('status') == 'CROSSES_COST'
                             and not any(p['kind'] != 'IDEAL' for p in c.get('price_gaps', {}).values()))
             band = measured['range_assessment']
@@ -1923,15 +2074,15 @@ def summary(choice):
     plan = choice['topup']
     group_actions = actions(plan)
     lines = []
-    if all(r['decision'] == 'UNRESOLVED' for r in plan['groups'].values()):
-        lines.append('本轮额外补仓金额待核。')
-    elif 'recommended_total' in plan:
-        pending = [group_actions[k]['label'] for k, r in plan['groups'].items() if r['decision'] == 'UNRESOLVED']
-        if pending:
-            lines.append('本轮已确定的额外补仓合计 ' + plan['recommended_total'] + ' U。'
-                         + '、'.join(pending) + '金额待核，未计入合计。')
-        else:
-            lines.append('本轮建议额外补仓 ' + plan['recommended_total'] + ' U。')
+    action, totals = aggregate(plan['groups'])
+    pending = [group_actions[k]['label'] for k in totals['pending_groups']]
+    if action == 'UNRESOLVED':
+        lines.append('本轮暂无可执行的额外补仓。' + '、'.join(pending) + '的金额尚未确定。')
+    elif action == 'WAIT':
+        lines.append('各组均建议等待，本轮不额外补仓。')
+    else:
+        lines.append('本轮已确定的额外补仓合计 ' + totals['confirmed_amount'] + ' U。'
+                     + ('、'.join(pending) + '的金额尚未确定，未计入合计。' if pending else ''))
     for key, row in plan['groups'].items():
         lines.append(action_text(group_actions[key]) + '。' + (row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']) +
                      scenario_text(row) + ' ' + row['reconsider_when'])

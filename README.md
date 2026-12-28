@@ -42,7 +42,7 @@ python3 scripts/release.py --node-config /path/to/node.json enter --run-id ACTUA
 
 调度只调用固定版本的 [任务入口](tasks/hourly.md)，项目方法和状态规则随源码维护；真实机器绑定与报告目的地留在节点。这个分工使用 OpenAI 的 [Scheduled tasks](https://learn.chatgpt.com/docs/automations) 与 [Skills](https://learn.chatgpt.com/docs/build-skills) 已有能力。投递沿现有 outbox、发送尝试和原生回读推进，重复触发不能复活已结束运行，UNKNOWN 不能自动重发；这对应 [outbox 与幂等消费](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html) 的可靠性原则。原生工具的真实副作用及手机可见性仍分别验证。
 
-直写入口在运行间隙切换，先核对已运行服务的确切源码、写入归属及原操作状态。首次建立正式事务状态后，通过能消费该状态的服务恢复。原资料以只读引用承接。旧执行和已提交操作沿原身份读取或核实效果。
+直写入口仅在运行间隙切换。先确认候选源码、实际运行服务、数据库结构、读取器、写入归属和未决操作。切换后按当前契约重算，不激活已退役的旧发布。
 
 完整闭环仍由本机 Codex 定时任务实际调用模型、采集和发送。GitHub Actions 仅检查正式源码结构及语法。真实发送、实际助手回读及后续自然运行另行确认，不能由 CI 结果替代。
 
@@ -56,4 +56,4 @@ python3 scripts/release.py --node-config /path/to/node.json enter --run-id ACTUA
 
 Docker 基础镜像由 `service/python_image.py` 与 `service/Dockerfile` 的固定来源确定，缺少实际环境时保留对应验证缺口。历史事故输入和失败在原节点按恢复需要管理，不作为新任务默认安装入口或永久资源保留要求。
 
-当前开发入口准备内容 revision 9，内容 1–8 保留真实读取和恢复能力，不补造历史前瞻结果。判断生命周期、数据兼容和真实身份约束以有效业务契约及当前效果为据。
+当前正式入口使用[有效判断、组合决定和证据退出](skill/btc-core-strategy/references/effective-decisions.md)。部署前验证原问题、当前数据和组合接口，发布后按[运行维护](skill/btc-core-strategy/references/runtime-maintenance.md)核正常采用及业务结果。

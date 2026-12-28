@@ -1,4 +1,4 @@
-# 独立市场判断与分歧区接续（revision 5–6）
+# 独立市场判断与当前分歧
 
 共同定义、当时可知证据、判断生命周期与分层验收统一按[判断生命周期与术语契约](decision-lifecycle.md)；本文件承接其对应阶段，不另设相冲突术语或固定指标阈值。
 
@@ -6,13 +6,13 @@
 
 当前周期按框架识别为中性、向上或向下；观察窗口和有效期限不代替周期答案。当前状态、有界未来竞争路径、公开现价价值及策略适用性分别按[价值背离与时间优势](core-strategy.md#价值背离与时间优势)形成；同尺度更有支持的路径及真实竞争路径、相对把握、机制及反证由既有structure/basis/forward和市场正文承载，不另设自评字段。有限反馈核验仍有效结果并说明具体未完成范围，核心遗漏沿原研究补评，不机械每小时全量重研。按[动量枯竭与反向趋势](core-strategy.md#动量枯竭与反向趋势)分别核验原方向推动力的衰减和相反趋势的延续，双向适用。既有horizons、reversal、conflicts与next_check承载实际依据、相较上次变化、确认程度及下一鉴别条件，不增加状态机或指标门槛；未知具体到缺失判断，不填成中性。
 
-沿用现有七个评估部分及 `.strategy/v4/current`。本契约补齐既有分析，不预设原多空结论延续或被推翻；当前方向由本轮证据决定。程序只核验结构、来源、单位、时间和接续，不以因子数量、固定组合或关键词决定充分性、归因、周期或突破。
+先按[当前市场采用](hourly-operations.md#市场采用)独立形成市场、产品及估值判断，再核组合传导。
 
 ## 输入与判断边界
 
 市场输入的adopted_research保留原实际采纳的论证、截止时间和身份，previous_market_observation保留最新后继判断；它们的证据角色不同，均需重新核验，不将小时覆盖当作正式主论点已更新。changes_since_deep与applicability_review解释本次决定性证据如何支持、削弱或替代原主线及识别条件，实质变化沿原研究审阅采纳。
 
-市场阶段仅接收公开证据、明确原日期的独立市场历史及其未决问题，不接收账户事实、成本、目标配置、保护规模、个人建议或混合旧正文。旧版没有纯市场字段时标为待评估，不能从混合正文猜测拆分。自动任务 memory 也只保留公开市场接续与研究/交付引用，不预先携带仓位事实和个人建议。新入口按[完整闭环](closed-loop.md)先核验公开事实再对照历史假设，冻结市场结果后，组合阶段才读取本地事实与个人条件。仓位阶段只能引用市场结果完成适配；账户变化只使对应仓位复核到期，不使市场判断失效，也不阻止市场报告。
+市场只接受公开原件、独立经济机制和适用范围内的事实。沿[有效判断](effective-decisions.md)明确最强反例及后续时窗。
 
 模型按问题选择识别渠道、分析周期和证据。跨市场、同向交易是渠道示例，不是必查项目。支持与冲突信号须在研判阶段完成取舍，明确主导方向、理由及反证的实际影响，遵守[研判与报告的职责边界](mobile-report.md#研判与报告的职责边界)；不能将信号并列作为综合结果。关联证据、同源镜像或重叠窗口不重复计为独立支持。短周期转向、波段变化和较大周期反转分别判断。局部共振可以成立而较大周期仍未知；短期风险无需等待较大周期反转才报告。
 
@@ -20,18 +20,7 @@
 
 ## 正式市场结果
 
-先依主要投资问题与证据选择主周期，`summary` 以该周期的阶段、方向、主导机制、价值和风险为中心；对应 `horizons[].forward` 与 BTC 的 `semantic.baseline` 各自保留真实依据、尺度及窗口；当前状态不自动证明未来延续，也不能把近端判断改标为主周期预测。小时观察和短线剩余有效期各自维护，不默认成为主情景。其他市场采用各自有据的周期，数组顺序不决定主次。周期证据不足先补证并说明实际限制，不能用日内判断替代，也不能只延长旧小时判断的期限。
-
-`outlook` 保留 `semantic/narrative/refs`，新增 `market_assessment/dispute_zones`；整个 outlook 及 factor_assessment 均为公开市场内容。独立研究输出单一 JSON：`{outlook, factor_assessment, market_report}`。`market_report` 是市场结论与价格风险正文，不含个人应对。原 semantic、因子结构见 v4 契约与 assessment.py。
-
-`market_assessment={markets,summary}`。markets 至少覆盖 SPX、NDX、BTC；每项：
-
-- `id/as_of/horizons/resonance/reversal/conflicts/next_check`；as_of 是该市场证据所支持的实际时点，不能用报告生成时间刷新旧资料。
-- 每个 horizon 为 `id/period/direction/structure/change/basis/confirmation/refs/counter_refs`。period 为模型选择的分析期限；direction 为 BULLISH、BEARISH、NEUTRAL、UNKNOWN，confirmation 为 CONFIRMED、PARTIAL、PENDING、UNKNOWN。未知不写中性。
-- resonance 和 reversal 均为 `{status,periods,assessment}`，periods 引用本市场已评估 horizon id。共振状态为 ALIGNED、CONFLICTED、NOT_ESTABLISHED、UNKNOWN；反转为 CONFIRMED、FORMING、NOT_CONFIRMED、UNKNOWN。assessment 解释判断、冲突及适用范围，不按状态名机械推导交易。
-
-summary 给已经完成取舍的综合方向、适用周期及主导理由，说明不同期限如何影响当前判断，不以“各有支持”或冲突信号并列代替结论；basis 给决定性理由；conflicts 在内部保留可能改变判断的反证及其当前影响。确认程度如实保留，不能为语气明确而提高事实确认级别。这些字段不自动成为正文栏目。
-
+按当前可验证的主要路径、最强反例、现价要求和投资期限说明可确认与仍有分歧的部分。
 ## 分歧区
 
 优先从近期成交、买卖力量和价格反应的累积形成上下沿，未触价也可提出有依据的候选。4 小时只是观察窗口示例，模型按证据选择窗口；数据窗口与未来适用周期分别说明。不能将窗口最高/最低价机械当作边界，也不能先选历史极值再补理由。然后检查历史区域是否仍有解释力；旧记录可被否定，不能默认有效。主要分歧区、内部短线关口、历史结构锚和建议价位分别表达，建议价位仍归 recommendations。内部关口穿越不自动成为整体越界或中期反转。没有真实公开订单簿证据，不把已成交买卖力量说成未成交挂单。
@@ -52,25 +41,4 @@ summary 给已经完成取舍的综合方向、适用周期及主导理由，说
 - 活跃区域必须接续。修改范围说明原因；退出填 retirement_reason；被替代时新区 supersedes 引用旧 id，旧项显式 RETIRED。后续轮次可省略已明确退出项，有效基线仍按 id 承接此前退休记录；省略不擦除可供后续纠正引用的历史身份，也不使正式旧版 ACTIVE 复活。
 
 ## 小时与研究入口
-
-revision 5 及以后的 run-prepare 首先返回纯市场 context、market_template 和原始引用入口。填写后先用 `run-advance --stage market --check-only` 导出实际合成候选，使用返回的 review_read 和 `run-read`，沿 next_cursor 输出 read_set.market_review 的全部 required，完整理解后再按证据审阅所有公开字段。去重只复用精确相同内容；对象身份、不同条件和末段均保留。输出截断则在同cursor缩小max-characters重读；只抽取字段或文件解析不算完整回读。assessment_summary、changes_since_hour/deep 及适用性等摘要按真实消费边界核验：同一完整对象内明确且唯一的交易所、产品、单位和窗口可共享，不要求每句重复。脱离对象的摘录必须保留或明确承接必要限定，不能依靠消费者未获得的旁文或refs，也不能将多所价格主语延伸到单所成交。历史摘要对照原证据核验；范围含混时在本轮结果澄清，保留旧记录及原研究身份，不据含混输入形成无条件规划。修正后重新预检并回读；完成模型审阅后另行用 `run-advance --stage market --input <market_candidate>` 冻结同一候选，才返回 portfolio_context。预检仅检查结构与绑定，不证明语义通过，不增加关键词判断或已审阅标签。按原 observation_template 填仓位 recommendation_checks 与 main_evaluation，再 `--stage observe`；市场字段由冻结结果承接，不重新生成。完整 sensing-context 仅供确定性校验，不作为市场阶段模型材料。
-
-独立研究作者 通过 `research-read --phase independent` 读取公开包并先完成上述 JSON；登记真实独立结果后，通过 `--phase portfolio --independent-id <id>` 读取事实，追加个人应对。主执行者 映射的 outlook、factor_assessment 和市场正文必须与冻结结果一致，再交当前合格研究作者审阅完整候选。公开证据需要修正时，在同一研究中由当前阶段研究作者返回修正后的纯市场 JSON，用 `research-market-amendment --independent <id> --rollout <真实父运行> --dispatch <followup调用> --returned <真实返回> [--additional <冻结补证目录>]` 记录为续研修正；保留原独立来源，不能把已见过仓位的续研重标为全新独立研究。原生代理运行用 `--rollout <代理真实运行> --turn <已完成轮次>` 替代 `--dispatch/--returned`，同样校验实际研究作者回复。随后重新映射并审阅。
-
-## 报告与兼容
-
-MARKET_UPDATE 绑定正式报告 result_id/report_hash、本轮 observation_id 和 factor evidence_id，用于本轮市场核验、分歧区状态和突破迹象。它不采纳新周期、不生成新正式交易价位。当前 observation 与补充原文必须实际进入报告材料；市场适用性与仓位适用性分别说明。
-
-手机以最终正文AUTHORED_REPORT_V1按[研判与报告的职责边界](mobile-report.md#研判与报告的职责边界)表达币安QQQ、VOO和BTC的综合结果，不重新解释或排列因子。共振、反转、分歧区及双向风险在内部完整维护，正文保留实际影响当前判断和安排的部分，不要求独立栏目或block字段。SPX/NDX继续作为底层研究；产品报价和区域见[币安产品口径](equity-products.md)。个人建议及其有效性与市场判断保持业务归属清楚。市场结论及价格风险只绑定纯市场字段或公开证据，不能摘录混合旧正文或仓位适配结果。冻结前核对结论、依据、安排与必要限制；新稿实际回读逐字一致，历史稿按原格式恢复。
-
-历史 revision 1—4 保持原格式回读，不补造共振或分歧区记录。首次 revision 5 实际评估缺项，已撤回价位不复活。程序测试、冻结回放、正式采纳、自然观察及真实送达分别验收；未发生的自然场景保持未验证。
-
-历史 horizon 的 forward 时窗、兑现核验及区域 evidence_kind/limitations 按[原接口](v4-contract.md)读取。当前研究及独立结果交接见[交易系统闭环](closed-loop.md)。
-
-公开阶段只接收公共方法任务，不接收组合任务。个人文件是否存在不限制公开分析；同一公开证据、尺度、方法和截止下，个人输入不改变方向、同尺度拐点、证据链、公开价值及验证关系。该独立性保留至报告全文，个人成本、保护目标和执行缺口不得反向成为市场依据；具体产品公开成本缺口仍由自身证据限制。历史混合正文不进入公开输入，报告中的历史显示仅用于已交付含义比较。
-
-非价格外部事实继续使用原冻结 RawRef。`evidence.observation_refs(bundle,directory,source_id)` 返回由原字节确定性解析的 `/$facts/<id>` 引用；解析能力不存在或原件不足时没有可授予记录。记录保留实际数值、主体、产品、口径、单位、经济期次，以及事件、披露和获知时间；预测、作者解读和缺原件的文本不能变成已发生经济事实。`period_kind` 支持未知下一日期的过程命题；原预期明确指定的期次或 as_of 仍严格匹配。整段形成前或跨形成时点的汇总，不能用后日披露倒算形成后的经济支持。Yahoo指数点、ETF每股价与黄金实物不互换，明确实际完整bar收盘时钟才供后验验证。
-
-锁定输入回放通过原 `market_observation.normalize_locked` 重算数据与窗口，保留真实原取数URL、字节hash和retrieved_at，并明示 `FROZEN_RAW_REPLAY`；未锁维度为 `NOT_IN_LOCK`，部分覆盖继续是缺口。派生容器是 `UNTRUSTED_LEAD`，原PUBLIC_RAW才支持初判与事实验证；回放、归档和合同通过均不授予市场兑现。
-
-后继作者与原公开来源分别核验，原作者不活跃不要求恢复旧线程。新作者读取确切公开投影再处理个人或候选；新 spawn、后继 followup 的来源参数和实际验证范围见 [研究阶段承接](v4-contract.md#研究阶段承接)。
+公开入口用 `trading.open`、`trading.public`、`trading.market`。问题有具体决策影响和关闭时间才登记 `trading.research`，条件关闭后不回放或续期。

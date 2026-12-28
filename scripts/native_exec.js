@@ -14,14 +14,27 @@
         || !request.argv[0] || typeof request.workdir !== 'string'
         || !request.workdir.startsWith('/')) throw Error('key, argv and absolute workdir required');
     // Polling budgets do not change the identity of the actual invocation.
-    return JSON.stringify([request.argv, request.workdir, request.sandbox_permissions || 'use_default']);
+    const parts = [request.argv, request.workdir, request.sandbox_permissions || 'use_default'];
+    if (request.stdinFile !== undefined) {
+      if (typeof request.stdinFile !== 'string' || !request.stdinFile.startsWith('/')
+          || /[\0\r\n]/.test(request.stdinFile)) throw Error('use an absolute path to an immutable input');
+      parts.push(request.stdinFile);
+    }
+    return JSON.stringify(parts);
   }
   function receipt(value, reused) {
     return {key:value.key, state:value.state, session_id:value.session_id,
       exit_code:value.exit_code, reused, native:copy(value.native ?? null),
       error:value.error || null};
   }
-  function save(value) { store(prefix + value.key, copy(value)); }
+  function save(value) {
+    const saved = copy(value);
+    if (value.keepOutput === false) {
+      // Retain execution identity and observed status, never the body.
+      for (const r of [saved.native, ...saved.history]) if (r) delete r.output;
+    }
+    store(prefix + value.key, saved);
+  }
   function accept(value, raw) {
     value.error = null;
     value.native = copy(raw);
@@ -55,12 +68,13 @@
       return receipt(prior, true);
     }
     const value = {key:request.key, signature, state:'STARTING', session_id:null,
-      exit_code:null, native:null, history:[], failures:[], error:null};
+      exit_code:null, native:null, history:[], failures:[], error:null, keepOutput:request.keepOutput !== false};
     // Reserve synchronously before the first await, including concurrent callers.
     save(value);
     try {
       return accept(value, await tools.exec_command({
-        cmd:'exec ' + request.argv.map(quote).join(' '), workdir:request.workdir,
+        cmd:'exec ' + request.argv.map(quote).join(' ') +
+          (request.stdinFile === undefined ? '' : ' < ' + quote(request.stdinFile)), workdir:request.workdir,
         login:false, yield_time_ms:request.yield_time_ms ?? 1000,
         max_output_tokens:request.max_output_tokens ?? 2000,
         // Omission uses the host's policy; some hosts reject even an explicit
@@ -80,16 +94,40 @@
     save(value);
     try {
       return accept(value, await tools.write_stdin({session_id:value.session_id,
-        chars:'', yield_time_ms:options.yield_time_ms ?? 1000,
+        chars:'', yield_time_ms:options.yield_time_ms ?? 30000,
         max_output_tokens:options.max_output_tokens ?? 2000}));
     } catch (error) { return unknown(value, error); }
   }
   // One native invocation. Never replay a write, even after a lost reply.
   async function run(request) {
-    let result = await submit({...request, yield_time_ms:request.yield_time_ms ?? 20000});
-    if (result.state === 'RUNNING') {
-      result = await poll(request.key, {yield_time_ms:30000,
-        max_output_tokens:request.max_output_tokens});
+    let result = await submit({...request, yield_time_ms:request.yield_time_ms ?? 30000});
+    const outputs = [];
+    if (request.keepOutput === false && result.native?.output) outputs.push(result.native.output);
+    // Stay with the original native session. The outer functions.exec cell
+    // can yield to the caller without restarting or shortening this wait.
+    for (let i = 0; result.state === 'RUNNING' && i < 3; i++) {
+      result = await poll(request.key, {yield_time_ms:60000, max_output_tokens:request.max_output_tokens});
+      if (request.keepOutput === false && result.native?.output) outputs.push(result.native.output);
+    }
+    if (outputs.length) result.output = outputs.join('');
+    return result;
+  }
+  // Only independent reads can share this admission. A write is still a
+  // separate, explicitly named invocation with its own recovery receipt.
+  async function reads(requests) {
+    if (!Array.isArray(requests) || !requests.length || requests.length > 16 ||
+        requests.some(r => r.readOnly !== true) ||
+        new Set(requests.map(r => r.key)).size !== requests.length)
+      throw Error('supply distinct independent readOnly invocations');
+    const result = [];
+    for (let i = 0; i < requests.length; i += 4) {
+      const page = requests.slice(i, i + 4);
+      const settled = await Promise.allSettled(page.map(run));
+      for (let j = 0; j < page.length; j++) {
+        const r = settled[j];
+        result.push(r.status === 'fulfilled' ? r.value :
+          {key:page[j].key, state:'UNKNOWN', error:String(r.reason)});
+      }
     }
     return result;
   }
@@ -292,5 +330,5 @@
     }
     return {items, gaps};
   }
-  return {submit, poll, run, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};
+  return {submit, poll, run, reads, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};
 })

@@ -1,6 +1,6 @@
 """MySQL schema. JSON originals live in content storage, not JSON reserialization."""
 
-VERSION = 1
+VERSION = 2
 
 DDL = (
     """CREATE TABLE IF NOT EXISTS projection_sources (
@@ -35,6 +35,31 @@ DDL = (
         PRIMARY KEY (entity_key,version), INDEX versions_known (entity_key,known_ms),
         FOREIGN KEY(entity_key) REFERENCES entities(entity_key),
         FOREIGN KEY(digest) REFERENCES blobs(digest))""",
+    """CREATE TABLE IF NOT EXISTS revision_sequences (
+        entity_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+        last_version BIGINT NOT NULL, business_day CHAR(8) NOT NULL, ordinal BIGINT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS revision_index (
+        entity_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        version BIGINT NOT NULL, business_day CHAR(8) NOT NULL, ordinal BIGINT NOT NULL,
+        previous_version BIGINT NULL, successor_version BIGINT NULL, replaced_ms BIGINT NULL,
+        valid_until_ms BIGINT NULL, required_until_ms BIGINT NULL,
+        PRIMARY KEY(entity_key,version), UNIQUE KEY revision_label(entity_key,business_day,ordinal),
+        INDEX revision_expiry(required_until_ms,entity_key,version),
+        FOREIGN KEY(entity_key,version) REFERENCES entity_versions(entity_key,version) ON DELETE CASCADE)""",
+    """CREATE TABLE IF NOT EXISTS account_parts (
+        manifest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        PRIMARY KEY(manifest,digest), INDEX part_digest(digest),
+        FOREIGN KEY(manifest) REFERENCES blobs(digest) ON DELETE CASCADE,
+        FOREIGN KEY(digest) REFERENCES blobs(digest))""",
+    """CREATE TABLE IF NOT EXISTS revision_links (
+        entity_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        version BIGINT NOT NULL, target_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        target_version BIGINT NOT NULL, target_type VARCHAR(16) NOT NULL,
+        digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        PRIMARY KEY(entity_key,version,target_key,target_version,target_type,digest),
+        INDEX linked_revision(target_key,target_version,target_type),
+        FOREIGN KEY(entity_key,version) REFERENCES entity_versions(entity_key,version) ON DELETE CASCADE)""",
     """CREATE TABLE IF NOT EXISTS dependencies (
         source_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
         source_version BIGINT NOT NULL,
@@ -84,13 +109,25 @@ DDL = (
         series VARCHAR(191) COLLATE utf8mb4_bin NOT NULL, known_ms BIGINT NOT NULL,
         source_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
         FOREIGN KEY(source_digest) REFERENCES blobs(digest), INDEX retrieval_time(known_ms))""",
+    """CREATE TABLE IF NOT EXISTS content_epoch (
+        singleton TINYINT PRIMARY KEY, revision BIGINT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS expiry_progress (
+        singleton TINYINT PRIMARY KEY,
+        selection CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        completed_pages BIGINT NOT NULL, counts_json JSON NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS operation_fences (
+        identity_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY)""",
+    """CREATE TABLE IF NOT EXISTS pending_unlinks (
+        digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+        byte_length BIGINT NOT NULL, retired_ms BIGINT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS operations (
         operation_id VARCHAR(191) COLLATE utf8mb4_bin PRIMARY KEY,
         request_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
         status VARCHAR(32) NOT NULL, started_ms BIGINT NOT NULL,
         finished_ms BIGINT NULL, result_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
         release_id VARCHAR(191) NULL,
-        INDEX operations_status(status,started_ms))""",
+        INDEX operations_status(status,started_ms),
+        INDEX operation_request(request_digest), INDEX operation_result(result_digest))""",
     """CREATE TABLE IF NOT EXISTS document_recycling (
         document_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
         digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,

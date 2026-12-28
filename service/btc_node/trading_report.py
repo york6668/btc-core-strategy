@@ -409,6 +409,60 @@ def _item_label(name, item):
     return ''
 
 
+def choice_text(choice):
+    """The joint author chooses the action. Execution terms are never inferred from prose."""
+    from .trading_portfolio import spot_action
+
+    def sentence(text):
+        text = text.strip()
+        return text if text.endswith(('。', '！', '？', '.')) else text + '。'
+
+    actions, pending, schedule = [], [], {}
+    for row in choice['members'].values():
+        if row['kind'] == 'TOPUP':
+            approved, wait = [], []
+            for member in row['groups'].values():
+                label = member['label']
+                if member['decision'] == 'BUY':
+                    approved.append(label + ' ' + member['amount'] + ' U（至 ' + _display_time(member['valid_until']) + '）')
+                elif member['decision'] == 'UNRESOLVED':
+                    pending.append(label)
+                else:
+                    wait.append(label)
+            if approved:
+                actions.append('额外补仓' + '、'.join(approved) + '，确认合计 ' + row['confirmed_amount'] + ' U。')
+            if wait:
+                actions.append('、'.join(wait) + '等待。')
+        elif row['kind'] == 'MONTHLY':
+            day = row['planned_date'] or '日期待核'
+            if row['decision'] == 'UNRESOLVED':
+                phrase = '金额未定'
+            elif row['decision'] == 'SKIP':
+                phrase = '本期不投'
+            elif row['decision'] == 'DEFER':
+                phrase = '暂缓' + ('至 ' + row['defer_until'] if row.get('defer_until') else '')
+            elif row['conditional']:
+                phrase = '须先核清到款，暂不执行'
+            else:
+                phrase = row['amount'] + ' ' + row['currency']
+            schedule.setdefault((day, phrase), []).append(row['label'])
+        elif row['kind'] == 'OPPORTUNITY':
+            if row['decision'] == 'PARTICIPATE':
+                actions.append(row['asset'] + ' 新增 ' + row['amount'] + ' ' + row['currency']
+                               + '，有效至 ' + _display_time(row['valid_until']) + '。')
+            else:
+                actions.append(row['asset'] + {'WAIT': '等待', 'AVOID': '回避', 'UNRESOLVED': '金额未定'}[row['decision']] + '。')
+    if pending:
+        actions.append('、'.join(pending) + '的额外补仓金额未定。')
+    for (day, phrase), labels in schedule.items():
+        actions.append(day + ' 定投' + '、'.join(labels) + ('各' if len(labels) > 1 and phrase[0].isdigit() else '') + phrase + '。')
+    actions.append(spot_action(choice['spot']))
+    first = sentence(choice['preferred'])
+    details = ''.join(line for line in actions if line not in first)
+    return (first + details + '\n\n' + sentence(choice['reason']) + sentence(choice['switch_when'])
+            + '\n\n备选是' + sentence(choice['alternative']) + sentence(choice['opportunity_cost']) + sentence(choice['risk']))
+
+
 def portfolio_lead(joint):
     text = joint['text']
     reason = joint.get('reason')
@@ -494,6 +548,8 @@ def render(document):
     joint_leads = not document['limited'] and joint.get('placement') == 'lead'
     changes = document.get('change_leads', [])
     summary = document.get('change_summary')
+    if joint_leads:
+        parts.append('**当前安排**　' + portfolio_lead(joint))
     if summary:
         parts.append('**本轮变化**　' + summary)
     featured = {}
@@ -505,12 +561,6 @@ def render(document):
         else:
             parts.append('**本轮变化**　' + (_item_label(name, item) if name == 'market' else '') + change['quote'])
         featured.setdefault(change['path'], []).append(change['quote'])
-    if joint_leads:
-        parts.append('**本轮安排**　' + portfolio_lead(joint))
-    arrangement = document.get('arrangement_lead')
-    if arrangement:
-        parts.append('**本轮安排**　' + arrangement['quote'] + (' ' + arrangement['schedule'] if arrangement.get('schedule') else ''))
-        featured.setdefault(arrangement['path'], []).append(arrangement['quote'])
     featured_event = None
     for lead in lead_excerpts(document.get('presentation', {})):
         if document['limited']:

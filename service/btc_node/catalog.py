@@ -6,7 +6,6 @@ not translated or reset. Only immutable file formats are hardlinked to CAS.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,10 @@ import tempfile
 import uuid
 
 from .codec import Conflict, encode, fingerprint, fingerprint_file, identity, millis, sync_directory
-from .lifecycle import DAY, RETENTION_DAYS
+def expires_at(policy, timestamp_ns):
+    # Category is a path hint only. Actual execution, citations and fault
+    # closure are checked again by the lifecycle, including ACTIVE and KEY.
+    return timestamp_ns // 1000000 if policy in ('CACHE', 'RUN', 'RAW') else None
 
 
 def safe_path(root, relative):
@@ -423,8 +425,7 @@ class Catalog:
             for row in group:
                 relative = row['path']
                 policy = 'KEY' if relative in archived else 'ACTIVE' if is_protected(relative) else (default_retention or retention(relative))
-                ttl = RETENTION_DAYS[policy]
-                expires = row['source_mtime_ns'] // 1000000 + ttl * DAY if ttl else None
+                expires = expires_at(policy, row['source_mtime_ns'])
                 if row['retention_class'] != policy or row['expires_ms'] != expires:
                     self.db.execute('UPDATE documents SET retention_class=%s,expires_ms=%s WHERE document_key=%s',
                                     (policy, expires, row['document_key']))
@@ -498,8 +499,7 @@ class Catalog:
                     immutable = immutable or (original.is_file() and original.samefile(path))
                 source_mtime_ns = prior['source_mtime_ns'] if immutable else stat.st_mtime_ns
                 policy = 'ACTIVE' if is_protected(relative) else (default_retention or retention(relative))
-                ttl = RETENTION_DAYS[policy]
-                expires = source_mtime_ns // 1000000 + ttl * DAY if ttl else None
+                expires = expires_at(policy, source_mtime_ns)
                 if not path.is_symlink() and (name == 'failure-receipt.json' or name.endswith(('-failure.json', '-error.json'))):
                     from .failures import is_receipt
                     raw = path.read_bytes()
@@ -510,7 +510,7 @@ class Catalog:
                     if failure:
                         closed = self.db.metadata('failure:' + identity(namespace, relative))
                         if policy != 'ACTIVE' and closed and closed['digest'] == fingerprint(raw):
-                            policy, expires = 'FAILURE_CLOSED', closed['closed_ms'] + 14 * DAY
+                            policy, expires = 'FAILURE_CLOSED', closed['closed_ms']
                         else:
                             policy, expires = 'ACTIVE', None
                 prior = existing.get(relative)

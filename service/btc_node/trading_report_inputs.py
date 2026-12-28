@@ -83,7 +83,7 @@ def _fields(source, names):
 
 
 def _conditions(result):
-    return [_fields(item, ('id', 'review_of', 'market_condition', 'criterion', 'review_at', 'observation_end'))
+    return [_fields(item, ('id', 'review_of', 'market_condition', 'criterion', 'review_at', 'observation_end', 'close_at'))
             for item in result['conditions']]
 
 
@@ -101,8 +101,6 @@ def previous_display(base):
         display['additional_lead'] = presentation['additional_lead']
     if base.get('portfolio_conclusion', {}).get('placement') == 'lead':
         display['portfolio_conclusion'] = portfolio_lead(base['portfolio_conclusion'])
-    if base.get('arrangement_lead'):
-        display['arrangement_lead'] = base['arrangement_lead']
     if base.get('change_summary'):
         display['change_summary'] = base['change_summary']
     elif base.get('change_leads'):
@@ -326,31 +324,14 @@ def intraday_presentation(db, document, base, notices, market, other_subjects, *
                     sources.discard(risk['source'])
         if 0 < len(selected) < len(risks):
             cuts['risks.conditions'] = selected
-    # A public-only update carries each current personal action in its own item.
-    # The full joint explanation remains with the portfolio source and in the daily edition.
-    if affected and all(not p.startswith('allocation.') for p in affected | pending) and document.get('portfolio_conclusion'):
-        topup = next((s for s, t in terms.items() if t.get('kind') == 'TOPUP' and not t.get('unavailable')), None)
-        if topup:
-            source = modules['allocation'][topup]
-            first = sentences(source)[:2]
-            if first:
-                end = source.index(first[-1]) + len(first[-1])
-                lead = {'path': 'allocation.' + topup, 'quote': source[:end]}
-                monthly = {s: t for s, t in terms.items() if t.get('kind') == 'MONTHLY'}
-                dates = {t.get('planned_date') for t in monthly.values()}
-                if (len(dates) == 1 and None not in dates and all(t.get('decision') == 'CONTINUE' and
-                        all(t.get(k) == previous_terms.get(s, {}).get(k) for k in ('planned_date', 'amount', 'currency'))
-                        for s, t in monthly.items())):
-                    lead['schedule'] = f"{dates.pop()} 的 {len(monthly)} 组定投照原安排。"
-                document['arrangement_lead'] = lead
-                document['portfolio_conclusion']['placement'] = 'members'
+    # The lead is the approved joint choice. A single basket cannot speak for the portfolio.
     if cuts:
         document['presentation'] = {**document.get('presentation', {}), 'shorten': cuts}
 
 
 def _shared_limit(document, records):
-    """Return display edits only for one common constraint on the same unresolved baskets."""
-    from .trading_report import exact_passage, sentences
+    """Merge identical complete constraints only on the very same dated account."""
+    from .trading_report import _sentence_spans, displayed_modules, sentences
     terms = document['allocation_terms']
     monthly = {s for s, t in terms.items() if t.get('kind') == 'MONTHLY'}
     extra = [s for s, t in terms.items() if t.get('kind') == 'TOPUP']
@@ -360,78 +341,68 @@ def _shared_limit(document, records):
     scope = monthly | {topup}
     order = [s for s in document['member_order'] if s in scope]
     dates = {terms[s].get('planned_date') for s in monthly}
-    if (set(order) != scope or order[0] == topup or not scope <= records.keys()
+    if (set(order) != scope or len(order) != len(scope) or not scope <= records.keys()
             or len(dates) != 1 or None in dates or any(terms[s].get('unavailable') for s in scope)):
         return
-    source = document['modules']['allocation']
+    basis = [(records[s]['payload'].get('account_basis') or {}).get('snapshot') for s in order]
+    if not basis[0] or any(snapshot != basis[0] for snapshot in basis):
+        return
+    source = displayed_modules(document)['allocation']
     results = {s: records[s]['payload']['result'] for s in scope}
-    if any(results[s]['decision'] != 'UNRESOLVED' or terms[s].get('decision') != 'UNRESOLVED'
-           or source.get(s) != allocation_decision_text(records[s]['payload']) for s in scope):
-        return
     groups = results[topup]['topup'].get('groups', {})
-    risk = results[topup].get('risk')
-    if not risk or not risk.endswith('。') or groups.keys() != monthly:
+    if groups.keys() != monthly or any(not source.get(s) or results[s]['decision'] != terms[s].get('decision')
+                                       for s in order):
         return
-    review = groups[order[0]]['reconsider_when']
-    if (not review.startswith(risk) or not review[len(risk):].strip() or not exact_passage(review, risk)
-            or source[topup].count(' ' + review) != len(groups) or source[topup].count(risk) != 2 * len(groups)):
+    # A similar sentence elsewhere (in a reason, price or amount) is not
+    # sufficient. The adoption must explicitly give it the same function.
+    shared = []
+    for field, other in (('risk', 'material_risk'), ('gap', 'gap')):
+        for sentence in sentences(results[topup].get(field) or ''):
+            if (sentence.endswith(('。', '！', '？', '.')) and sentence not in shared
+                    and all(sentence in sentences(results[s].get(other) or '') for s in monthly)
+                    and all(sentence in sentences(source[s]) for s in scope)):
+                shared.append(sentence)
+    criteria = []
+    for sentence in sentences(groups[next(iter(groups))].get('reconsider_when') or ''):
+        if (sentence.endswith(('。', '！', '？', '.')) and sentence not in shared + criteria
+                and all(sentence in sentences(g.get('reconsider_when') or '') for g in groups.values())
+                and sentences(source[topup]).count(sentence) == len(groups)):
+            criteria.append(sentence)
+    if not shared and not criteria:
         return
-    condition = review[len(risk):]
     cuts = {}
-    for s, group in groups.items():
-        result = results[s]
-        gap = group.get('gap', '')
-        if (group['decision'] != 'UNRESOLVED' or group['reconsider_when'] != review
-                or not gap.startswith(risk) or not gap[len(risk):].strip() or not exact_passage(gap, risk)
-                or result.get('material_risk') != risk or source[s].count(risk) != 1 or not exact_passage(source[s], risk)):
+    for s in order:
+        text = source[s]
+        protected = [*terms[s].get('required_details', ()), *terms[s].get('required_clauses', ())]
+        removed = shared + (criteria if s == topup else [])
+        for left, right in reversed(list(_sentence_spans(text))):
+            if text[left:right] in removed:
+                text = text[:left] + text[right:]
+        text = text.strip()
+        if not text:
             return
-        # The authored reason may already contain the entire appended opportunity cost.
-        text = source[s].replace(risk, '', 1)
-        cost = result.get('opportunity_cost')
-        if cost and text.endswith(' ' + cost) and exact_passage(text[:-(len(cost) + 1)], cost):
-            text = text[:-(len(cost) + 1)]
         cuts['allocation.' + s] = [text]
-    # Keep each action, distinct gap, scenario and cash disposition at its own source.
-    extra_text = source[topup].replace(' ' + review, '').replace(risk, '')
-    cuts['allocation.' + topup] = [extra_text]
-    shared = risk
-    if all(results[s].get('gap', '').endswith(condition) and exact_passage(cuts['allocation.' + s][0], condition)
-           for s in monthly):
-        for s in monthly:
-            cuts['allocation.' + s][0] = cuts['allocation.' + s][0].replace(condition, '', 1)
-        shared += condition
-    else:
-        cuts['allocation.' + topup].append('各组额外补仓的复评条件　' + condition)
-    joint = document.get('portfolio_conclusion') or {}
-    summary = document.get('change_summary', '')
-    headline = joint.get('text', '')
-    facts, lead = sentences(risk), sentences(headline)
-    if (joint.get('placement') == 'lead' and facts and lead and lead[0].endswith('。')
-            and risk.startswith(facts[0]) and headline.startswith(lead[0]) and lead[0] in (facts[0], '你' + facts[0])):
-        shared = shared[len(facts[0]):].lstrip()
-        if summary.startswith(lead[0][:-1] + '，') and len(lead) > 1:
-            headline = headline[len(lead[0]):].lstrip()
-            for passage in sentences(summary)[1:]:
-                if summary.count(passage) == 1 and exact_passage(headline, passage):
-                    summary = summary.replace(passage, '', 1)
+        if s == topup and criteria:
+            cuts['allocation.' + s].append('各组额外补仓的共同复评条件　' + ''.join(criteria))
+        if any(p and p not in '\n\n'.join(cuts['allocation.' + s]) for p in protected):
+            return
     if shared:
-        cuts['allocation.' + order[0]].insert(0, '各组定投与额外补仓的共同限制　' + shared)
-    return cuts, headline, summary
+        cuts['allocation.' + order[0]].insert(0, '各组定投与额外补仓的共同限制　' + ''.join(shared))
+    return cuts
 
 
 def consolidate_allocation(document, records, notices, coverage):
     """Preserve the full frozen copy, explicit excerpts and historical rendering."""
     from .trading_report import check_allocation_amounts, lead_excerpts
     if (document.get('purpose') not in ('DAILY', 'UPDATE') or document['limited']
-            or document.get('pending_review') or document.get('arrangement_lead')):
+            or document.get('pending_review')):
         return
-    result = _shared_limit(document, records)
-    if not result:
+    cuts = _shared_limit(document, records)
+    if not cuts:
         return
-    cuts, headline, summary = result
     presentation = document.get('presentation', {})
     others = presentation.get('shorten', {})
-    if (cuts.keys() & others.keys() or not isinstance(coverage, dict)
+    if (not isinstance(coverage, dict)
             or any(not isinstance(c, dict) or not isinstance(c.get('excerpt', ''), str) for c in coverage.values())):
         return
     protected = [(lead['path'], lead['quote']) for lead in
@@ -451,10 +422,6 @@ def consolidate_allocation(document, records, notices, coverage):
         except Conflict:
             return
     document['presentation'] = {**presentation, 'shorten': {**others, **cuts}}
-    if headline:
-        document['portfolio_conclusion'] = {**document['portfolio_conclusion'], 'text': headline}
-    if summary:
-        document['change_summary'] = summary
     return True
 
 
@@ -485,6 +452,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
     plan = portfolio['payload']
     allocation['portfolio'] = binding(portfolio)
     allocation['conclusion'] = plan.get('conclusion')
+    allocation['choice'] = plan.get('choice')
     # The exact portfolio reference also addresses the full account statement and cash pool.
     if 'spot_discipline' in plan:
         allocation['spot_discipline'] = plan['spot_discipline']
@@ -508,7 +476,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
                                        'gap', 'planned_date', 'defer_until', 'material_risk', 'value_zone', 'valid_until', 'plan_steps')))
         if 'groups' in choice.get('topup', {}):
             member.update({key: choice['topup'][key] for key in ('groups', 'cash', 'combined', 'retained', 'retention_reason')})
-            member.update(_fields(choice['topup'], ('decision_version', 'recommended_total', 'outstanding')))
+            member.update(_fields(choice['topup'], ('decision_version', 'confirmed_amount', 'approved_groups', 'pending_groups', 'conditional_amounts', 'outstanding')))
             # Older decisions stored the observation time only in their pinned account basis.
             cash = member['cash']
             if 'eligible_as_of' not in cash and cash.get('eligible') is not None:

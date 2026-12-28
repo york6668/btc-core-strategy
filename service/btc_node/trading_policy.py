@@ -12,13 +12,12 @@ import json
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .codec import Conflict, encode, fingerprint, identity, utc
+from .codec import Conflict, encode, fingerprint, utc
 from .entities import Entities
 from .fact_views import NAMES
 
 
 PREFIX = 'trading/policy/'
-SEED = 'trading.policy.bootstrap'
 POSITION_SUBJECT = 'existing-position'
 POSITION_OWNER = PREFIX + POSITION_SUBJECT
 KINDS = {'MONTHLY', 'OPPORTUNITY', 'POSITION', 'TOPUP'}
@@ -424,82 +423,6 @@ def _position_refs(refs):
     return result
 
 
-def _legacy_views(db, release, files):
-    from .execution import load_methods
-    load_methods(release)
-    from v4.position_analysis import analysis_refs, economic_projection, latest, validate_spec
-
-    project = Path(db.settings['project'])
-    owner = latest(project / '.strategy/v4')
-    if not owner:
-        return {}, {}
-    raw = owner['position_analysis']
-    validate_spec(raw)
-    economic = economic_projection(raw)
-    plan = economic.get('monthly_plan')
-    clauses = _clauses(owner['source_refs'])
-    scopes, gaps = {}, {}
-
-    def verify(subject, kind, fields, refs):
-        try:
-            policy = _policy(kind, fields)
-            sources = _live_refs(refs, files)
-            _verify_fields(policy, sources)
-        except ValueError:
-            gaps[subject] = 'the confirmed wording of this scope needs review'
-        else:
-            scopes[subject] = (policy, sources)
-
-    if not plan:
-        if economic.get('baseline'):
-            verify('existing-position', 'POSITION', {'baseline': economic['baseline']}, analysis_refs(raw))
-        return scopes, gaps
-
-    for basket in plan.get('regular_baskets', []):
-        weights = basket['weights']
-        subject = basket.get('id') or 'basket-' + identity(sorted(weights))[:20]
-        scoped = {'weights': weights, 'budget': basket['amount'], 'currency': plan['currency'],
-                  'calendar': plan['month_timezone']}
-        fields = _policy('MONTHLY', scoped)['inputs']
-        references = [ref for ref in clauses if _basket_in(ref['quote'], fields)]
-        verify(subject, 'MONTHLY', scoped, references)
-
-    extra = {'budget': plan['extra_max'], 'minimum': plan['extra_min'], 'limit': plan['extra_limit'],
-             'calendar': plan['month_timezone'], 'currency': plan.get('extra_currency', plan['currency'])}
-    bounds = {Decimal(str(extra['budget'])), Decimal(str(extra['minimum']))}
-    verify('independent-opportunity', 'OPPORTUNITY', extra,
-           [ref for ref in clauses if bounds <= _number_tokens(ref['quote']) and _has_unit(ref['quote'], extra['currency'])])
-
-    short = economic.get('short_position')
-    if short:
-        # The archived record distinguishes purpose, presence and a price-only
-        # reference. Losing the latter cannot erase the actual position scope.
-        source = raw['short_position']
-        refs = [*source['source_refs'], *[ref for ref in clauses if '空单' in ref['quote']
-                                         and any(term in ref['quote'] for term in ('补偿', '动态条件'))]]
-        short.pop('entry_reference', None)
-        verify(POSITION_SUBJECT, 'POSITION', {'position': short, 'purpose': plan['short_objective']}, refs)
-    return scopes, gaps
-
-
-def seed(db, release, run):
-    """Bring forward source-verified scopes once, after the public freeze."""
-    if db.metadata(SEED) is not None:
-        return
-    files = _files(db)
-    try:
-        scopes, gaps = _legacy_views(db, release, files)
-    except (ValueError, OSError):
-        scopes, gaps = {}, {'existing-policy': 'the previous confirmed policy requires source review'}
-    objects = Entities(db)
-    for subject, (policy, refs) in scopes.items():
-        if objects.get('PROFILE', PREFIX + subject) is None:
-            _store(db, subject=subject, kind=policy['kind'], policy=policy, refs=refs, files=files,
-                   expected_version=0, run=run, active=True)
-            _verify_unchanged(db, files, refs)
-    db.metadata(SEED, {'unavailable': gaps}, write=True)
-
-
 def _scope_refs(view, files):
     refs = _position_refs(view['refs']) if view['subject'] == POSITION_SUBJECT else view['refs']
     if view['kind'] == 'POSITION' and view['applicable']:
@@ -704,8 +627,7 @@ def _confirmed_revision(objects, subject, clause, files):
                 pass
             else:
                 return {**policy, 'source_clauses': refs}
-        candidate = (objects.get('PROFILE', PREFIX + subject, version=candidate['version'] - 1)
-                     if candidate['version'] > 1 else None)
+        candidate = objects.adjacent('PROFILE', PREFIX + subject, candidate['version'])
 
 
 def version(policies, state):
@@ -728,20 +650,7 @@ def inputs(db, release, *, at=None, plan_date=None, effective_date=None):
     objects = Entities(db)
     owners = [owner for row in _owners(db) if (owner := objects.get('PROFILE', row['object_id'], as_of=at))]
     files = _known_files(db, objects, owners, at)
-    marker = db.metadata(SEED)
-    if marker is None:
-        try:
-            old, gaps = _legacy_views(db, release, files)
-        except (ValueError, OSError):
-            old, gaps = {}, {'existing-policy': 'the previous confirmed policy requires source review'}
-        current = {}
-        for subject, (policy, refs) in old.items():
-            try:
-                current[subject], _ = _scheduled_policy({'policy': policy}, refs, files)
-            except ValueError as error:
-                gaps[subject] = str(error)
-    else:
-        current, gaps = {}, dict(marker['unavailable'])
+    current, gaps = {}, {}
     ended = []
     end_dates = {}
     capture = {}
@@ -765,8 +674,7 @@ def inputs(db, release, *, at=None, plan_date=None, effective_date=None):
                 break
             if not view['applicable'] and _end_date(owner) <= applicable_date:
                 break
-            owner = (objects.get('PROFILE', owner['object_id'], version=owner['version'] - 1)
-                     if owner['version'] > 1 else None)
+            owner = objects.adjacent('PROFILE', owner['object_id'], owner['version'])
         if not owner:
             continue
         view = owner['payload']
@@ -843,7 +751,7 @@ def inputs(db, release, *, at=None, plan_date=None, effective_date=None):
             gaps.pop(subject, None)
         elif first:
             policy['first_plan_date'] = first
-    known_applicability = bool(current or (marker is not None and owners and not gaps))
+    known_applicability = bool(current or (owners and ended and not gaps))
     status = 'PARTIAL' if current and gaps else 'CURRENT' if known_applicability else (
         'CONFIRMED_POLICY_REQUIRES_RECHECK' if gaps else 'NO_CONFIRMED_POLICY')
     capture.update({s: 0 for s, p in current.items()

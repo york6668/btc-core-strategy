@@ -65,16 +65,15 @@ def _eligible(record, shown, kind):
 
 def _replacements(db, targets, known):
     """Resolve the next registered decision, never today's latest plan or a later review."""
-    keys = sorted({(entity_key(t['kind'], t['object_id']), t['version'] + 1) for t in targets})
+    keys = sorted({(entity_key(t['kind'], t['object_id']), t['version']) for t in targets})
     result = {}
     for offset in range(0, len(keys), 100):
         batch = keys[offset:offset + 100]
-        rows = db.rows('SELECT entity_key,version,known_ms,recorded_ms FROM entity_versions '
+        rows = db.rows('SELECT entity_key,version,replaced_ms FROM revision_index '
                        'WHERE (entity_key,version) IN (' + ','.join(['(%s,%s)'] * len(batch))
-                       + ') AND known_ms<=%s AND recorded_ms<=%s',
-                       (*[v for pair in batch for v in pair], known, known))
+                       + ') AND replaced_ms<=%s', (*[v for pair in batch for v in pair], known))
         for row in rows:
-            result[row['entity_key'], row['version'] - 1] = max(row['known_ms'], row['recorded_ms'])
+            result[row['entity_key'], row['version']] = row['replaced_ms']
     return result
 
 
@@ -413,6 +412,7 @@ def hedge_history(db, run, request):
     if not condition or not result.get('unit_assessment'):
         raise Conflict('select a condition of the original priced contract assessment')
     known = millis(run['known_at'])
+    require_window(record, condition['id'], {**request, 'kind': 'HEDGE'}, known)
     anchor = evaluation_start(objects, record, request, known)
     start, end = anchor['eligible_ms'], hedge_end(result, condition)
     entry_end = hedge_entry_end(result, end)
@@ -465,7 +465,8 @@ def hedge_sample(db, record, data, anchor, due, condition_id, known, evidence):
             or millis(samples['entry']['at']) >= hedge_entry_end(record['payload']['result'], due)
             or proof['end_ms'] != due or millis(data['end_at']) != due or not all(r in evidence for r in proof['evidence'])
             or samples['entry']['at'] != data['start_at'] or data['exit_price'] != samples['exit']['price']
-            or data.get('funding') != proof['funding']):
+            or data.get('funding') != proof['funding']
+            or data.get('fees_slippage') is not None or data.get('hold_cost_difference') is not None):
         raise Conflict('use the unmodified prices, window and evidence of this exact target')
     spot = samples.get('spot')
     if spot is not None and 'gap' not in spot:
@@ -601,6 +602,101 @@ def _subset_outcome(item, view):
         trial['sensitivity'] = result
 
 
+def evaluation(objects, payload, at, *, spot=False):
+    """Freeze available comparisons before observing the result or a user trade."""
+    from .retention import HOUR
+    record = {'known_ms': millis(at), 'payload': payload}
+    if spot:
+        if not (payload.get('spot_discipline') or {}).get('assessments'):
+            return []
+        questions = (q for q, _ in _spot_questions(objects, record))
+    else:
+        questions = _questions(record)
+    result = payload.get('result', {})
+    conditions = {c['id']: c for c in result.get('conditions', ())}
+    terms = []
+    for q in questions:
+        end = q.get('due_ms')
+        c = conditions.get(q.get('condition_id')) or {}
+        term = {k: v for k, v in q.items() if k in (
+            'kind', 'decision', 'condition_id', 'basket', 'asset', 'pct', 'alternative', 'due_ms',
+            'currency', 'amount', 'research_budget', 'held_quantity', 'condition_amount', 'timing', 'gap')}
+        term['basis'] = 'DELIVERED'
+        term['observations'] = ['ENTRY', 'EXIT', 'FEES', 'SLIPPAGE']
+        term['cost_basis'] = 'BOTH_LEGS_AFTER_COSTS'
+        if q['kind'] == 'HEDGE':
+            term['observations'] += ['FUNDING', 'SPOT', 'OUTSTANDING_ORDERS']
+            term['budget'] = 'PER_BTC'
+            api = ((payload['policy'].get('futures_refresh') or {}).get('readonly_api') or {})
+            tariff = api.get('commission_quote') or {}
+            if (api.get('channel') == 'MACOS_KEYCHAIN' and tariff.get('symbol') == 'BTCUSDT'
+                    and tariff.get('taker_bps') is not None and not tariff.get('gap')
+                    and tariff.get('as_of') and millis(tariff['as_of']) <= millis(at)):
+                term['fee_reference'] = {k: tariff[k] for k in ('as_of', 'taker_bps')}
+            term['quote'] = (result.get('unit_assessment') or {}).get('decision_quote')
+        elif q['kind'] == 'SPOT':
+            term.update(budget='PER_UNIT', alternative='REDUCE' if q['decision'] == 'HOLD' else 'HOLD')
+        elif q['kind'] == 'MONTHLY':
+            term.update(budget=payload['policy'].get('budget', q.get('amount')),
+                        alternative='RETAIN' if q.get('decision') == 'BUY' else 'SCHEDULED_PURCHASE')
+        else:
+            term['budget'] = q.get('research_budget') or q.get('condition_amount') or q.get('amount')
+        if (not end or end <= record['known_ms'] or not q.get('condition_id') or q.get('gap')
+                or q.get('decision') == 'UNRESOLVED' or q.get('timing') == 'REVIEW_PROXY'):
+            # A gap is a present limitation. It cannot become a retrospective task.
+            term['status'] = 'NO_COMPARABLE_BASIS'
+        else:
+            # The first scheduled hourly assessment after the complete source window.
+            # An explicitly dated disclosure may be available later.
+            close = end + HOUR
+            if c.get('observation_end') and millis(c['observation_end']) == end:
+                close = millis(c['close_at'])
+            if close <= end:
+                term.update(status='NO_COMPARABLE_BASIS', gap='NO_LATER_COLLECTION_OPPORTUNITY')
+            else:
+                term.update(close_ms=close, status='SCHEDULED')
+        terms.append(term)
+    return terms
+
+
+def report_evaluations(db, report):
+    limits = []
+    for ref in report['decisions']:
+        if ref.get('kind') != 'PLAN':
+            continue
+        objects = Entities(db)
+        record = (trading_portfolio.bound(objects, ref) if ref.get('object_id') == trading_portfolio.OBJECT_ID
+                  else dec._bound_record(objects, ref))
+        if not record['payload'].get('evaluation'):
+            continue
+        if ref.get('object_id') == trading_portfolio.OBJECT_ID:
+            if not _spot_shown(report, record):
+                continue
+        elif not _member_shown(db, report, ref, record['payload']['subject']):
+            continue
+        for term in record['payload']['evaluation']:
+            if (term.get('close_ms') or 0) > millis():
+                limits.append({'target': ref, 'kind': term['kind'], 'condition_id': term['condition_id'],
+                               'due_ms': term['due_ms'], 'close_ms': term['close_ms']})
+    return limits
+
+
+def require_window(record, condition_id, request, known):
+    for term in record['payload'].get('evaluation', ()):
+        if (term.get('condition_id') == condition_id and request.get('kind') == term['kind']
+                and all(request.get(k) == term.get(k) for k in ('basket', 'asset') if term.get(k))
+                and term.get('status') == 'SCHEDULED' and term['due_ms'] <= known < term['close_ms']
+                and millis() < term['close_ms']):
+            return term
+    raise Conflict('no open prospective measurement window for this decision')
+
+
+def _applicable(record, question, known):
+    return any(t.get('close_ms', 0) > known and t['kind'] == question['kind']
+               and all(t.get(k) == question.get(k) for k in ('condition_id', 'asset', 'basket', 'due_ms'))
+               for t in record['payload'].get('evaluation', ()))
+
+
 def _questions(record):
     """Use the original preferred alternative, never select the best performer after the fact."""
     payload = record['payload']
@@ -632,7 +728,7 @@ def _questions(record):
             recovery = group.get('recovery') or {}
             ids = recovery.get('condition_ids') or ()
             pct = (group.get('planned_pct') if group.get('decision') == 'BUY' else
-                   recovery.get('comparison', {}).get('alternative_pct') or recovery.get('conditional', {}).get('pct')
+                   (recovery.get('comparison') or {}).get('alternative_pct') or (recovery.get('conditional') or {}).get('pct')
                    or group.get('planned_pct') or recovery.get('benchmark_pct'))
             cases = group.get('cases') or []
             case = next((c for c in cases if c['pct'] == pct), None) if pct else (cases[0] if cases else None)
@@ -1049,9 +1145,11 @@ def _coverage(items, identities, results, known):
 def due_protection(db, at):
     """Surface unmeasured delivered windows, including superseded versions. No sampling or review here."""
     from .trading import destination
-    start = db.one("SELECT MIN(first_identified_ms) AS first_ms FROM entities WHERE kind='DELIVERY' "
-                   "AND scope='PERSONAL' AND product=%s AND object_id LIKE %s",
-                   (delivery._channel(destination(db)), delivery.REPORT + '%'))['first_ms']
+    start = db.one("SELECT MIN(e.first_identified_ms) AS first_ms FROM revision_index i "
+                   "JOIN entities e ON e.entity_key=i.entity_key AND i.version=e.current_version "
+                   "WHERE i.required_until_ms>%s AND e.kind='DELIVERY' "
+                   "AND e.scope='PERSONAL' AND e.product=%s AND e.object_id LIKE %s",
+                   (millis(at), delivery._channel(destination(db)), delivery.REPORT + '%'))['first_ms']
     if start is None or start >= millis(at):
         return {'as_of': at, 'due': 0, 'items': []}
     since = timestamp(start - 1)
@@ -1084,9 +1182,11 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
         raise ValueError('grouped must be a boolean')
     rows = db.rows('SELECT e.object_id,v.digest FROM entities e JOIN entity_versions v '
                    'ON e.entity_key=v.entity_key AND v.version=e.current_version '
+                   'JOIN revision_index i ON i.entity_key=v.entity_key AND i.version=v.version '
                    "WHERE e.kind='DELIVERY' AND e.scope='PERSONAL' AND e.active=0 AND e.product=%s "
-                   'AND e.object_id LIKE %s AND v.recorded_ms>=%s AND v.recorded_ms<=%s ORDER BY v.recorded_ms',
-                   (delivery._channel(destination(db)), delivery.REPORT + '%', since, known))
+                   'AND e.object_id LIKE %s AND i.required_until_ms>%s '
+                   'AND v.recorded_ms>=%s AND v.recorded_ms<=%s ORDER BY v.recorded_ms',
+                   (delivery._channel(destination(db)), delivery.REPORT + '%', max(known,millis()), since, known))
     objects, receipts, excluded = Entities(db), [], Counter()
     for row in rows:
         report = db.value(row['digest'])['payload']
@@ -1118,6 +1218,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                 continue
             seen.add(ref['version'])
             for question, basis in _spot_questions(objects, record):
+                if not _applicable(record, question, known):
+                    continue
                 item = {**question, **delivery.delayed_readback(report), 'target': ref, 'report_id': report_id,
                         'clock': 'DELIVERED', 'shown_at': timestamp(shown), 'eligible_ms': shown}
                 items.append(item)
@@ -1143,6 +1245,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                 continue
             seen.add(key)
             for question in _questions(record):
+                if not _applicable(record, question, known):
+                    continue
                 if not kind or kind == question['kind']:
                     if timing and question['timing'] != timing:
                         excluded['other_timing'] += 1

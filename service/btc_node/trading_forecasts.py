@@ -61,6 +61,9 @@ def forecast_record(db, ref):
     row = Entities(db).get('HYPOTHESIS', ref['object_id'], version=ref.get('version'))
     if not row or theses.reference(row) != ref:
         raise Conflict('event forecast version or digest differs')
+    window = row['payload'].get('window')
+    if not window or millis(window['close_at']) <= millis():
+        raise Conflict('the prospective resolution window has ended')
     return row
 
 
@@ -76,8 +79,10 @@ def pending(db, at=None):
     rows = db.rows("SELECT f.object_id FROM entities f LEFT JOIN entities r ON r.kind='REVIEW' "
                    "AND r.object_id=CONCAT(f.object_id,'/settlement') AND r.first_identified_ms<=%s "
                    "WHERE f.kind='HYPOTHESIS' AND f.first_identified_ms<=%s "
-                   "AND f.object_id LIKE %s AND r.entity_key IS NULL ORDER BY f.valid_until_ms,f.object_id",
-                   (millis(at), millis(at), PREFIX + '%'))
+                   "AND f.object_id LIKE %s AND r.entity_key IS NULL AND EXISTS ("
+                   "SELECT 1 FROM revision_index i WHERE i.entity_key=f.entity_key AND i.version=f.current_version "
+                   "AND i.required_until_ms>%s) ORDER BY f.valid_until_ms,f.object_id",
+                   (millis(at), millis(at), PREFIX + '%', max(millis(at), millis())))
     items = []
     for item in rows:
         row = Entities(db).get('HYPOTHESIS', item['object_id'])
@@ -85,7 +90,7 @@ def pending(db, at=None):
         result = result_of(db, row, at=at)
         last = result['last_decision'] if result else comparison_at(db, row, at=at)
         items.append({'forecast': theses.reference(row), 'slug': data['terms']['slug'], 'outcome': data['outcome'],
-                      'cutoff': data['cutoff'], 'prediction': data['prediction'], 'basis_mode': data['basis_mode'],
+                      'cutoff': data['cutoff'], 'window': data['window'], 'prediction': data['prediction'], 'basis_mode': data['basis_mode'],
                       'settlement_status': result['status'] if result else None,
                       'latest_decision': last and {'review': last['review'], **{
                           k: last['comparison'][k] for k in ('assessed_at', 'conclusion', 'probability')}}})
@@ -114,7 +119,7 @@ def odds_exposed(db, terms, evidence):
 
 
 def register(db, run, snapshot, *, terms, outcome, prediction, basis, invalidation, evidence, seen_odds,
-             cutoff=None, probability=None):
+             review_at, close_at, impact, cutoff=None, probability=None):
     from .trading import plain
     if snapshot.get('market_binding'):
         raise Conflict('record the initial forecast in the public phase before final adoption')
@@ -127,6 +132,8 @@ def register(db, run, snapshot, *, terms, outcome, prediction, basis, invalidati
     deadline = stamp(cutoff or terms['end_at'])
     if not millis(run['known_at']) < millis(deadline) <= millis(terms['end_at']):
         raise ValueError('the forecast must precede the effective outcome cutoff')
+    if not millis(deadline) <= millis(review_at) < millis(close_at):
+        raise ValueError('forecast review begins at or after the event and closes at the last useful publication')
     theses.source_index(db, evidence, run['known_at'])
     seen_odds = seen_odds or odds_exposed(db, terms, evidence)
     row_id = PREFIX + terms['condition_id']
@@ -134,6 +141,8 @@ def register(db, run, snapshot, *, terms, outcome, prediction, basis, invalidati
     data = {'terms': terms, 'outcome': outcome, 'prediction': plain(prediction, 'initial prediction'),
             'basis': plain(basis, 'initial evidence and reasoning'), 'invalidation': plain(invalidation, 'invalidation'),
             'cutoff': deadline, 'probability': interval(probability),
+            'window': {'observation_end': deadline, 'review_at': stamp(review_at), 'close_at': stamp(close_at),
+                       'impact': plain(impact, 'decision affected by this event')},
             'basis_mode': 'MARKET_AWARE' if seen_odds else 'PRE_QUOTE'}
     if existing:
         if any(existing['payload'].get(key) != value for key, value in data.items() if key != 'basis_mode'):
@@ -198,8 +207,10 @@ def history(db, *, after='', limit=50, at=None):
     at = at or stamp()
     rows = db.rows("SELECT f.object_id FROM entities f JOIN entities r ON r.kind='REVIEW' "
                    "AND r.object_id=CONCAT(f.object_id,'/settlement') WHERE f.kind='HYPOTHESIS' "
-                   "AND r.first_identified_ms<=%s AND f.object_id LIKE %s AND f.object_id>%s ORDER BY f.object_id LIMIT %s",
-                   (millis(at), PREFIX + '%', after, limit + 1))
+                   "AND r.first_identified_ms<=%s AND f.object_id LIKE %s AND f.object_id>%s AND EXISTS ("
+                   "SELECT 1 FROM revision_index i WHERE i.entity_key=f.entity_key AND i.version=f.current_version "
+                   "AND i.required_until_ms>%s) ORDER BY f.object_id LIMIT %s",
+                   (millis(at), PREFIX + '%', after, max(millis(at), millis()), limit + 1))
     records = []
     for item in rows[:limit]:
         forecast = Entities(db).get('HYPOTHESIS', item['object_id'])
@@ -241,6 +252,8 @@ def quote(db, run, snapshot, *, forecast, receipt=None, failure=None):
     if snapshot.get('market_binding'):
         raise Conflict('record the comparison quote before final market adoption')
     row = forecast_record(db, forecast)
+    if millis(run['known_at']) >= millis(row['payload']['cutoff']):
+        raise Conflict('the event has passed its prospective comparison cutoff')
     entry = snapshot.get('event_forecasts', {}).get(row['payload']['terms']['slug'], {'forecast': forecast})
     if entry.get('quote', {}).get('status') not in (None, 'UNAVAILABLE'):
         return entry
@@ -372,6 +385,8 @@ def settle(db, run, snapshot, *, forecast, receipt, evidence=None, observed_valu
     if snapshot.get('market_binding'):
         raise Conflict('settle the original public question before adopting the next market decision')
     row = forecast_record(db, forecast)
+    if millis(run['known_at']) < millis(row['payload']['window']['review_at']):
+        raise Conflict('forecast resolution has not reached its scheduled publication check')
     prior = result_of(db, row)
     if prior and prior['status'] in events.FINAL_SETTLEMENTS:
         return prior

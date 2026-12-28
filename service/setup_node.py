@@ -58,10 +58,10 @@ def prepare(node_path, data, docker, compose_project, source):
                 'container_node_config': str(data / 'container-node.json'),
                 'host_node_config': str(node_path.resolve()),
                 'observation_db': node['observation_db'], 'maintenance_enabled': False,
-                'recycle_grace_hours': 48, 'compatibility_root': str(native_project / '.strategy'),
+                'compatibility_root': str(native_project / '.strategy'),
                 # Keep immutable backup content on the evidence mount. A sibling
                 # bind mount can return EXDEV even when host st_dev is identical.
-                'backup_directory': str(project / '.backups'), 'backup_retention_days': 7,
+                'backup_directory': str(project / '.backups'),
                 'auxiliary_namespaces': {name:str(data/path) for name,path in
                     (('native_inputs','native-inputs'),('native_proofs','native-proofs'),('facts','native-facts'))},
                 'capacity_paths': [str(data/name) for name in ('native-proofs','native-inputs','native-facts','journal')],

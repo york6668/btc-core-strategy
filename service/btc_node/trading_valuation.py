@@ -1,0 +1,237 @@
+"""Product-specific economic inputs, priced separately from the investor's access to the product."""
+from __future__ import annotations
+
+from decimal import Decimal
+import re
+
+from .codec import Conflict, millis
+from . import trading_decisions as dec
+
+# A gap is an explicit input. Do not infer demand from turnover, collections
+# from contracts, or the rights of a token holder from the underlying quote.
+EQUITY = ('cash_cost', 'capex', 'cash_runway', 'net_debt', 'diluted_shares',
+          'shares_per_token', 'fx_to_quote', 'exit_haircut_pct', 'fcf_multiple')
+DRIVERS = {
+    'BNB': ('paying_demand', 'holding_demand', 'staking_net', 'circulating', 'burn', 'release'),
+    'MINIMAXB': ('paid_conversion', 'collections', 'inference_cost', 'gross_margin', *EQUITY),
+    'ZHIPUB': ('api_collections', 'deployment_collections', 'receivable_days', 'gross_margin', *EQUITY),
+}
+CASES = ('base', 'adverse', 'delayed')
+
+
+def requests(snapshot):
+    out = {}
+    for asset, fields in DRIVERS.items():
+        item = snapshot.get('holding_inputs', {}).get(asset, {})
+        if asset == 'BNB':
+            fact = item.get('BNBUSDT') or {}
+            mark, source, observed, basis = fact.get('close'), fact.get('source'), fact.get('day'), 'DAILY_CLOSE'
+        else:
+            fact = (snapshot.get('bstocks') or {}).get('quotes', {}).get(asset) or {}
+            mark, source = fact.get('askPrice'), fact.get('evidence')
+            observed, basis = fact.get('observed_at'), 'ASK_BEFORE_COSTS'
+        entry = {'value': mark, 'unit': 'USDT', 'source': source, 'basis': 'REFERENCE',
+                 'quote': str(mark)} if mark is not None and source else None
+        out[asset] = {'entry': entry, 'drivers': list(fields), 'available': sorted(item), 'currency': 'USDT',
+                      'price': mark, 'observed': observed, 'source': source, 'basis': basis,
+                      'fee_exclusive_break_even': mark,
+                      'unit': 'USDT', 'per_unit': asset,
+                      'bridge': ('Non-overlapping persistent paying and holding balances in USDT, divided by '
+                                 'circulating BNB after release and burns. Staking change tests persistence only.'
+                                 if asset == 'BNB' else
+                                 'Annual collections less cash costs and capital spending, valued at an evidenced '
+                                 'FCF multiple, less net debt, per diluted share. Convert rights, FX and exit discount.')}
+    return out
+
+
+def check_prices(snapshot, valuations):
+    # Prices absent from the original snapshot never become zeros. A stale
+    # public reference cannot displace an available observation for the asset.
+    current = requests(snapshot)
+    for name, valuation in valuations.items():
+        if not isinstance(valuation, dict):
+            raise ValueError('valuation must be an object')
+        for asset in set(valuation.get('assets', [name])) & current.keys():
+            actual = current[asset]['entry']
+            entry = (valuation.get('value_drivers') or {}).get('entry')
+            if actual and (not entry or entry.get('basis') != 'REFERENCE' or (
+                    entry.get('source') != actual['source'] or entry.get('unit') != actual['unit']
+                    or dec._decimal(entry.get('value'), 'same observation') != Decimal(str(actual['value'])))):
+                raise Conflict('compare current trading.public.driver_requests.' + asset + '.entry, before investor-specific costs')
+
+
+def _numbers(values):
+    return {k: dec._decimal(v, k, signed=k in ('net_debt','staking_net','gross_margin')) for k,v in values.items()}
+
+
+def ranges(estimate, drivers):
+    # The service, not the caller, computes the value from scenario inputs.
+    # Reject a supplied duplicate that disagrees with the calculated result.
+    asset = estimate.get('asset')
+    if asset not in DRIVERS or not isinstance(drivers, dict) or not drivers.get('cases'):
+        return estimate
+    intervals = dict(estimate.get('ranges', {}))
+    for label in CASES:
+        raw = drivers['cases'].get(label)
+        if not isinstance(raw, dict):
+            raise ValueError('supply all three economic scenarios')
+        result = {}
+        for side in ('low', 'high'):
+            values = raw.get(side)
+            if not isinstance(values, dict) or set(values) != set(DRIVERS[asset]):
+                raise ValueError('each scenario endpoint requires every operating assumption')
+            supported = _required(asset, _numbers(values), Decimal(0))['supported_value']
+            if label in intervals and dec._decimal(intervals[label].get(side), 'endpoint') != supported:
+                raise Conflict('supplied range disagrees with the economic inputs')
+            result[side] = dec._amount_text(supported)
+        intervals[label] = result
+    return {**estimate, 'ranges': intervals}
+
+
+def compare_offer(terms, case):
+    # An investor's actual all-in cost can differ from the public reference.
+    # Do not reject a cheaper live offer on the strength of a stale higher mark.
+    outcome = {}
+    for item in terms.values():
+        drivers = item.get('value_drivers') or {}
+        if not drivers.get('cases'):
+            continue
+        asset = item['holding_estimate']['asset']
+        unit = case.get('leg_values', {}).get(asset, {}).get('entry')
+        if not unit:
+            continue
+        target = Decimal(unit) * (1 + Decimal(drivers['return_pct']) / 100)
+        ceiling = max(Decimal(c['high']['supported_value']) for c in drivers['cases'].values())
+        floor = min(Decimal(c['low']['supported_value']) for c in drivers['cases'].values())
+        outcome[asset] = {'minimum_terminal_value': dec._amount_text(target),
+                         'comparison': 'BELOW_THRESHOLD' if ceiling < target else
+                         'STRADDLES_THRESHOLD' if floor < target else 'ABOVE_THRESHOLD'}
+    return outcome
+
+
+def _required(asset, values, entry):
+    """Reverse the supported bridge, without manufacturing a valuation from the price."""
+    if asset == 'BNB':
+        supply = values['circulating'] + values['release'] - values['burn']
+        if supply <= 0:
+            raise ValueError('effective circulating supply must be positive')
+        return {'effective_supply': supply, 'required_sticky_balances': entry * supply,
+                'supported_value': (values['paying_demand'] + values['holding_demand']) / supply}
+    shares = values['diluted_shares']
+    factor = (values['shares_per_token'] * values['fx_to_quote']
+              * (1 - values['exit_haircut_pct'] / 100))
+    multiple = values['fcf_multiple']
+    if min(shares, factor, multiple) <= 0:
+        raise ValueError('require positive diluted shares, product conversion and supported FCF multiple')
+    receipts = (values['collections'] if asset == 'MINIMAXB' else
+                values['api_collections'] + values['deployment_collections'])
+    # Inference cost is already inside cash costs. Collections already
+    # reflect actual settlement and working capital. Never subtract either twice.
+    expenses = values['cash_cost'] + values['capex']
+    if values.get('inference_cost', 0) > values['cash_cost']:
+        raise ValueError('cash costs must include the full inference expense')
+    required = (entry / factor * shares + values['net_debt']) / multiple
+    equity = (receipts - expenses) * multiple - values['net_debt']
+    return {'required_free_cash_flow': required, 'required_collections': required + expenses,
+            'supported_value': max(Decimal(0), equity) / shares * factor}
+
+
+def _read(db, term, sources, at):
+    source = term.get('source')
+    if not isinstance(source, dict) or source not in sources or source.get('type') not in ('BLOB', 'OBSERVATION'):
+        raise Conflict('driver needs an original observation of this product')
+    quote = dec._text(term.get('quote'), 'original operating fact')
+    timing = dec._quoted_observation(db, source, quote, valuation=True, with_time=True,
+                                     numeric=term.get('value') is not None)
+    if timing and max(timing.values()) > millis(at):
+        raise Conflict('the observation was unavailable at the assessment cutoff')
+    if source.get('type') == 'BLOB':
+        meta = db.metadata('trading.public.' + source['digest'].removeprefix('sha256:'))
+        if not meta or millis(meta['known_at']) > millis(at):
+            raise Conflict('driver source was unavailable at the market cutoff')
+    if term.get('value') is not None:
+        value = dec._decimal(term['value'], 'actual economic observation', signed=True)
+        if value not in [Decimal(n.replace(',', '')) for n in re.findall(r'(?<![\d.-])-?\d+(?:,\d{3})*(?:\.\d+)?(?!\d|[.,]\d)', quote)]:
+            raise Conflict('numeric operating input differs from its original citation')
+        dec._text(term.get('unit'), 'original measurement unit')
+
+
+def assess(db, asset, raw, sources, valuation, at):
+    if not isinstance(raw, dict):
+        raise ValueError('supply independent value_drivers for ' + asset)
+    facts = raw.get('facts')
+    gaps = raw.get('gaps')
+    required = set(DRIVERS[asset])
+    if (not isinstance(facts, dict) or not isinstance(gaps, dict) or facts.keys() & gaps.keys()
+            or facts.keys() | gaps.keys() != required):
+        raise ValueError('cover each ' + asset + ' driver once in value_drivers.facts or gaps: ' + ','.join(DRIVERS[asset]))
+    for term in facts.values():
+        if not isinstance(term, dict):
+            raise ValueError('each operating fact requires source and quote')
+        _read(db, term, sources, at)
+    for term in gaps.values():
+        dec._text(term, 'what observation could close the economic gap')
+    output = {'facts': facts, 'gaps': gaps, 'test': dec._text(raw.get('test'), 'independent countercase or threshold test')}
+    price = raw.get('entry')
+    if price is None:
+        output['price_gap'] = dec._text(raw.get('price_gap'), 'why a comparable price is unavailable')
+        if not valuation.get('holding_value_gap'):
+            raise Conflict('identify the missing executable price and decision threshold')
+        if valuation.get('holding_estimate') or raw.get('cases'):
+            raise Conflict('bind the reference unit before using the price bridge')
+        return output
+    if not isinstance(price, dict) or price.get('basis') != 'REFERENCE':
+        raise ValueError('use the public reference before comparing executable private offers')
+    _read(db, price, sources, at)
+    mark = dec._decimal(price.get('value'), 'observed price')
+    rate = dec._decimal(raw.get('return_pct'), 'return required to change the decision')
+    if mark <= 0 or price.get('unit') not in ('USDT', 'USDC', 'USD'):
+        raise ValueError('price must be positive and tied to one actual pricing currency')
+    target = mark * (1 + rate / 100)
+    output.update(entry=price, return_pct=dec._amount_text(rate),
+                  return_basis=dec._text(raw.get('return_basis'), 'economic compensation for risk and waiting'),
+                  minimum_terminal_value=dec._amount_text(target))
+    cases = raw.get('cases', {})
+    if gaps:
+        if not valuation.get('holding_value_gap'):
+            raise Conflict('state the decision-changing economic gap for ' + asset)
+        if cases or valuation.get('holding_estimate'):
+            raise Conflict('incomplete drivers cannot support a point estimate')
+        # A known denominator can still expose the required demand.
+        if asset == 'BNB' and all(facts.get(k, {}).get('value') is not None
+                                  and facts[k].get('unit') == 'BNB' for k in ('circulating','burn','release')):
+            supply = sum(Decimal(facts[k]['value']) * sign for k, sign in (
+                ('circulating', 1), ('burn', -1), ('release', 1)))
+            if supply <= 0:
+                raise ValueError('invalid implied circulating supply')
+            output['required_sticky_balances'] = dec._amount_text(target * supply)
+        return output
+    if not isinstance(cases, dict) or set(cases) != set(CASES):
+        raise ValueError('give base, adverse and delayed ranges on the same economic horizon')
+    estimate = valuation.get('holding_estimate') or {}
+    if (estimate.get('asset') != asset or estimate.get('currency') != price.get('unit')
+            or not (estimate.get('checkpoint') or estimate.get('horizon_days'))):
+        raise Conflict('use the same product, horizon and quote currency for economic and execution comparisons')
+    output['cases'] = {}
+    for case, inputs in cases.items():
+        basis = dec._text(inputs.get('basis'), 'economic basis for ' + case)
+        endpoints = {}
+        for endpoint in ('low', 'high'):
+            values = inputs.get(endpoint)
+            if not isinstance(values, dict) or set(values) != required:
+                raise ValueError('bind the complete scenario, including cash, supply and dilution assumptions')
+            numbers = _numbers(values)
+            result = _required(asset, numbers, target)
+            bound = estimate.get('ranges', {}).get(case, {}).get(endpoint)
+            if bound is None or Decimal(bound) != result['supported_value']:
+                raise Conflict('use the calculated product value in the corresponding holding range')
+            endpoints[endpoint] = {'assumptions': values,
+                                   **{k: dec._amount_text(v) for k,v in result.items()}}
+        if Decimal(endpoints['low']['supported_value']) > Decimal(endpoints['high']['supported_value']):
+            raise Conflict('the low scenario cannot imply a higher unit value')
+        output['cases'][case] = {'basis': basis, **endpoints}
+    high = max(Decimal(v['high']['supported_value']) for v in output['cases'].values())
+    low = min(Decimal(v['low']['supported_value']) for v in output['cases'].values())
+    output['comparison'] = ('BELOW_THRESHOLD' if high < target else 'STRADDLES_THRESHOLD' if low < target
+                            else 'ABOVE_THRESHOLD')
+    return output

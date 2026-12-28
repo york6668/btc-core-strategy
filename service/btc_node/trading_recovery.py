@@ -7,7 +7,7 @@ from .entities import Entities
 
 
 def estimate_ranges(estimate):
-    """Retain legacy lower-bound semantics unless a supported independent estimate is provided."""
+    """A conservative bound is not an independently supported central estimate."""
     result = dict(estimate)
     ranges = estimate.get('ranges')
     if ranges is None:
@@ -32,7 +32,7 @@ def estimate_ranges(estimate):
                 result['base_basis'] = decisions._text(estimate.get('base_basis'), 'economic drivers of the central value')
                 result['base_method'] = 'SUPPORTED_CENTRAL'
             else:
-                result['base_method'] = 'LEGACY_LOWER_BOUND'
+                result['base_method'] = 'SUPPORTED_LOWER_BOUND'
         if case == 'risk_value' and value == low:
             result['risk_method'] = 'SUPPORTED_LOWER_BOUND'
         if case == 'adverse' and value != low:
@@ -71,7 +71,7 @@ def reviewed_wait(db, record, prior, at):
         return []
     objects, versions, checks = Entities(db), {}, []
     for condition in record['payload']['result']['conditions']:
-        if condition['id'] not in prior['condition_ids']:
+        if condition['id'] not in prior['condition_ids'] or not decisions.live_window(condition, at):
             continue
         check = decisions._condition_check(objects, record, condition, at=at, versions=versions)
         review = check.get('review') or {}
@@ -83,7 +83,7 @@ def reviewed_wait(db, record, prior, at):
         source = record['payload']['market_inputs'].get(condition.get('review_of'), {})
         cid = condition.get('market_condition')
         linked = source.get('conditions', {}).get(cid) if isinstance(source, dict) else None
-        if not linked or not linked.get('origin'):
+        if not linked or not linked.get('origin') or not decisions.live_window(linked, at):
             continue
         origin = linked['origin']
         public = objects.get('REVIEW', decisions._review_id(origin, cid), as_of=at)
@@ -500,7 +500,7 @@ def range_assessment(case):
         value = Decimal(leg['holding_risk'] if risk else leg['base'])
         low[asset] = high[asset] = capital * value / Decimal(leg['entry'])
         method = leg.get('risk_method' if risk else 'base_method')
-        if method in ('LEGACY_LOWER_BOUND', 'SUPPORTED_LOWER_BOUND') and Decimal(band.get('high', value)) > value:
+        if method == 'SUPPORTED_LOWER_BOUND' and Decimal(band.get('high', value)) > value:
             high[asset] = capital * Decimal(band['high']) / Decimal(leg['entry'])
             uncertain.append(asset)
     if not uncertain:
@@ -525,52 +525,72 @@ def impaired_assets(terms, weights):
                    for a in v.get('assets', ()) if a in weights})
 
 
-def _classify(row, result, terms, cases, base):
+def _classify(row, result, terms, cases, base, access, cash):
+    """Collect independent findings before selecting the disposition of a basket."""
     action, raw, review = result['decision'], row['recovery'], result['recovery']
     impaired = impaired_assets(terms, result['weights'])
+    known_empty = cash.get('complete') and cash.get('base') is not None and Decimal(cash['base']) == 0
+    blocked = [k for k, v in access.items() if v['status'] == 'BLOCKED']
+    missing = [k for k, v in access.items() if v['status'] == 'UNKNOWN']
+    gaps = result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases))
+    crosses = _open_interval(cases)
+    findings = []
     if impaired:
         result['review_existing'] = impaired
-        if action == 'BUY' or action == 'WAIT' and review['stance'] != 'PAUSED':
-            raise Conflict('pause new money for the impaired basket and reassess the affected existing positions')
-        return 'IMPAIRED'
-    if base is None:
-        return 'FUNDING_UNKNOWN'
-    if result.get('sizing_basis') == 'CONDITIONAL' and action == 'UNRESOLVED' and not result['valuation_gaps']:
-        return 'FUNDING_UNKNOWN'
-    if not base:
-        if action == 'BUY':
-            raise Conflict('no cash remains after the scheduled contributions and previous tranches')
-        return 'NO_FREE_CASH'
-    if action == 'BUY':
-        return 'LEFT_ENTRY' if review['stance'] == 'VALUE' else 'CONFIRMED_ENTRY'
-    if action == 'UNRESOLVED':
-        if result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases)):
-            return 'VALUATION_UNKNOWN'
-        if not cases:
-            return 'COMPARISON_UNKNOWN'
-        if _open_interval(cases):
-            return 'RANGE_CROSSES_COST'
-        if all(c['capacity']['combined_change_usd'] is None for c in cases):
-            return 'EXPOSURE_UNKNOWN'
-        if all(c.get('risk_value_gaps') for c in cases):
-            return 'RISK_VALUE_UNKNOWN'
-        if all(c['execution_gaps'] for c in cases):
-            return 'EXECUTION_UNKNOWN'
-        return 'COMPARISON_UNKNOWN'
-    if review['stance'] in ('WAIT_PRICE', 'WAIT_EVIDENCE', 'REVALUE'):
-        if result['valuation_gaps'] or not any(c['outcomes'] for c in cases):
+        findings.append('IMPAIRED')
+    if known_empty:
+        findings.append('NO_FREE_CASH')
+    elif not base or result.get('sizing_basis') == 'CONDITIONAL':
+        findings.append('FUNDING_UNKNOWN')
+    findings.extend(k + '_BLOCKED' for k in blocked)
+    findings.extend(k + '_UNKNOWN' for k in missing)
+    if gaps:
+        findings.append('VALUATION_UNKNOWN')
+    if not cases:
+        findings.append('COMPARISON_UNKNOWN')
+    if crosses:
+        findings.append('RANGE_CROSSES_COST')
+    if cases and all(c['capacity']['combined_change_usd'] is None for c in cases):
+        findings.append('EXPOSURE_UNKNOWN')
+    if cases and all(c.get('risk_value_gaps') for c in cases):
+        findings.append('RISK_VALUE_UNKNOWN')
+    if cases and all(c['execution_gaps'] for c in cases):
+        findings.append('FUNDING_UNKNOWN' if all(set(c['execution_gaps']) == {'funding'} for c in cases)
+                        else 'EXECUTION_UNKNOWN')
+    review['constraints'] = list(dict.fromkeys(findings))
+    if impaired and (action == 'BUY' or action == 'WAIT' and review['stance'] != 'PAUSED'):
+        raise Conflict('pause new money for the impaired basket and reassess the affected existing positions')
+    if action == 'BUY' and (not base or known_empty or blocked or missing):
+        raise Conflict('resolve every purchase constraint: ' + ', '.join(review['constraints']))
+    if action == 'WAIT' and not (impaired or known_empty or blocked):
+        if review['stance'] == 'PAUSED':
+            raise Conflict('a pause requires a verified exclusion, not a missing input')
+        if gaps or not cases:
             bounds = [c['attribution'].get('paired_net_exits') or c['attribution'].get('bounded_base_change')
                       for c in cases]
-            if not bounds or not all(b and Decimal(b['high']) <= 0 for b in bounds):
-                raise Conflict('missing values leave the decision open; choose UNRESOLVED unless independent bounds rule out entry')
-        elif _open_interval(cases) and not row.get('exclusion_basis'):
-            raise Conflict('the interval crosses cost without a supported centre; identify an independent exclusion or use UNRESOLVED')
+            excluded = bounds and all(b and Decimal(b['high']) <= 0 for b in bounds)
+            if not excluded and not row.get('exclusion_basis'):
+                raise Conflict('missing values leave the decision open unless independent bounds rule out entry')
+            if excluded:
+                review['upper_bound_excludes_entry'] = True
+        elif crosses and not row.get('exclusion_basis'):
+            raise Conflict('identify an independent exclusion for the interval crossing cost or leave it open')
         elif not any(c.get('entry_paths') for c in cases):
             review['path_gap'] = decisions._text(raw.get('path_gap'),
-                'identify the missing trigger price or repricing assumption and the threshold that would change waiting')
-    if review['stance'] == 'PAUSED' and base:
-        raise Conflict('pause for impaired holdings or exhausted cash; separate a valuation gap from a decision to wait')
-    return review['stance']
+                'identify the missing trigger price or repricing assumption and the threshold that changes waiting')
+    if impaired:
+        assessment = 'IMPAIRED'
+    elif action == 'BUY':
+        assessment = 'LEFT_ENTRY' if review['stance'] == 'VALUE' else 'CONFIRMED_ENTRY'
+    elif action == 'UNRESOLVED':
+        assessment = 'UNRESOLVED'
+    elif known_empty:
+        assessment = 'NO_FREE_CASH'
+    elif blocked:
+        assessment = 'ACCESS_BLOCKED'
+    else:
+        assessment = review['stance']
+    return assessment
 
 
 def _sizing(review, raw, candidate):
@@ -803,10 +823,10 @@ def holding_value_review(valuations, at):
     return review
 
 
-def validate_sizes(db, row, result, terms, cases, pct, base, at):
+def validate_sizes(db, row, result, terms, cases, pct, base, at, *, access, cash):
     action = result['decision']
     raw = row['recovery']
-    result['recovery']['assessment'] = _classify(row, result, terms, cases, base)
+    result['recovery']['assessment'] = _classify(row, result, terms, cases, base, access, cash)
     loss = loss_comparison(cases, raw)
     if loss is not None:
         result['recovery']['loss_capacity'] = loss
@@ -855,11 +875,11 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at):
                                               'exposure_gaps': candidate['capacity']['existing_gaps'],
                                               'size_reason': decisions._text(row.get('size_reason'),
                                                   'why this conditional size fits a second decline and the next tranche')}
-    if action == 'WAIT' and base and result['recovery']['assessment'] != 'IMPAIRED':
-        if not cases and result['recovery']['stance'] in ('WAIT_PRICE', 'WAIT_EVIDENCE'):
+    if action == 'WAIT' and result['recovery']['assessment'] not in ('IMPAIRED', 'NO_FREE_CASH', 'ACCESS_BLOCKED'):
+        if not cases and not row.get('exclusion_basis'):
             raise Conflict('measure a small alternative before waiting, or identify the unresolved comparison')
         incomplete = result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases))
-        if incomplete or _open_interval(cases):
+        if (incomplete or _open_interval(cases) or not cases) and not result['recovery'].get('upper_bound_excludes_entry'):
             result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
             result['recovery']['gap_effect'] = decisions._text(
                 raw.get('gap_effect'), 'bound the missing contribution or show why it cannot change this choice')

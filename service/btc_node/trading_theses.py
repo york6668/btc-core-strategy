@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .codec import Conflict, encode, fingerprint, millis
-from .entities import Entities, key as entity_key
+from .entities import Entities
 
 PREFIX = 'trading/cycle/'
 THESIS_FIELDS = ('claim', 'driver', 'expected_response', 'alternative', 'priced_in', 'invalidation')
@@ -159,7 +159,6 @@ def revisions(db, current, changes, reviews, refs, run):
         dependencies = refs
         if prior:
             fields['replaces'] = previous[key]
-            dependencies = [*refs, dependency(previous[key])]
         next_bindings[key] = reference(put(db, 'HYPOTHESIS', object_id, fields, dependencies, why, run,
                                            prior['version'] if prior else 0))
     return next_bindings
@@ -172,17 +171,13 @@ def reviewed_evidence(db, latest, checked, original, at):
     resolved = checked.get('resolved', {})
     if not isinstance(additions, list) or not isinstance(resolved, dict):
         raise ValueError('provide observed counterevidence and reasons for resolving previous items')
-    pending = dict(latest['pending'])
-    # Keep only identity and source references for closed items. Findings and resolutions
-    # can be recovered in full from the immutable hourly version that settled them.
-    settled = dict(latest.get('settled_sources', {}))
+    pending = open_events(latest, at)
     for key, why in resolved.items():
         if key not in pending:
-            raise Conflict('resolve the original outstanding counterevidence id')
+            raise Conflict('resolve only a live and decision-relevant counterevidence id')
         text(why, 'why this counterevidence is resolved')
-        prior = pending.pop(key)
-        settled[key] = {field: prior[field] for field in ('sources', 'evidence', 'first_known_at')}
-    used = {key: {tuple(item) for item in row['sources']} for key, row in {**settled, **pending}.items()}
+        pending.pop(key)
+    used = {key: {tuple(item) for item in row['sources']} for key, row in pending.items()}
     new_ids = set()
     for item in additions:
         key = text(item.get('id'), 'independent event id')
@@ -197,18 +192,38 @@ def reviewed_evidence(db, latest, checked, original, at):
             raise ValueError('new counterevidence requires a dated market observation after the original expectation')
         if any(key != other and sources <= known for other, known in used.items()):
             raise ValueError('carry repeated evidence under its existing independent event id')
-        previous = pending.get(key) or settled.get(key) or {}
+        previous = pending.get(key) or {}
+        clocks = {k: item.get(k) for k in ('review_at', 'observation_end', 'close_at')}
+        if not all(clocks.values()) or not (millis(clocks['review_at']) < millis(clocks['close_at'])
+                and millis(clocks['observation_end']) <= millis(clocks['close_at'])
+                and millis(at) < millis(clocks['close_at'])):
+            raise ValueError('counterevidence needs its own review_at, observation_end and close_at')
+        if previous and any(previous.get(k) != v for k,v in clocks.items()):
+            raise Conflict('the original counterevidence window cannot be extended')
+        if not previous and millis(clocks['review_at']) <= millis(at):
+            raise ValueError('a new countercase requires a future verification opportunity')
         originals = source_index(db, previous['evidence'], at) if previous else {}
-        if key in settled and cited.keys() <= originals.keys():
-            raise ValueError('reopening settled counterevidence requires a new observation or a source revision')
-        settled.pop(key, None)
         for signature, ref in cited.items():
             originals.setdefault(signature, ref)
         evidence = list(originals.values())
         used[key] = used.get(key, set()) | sources
         pending[key] = {'finding': finding, 'sources': sorted(used[key]), 'evidence': evidence,
-                        'first_known_at': previous.get('first_known_at', at)}
-    return pending, settled
+                        'first_known_at': previous.get('first_known_at', at), **clocks,
+                        'impact': text(item.get('impact'), 'which current judgement changes')}
+    return pending
+
+
+def open_events(latest, at):
+    return {k: v for k, v in latest.get('pending', {}).items() if v.get('observation_end')
+            and v.get('close_at') and millis(v['close_at']) > millis(at) and v.get('impact')}
+
+
+def review_view(row, at):
+    if row:
+        payload = row['payload']
+        return {**reference(row), 'known_ms': row['known_ms'],
+                'payload': {**{k: v for k,v in payload.items() if k not in ('settled_sources','resolved')},
+                            'pending': open_events(payload, at)}}
 
 
 def hourly(db, previous, following, reviews, refs, run, *, opened_at):
@@ -239,7 +254,7 @@ def hourly(db, previous, following, reviews, refs, run, *, opened_at):
         if (outcome != 'UNRESOLVED' and not _later_evidence(
                 db, objects, refs, original=original['known_ms'], cutoff=millis(run['known_at']), observation_end=None)):
             raise ValueError('testing a cycle expectation needs a later dated public observation')
-        pending, settled = reviewed_evidence(db, latest['payload'] if latest else {'pending': {}},
+        pending = reviewed_evidence(db, latest['payload'] if latest else {'pending': {}},
                                             checked, original['known_ms'], run['known_at'])
         dependencies = [dependency(previous[key]), *refs]
         if following[key] != previous[key]:
@@ -250,7 +265,7 @@ def hourly(db, previous, following, reviews, refs, run, *, opened_at):
                     dependencies.append(ref)
         payload = {'target': previous[key], 'resulting_thesis': following[key], 'outcome': outcome,
                    'observed_response': observed, 'reason': reason, 'pending': pending,
-                   'resolved': checked.get('resolved', {}), 'settled_sources': settled, 'opened_at': opened_at,
+                   'resolved': checked.get('resolved', {}), 'opened_at': opened_at,
                    'assessed_at': run['known_at']}
         put(db, 'REVIEW', review_id, payload, dependencies, reason, run, latest['version'] if latest else 0)
 
@@ -260,15 +275,9 @@ def context(db, market, at):
     result = {}
     for key, ref in bindings(market).items():
         name = subject_id(key)
-        # A retrospective can be completed after its thesis is superseded. Select by
-        # actual knowledge time across that key's versions, including an older thesis.
-        prefix = name.replace('=', '==').replace('%', '=%').replace('_', '=_') + '/recap/%'
-        latest = db.one("SELECT e.object_id,v.version FROM entities e JOIN entity_versions v ON e.entity_key=v.entity_key "
-                        "WHERE e.kind='REVIEW' AND e.scope='PUBLIC' AND e.object_id LIKE %s ESCAPE '=' AND v.known_ms<=%s "
-                        "ORDER BY v.known_ms DESC,v.recorded_ms DESC,e.object_id DESC,v.version DESC LIMIT 1",
-                        (prefix, millis(at)))
-        result[key] = {'thesis': bound(db, ref, at), 'review': objects.get('REVIEW', name + '/hourly', as_of=at),
-                       'recap': objects.get('REVIEW', latest['object_id'], version=latest['version']) if latest else None}
+        thesis = bound(db, ref, at)
+        result[key] = {'thesis': thesis, 'review': review_view(objects.get('REVIEW', name + '/hourly', as_of=at), at),
+                       'recap': objects.get('REVIEW', recap_id(thesis), as_of=at)}
     return result
 
 
@@ -280,6 +289,7 @@ def recap(db, run, *, target, expected_version, direction, mechanism, timing, le
     from .trading_decisions import _later_evidence
 
     original = bound(db, target, run['known_at'])
+    _current(db, original, run['known_at'])
     assessments = {'direction': direction, 'mechanism': mechanism, 'timing': timing}
     for item in assessments.values():
         if not isinstance(item, dict) or item.get('outcome') not in {'SUPPORTED', 'REFUTED', 'UNRESOLVED'}:
@@ -295,6 +305,16 @@ def recap(db, run, *, target, expected_version, direction, mechanism, timing, le
                [dependency(target), *evidence], lesson, run, expected_version)
 
 
+def _current(db, original, at):
+    from .trading import MARKET
+    from .trading_decisions import current_market
+    market = current_market(db, MARKET, as_of=at)
+    if (not original or not Entities(db).available(market)
+            or reference(original) not in bindings(market).values()):
+        raise Conflict('only a current cycle thesis in the effective market can be used')
+    return market
+
+
 def history(db, at, *, key, version=None, stream='REVIEWS', after=0, limit=20):
     from .business_versions import resolve
     object_id = subject_id(key)
@@ -302,46 +322,23 @@ def history(db, at, *, key, version=None, stream='REVIEWS', after=0, limit=20):
     if isinstance(version, str):
         version = resolve(db, 'HYPOTHESIS', object_id, version)
     if version is not None and (type(version) is not int or version < 1):
-        raise ValueError('positive original cycle thesis version required')
+        raise ValueError('positive current cycle thesis version required')
     original = objects.get('HYPOTHESIS', object_id, version=version, as_of=at)
-    if not original or original['scope'] != 'PUBLIC' or original['known_ms'] > millis(at):
-        raise Conflict('no such public cycle thesis at the requested knowledge time')
+    market = _current(db, original, at)
     if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError('bounded cycle history range required')
-    names = {'REVIEWS': ('REVIEW', object_id + '/hourly'), 'THESES': ('HYPOTHESIS', object_id),
-             'RECAPS': ('REVIEW', recap_id(original))}
-    if stream not in names:
-        raise ValueError('unknown cycle history stream')
-    kind, name = names[stream]
-    if isinstance(after, str):
-        after = resolve(db, kind, name, after)
+        raise ValueError('bounded cycle range required')
+    latest = objects.get('REVIEW', object_id + '/hourly', as_of=at)
+    if latest and latest['payload']['resulting_thesis'] != reference(original):
+        latest = None
+    recap = objects.get('REVIEW', recap_id(original), as_of=at)
+    rows = {'REVIEWS': review_view(latest, at), 'THESES': original, 'RECAPS': recap}
+    if stream not in rows:
+        raise ValueError('unknown cycle stream')
+    entry = rows[stream]
+    if isinstance(after, str) and entry:
+        after = resolve(db, entry['kind'], entry['object_id'], after)
     if type(after) is not int or after < 0:
-        raise ValueError('invalid cycle history cursor')
-    lower, upper = 0, millis(at)
-    if stream == 'REVIEWS' and version is not None:
-        lower = original['known_ms']
-        successor = objects.get('HYPOTHESIS', object_id, version=version + 1)
-        if successor:
-            upper = min(upper, successor['known_ms'])
-    rows, cursor = [], after
-    while len(rows) <= limit:
-        page = db.rows('SELECT version FROM entity_versions WHERE entity_key=%s AND version>%s '
-                       'AND known_ms BETWEEN %s AND %s ORDER BY version LIMIT %s',
-                       (entity_key(kind, name), cursor, lower, upper, limit + 1))
-        for item in page:
-            row = objects.get(kind, name, version=item['version'])
-            payload = row['payload']
-            if (stream != 'REVIEWS' or version is None
-                    or reference(original) in (payload['target'], payload['resulting_thesis'])):
-                rows.append(row)
-        if len(page) <= limit:
-            break
-        cursor = page[-1]['version']
-    from .trading import MARKET
-    from .trading_decisions import current_market
-
-    market = current_market(db, MARKET, as_of=at)
-    return {'as_of': at, 'market': reference(market) if market else None, 'thesis': original,
-            'latest_review': objects.get('REVIEW', object_id + '/hourly', as_of=at),
-            'recap': objects.get('REVIEW', recap_id(original), as_of=at), 'stream': stream,
-            'history': rows[:limit], 'next': rows[limit - 1]['version'] if len(rows) > limit else None}
+        raise ValueError('invalid cycle cursor')
+    return {'as_of': at, 'market': reference(market), 'thesis': original, 'latest_review': rows['REVIEWS'],
+            'recap': recap, 'stream': stream, 'history': [entry] if entry and entry['version'] > after else [],
+            'next': None}

@@ -10,26 +10,28 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
-from . import deep_gate, fact_views, trading_archive, trading_decisions, trading_policy, trading_portfolio, trading_public_report, trading_report, trading_theses
+from . import deep_gate, fact_views, trading_decisions, trading_policy, trading_portfolio, trading_public_report, trading_report, trading_theses
 from . import binance_ledger, trading_accounts, trading_forecasts, trading_fund_flows
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
 MARKET = 'allocation'
-SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business_versions.py', 'entities.py', 'tasks.py',
+SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business_versions.py', 'entities.py', 'account_storage.py', 'tasks.py',
+                   'database.py', 'codec.py', 'schema.py', 'retention.py', 'collection.py', 'expiry_files.py', 'lifecycle.py', 'backup.py', 'catalog.py',
+                   'reader_retention.py', 'reader_store.py', 'reader_prices.py', 'series.py', '__main__.py',
                    'failures.py', 'fact_views.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
                    'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
-                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_archive.py', 'trading_portfolio.py', 'trading_theses.py',
+                   'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
-                   'trading_public_report.py', 'trading_risk_seed.py',
+                   'trading_public_report.py', 'trading_risk_seed.py', 'trading_valuation.py', 'trading_brief.py',
                    'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py', 'trading_macro.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
-         'trading.research_archive', 'trading.research_result', 'trading.preview_report'}
+         'trading.research_result', 'trading.preview_report'}
 WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.market', 'trading.portfolio_decision',
           'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle',
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
-          'trading.record_delivery', 'trading.assess_feedback', 'trading.inherit_feedback',
-          'trading.policy', 'trading.seed_policy', 'trading.import_accounts', 'trading.hedge_advice',
+          'trading.record_delivery', 'trading.assess_feedback',
+          'trading.policy', 'trading.bind_policy', 'trading.import_accounts', 'trading.hedge_advice',
           'trading.import_web_accounts', 'trading.import_portfolio_accounts', 'trading.import_local_futures'}
 
 
@@ -203,7 +205,6 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         value['holding_inputs'] = inputs
         value['holding_input_gaps'] = gaps
         db.metadata(identity_key, value, write=True)
-    trading_archive.capture(db, release=release, as_of=run['known_at'])
     return {'prepared': True, **value}
 
 
@@ -211,11 +212,11 @@ def _btc_days(db, snapshot, packet=None):
     return snapshot.get('btc_usd_day_lows') or trading_decisions.btc_usd_day_lows(packet or db.value(snapshot['market']))
 
 
-def _recent_valuation_tests(current):
+def _recent_valuation_tests(current, at):
     """Point to the most recently formed tests, irrespective of when they are next checked."""
     payload = current['payload']
     result, sources = payload['result'], payload.get('condition_sources', {})
-    conditions = {row['id']: row for row in result.get('conditions', [])}
+    conditions = {row['id']: row for row in result.get('conditions', []) if trading_decisions.live_window(row, at)}
     recent = {}
     for name, value in result.get('valuations', {}).items():
         origins = {cid: sources.get(cid, {}).get('target', {}).get('version', current['version'])
@@ -226,10 +227,10 @@ def _recent_valuation_tests(current):
     return recent
 
 
-def _distinct_valuation_tests(current, proposed):
+def _distinct_valuation_tests(current, proposed, at):
     """A new check time alone does not create a new economic test on a continuing valuation."""
     previous = current['payload']['result']
-    prior = {row['id']: row for row in previous.get('conditions', [])}
+    prior = {row['id']: row for row in previous.get('conditions', []) if trading_decisions.live_window(row, at)}
     added, related = {}, {}
     valuations = proposed.get('valuations', {})
     if not isinstance(valuations, dict) or not isinstance(proposed.get('conditions'), list):
@@ -288,11 +289,9 @@ def public_context(db, run):
     review = decisions.decision_state(db, current, at=run['known_at']) if current else None
     flow_tables = {}
     if review:
+        if current['payload'].get('market_method') != decisions.MARKET_METHOD:
+            review.update(status='NEEDS_REVIEW', method_reassessment=True)
         due = _open_market_checks(review)
-        if not binding:
-            followups = _undated_market_followups(review)
-            if followups:
-                review['undated_market_followups'] = followups
         review['market_review_progress'] = _review_progress(due)
         if due:
             review['unchecked_market_conditions'] = due
@@ -323,13 +322,12 @@ def public_context(db, run):
             review['risk_selection_to_adopt'] = 'Select the decisive conditions for the reader with findings.risks[].report=true.'
     if review and trading_theses.bindings(current) and not current['payload']['result'].get('scenario_sources'):
         review['economic_scenarios_to_bind'] = True
-    archive = trading_archive.context(db, scope='PUBLIC', at=run['known_at'])
-    targets = archive.pop('review_targets', [])
+    targets = []
     research = research_records(db, 'PUBLIC', at=as_of if binding else run['known_at'])
     if current:
-        valuations = current['payload']['result'].get('valuations', {})
+        valuations = decisions.analysis_view(current, run['known_at'])['payload']['result'].get('valuations', {})
         if not binding:
-            recent = _recent_valuation_tests(current)
+            recent = _recent_valuation_tests(current, run['known_at'])
             if recent:
                 review['recent_valuation_tests'] = recent
             received = valuation_research(research, current, run['known_at'], db=db)
@@ -388,16 +386,18 @@ def public_context(db, run):
     supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing)
     if supplements or missing:
         originals['run_originals'] = {'sources': supplements, 'unreadable_source_digests': sorted(missing)}
+    from . import trading_valuation
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **originals,
+            'driver_requests': trading_valuation.requests(snapshot),
             'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),
             'holding_inputs': snapshot.get('holding_inputs', {}),
             'holding_input_gaps': snapshot.get('holding_input_gaps', {}),
             'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
-            'limitations': market['limitations'], 'current_market': current,
+            'limitations': market['limitations'], 'current_market': decisions.analysis_view(current, run['known_at']),
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
-            'review': review, 'review_targets': targets, 'theses': trading_theses.context(db, current, as_of), 'archive': archive,
+            'review': review, 'review_targets': targets, 'theses': trading_theses.context(db, current, as_of),
             'research': research, 'pending_forecasts': trading_forecasts.pending(db, as_of if binding else run['known_at']),
             'event_forecasts': snapshot.get('event_forecasts', {})}
 
@@ -419,24 +419,61 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     digest = db.put_blob(encode(evidence))
     trading_forecasts.note_exposure(db, url, content, evidence['known_at'])
     metadata = {'digest': digest, 'observed_at': evidence['observed_at'],
-                'known_at': evidence['known_at'], 'provider': 'PUBLIC_SOURCE_RETRIEVAL'}
+                'known_at': evidence['known_at'], 'provider': 'PUBLIC_SOURCE_RETRIEVAL',
+                'run': identity(run['ref'])}
     if content.startswith('base64:') and parsed.hostname in ('fred.stlouisfed.org', 'www.federalreserve.gov'):
         metadata['clock'] = 'RETRIEVAL_ONLY'
     db.metadata('trading.public.' + digest, metadata, write=True)
     return {'type': 'BLOB', 'digest': digest}
 
 
-def public_evidence(db, refs, *, required=True):
+def source_available(db, run, digest, meta, *, snapshot=None):
+    if meta.get('digest') != digest or not meta.get('known_at') or millis(meta['known_at']) > millis(run['known_at']):
+        return False
+    if meta.get('valid_until') and millis(meta['valid_until']) <= millis():
+        return False
+    if snapshot is None:
+        snapshot = material(db, run)
+    if digest in (snapshot.get('market'), snapshot.get('auxiliary')):
+        return True
+    if meta.get('run') == identity(run['ref']):
+        return True
+    if meta.get('provider') == 'PUBLIC_SOURCE_RETRIEVAL' and not meta.get('direct_book_receipt'):
+        from .retention import digests
+        if any(digest in digests(snapshot.get(field)) for field in
+               ('holding_inputs', 'fund_histories', 'btc_usd_day_lows', 'bstocks')):
+            return True
+    # Dated research can outlive its collecting run only while actually
+    # cited by a current assessment. Quotes never inherit this privilege.
+    if meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('direct_book_receipt'):
+        return False
+    return bool(db.one("SELECT 1 FROM dependencies d JOIN entities e ON d.source_key=e.entity_key "
+                       "AND d.source_version=e.current_version WHERE d.target_key=%s AND d.target_type='BLOB' "
+                       "AND e.scope='PUBLIC' AND e.active=1 AND (e.valid_until_ms IS NULL OR e.valid_until_ms>%s) "
+                       "AND (e.kind<>'RESEARCH' OR e.valid_until_ms IS NOT NULL) LIMIT 1", (digest, millis())))
+
+
+def public_evidence(db, refs, *, required=True, run=None):
     if not isinstance(refs, list) or (required and not refs):
         raise ValueError('cite the actual public sources or observation records')
+    snapshot = material(db, run) if run and refs else None
+    verified = set()
     for ref in refs:
         if ref['type'] == 'BLOB':
-            if not db.metadata('trading.public.' + ref['digest'].removeprefix('sha256:')):
-                raise ValueError('unclassified content cannot enter the public workflow')
+            digest = ref['digest'].removeprefix('sha256:')
+            if digest in verified:
+                continue
+            meta = db.metadata('trading.public.' + digest)
+            if (not meta or (run and not source_available(db, run, digest, meta, snapshot=snapshot))
+                    or (not run and meta.get('valid_until') and millis(meta['valid_until']) <= millis())):
+                raise ValueError('unclassified or expired content cannot enter the public workflow')
+            verified.add(digest)
         elif ref['type'] == 'ENTITY':
             owner = Entities(db).get(ref['kind'], ref['object_id'], version=ref.get('version'))
             if not owner or owner['scope'] != 'PUBLIC':
                 raise ValueError('market evidence must be public')
+            if ((run or owner['kind'] == 'RESEARCH') and not Entities(db).available(owner)):
+                raise Conflict('an expired or replaced response cannot enter a new assessment')
         elif ref['type'] != 'OBSERVATION':
             raise ValueError('unsupported market evidence')
     return refs
@@ -460,7 +497,7 @@ def _review_before_market(db, run, current, rows):
         if (target['kind'] != 'DECISION' or target['scope'] != 'PUBLIC'
                 or target['object_id'] != current['object_id'] or target['version'] > current['version']):
             raise Conflict('review this market’s earlier public decisions before adopting its replacement')
-        evidence = public_evidence(db, row['evidence'], required=row['outcome'] != 'UNKNOWN')
+        evidence = public_evidence(db, row['evidence'], run=run, required=row['outcome'] != 'UNKNOWN')
         checked = trading_decisions._review_bound(db, target, current, run=run, **{**row, 'evidence': evidence})
         if checked['object_id'] in seen:
             raise ValueError('assess each original condition once per adoption')
@@ -487,7 +524,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if original_binding and market != original_binding:
         raise Conflict('this run cannot switch its frozen market. Use trading.review for its own expired conditions '
                        'or measurements and trading.record_delivery for receipts. Leave new decisions to the next run')
-    refs = public_evidence(db, evidence)
+    refs = public_evidence(db, evidence, run=run)
     if not deep_gate.check_scope(db, scope='btc/market')['allowed']:
         raise Conflict('known market defect limits new market conclusions')
     current = decisions.current_market(db, MARKET)
@@ -495,6 +532,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     checks = {} if thesis_reviews is None else thesis_reviews
     if not isinstance(checks, dict):
         raise ValueError('hourly reviews must be keyed by their stable cycle subjects')
+    if independent and result is None and current and current['payload'].get('market_method') != decisions.MARKET_METHOD:
+        raise Conflict('reassess the market with current facts, bounded conditions and product-specific value drivers')
     if independent and result is None and current and any(
             value.get('holding_case') and not (value.get('holding_estimate') or value.get('holding_value_gap'))
             for value in current['payload']['result'].get('valuations', {}).values()):
@@ -518,6 +557,11 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         valuations = current['payload']['result'].get('valuations', {})
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             raise Conflict('form the investment-horizon cases from observed economics before reusing this market')
+    if independent and result is None and current:
+        from .trading_valuation import DRIVERS
+        if any(set(v.get('assets', ())) & DRIVERS.keys() and not v.get('value_drivers')
+               for v in current['payload']['result'].get('valuations', {}).values()):
+            raise Conflict('reassess the product drivers in trading.public.driver_requests before reusing the market')
     if independent and result is None and current and decisions.legacy_valuation_names(current):
         raise Conflict('compare the legacy spot valuations against observed economic inputs before freezing this new run; '
                        'use reference=null for a comparison that remains unestablished')
@@ -528,6 +572,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     if independent:
         proposed = result if result is not None else (current['payload']['result'] if current else None)
         if isinstance(proposed, dict):
+            from .trading_valuation import check_prices
+            check_prices(snapshot, proposed.get('valuations', {}))
             session = decisions.us_session_review(proposed, snapshot.get('fund_histories', {}))
             if session:
                 raise Conflict('Reassess ' + ', '.join(session['fields']) + ' before freezing. VOO and QQQ have '
@@ -544,7 +590,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                 raise Conflict('Recheck the BTC USD spot low in ' + ', '.join(stale)
                                + '. Use the latest complete UTC day from trading.public.btc_usd_day_lows '
                                + 'or identify the older support by date. Latest: ' + str(days['latest']))
-        added = _distinct_valuation_tests(current, result) if current and result is not None else {}
+        added = _distinct_valuation_tests(current, result, run['known_at']) if current and result is not None else {}
         # A result can arrive after the author's first trading.public read. Check before writing even one review.
         research = research_records(db, 'PUBLIC', at=run['known_at'])
         completed = valuation_research(research, current, run['known_at'], result, db=db)
@@ -552,7 +598,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
             # New market decisions retain the exact finding in each applicable valuation.
             require_valuation_research(db, completed, result, refs)
         if current and isinstance(proposed, dict):
-            check_unresearched_gaps(current['payload']['result'].get('valuations', {}),
+            previous = decisions.analysis_view(current, run['known_at'])
+            check_unresearched_gaps(previous['payload']['result'].get('valuations', {}),
                                     proposed.get('valuations', {}), research, snapshot.get('holding_inputs', {}))
     reviewed = []
     if condition_reviews is not None:
@@ -604,6 +651,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
                 db.metadata(_research_key(bound, item['evidence']), {'run': run['ref']}, write=True)
         trading_theses.hourly(db, original, trading_theses.bindings(record), checks, refs, run,
                               opened_at=snapshot['public_known_at'])
+        from . import trading_brief
+        trading_brief.save(db, snapshot)
         db.metadata(material_key(run['ref']), {**snapshot, 'market_binding': bound, 'market_review': review}, write=True)
     copy_id = None
     if public_copy is not None:
@@ -1040,7 +1089,9 @@ def personal_context(db, run, release):
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     for subject, policy in scope.items():
         if policy['kind'] == 'TOPUP' and records[subject]:
-            policy['prior_topup'] = records[subject]['payload']['result'].get('topup')
+            prior_topup = records[subject]['payload']['result'].get('topup') or {}
+            policy['prior_topup'] = (prior_topup if prior_topup.get('decision_version') == 3 else
+                                      {k: prior_topup[k] for k in ('issued', 'settlements', 'outstanding') if k in prior_topup})
         if policy['kind'] == 'MONTHLY':
             schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject], run_ref=run['ref'])
             policy.update(schedule)
@@ -1214,16 +1265,11 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
     if (record and not frozen_display and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
             and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW):
         return {'status': 'NEEDS_REVIEW', 'holdings_hedge_reassessment_required': True, 'conditions': []}
-    legacy_hedge = (frozen_display and record and record['payload']['subject'] == trading_policy.POSITION_SUBJECT
-                    and record['payload']['policy'].get('review_focus') != decisions.SHORT_REVIEW)
-    gap = decisions.assessment_gap(record['payload']) if record and not legacy_hedge else None
-    if frozen_display and gap in ('reassess_basket_entry_from_product_value', 'reassess_concentration_and_cost_of_waiting',
-                                  'reassess_comparison_with_cash'):
-        gap = None
+    gap = decisions.assessment_gap(record['payload']) if record else None
     if gap:
         checks = []
         if gap == 'reassess_policy_reason' and record['payload']['policy']['basis'] == policy['basis']:
-            checks = [{k: c[k] for k in ('id', 'criterion', 'review_of', 'market_condition', 'review_at', 'observation_end',
+            checks = [{k: c[k] for k in ('id', 'criterion', 'review_of', 'market_condition', 'review_at', 'observation_end', 'close_at',
                                           'target', 'origin', 'next_review_at', 'pending', 'due', 'review_ref') if k in c}
                       for c in decisions.decision_state(db, record, at=run['known_at'])['conditions']]
         return {'status': 'NEEDS_REVIEW', 'conditions': checks, gap: True}
@@ -1286,7 +1332,7 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
     topup_plan = result.get('topup') or {}
     if not frozen_display and payload['policy'].get('opportunity_basis') == 'DISCOUNT_RECOVERY':
         from .trading_recovery import review_criteria
-        if topup_plan.get('decision_version') != 2:
+        if topup_plan.get('decision_version') != 3:
             return {**state, 'status': 'NEEDS_REVIEW', 'review_dated_cash_and_entire_basket': True}
         if topup_plan.get('issued'):
             from .trading_topup import reservations
@@ -1299,6 +1345,10 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
                     return {**state, 'status': 'NEEDS_REVIEW', 'review_expired_or_settled_tranche': True}
         for group in topup_plan.get('groups', {}).values():
             recovery = group.get('recovery', {})
+            factors = group.get('economics')
+            if not factors or any(c.get('valid_until') and millis(c['valid_until']) <= millis(run['known_at'])
+                                  for c in factors['access'].values()):
+                return {**state, 'status': 'NEEDS_REVIEW', 'review_access_and_exit': True}
             if 'assessment' not in recovery:
                 return {**state, 'status': 'NEEDS_REVIEW', 'distinguish_missing_value_from_waiting': True}
             if group['reconsider_when'] != ' '.join(review_criteria(result['conditions'], recovery['condition_ids'])):
@@ -1429,7 +1479,7 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
     if stale:
         raise Conflict('Recheck the BTC USD spot low in the monthly risk. Date the older support separately '
                        'from the latest complete UTC day: ' + str(stale['latest']))
-    refs = public_evidence(db, evidence, required=policy['kind'] == 'MONTHLY' or result.get('decision') != 'UNRESOLVED')
+    refs = public_evidence(db, evidence, run=run, required=policy['kind'] == 'MONTHLY' or result.get('decision') != 'UNRESOLVED')
     record = decisions.adopt_personal(db, subject=subject, expected_version=expected_version,
                                       market=reference(market), policy=policy, result=result,
                                       evidence=refs, run=run, market_refs=market_refs)
@@ -1438,7 +1488,7 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
     return record
 
 
-def portfolio_decision(db, run, release, *, expected_version, market, conclusion, primary, alternatives, interactions,
+def portfolio_decision(db, run, release, *, expected_version, market, conclusion, choice, primary, alternatives, interactions,
                        decisions, reuse, compensation, member_reviews=None, spot_discipline=None, cloud_reviews=None):
     from . import trading_decisions
     from .trading_delivery import DEFAULT_TOPUP_REASON
@@ -1467,8 +1517,10 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
 
     previous_payload = (previous['payload'] if previous and previous['payload'].get('allocation_method')
                         == trading_decisions.ALLOCATION_METHOD else {})
+    # A new method retires conclusions, not the fact of a prior arrangement.
+    last_plan = (previous or {}).get('payload', {})
     former = previous_payload.get('decisions', {})
-    prior_refs = {**previous_payload.get('unavailable_members', {}), **former}
+    prior_refs = {**last_plan.get('unavailable_members', {}), **last_plan.get('decisions', {})}
     ended = set(policy_status['ended'])
     if not scope:
         # Missing sources do not establish that the last adopted scope ended.
@@ -1478,7 +1530,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             raise Conflict('an empty portfolio needs a confirmed end to its previously adopted scope')
     records = {}
     reviews = {} if member_reviews is None else member_reviews
-    trading_decisions.require_economic_reason([conclusion, primary, alternatives, interactions, compensation, reviews],
+    trading_decisions.require_economic_reason([conclusion, choice, primary, alternatives, interactions, compensation, reviews],
                                               measured=any(p.get('account_view') for p in scope.values()))
     input_reviews = {}
     market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
@@ -1524,7 +1576,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     totals = {}
     stable_funds = None
     outstanding = Decimal(0)
-    assessed['monthly_commitments'] = monthly_commitments(previous_payload.get('monthly_commitments', {}), records)
+    assessed['monthly_commitments'] = monthly_commitments(last_plan.get('monthly_commitments', {}), records)
     for subject, record in records.items():
         if scope[subject]['kind'] == 'TOPUP':
             plan = record['payload']['result']['topup']
@@ -1546,13 +1598,13 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                 outstanding += sum(Decimal(v) for v in plan['outstanding'].values())
         if scope[subject]['kind'] != 'MONTHLY':
             continue
-        policy, choice = scope[subject], record['payload']['result']
+        policy, monthly = scope[subject], record['payload']['result']
         unit = policy['currency']
         if unit in trading_accounts.STABLECOINS:
             unit = trading_accounts.STABLE_POOL
             stable_funds = (policy.get('account_view') or {}).get('planning_funds')
-        key = (choice.get('planned_date', choice.get('month')), unit)
-        totals.setdefault(key, []).append((subject, policy, choice))
+        key = (monthly.get('planned_date', monthly.get('month')), unit)
+        totals.setdefault(key, []).append((subject, policy, monthly))
     timeline = {}
     if account_ref and any(scope[s]['kind'] == 'TOPUP' for s in submitted):
         # On a concurrent update re-assess under a new snapshot, never silently mix two cuts.
@@ -1606,7 +1658,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                 raise Conflict('allocate the actual currency shortfall across the scheduled baskets')
     trading_decisions.check_joint_reason(conclusion, records, scenarios=trading_portfolio.scenario_effects(assessed))
     from .trading_topup import check_joint_sizing
-    check_joint_sizing(db, conclusion, records, prior_refs)
+    assessed['choice'] = trading_portfolio.joint_choice(conclusion, choice, records, assessed)
+    check_joint_sizing(' '.join([conclusion, *choice.values()]), records)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()
     if affected:
@@ -1629,9 +1682,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         if (subject in reuse and compared[source].get('relation') in ('NEW', 'REVISE', 'REPRICE', 'ADDITIONAL')
                 and compared[subject].get('relation') not in ('CONTINUE', 'READY')):
             raise Conflict('explain the continued choice or reassess it after its linked arrangement changed: ' + subject)
-    last_plan = (previous or {}).get('payload', {})
-    last_known = {**last_plan.get('unavailable_members', {}), **last_plan.get('decisions', {})}
-    unavailable = {subject: ref for subject, ref in last_known.items() if subject not in scope and subject not in ended
+    unavailable = {subject: ref for subject, ref in prior_refs.items() if subject not in scope and subject not in ended
                    and subject != trading_policy.POSITION_SUBJECT}
     previous_reviews = previous_payload.get('member_reviews', {})
     compared.update({subject: previous_reviews[subject] for subject in unavailable if subject in previous_reviews})
@@ -1639,6 +1690,12 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     portfolio = trading_portfolio.save(db, market=frozen, records=records, assessed=assessed,
                                       run=run, expected_version=expected_version)
     trading_portfolio.resolve_public_changes(db, portfolio, records, reviews, run)
+    from . import trading_brief
+    baseline = {s: {**policy, **trading_decisions.contribution_schedule(
+                    policy, run['known_at'], records[s], run_ref=run['ref'])}
+                if policy['kind'] == 'MONTHLY' else policy for s, policy in scope.items()}
+    trading_brief.save(db, material(db, run), personal=True, policies=baseline,
+                       market=trading_decisions.market_inputs(db, frozen, at=run['known_at']))
     notices = {s: r['notification_status'] for s, r in records.items() if 'notification_status' in r}
     return {**portfolio, 'notification_status': notices} if notices else portfolio
 
@@ -1659,7 +1716,7 @@ def research_records(db, scope, *, at=None):
                                   'AND recorded_ms<=%s ORDER BY known_ms DESC,version DESC LIMIT 1',
                                   (key('RESEARCH', row['object_id']), millis(at), millis(at)))
                 record = owners.get('RESEARCH', row['object_id'], version=revision['version']) if revision else None
-            if record:
+            if record and owners.available(record):
                 records.append(record)
         cursor = page['next']
         if not cursor:
@@ -1700,6 +1757,9 @@ def check_unresearched_gaps(previous, proposed, records, inputs):
             # A primary assessment can address the question directly. A new market quote in the
             # general evidence list or an edit to the wording of the gap alone does not do so.
             before = value['holding_case']
+            if (candidate.get('value_drivers') or {}).get('test') and (
+                    candidate['value_drivers'].get('gaps') or candidate['value_drivers'].get('cases')):
+                continue  # Validated at adoption against the actual operating evidence.
             if (case.get('observation') and case['observation'] != before.get('observation')
                     and case.get('transmission') != before.get('transmission')):
                 continue
@@ -1763,16 +1823,6 @@ def valuation_research(records, current, at, result=None, *, db=None):
     # committed could not have been compared then. Include it on the next independent read.
     since = min(current.get('known_ms', current['recorded_ms']), current['recorded_ms']) if current else -1
     cutoff = millis(at)
-    if db is not None:
-        # A corrected question can already be open again. Retain each result received in this interval.
-        earlier = db.rows("SELECT e.object_id,v.version FROM entities e JOIN entity_versions v ON v.entity_key=e.entity_key "
-                          "WHERE e.kind='RESEARCH' AND e.scope='PUBLIC' AND e.active=1 "
-                          "AND e.object_id LIKE 'trading/research/%%' AND v.version<e.current_version "
-                          "AND v.recorded_ms>%s AND v.recorded_ms<=%s AND v.known_ms<=%s "
-                          "ORDER BY v.recorded_ms,v.version", (since, cutoff, cutoff))
-        if earlier:
-            owners = Entities(db)
-            records = [owners.get('RESEARCH', r['object_id'], version=r['version']) for r in earlier] + records
     comparisons = []
     for row in records:
         payload = row['payload']
@@ -1804,7 +1854,7 @@ def _research_basis(current, state, item, at):
                         for field in ('holding_estimate', 'holding_bounds') if values[name].get(field)}
                  for name in item['valuations']}
     checks = [{k: c.get(k) for k in ('id', 'origin', 'review_ref', 'pending', 'next_review_at', 'due',
-                                      'observation_end', 'observation_closed')}
+                                      'observation_end', 'close_at', 'observation_closed')}
               for c in state['conditions'] if not c.get('from_prior_version') and c['id'] in item['condition_ids']]
     return {'evidence': item['evidence'], 'assets': item['assets'], 'valuations': item['valuations'],
             'condition_ids': item['condition_ids'], 'conditions': checks, 'expired': deadlines}
@@ -1843,7 +1893,7 @@ def require_valuation_research(db, completed, result, refs):
                        'changed judgements with condition_reviews. For reuse explain why the result still holds.')
 
 
-def research(db, run, *, scope, subject, question, evidence, expected_version, outcome=None, assets=None):
+def research(db, run, *, scope, subject, question, evidence, expected_version, window, outcome=None, assets=None):
     material(db, run)
     if scope == 'PERSONAL':
         frozen_market(db, run)
@@ -1860,8 +1910,17 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
             topic.append(assets)
         else:
             assets = None
+    if not isinstance(window, dict) or set(window) != {'review_at','observation_end','close_at','valid_until','impact'}:
+        raise ValueError('bind the investment decision affected and the four research clocks')
+    beginning, end, close, valid = (millis(window[key]) for key in
+                                    ('review_at','observation_end','close_at','valid_until'))
+    known = millis(run['known_at'])
+    plain(window['impact'], 'which live investment choice would change')
+    if beginning >= close or end > close or min(valid, close) <= known:
+        raise Conflict('a research question requires a real remaining opportunity to change a current decision')
+    topic.append(window)
     issue = 'trading/research/' + identity(*topic)
-    refs = sorted(public_evidence(db, evidence), key=encode)
+    refs = sorted(public_evidence(db, evidence, run=run), key=encode)
     entities = Entities(db)
     previous = entities.get('RESEARCH', issue)
     input_digest = 'sha256:' + identity(*topic, refs)
@@ -1916,7 +1975,9 @@ def research(db, run, *, scope, subject, question, evidence, expected_version, o
         if previous['payload'].get('result') is not None:
             raise Conflict('retained independent result must preserve its original evidence')
     entities.put({'kind': 'RESEARCH', 'object_id': issue, 'scope': scope,
-                  'active': True, 'payload': {'question': question, 'subject': subject,
+                  'active': True, 'review_at': None if outcome else window['review_at'],
+                  'valid_until': window['valid_until'] if outcome or valid < close else window['close_at'],
+                  'payload': {'question': question, 'subject': subject, 'window': window,
                   **({'assets': assets} if assets is not None else {}),
                   'input_digest': input_digest, 'claim_scope': claim_scope, 'phase': phase,
                   'result': outcome}, 'dependencies': refs, 'observed_at': run['known_at'],
@@ -1971,7 +2032,7 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
                 or change.get('impact') not in {'PLAN', 'RISK', 'VALUE'}):
             raise ValueError('notify a verified economic change on a current policy recommendation')
     checked = decisions.record_review(db, target=target, condition_id=condition_id, outcome=outcome,
-                                     explanation=explanation, evidence=public_evidence(db, evidence, required=outcome != 'UNKNOWN'),
+                                     explanation=explanation, evidence=public_evidence(db, evidence, run=run, required=outcome != 'UNKNOWN'),
                                      run=run, **updates)
     if record['scope'] == 'PUBLIC' and not snapshot.get('market_binding'):
         checks = snapshot.get('independent_condition_reviews', [])
@@ -1984,7 +2045,7 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
             return {**checked, 'notification_status': 'REVIEW_ONLY'}
         transition = checked
         while transition['version'] > 1:
-            previous = Entities(db).get('REVIEW', checked['object_id'], version=transition['version'] - 1)
+            previous = Entities(db).adjacent('REVIEW', checked['object_id'], transition['version'])
             if not previous or previous['payload']['outcome'] != outcome:
                 break
             transition = previous
@@ -2060,7 +2121,9 @@ def _record_book(db, run, content, receipt, execution_basis, contract=None):
                                  url=receipt['url'], observed_at=contract['observed_at'] if contract else receipt['requested_at'],
                                  retrieved_at=end, content=content)
     key = 'trading.public.' + evidence['digest']
-    meta = {**db.metadata(key), 'direct_book_receipt': receipt}
+    observed = contract['observed_at'] if contract else receipt['requested_at']
+    meta = {**db.metadata(key), 'direct_book_receipt': receipt,
+            'valid_until': stamp(datetime.fromtimestamp(millis(observed) / 1000 + 900, timezone.utc))}
     if execution_basis:
         meta['execution_basis'] = execution_basis
     db.metadata(key, meta, write=True)
@@ -2126,7 +2189,7 @@ def invoke(db, method, params):
     if action == 'personal' and 'source_history' in params:
         query = params['source_history']
         if (set(params) != {'source_history'} or not isinstance(query, dict)
-                or 'subject' not in query or query.keys() - {'subject', 'host', 'match', 'before'}):
+                or 'subject' not in query or query.keys() - {'subject', 'host', 'match'}):
             raise ValueError('read the sources for one personal decision separately')
         frozen_market(db, run)
         if not trading_accounts.run_reference(db, run):
@@ -2177,7 +2240,11 @@ def invoke(db, method, params):
             if millis(at) > millis(maximum):
                 raise ValueError('public retrospective lookup exceeds the knowledge time of this assessment')
             return trading_theses.history(db, at, **query)
-        return public_context(db, run)
+        context = public_context(db, run)
+        if params:
+            from . import trading_brief
+            return trading_brief.read(db, run, material(db, run), context, params)
+        return context
     if action == 'thesis_recap':
         snapshot = material(db, run)
         if snapshot.get('market_binding'):
@@ -2251,11 +2318,31 @@ def invoke(db, method, params):
             db.metadata(material_key(run['ref']), {**original, 'conversion_fee_route': route}, write=True)
         return {'source': evidence, 'quote': content, 'receipt': receipt, **({'contract': contract} if contract else {})}
     if action == 'source':
-        material(db, run)
+        snapshot = material(db, run)
+        if 'digests' in params:
+            items = params['digests']
+            if (set(params) != {'digests'} or not isinstance(items, list) or not 1 <= len(items) <= 16
+                    or any(not isinstance(d, str) or not re.fullmatch('[a-f0-9]{64}', d) for d in items)):
+                raise ValueError('select 1 to 16 registered source digests')
+            sources, size = {}, 0
+            for digest in dict.fromkeys(items):
+                meta = db.metadata('trading.public.' + digest)
+                if not meta or not source_available(db, run, digest, meta, snapshot=snapshot):
+                    sources[digest] = {'status': 'UNAVAILABLE'}
+                    continue
+                length = db.one('SELECT byte_length FROM blobs WHERE digest=%s', (digest,))
+                if not length or size + length['byte_length'] > 8 * 1024 * 1024:
+                    sources[digest] = {'status': 'READ_SEPARATELY' if length else 'UNAVAILABLE'}
+                    continue
+                sources[digest] = {'status': 'AVAILABLE', 'original': db.value(digest)}
+                size += length['byte_length']
+            return {'sources': sources}
+        if not isinstance(params.get('digest'), str) or not re.fullmatch(r'(?:sha256:)?[a-f0-9]{64}', params['digest']):
+            raise ValueError('select a registered public source digest')
         digest = params['digest'].removeprefix('sha256:')
         meta = db.metadata('trading.public.' + digest)
-        if not meta:
-            raise ValueError('public source identity not found')
+        if not meta or not source_available(db, run, digest, meta, snapshot=snapshot):
+            raise ValueError('public source unavailable for this assessment')
         original = db.value(digest)
         if 'macro' in params:
             from . import trading_macro
@@ -2275,15 +2362,11 @@ def invoke(db, method, params):
             return {'source': {'type': 'BLOB', 'digest': digest},
                     **spot_day_flow(original, params['spot_utc_day'])}
         return original
-    if action == 'research_archive':
-        material(db, run)
-        if params['scope'] == 'PERSONAL':
-            frozen_market(db, run)
-        return trading_archive.inspect_research(db, release=release, **params)
     if action == 'research_result':
         material(db, run)
         row = Entities(db).get('RESEARCH', params['object_id'], version=params['version'])
-        if not row or row['digest'] != params['digest'] or not row['object_id'].startswith('trading/research/'):
+        if (not row or row['digest'] != params['digest'] or not row['object_id'].startswith('trading/research/')
+                or not Entities(db).available(row)):
             raise Conflict('read the exact confirmed original research')
         if row['scope'] == 'PERSONAL':
             frozen_market(db, run)
@@ -2337,17 +2420,21 @@ def invoke(db, method, params):
             scope, status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
             inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
             return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs}
-        return personal_context(db, run, release)
+        context = personal_context(db, run, release)
+        if params:
+            from . import trading_brief
+            return trading_brief.read(db, run, material(db, run), context, params, personal=True)
+        return context
     if action == 'personal_ready':
         return account_readiness(db, run, release)
     if action == 'import_accounts':
         ready = account_readiness(db, run, release)
         return trading_accounts.import_snapshot(db, run, material(db, run), checks=ready['evidence_checks'])
-    if action == 'seed_policy':
+    if action == 'bind_policy':
         frozen_market(db, run)
-        trading_policy.seed(db, release, run)
         trading_policy.persist_monthly_terms(db, run)
-        return {'seeded': True}
+        policies, state = trading_policy.inputs(db, release, at=run['known_at'])
+        return {'policy_version': trading_policy.version(policies, state), 'status': state}
     if action == 'policy':
         frozen_market(db, run)
         return trading_policy.record(db, run=run, **params)
@@ -2485,7 +2572,10 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                         before, after = trading_portfolio._choice(prior), trading_portfolio._choice(record)
                         compared = ('decision', 'amount', 'currency', 'conditional_actions')
                         if record['payload']['policy']['kind'] == 'TOPUP':
-                            compared = delivery.TOPUP_TERMS
+                            from .trading_proportional import changed_groups
+                            compared = tuple(k for k in delivery.TOPUP_TERMS if k != 'groups')
+                            if changed_groups(before.get('groups'), after.get('groups')):
+                                compared += ('groups',)
                         if all(before.get(k) == after.get(k) for k in compared):
                             return 'ASSESSMENT_ONLY'
     elif change is not None:
@@ -2560,6 +2650,8 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
         return market, records, status, None
     plan = portfolio['payload']
     if not frozen_display:
+        if plan.get('allocation_method') != trading_decisions.ALLOCATION_METHOD or not plan.get('choice'):
+            raise Conflict('adopt the complete current portfolio choice before preparing the report')
         trading_decisions.check_joint_reason(plan['conclusion'], {s: records[s] for s in allocation_subjects})
     if (not frozen_display and position_key in plan['decisions']
             or (not allocation_subjects and required) or plan['market'] != reference(market) or any(
@@ -2593,7 +2685,7 @@ def report_allocation(records, status, base, edits):
                 from . import trading_proportional
                 terms[subject].update(groups=trading_proportional.actions(plan), retained=plan['retained'],
                                       required_clauses=trading_proportional.required_clauses(plan))
-                if plan.get('decision_version') == 2:
+                if plan.get('decision_version') == 3:
                     terms[subject]['required_details'] = trading_proportional.required_details(plan)
             else:
                 terms[subject].update(reserves=plan['reserves'], remaining=plan['remaining'])
@@ -2630,45 +2722,12 @@ def report_allocation(records, status, base, edits):
     return members, terms
 
 
-def legacy_public_basis(db, run, market, selected):
-    public = market['payload']['result']
-    basis = {'outlook.primary': public['primary'], 'outlook.alternative': public['alternatives'],
-             'opportunities.comparison': public['value'], 'risks.conditions': public['conditions']}
-    inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
-    inputs.update({'valuation/' + name + '/basis': value for name, value in trading_decisions.product_valuations(public).items()
-                   if 'basis' in value})
-    inputs.update({'valuation/' + name + '/price_implication': value['price_implication']
-                   for name, value in trading_decisions.product_valuations(public).items() if value.get('price_implication')})
-    inputs.update(trading_theses.field_sources(db, market, run['known_at']))
-    for name, text in trading_public_report.forecast_sources(public.get('event_comparisons', {})).items():
-        inputs.setdefault(name, text)
-    inputs['evidence'] = market['dependencies']
-    scoped = ('market.BTC', 'market.SPX', 'market.NDX', 'crosschecks.evidence', 'opportunities.comparison')
-    if selected.keys() - set(scoped):
-        raise ValueError('market_sources must refer to a core market, crosscheck or opportunity entry')
-    for path in scoped:
-        names = selected.get(path)
-        if names is None:
-            # With no narrower evidence attribution, review the complete public basis before reusing this entry.
-            source = inputs
-        else:
-            if (not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in inputs for n in names)
-                    or len(names) != len(set(names))):
-                raise ValueError('choose actual frozen market fields for ' + path)
-            source = {name: inputs[name] for name in names}
-        basis[path] = [basis.get(path), source]
-    return basis
-
-
 def report_basis(db, run, market, records, selected, portfolio=None, *, public_sources=None):
     """Track adopted inputs with a direct counterpart in the displayed edition."""
     public = market['payload']['result']
-    if 'invalidation' in public:
-        if public_sources is None:
-            public_sources = trading_public_report.public_sources(db, market)
-        basis = trading_public_report.judgement_basis(public, selected, public_sources)
-    else:
-        basis = legacy_public_basis(db, run, market, selected)
+    if public_sources is None:
+        public_sources = trading_public_report.public_sources(db, market)
+    basis = trading_public_report.judgement_basis(public, selected, public_sources)
     for subject, record in records.items():
         if subject != trading_policy.POSITION_SUBJECT:
             result = record['payload']['result']
@@ -2883,11 +2942,12 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         document['decision_display'] = True
         document['omit_budget_balance'] = base.get('omit_budget_balance', False)
     if support is None and portfolio and portfolio['payload'].get('conclusion'):
-        from .trading_topup import joint_sizing_text
         plan = portfolio['payload']
-        prior_refs = {s: item.get('previous') for s, item in plan.get('member_reviews', {}).items()}
-        headline = {'source': reference(portfolio), 'placement': 'lead',
-                    'text': joint_sizing_text(db, plan['conclusion'], records, prior_refs)}
+        choice = plan['choice']
+        if choice['preferred'] != plan['conclusion'] or set(choice['members']) != set(plan['decisions']):
+            raise Conflict('the portfolio headline must come from the complete adopted choice')
+        headline = {'source': reference(portfolio), 'placement': 'lead', 'choice': choice,
+                    'text': trading_report.choice_text(choice)}
         document['portfolio_conclusion'] = headline
         body = trading_report.render(document)
     measured = (set(base.get('account_assessed_members', ())) if support else
@@ -2934,7 +2994,7 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
         evidence = ([{'type': 'BLOB', 'digest': support['event_ref']}] if support else
                     snapshot.get('market_review', {}).get('evidence') or [{'type': 'ENTITY', **snapshot['market_binding']}])
         chosen = {'outcome': 'REPORT_REQUIRED', 'reason': plain(reason, 'why this report is due'),
-                  'evidence': public_evidence(db, evidence), 'decided_at': run['known_at'], 'recorded_by': 'REPORT_FREEZE'}
+                  'evidence': public_evidence(db, evidence, run=run), 'decided_at': run['known_at'], 'recorded_by': 'REPORT_FREEZE'}
         if earlier.get('unchanged_spot_risk'):
             chosen['unchanged_spot_risk'] = earlier['unchanged_spot_risk']
     if event:
@@ -2975,14 +3035,9 @@ def feedback(db, run, release, action, params):
         if not prior and params['action'] == 'CONFIRM':
             if result.get('document', {}).get('purpose') in {'UPDATE', 'DAILY'}:
                 delivery.reconcile_revised_updates(db, target, result['receipt']['checked_at'])
+                delivery.reconcile_covered_updates(db, target, result['receipt']['checked_at'], confirmed=result)
             delivery.reconcile_direction_updates(db, target, result['receipt']['checked_at'], confirmed=result)
         return {**result, 'receipt_link': delivery.receipt_link(result, run['ref'], target)}
-    if action == 'inherit_feedback':
-        frozen_market(db, run)
-        from .execution import load_methods
-        load_methods(release)
-        return delivery.inherit_open(db, destination=target,
-                                    legacy_root=Path(db.settings['project']) / '.strategy/v4', **params)
     if action == 'review_public_baseline':
         if not material(db, run).get('market_binding'):
             raise Conflict('review the original personal display only after the public market stage')
@@ -3271,12 +3326,13 @@ def feedback(db, run, release, action, params):
                     'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],
                     **({'position_line': position_line} if position_line else {}),
                     **trading_public_report.shared_sentence_context(trading_report.displayed_modules(document))}
-        if purpose == 'DAILY' or daily_update:
+        if purpose in ('DAILY', 'UPDATE'):
             context = delivery.context(db, destination=target, at=run['known_at'])
+            obligations.update(item['obligation_id'] for item in delivery.covered_updates(
+                context['obligations'], target, refs, document, body))
+        if purpose == 'DAILY' or daily_update:
             if not context['daily_due']:
                 raise Conflict('the daily feedback has a confirmed receipt already')
-            obligations.update(item['obligation_id'] for item in delivery.daily_updates(
-                context['obligations'], target, refs, document, body))
             obligation = delivery.require_report(db, subject='daily-feedback', trigger_ref=context['day'],
                                                  reason=params['reason'], kind='DAILY', legacy_destination=target)
             obligations.add(obligation['obligation_id'])
@@ -3386,6 +3442,7 @@ def _open_market_checks(state):
     for check in _distinct_market_checks(state):
         row = {'target': check['target'], 'condition_id': check['id'], 'next_review_at': check['next_review_at'],
                'original_due_at': check.get('review_at'), 'origin': check['origin'],
+               'observation_end': check['observation_end'], 'close_at': check['close_at'],
                'last_outcome': (check.get('review') or {}).get('outcome')}
         prior = check.get('review_ref')
         if prior:
@@ -3403,17 +3460,6 @@ def _review_progress(due):
     unseen = counts.get('NO_REVIEW_RECORDED', 0)
     return {'due': len(due), 'follow_up': len(due) - unseen, 'without_prior_review': unseen,
             'prior_outcomes': counts, 'earliest_due_at': min((row['next_review_at'] for row in due), key=millis, default=None)}
-
-
-def _undated_market_followups(state):
-    """Show partial work after its original check without creating a new deadline or blocking silence."""
-    incomplete = (c for c in _due_checks(state)
-                  if c.get('pending') and c.get('review_ref') and c.get('review_known_ms') is not None
-                  and c['review_known_ms'] >= millis(c['next_review_at'])
-                  and (c.get('review') or {}).get('outcome') in ('PARTIAL', 'UNKNOWN')
-                  and not c['review'].get('next_review_at'))
-    return [{'target': c['target'], 'condition_id': c['id'], 'origin': c['origin'], 'review_ref': c['review_ref']}
-            for c in _latest_by_origin(incomplete)]
 
 
 def _direct_sources(dependencies):
@@ -3648,38 +3694,19 @@ def _matches_source(host, match, url, title):
                  or match.strip().casefold() in url.casefold()))
 
 
-def _personal_source_history(db, *, subject, at, host=None, match=None, before=None):
+def _personal_source_history(db, *, subject, at, host=None, match=None):
     """Locate public originals used by a plan, without exposing that association to market research."""
-    from .business_versions import display, resolve
-    from .entities import key
     _validate_source_filter(host, match)
     if host is None and match is None:
         raise ValueError('specify a source host or title fragment for the affected decision')
     owner = trading_decisions.current_decision(db, subject, as_of=at)
-    if not owner or owner['scope'] != 'PERSONAL' or owner['payload']['subject'] != subject:
-        raise ValueError('select a known personal decision')
+    if (not owner or owner['scope'] != 'PERSONAL' or owner['payload']['subject'] != subject
+            or not Entities(db).available(owner)):
+        raise ValueError('select only current personal sources')
     name = owner['object_id']
-    end = owner['version']
-    if before is not None:
-        cursor = resolve(db, 'PLAN', name, before)
-        if not 0 < cursor <= end:
-            raise ValueError('use the previous page boundary for this decision')
-        end = cursor - 1
-    # Page by decisions, not by number of documents. A decision with many
-    # quotes must not displace an earlier, less frequently cited disclosure.
-    source_key = key('PLAN', name)
-    versions = db.rows('SELECT version,digest,known_ms FROM entity_versions WHERE entity_key=%s AND version<=%s '
-                       'AND known_ms<=%s AND recorded_ms<=%s ORDER BY version DESC LIMIT 21',
-                       (source_key, end, millis(at), millis(at)))
-    page = {v['version']: v for v in versions[:20]}
-    next_before = display(db, 'PLAN', name, min(page)) if len(versions) > len(page) else None
-    latest = {}
-    if page:
-        for row in db.rows("SELECT source_version,target_key FROM dependencies WHERE source_key=%s "
-                           "AND target_type='BLOB' AND relation='EVIDENCE' AND source_version BETWEEN %s AND %s "
-                           "ORDER BY source_version DESC", (source_key, min(page), max(page))):
-            if row['source_version'] in page:
-                latest.setdefault(row['target_key'], page[row['source_version']])
+    latest = {r['target_key']: owner for r in db.rows(
+        "SELECT target_key FROM dependencies WHERE source_key=%s AND source_version=%s "
+        "AND target_type='BLOB' AND relation='EVIDENCE'", (owner['entity_key'], owner['version']))}
     missing, sources = set(), []
     for url, ref, doc in _registered_sources(db, latest, millis(at), missing):
         if not _matches_source(host, match, url, doc['source']):
@@ -3691,7 +3718,7 @@ def _personal_source_history(db, *, subject, at, host=None, match=None, before=N
         cited_by = {'kind': 'PLAN', 'object_id': name, 'version': used['version'], 'digest': used['digest']}
         sources.append({**ref, 'url': url, 'source': doc['source'], 'cited_by': cited_by})
     sources.sort(key=lambda r: (millis(r['observed_at']), millis(r['known_at']), r['digest']), reverse=True)
-    return {'subject': subject, 'versions_checked': len(page), 'next_before': next_before,
+    return {'subject': subject, 'versions_checked': 1,
             'sources': sources, 'unreadable_source_digests': sorted(missing)}
 
 
@@ -3704,8 +3731,9 @@ def _market_source_history(db, *, version, at, host=None, match=None):
     if not 0 < number < 2 ** 63:
         raise ValueError('use an existing market version')
     market = Entities(db).get('DECISION', name, version=number)
-    if (not market or market['scope'] != 'PUBLIC' or max(market['known_ms'], market['recorded_ms']) > millis(at)):
-        raise ValueError('select a public market version already recorded by this assessment')
+    if (not market or market['scope'] != 'PUBLIC' or not Entities(db).available(market)
+            or max(market['known_ms'], market['recorded_ms']) > millis(at)):
+        raise ValueError('select sources for the current public assessment')
     if host is None and match is None:
         # An exact historical version can discover its own hosts without
         # opening every body in the caller or borrowing a newer fund calendar.
@@ -3981,7 +4009,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         raise ValueError('record the real feedback determination')
     if unchanged_spot_risk is not None and not snapshot.get('market_binding'):
         raise Conflict('review the adopted spot risk against the last display after freezing the market')
-    refs = public_evidence(db, evidence, required=outcome != 'EVIDENCE_LIMITED' or unchanged_spot_risk is not None)
+    refs = public_evidence(db, evidence, run=run, required=outcome != 'EVIDENCE_LIMITED' or unchanged_spot_risk is not None)
     correction = base = joint = None
     derived_reason = False
     target = None
@@ -3993,7 +4021,7 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
                 raise
         else:
             delivery.reconcile_revised_updates(db, target, run['known_at'])
-            delivery.reconcile_daily_updates(db, target, run['known_at'])
+            delivery.reconcile_covered_updates(db, target, run['known_at'])
             delivery.reconcile_direction_updates(db, target, run['known_at'])
     # A known correction or a new risk is still reportable when another decision lacks evidence.
     # Never derive a new notice from an old run superseded by a subsequent market.

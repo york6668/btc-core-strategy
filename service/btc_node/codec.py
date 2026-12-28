@@ -77,7 +77,7 @@ class Blobs:
 
     Files become visible atomically before a database reference is committed.
     An interrupted write can leave an unreferenced object, never a dangling
-    committed reference. Garbage collection uses a separate grace period.
+    committed reference. Garbage collection rechecks references under the writer.
     """
 
     def __init__(self, root):

@@ -24,6 +24,7 @@ class Database:
                                           cursorclass=pymysql.cursors.DictCursor)
         self.blobs = Blobs(settings['objects'])
         self._wait_on_writer_contention = False
+        self._touched_content = False
 
     def close(self):
         self.connection.close()
@@ -60,7 +61,16 @@ class Database:
         # MySQL DDL auto-commits; only initialize on explicit service startup.
         for statement in schema.DDL + MARKET_DDL + READER_DDL:
             self.execute(statement)
+        self.execute('INSERT IGNORE INTO content_epoch(singleton,revision) VALUES(1,0)')
+        if not self.one("SHOW INDEX FROM operations WHERE Key_name='operation_request'"):
+            self.execute('ALTER TABLE operations ADD INDEX operation_request(request_digest),'
+                         'ADD INDEX operation_result(result_digest)')
         row = self.one('SELECT version FROM node_schema WHERE singleton=1')
+        if row and row['version'] == 1:
+            from .business_versions import migrate
+            migrate(self)
+            self.execute('UPDATE node_schema SET version=%s WHERE singleton=1', (schema.VERSION,))
+            row['version'] = schema.VERSION
         if row and row['version'] != schema.VERSION:
             raise Conflict('unsupported database schema; explicit migration required')
         if not row:
@@ -69,6 +79,7 @@ class Database:
 
     @contextmanager
     def transaction(self):
+        self._touched_content = False
         self.connection.begin()
         try:
             yield self
@@ -107,7 +118,19 @@ class Database:
             self.connection.rollback()
             self.one('SELECT RELEASE_LOCK(%s) AS released', (lock,))
 
+    def reject_completed(self, operation_id):
+        from .codec import fingerprint
+        if self.one('SELECT 1 FROM operation_fences WHERE identity_digest=%s',
+                    (fingerprint(operation_id.encode()),)):
+            raise Conflict('this operation already completed and its content expired; never replay the effect')
+
+    def content_changed(self):
+        if not self._touched_content:
+            self.execute('UPDATE content_epoch SET revision=revision+1 WHERE singleton=1')
+            self._touched_content = True
+
     def put_blob(self, data):
+        self.content_changed()
         digest = self.blobs.put(data)
         self.execute('INSERT IGNORE INTO blobs(digest,byte_length,created_ms) VALUES(%s,%s,%s)',
                      (digest, len(data), millis()))

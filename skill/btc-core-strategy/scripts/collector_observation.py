@@ -19,7 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import node_config
 
-MAX_EXPORT_BYTES = 8 * 1024 * 1024
+MAX_EXPORT_BYTES = 3 * 4 * 1024 * 1024 + 4096
 MAX_OBSERVATIONS = 1024
 COLLECTOR_CONTRACT_PATH = Path(os.environ.get(
     "BTC_COLLECTOR_CONTRACT_PATH", str(node_config.path("reader_code_dir", node_config.project() / "telegram_reader") / "btc_evidence.py")))

@@ -451,6 +451,49 @@ def assessment(market, scopes, conclusion, primary, alternatives, interactions, 
             'interactions': interactions, 'compensation': compensation}
 
 
+CHOICE_FIELDS = ('reason', 'alternative', 'opportunity_cost', 'risk', 'switch_when')
+
+
+def joint_choice(conclusion, arguments, records, assessed):
+    """One adopted recommendation. Commitments come only from the verified members."""
+    from .trading_proportional import BASKET_NAMES, aggregate
+    if not isinstance(arguments, dict) or set(arguments) != set(CHOICE_FIELDS):
+        raise ValueError('give the decisive reason, strongest alternative, opportunity cost, risk and switch_when')
+    choice = {k: decisions._text(arguments.get(k), 'joint choice ' + k).strip() for k in CHOICE_FIELDS}
+    if len({conclusion.strip(), *choice.values()}) != len(choice) + 1:
+        raise ValueError('separate the preferred action, its reason, real comparator, cost, risk and reversal')
+    decisions.check_joint_reason(' '.join([conclusion, *choice.values()]), records)
+    instructions = {}
+    for subject, row in sorted(records.items()):
+        payload = row['payload']
+        result, policy = payload['result'], payload['policy']
+        order = {k: result.get(k) for k in ('decision', 'amount', 'valid_until')}
+        order.update(kind=policy['kind'], currency=policy.get('currency'))
+        if policy['kind'] == 'TOPUP':
+            plan = result['topup']
+            action, verified = aggregate(plan['groups'])
+            if (action != result['decision'] or verified['confirmed_amount'] != result.get('amount')
+                    or any(plan.get(k) != v for k, v in verified.items())):
+                raise Conflict('the joint choice must use the actual independently approved baskets')
+            order.update(currency=trading_accounts.STABLE_POOL, **verified)
+            order['groups'] = {}
+            for k, r in sorted(plan['groups'].items()):
+                end = min(filter(None, (order['valid_until'], r.get('reserve_until'))), key=millis)
+                order['groups'][k] = {'label': BASKET_NAMES.get(k, '／'.join(r['weights']) + ' 组'),
+                                      'decision': r['decision'], 'amount': r.get('amount'), 'valid_until': end}
+        elif policy['kind'] == 'MONTHLY':
+            order.update(label=BASKET_NAMES.get(subject, '／'.join(policy['weights']) + ' 组'),
+                         planned_date=result.get('planned_date'), defer_until=result.get('defer_until'))
+            date = order['planned_date']
+            order['conditional'] = date in (assessed.get('cash_pool') or {}).get('conditional_contributions', {})
+        elif policy['kind'] == 'OPPORTUNITY':
+            order['asset'] = policy['asset']
+        instructions[subject] = order
+    return {'preferred': conclusion, **choice, 'members': instructions,
+            'spot': {k: v for k, v in assessed['spot_discipline'].items()
+                     if k in ('decision', 'reductions', 'unresolved_assets')}}
+
+
 def scenario_effects(plan):
     effects = [plan.get('primary', ''), *plan.get('alternatives', ())]
     effects.extend(link['reason'] for link in plan.get('interactions', ()))
@@ -513,7 +556,9 @@ def save(database, *, market, records, assessed, run, expected_version):
     objects = Entities(database)
     market_ref = decisions.binding(market)
     refs = {subject: decisions.binding(record) for subject, record in records.items()}
+    from .trading_outcomes import evaluation
     payload = {'market': market_ref, 'decisions': refs, **assessed}
+    payload['evaluation'] = evaluation(objects, payload, run['known_at'], spot=True)
     evidence = [{'type': 'BLOB', 'digest': market_ref['digest'], 'relation': 'FROZEN_MARKET_BASIS'}]
     evidence += [{'type': 'BLOB', 'digest': refs[subject]['digest'], 'relation': 'PORTFOLIO_DECISION'}
                  for subject in sorted(refs)]

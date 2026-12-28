@@ -71,7 +71,8 @@ def spot_books(db, basis, at, evidence, assets, unit):
                        + ','.join(['%s'] * len(chunk)) + ')', chunk)
         for row in rows:
             meta = db.value(row['digest'])
-            if meta.get('execution_basis') != basis:
+            if (meta.get('execution_basis') != basis or not meta.get('valid_until')
+                    or millis(meta['valid_until']) <= max(millis(at), millis())):
                 continue
             receipt = meta.get('direct_book_receipt') or {}
             url = urlsplit(receipt.get('url', ''))
@@ -1188,7 +1189,7 @@ def review(objects, record, condition, data, known, *, evidence=()):
                                                                        assets, evidence, known, start, end)
                 elif 'first_returns_pct' in later:
                     raise ValueError('bind different first-order returns to first_price_paths')
-            if result['topup'].get('decision_version') == 2:
+            if result['topup'].get('decision_version') == 3:
                 for paths in (later['price_paths'], later.get('first_price_paths') or {}):
                     if any(path.get('unit') != data['price_paths'][a].get('unit')
                            or path['exit'] != data['price_paths'][a]['exit'] for a, path in paths.items()):
@@ -1198,7 +1199,7 @@ def review(objects, record, condition, data, known, *, evidence=()):
         case = _case(group, data['pct'])
         view.update(basket=data['basket'], pct=case['pct'], horizon_days=days)
         due = outcomes.topup_end(record, case)
-        if result['topup'].get('decision_version') == 2:
+        if result['topup'].get('decision_version') == 3:
             # Only the original condition can activate the deferred route. A later low is not a signal.
             check = dec._condition_check(objects, record, condition,
                                          at=later['at'] if later else outcomes.timestamp(end), versions={})
@@ -1378,7 +1379,9 @@ def _replacement(assets, earlier, books, weights, budget):
 def observed_wait(cases, quotes, basket, group, basis, previous):
     """Compare consecutive decision books at one checkpoint. Never infer a fill, evidence trigger or user return."""
     from . import trading_entry as entry
-    if not previous or not cases or not basis:
+    if (not previous or not cases or not basis or dec.assessment_gap(previous['payload'])
+            or not previous['payload']['result'].get('valid_until')
+            or millis(previous['payload']['result']['valid_until']) <= millis()):
         return
     payload = previous['payload']
     prior = payload.get('result', {}).get('topup', {}).get('groups', {}).get(group, {})
@@ -1396,7 +1399,8 @@ def observed_wait(cases, quotes, basket, group, basis, previous):
     template = next(((c, legs) for c in cases if (legs := _direct_purchase(c, weights, unit))), None)
     for budget, full in old.items():
         earlier = _direct_purchase(full, weights, unit)
-        result = {'previous': dec.binding(previous), 'previous_known_ms': previous['known_ms'],
+        result = {'previous': {k: previous[k] for k in ('object_id', 'version')},
+                  'previous_known_ms': previous['known_ms'],
                   'budget': full['amount'], 'currency': unit, 'previous_action': prior['decision'],
                   'basis': 'ADJACENT_BOOK_ONLY', 'trigger_verified': False}
         comparisons.append(result)

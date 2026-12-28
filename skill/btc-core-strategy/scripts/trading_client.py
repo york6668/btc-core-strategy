@@ -475,11 +475,7 @@ def request(config, run_id, arguments, stdin):
         fees = result.get('spot_fees_refresh') or {}
         due = fees.get('pairs') or []
         main = result.get('main_account_refresh') or {}
-        # Old services can complete their original native reads. No legacy UI hint
-        # grants permission to browse or to bind an unevaluated preview.
-        needs_local = (task.get('next') == 'READ_NATIVE' and task.get('reason') == 'READ_MAIN_API'
-                       if task else main.get('next') == 'READ_MAIN_API' and not main.get('spot_ref')
-                       and (result.get('spot_totals_refresh') or {}).get('next') == 'READ_MAIN_SPOT')
+        needs_local = task.get('next') == 'READ_NATIVE' and task.get('reason') == 'READ_MAIN_API'
         if (not refresh or not config.get('binance_account') or not binding.get('ok')
                 or result.get('account_snapshot')):
             return binding
@@ -503,8 +499,7 @@ def request(config, run_id, arguments, stdin):
                     # Resume the original operation on re-entry. Never pin a failed fallback over an unknown import.
                     raise ValueError('核对原只读回执的 Docker 导入结果后再绑定个人快照')
         step = (result.get('evidence_checks') or {}).get('account')
-        preview = (step.get('next') == 'READ_NATIVE' if step else
-                   (result.get('spot_totals_refresh') or {}).get('next') == 'READ_MAIN_SPOT')
+        preview = step and step.get('next') == 'READ_NATIVE'
         if preview:
             from binance_accounts import capture
             capture(config, run, Path(config['docker_service']['fact_bridge_dir']), preview=True,
@@ -527,9 +522,9 @@ def request(config, run_id, arguments, stdin):
         return event_request(release, method, params, value.get('operation_id'), call, key)
 
     if method == 'trading.open':
-        if params:
+        if params and params != {'view': 'brief'}:
             raise ValueError('the native collecting entry takes its inputs from the original sources')
-        previous = call('trading.public', {})
+        previous = call('trading.public', params)
         if previous['ok']:
             return previous
         if previous.get('message') != 'prepare the same run with its original public evidence first':
@@ -545,7 +540,7 @@ def request(config, run_id, arguments, stdin):
         if config.get('public_bstocks'):
             evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
         prepared = call(method, evidence, 'trading-open:' + key)
-        return call('trading.public', {}) if prepared['ok'] else prepared
+        return call('trading.public', params) if prepared['ok'] else prepared
 
     if method == 'trading.personal' and params.keys() & {'condition', 'followup', 'performance', 'source_history'}:
         # Exact historical reads use the service's phase check and need no policy import.
@@ -553,7 +548,7 @@ def request(config, run_id, arguments, stdin):
     public_risk = method == 'trading.report' and params.get('purpose') == 'RISK' and params.get('decisions') == []
     silent_review = method == 'trading.assess_feedback' and params.get('outcome') == 'SILENT'
     if (silent_review or method in {'trading.personal', 'trading.portfolio_decision', 'trading.hedge_advice',
-                                    'trading.policy', 'trading.seed_policy', 'trading.report',
+                                    'trading.policy', 'trading.bind_policy', 'trading.report',
                                     'trading.begin_delivery'}) and not public_risk:
         ordinary_personal = method == 'trading.personal' and not params.get('operation_records')
         capture_account = ordinary_personal or method in {'trading.portfolio_decision', 'trading.hedge_advice'} or silent_review
@@ -579,9 +574,9 @@ def request(config, run_id, arguments, stdin):
                     restore_preview(run, Path(config['docker_service']['fact_bridge_dir']), imported)
                     return imported
     if method == 'trading.personal':
-        seeded = call('trading.seed_policy', {}, 'trading-policy:' + key)
-        if not seeded['ok']:
-            return seeded
+        policy = call('trading.bind_policy', {}, 'trading-policy:' + key)
+        if not policy['ok']:
+            return policy
     if method == 'trading.begin_delivery':
         params = {**params, 'expected_destination': config['report_destination']}
     if method == 'trading.research' and params.get('outcome') is not None:

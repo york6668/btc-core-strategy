@@ -3,8 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
-from pathlib import Path, PurePosixPath
-import json
+from pathlib import PurePosixPath
 import re
 from zoneinfo import ZoneInfo
 
@@ -62,6 +61,9 @@ def _by_id(db, value, prefix):
 
 def _put(db, key, original, payload, reason, *, active=True, dependencies=()):
     moment = stamp()
+    if payload.get('status') == 'DELIVERED' and payload.get('decisions'):
+        from .trading_outcomes import report_evaluations
+        payload = {**payload, 'evaluation': report_evaluations(db, payload)}
     return Entities(db).put({
         'kind': 'DELIVERY', 'object_id': key, 'scope': 'PERSONAL',
         'product': _channel(payload['destination']) if 'destination' in payload else PERSONAL_FEEDBACK,
@@ -632,8 +634,8 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         result = member['payload']['result']
         changed = any(prior.get(k) != result.get(k) for k in ('decision', 'amount'))
         if 'groups' in result.get('topup', {}):
-            from .trading_proportional import actions, decision_terms
-            changed = changed or decision_terms(prior.get('groups')) != decision_terms(actions(result['topup']))
+            from .trading_proportional import actions, changed_groups
+            changed = changed or changed_groups(prior.get('groups'), actions(result['topup']))
         date_changed = 'planned_date' in result and result['planned_date'] != prior.get('planned_date')
         retired_premise = trading_decisions.account_premise(before, measured=subject in base.get('account_assessed_members', ()))
         prior_ref = previously_shown.get(ref['object_id'])
@@ -763,10 +765,6 @@ def _later_display(displayed, previous):
 
 def _day_key(destination, day):
     return 'trading.report.day.' + _channel(destination) + '.' + day
-
-
-def _inheritance_key(destination):
-    return 'trading.feedback.archive.' + _channel(destination)
 
 
 def _archive_confirmation_key(report_id, attempt_id):
@@ -1223,40 +1221,6 @@ def _archived_receipt(db, original_id, name):
     return _archive(db, 'v4/outbox/' + original_id + '/' + name)
 
 
-def _historical_feedback(db, destination, at):
-    """Look up the original projected receipt while the new baseline is empty."""
-    pointer = _archive(db, 'v4/last-display-current.json') or {}
-    original_id = pointer.get('delivery_id')
-    if not isinstance(original_id, str) or not HASH.fullmatch(original_id):
-        return None
-    record = Entities(db).get('DELIVERY', original_id)
-    if record is None:
-        return None
-    original = record['payload']
-    status = original.get('status') or {}
-    if status.get('state') != 'DELIVERED':
-        return None
-    artifact = db.value(original['artifact_digest'])
-    if artifact.get('destination', {}).get('thread_id') != destination['thread_id']:
-        return None
-    receipt = _archived_receipt(db, original_id, status.get('receipt'))
-    if not receipt or receipt.get('destination') != artifact['destination']:
-        return None
-    assistant = receipt.get('assistant') or {}
-    attempt = status.get('attempt') or {}
-    completed_at = assistant.get('completed_at')
-    if (not completed_at or assistant.get('role') != 'assistant' or assistant.get('completed') is not True
-            or receipt.get('attempt_id') != attempt.get('attempt_id')
-            or not attempt.get('request_ref') or receipt.get('request_ref') != attempt['request_ref']
-            or assistant.get('parent_request_ref') != attempt['request_ref']
-            or assistant.get('record_ref') not in (receipt.get('record_refs') or [])
-            or not isinstance(assistant.get('body'), str) or utc(completed_at) > at):
-        return None
-    return {'report_id': original_id, 'completed_at': completed_at, 'receipt_ref': assistant['record_ref'],
-            'body': assistant['body'], 'source': 'ARCHIVED_NATIVE_READBACK',
-            'credited_day': _archive_credited_day(artifact, completed_at)}
-
-
 def _archive_credited_day(artifact, completed_at):
     review = artifact.get('source', {}).get('report_review', {})
     maintenance = review.get('maintenance') or {}
@@ -1337,7 +1301,7 @@ def allocation_shown(report, subject):
         return True
     # A matching sentence elsewhere (or a stored full copy) is insufficient.
     # Reconstruct only a specifically bound excerpt and verify the entire edition.
-    leads = [*document.get('change_leads', ()), document.get('arrangement_lead') or {},
+    leads = [*document.get('change_leads', ()),
              *trading_report.lead_excerpts(document.get('presentation', {}))]
     if subject not in document.get('member_order', ()) or not any(
             lead.get('path') == 'allocation.' + subject and lead.get('quote')
@@ -1541,7 +1505,7 @@ def reconcile_direction_basis(db, destination, previous, prior, record):
                 or not prior['version'] < ref['version'] < record['version']):
             continue
         origin = objects.get('PLAN', ref['object_id'], version=ref['version'])
-        revised = objects.get('PLAN', ref['object_id'], version=ref['version'] + 1)
+        revised = objects.adjacent('PLAN', ref['object_id'], ref['version'], successor=True)
         if (not origin or not revised or trading_decisions.binding(origin) != ref
                 or origin['source_ref'] != revised['source_ref']
                 or origin['payload'].get('market') != revised['payload'].get('market')
@@ -1606,11 +1570,7 @@ def context(db, *, destination, at=None):
     day = at.astimezone(DAY).date().isoformat()
     last = db.metadata(_last_key(destination))
     credited = db.metadata(_day_key(destination, day))
-    archive = db.metadata(_inheritance_key(destination))
-    historical = _historical_feedback(db, destination, at) if not last or not credited else None
-    if last is None:
-        last = historical
-    elif millis(last['completed_at']) <= millis(at):
+    if last and millis(last['completed_at']) <= millis(at):
         if last.get('archived_confirmation'):
             report = db.metadata(last['archived_confirmation'])
             last = {**last, 'body': report['receipt']['assistant']['body'], 'source': 'ARCHIVED_NATIVE_READBACK'}
@@ -1628,58 +1588,12 @@ def context(db, *, destination, at=None):
             pending.append({**record, 'body': _body(db, record)})
         else:
             reconcile.append(record)
-    delivered_today = bool((credited and millis(credited['completed_at']) <= millis(at)) or
-                           (historical and historical.get('credited_day') == day))
+    delivered_today = bool(credited and millis(credited['completed_at']) <= millis(at))
     return {'day': day, 'daily_due': not delivered_today, 'last_delivered': last,
             'obligations': obligations, 'pending': pending, 'reconcile': reconcile,
             'due_obligation_ids': [item['obligation_id'] for item in obligations if item['status'] == 'OPEN'
                                    and (item['due_at'] is None or utc(item['due_at']) <= at)],
-            'archived_attempts': _archived_attempts(db, destination),
-            'legacy_feedback_review': {'captured_at': archive['captured_at'], 'candidates': len(archive['candidates'])}
-            if archive is not None else None}
-
-
-def inherit_open(db, *, destination, legacy_root, retain=()):
-    """Capture original unsatisfied reports once, and carry only reviewed meanings."""
-    destination = validate_destination(destination)
-    legacy_root = Path(legacy_root)
-    key = _inheritance_key(destination)
-    archived = db.metadata(key)
-    if archived is None:
-        from v4 import reporting
-
-        candidates = []
-        for item in reporting.obligations(legacy_root):
-            reread = reporting.review(legacy_root, item['review_id'])
-            deliveries = []
-            for event in item['deliveries']:
-                original = legacy_root / 'outbox' / event['delivery_id'] / 'artifact.json'
-                artifact = json.loads(original.read_bytes())
-                if (_channel(artifact['destination']) == _channel(destination)
-                        and artifact.get('source', {}).get('report_review', {}).get('review_id') == item['review_id']):
-                    deliveries.append(event)
-            if item['deliveries'] and not deliveries:
-                continue
-            daily = (reread.get('maintenance') or {}).get('daily') or {}
-            candidates.append({**item, 'deliveries': deliveries, 'original_due_at': daily.get('report_by'),
-                               'original_source': 'v4/report-reviews/' + item['review_id'].removeprefix('sha256:') + '.json'})
-        archived = {'captured_at': stamp(), 'candidates': candidates}
-        db.metadata(key, archived, write=True)
-    selected = {item['review_id']: item for item in archived['candidates']}
-    inherited = []
-    for review in retain:
-        _exact(review, 'review_id reason', 'current relevance of archived feedback')
-        original = selected.get(review['review_id'])
-        if original is None:
-            raise Conflict('the requested original review has no captured outstanding obligation')
-        reason = _text(review['reason'], 'actual continuing impact of the archived feedback')
-        value = _require_obligation(db, kind='ARCHIVED', subject='retained feedback',
-                                    trigger_ref=original['review_id'], reason=reason,
-                                    due_at=original['original_due_at'], legacy=original,
-                                    legacy_destination=destination)
-        if value['status'] == 'OPEN':
-            inherited.append(value['obligation_id'])
-    return {**archived, 'inherited': inherited}
+            'archived_attempts': _archived_attempts(db, destination)}
 
 
 def require_report(db, *, subject, trigger_ref, reason, kind='UPDATE', due_at=None, legacy_destination=None,
@@ -1886,7 +1800,7 @@ def _check_decision_coverage(db, obligation, decisions, body, coverage, position
         raise Conflict('retired decision coverage needs the confirmed scope ending and its displayed explanation')
 
 
-def daily_updates(notices, destination, decisions, document, body):
+def covered_updates(notices, destination, decisions, document, body):
     """Include an unassigned allocation change only when this edition shows its exact decision and text."""
     if (document.get('purpose') not in ('DAILY', 'UPDATE') or not document.get('base_report_id')
             or 'allocation' not in document.get('modules', {})):
@@ -2402,7 +2316,7 @@ def _revised_market(db, item, destination, at):
     source = 'assessment/' + asset
     objects = Entities(db)
     origin = objects.get('DECISION', ref['object_id'], version=ref['version'])
-    successor = objects.get('DECISION', ref['object_id'], version=ref['version'] + 1)
+    successor = objects.adjacent('DECISION', ref['object_id'], ref['version'], successor=True)
     if (not origin or not successor or trading_decisions.binding(origin) != ref or ref['digest'] != item['trigger_ref']
             or origin['scope'] != 'PUBLIC' or origin['payload']['subject'] != item['subject']
             or origin['source_ref'] == successor['source_ref']
@@ -2576,43 +2490,71 @@ def reconcile_revised_updates(db, destination, at):
             _put(db, draft['object_id'], draft, value, reason, active=False, dependencies=_body_dependency(value))
 
 
-def reconcile_daily_updates(db, destination, at):
-    """Recover an omitted link from a confirmed daily. Never change the frozen report or its receipt."""
-    by_day = {}
-    for item in _records(db, destination):
-        if (item.get('obligation_id') and item['kind'] == 'UPDATE' and item.get('change')
-                and item['report_id'] is None and item.get('destination') == destination):
-            day = utc(item['created_at']).astimezone(DAY).date().isoformat()
-            by_day.setdefault(day, []).append(item)
-    for day, notices in by_day.items():
-        credit = db.metadata(_day_key(destination, day))
-        if not credit or credit.get('archived_confirmation') or not credit.get('receipt_ref'):
-            continue
-        report = _by_id(db, credit['report_id'], REPORT)['payload']
-        receipt = report.get('receipt') or {}
-        assistant = receipt.get('assistant') or {}
-        if (report['status'] != 'DELIVERED' or not report['complete'] or report['destination'] != destination
-                or not report.get('document') or report.get('superseded_by') or report['report_id'] != credit['report_id']
-                or not receipt.get('checked_at') or assistant.get('record_ref') != credit['receipt_ref']
-                or assistant.get('completed_at') != credit['completed_at']):
+def confirmed_updates(db, destination, at, *, confirmed=None):
+    """Find unassigned obligations proven by an exact, visible, confirmed edition.
+
+    A report may settle a change without qualifying for the daily credit.
+    Search only editions that could have been created after the unassigned change.
+    """
+    pending = {n['obligation_id']: n for n in _records(db, destination)
+               if n.get('obligation_id') and n.get('status') == 'OPEN' and n.get('kind') == 'UPDATE'
+               and n.get('change') and (n.get('decision') or {}).get('kind') == 'PLAN'
+               and n.get('destination') == destination and not n.get('report_id')}
+    if not pending:
+        return
+
+    def editions():
+        if confirmed is not None:
+            yield confirmed
+            return
+        first = min(millis(n['created_at']) for n in pending.values())
+        for row in _closed_reports(db, destination):
+            if row['last_checked_ms'] < first:
+                return
+            value = db.value(row['digest'])['payload']
+            if value.get('report_id') == row['object_id']:
+                yield value
+
+    for report in editions():
+        doc = report.get('document') or {}
+        if doc.get('purpose') not in ('DAILY', 'UPDATE') or report.get('status') != 'DELIVERED':
             continue
         try:
-            if utc(receipt['checked_at']) > utc(at) or _confirmed_display(db, report, receipt) == 'MISMATCH':
+            if not _confirmed_edition(db, report, destination, at):
                 continue
-        except (KeyError, TypeError, ValueError):
-            continue  # A gap in an older receipt leaves the obligation open.
-        body = _restore_links(assistant['body'])
-        for notice in daily_updates(notices, destination, report['decisions'], report['document'], body):
+            receipt = report['receipt']
+            assistant = receipt['assistant']
+            body = _restore_links(assistant['body'])
+            candidates = list(covered_updates(pending.values(), destination, report['decisions'], doc, body))
+        except (KeyError, TypeError, ValueError, FileNotFoundError):
+            continue
+        for notice in candidates:
             key = notice['obligation_id']
-            if (utc(notice['created_at']) > utc(report['created_at']) or key in report['obligation_ids']
-                    or not allocation_shown(report, notice['subject'])):
+            try:
+                if (utc(notice['created_at']) > utc(report['created_at']) or key in report['obligation_ids']
+                        or not allocation_shown(report, notice['subject'])):
+                    continue
+                _check_decision_coverage(db, notice, report['decisions'], body, None, document=doc)
+            except (KeyError, TypeError, ValueError, FileNotFoundError):
                 continue
-            _check_decision_coverage(db, notice, report['decisions'], body, None, document=report['document'])
-            row = _by_id(db, key, OBLIGATION)
-            if row['active'] and row['payload'] == notice:
-                _close_obligation(db, row, credit['completed_at'], credit['report_id'],
-                                  coverage={'source': 'CONFIRMED_DAILY', 'receipt_ref': credit['receipt_ref'],
-                                            'checked_at': receipt['checked_at']})
+            del pending[key]
+            yield notice, report
+        if not pending:
+            return
+
+
+def reconcile_covered_updates(db, destination, at, *, confirmed=None):
+    closed = 0
+    for notice, report in confirmed_updates(db, destination, at, confirmed=confirmed):
+        row = _by_id(db, notice['obligation_id'], OBLIGATION)
+        if row['active'] and row['payload'] == notice:
+            receipt = report['receipt']
+            _close_obligation(db, row, receipt['assistant']['completed_at'], report['report_id'],
+                              coverage={'source': 'CONFIRMED_' + report['document']['purpose'],
+                                        'receipt_ref': receipt['assistant']['record_ref'],
+                                        'checked_at': receipt['checked_at']})
+            closed += 1
+    return closed
 
 
 def _verified_coverage(db, destination, original, obligation, proof):
@@ -2748,7 +2690,7 @@ def reconcile_archived(db, *, destination, report_id, receipt):
     completed_at = receipt['assistant']['completed_at']
     displayed = {'report_id': report_id, 'completed_at': completed_at,
                  'receipt_ref': receipt['assistant']['record_ref'], 'archived_confirmation': key}
-    last = db.metadata(_last_key(target)) or _historical_feedback(db, target, utc())
+    last = db.metadata(_last_key(target))
     if _later_display(displayed, last):
         db.metadata(_last_key(target), displayed, write=True)
     day = _archive_credited_day(artifact, completed_at)

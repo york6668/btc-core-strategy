@@ -1,8 +1,7 @@
 """Daily business identifiers. Exact revision keys remain stable across readers, writers and recovery."""
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime
 import re
 from zoneinfo import ZoneInfo
 
@@ -11,16 +10,60 @@ from .entities import KINDS, key
 
 DAY = ZoneInfo('Asia/Tokyo')
 DAILY = re.compile(r'v([0-9]{8})-(0[1-9]|[1-9][0-9]+)')
-LEGACY = re.compile(r'v([1-9][0-9]*)')
+
+def migrate(db):
+    """Freeze the actual pre-cutover identities once, before any pruning. The caller holds the writer."""
+    db.execute("""INSERT INTO revision_index
+        (entity_key,version,business_day,ordinal,previous_version,successor_version,replaced_ms)
+        SELECT entity_key,version,day_key,ROW_NUMBER() OVER (PARTITION BY entity_key,day_key ORDER BY version),
+               LAG(version) OVER w,LEAD(version) OVER w,LEAD(GREATEST(known_ms,recorded_ms)) OVER w
+        FROM (SELECT entity_key,version,known_ms,recorded_ms,
+              DATE_FORMAT(TIMESTAMPADD(SECOND, recorded_ms DIV 1000 + 32400,
+                          CAST('1970-01-01' AS DATETIME)), '%%Y%%m%%d') AS day_key FROM entity_versions) src
+        WINDOW w AS (PARTITION BY entity_key ORDER BY version)""")
+    db.execute("""INSERT INTO revision_sequences (entity_key,last_version,business_day,ordinal)
+        SELECT i.entity_key,i.version,i.business_day,i.ordinal FROM revision_index i
+        JOIN entities e ON e.entity_key=i.entity_key AND i.version=e.current_version""")
+    if db.one('SELECT 1 FROM entities e LEFT JOIN revision_sequences s USING(entity_key) '
+              'WHERE s.entity_key IS NULL LIMIT 1'):
+        raise Conflict('cannot switch with a missing current revision')
+    db.execute('UPDATE revision_index i JOIN entities e ON e.entity_key=i.entity_key AND '
+               'e.current_version=i.version SET i.valid_until_ms=e.valid_until_ms '
+               'WHERE e.valid_until_ms IS NOT NULL')
+    adopt(db)
+
+
+def adopt(db):
+    from . import account_storage, trading, trading_delivery
+    from .codec import stamp
+
+    account_storage.adopt(db)
+    if db.one("SELECT 1 FROM entities WHERE active=1 AND kind='DELIVERY' "
+              "AND object_id LIKE 'trading/feedback/%%' LIMIT 1"):
+        trading_delivery.reconcile_covered_updates(db, trading.destination(db), stamp())
+
+
+def allocate(db, owner, previous, recorded):
+    day = day_of(recorded)
+    last = db.one('SELECT * FROM revision_sequences WHERE entity_key=%s FOR UPDATE', (owner,))
+    if last is None:
+        if previous:
+            raise Conflict('missing revision sequence')
+        version, ordinal = 1, 1
+        db.execute('INSERT INTO revision_sequences(entity_key,last_version,business_day,ordinal) VALUES(%s,1,%s,1)',
+                   (owner, day))
+    else:
+        if (previous and last['last_version'] != previous) or day < last['business_day']:
+            raise Conflict('revision sequence or Japan business day moved backwards')
+        version = last['last_version'] + 1
+        ordinal = last['ordinal'] + 1 if day == last['business_day'] else 1
+        db.execute('UPDATE revision_sequences SET last_version=%s,business_day=%s,ordinal=%s WHERE entity_key=%s',
+                   (version, day, ordinal, owner))
+    return version, day, ordinal
 
 
 def day_of(ms):
     return datetime.fromtimestamp(ms // 1000, DAY).strftime('%Y%m%d')
-
-
-def _interval(date):
-    start = datetime.strptime(date, '%Y%m%d').replace(tzinfo=DAY)
-    return int(start.timestamp()) * 1000, int((start + timedelta(days=1)).timestamp()) * 1000
 
 
 def label(ms, ordinal):
@@ -30,66 +73,37 @@ def label(ms, ordinal):
 
 
 def resolve(db, kind, object_id, value):
-    """Convert either public alias into the original integer, scoped to one exact owner."""
+    """Resolve a fixed business label for this exact owner. Integers are internal identities."""
     if type(value) is int:
         return value
-    if isinstance(value, str) and (old := LEGACY.fullmatch(value)) and len(old[1]) <= 19 and int(old[1]) < 2 ** 63:
-        return int(old[1])
     match = DAILY.fullmatch(value) if isinstance(value, str) else None
     if not match or len(match[2]) > 19 or int(match[2]) > 2 ** 63 - 1:
-        raise ValueError('use an exact object and vYYYYMMDD-NN or an original revision')
-    try:
-        start, end = _interval(match[1])
-    except (OverflowError, OSError, ValueError):
-        raise ValueError('invalid Japan calendar date for a business revision') from None
-    row = db.one('SELECT version FROM entity_versions WHERE entity_key=%s '
-                 'AND recorded_ms>=%s AND recorded_ms<%s ORDER BY version LIMIT 1 OFFSET %s',
-                 (key(kind, object_id), start, end, int(match[2]) - 1))
+        raise ValueError('use an exact object and vYYYYMMDD-NN')
+    row = db.one('SELECT version FROM revision_index WHERE entity_key=%s AND business_day=%s AND ordinal=%s',
+                 (key(kind, object_id), match[1], int(match[2])))
     if not row:
         raise Conflict('unknown daily revision for this object')
     return row['version']
 
 
 def labels(db, revisions, *, expected_known=None):
-    """Rank the actual writes, including revisions omitted by pagination and previous inactive editions."""
-    wanted = {(key(kind, name), version) for kind, name, version in revisions}
+    pairs = sorted({(key(kind, name), version) for kind, name, version in revisions})
     result = {}
-    groups = defaultdict(int)
-    pairs = sorted(wanted)
     for offset in range(0, len(pairs), 500):
         batch = pairs[offset:offset + 500]
-        query = 'SELECT entity_key,version,recorded_ms,known_ms FROM entity_versions WHERE (entity_key,version) IN ('
-        for row in db.rows(query + ','.join(['(%s,%s)'] * len(batch)) + ')',
-                           tuple(v for pair in batch for v in pair)):
-            owner, version, ms = row['entity_key'], row['version'], row['recorded_ms']
-            if expected_known and (owner, version) in expected_known and row['known_ms'] != expected_known[owner, version]:
-                # A restored review can carry a change from an older lineage. Do not attach
-                # the coincidentally equal revision of a different object to that change.
-                wanted.discard((owner, version))
+        rows = db.rows('SELECT i.entity_key,i.version,i.business_day,i.ordinal,v.known_ms FROM revision_index i '
+                       'JOIN entity_versions v USING(entity_key,version) WHERE (i.entity_key,i.version) IN ('
+                       + ','.join(['(%s,%s)'] * len(batch)) + ')', tuple(v for pair in batch for v in pair))
+        for row in rows:
+            k = (row['entity_key'], row['version'])
+            if expected_known and k in expected_known and row['known_ms'] != expected_known[k]:
                 continue
-            if version == 1:
-                result[owner, version] = label(ms, 1)
-            else:
-                group = (owner, day_of(ms))
-                groups[group] = max(groups[group], version)
-    # Read just the relevant object-days. No per-item queries, full history transfer or SQL timezone dependency.
-    days = sorted(groups)
-    for offset in range(0, len(days), 100):
-        args = [(k, *_interval(date), groups[k, date]) for k, date in days[offset:offset + 100]]
-        where = ' OR '.join('(entity_key=%s AND recorded_ms>=%s AND recorded_ms<%s AND version<=%s)' for _ in args)
-        counts = defaultdict(int)
-        for row in db.rows('SELECT entity_key,version,recorded_ms FROM entity_versions WHERE ' + where
-                           + ' ORDER BY entity_key,version', tuple(v for pair in args for v in pair)):
-            owner, version, ms = row['entity_key'], row['version'], row['recorded_ms']
-            date = day_of(ms)
-            counts[owner, date] += 1
-            if (owner, version) in wanted:
-                result[owner, version] = label(ms, counts[owner, date])
+            result[k] = f"v{row['business_day']}-{row['ordinal']:02d}"
     return result
 
 
 def display(db, kind, name, version):
-    return labels(db, [(kind, name, version)]).get((key(kind, name), version), f'v{version}')
+    return labels(db, [(kind, name, version)]).get((key(kind, name), version), 'EXPIRED')
 
 
 def _references(value, changes=None):
@@ -146,18 +160,6 @@ def present(db, method, params, result):
     # Certificate-shaped dictionaries are used verbatim by consumers. Return a separate lookup.
     changes = {}
     owners = set(_references(result, changes))
-    prior_indices = defaultdict(list)
-    if (method == 'object.get' and result.get('kind') in ('DECISION', 'PLAN')
-            and isinstance(result.get('payload'), dict)
-            and isinstance(result['payload'].get('open_prior_conditions'), list)):
-        from .trading_decisions import legacy_review_owners
-        recovered, missing = legacy_review_owners(db, result)
-        for index, owner in recovered.items():
-            number = result['payload']['open_prior_conditions'][index]['review_version']
-            prior_indices['REVIEW', owner, number].append(index)
-        owners.update(prior_indices)
-        if missing:
-            result = {**result, 'prior_review_gaps': missing}
     if method == 'trading.personal_ready':
         from .binance_ledger import OWNER
         spot = (result.get('main_account_refresh') or {}).get('spot_ref')
@@ -184,8 +186,7 @@ def present(db, method, params, result):
     if method == 'facts.project':
         result = {**result, 'objects': [{**r, 'business_version': names[key(r['kind'], r['object_id']), r['version']]}
                                         for r in result['objects']]}
-    versions = [{'kind': k, 'object_id': n, 'version': v, 'business_version': names[key(k, n), v],
-                 **({'open_prior_indices': prior_indices[k, n, v]} if (k, n, v) in prior_indices else {})}
+    versions = [{'kind': k, 'object_id': n, 'version': v, 'business_version': names[key(k, n), v]}
                 for k, n, v in ids if (key(k, n), v) in names]
     return {**result, 'version_labels': versions} if versions else result
 
@@ -205,7 +206,7 @@ def resolve_references(db, data):
             return result
         if not kind and field == 'market_binding':
             kind = 'DECISION'
-        if isinstance(kind, str) and kind in KINDS and (DAILY.fullmatch(version) or LEGACY.fullmatch(version)):
+        if isinstance(kind, str) and kind in KINDS and DAILY.fullmatch(version):
             token = (kind, name, version)
             if token not in cache:
                 cache[token] = resolve(db, *token)

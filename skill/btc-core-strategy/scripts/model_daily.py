@@ -28,7 +28,7 @@ def sha256(path):
 
 
 def request(method, params=None, operation_id=None):
-    """Reads within core.execute use a separate DB connection; writes use the service."""
+    """Container status reads use their own connection. Submit changes through the node service."""
     params = params or {}
     if os.environ.get('BTC_IN_CONTAINER') == '1' and method in ('model.deep.status', 'model.defect.check'):
         from btc_node.database import Database

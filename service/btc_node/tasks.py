@@ -114,8 +114,8 @@ def _edition(task):
     # updated_ms changes on each attempt. Only creation of a real revision fixes its date.
     ms = task['updated_ms']
     date = day_of(ms)
-    ordinal = 1 + sum(1 for row in task['history'] if row.get('revision_ms') is not None
-                      and day_of(row['revision_ms']) == date)
+    previous = task['history'][-1].get('business_version') if task['history'] else None
+    ordinal = int(previous.split('-')[1]) + 1 if previous and previous.startswith('v' + date + '-') else 1
     task.update(revision_ms=ms, business_version=label(ms, ordinal))
 
 
@@ -133,7 +133,7 @@ def status(db, *, task_id=None, revision=None):
             for index, row in enumerate([*task['history'], task], 1):
                 number = row.get('revision', index)
                 if ((type(revision) is int and revision == number)
-                        or revision == f'v{number}' or revision == row.get('business_version')):
+                        or revision == row.get('business_version')):
                     return {**row, 'task_id': task_id, 'revision': number}
         raise Conflict('unknown task revision')
     if task_id is not None:

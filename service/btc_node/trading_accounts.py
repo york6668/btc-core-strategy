@@ -23,8 +23,6 @@ WEB_GAPS = {
     'POSITIONS_INCOMPLETE': '网页未能完整读取合约仓位',
     'IMPORT_FAILED': '本机未确认收到新仓位',
 }
-LEGACY_SCOPES = frozenset({'main_spot', 'agent_spot', 'agent_usds', 'agent_btcusdt', 'agent_coin',
-                           'agent_cross', 'agent_isolated', 'agent_wallets'})
 OWNER = 'trading/accounts/binance'
 BASIS_REVISION = 13
 BOT_WALLET = '交易机器人'
@@ -399,7 +397,7 @@ def _account_sources(db, run, material, *, preview=False):
         # A completed capture takes precedence if interruption left both files.
         receipt = json.loads(path.read_bytes())
     if (receipt['run'] != run['ref'] or receipt['release'] != run['method_version']
-            or receipt['scopes'].keys() not in (READS.keys(), LEGACY_SCOPES)):
+            or receipt['scopes'].keys() != READS.keys()):
         raise Conflict('account receipt does not match this original run and its scopes')
     objects = Entities(db)
     previous = objects.get('FACT_PROJECTION', OWNER)

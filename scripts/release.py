@@ -95,9 +95,11 @@ def check_sources(path):
 
 def check_release(path):
     metadata = read(path / 'RELEASE.json')
-    if metadata['commit'] != path.name or metadata['data_schema'] not in ('BTC_V4_UNCHANGED', 'BTC_NODE_DIRECT'):
+    if metadata['commit'] != path.name or metadata['data_schema'] != 'BTC_NODE_DIRECT':
         raise ValueError('release identity or data compatibility mismatch')
-    check_sources(path)
+    contract = check_sources(path)['content_contract']
+    if contract.get('node_schema') != 2 or contract != metadata.get('content_contract'):
+        raise ValueError('select a release matching the active trading contract')
     return metadata
 
 
@@ -119,31 +121,15 @@ def activate(config, revision):
     with locked(config) as root:
         target = version_dir(root, revision)
         metadata = check_release(target)
-        formal = Path(config['project_dir']) / '.strategy/v4/current/decision.json'
-        service_status = None
-        if metadata['data_schema'] == 'BTC_NODE_DIRECT':
-            service_status = installed_service_status(config)
-            sources = (service_status.get('trading') or {}).get('service_sources') or {}
-            if (not sources or any(Path(name).name != name or hashlib.sha256((target / 'service/btc_node' / name).read_bytes()).hexdigest() != observed
-                                   for name, observed in sources.items())):
-                raise ValueError('the running service does not match the candidate direct trading operations')
-            if (service_status.get('writer') or {}).get('owner') != 'DOCKER' or service_status['pending_operations']:
-                raise ValueError('current writer ownership or an unfinished operation must be reconciled before switching')
-        elif (root / 'current').exists() and check_release(selected(root))['data_schema'] == 'BTC_NODE_DIRECT':
-            service_status = installed_service_status(config)
-            if (service_status.get('trading') or {}).get('active'):
-                raise ValueError('the active transactional trading state must be recovered through its own service')
-        if metadata['data_schema'] == 'BTC_V4_UNCHANGED' and formal.exists():
-            assessment = read(formal).get('assessment') or {}
-            contract = metadata.get('content_contract', {})
-            if assessment.get('revision', 1) not in contract.get('read_revisions', [1, 2, 3, 4, 5]):
-                raise ValueError('target code cannot read current assessment revision; preserve code and data')
-            portfolio = (assessment.get('recommendations') or {}).get('portfolio') or {}
-            decision = portfolio.get('investment_decision') or {}
-            allocation_schema = (decision.get('allocation_choice') or {}).get('schema')
-            readable_schemas = contract.get('allocation_choice_schemas', ('BTC_ALLOCATION_CHOICE_V1', 'BTC_ALLOCATION_CHOICE_V2'))
-            if allocation_schema is not None and allocation_schema not in readable_schemas:
-                raise ValueError('target code cannot read current allocation choice; preserve code and data')
+        service_status = installed_service_status(config)
+        sources = (service_status.get('trading') or {}).get('service_sources') or {}
+        if (service_status.get('schema') != metadata['content_contract']['node_schema'] or not sources
+                or any(Path(name).name != name or hashlib.sha256(
+                    (target / 'service/btc_node' / name).read_bytes()).hexdigest() != observed
+                       for name, observed in sources.items())):
+            raise ValueError('the running service does not match the candidate trading operations')
+        if (service_status.get('writer') or {}).get('owner') != 'DOCKER' or service_status['pending_operations']:
+            raise ValueError('current writer ownership or an unfinished operation must be reconciled before switching')
         previous = selected(root).name if (root / 'current').exists() else None
         if previous == revision:
             activation = read(root / 'activation.json') if (root / 'activation.json').exists() else {}
@@ -211,9 +197,10 @@ def install(config, source, ref='HEAD', *, activate_after=True):
                             '[ast.parse(Path(p).read_bytes(), filename=p) for p in sys.argv[1:]]')
             subprocess.run([config['python'], '-B', '-c', syntax_check,
                             *(name for name in files if name.endswith('.py'))], cwd=stage, check=True)
-            schema = 'BTC_NODE_DIRECT' if required.get('entrypoint') == 'trading' else 'BTC_V4_UNCHANGED'
-            write(stage / 'RELEASE.json', {'commit': revision, 'data_schema': schema,
-                  'content_contract': required.get('content_contract', {'read_revisions': [1, 2, 3, 4, 5], 'new_write_revision': 5}),
+            if required.get('entrypoint') != 'trading' or required.get('content_contract', {}).get('node_schema') != 2:
+                raise ValueError('only current trading releases may be published')
+            write(stage / 'RELEASE.json', {'commit': revision, 'data_schema': 'BTC_NODE_DIRECT',
+                  'content_contract': required['content_contract'],
                   'source_validation': 'MANIFEST_AND_PYTHON_SYNTAX',
                   'python': config['python'], 'repository': 'york6668/btc-core-strategy'})
             with locked(config) as root:
@@ -253,8 +240,9 @@ def enter(config, run_id, context=None):
                 bound = read(record_path(root, 'contexts', context))
                 if bound['context'] != context:
                     raise ValueError('recovery context mismatch')
-                release = version_dir(root, effective_commit(bound))
-                check_release(release)
+                release = current(root)
+                if effective_commit(bound) != release.name:
+                    raise ValueError('the old recovery context cannot reactivate retired trading rules')
             else:
                 release = current(root)
             run = {'run_id': run_id, 'commit': release.name, 'resume_context': context,
@@ -288,19 +276,9 @@ def enter(config, run_id, context=None):
 
 
 def status(config):
-    """Discover original active executions without starting or repairing one.
-
-    Release records are execution pins, not market or delivery completion.
-    Material paths are returned only when the existing project entry and its
-    original identity agree; the domain CLI still validates their contents.
-    """
+    """Read execution pins without starting, repairing or inferring completion."""
     with locked(config) as root:
         active = []
-        project = Path(config['project_dir'])
-        # Keep the logical project path for the domain CLI. The host may use a
-        # symlink while the container mounts these bytes at that logical path.
-        materials = project / '.strategy/v4/runs'
-        material_owner = materials.resolve()
         for path in sorted((root / 'runs').glob('*.json')):
             run = read(path)
             if run.get('status') != 'ACTIVE':
@@ -310,30 +288,9 @@ def status(config):
             release = version_dir(root, run['commit'])
             row = {key: run.get(key) for key in
                    ('run_id', 'commit', 'resume_context', 'started_at', 'status')}
-            if read(release / 'RELEASE.json').get('data_schema') == 'BTC_NODE_DIRECT':
-                row.update(task=str(release / 'tasks/hourly.md'), run_material=None,
-                           material_status='READ_ORIGINAL_NODE_CONTEXT',
-                           context_method='trading.public')
-                active.append(row)
-                continue
-            row.update(task=str(release / 'tasks/hourly.md'),
-                       run_material=None, material_status='NOT_FOUND_AT_PROJECT_RUN_ENTRY')
-            name = run['run_id']
-            if name not in ('', '.', '..') and Path(name).name == name:
-                material = materials / name / 'run.json'
-                if material.is_file():
-                    if material.is_symlink() or material_owner not in material.resolve().parents:
-                        row['material_status'] = 'IDENTITY_MISMATCH_REQUIRES_REVIEW'
-                    else:
-                        value = read(material)
-                        if (value.get('schema') != 'BTC_RUN_MATERIAL_V1'
-                                or value.get('run_ref') != name
-                                or Path(value.get('project', '')).resolve() != project.resolve()
-                                or Path(value.get('directory', '')).resolve() != material.parent.resolve()
-                                or Path(value.get('root', '')).resolve() != material_owner.parent):
-                            row['material_status'] = 'IDENTITY_MISMATCH_REQUIRES_REVIEW'
-                        else:
-                            row.update(run_material=str(material), material_status='AVAILABLE')
+            check_release(release)
+            row.update(task=str(release / 'tasks/hourly.md'), run_material=None,
+                       material_status='READ_ORIGINAL_NODE_CONTEXT', context_method='trading.public')
             active.append(row)
         selected = current(root)
         return {'current': str(selected),
@@ -358,47 +315,7 @@ def bind(config, run_id, context):
 
 
 def effective_commit(bound):
-    repairs = bound.get('repairs') or []
-    return repairs[-1]['commit'] if repairs else bound['commit']
-
-
-def repair_context(config, context, expected_commit, revision, reason):
-    """Explicit research-only compatibility repair; never rebind an active run."""
-    with locked(config) as root:
-        path = record_path(root, 'contexts', context)
-        bound = read(path)
-        if bound['context'] != context or not reason.strip():
-            raise ValueError('exact research context and repair reason required')
-        request_id = context.removeprefix('sha256:')
-        if len(request_id) != 64 or any(c not in '0123456789abcdef' for c in request_id):
-            raise ValueError('only a stored research request can use compatibility repair')
-        request_path = Path(config['project_dir']) / '.strategy/v4/research/requests' / (request_id + '.json')
-        if not request_path.is_file():
-            raise ValueError('only a stored research request can use compatibility repair; delivery recovery is unchanged')
-        request = read(request_path)
-        payload = {k:v for k,v in request.items() if k != 'request_id'}
-        encoded = (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
-        if (request.get('schema') != 'BTC_RESEARCH_REQUEST_V4' or request.get('request_id') != context
-                or hashlib.sha256(encoded).hexdigest() != request_id):
-            raise ValueError('research request identity changed')
-        metadata = check_release(version_dir(root, revision))
-        if request.get('workflow_revision', 4) not in metadata.get('content_contract', {}).get('read_revisions', [1,2,3,4,5]):
-            raise ValueError('repair release cannot read this research content revision')
-        repairs = bound.get('repairs') or []
-        if repairs and repairs[-1]['from_commit'] == expected_commit and repairs[-1]['commit'] == revision:
-            return bound
-        if effective_commit(bound) != expected_commit or revision == expected_commit:
-            raise ValueError('research recovery version changed or repair target is unchanged')
-        active = [read(p) for p in (root / 'runs').glob('*.json')]
-        if any(run.get('status') == 'ACTIVE' and (run.get('resume_context') == context
-               or run.get('run_id') == bound.get('origin_run')) for run in active):
-            raise ValueError('finish the active recovery run before recording its repair')
-        repairs.append({'from_commit':expected_commit, 'commit':revision,
-                        'request_hash':hashlib.sha256(request_path.read_bytes()).hexdigest(),
-                        'reason':reason, 'recorded_at':datetime.now(timezone.utc).isoformat()})
-        bound['repairs'] = repairs
-        write(path, bound)
-        return bound
+    return bound['commit']
 
 
 def _completion_receipts(config, run):
@@ -434,7 +351,8 @@ def finish(config, run_id):
         if run['status'] == 'ACTIVE':
             run.update(_completion_receipts(config, run))
             run.update(status='FINISHED', finished_at=datetime.now(timezone.utc).isoformat())
-            write(path, run)
+            from run_cache import terminal
+            write(path, terminal(run))
         return {'run_id': run_id, 'status': 'FINISHED', 'commit': run['commit'],
                 'finished_at': run.get('finished_at'),
                 **{k: run[k] for k in ('receipt_links_status', 'receipt_links', 'unlinked_report_ids') if k in run}}
@@ -505,9 +423,11 @@ def main():
     p = sub.add_parser('enter'); p.add_argument('--run-id', required=True); p.add_argument('--resume-context')
     p = sub.add_parser('bind-context'); p.add_argument('--run-id', required=True); p.add_argument('--context', required=True)
     p = sub.add_parser('finish'); p.add_argument('--run-id', required=True)
-    p = sub.add_parser('repair-context', help='explicitly repair a stored research recovery version')
-    p.add_argument('--context', required=True); p.add_argument('--from-commit', required=True)
-    p.add_argument('--to-commit', required=True); p.add_argument('--reason', required=True)
+    for name in ('cache-preview', 'cache-apply'):
+        p = sub.add_parser(name)
+        p.add_argument('--manifest', type=Path, required=True)
+        if name == 'cache-apply':
+            p.add_argument('--approved-sha256', required=True)
     sub.add_parser('status')
     sub.add_parser('data', help='Read one service JSON request from stdin')
     sub.add_parser('mcp', help='Project data tools over stdio')
@@ -580,8 +500,9 @@ def main():
         result = bind(config, args.run_id, args.context)
     elif args.command == 'finish':
         result = finish(config, args.run_id)
-    elif args.command == 'repair-context':
-        result = repair_context(config, args.context, args.from_commit, args.to_commit, args.reason)
+    elif args.command in ('cache-preview', 'cache-apply'):
+        from run_cache import manage
+        result = manage(config, args.manifest, locked, write, approved=getattr(args, 'approved_sha256', None))
     else:
         result = status(config)
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -60,8 +60,7 @@ services:
     <<: *app
     profiles: [analysis]
     command: [maintenance-loop]
-    # Host boot restores the loop; the durable attempt/fault gate prevents
-    # repeating an interrupted or failed daily backup automatically.
+    # Resume from verified phase results. Expiration needs the original approved scope.
     restart: unless-stopped
   scheduler:
     <<: *app

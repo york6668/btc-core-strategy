@@ -1,6 +1,5 @@
 """Product-specific observations with an as-known clock and immutable revisions."""
 from __future__ import annotations
-from pathlib import Path
 
 from .codec import Conflict, encode, fingerprint, identity, millis
 from .entities import Entities
@@ -43,6 +42,15 @@ class Series:
             raise ValueError('invalid series or batch size')
         if not isinstance(interval_ms, int) or interval_ms < 0:
             raise ValueError('invalid observation interval')
+        from .retention import since
+        cutoff = since(series, millis())
+        if cutoff is None:
+            raise ValueError('register the intended consumer window before collecting the series')
+        original_count = len(rows)
+        rows = [row for row in rows if millis(row['observed_at']) >= cutoff]
+        ignored = original_count - len(rows)
+        if not rows:
+            return {'inserted': 0, 'unchanged': 0, 'outside_window': ignored}
         source_digest = self.db.put_blob(encode(provenance))
         self.preserve_original(source_digest, provenance)
         # Re-verification is recorded once per retrieval. A new fetch time or
@@ -135,7 +143,7 @@ class Series:
             for digest in {source, *(row['original_digest'] for row in originals)}:
                 Entities(self.db).invalidate(digest, 'BLOB', sequence,
                     'cited package predates a product/series revision; reassess affected evidence and consumers')
-        return {'inserted': changed, 'unchanged': unchanged}
+        return {'inserted': changed, 'unchanged': unchanged, 'outside_window': ignored}
 
     def products(self, *, after='', limit=100):
         if not 1 <= limit <= 500:
@@ -234,11 +242,16 @@ class Series:
         if not 1 <= limit <= 10000:
             raise ValueError('bounded query limit required')
         start_ms, end_ms, known_ms = millis(start), millis(end), millis(as_of)
+        from .retention import since
+        cutoff = since(series, millis())
+        if cutoff is None:
+            raise ValueError('series has no current analytical window')
         if start_ms > end_ms or known_ms > millis():
             raise ValueError('invalid query window')
         identity_row = self.db.one('SELECT identity_digest FROM instruments WHERE product=%s', (product,))
         if not identity_row:
             raise ValueError('unknown product')
+        start_ms = max(start_ms, cutoff)
         cursor = after or {'observed_ms': -1, 'item_key': ''}
         if set(cursor) != {'observed_ms', 'item_key'} or type(cursor['observed_ms']) is not int or not isinstance(cursor['item_key'], str):
             raise ValueError('invalid observation continuation cursor')
@@ -252,11 +265,11 @@ class Series:
         rows = self.db.rows('SELECT * FROM (SELECT dated.*,ROW_NUMBER() OVER('
                             'PARTITION BY item_key ORDER BY effective_known_ms DESC,sequence DESC) AS rn '
                             'FROM (SELECT o.*,('+effective+') AS effective_known_ms FROM observations o '
-                            'WHERE product=%s AND series=%s) dated WHERE effective_known_ms<=%s) visible '
+                            'WHERE product=%s AND series=%s AND observed_ms>=%s) dated WHERE effective_known_ms<=%s) visible '
                             'WHERE rn=1 AND observed_ms>=%s AND observed_ms<=%s '
                             'AND (observed_ms,item_key)>(%s,%s) '
                             'ORDER BY observed_ms,item_key LIMIT %s',
-                            tuple(args)+(product, series, known_ms, start_ms, end_ms, cursor['observed_ms'], cursor['item_key'], limit + 1))
+                            tuple(args)+(product, series, cutoff, known_ms, start_ms, end_ms, cursor['observed_ms'], cursor['item_key'], limit + 1))
         truncated = len(rows) > limit
         items = [{k: v for k, v in row.items() if k not in {'rn', 'digest', 'source_digest', 'effective_known_ms'}} |
                  {'payload': self.db.value(row['digest']), 'provenance': self.db.value(row['source_digest'])}
