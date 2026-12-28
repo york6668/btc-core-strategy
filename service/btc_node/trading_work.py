@@ -37,6 +37,54 @@ def _series(item):
                   'thesis_keys', 'condition_ids', 'value_zone', 'nav_comparison')
 
 
+def live_premises(db, run, snapshot, record):
+    """Withdraw stale dependencies before displaying or applying a reviewed edit.
+
+    Keep the immutable market identity for condition and scenario attribution.
+    No historical quote is a current comparison, even during its old validity.
+    """
+    from .trading import source_available
+    if not record or snapshot.get('market_binding'):
+        return record, {}
+    result = record['payload']['result']
+    values = dict(result.get('valuations') or {})
+    renew, status = {}, {}
+    now = millis()
+    for name, row in values.items():
+        withdrawn = {}
+        for key, part in _series(row).items():
+            if key in ('holding_estimate', 'holding_bounds') and isinstance(part, dict):
+                if part.get('valid_until') and millis(part['valid_until']) <= now:
+                    withdrawn[key] = 'TERM_ENDED'
+            for ref in proofs(part):
+                if ref.get('type') != 'BLOB':
+                    continue
+                digest = ref['digest'].removeprefix('sha256:')
+                if digest not in status:
+                    meta = db.metadata('trading.public.' + digest) or {}
+                    ok = source_available(db, run, digest, meta, snapshot=snapshot)
+                    status[digest] = None if ok else ('QUOTE_REQUIRED' if meta.get('direct_book_receipt')
+                                                       else 'SOURCE_UNAVAILABLE')
+                if status[digest]:
+                    withdrawn[key] = status[digest]
+        if not withdrawn:
+            continue
+        if 'holding_case' in withdrawn:
+            for field in ('holding_estimate', 'holding_bounds', 'value_drivers'):
+                if field in row:
+                    withdrawn[field] = 'REASSESS_HOLDING'
+        if withdrawn.keys() & {'reference', 'holding_case', 'holding_estimate', 'holding_bounds', 'nav_comparison'}:
+            for field in ('basis', 'assessment', 'price_implication', 'value_zone'):
+                if field != 'value_zone' or field in row:
+                    withdrawn[field] = 'REASSESS_PRICE'
+        renew[name] = withdrawn
+        values[name] = omit(row, *withdrawn, 'evidence')
+    if not renew:
+        return record, renew
+    payload = {**record['payload'], 'result': {**result, 'valuations': values}}
+    return {**record, 'payload': payload}, renew
+
+
 def public(context):
     current = context.get('current_market') or {}
     prior = current.get('payload', {}).get('result', {})
@@ -53,7 +101,7 @@ def public(context):
     return {'previous': summary, 'cycle': cycle, 'review': context.get('review'),
             'market_binding': dec.binding(current) if current else None,
             'other_assessments': list(omit(assessments, *summary['assessments'])),
-            **select(context, 'holding_inputs', 'fund_histories', 'fund_flow_basis', 'run_originals')}
+            **select(context, 'holding_inputs', 'fund_histories', 'fund_flow_basis', 'run_originals', 'live_books')}
 
 
 def _valuation(db, run, snapshot, context, name, proposal, base):
@@ -67,6 +115,11 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
         dec._text(use, 'why the cited economic premise still holds for ' + name)
         if not base:
             raise Conflict('no live premise to confirm for ' + name)
+        renew = ((context.get('review') or {}).get('replace_inputs') or {}).get(name, {})
+        missing = sorted((renew.keys() & {'reference', 'holding_case', 'basis', 'price_implication', 'assessment'})
+                         - fields.keys())
+        if missing:
+            raise Conflict(name + ' needs a new assessment including ' + ', '.join(missing))
         fields = {**_series(base), **fields}
         for k in ('holding_estimate', 'holding_bounds', 'holding_value_gap', 'nav_comparison', 'value_zone'):
             if fields.get(k) is None:

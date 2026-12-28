@@ -416,6 +416,12 @@ def public_context(db, run):
     for name, observed in economic_inputs.observations(db, run, snapshot, current).items():
         drivers[name]['observed'] = observed
         drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
+    from .trading_work import live_premises
+    current, renew = live_premises(db, run, snapshot, decisions.analysis_view(current, run['known_at']))
+    if renew:
+        review = {**(review or {}), 'replace_inputs': renew, 'status': 'NEEDS_REVIEW'}
+    if not binding:
+        originals['live_books'] = _live_books(db, run, snapshot)
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **originals,
             'driver_requests': drivers,
             'btc_usd_day_lows': days,
@@ -424,7 +430,7 @@ def public_context(db, run):
             'holding_inputs': snapshot.get('holding_inputs', {}),
             'holding_input_gaps': snapshot.get('holding_input_gaps', {}),
             'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
-            'limitations': market['limitations'], 'current_market': decisions.analysis_view(current, run['known_at']),
+            'limitations': market['limitations'], 'current_market': current,
             'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
             'review': review, 'review_targets': targets, 'theses': trading_theses.context(db, current, as_of),
             'research': research, 'pending_forecasts': trading_forecasts.pending(db, as_of if binding else run['known_at']),
@@ -594,6 +600,10 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         if valuations and not any(v.get('holding_case') for v in valuations.values()):
             raise Conflict('form the investment-horizon cases from observed economics before reusing this market')
     if independent and result is None and current:
+        from .trading_work import live_premises
+        _, renew = live_premises(db, run, snapshot, current)
+        if renew:
+            raise Conflict('replace unavailable valuation inputs before reuse: ' + ', '.join(sorted(renew)))
         from .trading_valuation import DRIVERS
         if any(set(v.get('assets', ())) & DRIVERS.keys() and not v.get('value_drivers')
                for v in current['payload']['result'].get('valuations', {}).values()):
@@ -3618,6 +3628,38 @@ def _registered_sources(db, digests, until, missing, *, after=-1, market_receipt
                 missing.add(digest)
                 continue
             yield doc['url'], {k: meta[k] for k in ('digest', 'known_at', 'observed_at')}, doc
+
+
+def _live_books(db, run, snapshot):
+    """Locate the same run's already collected public offers. No private executable quotes."""
+    now = millis()
+    rows = db.rows("SELECT request_digest,result_digest FROM operations WHERE status='COMMITTED' "
+                   "AND operation_id LIKE %s AND finished_ms BETWEEN %s AND %s ORDER BY finished_ms DESC,operation_id",
+                   ('hourly:' + run['ref'] + ':book_quote:%', now - 900000, millis(run['known_at'])))
+    latest = {}
+    for row in rows:
+        request = _read_source(db, row['request_digest'], set()) or {}
+        params = request.get('params') or {}
+        symbol = params.get('symbol')
+        if (request.get('method') != 'trading.book_quote' or params.get('run_ref') != run['ref']
+                or not symbol or params.keys() - {'run_ref', 'symbol', 'currency', 'levels'}):
+            continue
+        selection = (symbol, params.get('currency'), params.get('levels'))
+        if selection in latest:
+            continue
+        doc = _read_source(db, row['result_digest'], set()) or {}
+        source = doc.get('source') or {}
+        digest = source.get('digest') if source.get('type') == 'BLOB' else None
+        if not digest:
+            continue
+        meta = db.metadata('trading.public.' + digest) or {}
+        if (not meta.get('direct_book_receipt') or meta.get('execution_basis')
+                or meta.get('run') != identity(run['ref']) or not meta.get('valid_until')
+                or not source_available(db, run, digest, meta, snapshot=snapshot)):
+            continue
+        latest[selection] = {**{k: v for k, v in params.items() if k != 'run_ref'}, 'source': source,
+                             'observed_at': meta['observed_at'], 'valid_until': meta['valid_until']}
+    return list(latest.values())
 
 
 def _run_originals(db, run_ref, until, missing):

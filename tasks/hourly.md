@@ -4,20 +4,27 @@
 
 ## 使用统一入口
 
-项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，在本轮只存 pin 和 adapter。已读 guidance 中的任务、项目方法和 Skill 不重读。
+项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，在本轮只存 pin 和 adapter。只展示 `Object.values(e.guidance).join("\n\n")`，已读任务和 Skill 不重读。
 
-工具单元首行 `// @exec: {"yield_time_ms":90000,"max_output_tokens":24000}`。每个后续单元用 `const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))`。方法目录用 `await h.guide()`。先用 `text(await h.guide('闭环','决定','因子'))` 读同版方法。下文给出的章节名直接传给 h.guide，可与相应阶段合并。只查适用段，不逐次查源码、运行目录、历史验证和整份手册。
+固定使用以下单元开头。短操作一完成就返回，首行等待上限避免再花一次模型往返取同一结果。
+
+```javascript
+// @exec: {"yield_time_ms":90000,"max_output_tokens":24000}
+const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
+```
+
+用 `h.copy(对象)` 复制当前 JSON 数据。本机单元无 structuredClone、Buffer 或 Node 模块。`await h.guide()` 查方法，`await h.spec()` 查接口目录。`text(await h.spec('personal','portfolio_decision','hedge_advice'))` 给同版服务实际字段、必填项和嵌套说明。仅查需要的接口。下文方法会自动补齐已说明的绑定字段。取数前单独用一个单元 `text(await h.guide('项目','闭环','决定','因子'))` 读同版方法，保留首行预算。下文给出的章节名直接传给 h.guide，可与相应阶段合并。只查适用段，不逐次查源码、运行目录、历史验证和整份手册。
 
 ## 同轮取证和等待
 
 1. 公开阶段只用本机正式公开接口与结构化原件。`const v=await h.open()` 先登记，再一次取证并读公开底稿，不提前或并发读后续项。用 `text(h.concise(v))` 读变化、到期、行情、周期反证。windows 按 periods 和 sources 分组，按每个来源的 fields 逐列对应 measurements，保留独立时间、缺值与实际覆盖。
 2. 同单元核 `h.concise(v,'prices')` 的逐项估值、经营缺口和反证，按需选 `h.concise(v,'base')` 的实收公开原句、风险选择、原件目录与情景对照。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。source_index 是字段名。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。
-3. `h.get(短方法名,参数)` 读，`h.put(短方法名,本轮稳定英文标签,参数)` 写，已解业务回包。固定版本、身份、版本号和终端由入口绑定。业务正文不入 store、argv、脚本、临时文件和日志。同意图只交一次，查 `h.state(短方法名,标签)`。明确业务校验失败才改正输入用新标签。未知、已受理或在途先核原效果。拒绝按原范围停止。
+3. `h.get(短方法名,参数)` 读，public、personal 无参数默认 work，完整字段按路径取。`h.put(短方法名,本轮稳定英文标签,参数)` 写，已解业务回包。固定版本、身份、版本号和终端由入口绑定。业务正文不入 store、argv、脚本、临时文件和日志。同意图只交一次，查 `h.state(短方法名,标签)`。明确业务校验失败才改正输入用新标签。未知、已受理或在途先核原效果。拒绝按原范围停止。
 4. 只重算变化实际影响的决定。按 changed、removed、affected、source_refresh、expired_inputs 与 review 分辨价格、经营、政策、余额、持仓和委托。due 仅计到期未查的原条件，review_targets 是仍待观察的范围。settled 只说明原结果。即使 due 为 0，方法改变、重判、风险、保护、应发和未结义务仍须独立核对。晚到按实际获知时间使用。
 
 公开未冻结跨整点，用同轮 `const {view:v}=await h.observe()`，核 refreshed_from、market_cutoff 和新反证。补证或键过期重取对应阶段的 work。冻结后不换市场，核个人决定和报价时效。以上情形不能直接结束本轮。旧轮仅核原操作与未结反馈。
 
-普通轮合并有序调用，以中位不超过 14 次模型往返核效率。工具让出后沿原 cell 充分等待。未到期且下轮仍能核验的事项不阻塞当前判断。若缺某次观察确实会改变本轮决定，并能在风险与送达期限前取得，按目标时刻减当前时间，一次等待相应毫秒。不得按秒或分钟轮询、倒填或错过原窗口。
+普通轮按真实依赖合并为以下单元，核中位不超过 14 次。入口、项目方法、公开主视图和 prices、到期核验及补证、市场冻结和核实个人读取条件、个人 work 和比较、持仓保护、更新个人 key 及组合、反馈、评估、结束。无须新证据或报告时跳过对应取数与成稿。已掌握的字段按固定入口填写。涉及实际取舍才增加核对，单次内层调用按依赖顺序 await，不将一次取数拆成多次模型往返。工具让出后沿原 cell 充分等待。未到期且下轮仍能核验的事项不阻塞当前判断。若缺某次观察确实会改变本轮决定，并能在风险与送达期限前取得，按目标时刻减当前时间，一次等待相应毫秒。不得按秒或分钟轮询、倒填或错过原窗口。
 
 展示使用 business_version。引用只用服务返回的原 kind、object_id、version、digest。选取 market_binding 时保留源字段，不能推算编号或加展示字段。
 
@@ -25,7 +32,7 @@
 
 按需读 `await h.guide('公开取证')`。核 holding_inputs、holding_input_gaps、辅助来源与原有研究。每个事实分清观察、披露、实际取得和登记时间。同源线索不重复计。新原件用 `evidence {source,url,observed_at,retrieved_at,content}`。
 
-多市场取证用 `const {observations,view:v}=await h.observe([{start,end,step_seconds,venues}])`，有多段就按观察事项合并在同一数组。按顺序核各项 `venues` 和新 `v.changes`，只把本轮实际采用的 `evidence` 交给 `h.market`，用 `v.changes.key`。单取 `h.btc(start,end,step_seconds,venues)` 后须重读 work。start、end 为含时区的开盘起点和不含在内的终点，按 3600 秒或 300 秒对齐；venues 明列适用的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。先核已闭合小时和实际需要的后继窗口，不为凑反馈重读整包或自行写抓取代码。缺失看每项 missing_times、failures。after_market_cutoff 需单列，不计为原快照时已知，不能把研究价当派发可执行价。
+多市场取证用 `const {observations,view:v}=await h.observe([{start,end,step_seconds,venues}])`，有多段就按观察事项合并在同一数组。`observations[i].venues[name].rows` 是按时间排序的对象，最后一条用 `Object.values(rows).at(-1)`，先核实际时点与缺口。按顺序核各项 `venues` 和新 `v.changes`，只把本轮实际采用的 `evidence` 交给 `h.market`，用 `v.changes.key`。单取 `h.btc(start,end,step_seconds,venues)` 后须重读 work。start、end 为含时区的开盘起点和不含在内的终点，按 3600 秒或 300 秒对齐；venues 明列适用的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。先核已闭合小时和实际需要的后继窗口，不为凑反馈重读整包或自行写抓取代码。缺失看每项 missing_times、failures。after_market_cutoff 需单列，不计为原快照时已知，不能把研究价当派发可执行价。
 
 每项新问题给 `id,criterion,review_at,observation_end,close_at` 及会改变的决定。按最后一个实际观察、披露时差和取证机会定界。只评窗口内事实，确有机会才在关闭前给 next_review_at，关闭即退出。市场无额外定时验证时明确 `conditions:[]`，继续写可推翻结论的 risks 和有效期。不得专为每小时复查或为通过校验新造窗口。
 
@@ -33,9 +40,9 @@
 
 `await h.market('public1',v.changes.key,{result,thesis_reviews,condition_reviews,evidence})` 交独立判断。服务核新来源、版本、市场证据和原周期 target。先读 `await h.guide('市场字段')`，按需读产品估值、周期核对或市场采用。
 
-- `conclusion,primary,alternatives,cross_market,findings,valid_until,conditions,assessments,valuations`。当前有周期论点时主情景和备选各给 `{source,quote,implication}`。按本轮核准的 `work.previous.scenario_sources` 选原论点和原句，明确当前价格含义。`cross_market` 为数组，逐组给 markets、primary、与备选等长的 alternatives、participation。`findings` 含 markets 的 BTC、SPX、NDX 各自 conclusion、reason，opportunities 的 conclusion、tradeoff，crosscheck 的 conclusion、reason，risks 数组各 source、condition、consequence、report。相同后继窗口的数字只在定价处展开，情景和交叉验证分别写含义和反证。
+- `conclusion,primary,alternatives,cross_market,findings,valid_until,conditions,assessments,valuations`。当前有周期论点时主情景和备选各给 `{source,quote,implication}`。按本轮核准的 `work.previous.scenario_sources` 选原论点和原句，明确当前价格含义。`cross_market` 为数组，逐组给 markets、primary、与备选等长的 alternatives、participation。`findings` 含 markets 的 BTC、SPX、NDX 各自 conclusion、reason，opportunities 的 conclusion、tradeoff，crosscheck 的 conclusion、reason，risks 数组各 source、condition、consequence、report。相同后继窗口的数字只在定价处展开，情景和交叉验证分别写含义和反证。findings 不嵌入 assessment 或 price_implication 的整段原句。
 - `assessments` 只交本轮有效且有用途的独立判断，键与 valuations 分开。需评估保护时在公开阶段从本轮原件形成 `assessments['BTCUSDT-PERP']`，含带币种的本次合约研究价和市场含义。执行报价只在市场冻结并绑定主账户后读取。周期复评按 `work.cycle` 的键交 outcome、observed_response、reason，outcome 为 SUPPORTED、WEAKENED、REFUTED 或 UNRESOLVED。推翻时同步修改原论点。
-- valuations 逐项给 assets、assessment、basis、reference、price_implication、holding_case、evidence 及 holding_estimate 或 holding_value_gap。引用时 basis 必须含 reference.quote 精确原文。只在同方法、原前提仍有效时用 reviewed 给出复核理由和改动。逐项核当前价、condition_ids、证据和假设。方法替代或过期则重建。整份不变且有效才用 h.market 交 reason 替代 result。
+- valuations 逐项给 assets、assessment、basis、reference、price_implication、holding_case、evidence 及 holding_estimate 或 holding_value_gap。引用时 basis 必须含 reference.quote 精确原文。只在同方法、原前提仍有效时用 reviewed 给出复核理由和改动。逐项核当前价、condition_ids、证据和假设。先看 `replace_inputs`，已失效的字段不再传给 reviewed。报价失效时重写 reference、basis、assessment 和 price_implication。已有的本轮独立报价按 live_books 的 source.digest 取原件。方法替代或过期则重建。整份不变且有效才用 h.market 交 reason 替代 result。
 - 核 v.writing 的 copy_ready、previous_public、shared_public_sentences、public_risk_updates。适用时同步交 public_copy 和 forecast_comparisons。风险变化优先。findings 和情景说明影响，不复制观察段落。
 
 BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../skill/btc-core-strategy/references/effective-decisions.md#经营证据与价格)给 `value_drivers`。核对 driver_requests 的 entry、observed 和 missing。h.market 自动绑定 entry，服务复核原件并补入 observed，不重复抄写。用 facts、gaps 覆盖 missing，交 test、return_pct、return_basis。情景有依据时给基准、受压、恢复延迟的上下端经营假设，服务计算单位价值。资料不够时写持有价值缺口及改判门槛，仍判断哪些选择已可排除。

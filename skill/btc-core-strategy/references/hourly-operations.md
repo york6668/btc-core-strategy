@@ -96,6 +96,8 @@ findings.risks 说明可观察的失效条件及后果，必须给出。仅在�
 
 逐项回看 review.holding_risk_values_to_assess。沿原估值、原经济观察与最强反证，判断风险已获补偿、仍在持续，还是已经损害持有依据。若仍为 OPEN_RISK，按同一产品、币种和检查点，估算风险持续时的单位价值，在 holding_estimate 给 risk_value 和 risk_basis。只有可信区间时给 ranges.risk_value 和 risk_basis。先核新增证据与原假设，不用压力值、插值或保本价代替估值。缺证据时保留缺口，在估值依据或沿用理由中交代影响结论的缺项和下一项可核事实。没有实质变化可复用原判断，不重复发布。
 
+先核 `review.replace_inputs` 和 `work.live_books`。失效字段退出本轮估值，仍适用的持有依据可经逐项复核使用。QUOTE_REQUIRED 或价格依据缺失时重判该产品的 reference、basis、assessment、price_implication。本轮独立取过且有效的公开盘口可用 `h.get('source',{digests:[source.digest]})` 取原件。核品种、币种、时点和实际深度。同一采集不重复请求。保护和委托执行报价须等市场冻结后另取。经营原件退出时重判 holding_case、依赖该项的情景、区间和定价。未获新原件则明确 UNESTABLISHED 及 holding_value_gap。期限已到的经营假设重估或说明实际缺口。不得只延展旧日期。
+
 原行情和宏观观察无法建立价格比较时，先查发行方、指数方或原始网络资料。确实仍缺直接对照，给 reference:null，用 basis 和 evidence 保存已查来源及估值限制，由组合给出当前资金安排。单项直接用产品代码；沿用原名或合并研究时用 assets 指明覆盖的产品。有依据时附 value_zone 和 condition_ids。组合选择覆盖本组全部成分的 valuation/<名称>。
 
 冻结前按[上涨、回撤与修复](decision-design.md#上涨回撤与修复)和[货币与资产价格](../../../project-methods/价值因子.md#货币与资产价格)研判。上涨就核现价隐含要求，回撤用旧值、新值和含费报价分开核溢价消退、资金成本与经营或需求受损，按实际续作、被迫出售和缩贷证据定外溢范围。修复先撤销已失效的假设。把主因、反例、影响范围、剩余补偿与关键改判条件写入原 findings、情景和产品估值。

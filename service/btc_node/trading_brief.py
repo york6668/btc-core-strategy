@@ -175,7 +175,8 @@ def delta(db, run, snapshot, context, *, personal=False):
             'changed': changes, 'removed': sorted(old.keys() - new.keys()), 'source_refresh': refreshed,
             'affected': sorted(impacts), 'due': due,
             'expired': expiry <= now, 'expired_inputs': sorted(expired_inputs),
-            'reassess': bool(changes or expired_inputs or not same_method or due or reconsider or stale
+            'reassess': bool(changes or expired_inputs or (context.get('review') or {}).get('replace_inputs')
+                             or not same_method or due or reconsider or stale
                              or protection.get('due') or protection.get('history_gap'))}
 
 
@@ -251,7 +252,7 @@ def read(db, run, snapshot, context, params, *, personal=False):
                            for k, v in context['review'].items()})
     else:
         out.update(current_market=_record(context.get('current_market')),
-                   review=_take(context.get('review') or {}, ('status', 'method_reassessment',
+                   review=_take(context.get('review') or {}, ('status', 'method_reassessment', 'replace_inputs',
                                'market_review_progress', 'valuation_questions', 'valuation_research_to_compare',
                                'valuations_to_compare', 'unreadable_source_digests')),
                    windows={period: {k: _window(v) for k, v in rows.items()}

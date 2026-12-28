@@ -387,22 +387,52 @@
       }
       const session_id = raw.session_id;
       saveState('IN_PROGRESS',session_id);
-      let packet, output = '';
+      let packet, reading = 'terminal I/O', fragment = '', chars = frame, pages = 0;
+      const parts = [];
       try {
-        for (let i = 0; i < 4; i++) {
-          raw = await tools.write_stdin({session_id, chars:i ? '' : frame,
-            yield_time_ms:i ? 60000 : 30000, max_output_tokens:160000});
-          output += raw.output || '';
-          if (Number.isInteger(raw.exit_code)) break;
-          if (raw.session_id !== session_id) throw Error('lost native session');
+        for (let empty = 0; ; ) {
+          reading = 'terminal I/O';
+          raw = await tools.write_stdin({session_id, chars, max_output_tokens:160000,
+              yield_time_ms:chars ? (pages ? 500 : 5000) : 60000});
+          chars = '';
+          fragment += raw.output || '';
+          const done = Number.isInteger(raw.exit_code);
+          reading = 'native channel changed';
+          if (!done && raw.session_id !== session_id) throw Error();
+          reading = 'native output truncated';
+          if (fragment.startsWith('Warning: truncated output')) throw Error();
+          // Each raw page ends with a single LF. JSON strings contain
+          // escaped line feeds. Never send another request to continue it.
+          if (pages || fragment.startsWith('BTC_PAGE ')) {
+            const match = /^BTC_PAGE ([1-9]\d*)\/([1-9]\d*)\n([^\n]+)\n$/.exec(fragment);
+            reading = 'receipt page incomplete';
+            if (match) {
+              const number = Number(match[1]), total = Number(match[2]);
+              reading = 'receipt page mismatch';
+              if (!Number.isSafeInteger(total) || total < 2 || (pages && total !== pages) ||
+                  number !== parts.length + 1 || number > total || (done && number !== total)) throw Error();
+              pages = total;
+              parts.push(match[3]);
+              fragment = '';
+              empty = 0;
+              if (number < pages) {
+                chars = 'NEXT ' + (number + 1) + '\n';
+                continue;
+              }
+            } else if (done && (parts.length !== pages || fragment)) throw Error();
+          }
+          if (done) break;
+          reading = 'no final receipt';
+          if (++empty >= 4) throw Error();
         }
-        if (!Number.isInteger(raw.exit_code)) throw Error('no final receipt');
-        packet = JSON.parse(output);
+        reading = 'unreadable receipt';
+        packet = JSON.parse(pages ? parts.join('') : fragment);
+        reading = 'invalid receipt';
         if (!(packet?.ok === false || (packet?.ok === true && raw.exit_code === 0 &&
-              Object.hasOwn(packet,'result')))) throw Error('invalid receipt');
+              Object.hasOwn(packet,'result')))) throw Error();
       } catch (_) {
         saveState('UNKNOWN',session_id);
-        throw error('UNKNOWN', key, 'check native session ' + session_id + ' and original operation');
+        throw error('UNKNOWN', key, reading + ', check native session ' + session_id + ' and original operation');
       }
       if (!packet.ok) {
         const state = packet.effect === 'UNKNOWN' ? 'UNKNOWN' : 'REJECTED';
@@ -417,7 +447,7 @@
     // Only release-owned instructions are read here. No directory walks,
     // dynamic paths, persistent cache, or request data in command arguments.
     const reference = 'skill/btc-core-strategy/references/';
-    const guides = {'闭环':reference+'closed-loop.md','决定':reference+'effective-decisions.md',
+    const guides = {'项目':'project-methods/AGENTS.md','闭环':reference+'closed-loop.md','决定':reference+'effective-decisions.md',
                     '因子':'project-methods/价值因子.md'};
     const topics = ['公开取证','市场采用','市场字段','产品估值','周期核对','账户与成本','定投与存量','补仓与资金',
                     '保护','组合采用','有效复评','成稿与实收'];
@@ -448,6 +478,18 @@
       }
       return sections.join('\n\n');
     }
+    async function spec(...names) {
+      // Expose the service's real field definitions, never a second schema
+      // guessed from an example, an old request or the contents of a run.
+      const selected = [...new Set(names)];
+      if (selected.length > 6 || selected.some(k => typeof k !== 'string' || !/^[a-z_]{1,64}$/.test(k)))
+        throw Error('select up to six short method names from await h.spec()');
+      const r = await tools.exec_command({cmd:[...argv,'trading-fields',...selected].map(quote).join(' '),
+        workdir:pin.project_dir, login:false, yield_time_ms:30000, max_output_tokens:60000});
+      if (r.exit_code !== 0 || !r.output || r.output.startsWith('Warning: truncated output'))
+        throw Error('read the pinned contracts using fewer names from await h.spec()');
+      return JSON.parse(r.output);
+    }
     let opening;
     function open() {
       return opening ??= request('open',{view:'work'},'open');
@@ -455,6 +497,8 @@
     async function get(name, params={}) {
       if (!readable.includes(name)) throw Error('use put for a write');
       if (opening) await opening;
+      if (['public','personal'].includes(name) && params && typeof params === 'object' &&
+          !Array.isArray(params) && !Object.keys(params).length) params = {view:'work'};
       return request(name, params);
     }
     async function put(name, label, params) {
@@ -540,7 +584,7 @@
       const binding = pick(view.changes || {},['key','expires_ms']);
       if (w.previous) {
         const {previous, cycle} = w, review = w.review || {};
-        const pricing = ['holding_values_to_assess','holding_risk_values_to_assess','valuation_questions',
+        const pricing = ['replace_inputs','holding_values_to_assess','holding_risk_values_to_assess','valuation_questions',
           'valuation_research_to_compare','valuation_research_already_compared','valuations_to_compare',
           'rate_expectation_to_check','fund_price_review','recent_valuation_tests','valuation_theses_to_check'];
         const writing = pick(view.writing || {}, ['copy_ready','previous_public','shared_public_sentences',
@@ -548,7 +592,7 @@
         if (part === 'prices') {
           const values = Object.fromEntries(Object.entries(previous.valuations).map(([name,row]) =>
             [name,pick(row,['assets','assessment','basis','reference','price_implication','holding_value_gap','condition_ids','thesis_keys'])]));
-          return {...binding,drivers:view.driver_requests,review:pick(review,pricing),valuations:values,
+          return {...binding,live_books:w.live_books,drivers:view.driver_requests,review:pick(review,pricing),valuations:values,
             holding_fields:view.holding_inputs,holding_input_gaps:view.holding_input_gaps,auxiliary:view.auxiliary,
             active_research:view.research};
         }
@@ -564,7 +608,7 @@
         const originals = sources.length <= 3 ? w.run_originals : {...omit(w.run_originals,['sources']),
           source_count:sources.length,details:'base.run_originals.sources'};
         return {...common,windows:comparison(view.windows),pending:view.pending_forecasts,prior,
-          market_binding:w.market_binding,cycle,review:omit(review,[...pricing,'conditions']),settled,
+          market_binding:w.market_binding,live_books:w.live_books,replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           pricing_checks:Object.keys(pick(review,pricing)),valuation_keys:Object.keys(previous.valuations),
           writing:pick(writing,['copy_ready','public_risk_updates','legacy_review_required','market_review','condition_reviews']),
@@ -732,7 +776,7 @@
       return result;
     }
     return {
-      open, get, put, fields, guide, concise, observe, market, hedge, portfolio, books, compare,
+      open, get, put, fields, guide, spec, concise, observe, market, hedge, portfolio, books, compare, copy,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       finish:() => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,

@@ -290,8 +290,10 @@ def native_entry(config):
         return None
     return {'run_id': scope['root_thread_id'], 'automation_id': scope['automation_id'],
             'next': 'enter --run-id ' + scope['root_thread_id'] + ' --briefing',
-            'read': '一次解析完整 JSON（max_output_tokens 60000）。只存 pin 和 adapter，读取 guidance。'
-                    '按任务用 eval(adapter)({tools,load,store}).client(pin) 和 h.guide 读取同版方法，正文不入 store。'}
+            'read': '每个单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":24000}。'
+                    '内层命令 max_output_tokens 60000。解析一次 JSON，存 pin 和 adapter。'
+                    '只展示 Object.values(e.guidance).join("\\n\\n")，即原 task、skill 全文。'
+                    '按任务用 h.guide 读取项目与同版方法，h.spec 取接口，正文不入 store。'}
 
 
 def briefing(result):
@@ -300,12 +302,13 @@ def briefing(result):
         return result
     release = Path(result['release'])
     refs = release / 'skill/btc-core-strategy/references'
-    # The complete task, project boundaries and Skill fit one default
-    # output. The client reads the phase manuals from this exact release.
-    paths = [release / 'tasks/hourly.md', release / 'project-methods/AGENTS.md',
-             refs.parent / 'SKILL.md']
-    return {**result, 'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
-                                                     'project_dir', 'python', 'entry_action')},
+    # Keep startup small even under the default outer tool budget. The
+    # mandatory project guide is read from this pin before any data.
+    paths = [release / 'tasks/hourly.md', refs.parent / 'SKILL.md']
+    return {'run_id': result['run_id'], 'entry_action': result['entry_action'],
+            'task': str(paths[0]), 'skill': str(paths[1]), 'methods': str(release / 'project-methods'),
+            'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
+                                           'project_dir', 'python', 'entry_action')},
             'guidance': {str(p.relative_to(release)): p.read_text(encoding='utf-8') for p in paths},
             'adapter': (release / 'scripts/native_exec.js').read_text(encoding='utf-8')}
 
@@ -456,6 +459,40 @@ def read_frame():
         termios.tcsetattr(fd, termios.TCSANOW, before)
 
 
+def terminal_receipt(result):
+    """Page one reply in its original PTY. A continuation cannot submit a request."""
+    import select
+    import termios
+    import tty
+    encoded = json.dumps(result, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    # Stay within both the native byte ceiling and the per-read token limit.
+    if len(encoded) <= 120000 or len(encoded.encode()) <= 480000:
+        print(encoded, flush=True)
+        return
+    fd = sys.stdin.fileno()
+    before = termios.tcgetattr(fd)
+    width = 120000
+    pages = (len(encoded) + width - 1) // width
+    try:
+        tty.setraw(fd)
+        for n, start in enumerate(range(0, len(encoded), width), 1):
+            if n > 1:
+                expected = f'NEXT {n}\n'.encode()
+                token = bytearray()
+                while len(token) < len(expected):
+                    if not select.select([fd], [], [], 120)[0]:
+                        raise TimeoutError('receipt continuation timeout')
+                    part = os.read(fd, len(expected) - len(token))
+                    if not part:
+                        raise ValueError('receipt channel closed')
+                    token.extend(part)
+                if token != expected:
+                    raise ValueError('invalid receipt continuation')
+            print(f'BTC_PAGE {n}/{pages}\n{encoded[start:start + width]}', flush=True)
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+
+
 def trading_request(config, run_id, *, terminal=False):
     from trading_client import request
     stream = read_frame() if terminal else sys.stdin.buffer
@@ -499,6 +536,7 @@ def main():
         if name == 'cache-apply':
             p.add_argument('--approved-sha256', required=True)
     sub.add_parser('status')
+    sub.add_parser('trading-fields', help='read the pinned service request shapes').add_argument('names', nargs='*')
     sub.add_parser('data', help='Read one service JSON request from stdin')
     sub.add_parser('mcp', help='Project data tools over stdio')
     portfolio = sub.add_parser('portfolio-sync', help='Configure local read-only Binance checks or receive a manual check')
@@ -527,6 +565,20 @@ def main():
     p.add_argument('--run-id', required=True)
     p.add_argument('--terminal', action='store_true', help='accept one request via native terminal without echo')
     args = parser.parse_args(); config = node(args.node_config)
+    if args.command == 'trading-fields':
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))
+        from btc_node.contracts import TRADING_FIELDS
+        if not args.names:
+            print(json.dumps(sorted(TRADING_FIELDS)))
+            return 0
+        specs = {}
+        for name in dict.fromkeys(args.names):
+            if name not in TRADING_FIELDS:
+                raise ValueError('select from the trading-fields directory')
+            fields, required = TRADING_FIELDS[name]
+            specs[name] = {'required': required, 'fields': fields}
+        print(json.dumps(specs, ensure_ascii=False, separators=(',', ':')))
+        return 0
     if args.command in {'data', 'mcp'}:
         data_service(config, args.command)
         return
@@ -559,7 +611,10 @@ def main():
     if args.command == 'trading':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
         result = trading_request(config, args.run_id, terminal=args.terminal)
-        print(json.dumps(result, ensure_ascii=False, indent=None if args.terminal else 2))
+        if args.terminal:
+            terminal_receipt(result)
+        else:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get('ok') else 1
     if args.command == 'install':
         result = install(config, args.source, args.ref, activate_after=not args.stage_only)
