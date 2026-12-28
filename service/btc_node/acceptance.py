@@ -83,13 +83,76 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     step = {'at_ms': at, 'proof': identity(method, run, request_digest, result_digest),
             'count': stages.get(phase, {}).get('count', 0) + 1}
     if phase == 'assess_feedback':
-        step['outcome'] = params.get('outcome')
-    elif phase in ('record_delivery', 'report'):
-        step['status'] = result.get('status')
-        if result.get('report_id'):
-            step['report_id'] = result['report_id']
+        # A correction or allocation comparison can override requested silence.
+        step['outcome'] = result.get('outcome')
+    elif phase in ('record_delivery', 'report', 'begin_delivery'):
+        reports = dict(stages.get(phase, {}).get('reports', {}))
+        report_id = result.get('report_id')
+        if report_id and (phase != 'begin_delivery' or result.get('ready_to_send') is True):
+            entry = {'at_ms': at, 'proof': step['proof'], 'status': result.get('status')}
+            if phase == 'report':
+                replaced = result.get('supersedes') or params.get('supersedes')
+                if replaced:
+                    entry['supersedes'] = replaced['report_id']
+            elif phase == 'begin_delivery':
+                entry['attempt'] = identity(result['attempt_id'])
+            else:
+                receipt = result.get('receipt') or {}
+                attempt = receipt.get('attempt_id') or (result.get('attempt') or {}).get('attempt_id')
+                if attempt:
+                    entry['attempt'] = identity(attempt)
+                if result.get('status') == 'DELIVERED' and result.get('receipt_link'):
+                    from .trading import material_key
+                    confirmed = (db.metadata(material_key(run)) or {}).get('confirmed_reports', ())
+                    if {'report_id': report_id, 'attempt_id': attempt} in confirmed:
+                        entry['link'] = identity(result['receipt_link'])
+                    elif report_id not in reports:
+                        # Looking up an already confirmed delivery is not a new display.
+                        entry['prior_confirmation'] = True
+            if not (reports.get(report_id, {}).get('link') and entry.get('status') == 'DELIVERED'
+                    and not entry.get('link')):
+                reports[report_id] = entry
+        step['reports'] = reports
     stages[phase] = step
     db.metadata('acceptance', state, write=True)
+
+
+def _receipt_gaps(ref, pin, stages):
+    """Every actual display has its own original proof, including multiple sends in one run."""
+    drafts = stages.get('report', {}).get('reports', {})
+    sent = stages.get('begin_delivery', {}).get('reports', {})
+    records = stages.get('record_delivery', {}).get('reports', {})
+    superseded = {v['supersedes'] for v in drafts.values() if v.get('supersedes')}
+    links = pin.get('receipt_links') or []
+    actual = {x.get('report_id'): identity(x) for x in links}
+    expected = {k: v['link'] for k, v in records.items() if v.get('link')}
+    if (pin.get('receipt_links_status') != 'READ' or pin.get('unlinked_report_ids')
+            or len(links) != len(actual) or len({x.get('record_ref') for x in links}) != len(links)
+            or any(not x.get('record_ref') or not x.get('request_ref') for x in links)
+            or actual != expected):
+        yield 'UNVERIFIED_RECEIPTS'
+    current = {x['report_id'] for x in links if x.get('run_ref') == ref and x.get('scope') == 'CURRENT'
+               and x.get('report_id') in expected}
+    assessment = stages.get('assess_feedback', {})
+    if assessment.get('outcome') == 'REPORT_REQUIRED' and not any(
+            records[key]['at_ms'] >= assessment['at_ms'] for key in current):
+        yield 'REPORT_NOT_CONFIRMED'
+        return
+    for key in drafts.keys() | sent.keys() | records.keys():
+        result = records.get(key, {})
+        status = result.get('status')
+        if key in sent and (sent[key].get('attempt') != result.get('attempt')
+                            or sent[key]['at_ms'] > result.get('at_ms', 0)):
+            yield 'REPORT_NOT_CONFIRMED'
+            return
+        if (key in superseded and (status == 'NOT_SENT_CONFIRMED'
+                                  or key not in sent and key not in records)):
+            continue
+        if key not in sent and key not in drafts and (result.get('prior_confirmation') or status == 'NOT_SENT_CONFIRMED'):
+            continue
+        if status != 'DELIVERED' or key not in expected or (key in drafts and key not in current):
+            yield 'REPORT_NOT_CONFIRMED'
+            return
 
 
 def window(db, *, day):
@@ -123,16 +186,10 @@ def window(db, *, day):
         required = {'open', 'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'}
         if required - stages.keys():
             reasons.append('INCOMPLETE_DECISION')
-        if pin.get('receipt_links_status') != 'READ' or pin.get('unlinked_report_ids'):
-            reasons.append('UNVERIFIED_RECEIPTS')
         outcome = stages.get('assess_feedback', {}).get('outcome')
         if outcome not in ('SILENT', 'REPORT_REQUIRED', 'EVIDENCE_LIMITED'):
             reasons.append('FEEDBACK_ASSESSMENT_MISSING')
-        receipt = stages.get('record_delivery', {})
-        if outcome == 'REPORT_REQUIRED' and (receipt.get('status') != 'DELIVERED' or
-                not receipt.get('report_id') or not any(item.get('report_id') == receipt['report_id']
-                                                        for item in pin.get('receipt_links', ()))):
-            reasons.append('REPORT_NOT_CONFIRMED')
+        reasons.extend(_receipt_gaps(ref, pin, stages))
         runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural and complete,
                      'registered_ms': trigger, 'finished_at': pin.get('finished_at'), 'gaps': reasons, 'stages': stages})
     return {'day': day, 'timezone': 'Asia/Tokyo', 'start': stamp(begin), 'end_exclusive': stamp(end),
