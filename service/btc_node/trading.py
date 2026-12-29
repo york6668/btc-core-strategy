@@ -310,17 +310,20 @@ def public_context(db, run):
         as_of = snapshot.get('market_review', {}).get('assessed_at') or run['known_at']
     else:
         current = decisions.current_market(db, MARKET, as_of=as_of)
-    review = decisions.decision_state(db, current, at=run['known_at']) if current else None
+    review = None
+    if current:
+        if current['payload'].get('market_method') != decisions.MARKET_METHOD:
+            review = {'status': 'NEEDS_REVIEW', 'method_reassessment': True, 'conditions': []}
+        else:
+            review = decisions.decision_state(db, current, at=run['known_at'])
     flow_tables = {}
     if review:
-        if current['payload'].get('market_method') != decisions.MARKET_METHOD:
-            review.update(status='NEEDS_REVIEW', method_reassessment=True)
         due = _open_market_checks(review)
         review['market_review_progress'] = _review_progress(due)
         if due:
             review['unchecked_market_conditions'] = due
             if not binding:
-                updates, missing, shared = _updated_review_sources(db, current, review, flow_tables=flow_tables)
+                updates, missing, shared = _updated_review_sources(db, current, review, reader=(run, snapshot), flow_tables=flow_tables)
                 if shared:
                     review['shared_observations'] = shared
                 if updates:
@@ -408,10 +411,10 @@ def public_context(db, run):
     # search. Financial calendars and an issuer book have separate cutoffs.
     # A revision can still identify a review after its usable market window.
     # Its registered originals cannot seed another round once it expires.
-    originals = (_source_index(db, current, snapshot, flow_tables=flow_tables)
+    originals = (_source_index(db, current, snapshot, reader=(run, snapshot), flow_tables=flow_tables)
                  if not binding and current and Entities(db).available(current) else {})
     missing = set()
-    supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing)
+    supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing, reader=(run, snapshot))
     if supplements or missing:
         originals['run_originals'] = {'sources': supplements, 'unreadable_source_digests': sorted(missing)}
     from . import trading_valuation, economic_inputs
@@ -471,7 +474,19 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     return {'type': 'BLOB', 'digest': digest}
 
 
-def source_available(db, run, digest, meta, *, snapshot=None):
+def _current_citations(db, digests):
+    """One bounded lookup for both source listings and exact reads."""
+    if not digests:
+        return set()
+    rows = db.rows("SELECT DISTINCT d.target_key FROM dependencies d JOIN entities e ON d.source_key=e.entity_key "
+                   "AND d.source_version=e.current_version WHERE d.target_key IN (" +
+                   ','.join(['%s'] * len(digests)) + ") AND d.target_type='BLOB' "
+                   "AND e.scope='PUBLIC' AND e.active=1 AND (e.valid_until_ms IS NULL OR e.valid_until_ms>%s) "
+                   "AND (e.kind<>'RESEARCH' OR e.valid_until_ms IS NOT NULL)", (*digests, millis()))
+    return {r['target_key'] for r in rows}
+
+
+def source_available(db, run, digest, meta, *, snapshot=None, citations=None):
     if meta.get('digest') != digest or not meta.get('known_at') or millis(meta['known_at']) > millis(run['known_at']):
         return False
     if meta.get('valid_until') and millis(meta['valid_until']) <= millis():
@@ -491,10 +506,7 @@ def source_available(db, run, digest, meta, *, snapshot=None):
     # cited by a current assessment. Quotes never inherit this privilege.
     if meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('direct_book_receipt'):
         return False
-    return bool(db.one("SELECT 1 FROM dependencies d JOIN entities e ON d.source_key=e.entity_key "
-                       "AND d.source_version=e.current_version WHERE d.target_key=%s AND d.target_type='BLOB' "
-                       "AND e.scope='PUBLIC' AND e.active=1 AND (e.valid_until_ms IS NULL OR e.valid_until_ms>%s) "
-                       "AND (e.kind<>'RESEARCH' OR e.valid_until_ms IS NOT NULL) LIMIT 1", (digest, millis())))
+    return digest in (citations if citations is not None else _current_citations(db, [digest]))
 
 
 def public_evidence(db, refs, *, required=True, run=None):
@@ -2208,7 +2220,7 @@ def _finishing_review(db, run, snapshot, record, condition_id, outcome, notifica
     if not latest or reference(latest) != reference(record):
         return False
     detail = trading_decisions.condition_detail(db, target=reference(record), condition_id=condition_id,
-                                                scope='PERSONAL', at=run['known_at'])
+                                                scope='PERSONAL', at=run['known_at'], run_ref=run['ref'])
     return detail['condition']['due']
 
 
@@ -2420,7 +2432,7 @@ def _btc_window_inputs(db, run, query):
                 continue
             series[name] = _hour_rows(market, name, start * 1000, end * 1000)
     missing = set()
-    originals = _run_originals(db, run['ref'], millis(run['known_at']), missing)
+    originals = _run_originals(db, run['ref'], millis(run['known_at']), missing, reader=(run, snapshot))
     selected = 'bitstamp_1h' if query['step_seconds'] == 3600 else 'bitstamp_5m'
     fixed = snapshot.get('holding_inputs', {}).get('BTC', {}).get(selected)
     return {'rows': series, 'market_cutoff': market['cutoff'], 'market_known_at': snapshot['public_known_at'],
@@ -2462,24 +2474,24 @@ def invoke(db, method, params):
         frozen_market(db, run)
         if not trading_accounts.run_reference(db, run):
             raise Conflict('read the bound trading.personal account first')
-        return _personal_source_history(db, at=run['known_at'], **query)
+        return _personal_source_history(db, at=run['known_at'], run=run, **query)
     if action == 'public' and 'source_history' in params:
         query = params['source_history']
         if (set(params) != {'source_history'} or not isinstance(query, dict)
                 or 'version' not in query or query.keys() - {'version', 'host', 'match'}):
-            raise ValueError('look up the original market sources by version and exact host or literal')
+            raise ValueError('use the current market version and optional exact host or title fragment')
         snapshot = material(db, run)
         at = snapshot.get('market_review', {}).get('assessed_at') or run['known_at']
-        return _market_source_history(db, at=at, **query)
+        return _market_source_history(db, at=at, run=run, **query)
     if action in {'public', 'personal'} and 'condition' in params:
         from .trading_decisions import condition_detail
         if action == 'personal':
             frozen_market(db, run)
         else:
-            material(db, run)
-        detail = condition_detail(db, **params['condition'], scope=action.upper(), at=run['known_at'])
+            snapshot = material(db, run)
+        detail = condition_detail(db, **params['condition'], scope=action.upper(), at=run['known_at'], run_ref=run['ref'])
         if action == 'public':
-            originals = _condition_originals(db, detail['condition'], run['known_at'])
+            originals = _condition_originals(db, detail['condition'], run['known_at'], reader=(run, snapshot))
             detail['originals'] = originals
             # Give native callers a homogeneous list. Counts and unreadable digests are not source rows.
             detail['sources'] = [*originals['prior_review'], *originals['title_or_url_matches']]
@@ -3829,10 +3841,13 @@ def _read_source(db, digest, missing):
         return None
 
 
-def _registered_sources(db, digests, until, missing, *, after=-1, market_receipts=None):
+def _registered_sources(db, digests, until, missing, *, after=-1, market_receipts=None, reader=None):
     names = sorted('trading.public.' + d for d in digests)
     for pos in range(0, len(names), 500):
         part = names[pos:pos + 500]
+        if reader:
+            run, snapshot = reader
+            citations = _current_citations(db, [n.removeprefix('trading.public.') for n in part])
         rows = db.rows('SELECT name,digest FROM node_metadata WHERE name IN (' +
                        ','.join(['%s'] * len(part)) + ')', tuple(part))
         for row in rows:
@@ -3852,6 +3867,8 @@ def _registered_sources(db, digests, until, missing, *, after=-1, market_receipt
                 missing.add(digest)
                 continue
             if not after < known <= until:
+                continue
+            if reader and not source_available(db, run, digest, meta, snapshot=snapshot, citations=citations):
                 continue
             doc = _read_source(db, digest, missing)
             if collection:
@@ -3986,7 +4003,7 @@ def _live_books(db, run, snapshot):
     return list(latest.values())
 
 
-def _run_originals(db, run_ref, until, missing, *, admitted=None):
+def _run_originals(db, run_ref, until, missing, *, admitted=None, reader=None):
     """Locate existing native receipts by exact operation and run. Retrieval is distinct from adoption."""
     key = fingerprint(run_ref.encode())
     receipts = db.rows("SELECT operation_id,request_digest,result_digest,finished_ms FROM operations "
@@ -4001,7 +4018,7 @@ def _run_originals(db, run_ref, until, missing, *, admitted=None):
             if admitted is None or ref['digest'] in admitted:
                 by_digest[ref['digest']] = row
     result = []
-    for url, ref, doc in _registered_sources(db, by_digest, until, missing):
+    for url, ref, doc in _registered_sources(db, by_digest, until, missing, reader=reader):
         row = by_digest[ref['digest']]
         request = {**doc, 'run_ref': run_ref, 'retrieved_at': doc['known_at']}
         del request['known_at']
@@ -4046,12 +4063,12 @@ def _issuer_source(url):
             return {'cik': fact[1], 'kind': 'CONCEPT', 'concept': fact[2]}
 
 
-def _source_index(db, market, snapshot=None, *, flow_tables=None):
+def _source_index(db, market, snapshot=None, *, reader, flow_tables=None):
     """Index only the passed public decision. Keep bodies behind their registered digests."""
     hosts, paths, issuers, funds, missing = {}, {}, {}, [], set()
     by_issuer, cited, macro = {}, set(), []
     until = min(market['known_ms'], millis(snapshot['public_known_at'])) if snapshot else market['known_ms']
-    for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), until, missing):
+    for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), until, missing, reader=reader):
         uri = urlsplit(url)
         site = uri.hostname
         if not site:
@@ -4079,7 +4096,7 @@ def _source_index(db, market, snapshot=None, *, flow_tables=None):
             names = sorted({k for k, _ in parse_qsl(uri.query) if re.fullmatch('[A-Za-z0-9_-]{1,48}', k)})
             if template not in paths or millis(paths[template]['known_at']) < millis(ref['known_at']):
                 paths[template] = {'parameters': names, **ref}
-    for original in _run_originals(db, market['source_ref'], until, missing):
+    for original in _run_originals(db, market['source_ref'], until, missing, reader=reader):
         filing = _issuer_source(original['url'])
         if filing and original['digest'] not in cited:
             by_issuer.setdefault(filing['cik'], []).append({**original, **filing, 'cited': False})
@@ -4125,7 +4142,7 @@ def _source_coverage(url, doc):
     return dates
 
 
-def _condition_originals(db, condition, at):
+def _condition_originals(db, condition, at, *, reader):
     """Separate actually cited evidence from title matches. Neither changes the condition."""
     missing, cited, suggestions = set(), [], []
     ref = condition.get('review_ref')
@@ -4133,7 +4150,7 @@ def _condition_originals(db, condition, at):
         prior = _read_source(db, ref['digest'].removeprefix('sha256:'), missing)
         if prior:
             until = min(millis(at), condition['review_known_ms'])
-            for url, source, doc in _registered_sources(db, _direct_sources(prior['dependencies']), until, missing):
+            for url, source, doc in _registered_sources(db, _direct_sources(prior['dependencies']), until, missing, reader=reader):
                 cited.append({**source, 'source': doc['source'], 'url': url, 'via': 'PRIOR_REVIEW',
                               **_source_coverage(url, doc)})
     # Only search public titles and URLs. Match whole instrument or release
@@ -4157,7 +4174,7 @@ def _condition_originals(db, condition, at):
             continue
         visited.add(target['digest'])
         sources = _direct_sources(current['dependencies']) - used
-        for url, source, doc in _registered_sources(db, sources, current['known_ms'], missing):
+        for url, source, doc in _registered_sources(db, sources, current['known_ms'], missing, reader=reader):
             used.add(source['digest'])
             matched = tokens & names_in(url + ' ' + doc['source'])
             if matched:
@@ -4188,7 +4205,7 @@ def _matches_source(host, match, url, title):
                  or match.strip().casefold() in url.casefold()))
 
 
-def _personal_source_history(db, *, subject, at, host=None, match=None):
+def _personal_source_history(db, *, subject, at, run, host=None, match=None):
     """Locate public originals used by a plan, without exposing that association to market research."""
     _validate_source_filter(host, match)
     if host is None and match is None:
@@ -4202,7 +4219,7 @@ def _personal_source_history(db, *, subject, at, host=None, match=None):
         "SELECT target_key FROM dependencies WHERE source_key=%s AND source_version=%s "
         "AND target_type='BLOB' AND relation='EVIDENCE'", (owner['entity_key'], owner['version']))}
     missing, sources = set(), []
-    for url, ref, doc in _registered_sources(db, latest, millis(at), missing):
+    for url, ref, doc in _registered_sources(db, latest, millis(at), missing, reader=(run, material(db, run))):
         if not _matches_source(host, match, url, doc['source']):
             continue
         used = latest[ref['digest']]
@@ -4216,30 +4233,29 @@ def _personal_source_history(db, *, subject, at, host=None, match=None):
             'sources': sources, 'unreadable_source_digests': sorted(missing)}
 
 
-def _market_source_history(db, *, version, at, host=None, match=None):
-    """Locate exact originals, including historical bars no longer in a venue's rolling feed."""
+def _market_source_history(db, *, version, at, run, host=None, match=None):
+    """Select retrievable originals belonging to the current market revision."""
     from .business_versions import resolve
     _validate_source_filter(host, match)
     name = trading_decisions.MARKET_PREFIX + MARKET
     number = resolve(db, 'DECISION', name, version)
     if not 0 < number < 2 ** 63:
         raise ValueError('use an existing market version')
-    market = Entities(db).get('DECISION', name, version=number)
-    if (not market or market['scope'] != 'PUBLIC' or not Entities(db).available(market)
+    market = trading_decisions.current_market(db, MARKET)
+    if (not market or market['version'] != number or market['scope'] != 'PUBLIC' or not Entities(db).available(market)
             or max(market['known_ms'], market['recorded_ms']) > millis(at)):
-        raise ValueError('select sources for the current public assessment')
+        raise ValueError('use only work.source_index.market.version when present. For open checks use condition with its exact target')
+    reader = (run, material(db, run))
     if host is None and match is None:
-        # An exact historical version can discover its own hosts without
-        # opening every body in the caller or borrowing a newer fund calendar.
-        return {'market': trading_decisions.binding(market), **_source_index(db, market)}
+        return {'market': trading_decisions.binding(market), **_source_index(db, market, reader=reader)}
     missing = set()
     sources = []
-    for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), market['known_ms'], missing):
+    for url, ref, doc in _registered_sources(db, _direct_sources(market['dependencies']), market['known_ms'], missing, reader=reader):
         if _matches_source(host, match, url, doc['source']):
             sources.append({**ref, 'source': doc['source'], 'url': url, **_source_coverage(url, doc)})
     sources.sort(key=lambda r: (millis(r['known_at']), r['digest']))
     cited = {row['digest'] for row in sources}
-    supplemental = [row for row in _run_originals(db, market['source_ref'], market['known_ms'], missing)
+    supplemental = [row for row in _run_originals(db, market['source_ref'], market['known_ms'], missing, reader=reader)
                     if row['digest'] not in cited and _matches_source(host, match, row['url'], '')]
     return {'market': trading_decisions.binding(market), 'sources': sources, 'registered_only': supplemental,
             'unreadable_source_digests': sorted(missing)}
@@ -4277,7 +4293,7 @@ def _review_inputs(db, checks, missing):
         yield tuple(sorted(inputs))
 
 
-def _updated_review_sources(db, market, state, *, flow_tables=None):
+def _updated_review_sources(db, market, state, *, reader, flow_tables=None):
     """Locate later public material. A common URL does not determine any condition's outcome."""
     missing, earlier = set(), {}
     checks = _distinct_market_checks(state)
@@ -4290,7 +4306,7 @@ def _updated_review_sources(db, market, state, *, flow_tables=None):
     by_url, shared, receipts = {}, {}, []
     if flow_tables is None:
         flow_tables = {}
-    for url, ref, doc in _registered_sources(db, earlier, market['known_ms'], missing, market_receipts=receipts):
+    for url, ref, doc in _registered_sources(db, earlier, market['known_ms'], missing, market_receipts=receipts, reader=reader):
         rows = trading_fund_flows.comparison_rows(url, ref, doc, tables=flow_tables)
         by_url.setdefault(url, []).append((ref, fingerprint(doc['content'].encode()), rows))
         receipts.append({**ref, 'source': doc['source'], 'url': url})
@@ -4301,7 +4317,7 @@ def _updated_review_sources(db, market, state, *, flow_tables=None):
     first = min(c['review_known_ms'] for group in earlier.values() for _, c in group)
     updates = []
     direct = _direct_sources(market['dependencies']) if by_url else set()
-    for url, ref, doc in _registered_sources(db, direct, market['known_ms'], missing, after=first):
+    for url, ref, doc in _registered_sources(db, direct, market['known_ms'], missing, after=first, reader=reader):
         if url not in by_url:
             continue
         later_rows = trading_fund_flows.comparison_rows(url, ref, doc, tables=flow_tables)

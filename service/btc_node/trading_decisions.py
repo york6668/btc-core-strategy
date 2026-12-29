@@ -22,7 +22,6 @@ from .trading_policy import POSITION_SUBJECT
 MARKET_PREFIX = 'trading/market/'
 PERSONAL_PREFIX = 'trading/personal/'
 REVIEW_PREFIX = 'trading/review/'
-HISTORICAL_PREFIX = MARKET_PREFIX + 'archived/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
 ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V14'
@@ -469,7 +468,8 @@ def _save(objects, *, kind, object_id, scope, payload, evidence, run, expected_v
                               if c['id'] == predecessor['condition_id']), None)
                 if not prior or prior.get('review_of') != condition.get('review_of'):
                     raise Conflict('the previous condition must review the same economic decision')
-    if kind == 'PLAN' and previous and _plan_period(previous['payload']) != _plan_period(payload):
+    if previous and ((kind == 'PLAN' and _plan_period(previous['payload']) != _plan_period(payload))
+                     or (kind == 'DECISION' and previous['payload'].get('market_method') != payload.get('market_method'))):
         if payload['result'].get('retired_conditions'):
             raise ValueError('retire conditions within their original mandate; the new mandate starts independently')
         _condition_transitions(objects, None, payload['result'], {}, at=run['known_at'])
@@ -2947,35 +2947,6 @@ def _review_id(record, condition_id):
     return REVIEW_PREFIX + identity(record['kind'], record['object_id'], record['version'], condition_id)
 
 
-def save_review_target(database, *, subject, source_key, provenance, conditions, valid_until, known_at):
-    """Project verified original conditions without adopting another current market view."""
-    data_time = millis(provenance['data_cutoff'])
-    formed = millis(provenance['formed_at'])
-    registered = millis(provenance['registered_at'])
-    if not data_time <= formed <= registered <= millis(known_at):
-        raise ValueError('original registration has inconsistent market and knowledge clocks')
-    if valid_until is not None and millis(valid_until) <= formed:
-        raise ValueError('original condition window ends before formation')
-    objects = Entities(database)
-    object_id = HISTORICAL_PREFIX + identity(source_key)
-    previous = objects.get('DECISION', object_id)
-    payload = {'subject': _text(subject, 'original market subject'), 'original': provenance,
-               'result': {'conditions': conditions, 'valid_until': valid_until}}
-    if previous and previous['payload'] == payload:
-        return binding(previous)
-    if previous:
-        past = previous['payload']
-        if (past['original'] != provenance or past['result']['valid_until'] != valid_until
-                or [_condition_basis(c) for c in past['result']['conditions']] != [_condition_basis(c) for c in conditions]):
-            raise Conflict('original condition or registration differs from the saved evidence')
-    objects.put({'kind': 'DECISION', 'object_id': object_id, 'scope': 'PUBLIC',
-                 'active': False, 'payload': payload, 'observed_at': provenance['data_cutoff'],
-                 'known_at': known_at, 'source_ref': source_key, 'method_version': provenance['source_release'],
-                 'change_reason': 'Carry verified original market conditions'},
-                expected_version=previous['version'] if previous else 0)
-    return binding(objects.get('DECISION', object_id))
-
-
 def _condition_basis(condition):
     return {key: value for key, value in condition.items() if key not in {'original_review', 'predecessor'}}
 
@@ -2991,7 +2962,7 @@ def _condition_version(objects, owner, version, versions, *, target=None):
             # Historical plans include entire books, accounts and previous carry lists. Do not
             # retain those per version or recompute their policy period for every public trigger.
             payload = record['payload']
-            scope = {k: payload[k] for k in ('condition_sources', 'original') if k in payload}
+            scope = {'condition_sources': payload.get('condition_sources', {})}
             scope['result'] = {'conditions': payload['result']['conditions']}
             if payload.get('policy', {}).get('kind') == 'MONTHLY':
                 scope['reminders'] = {c['id']: _monthly_reminder(payload, c) for c in scope['result']['conditions']}
@@ -3077,20 +3048,39 @@ def _linked_condition(objects, ref, *, owner, max_version, versions, strictly_ea
     return record, condition
 
 
+def _owned_checks(rows):
+    """One entry per original test, including a displaced child's independent predecessor."""
+    checks = {}
+    for row in rows:
+        for check in (row, row.get('prior_check')):
+            if check:
+                key = check['origin']['version'], check['id']
+                if key not in checks or checks[key]['target']['version'] < check['target']['version']:
+                    checks[key] = check
+    return checks.values()
+
+
+def _owned_check(checks, target, cid):
+    if type(target.get('version')) is int:
+        for check in checks:
+            if cid == check['id'] and target in (check['target'], check['origin']):
+                return check
+    raise Conflict('no open condition on the current decision points to this version')
+
+
 def _condition_transitions(objects, previous, result, prior, *, at, monthly_risks=None, proposal=None):
     """Keep still-open, displaced tests visible at their original version and clock."""
-    version = previous['version'] if previous else 0
     carried, versions, handled, retired = {}, {}, set(), set()
     predecessor_reviews = {}
-    existing = decision_state(objects.db, previous, at=at)['conditions'] if previous else []
-    active = {c['id']: c for c in existing if not c.get('from_prior_version')}
+    rows = decision_state(objects.db, previous, at=at)['conditions'] if previous else []
+    active = {c['id']: c for c in rows if not c.get('from_prior_version')}
+    existing = _owned_checks(rows)
 
-    def prior_result(ref):
-        record, criterion = _linked_condition(objects, ref, owner=previous, max_version=version, versions=versions)
-        if not live_window(criterion, at):
+    def prior_result(ref, *, require_open=False):
+        check = _owned_check(existing, ref['target'], ref['condition_id'])
+        if not live_window(check, None) or (require_open and not check['pending']):
             raise Conflict('a closed condition cannot impose a successor obligation')
-        origin, review = _condition_history(objects, record, criterion, at=at, versions=versions)
-        return (origin['version'], criterion['id']), binding(review) if review else None
+        return (check['origin']['version'], check['id']), check['review_ref']
 
     for ref in result.get('retired_conditions', []):
         key, _ = prior_result(ref)
@@ -3118,11 +3108,14 @@ def _condition_transitions(objects, previous, result, prior, *, at, monthly_risk
         if not live_window(condition, at):
             raise Conflict('replace expired conditions with current decision-relevant questions')
         parent_key = None
-        if (same_test and 'predecessor' in original and original['predecessor'] != condition['predecessor']
-                and prior_result(original['predecessor'])[0] != prior_result(condition['predecessor'])[0]):
-            raise ValueError('the predecessor of an existing test cannot silently change')
+        if same_test and 'predecessor' in original:
+            if (original['predecessor'] != condition.get('predecessor')
+                    and prior_result(original['predecessor'])[0] != prior_result(condition['predecessor'])[0]):
+                raise ValueError('the predecessor of an existing test cannot silently change')
+            if not (active[cid].get('prior_check') or {}).get('pending'):
+                condition.pop('predecessor', None)
         if 'predecessor' in condition:
-            parent_key, predecessor_reviews[cid] = prior_result(condition['predecessor'])
+            parent_key, predecessor_reviews[cid] = prior_result(condition['predecessor'], require_open=True)
             handled.add(parent_key)
         if same_test:
             origin, review = _condition_history(objects, previous, original, at=at, versions=versions)
@@ -3372,6 +3365,8 @@ def _also_due(objects, current, selected, condition, others, run, evidence):
         live.remove((target['version'], cid))
         record, test = _linked_condition(objects, {'target': target, 'condition_id': cid},
                                          owner=current, max_version=current['version'], versions=versions)
+        if not live_window(test, None):
+            raise Conflict('the shared observation is closed to further review')
         check = _condition_check(objects, record, test, at=run['known_at'], versions=versions)
         key = _reminder_key(objects, current, check, versions)
         if not key or (primary is not None and (key != primary or
@@ -3403,6 +3398,42 @@ def record_review(database, *, target, condition_id, outcome, explanation, evide
     return _review_bound(database, selected, None, target=target, condition_id=condition_id, outcome=outcome,
                          explanation=explanation, evidence=evidence, run=run, impact=impact, next_review_at=next_review_at,
                          benchmark_comparison=benchmark_comparison, judgement_change=judgement_change, also_due=also_due)
+
+
+def _live_review(objects, selected, current, condition, *, at, run_ref=None):
+    """Resolve an operational check from its current owner, independently of quote and return clocks."""
+    from . import trading, trading_policy
+    if not live_window(condition, at) or not live_window(condition, None):
+        raise Conflict('the observation is closed to further review')
+    if current is None:
+        current = objects.get(selected['kind'], selected['object_id'])
+    if (not current or not current['active'] or current['scope'] != selected['scope']
+            or current['known_ms'] > millis(at) or selected['known_ms'] > millis(at)):
+        raise Conflict('read the current assessment before reviewing its conditions')
+    head = current['payload']
+    latest = binding(current) == binding(selected)
+    if current['kind'] == 'PLAN':
+        policies = trading.policies(objects.db, None)
+        if (not trading_policy.matches_current(current, policies)
+                or assessment_gap(head) not in (None, 'reassess_policy_reason')
+                or not latest and _plan_period(head) != _plan_period(selected['payload'])):
+            raise Conflict('the original plan no longer supplies reviews under the current mandate')
+        policy = policies[0][head['subject']]
+        if policy['kind'] == 'MONTHLY':
+            day = contribution_schedule(policy, at, current, run_ref=run_ref)['planned_date']
+            if head['result'].get('planned_date') != day:
+                raise Conflict('this contribution period no longer supplies reviews')
+    elif any(p.get('market_method') != MARKET_METHOD for p in (head, selected['payload'])):
+        raise Conflict('the original market method no longer supplies reviews')
+    if latest:
+        return current, _condition_detail(objects, current, condition, at=at, versions={})
+    # An old id or time window alone never creates a task. Follow the same
+    # original, displaced and predecessor bindings used by the work queue.
+    checks = _owned_checks(decision_state(objects.db, current, at=at)['conditions'])
+    check = _owned_check(checks, binding(selected), condition['id'])
+    if not check['pending']:
+        raise Conflict('no open condition on the current decision points to this version')
+    return current, check
 
 
 def _review_bound(database, selected, current, /, *, target, condition_id, outcome, explanation, evidence, run,
@@ -3449,27 +3480,17 @@ def _review_bound(database, selected, current, /, *, target, condition_id, outco
         raise ValueError('missing evidence cannot revise the original judgement by itself')
     if judgement_change is not None and impact != 'REVISE':
         raise ValueError('record a change of economic judgement with REVISE')
-    change = None
-    if impact == 'REVISE' and 'original' not in selected['payload']:
-        change = _review_change(database, selected, judgement_change, run['known_at'])
     known = _time(run.get('known_at'), 'review knowledge cutoff')
-    if not live_window(condition, run['known_at']) or not live_window(condition, None):
-        raise Conflict('the observation is closed to further review')
+    current, check = _live_review(objects, selected, current, condition, at=run['known_at'], run_ref=run.get('ref'))
+    if not check['pending']:
+        raise Conflict('this condition has already been settled')
+    change = None
+    if impact == 'REVISE':
+        change = _review_change(database, selected, judgement_change, run['known_at'])
     if next_review_at is not None and millis(next_review_at) >= millis(condition['close_at']):
         raise ValueError('next_review_at must be before the original close_at')
-    original, last = _condition_history(objects, selected, condition, at=run['known_at'], versions={})
-    if current is None or current['known_ms'] > known:
-        current = objects.get(selected['kind'], selected['object_id'], as_of=run['known_at'])
-    if current and current['version'] > selected['version']:
-        for item in current['payload']['result']['conditions']:
-            if _condition_basis(item) == _condition_basis(condition):
-                active_origin, active_review = _condition_history(objects, current, item, at=run['known_at'], versions={})
-                if binding(active_origin) == binding(original) and active_review:
-                    last = active_review
-                break
-    archived = original['payload'].get('original')
-    formed = (max(millis(archived['formed_at']), millis(archived['registered_at'])) if archived
-              else max(original['known_ms'], original['recorded_ms']))
+    original = selected if check['origin'] == binding(selected) else _bound_record(objects, check['origin'])
+    formed = max(original['known_ms'], original['recorded_ms'])
     if selected['known_ms'] > known or known <= formed:
         raise ValueError('a review must occur after the original judgement was formed')
     references = _evidence(evidence, required=outcome != 'UNKNOWN')
@@ -3481,8 +3502,11 @@ def _review_bound(database, selected, current, /, *, target, condition_id, outco
             raise ValueError('only open review outcomes can have a later recheck')
     object_id = _review_id(original, condition_id)
     previous = objects.get('REVIEW', object_id)
-    prior_revision = (last['payload'].get('revision_reviewed_ms', last['known_ms'])
-                      if last and last['payload']['revision_required'] else None)
+    if previous and previous['known_ms'] > known:
+        raise Conflict('a later review already exists for this observation')
+    last = check['review']
+    prior_revision = (last.get('revision_reviewed_ms', check['review_known_ms'])
+                      if last and last['revision_required'] else None)
     revision_reviewed = known if impact == 'REVISE' else prior_revision
     meaning = {'subject': binding(original), 'condition_id': condition_id, 'outcome': outcome, 'impact': impact,
                'revision_required': revision_reviewed is not None, 'revision_reviewed_ms': revision_reviewed,
@@ -3499,10 +3523,10 @@ def _review_bound(database, selected, current, /, *, target, condition_id, outco
     if impact == 'REVISE':
         if change:
             meaning['judgement_change'] = change
-    elif last and last['payload'].get('impact') == 'REVISE':
-        meaning['revision_review_version'] = last['version']
-    elif last and 'revision_review_version' in last['payload']:
-        meaning['revision_review_version'] = last['payload']['revision_review_version']
+    elif last and last.get('impact') == 'REVISE':
+        meaning['revision_review_version'] = check['review_ref']['version']
+    elif last and 'revision_review_version' in last:
+        meaning['revision_review_version'] = last['revision_review_version']
     related = (_also_due(objects, current, selected, condition, also_due, run, references)
                if also_due is not None else [])
 
@@ -3575,21 +3599,24 @@ def _revised_since(check, reviewed_version, record):
                 last.get('revision_reviewed_ms', check['review_known_ms']) >= record['known_ms'])
 
 
-def condition_detail(database, *, target, condition_id, scope, at):
+def condition_detail(database, *, target, condition_id, scope, at, run_ref=None):
     objects = Entities(database)
     record = _bound_record(objects, target)
     if record['scope'] != scope or record['known_ms'] > millis(at):
         raise ValueError('condition is outside the current phase and knowledge time')
     condition = next((c for c in record['payload']['result']['conditions'] if c['id'] == condition_id), None)
-    if condition is None or not live_window(condition, at):
-        raise ValueError('condition is not live on the referenced decision')
-    return {'condition': _condition_detail(objects, record, condition, at=at, versions={})}
+    if condition is None:
+        raise ValueError('condition is not on the referenced decision')
+    _, check = _live_review(objects, record, None, condition, at=at, run_ref=run_ref)
+    return {'condition': check}
 
 
 def decision_state(database, record, *, at, policy=None):
     """Return applicability and scoped due conditions under the requested clock."""
     if record is None:
         return {'status': 'NOT_FORMED', 'conditions': []}
+    if record.get('active') is False:
+        return {'status': 'INACTIVE', 'conditions': []}
     as_of = _time(at, 'applicability time')
     objects = Entities(database)
     payload = record['payload']
@@ -3627,8 +3654,6 @@ def decision_state(database, record, *, at, policy=None):
         requires_revision |= changed
         if changed or check['pending']:
             checks.append({**check, 'from_prior_version': True})
-    if 'original' in payload:
-        return {'status': 'HISTORICAL', 'conditions': checks}
     expired = millis(result['valid_until']) <= as_of
     applied_policy = payload.get('policy', {})
     policy_changed = policy is not None and applied_policy.get('basis') != policy.get('basis')
@@ -3661,12 +3686,3 @@ def decision_state(database, record, *, at, policy=None):
         market = objects.get('DECISION', source['object_id'], as_of=at)
         state['market_changed'] = bool(market and binding(market) != source)
     return state
-
-
-def review_targets(database, references, *, at):
-    objects = Entities(database)
-    records = [_bound_record(objects, target) for target in references]
-    return [{'subject': record['payload']['subject'], 'original': record['payload']['original'],
-             **condition}
-            for record in records
-            for condition in decision_state(database, record, at=at)['conditions']]

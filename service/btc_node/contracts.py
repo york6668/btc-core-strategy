@@ -127,7 +127,9 @@ PARAMETERS = {
 OBJECT = {'type': 'object'}
 OBJECTS = {'type': 'array', 'items': OBJECT}
 STRINGS = {'type': 'array', 'items': TEXT}
-CONDITION_LOOKUP = obj({'target': OBJECT, 'condition_id': TEXT}, ['target', 'condition_id'])
+CONDITION_LOOKUP = obj({'target': {**OBJECT, 'description': 'Use the exact target of a current check, '
+                          'including explicitly retained predecessors. A past version alone does not authorize a check.'},
+                        'condition_id': TEXT}, ['target', 'condition_id'])
 THESIS_TEST = obj({'outcome': {'type': 'string', 'enum': ['SUPPORTED', 'REFUTED', 'UNRESOLVED']}, 'reason': TEXT},
                   ['outcome', 'reason'])
 DECISION_RESULT = {
@@ -338,7 +340,8 @@ TRADING_FIELDS = {
                     'prior_review, origin and target matches have separate provenance. Use native sources only. '
                     'A filtering error is not a source failure.'}, 'forecast': OBJECT, 'comparison_version': BUSINESS_VERSION, 'forecast_history': obj({'after': TEXT, 'limit': VERSION}),
                 'source_history': obj({'version': {**BUSINESS_VERSION, 'description':
-                    'An exact revision returns its public source_index including issuer_sources. Filter by host or match for cited sources and registered_only receipts.'},
+                    'Use work.source_index.market.version only while current. No earlier versions. '
+                    'Filter by host or match for usable cited sources and registered_only receipts.'},
                     'host': {**TEXT, 'description':
                     'Exact source hostname from that source_index. Combine with match to narrow results.'},
                     'match': {**TEXT, 'minLength': 2, 'maxLength': 120, 'description':
@@ -355,7 +358,9 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({**BRIEF, 'condition': CONDITION_LOOKUP, 'followup': OBJECT,
-                  'source_history': obj({'subject': TEXT, 'host': TEXT, 'match': {**TEXT, 'minLength': 2,
+                  'source_history': obj({'subject': {**TEXT, 'description': 'Current plan only. Supply host or match. '
+                                               'There is no historical pagination.'},
+                                          'host': TEXT, 'match': {**TEXT, 'minLength': 2,
                       'maxLength': 120, 'description': 'After account binding, select by exact host or by a literal '
                           'title/URL fragment. Use trading.source to check the scope and date of the cited original.'}},
                       ['subject']),

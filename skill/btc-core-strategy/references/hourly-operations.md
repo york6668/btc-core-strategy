@@ -12,11 +12,11 @@
 
 一般小时检查已存研究的适用期和反证。新披露、修订、事件、到期条件或机制变化影响哪项才加深该项。公司按实际披露期复用经营依据，代币用有依据的需求、供给、使用及价值归属测情景，无须财报。基金申赎表缺行保留已证区间。链上统计先核本轮已收序列、同口径历史及正式数据接口，不能通过区块浏览器页面或其图表 HTML 补行。缺盘口只限报价，缺定价依据只限该估值。历史未决保留原题、依据、作者和期限，按实际依赖限制判断，新增风险、保护复评和到期日报各自继续。
 
-每项原条件先用 `trading.public {condition:{target,condition_id}}`。直接读 `.result.sources[]`。`next=READ_REGISTERED` 时先用 `trading.source {digest}` 复用与所问事实相关的原件。`via` 分清上次复评实引、原始版本候选和本次版本候选。按发行人、完整文件号、产品、经济日、修订和适用范围核对应部分，提取过的同版内容直接复用。`originals.other_matches` 是未列出的候选数量，不能对整个 `originals` 逐项当作数组遍历。解析、字段或筛选失败先改正读取方法。必要的原件不在列表时，按原版和相关期间查 `source_history`。`CHECK_NATIVE_COVERAGE` 也要先核适用的正式接口和导出。
+只查当前公开任务明列的原条件，先用 `trading.public {condition:{target,condition_id}}`。直接读 `.result.sources[]`。`next=READ_REGISTERED` 时先用 `trading.source {digest}` 复用与所问事实相关的原件。`via` 分清上次复评实引、原始版本候选和本次版本候选。按发行人、完整文件号、产品、经济日、修订和适用范围核对应部分，提取过的同版内容直接复用。`originals.other_matches` 是未列出的候选数量，不能对整个 `originals` 逐项当作数组遍历。解析、字段或筛选失败先改正读取方法。必要原件不在列表时，先核同轮可读原件和当前判断的 `source_index`，缺失部分按原期间取证。`CHECK_NATIVE_COVERAGE` 也要先核适用的正式接口和导出。
 
 发行人投资账导出的 `requested_date` 只是请求参数。按表内 `holdings_as_of` 认定实际日期，`MISMATCH` 或 `UNVERIFIED` 时保留未覆盖的日期。会计账份额和投资账持币各按本身日期核。不能拿会计账推定投资账、另一只基金或申赎批次也齐全。只对可能改判的缺项核正式接口及已取得的原文件，仍缺则保留缺失日期和影响范围。
 
-`h.concise(v)` 已随上一版有效判断提供 `source_index` 中的基金、宏观原件摘要和缺项。需要完整 `source_index` 时在同一次公开读取选定的键下按路径取。`hosts` 列出市场直接引用的原件域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 定位每家最近归档路径，`issuer_sources[十位CIK]` 区分归档、提交目录和指标原件。`cited` 标明是否在市场直接引用。`run_originals.sources` 是同轮独立登记的补充原件。历史窗口先按原市场日期号用 `trading.public {source_history:{version}}` 读当时的 `source_index`，不会混入本轮目录。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。另核 `registered_only` 中在该市场冻结前已登记而未直接引用的原件。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
+`h.concise(v)` 已随上一版有效判断提供 `source_index` 中的基金、宏观原件摘要和缺项。需要完整 `source_index` 时在同一次公开读取选定的键下按路径取。`hosts` 列出市场直接引用的原件域名和份数。`api_examples` 给出曾经读过的接口路径、参数名、时点和原件摘要，`issuer_filings` 定位每家最近归档路径，`issuer_sources[十位CIK]` 区分归档、提交目录和指标原件。`cited` 标明是否在市场直接引用。`run_originals.sources` 是同轮独立登记的补充原件。`trading.public {source_history:{version}}` 只接收当前有效的 `work.source_index.market.version`。未提供该索引时不回查旧市场编号。已知来源的，直接在 `source_history` 内加 `host` 按完整域名、加 `match` 按标题或网址片段列出 `sources`，两项可组合。另核 `registered_only` 中在该市场冻结前已登记而未直接引用的原件。沿 `trading.source {digest}` 核对原文。`trading.public {condition:…}` 的 `originals.prior_review` 来自上次复评，`title_or_url_matches` 只是检索候选。不能把命中数量、同名公司或同一链接当作证据一致。只有缺少相应日期、字段或修订时才继续取证。
 
 原生 `h.spec("public")` 同时列本机取证和服务读取字段，每次取一种来源。宏观数据只按实际缺口取。先查同一 `source_index.macro_sources`、已登记原件、`run_originals.sources` 与原条件，已有适用原件用 `trading.source {digest,macro:原查询}`。本机原生 `trading.public {macro:{source:"FRED",series:["DFII10","BAMLH0A0HYM2","BAMLC0A4CBBB"],start:"YYYY-MM-DD",end:"YYYY-MM-DD"}}` 可读 FRED 的 CSV 和分表 ZIP。只传本题需要的序列。十年实际利率、高收益和 BBB 信用利差按各自代码与经济日核对，`BAMLC0A0CM` 是总体公司债，不能替代 BBB。按 `last_reported`、`missing_columns` 和 `not_reported_at_end` 分开使用，到期日无值不能填零或用另一列的日期覆盖。取证时点只说明何时知道，不能替代观测发生日。
 
@@ -32,7 +32,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 美国公司披露确实缺项时，本机原入口用 `trading.public {issuer_filing:{cik,form}}` 读 SEC 提交目录，按报告期、修订和受理时刻选 `accessionNumber`。再按需用 `issuer_filing:{cik,form,accession,concept,unit,start,end}` 核标准化 US GAAP 数据，`accession` 用该文件号。时点余额只给 `end`，期间数分别对准起止日。同一文件可含比较期、年初至今及单季，不把其中一行当作全部。`remaining` 非零时按 `evidence` 查原件。`NOT_IN_THIS_RESPONSE` 只表示本次范围未覆盖，`LIMITED` 沿原对象保留限制。仅在仍缺会改判的字段且没有拒绝时，才复查获准的原披露。这个接口按公司及问题选用，其他产品沿各自估值方法执行。
 
-同一份 `issuer_filing` 的指标响应可覆盖多个期间。读取器先核同轮已登记原件，前轮按确切文件号复用。已知早期原件所在市场时在 `issuer_filing` 内加 `source_version` 和 `accession` 限定原版。`reused` 沿用原取得时间。`NOT_REGISTERED_AT_VERSION` 或原版缺行只表示当时缺覆盖，不能填零或把后来的材料算入当时。核有依据的新披露、事件、修订或冲突时分开提交当前请求，必要时按事实指定 `refresh` 为 `DUE`、`EVENT`、`REVISION` 或 `CONFLICT`。旧目录不能证明以后没有新披露。不得借刷新规避明确拒绝。
+同一份 `issuer_filing` 的指标响应可覆盖多个期间。读取器先核同轮已登记原件，前轮按确切文件号复用。需要限定当前可查市场时，在 `issuer_filing` 内用 `source_version` 传 `work.source_index.market.version`，同时给 `accession`。`reused` 沿用原取得时间。`NOT_REGISTERED_AT_VERSION` 或原版缺行只表示当时缺覆盖，不能填零或把后来的材料算入当时。核有依据的新披露、事件、修订或冲突时分开提交当前请求，必要时按事实指定 `refresh` 为 `DUE`、`EVENT`、`REVISION` 或 `CONFLICT`。旧目录不能证明以后没有新披露。不得借刷新规避明确拒绝。
 
 美国比特币现货基金申赎从主视图同次核 `fund_flow_basis`、`prior_fund_flow`、`prior_fund_flow_window`（若有）、`source_index.fund_flow_sources` 及到期条件。前次评估和引用标明来历，不能证明下一日申赎。`USE` 只复用对应经济日的已报字段，`dates` 是原表的实际日期。沿 `source` 和 `same_day_editions` 的摘要用 `trading.source` 查原行，核对时间、基金和单位。不根据归档行数主张连续天数，不用美股对照日认定基金休市。`READ_NATIVE`、较新应报日、同源更正或冲突先查原登记及发行方数据接口。核定同一已报日充分且无新事件即停。原件或正式接口缺失时保留缺口，不用 web.run 打开、查找、抄录网页或自行拼表。发行人投资账独立核对，缺一个表不重查已齐的另一个表。
 
@@ -60,7 +60,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 先核 `review.updated_sources` 所指的后到原件。每条的 `unchecked_indices` 只定位同一次读取中 `unchecked_market_conditions` 从零起的下标，写入仍逐项用原 target 和 condition_id。沿 `trading.source` 分别取 earlier 和 later 的 digest 对照正文。同一份基金表的 `fund_flow_changes.changed_rows` 按美国经济日列出两版变化单元格，null 表示无可核数值，0 表示已报零。新日期、原表独有日期、新列和移除列分别处理。`RECONCILED` 只说明该日新表的基金列一致、数字完整且与合计相符。核准后复用这一行，仍按各原题分别检验窗口、价位、持续性及反证。日期、列、合计或版本有冲突时查原表，不能拼两版补空或据此改写当时已知事实。相同网址只是定位线索。核产品、经济日、更新范围、观察期和知识时点，分开处理新增数据与旧数据更正。原表已报齐后，对照每条原价位、原先已核的部分和仍缺的后续条件，把能判定的项目随本轮办理，不用一条结论覆盖不同条件，不用后来的数值替代指定窗口。原件读不到时查 `unreadable_source_digests`，没有匹配仍按原条件核实。
 
-原价位复评缺少指定窗口时，先用原条件的 review_at 定位当时窗口，不能用延期复核时间替代。用 object.history 查该窗口闭合后形成的市场版本，再用 `trading.public {source_history:{version,host:"api.kraken.com"}}` 按实际来源域名找同场原件。version 用所查市场的日期号。逐份以 trading.source 读取 digest，核对原交易对、间隔、起止、知悉时点和是否已闭合。Kraken OHLC 末行仍在形成，用不到的行剔除。原件缺失才按原场成交分页、游标与成交编号补查。同一条件还有日线、链费、资金费或基金分项时，分别核经济日。最近一次复评只引了部分材料时，按原市场和后续市场分别查各自的 source_history。现货日线沿 spot_utc_day，资金费按合约实际结算时间，BSC 原币费用和笔数按完整 UTC 日。基金分项的未披露值不能作零，待分项齐后复算，发行方投资账按其自身日期另核。查到目录本身不能认定条件成立或解除。
+原价位复评缺少指定窗口时，先用原条件的 review_at 定位当时窗口，不能用延期复核时间替代。先用当前任务给出的 `target` 和 `condition_id` 核原观察及同轮资料。有当前索引时，可用 `trading.public {source_history:{version,host:"api.kraken.com"}}` 查同场来源，version 取 `work.source_index.market.version`。逐份以 trading.source 读取 digest，核对原交易对、间隔、起止、知悉时点和是否已闭合。Kraken OHLC 末行仍在形成，用不到的行剔除。原件缺失才按原场成交分页、游标与成交编号补查。同一条件还有日线、链费、资金费或基金分项时，分别核经济日。复评实引和同名候选分开，缺失部分核原场接口，不能借新观察改写当时依据。现货日线沿 spot_utc_day，资金费按合约实际结算时间，BSC 原币费用和笔数按完整 UTC 日。基金分项的未披露值不能作零，待分项齐后复算，发行方投资账按其自身日期另核。查到目录本身不能认定条件成立或解除。
 
 两轮重叠时，各自保留独立研判、原核仓窗口与账户版本。下一轮已采纳新市场后，旧轮不调 `trading.market` 切换版本，不按旧账户出新建议。原报告沿 `trading.record_delivery` 核收。本轮原决定的到期表现可按原窗口直接用 `trading.review` 登记 MEASURED；本轮已到期且仍待核的原条件，在成员尚未被替换且无需改判时，按事实登记最终结果。需要改判、延期、通知或已由新决定承接的事项留给新一轮，旧轮用 `trading.assess_feedback` 的 EVIDENCE_LIMITED 写明已核结果和待复评项。不得延用旧保护方向。
 
@@ -158,7 +158,7 @@ findings.risks 说明可观察的失效条件及后果，必须给出。仅在�
 
 先核本轮有效政策、账户和原安排中的风险及恢复条件。上次判断还缺哪项事实，当前有什么新进展、已到的核实时点或实际行动需要它，先确定再查。同一缺口无新证据时沿用原限制。
 
-取得本轮 `trading.personal` 的市场和账户引用后，按受影响成员查 `trading.personal {source_history:{subject,host}}`。host 用确切原件域名，也可用 `match` 按标题或网址的连续文字找，给两项就同时匹配。每页查同一成员至多 20 版，仍需更早的资料时将 `next_before` 原样给同一成员的 `before`。先看 `sources` 中每份的 `observed_at`、`known_at` 与 `cited_by`，按 digest 用 `trading.source` 核原文。相同原件各组共用一次。近期摘录和较早全文分别核范围，不能由新时间推定内容完整。空页、未读到的摘要或较早计划仍有缺口，先核原记录，不能据此认定接口失败。
+取得本轮 `trading.personal` 的市场和账户引用后，按受影响成员查 `trading.personal {source_history:{subject,host}}`。host 用确切原件域名，也可用 `match` 按标题或网址的连续文字找，给两项就同时匹配。只查该成员当前有效决定仍可读的原件，不分页，不枚举旧版本。先看 `sources` 中每份的 `observed_at`、`known_at` 与 `cited_by`，按 digest 用 `trading.source` 核原文。相同原件各组共用一次。近期摘录和较早全文分别核范围，不能由新时间推定内容完整。列表为空时核本轮适用来源，缺证保留未决。
 
 核对平台迁移时，用 `subject:"basket-topup",host:"gmc.bt",match:"financial-institutions"` 核登记范围，独立审查按原发布方另查。登记、委托公告、逐产品资产返还和实际整改各自回答不同问题。名录无法回答产品权利时，不反复打开同一名录。缺的事实确实影响当下选择、已到核验点或有新公告时，先查对应的正式变更记录、接口或原文件。接口和原件仍不足时明确缺项及其影响，其他判断继续。结果沿原入口登记实际可知时间。采用的原件放入对应 `decisions[].evidence`，公开原件用 `{type:"BLOB",digest}`。仅发现或浏览过的材料不可写作已采纳。个人安排、钱包和持有细节不交给公开取证。
 
@@ -272,7 +272,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 原空单可能仍在且评估方向为减弱保护时，另填 result.cover_timing。NOW 表示现价先减；AT_ZONE 表示等有依据的首次回补区间，value_zone 给 lower、upper、quote_unit 和 basis {source,quote}，从已冻结的本合约判断摘取支持上下沿的价带原句；ON_SIGNAL 表示当前只给观察参考，在 reassess_when 写清应等的观察。现货失效位可以触发重评。review 标出 holdings_hedge_reassessment_required、execution_premise_to_retire 或 unit_contract_assessment_required 时，丢弃对应旧理由及条件链，用本期市场证据重新定价；其它仍适用成员按原决定继续。reprice_hedge 表示所引报价或周期依据已变，按新原件重新采用判断，动作可以相同。需要追溯一个有效经济条件时，predecessor 引本期上次有效成员与该条件；重提成员时勿复制旧版条件已有的更早来源作为本次来源。
 
-常规空单栏写明已采纳的方向、决定性理由和影响本轮行动的条件。采用独立对冲建议已裁决的敞口、单位合约得失及改判条件。需要追溯某轮理由或执行安排时，从 trading.feedback 的 previous_display.decision 取得当次展示确切成员，沿 object.get 的个人历史读取接口传该版本及冻结市场绑定，读取内部比较、参考价和条件；追问某份公开风险稿中沿用的方向时，从该次确认报告的 `document.base_report_id` 找到作出判断的当期底稿。首次风险稿从 `document.seed_sources.portfolio` 回查精确的组合和成员版本。询问现在如何处理时，按当前适用证据复评。
+常规空单栏写明已采纳的方向、决定性理由和影响本轮行动的条件。采用独立对冲建议已裁决的敞口、单位合约得失及改判条件。需要核对上次展示时，从 `trading.feedback` 的 `previous_display` 和实收底稿核当时原句、决定引用和时点。只有仍有效的任务才沿其确切目标查证。不得按编号或回看旧任务聊天恢复已退出的条件。询问现在如何处理时，按当前适用证据复评。
 
 复价后仍按已核实际持仓和已核委托重判。明确已核的仓位不再写假设有仓或假设没仓。不用用户是否成交做改判前提。实仓范围不明时将执行条件分给 conditional_actions 的 ABSENT 和 PRESENT，实际状态保持未核，不能据此认定原建议已执行。
 
@@ -399,7 +399,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 公开风险先行投递时，在同一获准工具编排内解析回执、把原请求字节直接交给已核目的地，回读正文在该编排内核对并登记。公开研判上下文只接收投递身份、状态和核对结果，不打印 request_body、个人段落或完整回读。按[正式服务的原生投递回执接口](../../../service/README.md#原生投递回执)登记工具受理、绑定实际原请求并核对其完成正文。投递回执和源稿保留原身份。效果无法确认时沿原尝试保留 UNKNOWN。明确拒绝时只停止对应发送，沿原证据保留义务。失败及未知范围、回读和更正按[当前交付方法](market-reporting.md#当前交付)处理。
 
-接收会话已满只限制该地址的后续投递。原生返回 `detail.code=conversation_too_large` 时先核原锚点后是否有本次请求。明确未派发且没有相反的受理或请求绑定证据时登记 BLOCKED 和原错误码。发出与否不确定时记 UNKNOWN。已有 `dispatch_blocked` 的后续轮继续核独立判断、反馈与保护，记录应报内容及限制，不向满额目标生成新的发送尝试。只在用户另行指定接收会话后沿核实的新配置恢复，先按当前判断重评未结反馈。不得补发过期正文或跨目的地复用已送达凭证。
+接收会话已满只限制该地址的后续投递。原生返回 `detail.code=conversation_too_large` 时先核原锚点后是否有本次请求。明确未派发且没有相反的受理或请求绑定证据时登记 BLOCKED 和原错误码。发出与否不确定时记 UNKNOWN。已有 `dispatch_blocked` 的后续轮继续核独立判断、反馈与保护，记录应报内容及限制，不向满额目标生成新的发送尝试。核完原尝试和全部独立事项后，可用 `h.closeIfBlocked` 明确提交应报判断并核读本轮结束回执。此操作不核销应发义务。只在用户另行指定接收会话后沿核实的新配置恢复，先按当前判断重评未结反馈。不得补发过期正文或跨目的地复用已送达凭证。
 
 同轮核收用 `const r=await h.attempt(report_id,attempt_id)`。传本次 begin_delivery 的两个原值。先核 r.status，DELIVERED 仅核时间和回执。发送中或待核时，r.body 是原冻结正文，r.attempt.anchor_ref 是原游标，r.attempt.request?.request_ref 是已核请求。只查同一目标的原请求和实际回复，原生请求体取实际 userMessage。不得由冻结正文推造请求、替代实收或重发。跨轮采用后从 f.reconcile 双键定位原尝试。
 

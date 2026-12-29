@@ -557,6 +557,13 @@
       }
       return {periods,sources};
     }
+    function blockedAttempt(row, block) {
+      return block?.code === 'conversation_too_large' && block.ready_to_send === false &&
+        row?.status === 'BLOCKED' && row.report_id === block.report_id && row.attempt?.attempt_id === block.attempt_id &&
+        row.receipt?.attempt_id === block.attempt_id && row.receipt?.checked_at === block.checked_at &&
+        row.receipt?.absence_confirmed === true && row.receipt?.dispatch_evidence?.outcome === 'NOT_DISPATCHED' &&
+        !row.attempt?.request && !row.attempt?.request_ref && !row.receipt?.request_ref && !row.receipt?.assistant;
+    }
     function feedbackView(view, part) {
       // Retain all outstanding states, correction scopes and actual receipt
       // text. Do not print the same complete frozen base a second time.
@@ -569,6 +576,11 @@
         for (const k of ['pending','reconcile']) {
           if (!Array.isArray(view[k])) continue;
           summary[k] = view[k].map(entry => {
+            // The confirmed non-dispatch belongs to an earlier report. Keep
+            // its actual proof, not a second copy of obsolete trade comparisons.
+            if (blockedAttempt(entry,view.dispatch_blocked))
+              return {...pick(entry,['report_id','status','run_ref','obligation_ids','attempt_count','receipt','reason']),
+                attempt:pick(entry.attempt,['attempt_id','anchor_ref','started_at','destination'])};
             const row = omit(entry,['document']);
             if (row.attempt?.request) row.attempt = {...row.attempt,request:omit(row.attempt.request,['request_body'])};
             return row;
@@ -711,7 +723,7 @@
         'local_check','orders_through','pending_short','btc_exposure']),
         readonly_api:refresh.readonly_api && pick(refresh.readonly_api,['symbol','completed_at','last_positions_at',
           'commission_quote','positions','open','conditional','execution_check'])};
-      return {...pick(w,['displayed_topup','product_evidence']),...common,
+      return {review_scope:reviewScope(view),...pick(w,['displayed_topup','product_evidence']),...common,
         policy_status:view.policy_status,cycle_evidence:w.cycle_evidence,
         ...pick(w,['market','market_valid_until','market_keys','previous_available','evidence','expected_version','members','policies','review',
                    'spot_comparisons','equity_references','scenario_review','previous_choice','cloud_reviews']),
@@ -845,16 +857,29 @@
       }
       return {books,gaps,view,observations};
     }
+    // Economic checks and receipt-based samples run on separate clocks.
+    // Only the service can decide which earlier tests still belong here.
+    function reviewScope(p) {
+      const hedge = p.work.hedge || {}, review = hedge.review || {};
+      const pending = (review.conditions || []).flatMap(c=>[c,c.prior_check]).filter(c=>c?.pending);
+      return {condition_due:p.changes?.due,
+        members:p.review_targets?.length,monthly_rechecks:p.monthly_rechecks?.length,
+        hedge:{version:hedge.expected_version,...pick(review,['status','new_policy_assessment',
+            'policy_changed','holdings_hedge_reassessment_required','account_scope_changed','market_changed']),
+          pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at']))},
+        protection:pick(p.protection_due || {},['due','truncated','history_gap','unverified_receipts'])};
+    }
     // Combine only the two reads needed after a decision. All material
     // stays in this cell. Neither a count nor a previous report decides
     // whether the new risk calls for action or a message.
     async function checks() {
       const p = await get('personal');
       const f = await get('feedback');
-      const summary = {feedback:concise(f), ...pick(p,['review_targets','monthly_rechecks','protection_due']),
+      const summary = {review_scope:reviewScope(p),
+        ...pick(f,['dispatch_blocked','daily_due','due_obligation_ids']),
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
-        hedge:pick(p.work.hedge || {},['review','expected_version']),
-        portfolio_version:p.work.expected_version};
+        portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
+        hedge:pick(p.work.hedge || {},['review','expected_version']),feedback:concise(f)};
       return {p,f,summary};
     }
     async function attempt(report_id, attempt_id) {
@@ -1189,13 +1214,53 @@
     const finish = () => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
       argv:[...argv,'finish','--run-id',pin.run_id],keepOutput:false});
 
+    const empty = a=>Array.isArray(a) && !a.length;
+    function reviewed(p) {
+      const due = p?.protection_due;
+      return p?.changes?.key && !p.changes.expired && !p.changes.refresh_required &&
+        (!Number.isFinite(p.changes.expires_ms) || p.changes.expires_ms > Date.now()) &&
+        p.changes.due === 0 && due?.due === 0 && empty(due.items) && !due.truncated &&
+        !due.history_gap && !due.unverified_receipts;
+    }
+    function confirmedBlock(p,f) {
+      const states = Object.values(p?.review || {}), hedge = p?.work?.hedge;
+      if (hedge?.policy) states.push(hedge.review);
+      return reviewed(p) && states.length && states.every(x=>['CURRENT','UNRESOLVED'].includes(x?.status)) &&
+        f?.dispatch_blocked && !f.history_scope && !f.spot_display_review && empty(f.pending) &&
+        empty(f.archived_attempts) && f.reconcile?.length === 1 && blockedAttempt(f.reconcile[0],f.dispatch_blocked);
+    }
+    // Author-requested end of this calculation only. Never send, retry,
+    // settle a notice or convert a blocked report into silence.
+    async function closeIfBlocked(label, check, input) {
+      const {p,f} = check || {};
+      if (input?.outcome !== 'REPORT_REQUIRED' || !confirmedBlock(p,f))
+        throw Error('use current h.checks(), review open work and confirm the exact non-dispatch first');
+      const assessment = await assess(label,f,input);
+      const block = f.dispatch_blocked;
+      const same = b=>b?.code === block.code && b.ready_to_send === false && b.report_id === block.report_id &&
+        b.attempt_id === block.attempt_id && b.checked_at === block.checked_at;
+      if (assessment?.outcome !== 'REPORT_REQUIRED' || !same(assessment.dispatch_blocked))
+        return {assessment,finished:false};
+      let next;
+      try { next = await checks(); }
+      catch (e) {
+        return {assessment,finished:false,recheck:{state:e.state || 'UNKNOWN',reason:e.message}};
+      }
+      const saved = next.f.feedback_assessment;
+      if (!confirmedBlock(next.p,next.f) || next.p.changes.key !== p.changes.key ||
+          next.f.base_report_id !== f.base_report_id || !same(next.f.dispatch_blocked) ||
+          saved?.outcome !== 'REPORT_REQUIRED' || !same(saved.dispatch_blocked) ||
+          !assessment.decided_at || saved.decided_at !== assessment.decided_at ||
+          saved.reason !== assessment.reason || saved.recorded_by !== 'ASSESS_FEEDBACK')
+        return {assessment,finished:false,recheck:next.summary};
+      return finishAssessment(assessment);
+    }
     // The author explicitly asks to close a reviewed quiet cycle. The service
     // can override silence. Then retain the assessment and continue the same
     // run. Never close on a stale comparison, unresolved receipt or due sample.
     async function closeIfSilent(label, check, input) {
       const {p,f} = check || {};
-      if (input?.outcome !== 'SILENT' || !p?.changes?.key || p.changes.expired ||
-          (Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms <= Date.now()) ||
+      if (input?.outcome !== 'SILENT' || !reviewed(p) ||
           !f?.base_report_id || f.report_base?.report_id !== f.base_report_id)
         throw Error('use the current h.checks() result and the explicit SILENT assessment after review');
       const assessment = await assess(label,f,input);
@@ -1205,20 +1270,19 @@
       catch (e) {
         return {assessment,finished:false,recheck:{state:e.state || 'UNKNOWN',reason:e.message}};
       }
-      const now = next.f, due = next.p.protection_due;
-      const empty = a=>Array.isArray(a) && !a.length;
-      const confirmed = now.feedback_assessment;
-      if (next.p.changes?.key !== p.changes.key || next.p.changes.expired ||
-          (Number.isFinite(next.p.changes.expires_ms) && next.p.changes.expires_ms <= Date.now()) ||
+      const now = next.f, confirmed = now.feedback_assessment;
+      if (!reviewed(next.p) || next.p.changes.key !== p.changes.key ||
           now.base_report_id !== f.base_report_id || now.report_base?.report_id !== f.base_report_id ||
           confirmed?.outcome !== 'SILENT' || !assessment.decided_at || confirmed.decided_at !== assessment.decided_at ||
           confirmed.reason !== assessment.reason || confirmed.recorded_by !== 'ASSESS_FEEDBACK' ||
           now.daily_due !== false || now.portfolio_risk_update || now.allocation_correction_due ||
           now.monthly_comparison_due || !empty(now.allocation_updates) || !empty(now.due_obligation_ids) ||
           !empty(now.pending) || !empty(now.reconcile) || !empty(now.archived_attempts) ||
-          (now.pending_public_risks && !empty(now.pending_public_risks)) ||
-          due?.due !== 0 || !empty(due.items) || due.truncated || due.history_gap || due.unverified_receipts)
+          (now.pending_public_risks && !empty(now.pending_public_risks)))
         return {assessment,finished:false,recheck:next.summary};
+      return finishAssessment(assessment);
+    }
+    async function finishAssessment(assessment) {
       const done = await finish();
       let receipt;
       try { receipt = JSON.parse(done.output); } catch (_) { /* Inspect the original command. */ }
@@ -1232,7 +1296,7 @@
       offers, checks, attempt, sample, measured, assess, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
-      closeIfSilent, finish
+      closeIfSilent, closeIfBlocked, finish
     };
   }
   return {client, submit, poll, run, reads, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};

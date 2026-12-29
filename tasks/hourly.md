@@ -20,7 +20,7 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 1. 公开阶段只用本机正式公开接口与结构化原件。`const v=await h.open()` 先登记，再一次取证并读公开底稿，不提前或并发读后续项。用 `text(h.concise(v))` 读变化、到期、行情、周期反证。windows 按 periods 和 sources 分组，按每个来源的 fields 逐列对应 measurements，保留独立时间、缺值与实际覆盖。
 2. 同单元核 `h.concise(v,'prices')` 的逐项估值、经营缺口和反证，`h.concise(v,'base')` 同时给已核公开底稿、风险、情景、原件、挂牌品种报价、底层股、基金历史与资金流依据。首读主视图按有效性给 `prior_fund_flow`、`prior_fund_flow_window`、`fund_flow_basis` 和 `source_index` 的原件引用。按实际经济日、版本及可用范围比较，宏观的前次读数不当成本轮新证。需补证时在补完的同一单元读 base。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。字段路径从原公开或个人对象根开始，也可按 `work` 和公开 `writing` 原路径取。h.fields 返回数组，各项为 {path,present,value}，按 present 核存在性。已有 v 时直接读 v.work，不要为猜字段反复取公开全文。`v.current_market` 只有引用，直接可读的判断在 `v.work.previous`。原估值只用于查证，用 h.fields 查 `['current_market','payload','result','valuations',名称]`。只取一项时不要将所有原件目录和全文同时打印。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。
 3. `h.get(短方法名,参数)` 读，public、personal 无参数默认 work，完整字段按路径取。`h.put(短方法名,本轮稳定英文标签,参数)` 写，已解业务回包。固定版本、身份、版本号和终端由入口绑定。业务正文不入 store、argv、脚本、临时文件和日志。同意图只交一次，查 `h.state(短方法名,标签)`。明确业务校验失败才改正输入用新标签。未知、已受理或在途先核原效果。拒绝按原范围停止。
-4. 只重算变化实际影响的决定。按 changed、removed、affected、source_refresh、expired_inputs 与 review 分辨价格、经营、政策、余额、持仓和委托。due 仅计到期未查的原条件，review_targets 是仍待观察的范围。settled 只说明原结果。即使 due 为 0，方法改变、重判、风险、保护、应发和未结义务仍须独立核对。晚到按实际获知时间使用。
+4. 只重算变化实际影响的决定。按 changed、removed、affected、source_refresh、expired_inputs 与 review 分辨价格、经营、政策、余额、持仓和委托。`changes.due` 统计全体到期未核的条件。个人 `review_targets` 和 `monthly_rechecks` 列组合观察，独立保护另在 `work.hedge.review`。settled 只说明原结果。即使 due 为 0，方法改变、重判、风险、保护、应发和未结义务仍须独立核对。晚到按实际获知时间使用。
 
 公开未冻结跨整点，用同轮 `const {view:v}=await h.observe()`，核 refreshed_from、market_cutoff 和新反证。补证或键过期重取对应阶段的 work。冻结后不换市场，核个人决定和报价时效。以上情形不能直接结束本轮。旧轮仅核原操作与未结反馈。
 
@@ -41,7 +41,7 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 ## 原件核对
 
-按需读 `await h.guide('公开取证')`。核 holding_inputs、holding_input_gaps、辅助来源与原有研究。每个事实分清观察、披露、实际取得和登记时间。同源线索不重复计。新原件用 `evidence {source,url,observed_at,retrieved_at,content}`。
+按需读 `await h.guide('公开取证')`。市场来源只查 `work.source_index.market.version` 当前可用原件。没有索引时按本轮实际缺项补证，不试旧版编号。核 holding_inputs、holding_input_gaps、辅助来源与原有研究。每个事实分清观察、披露、实际取得和登记时间。同源线索不重复计。新原件用 `evidence {source,url,observed_at,retrieved_at,content}`。
 
 美国比特币现货基金申赎只用获准的有表头原表。`READ_NATIVE` 只查登记原件和正式数据接口，不用 web.run 的 open、find 或网页摘抄。按需交 `result.fund_flow={source,dates:['YYYY-MM-DD'],funds:['IBIT','FBTC']}`，source 为本轮 evidence 中的 BLOB，dates 为实际美东日期，funds 可省略。服务计算数额并生成 `assessments.BTC_ETF`，禁止手填或整包继承。缺原表则省略，明确哪些申赎待核、如何影响判断，不引用旧数，不等待。正文要列数额时直接引用本轮生成的完整原句。
 
@@ -91,7 +91,7 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 
 ## 报告、投递和下一轮
 
-`dispatch_blocked.code=conversation_too_large` 表示本机配置的接收会话已满且已有确切未派发回执。照常完成市场、个人、保护、复评和反馈判断。应报则据实登记 REPORT_REQUIRED，保留原义务和新变化，不重复冻结、访问信箱、投递或重试。核对本轮决定与反馈后用 `await h.finish()` 正常结束，在本地说明未发出及影响。不能将阻塞当作静默、已收或依据不足。不得自行换目的地。首次遇到同一错误时，核原请求未派发后按 `await h.guide('原生投递回执')` 登记 BLOCKED。效果不清仍沿原尝试核证。
+`dispatch_blocked.code=conversation_too_large` 表示本机配置的接收会话已满且已有确切未派发回执。照常完成市场、个人、保护、复评和反馈判断。应报则据实登记 REPORT_REQUIRED，保留原义务和新变化，不重复冻结、访问信箱、投递或重试。已核原未派发回执和本轮独立事项，且明确应报并结束时，用 `await h.closeIfBlocked(标签,check,{outcome:"REPORT_REQUIRED",reason,evidence})`。含一次评估和复查。finished 为 true 仅确认本轮计算结束，报告仍未发。false 续核对应变化，null 核原结束操作。已提交评估不重复提交，独立完成后用 `await h.finish()`。不能将阻塞当作静默、已收或依据不足。不得自行换目的地。首次遇到同一错误时，核原请求未派发后按 `await h.guide('原生投递回执')` 登记 BLOCKED。效果不清仍沿原尝试核证。
 
 完成个人决定后用 `const {p,f,summary}=await h.checks();text(summary)`，依次返回个人 work、反馈和当前要核的摘要。反馈不接收 view 参数。独立核反馈或个人信息受限时只用 `const f=await h.get("feedback");text(h.concise(f))`。核应发义务、原尝试、实际展示全文和日报。反馈的 evidence 只选实际依据，如 `p.work.evidence` 内的完整引用。`p.work.market` 是市场绑定，不直接列为证据。完整底稿在 f.report_base。用 `await h.assess(标签,f,{outcome,reason,evidence})`，按需要另给 history_review 或 evidence_limit。f.allocation_updates 中若只有存量风险说明换了措辞或数字，核对实收及当前全部受影响持仓后才可在参数内加 `same_spot_reason`，写明经济含义未变的依据。原实收和组合引用从本次 allocation.spot 的 RISK 条目取，行动改变、重要限制改变和其他通知仍要报告。evidence 只用本轮真实公开依据，核实后可用 p.work.evidence。账户、组合和私人决定由服务单独绑定。只按真实证据给 REPORT_REQUIRED、EVIDENCE_LIMITED 或 SILENT。动作、金额、时机、重大风险或限制改变要报告。紧急风险和错误建议优先。仅刷新价格或微小收益且不影响选择时可静默。保护复价逐一核对续跌、反弹和复测。各自差额变号或触及决策边界先重判。互斥情景的差额不相加。重要风险或限制改变须明确登记通知。逐项核 portfolio_risk_update、allocation_updates 和已有义务。
 
@@ -100,6 +100,8 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 若反馈给 `allocation_correction_due`，用 `purpose:'CORRECTION'`、`event_ref:allocation_correction_due.report_id`，沿用最新 base_report_id。核对原句后明确更正原因、当前结论及是否影响安排。同轮已到期变更合并一份，核对各自义务与实际回读。
 
 ### 历史复评和本轮反馈
+
+先读 `check.summary.review_scope`。condition_due 是当前经济条件到期未核总数，hedge.pending 是其中仍待观察的独立保护条件及原时点。protection.due 只计实收效果。只按当前明确列出的任务和它们承接的原条件复评。旧建议的时间已到不单独生成任务，不按旧编号或旧轮聊天另找待办。交付与纠错义务另核。
 
 对 `p.protection_due.items` 中核验窗口仍有效的到期项，用 `const item=await h.sample(标签,原项);text(item.sample)`。有同轮原样本直接读，无样本才取。后续用 h.checks 查同一项的 sample，按原目标、条件、实收、起止核对。作者评估后用 `await h.measured(标签,item,解释)` 提交，再核原窗口。sample_gap 表示已取样但凭据待核，不能另取同一份。
 

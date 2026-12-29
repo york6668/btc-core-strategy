@@ -46,7 +46,8 @@ def native_fields():
                                   'concept': TEXT, 'unit': TEXT, 'start': day, 'end': day,
                                   'source_version': BUSINESS_VERSION,
                                   'refresh': {'enum': ['DUE', 'EVENT', 'REVISION', 'CONFLICT']}}, ['cik', 'form']),
-                          'description': 'US GAAP needs accession, concept and unit. source_version requires an '
+                          'description': 'US GAAP needs accession, concept and unit. Only the current '
+                                         'source_index.market.version can be selected. source_version requires an '
                                          'accession and excludes refresh. The fiscal start needs its end.'},
         'event_search': TEXT, 'event_slug': TEXT,
         'expectation_quote': obj({'market_slug': TEXT, 'outcome': TEXT, 'as_of': TIME}, ['market_slug', 'outcome']),
@@ -146,7 +147,7 @@ def issuer_request(query, events, call, run_key, public=None):
     index = public.get('source_index', {})
     if 'source_version' in query:
         if not acc or 'refresh' in query:
-            raise ValueError('use a named filing from an earlier market, or request a fresh check separately')
+            raise ValueError('select an accession from the current source index or request a fresh check separately')
         found = call('trading.public', {'source_history': {'version': query['source_version']}})
         if not found['ok']:
             return found
