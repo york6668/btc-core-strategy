@@ -750,15 +750,33 @@ def _public_findings(result):
     return arguments
 
 
+def copied_public_paths(result, plan):
+    """The public premise is evidence, not yet a conclusion about the personal portfolio."""
+    if not isinstance(result.get('primary'), str) or not isinstance(result.get('alternatives'), list):
+        return []
+    public = {item.strip() for item in (result['primary'], *result['alternatives']) if isinstance(item, str)}
+    if result.get('cross_market'):
+        for path in ['primary', *(f'alternative/{i}' for i in range(len(result['alternatives'])))]:
+            public.add(decisions.investment_text(result, path, include_premise=True).strip())
+    cases = [('primary', plan.get('primary'))]
+    cases.extend((f'alternatives[{i}]', item) for i, item in enumerate(plan.get('alternatives') or ()))
+    return [key for key, item in cases if isinstance(item, str) and item.strip() and item.strip() in public]
+
+
+def check_personal_paths(result, plan):
+    if copied := copied_public_paths(result, plan):
+        raise ValueError('、'.join(copied) + ' 只复述公开情景。逐项说明该情景如何影响存量、计划金额或补仓，'
+                         '包括共用资金的取舍。首选不变时说明为何不变。')
+
+
 def scenario_review(database, portfolio, market):
     """Compare the frozen public cases and findings behind the joint allocation."""
     if not portfolio:
         return None
     previous = portfolio['payload']['market']
     market_ref = decisions.binding(market)
-    if previous == market_ref:
-        return None
-    original = Entities(database).get(previous['kind'], previous['object_id'], version=previous['version'])
+    original = (market if previous == market_ref else
+                Entities(database).get(previous['kind'], previous['object_id'], version=previous['version']))
     current_result = market['payload']['result']
     current_paths = {key: current_result[key] for key in ('primary', 'alternatives')}
     prior_paths = None
@@ -769,17 +787,20 @@ def scenario_review(database, portfolio, market):
     old, new = _public_findings(prior_result), _public_findings(current_result)
     changed = {key: {'previous': old.get(key), 'current': new.get(key)}
                for key in sorted(old.keys() | new.keys()) if old.get(key) != new.get(key)}
-    if prior_paths == current_paths and not changed:
+    copied = copied_public_paths(prior_result, portfolio['payload'])
+    if prior_paths == current_paths and not changed and not copied:
         return None
     requires_adoption = (
-        prior_paths is None
+        bool(copied)
+        or prior_paths is None
         or len(prior_paths['alternatives']) != len(current_paths['alternatives'])
         or current_paths['primary'] in prior_paths['alternatives']
         or prior_paths['primary'] in current_paths['alternatives']
     )
     return {'portfolio': decisions.binding(portfolio), 'market': market_ref, 'prior_market': previous,
             'previous_paths': prior_paths, 'current_paths': current_paths, 'changed_findings': changed,
-            'requires_adoption': requires_adoption}
+            'requires_adoption': requires_adoption,
+            **({'missing_portfolio_effects': copied} if copied else {})}
 
 
 def spot_action(discipline):
@@ -1032,6 +1053,7 @@ def assessment(market, scopes, conclusion, primary, alternatives, interactions, 
         raise ValueError('assess the primary scenario and each frozen alternative')
     if any(not effect.strip() for effect in alternatives):
         raise ValueError('each frozen alternative needs its joint portfolio effect')
+    check_personal_paths(market['payload']['result'], {'primary': primary, 'alternatives': alternatives})
     monthly = {s for s, policy in scopes.items() if policy['kind'] == 'MONTHLY'}
     overlays = scopes.keys() - monthly
     links = set()

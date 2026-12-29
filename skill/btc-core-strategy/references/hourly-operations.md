@@ -483,7 +483,7 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 - valuations 逐项给 assets、assessment、basis、reference、price_implication、holding_case、evidence 及 holding_estimate 或 holding_value_gap。引用时 basis 必须含 reference.quote 精确原文。`work.valuation_review.mode` 为 REBUILD 时按 `work.valuation_facts` 中仍有来源的事实逐项重做。仅对 reviewable 列出的项目、原前提仍有效时写 `reviewed`。该字段是解释该产品原经济前提为何仍成立的非空字符串。改动写同级字段。首读 sheet.prices 已列本轮可复核的持有前提、测算、风险估值及情景来源。expand 标出的原判断从 v.work.previous.valuations 按项展读。补报价后按 checks 中的新依据和失效字段逐项核实，不重读整表。先判断持有风险。仅 OPEN_RISK 可以有 risk_value，风险解除或恶化时重建估计或说明缺口，不为沿用原数调整风险状态。逐项核当前价、condition_ids、证据和假设。先看 `replace_inputs`，已失效的字段不再传给 reviewed。报价失效时重写 reference、basis、assessment 和 price_implication。独立估值时用 `const {books,gaps,view,observations}=await h.offers(标签,[{symbol:'QQQ',currency:'USD'},{symbol:'BTCUSDC'}],窗口数组)`，只列实际所需品种。按 symbol 核首档、时钟和 source，只补本轮 live_books 缺项。全深度另按 digest 查原件，按最新 view 的 changes.key 提交。方法替代或过期则重建。整份不变且有效才用 h.market 交 reason 替代 result。
 - 核 v.writing 的 copy_ready、previous_public、shared_public_sentences、public_risk_updates。适用时同步交 public_copy 和 forecast_comparisons。风险变化优先。findings 和情景说明影响，不复制观察段落。
 
-BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effective-decisions.md#经营证据与价格)逐项交 `valuations[名称].value_drivers`，有 reviewed 也要交。核对 driver_requests 的 entry、observed、missing 与 operating_test。按本期实测差距判断能否靠毛利、回款或持续使用改变选择，不能把收入当回款、美元费当持币金额、打平当足够回报。h.market 自动绑定 entry，服务复核原件并补入 observed，不重复抄写。用 facts、gaps 覆盖 missing，交 test、return_pct、return_basis。情景有依据时给基准、受压、恢复延迟的上下端经营假设，服务计算单位价值。资料不够时写持有价值缺口及改判门槛，仍判断哪些选择已可排除。
+BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effective-decisions.md#经营证据与价格)逐项交 `valuations[名称].value_drivers`，有 reviewed 也要交。核对 driver_requests 的 entry、observed、missing 与 operating_test。已核 observed 由服务从原件补齐，无额外实测时交 facts:{}。独立新事实另引原件，不可自行改动原口径或期间。按本期实测差距判断能否靠毛利、回款或持续使用改变选择，不能把收入当回款、美元费当持币金额、打平当足够回报。h.market 自动绑定 entry，服务复核原件并补入 observed，不重复抄写。用 facts、gaps 覆盖 missing，交 test、return_pct、return_basis。情景有依据时给基准、受压、恢复延迟的上下端经营假设，服务计算单位价值。资料不够时写持有价值缺口及改判门槛，仍判断哪些选择已可排除。
 
 `research` 仅登记有具体决定用途和有效验证机会的问题，随 `scope,subject,question,evidence,expected_version` 提交 `window={review_at,observation_end,close_at,valid_until,impact}`。事件预测 `forecast` 先冻结原假设、cutoff、review_at、close_at、impact 和当时是否看过赔率。相同问题合并，缺资料不妨碍独立项。周期新观察用同一论点及有界事件。不得为补旧账开启研究。
 
@@ -494,6 +494,8 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 核实 market_binding 后用 `const p=await h.get('personal',{view:'work'})`。客户端核主账户、签名范围及政策。`text(h.concise(p))` 读成员、政策、资金、持仓、未结和 linked_conditions，结合 positions、funds、prices、scenarios 分别核原仓位、结算覆盖、完整估值与周期原句。按需要选取 `h.concise(p,'funds')` 等或 p.work 对应项。保护、报价或复评改变后重取个人 work 和 key。组合与保护没有相互依赖时，先完成组合，再按临近送达的最新保护报价完成独立保护。保护优先或实际改变组合取舍时先处理保护，随后核对其余决定。`p.work.previous_available` 列出仍能查看正文的成员、保护与组合。只有引用时按新事实重新判断。可用原成员简表看 `p.work.members[组].previous`，原组合持有判断路径是 `portfolio.payload.spot_discipline`。 先读 agreement 的完整原则、适用资金与终止条款。副本异常按原页核实，禁止改权限或猜测其他目的地。
 
 优先用 h.pricing 合并定投及补仓比较，一批最多 16 项，同阶段共享市场、账户和政策，单项缺口在 q.gaps 或 monthly 对应项核查。从 h.selection(p) 取当前 baskets 和 monthly 可选键。baskets 只取选中的 p.work.spot_comparisons 键。保护取样会更新待核范围，先完成报价，再核到期样本。若已取样则重读 p，勿并发使用旧键。amounts 传所选 monthly 组键数组可比较零投入与原预算。考虑部分投入时传按组索引的金额字符串数组，可对缺盘口组单独试算。两档测算本身不构成选择。protect 只在已判断需要同时比较保护时给 true，主动复价另给 refresh:true。键取 p.changes.key，同一轮返回 p、q 与 monthly，月度提交附对应 monthly[组].evidence。分开取时 `const q=await h.compare('prices1',Object.keys(p.work.spot_comparisons))` 一次取得可比组、盘口、费用、缺项。先按本轮实仓和市场判断保护需要。只有同一单元准备比较保护时才传第三个参数 true。单独核实时用 `const q=await h.compare('protection1',[],true)`。查看月度、补仓或查字段不重取合约价。同轮同市场的完整现货组沿用原回执和原到期时间。行情实质变化或已触边，用新标签和第四个参数 true 复价。同一账户、政策和市场下，查字段和修正输入可沿用刚取得且尚未采纳的保护盘口，自动复用只在原观察后 60 秒内。h.compare 返回 `q.contract.reused_until` 时不延长原期限。主动复价用 `h.compare(新标签,[],true,true)`。采纳后重评、触边与派发复核必须新取。比较直接取 q.groups[组].books 提交到该组 books。按核过的 sizing_basis 选 funding_basis，需要指定档位再给 sizes 数组，每档一项 {pct}。逐腿原件在 q.detail(组)。单独重算传 topup_comparison={basket:组,books}。有独立同窗的完整原权重报价时才用 basket_comparison.legs。合约保护查 h.spec('hedge_advice.result')。同单元可用 `await h.monthly(p.work,q,各组试算额)`，参数为按实际定投组名索引的金额字符串数组，服务增加零和足额。只复用相同产品和结算币种的证据。采纳时附回各组 evidence。组内无可用盘口仍比较政策金额，写清可用报价、费用和深度缺口。查账户与成本核原时点和签名覆盖。按钱包去重。实际可调配 USDC 与 USDT 按 1 比 1 合计，保留币种、兑换和费用。未知仓位不作空仓，未知费率不作零。 对照各组 monthly[组].ranking_sources。case_basis 和 comparison_at_price.ranking_basis 可分别选 market_refs 内的 valuation/键，由原件补原句。account_effect 仅交 assessment。条件金额先核各档 conditional_requirements 的 blocked_by 和 next_pct。
+
+先读 p.work.market_inputs.primary、alternatives 的主情景和各备选。组合的 primary 是个人影响原文，alternatives 是按该顺序逐项写出的个人影响文字数组。判断存量、每组投入和额外补仓在同一资金约束下如何变化，首选不变也说明代价。公开情景及其引文只作依据。若 scenario_review.missing_portfolio_effects 列出上份组合的缺项，重评这些情景对组合的影响。原决定中仍有效的成员按正常规则复用，不因一处原文重复推翻全部成员。
 
 ### 个人决定的原件
 
@@ -517,6 +519,8 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 ## 复评提交
 
 先读 `check.summary.review_scope`。condition_due 是当前经济条件到期未核总数，hedge.pending 是其中仍待观察的独立保护条件及原时点。protection.due 只计实收效果。只按当前明确列出的任务和它们承接的原条件复评。旧建议的时间已到不单独生成任务，不按旧编号或旧轮聊天另找待办。交付与纠错义务另核。
+
+经济条件的原始行情引用取 h.btc 或 h.observe 返回的对应窗口 evidence。跨单元已核齐的窗口，按原起止、周期和实际采用的场所重读 h.btc，核对应行、缺口与原引用。仅核到部分时保留缺口，不为补编号重采。用原 target、condition_id、判断、影响、解释和证据交 review。不得手抄或补齐摘要。无现货风险对照时省略 same_spot_reason。
 
 对 `p.protection_due.items` 中核验窗口仍有效的到期项，用 `const item=await h.sample(原项);text(item.sample)`。标签取原项的 sample_label，与原条件、时间和实收绑定。有同轮原样本直接读，无样本才取。后续用 h.checks 查同一项的 sample，按原目标、条件、实收、起止核对。作者评估后用 `await h.measured(标签,item,解释)` 提交，再核原窗口。sample_gap 表示已取样但凭据待核，不能另取同一份。
 

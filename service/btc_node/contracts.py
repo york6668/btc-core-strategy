@@ -490,8 +490,8 @@ TRADING_FIELDS = {
                         'response_needed': {'type': ['boolean', 'null'], 'description': 'Independent judgement based on '
                                             'actual holdings and current evidence. Not inferred from a trading decision.'}},
                        ['reason', 'alternative', 'opportunity_cost', 'risk', 'response_needed', 'switch_when']),
-         'primary': {**TEXT, 'description': 'Main economic scenario across actual holdings, all contributions and the shared stablecoin reserve. Its full working assumptions stay with the decision when a whole-basket reserve is active.'},
-         'alternatives': STRINGS,
+         'primary': {**TEXT, 'description': 'State the joint effect of the public base case on actual holdings, contributions and shared reserve. Keep the working assumptions with the decision.'},
+         'alternatives': {**STRINGS, 'description': 'One personal effect per frozen alternative, in order. Explain why the choice or amount changes or holds. Use plain text, without copying the public case or passing a citation object.'},
          'interactions': {'type': 'array', 'description': 'Link each spot overlay to its actual portfolio inputs. The holdings-based hedge is submitted separately.',
                           'items': obj(
              {'subject': TEXT, 'depends_on': TEXT, 'reason': TEXT}, ['subject', 'depends_on', 'reason'])},

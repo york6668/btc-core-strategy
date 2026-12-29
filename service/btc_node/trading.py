@@ -1244,6 +1244,7 @@ def personal_context(db, run, release):
             visible[subject] = current_baskets[subject]
         else:
             visible[subject] = decisions.analysis_view(record, run['known_at'])
+    scenario_review = trading_portfolio.scenario_review(db, active, market)
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'],
@@ -1261,7 +1262,7 @@ def personal_context(db, run, release):
     if (active and (not trading_portfolio.sale_current(db, active, run)
                     or discipline.get('basis') != holding_view.get('basis') or
                     discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs, run['known_at'])) or
-            hidden or
+            hidden or (scenario_review or {}).get('missing_portfolio_effects') or
             active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r},
                                                  scenarios=trading_portfolio.scenario_effects(active['payload']))):
         usable_plan = None
@@ -1300,7 +1301,7 @@ def personal_context(db, run, release):
                           reference(portfolio) if portfolio else None),
             'cloud_reviews': reviews,
             **({'assistant_review_receipt': receipt} if receipt else {}),
-            'scenario_review': trading_portfolio.scenario_review(db, active, market),
+            'scenario_review': scenario_review,
             'protection_due': trading_outcomes.due_protection(db, run) if account_ref else None,
             'review': review, 'review_targets': targets, 'monthly_rechecks': monthly}
 
@@ -2970,6 +2971,8 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
     if not frozen_display:
         if plan.get('allocation_method') != trading_decisions.ALLOCATION_METHOD or not plan.get('choice'):
             raise Conflict('adopt the complete current portfolio choice before preparing the report')
+        if plan['market'] == reference(market):
+            trading_portfolio.check_personal_paths(market['payload']['result'], plan)
         trading_decisions.check_joint_reason(plan['conclusion'], {s: records[s] for s in allocation_subjects})
     if (not frozen_display and position_key in plan['decisions']
             or (not allocation_subjects and required) or plan['market'] != reference(market) or any(

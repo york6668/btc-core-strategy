@@ -546,7 +546,7 @@
       if (worksheetKey) value.worksheet_key = worksheetKey;
       const frame = JSON.stringify(value, (k,v) => {
         if (v === undefined || (typeof v === 'number' && !Number.isFinite(v)))
-          throw Error('missing or non-finite field ' + k);
+          throw error('NOT_SUBMITTED',method,'missing or non-finite field ' + k + '。本次未发出，没有退稿。核对取值后补全原输入。');
         return v;
       }) + '\n';
       const key = operation || method;
@@ -698,7 +698,7 @@
         const helper = {};
         for (const path of paths) {
           if (name === 'assess_feedback' && path.length === 1 && path[0] === 'same_spot_reason') {
-            helper.same_spot_reason = '仅传 h.assess(标签,f,{outcome,reason,evidence,same_spot_reason})。' +
+            helper.same_spot_reason = '仅在 f.spot_risk_comparison 需核对时才传 h.assess(标签,f,{outcome,reason,evidence,same_spot_reason})。' +
               '实收与本轮逐项比较确无实质变化时，助手按原底稿和组合绑定 unchanged_spot_risk。';
             path[0] = 'unchanged_spot_risk';
           }
@@ -849,7 +849,7 @@
       const summary = {day:history?.day, receipt:personal.assistant_review_receipt,
         ...(channels == null ? {} : {requested_sources:[...new Set(channels)]}),gaps,pending,
         ...(history?.readback_required ? {readback_required:history.readback_required,
-          verify:'本轮尚未核过的原尝试，直接按 attempts 的 report_id 和 attempt_id 调用 h.readback。' +
+          verify:"本轮尚未核过的原尝试，用 attempts 对应项 a，调用 h.readback('verify1',a.report_id,a.attempt_id,agent_id)，agent_id 为实际主核验身份。" +
             '核实完整回复后重读反馈和个人资料。未决不重发。其他独立工作照常，另有新责任以 h.assess 的 separate_report 为准。'} : {}),
         latest:report && omit(report,['body','policy']),yesterday:yesterday && omit(yesterday,['body','policy']),
         changes:history?.changes, ...(history?.outcomes ? {outcomes:omit(history.outcomes,['reliability'])} : {}),
@@ -886,6 +886,7 @@
     const pendingReports = new WeakMap();
     async function put(name, label, params, worksheetKey) {
       if (readable.includes(name) || name === 'open') throw Error('use get or open');
+      if (name === 'review' || name === 'assess_feedback') checkEvidence(name,params?.evidence);
       if (opening) await opening;
       const result = await request(name, params, label, worksheetKey);
       if (name==='report' && result?.run_ref===pin.run_id && result.status==='PENDING' &&
@@ -910,7 +911,7 @@
       const operation_id = 'hourly:'+pin.run_id+':'+method+':'+label;
       const previous = load(id(operation_id));
       if (!['market','portfolio_decision','hedge_advice'].includes(method) || previous?.state !== 'REJECTED' ||
-          !previous.rejected_input) throw Error('require a local decision rejection with its original digest');
+          !previous.rejected_input) throw Error('只有明确 REJECTED 并有原稿凭据才用 h.draft。NOT_SUBMITTED 没有退稿，UNKNOWN 核原操作。');
       const {key,body} = await request('rejected_input',{operation_id,digest:previous.rejected_input});
       if (!key || !body || (method === 'market' && body.work !== key))
         throw Error('unable to bind the original worksheet');
@@ -1166,7 +1167,7 @@
           replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           ...(w.research_paragraphs?.length ? {findings_review:'上期多句观察在 '+w.research_paragraphs.join('、')+
-            '。本轮 findings、主备情景可引用决定性事实，独立写经济影响，不拼入整段观察或连续监测步骤。'} : {}),
+            '。本轮 findings、主备情景独立写经济影响。可引用决定性事实，勿把 assessments 或 price_implication 整段拼入 reason 或 tradeoff。'} : {}),
           prior_fund_flow:previous.fund_flow && pick(previous.fund_flow,['source','known_at','funds']),
           prior_fund_flow_window:previous.fund_flow_window,fund_flow_basis:w.fund_flow_basis,
           prior_rate_expectation:previous.rate_expectation,
@@ -1400,10 +1401,13 @@
           'market.thesis_reviews','market.condition_reviews');
         return {sheet:work,method,fields,topics:[...topics]};
       }
-      const due = view.protection_due?.items?.length;
-      const method = due ? await guide('个人提交','复评提交') : await guide('个人提交');
-      const fields = await spec('portfolio_decision.choice','portfolio_decision.decisions',
-        'portfolio_decision.reuse','hedge_advice.result',...(due ? ['review','book_quote.comparison'] : []));
+      const sampleDue = view.protection_due?.items?.length;
+      const reviewDue = sampleDue || work.review_scope?.hedge?.pending?.some(c=>c.due);
+      const method = reviewDue ? await guide('个人提交','复评提交') : await guide('个人提交');
+      const fields = await spec('portfolio_decision.choice','portfolio_decision.primary',
+        'portfolio_decision.alternatives','portfolio_decision.decisions',
+        'portfolio_decision.reuse','hedge_advice.result',...(reviewDue ? ['review'] : []),
+        ...(sampleDue ? ['book_quote.comparison'] : []));
       return {sheet:work,method,fields,topics:[...topics]};
     }
     function closed(view, periods) {
@@ -1596,7 +1600,8 @@
         hedge:{version:hedge.expected_version,...pick(review,['status','new_policy_assessment',
             'policy_changed','holdings_hedge_reassessment_required','account_scope_changed','market_changed']),
           pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at'])),
-          checks:pending.length ? '只按 pending 里的 target 和 id 核条件及旧项。' :
+          checks:pending.length ? '只按 pending 里的 target 和 id 核条件及旧项。复评用本次实际窗口的原引用。' +
+            '跨单元时，已核齐的区间用 (await h.btc(start,end,step_seconds,所用场所)).evidence。核原起止和来源，勿抄 digest。' :
             '没有待核条件。current 保留原版身份用于替换，不能据此沿用旧条件。仍须独立判断当前保护。'},
         protection:pick(p.protection_due || {},['due','truncated','history_gap','unverified_receipts'])};
     }
@@ -1613,7 +1618,9 @@
         hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
         ...(!f.daily_due && !f.obligations?.length && f.base_report_id && !f.allocation_correction_due ?
           {direct_update:'无已登记义务且非应发日报。确有新变化时用已采纳决定的 digest 作 event_ref，附 change {base_report_id,path,before,after,impact}。实质不变时不创建通知。'} : {}),
-        ...(f.spot_risk_comparison ? {assess_spot:'核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。'} : {}),
+        assess_spot:f.spot_risk_comparison ?
+          '核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。' :
+          '本次没有待核对的现货风险差异，省略 same_spot_reason。',
         feedback:concise(f)};
       return {p,f,summary,notices:notices(f)};
     }
@@ -1790,7 +1797,7 @@
     // as evidence of a ChatGPT reply.
     async function readback(label,report_id,attempt_id,agent_id) {
       if (!/^[a-zA-Z0-9_-]{1,54}$/.test(label || '') || !agent_id?.trim())
-        throw Error('use a short readback label and the actual main verifier');
+        throw Error("h.readback('verify1',report_id,attempt_id,agent_id) 需短标签和实际主核验身份。此调用未查原请求。");
       const r = await attempt(report_id,attempt_id);
       if (!['SENDING','UNKNOWN'].includes(r.status))
         return {...pick(r,['status','checked_at','completed_at','receipt_link','text_match']),
@@ -1912,19 +1919,26 @@
       return put('review',label,{target:c.target,condition_id:c.condition_id,outcome:'MEASURED',
         evidence:s.evidence,benchmark_comparison:b,explanation});
     }
+    function checkEvidence(name,evidence) {
+      const fields = {BLOB:['digest'],ENTITY:['kind','object_id','version','digest'],
+        OBSERVATION:['product','series','item_key','observation_key']};
+      if (!Array.isArray(evidence)) throw error('NOT_SUBMITTED',name,'supply the actual evidence array');
+      const invalid = [];
+      for (const [i,ref] of evidence.entries()) {
+        if (typeof ref?.type !== 'string' || !Object.hasOwn(fields,ref.type) ||
+            fields[ref.type].some(key=>!ref[key]) ||
+            (ref.type === 'BLOB' && (typeof ref.digest !== 'string' || !/^(?:sha256:)?[a-f0-9]{64}$/.test(ref.digest))) ||
+            (ref.type === 'ENTITY' && (typeof ref.digest !== 'string' || !/^[a-f0-9]{64}$/.test(ref.digest))))
+          invalid.push('evidence['+i+']');
+      }
+      if (invalid.length) throw error('NOT_SUBMITTED',name,invalid.join('、')+' 缺少完整公开引用。' +
+        '用 work.evidence 或原 BLOB、ENTITY、OBSERVATION。work.market 是版本绑定。' +
+        '行情用已核原窗口的 evidence，按实际场所选取，勿手抄 digest。');
+    }
     async function assess(label, f, input) {
       if (!input || typeof input !== 'object' || Array.isArray(input))
         throw error('NOT_SUBMITTED','assess_feedback','请用 h.assess(标签,反馈视图,{outcome,reason,evidence})');
       const {same_spot_reason,...body} = input;
-      const fields = {BLOB:['digest'],ENTITY:['kind','object_id','version','digest'],
-        OBSERVATION:['product','series','item_key','observation_key']};
-      if (!Array.isArray(body.evidence)) throw Error('supply the actual evidence array');
-      for (const [i,ref] of body.evidence.entries()) {
-        if (typeof ref?.type !== 'string' || !Object.hasOwn(fields,ref.type) ||
-            fields[ref.type].some(key=>!ref[key]))
-          throw error('NOT_SUBMITTED','assess_feedback','evidence['+i+'] 缺少完整公开引用。'+
-            '按实际依据从 work.evidence 或公开来源选 BLOB、ENTITY、OBSERVATION。work.market 是版本绑定。');
-      }
       if (same_spot_reason !== undefined) {
         const spot = (f?.allocation_updates || []).filter(x=>x.change?.path === 'allocation.spot');
         const {change,member} = spot[0] || {};
@@ -1932,7 +1946,9 @@
             change.base_report_id !== f.base_report_id || f.report_base?.report_id !== f.base_report_id ||
             !member?.digest || !member.kind || !member.object_id || !member.version ||
             !same_spot_reason?.trim() || 'unchanged_spot_risk' in body)
-          throw Error('compare the last actual spot display with this exact portfolio and risk update');
+          throw error('NOT_SUBMITTED','assess_feedback',f?.spot_risk_comparison ?
+            '核实最近实收与本轮同一组合、现货差异和绑定身份。' :
+            '本次没有待核对的现货风险差异，省略 same_spot_reason。其他应报事项仍须评估。');
         body.unchanged_spot_risk = {base_report_id:change.base_report_id,portfolio:member,reason:same_spot_reason};
       }
       const assessment = await put('assess_feedback',label,body);
@@ -2189,10 +2205,33 @@
       return get('personal',{spot_sale:{asset,quantity,currency,book:quote.source}});
     }
 
+    function portfolioProblems(body) {
+      const issues = [], text = value => typeof value === 'string' && value.trim();
+      const gaps = new Map();
+      const problem = (issue, key) => {
+        if (!gaps.has(issue)) gaps.set(issue,[]);
+        gaps.get(issue).push(key);
+      };
+      if (!text(body.primary) || !Array.isArray(body.alternatives) || body.alternatives.some(s=>!text(s)))
+        issues.push('primary 填对个人组合的影响原文，alternatives 按公开情景顺序逐项填个人影响文字。不能直接填公开引文或 {source,quote}');
+      for (const [i,member] of body.decisions.entries()) {
+        const result = member?.result, comparison = result?.comparison_at_price;
+        if (result && Object.hasOwn(result,'comparison_at_price') && !text(comparison?.switch_when))
+          problem('缺 result.comparison_at_price.switch_when，说明哪项可观察事实会改变该组金额',member.subject || 'decisions['+i+']');
+      }
+      for (const [key,row] of Object.entries(body.spot_discipline?.assessments || {})) {
+        if (!row || typeof row !== 'object') continue;
+        for (const [a,b] of [['countercase','reconsider_when'],['tradeoff','reason']]) {
+          if (text(row[a]) && text(row[a]) === text(row[b])) problem(a+' 重复使用 '+b,key);
+        }
+      }
+      for (const [issue,names] of gaps) issues.push(issue+'（'+names.join('、')+'）');
+      return issues;
+    }
     async function portfolio(label,key,body) {
       if (!key || !Array.isArray(body?.decisions))
         throw Error('supply p.changes.key and the decisions array');
-      const phrasing = new Map(), issues = [];
+      const phrasing = new Map(), issues = portfolioProblems(body);
       for (const name of ['conclusion','reason','alternative','opportunity_cost','risk','switch_when']) {
         const value = name === 'conclusion' ? body.conclusion : body.choice?.[name];
         if (typeof value !== 'string' || !value.trim()) continue;
@@ -2219,7 +2258,8 @@
             !['CONTINUE','READY'].includes(body.member_reviews?.[edge.subject]?.relation))
           issues.push(edge.subject+' 依赖的 '+edge.depends_on+' 已变化。评估传导影响，确实维持时说明原选择为何仍适用，否则提交新判断');
       }
-      if (issues.length) throw error('NOT_SUBMITTED','portfolio_decision',issues.join('。'));
+      if (issues.length) throw error('NOT_SUBMITTED','portfolio_decision',
+        issues.join('。')+'。本次未提交，没有退稿。按原工作表一并修正，勿用 h.draft 取本次输入。');
       const assessed = body.spot_discipline?.assessments;
       if (Object.hasOwn(body.spot_discipline || {},'decision') || !assessed ||
           typeof assessed !== 'object' || Array.isArray(assessed))

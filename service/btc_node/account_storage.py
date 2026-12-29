@@ -1,18 +1,81 @@
 """Content-addressed main-account components. A receipt always selects one whole, checked view."""
 from __future__ import annotations
 
+import re
+
 from .codec import Conflict, encode, fingerprint
+
+
+# Separate observation clocks only on bounded views. Signed event histories
+# and statements retain their original representation and evidence.
+_OBSERVATIONS = {
+    ('bot_holdings',), ('trading_bots_refresh',), ('spot_activity',),
+    ('web', 'trading_bots'), ('web', 'coin_futures'),
+    ('main_api', 'history'), ('main_api', 'equity_rules'), ('main_api', 'settlement'),
+}
+_OBSERVED_AT = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)')
+
+
+def _map_values(value, scalar):
+    if isinstance(value, dict):
+        return {name: _map_values(value[name], scalar) for name in sorted(value)}
+    if isinstance(value, list):
+        return [_map_values(item, scalar) for item in value]
+    return scalar(value)
+
+
+def _observations(value, put):
+    # Keep each exact lexical time once in this receipt. Traverse in codec
+    # order. Actual empty strings occupy slots too so they round-trip.
+    times, slots = {}, []
+
+    def split(item):
+        if isinstance(item, str) and (item == '' or _OBSERVED_AT.fullmatch(item)):
+            slots.append(times.setdefault(item, len(times)))
+            return ''
+        return item
+
+    template = _map_values(value, split)
+    if not any(times):
+        return {'part': put(value)}
+    return {'template': put(template), 'times': list(times), 'slots': slots}
+
+
+def _restore_observations(db, entry):
+    times, slots = entry['times'], entry['slots']
+    if (not isinstance(times, list) or not isinstance(slots, list) or not any(times) or
+            not all(isinstance(t, str) and (not t or _OBSERVED_AT.fullmatch(t)) for t in times) or
+            len(set(times)) != len(times)):
+        raise Conflict('invalid observation times in the account receipt')
+    used = 0
+
+    def fill(item):
+        nonlocal used
+        if item != '':
+            return item
+        slot = slots[used] if used < len(slots) else None
+        if type(slot) is not int or not 0 <= slot < len(times):
+            raise Conflict('missing observation time in the account receipt')
+        used += 1
+        return times[slot]
+
+    value = _map_values(db.value(entry['template']), fill)
+    if used != len(slots) or len(set(slots)) != len(times):
+        raise Conflict('unbound observation times in the account receipt')
+    return value
 
 
 def _positions(value, put):
     # One quote refresh must not rewrite the acquisition basis for every lot.
     # Keep sparse rows and explicit nulls intact. Reconcile the complete payload
     # digest on read, just as for earlier unsplit account revisions.
-    columns = {'cost': {}, 'quantity': {}, 'valuation': {}, 'verification': {}, 'coverage': {}}
+    columns = {'cost': {}, 'quantity': {}, 'valuation': {}, 'verification': {}, 'balance': {}, 'coverage': {}}
     for asset, row in value.items():
         columns['cost'][asset] = {}
         for key, field in row.items():
-            if key in ('balance_reconciliation', 'quantity_as_of', 'quality', 'reconciliation'):
+            if key == 'balance_reconciliation':
+                group = 'balance'
+            elif key in ('quantity_as_of', 'quality', 'reconciliation'):
                 group = 'verification'
             elif key in ('history_coverage', 'gap', 'missing_history', 'last_observed_purchase'):
                 group = 'coverage'
@@ -23,7 +86,8 @@ def _positions(value, put):
             else:
                 group = 'cost'
             columns[group].setdefault(asset, {})[key] = field
-    return {'columns': {name: put(rows) for name, rows in columns.items() if rows}}
+    return {'columns': {name: _observations(rows, put) if name == 'verification' else put(rows)
+                        for name, rows in columns.items() if rows}}
 
 
 def _split(value, put, path=()):
@@ -54,6 +118,9 @@ def _split(value, put, path=()):
         return {'buckets': {name: put(rows) for name, rows in buckets.items()}}
     if isinstance(value, dict) and len(encode(value)) > 262144:
         return {'fields': {k: _split(v, put) for k, v in value.items()}}
+    source = path[1:] if path[:2] == ('web', 'main_api') else path
+    if source in _OBSERVATIONS:
+        return _observations(value, put)
     return {'part': put(value)}
 
 
@@ -83,6 +150,8 @@ def store(db, state, prior):
 
 
 def component(db, entry):
+    if 'template' in entry:
+        return _restore_observations(db, entry)
     if 'part' in entry:
         return db.value(entry['part'])
     if 'fields' in entry:
@@ -91,7 +160,8 @@ def component(db, entry):
     if 'columns' in entry:
         result = {}
         for part in entry['columns'].values():
-            for asset, fields in db.value(part).items():
+            rows = component(db, part) if isinstance(part, dict) else db.value(part)
+            for asset, fields in rows.items():
                 result.setdefault(asset, {}).update(fields)
         return result
     result = {}

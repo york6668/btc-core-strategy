@@ -324,7 +324,11 @@ def attach(db, run, snapshot, current, result, refs):
         limits = {}
         local = list(value.get('evidence', []))
         for field, observed in series[assets[0]].items():
-            if field in facts and facts[field] != observed:
+            # An exact citation of this observation may omit the source's
+            # clocks and prior period. Bind them only from this run's original.
+            citation = {k: observed[k] for k in ('source', 'quote', 'value', 'unit') if k in observed}
+            exact = (len(citation) == 4 and field in facts and encode(facts[field]) == encode(citation))
+            if field in facts and not exact and facts[field] != observed:
                 # A separate, directly cited observation may have a different
                 # reporting basis. Do not overwrite it with a historical proxy.
                 if assets[0] == 'BNB':
