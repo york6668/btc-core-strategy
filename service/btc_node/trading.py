@@ -1225,12 +1225,14 @@ def personal_context(db, run, release):
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'])
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
-    if discipline.get('open_questions'):
-        holding_view['open_questions'] = discipline['open_questions']
-    elif portfolio:
+    if portfolio:
         original = portfolio['payload'].get('spot_discipline', {})
+        assessed_at = datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc)
         holding_view['open_questions'] = trading_portfolio.holding_questions(
-            original, holding_view, inputs, market['payload']['result']['valid_until'])
+            original, holding_view, inputs, market['payload']['result']['valid_until'],
+            at=assessed_at, scope=scope, members={})
+        for question in holding_view['open_questions'].values():
+            question['review_due'] = millis(question['by']) <= as_of
     if (active and (not trading_portfolio.sale_current(db, active, run)
                     or discipline.get('basis') != holding_view.get('basis') or
                     discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs, run['known_at'])) or
@@ -1650,8 +1652,6 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope,
                                                      at=run['known_at'], db=db, run=run)
-    discipline['open_questions'] = trading_portfolio.holding_questions(
-        discipline, holdings, market_inputs, frozen['payload']['result']['valid_until'])
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
                                   'risk_basis': holding_risk_basis(holdings, market_inputs, run['known_at'])}
     for subject, ref in reuse.items():
@@ -1755,6 +1755,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     trading_decisions.check_joint_reason(conclusion, records, scenarios=trading_portfolio.scenario_effects(assessed))
     from .trading_topup import check_joint_sizing
     assessed['choice'] = trading_portfolio.joint_choice(conclusion, choice, records, assessed)
+    assessed['spot_discipline']['open_questions'] = trading_portfolio.holding_questions(
+        discipline, holdings, market_inputs, frozen['payload']['result']['valid_until'],
+        at=run['known_at'], scope=scope, members=assessed['choice']['members'])
     check_joint_sizing(' '.join([conclusion, *(choice[k] for k in trading_portfolio.CHOICE_FIELDS)]), records)
     changed = trading_portfolio.changed_inputs(db, previous if previous_payload else None, records, interactions=interactions)
     affected = reuse.keys() & changed.keys()

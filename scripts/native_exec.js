@@ -1244,7 +1244,9 @@
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         hedge_options:hedgeOptions(view.work),
-        open_questions:view.work.spot?.open_questions,
+        open_questions:Object.fromEntries(Object.entries(view.work.spot?.open_questions || {}).map(([key,row])=>
+          [key,omit(row,['evidence','limitations'])])),
+        holding_review:'逐项按缺证与反证设改判边界，价值与净卖出分别核。review_due 或原件变化时复核，无变化勿重查。来源见 work.spot.open_questions。',
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),
         case_basis:'因投资风险选择 UNRESOLVED 时同时交 material_risk、reason、gap、opportunity_cost。case_basis 必须是本组 monthly_risks 中实际致因的键，并列入 market_refs。' +

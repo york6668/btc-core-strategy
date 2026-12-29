@@ -1,11 +1,12 @@
 """The joint decision and the specific exposures its choices depend on."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 from . import trading_accounts, trading_decisions as decisions
-from .codec import Conflict, identity, millis, utc
+from .codec import Conflict, identity, millis, stamp, utc
 from .entities import Entities, key
 
 
@@ -430,8 +431,31 @@ def holding_scope(view, selected, *, at):
     return result
 
 
-def holding_questions(discipline, view, inputs, market_end):
-    """Tie unresolved exposures to actual available evidence and the end of the relevant view."""
+def _holding_research(asset):
+    # Research routes, never claims that a document or a price was obtained.
+    if asset == 'BNB':
+        return ('链上原币费用和持续余额、质押净流、销毁和解锁原件',
+                '按同一期间去重的持续需求与净供应重算每枚价值，同量扣费卖出后再配置能否胜过持有')
+    if asset in ('MINIMAXB', 'ZHIPUB'):
+        operations = ('实收、付费转化、推理成本和现金续航' if asset == 'MINIMAXB'
+                      else 'API 和部署分部实收、应收账龄和资本开支')
+        return ('发行人交易所财报、现金流及附注，代币产品权益和退出条款',
+                operations + '能否支持摊薄后每份价值，经汇兑、代币折价和退出成本后与同量净卖出比较')
+    if asset == 'BFUSD':
+        return ('产品正式兑付及赎回规则、抵押品占用、费用和可兑净额',
+                '净赎回额和替代收益能否覆盖放弃的净回报、信用风险和释放抵押品的影响')
+    if asset == 'TRX':
+        return ('链上真实付费及净发行、理财赎回条款、可用量及同量盘口费率',
+                '按可赎数量比较持有期净收益与扣费退出后的替代用途，核对流动性损失')
+    return ('该标的原始权益或供需资料、同量买盘及费用凭据',
+            '同一期间的独立持有价值与同量扣费卖出再配置净值排序是否改变')
+
+
+def holding_questions(discipline, view, inputs, market_end, *, at, scope, members):
+    """Use the original review clock even when a later view refreshes the evidence."""
+    from .trading_delivery import DAY
+    tomorrow = utc(at).astimezone(DAY).date() + timedelta(days=1)
+    daily = stamp(datetime.combine(tomorrow, datetime.min.time(), DAY))
     result = {}
     for review in discipline.get('assessments', {}).values():
         if review.get('decision') != 'UNRESOLVED':
@@ -440,18 +464,52 @@ def holding_questions(discipline, view, inputs, market_end):
             holding = view.get('holdings', {}).get(asset)
             if not holding or not held_exposure(holding):
                 continue
-            sources = [key for key, value in inputs.items() if key.startswith('valuation/')
-                       and asset in value.get('assets', ())]
-            deadlines = [market_end]
+            sources = sorted(k for k, v in inputs.items() if k.startswith('valuation/')
+                             and asset in v.get('assets', ()))
+            ends = [market_end]
+            missing = set() if sources else {'NO_INDEPENDENT_VALUATION'}
+            challenges = []
             for anchor in sources:
+                source = inputs[anchor]
                 for field in ('holding_estimate', 'holding_bounds'):
-                    end = (inputs[anchor].get(field) or {}).get('valid_until')
+                    end = (source.get(field) or {}).get('valid_until')
                     if end:
-                        deadlines.append(end)
-            result[asset] = {'gap': review['limitations'], 'reassess_when': review['reconsider_when'],
-                             'by': min(deadlines, key=millis), 'valuation': sources,
-                             'evidence': ['spot.holdings', 'spot.sale_capacity', 'spot_sale'] +
-                             (['equity_references'] if any(inputs[k].get('nav_comparison') for k in sources) else [])}
+                        ends.append(end)
+                if source.get('assets') == [asset]:
+                    drivers = source.get('value_drivers') or {}
+                    missing.update(drivers.get('gaps') or {})
+                    if drivers.get('test'):
+                        challenges.append(drivers['test'])
+            evidence_until = min(ends, key=millis)
+            deadlines = [daily, evidence_until]
+            plans = set()
+            for subject, policy in scope.items():
+                if policy['kind'] != 'MONTHLY' or asset not in policy['inputs']['weights']:
+                    continue
+                member = members.get(subject) or {}
+                day = member.get('planned_date') or policy.get('planned_date')
+                if day:
+                    plans.add(day)
+                    start = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(policy['calendar']))
+                    if start > utc(at):
+                        deadlines.append(stamp(start))
+                until = member.get('defer_until') or policy.get('deferred_until')
+                if until and millis(until) > millis(at):
+                    deadlines.append(until)
+            prior = (discipline.get('open_questions') or {}).get(asset, {})
+            if prior.get('by'):
+                deadlines.append(prior['by'])
+            lookup, test = _holding_research(asset)
+            result[asset] = {
+                'gap': review['reason'], 'limitations': review['limitations'],
+                'reassess_when': review['reconsider_when'], 'compare': test, 'research': lookup,
+                **({'current_tests': challenges} if challenges else {}),
+                'by': min(deadlines, key=millis), 'evidence_until': evidence_until,
+                'valuation': sources, 'value_gaps': sorted(missing),
+                'exit_gaps': view.get('sale_capacity', {}).get(asset, {}).get('gaps', []),
+                'evidence': ['spot.holdings.' + asset, 'spot.sale_capacity.' + asset,
+                             *('market_inputs.' + source for source in sources)],
+                **({'next_plan': min(plans)} if plans else {})}
     return result
 
 
