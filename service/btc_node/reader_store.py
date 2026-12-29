@@ -14,6 +14,7 @@ from .reader_schema import ARCHIVED
 
 MODE = 'reader.storage'
 NATIVE = 'MYSQL_V1'
+COMMON_HEADERS = ('🏛 公共宏观与事件简报 ', '🏛 公共宏观简报 ')
 
 
 def native(db):
@@ -195,12 +196,64 @@ def _configured(db):
     return config
 
 
+def _cursor_relation(cursor, newest):
+    # The bot offset covers other channels too. Absence of a local row at
+    # the offset is not proof that this channel dropped a message.
+    if newest is None:
+        return 'NO_CHANNEL_UPDATE'
+    if cursor is None or newest > cursor:
+        return 'BEHIND_CHANNEL'
+    return 'AT_CHANNEL' if newest == cursor else 'AHEAD_OF_CHANNEL'
+
+
+def _latest_reports(db, chat):
+    # Use the same newest-parent / newest-child selection and validation as
+    # the analytical reader. No fallback to a previous complete attachment.
+    reader = evidence_reader(db, chat)
+    summaries = {}
+    for item in reader.observations(latest_only=True, asset='all'):
+        asset = item['asset_id']
+        transport = item.get('transport') or {}
+        parent = transport.get('text_message_id')
+        child = transport.get('document_message_id')
+        validation = item.get('validation') or {}
+        status = validation.get('status')
+        if parent is None:
+            state = 'NO_REPORT'
+        elif child is None:
+            state = 'NO_ATTACHMENT'
+        elif item['role'] == 'auxiliary_observation' and status in ('degraded_auxiliary', 'valid_auxiliary'):
+            state = 'DEGRADED' if status == 'degraded_auxiliary' else 'AUXILIARY'
+        elif transport.get('download_status') == 'pending':
+            state = 'PENDING'
+        elif transport.get('download_status') == 'rejected':
+            state = 'REJECTED'
+        else:
+            state = 'UNUSABLE'
+        report = db.one('SELECT version_time FROM collector_messages WHERE chat_id=%s AND message_id=%s',
+                        (chat, parent)) if parent is not None else None
+        summaries[asset] = {'state': state, 'text_at': report['version_time'] if report else None,
+                            'received_at': transport.get('received_at'),
+                            'raw_available_at': transport.get('raw_available_at'),
+                            'dataset_gaps': len(validation.get('dataset_reasons') or {}),
+                            'download_attempts': transport.get('download_attempts')}
+    common = db.one('SELECT version_time FROM collector_messages WHERE chat_id=%s AND '
+                    '(text LIKE %s OR text LIKE %s) ORDER BY message_id DESC LIMIT 1',
+                    (chat, *(header + '%' for header in COMMON_HEADERS)))
+    summaries['COMMON'] = {'state': 'TEXT' if common else 'NO_REPORT',
+                           'text_at': common['version_time'] if common else None}
+    return summaries
+
+
 def status(db):
-    _configured(db)
+    config = _configured(db)
     state = db.one('SELECT last_update_id,last_success_at_utc,last_error_code FROM sync_state WHERE singleton_id=1')
     if state is None:
         raise Conflict('native Docker reader has no durable cursor')
-    return {'backend': NATIVE, **state}
+    newest = db.one('SELECT MAX(update_id) AS newest FROM collector_updates')['newest']
+    return {'backend': NATIVE, **state,
+            'cursor_relation': _cursor_relation(state['last_update_id'], newest),
+            'latest_reports': _latest_reports(db, config['chat_id'])}
 
 
 def observations(settings):

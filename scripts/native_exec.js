@@ -168,6 +168,7 @@
         .replace(/\[([^\]\n]+)\]\((https?:\/\/[^()\s]+)\)/g, '\uE200url\uE202$1\uE202$2\uE201')
         .replace(/<Link ref="([A-Za-z0-9_-]+)" title="([^"]*)"\s*\/>/g, '\uE200url\uE202$2\uE202$1\uE201')
         .replace(/<Link ref="([A-Za-z0-9_-]+)">([^<>\n]+)<\/Link>/g, '\uE200url\uE202$2\uE202$1\uE201')
+        .replace(/<Link url="(https?:\/\/[^"\s<>()]+)">([^<>\n]+)<\/Link>/g, '\uE200url\uE202$2\uE202$1\uE201')
         .replace(/<[Cc]ite ref="([A-Za-z0-9_-]+)"\s*\/>/g, '\uE200cite\uE202$1\uE201')
         .replace(/<[Cc]ite refs=\{(\["[A-Za-z0-9_-]+"(?:,\s*"[A-Za-z0-9_-]+")*\])\}\s*\/>/g,
           (_, refs) => '\uE200cite\uE202' + JSON.parse(refs).join('\uE202') + '\uE201');
@@ -965,10 +966,19 @@
     function adopted(reply) {
       // Return the actual binding and decision, never a guessed status. In
       // particular, adoption or a frozen draft is not a delivery receipt.
+      if (reply?.recorded_by === 'ASSESS_FEEDBACK') {
+        if (!['SILENT','EVIDENCE_LIMITED','REPORT_REQUIRED'].includes(reply.outcome) ||
+            typeof reply.reason !== 'string' || !reply.reason.trim() || !Array.isArray(reply.evidence) ||
+            !Number.isFinite(Date.parse(reply.decided_at)))
+          throw Error('核原反馈评估的实际结果、判断时间及其依据');
+        // Feedback is a run-scoped assessment. It has neither an entity binding
+        // nor a delivery status. A change of outcome must not disappear.
+        return copy(reply);
+      }
       const record = reply?.market_binding ? reply.market : reply;
       const payload = record?.payload;
       if (!record?.digest || !payload || !record.kind || !Number.isInteger(record.version))
-        throw Error('use the original successful market, review, portfolio or independent hedge receipt');
+        throw Error('use the original market, review, portfolio, independent hedge or feedback assessment receipt');
       const identity = pick(record,['kind','object_id','version','digest','business_version']);
       const common = {identity, ...pick(reply,['version_labels','notification_status'])};
       if (record.kind === 'REVIEW' && payload.subject && payload.condition_id && payload.outcome &&
@@ -1168,6 +1178,7 @@
         open_questions:view.work.spot?.open_questions,
         case_basis:'在 market_refs 内独立选择本组 valuation/名称作 case_basis 和 ranking_basis，自动取本轮原文。资金缺口单独判断。',
         account_effect:'仅写 assessment。按提交时复核的个人工作键绑定账户，变动时重看受影响组与保护。',
+        methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback'},
         conditional_pct:'先读每个金额的 conditional_requirements。blocked_by 非空时保留比较，不能作为条件金额。',
         open_orders:'work.planning_funds.spot_settlement.open',
         review_required_for_reuse:'CONTINUE / READY / UNRESOLVED. Changed terms require a new decision.'};
@@ -1801,7 +1812,7 @@
           throw Error('use current monthly subjects with amount strings');
         const group = groups[subject] || {};
         const pairs = work.spot_comparisons?.[subject]?.pairs || {};
-        const refs = group.request?.books || group.partial_books || {};
+        const refs = group.books || group.partial_books || {};
         const evidence = Object.keys(policy.inputs.weights).filter(a =>
           refs[a] && pairs[a] === a + policy.currency).map(a => refs[a]);
         return {monthly_comparison:{subject,amounts,evidence}};
@@ -1839,11 +1850,11 @@
           if (rows[basket].books) result.groups[basket] = {partial_books:rows[basket].books};
           continue;
         }
-        result.groups[basket] = {request:q};
+        result.groups[basket] = {books:q.books};
         active.push(basket);
       }
       const monthly = monthlyRequests(work,result.groups,sizes);
-      const requests = active.map(k=>({topup_comparison:result.groups[k].request}));
+      const requests = active.map(k=>({topup_comparison:rows[k].topup_comparison}));
       const values = await comparisons([...requests,...monthly]);
       for (const [i,basket] of active.entries()) {
         const {gap,result:v} = values[i];
@@ -1851,11 +1862,11 @@
           gaps[basket] = gap;
           continue;
         }
-        const q = result.groups[basket].request;
+        const {books} = result.groups[basket];
         originals.set(basket,copy(v));
         if (!Array.isArray(v.cases)) {
           gaps[basket] = v.gaps || v.reason || 'no comparison cases';
-          result.groups[basket] = {request:q,comparison:v};
+          result.groups[basket] = {books,comparison:v};
           continue;
         }
         const cases = v.cases.map(c => ({
@@ -1868,11 +1879,15 @@
             'by_asset_after_same_fees','missing_vs_retention_pct'])} : {}),
           ...(c.research_only ? {research_fields:Object.keys(c.research_only)} : {})
         }));
-        result.groups[basket] = {request:q,reused_until:rows[basket].valid_until ?? null,
+        result.groups[basket] = {books,reused_until:rows[basket].valid_until ?? null,
           sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
           trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,
           value_support:v.value_support,cases};
       }
+      if (active.length) result.comparison_fields = {
+        WAIT_UNRESOLVED:'逐组取 books。按已核 sizing_basis 选 funding_basis，指定档位给 sizes:[{pct}]。比较金额不填 pct、comparison_pct 或 basket_comparison。不能从测算档位推定买入。',
+        offer:'basket_comparison 仅用于另有完整原权重各腿报价、费用、估值和同一持有期的方案。非买入报价要说明 comparison_pct，BUY 另核 pct 及整组条件。'
+      };
       return {q:result,monthly:monthlyResults(monthly,values.slice(active.length))};
     }
     // Use the same verified personal inputs for the author's selected

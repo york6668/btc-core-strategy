@@ -1535,6 +1535,36 @@ def decision_factors(row, result, cash, cases, access):
     return factors
 
 
+def _comparison_inputs(groups, baskets):
+    """Report all malformed offers before pricing a leg or a budget."""
+    issues = []
+    for group, basket in baskets.items():
+        row = groups[group]
+        if not isinstance(row, dict):
+            continue
+        offer = row.get('basket_comparison')
+        if offer is None:
+            if row.get('comparison_pct') is not None:
+                issues.append(f'{group} 无另行报价，比较档位用 sizes 中的 pct，去掉 comparison_pct')
+            continue
+        legs = offer.get('legs') if isinstance(offer, dict) else None
+        errors = []
+        if (not isinstance(legs, dict) or legs.keys() != basket['weights'].keys()
+                or not all(isinstance(leg, dict) for leg in legs.values())):
+            errors.append('legs 要逐项覆盖 ' + '、'.join(sorted(basket['weights'])))
+        if isinstance(offer, dict) and 'books' in offer:
+            errors.append('盘口引用 books 直接放在组内，不能放进 basket_comparison')
+        if row.get('decision') != 'BUY':
+            try:
+                percent(row['comparison_pct'] if row.get('comparison_pct') is not None else row.get('pct'))
+            except ValueError:
+                errors.append('单独比较报价需要与报价一致的正 comparison_pct')
+        if errors:
+            issues.append(group + ' ' + '，'.join(errors))
+    if issues:
+        raise ValueError('。'.join(issues) + '。仅比较盘口时用 books、funding_basis 及 sizes，不交独立报价字段。')
+
+
 def assess(db, policy, proposal, judgement, selected, market, previous, at, run_ref):
     require_current_topup(policy['inputs'])
     plan = proposal.get('topup') or {}
@@ -1543,6 +1573,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
     recovery = policy['inputs'].get('opportunity_basis') == 'DISCOUNT_RECOVERY'
     if not baskets or not isinstance(inputs, dict) or inputs.keys() != baskets.keys():
         raise ValueError('assess every active scheduled basket separately in topup.groups')
+    _comparison_inputs(inputs, baskets)
     retention = decisions._text(plan.get('retention_reason'), 'why the combined exposure and value of waiting justify this total')
     previous, prior = previous_assessment(previous, policy, at)
     funds = policy.get('planning_funds', {})

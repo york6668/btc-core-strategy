@@ -1,7 +1,7 @@
 """Retire receipt payloads without changing the current report or price history."""
 
 from .codec import identity
-from .reader_store import native
+from .reader_store import COMMON_HEADERS, native
 
 
 PROJECTION_SUMMARY = 'reader.price_projection'
@@ -69,7 +69,7 @@ def obsolete_messages(db, receipts):
     from .reader_store import reader_module
     report_asset = reader_module(db.settings, 'market_reader').report_asset
     def topic(text):
-        if (text or '').startswith(('🏛 公共宏观与事件简报 ', '🏛 公共宏观简报 ')):
+        if (text or '').startswith(COMMON_HEADERS):
             return 'COMMON'
         return report_asset(text)
 
