@@ -2696,13 +2696,21 @@ def invoke(db, method, params):
         return context
     if action == 'personal_ready':
         ready = account_readiness(db, run, release)
-        if params.get('baskets') and ready['account_snapshot']:
-            from . import trading_proportional
+        if (params.get('baskets') or params.get('fund_groups')) and ready['account_snapshot']:
             scope, _ = run_policies(db, run, release, account_ref=ready['account_snapshot'])
             _, values = frozen_market(db, run, with_inputs=True)
-            ready['spot_groups'] = sorted(trading_proportional.spot_comparisons(
-                scope.get('basket-topup'), values, run['known_at']))
-            ready['basket_books'] = _current_basket_books(db, run, ready['market'], params['baskets'])
+            if params.get('baskets'):
+                from . import trading_proportional
+                ready['spot_groups'] = sorted(trading_proportional.spot_comparisons(
+                    scope.get('basket-topup'), values, run['known_at']))
+                ready['basket_books'] = _current_basket_books(db, run, ready['market'], params['baskets'])
+            if params.get('fund_groups'):
+                from .binance_prices import regular_closes
+                snapshot = material(db, run)
+                holdings = {'regular_closes': regular_closes(snapshot, run['known_at'])}
+                groups = fund_quote_groups(scope, values, holdings, run['known_at'])
+                wanted = {asset for key in params['fund_groups'] for asset in groups.get(key, ())}
+                ready['fund_books'] = _current_fund_books(db, run, snapshot, ready, wanted)
         if params.get('protection_book') and ready['account_snapshot']:
             scope, _ = run_policies(db, run, release)
             policy = scope.get(trading_policy.POSITION_SUBJECT)
@@ -3966,6 +3974,56 @@ def _current_protection_book(db, run, market, policy_basis):
     quote.pop('source')
     return {'contract': quote, 'source': source,
             'valid_until': stamp(datetime.fromtimestamp(until / 1000, timezone.utc))}
+
+
+def _current_fund_books(db, run, snapshot, ready, wanted):
+    """Only current personal offers. Reuse cannot advance a price or session clock."""
+    from .trading_entry import ask
+    ref = ready.get('account_snapshot')
+    if (not wanted or not ref or snapshot.get('account_snapshot') != ref
+            or not ready.get('market') or snapshot.get('market_binding') != ready['market']):
+        return {}
+    account = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
+    if not account or reference(account) != ref:
+        raise Conflict('the account binding for the selected fund quotes has changed')
+    basis = {'market': ready['market'], 'run': run['ref']}
+    at = run['known_at']
+    now = max(millis(at), millis())
+    result = {}
+    for asset in sorted(wanted):
+        source = snapshot.get('latest_books', {}).get('execution/equity/' + asset) or {}
+        digest = source.get('digest')
+        if source.get('type') != 'BLOB' or not digest:
+            continue
+        meta = db.metadata('trading.public.' + digest) or {}
+        if (meta.get('digest') != digest or meta.get('run') != identity(run['ref'])
+                or meta.get('execution_basis') != basis or not meta.get('valid_until')):
+            continue
+        receipt = meta.get('direct_book_receipt') or {}
+        try:
+            if (not receipt or not account['recorded_ms'] <= millis(receipt['requested_at'])
+                    <= millis(receipt['received_at']) <= millis(at) or millis(meta['valid_until']) <= now):
+                continue
+            original = _read_source(db, digest, set())
+            if not original or original.get('known_at') != receipt['received_at']:
+                continue
+            quote = original['content']
+            raw = {'asset': asset, 'currency': 'USD', 'source': source, 'quote': quote,
+                   'price': json.loads(quote)['data']['ap']}
+            proof = ask(db, raw, {}, asset, at, 0, execution_basis=basis)
+            if not proof.get('session_verified'):
+                continue
+            cutoff = min(millis(meta['valid_until']), proof['observed_ms'] + 900_000,
+                         millis(receipt['regular_session']['close']))
+        except (Conflict, ValueError, TypeError, KeyError, ArithmeticError):
+            continue
+        if now < cutoff:
+            # Keep the trading calendar and rule originals on the node.
+            session = {k: receipt['regular_session'][k] for k in ('open', 'close')}
+            result[asset] = {'quote': quote, 'source': source,
+                             'receipt': {'received_at': receipt['received_at'], 'regular_session': session},
+                             'valid_until': stamp(datetime.fromtimestamp(cutoff / 1000, timezone.utc))}
+    return result
 
 
 def _current_basket_books(db, run, market, baskets):

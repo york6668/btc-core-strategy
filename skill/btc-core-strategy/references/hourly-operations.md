@@ -160,7 +160,7 @@ MiniMax 和智谱先读 `driver_requests[名称].operating_test.statement`。当
 
 ## 定投与存量
 
-在读过当前账户且已选好试算范围后，用 `h.pricing(标签,p,{baskets,amounts,protect,refresh})` 一起核对。按需提供现货组键数组、各定投组的金额字符串数组映射、是否同时比较保护以及是否主动复价。返回 p、q、monthly 与分次读取相同。不得借用前一工作视图的余额、权重、币种或盘口。缺直接盘口的定投组仍可独立核相同预算下的配置取舍。
+在读过当前账户且已选好试算范围后，用 `h.pricing(标签,p,{baskets,funds,amounts,protect,refresh})` 一起核对。按需提供现货组、美元基金组、各定投组的金额字符串数组映射、是否同时比较保护以及是否主动复价。返回 p、q、monthly 与分次读取相同。不得借用前一工作视图的余额、权重、币种或盘口。缺直接盘口的定投组仍可独立核相同预算下的配置取舍。
 
 先核本轮有效政策、账户和原安排中的风险及恢复条件。上次判断还缺哪项事实，当前有什么新进展、已到的核实时点或实际行动需要它，先确定再查。同一缺口无新证据时沿用原限制。
 
@@ -244,7 +244,7 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 按本组结算币 USDC 或 USDT 直接买入币安现货时，预览和采纳均可在 `books[资产]` 传本轮冻结市场后对应交易对的 `trading.book_quote.source`。服务从原回执核对卖盘、时间和下单规则。换汇或使用其他报价时保留完整的原报价与费用依据。先看系统算出的最低可投额、相邻金额和限制，再决定是否补测其他档位。
 
-美股与黄金组在绑定本轮账户后，于美股常规盘逐项取 `trading.book_quote {symbol:"QQQ",currency:"USD"}`，替换为原组各代码。`books[资产]` 传 `{asset,currency:"USD",source,quote,price,rules?}`，沿用完整回执的 source、quote 与原报文 data.ap。时段以 Nasdaq 为先，仅在超时时用同一标的当日盘表和最新盘内成交交叉核实。卖价与股数只取币安原始盘口。
+美股与黄金组在绑定本轮账户后，于美股常规盘从 h.selection(p).funds 选组。h.pricing 先逐项核同轮同一账户和冻结市场的最新个人报价。q.funds[组键].sessions 按标的列报价事件时间 quote_ms 和原接收时间，复用时另列 reused_until。原价或回执满 15 分钟、被替代或常规盘结束即不可复用。重大事件或原价已不足以支持决定时用 refresh:true 主动复价。公开估值、原股和代币报价不得互代。直接取价时逐项用 `trading.book_quote {symbol:"QQQ",currency:"USD"}`，替换为原组各代码。`books[资产]` 传 `{asset,currency:"USD",source,quote,price,rules?}`，沿用完整回执的 source、quote 与原报文 data.ap。时段以 Nasdaq 为先，仅在超时时用同一标的当日盘表和最新盘内成交交叉核实。卖价与股数只取币安原始盘口。
 
 先核 `receipt.equity_info`。本轮已核美元规则随盘口自动采用。明确未上市或限制交易时停止对应买入比较。接口缺项才用 `trading.evidence` 留存币安[股票交易参数](https://www.binance.com/en/trade-parameters?biz=stocks)原表，传 `rules:{source,header,quote}`，保留原表头和对应代码完整一行、分隔符及所有单位。USDC 限额按本轮汇率换算只作比较。`USD_ORDER_RULES` 仍待核，不得当作美元下单依据。
 

@@ -1810,7 +1810,8 @@
       const assessment = await put('assess_feedback',label,body);
       if (!assessment?.readback_required) return assessment;
       return {...assessment,next:'仍应报告，先按原请求核收。本轮已核仍未决时保留原稿和反馈，处理独立工作后按实结束。' +
-        '不取新游标、不尝试新派发、不更换接收会话。确认原回复后重读反馈和决定再核稿。'};
+        '不取新游标、不尝试新派发、不更换接收会话。确认原回复后重读反馈和决定再核稿。' +
+        '已核仍未决且本轮独立工作已完成时，用 const done=await h.finish()，核 done.state 和 JSON.parse(done.output)。'};
     }
     async function writing() {
       const view = await get('feedback',{writing_inputs:true});
@@ -2150,6 +2151,9 @@
                  member_reviews:reviews, market:w.market, expected_version:w.expected_version},key);
     }
     async function books(label,baskets=[],protect=false,refresh=false) {
+      return selectedBooks(label,baskets,protect,refresh,[],null);
+    }
+    async function selectedBooks(label,baskets,protect,refresh,funds,work) {
       // Each receipt is an independent write. Never prefetch a protection
       // quote in the market phase or let one failed basket silence others.
       if (!Array.isArray(baskets) || new Set(baskets).size !== baskets.length ||
@@ -2157,8 +2161,10 @@
         throw Error('use distinct current spot_comparisons keys');
       if (typeof refresh !== 'boolean' || typeof protect !== 'boolean') throw Error('use protect and refresh as booleans');
       const ready = await get('personal_ready',{
-        ...(baskets.length ? {baskets} : {}), ...(protect && !refresh ? {protection_book:true} : {})});
+        ...(baskets.length ? {baskets} : {}), ...(protect && !refresh ? {protection_book:true} : {}),
+        ...(funds.length && !refresh ? {fund_groups:funds} : {})});
       if (!ready.account_snapshot) throw Error('read bound personal work before pricing execution');
+      const quotes = funds.length ? await fundQuotes(label,funds,work,refresh ? {} : ready.fund_books || {}) : null;
       const rows = {}, gaps = {};
       for (const basket of [...baskets,...(protect ? [null] : [])]) {
         const key = basket ?? 'BTCUSDT-PERP';
@@ -2178,7 +2184,7 @@
           gaps[key] = err.message;
         }
       }
-      return {rows,gaps};
+      return {rows,gaps,...(quotes ? {quotes} : {})};
     }
     // Batch only calculations. Quotes and writes keep their original
     // identities and dependencies. A malformed receipt invalidates the batch.
@@ -2213,8 +2219,8 @@
     async function compare(label,baskets,protect=false,refresh=false) {
       return (await compareSelected(label,baskets,protect,refresh)).q;
     }
-    async function compareSelected(label,baskets,protect,refresh,work,sizes={}) {
-      const {rows,gaps} = await books(label,baskets,protect,refresh);
+    async function compareSelected(label,baskets,protect,refresh,work,sizes={},funds=[]) {
+      const {rows,gaps,quotes} = await selectedBooks(label,baskets,protect,refresh,funds,work);
       // A second quote can move the comparison. Keep the source calculation
       // only in this call so the author can inspect any selected component.
       const originals = new Map();
@@ -2274,6 +2280,7 @@
         WAIT_UNRESOLVED:'逐组取 books。按已核 sizing_basis 选 funding_basis，指定档位给 sizes:[{pct}]。比较金额不填 pct、comparison_pct 或 basket_comparison。不能从测算档位推定买入。',
         offer:'basket_comparison 仅用于另有完整原权重各腿报价、费用、估值和同一持有期的方案。非买入报价要说明 comparison_pct，BUY 另核 pct 及整组条件。'
       };
+      if (quotes) result.funds = quotes;
       return {q:result,monthly:monthlyResults(monthly,values.slice(active.length))};
     }
     // Use the same verified personal inputs for the author's selected
@@ -2286,14 +2293,16 @@
       try { return await operation; }
       finally { pricingOperations.delete(operation); }
     }
-    async function fundQuotes(label,groups,work) {
+    async function fundQuotes(label,groups,work,available) {
       const result = {}, seen = new Map();
       for (const key of groups) {
         const books = {}, sessions = {}, gaps = {}, evidence = [];
         for (const asset of work.fund_quote_groups[key]) {
           if (!seen.has(asset)) {
             try {
-              const item = await put('book_quote',label+'-usd-'+asset,{symbol:asset,currency:'USD'});
+              const prior = available[asset];
+              const reuse = prior && Date.parse(prior.valid_until) > Date.now();
+              const item = reuse ? prior : await put('book_quote',label+'-usd-'+asset,{symbol:asset,currency:'USD'});
               const {source,receipt,quote} = item;
               let data;
               try { data=JSON.parse(quote)?.data; } catch {}
@@ -2305,7 +2314,8 @@
                   !(Date.parse(open)<=at && at<Date.parse(close)))
                 throw error('UNKNOWN','book_quote','核对原始美元基金凭据、代码、卖价和时段。不要重发。');
               seen.set(asset,{book:{asset,currency:'USD',source,quote,price:data.ap},
-                              session:{open,close,received_at:receipt.received_at}});
+                              session:{open,close,received_at:receipt.received_at,quote_ms:data.T,
+                                ...(reuse ? {reused_until:prior.valid_until} : {})}});
             } catch (err) {
               if (err.state !== 'REJECTED') throw err;
               seen.set(asset,{gap:err.message});
@@ -2360,10 +2370,8 @@
       check(p);
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
-      const quotes = await fundQuotes(label,funds,p.work);
-      const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts);
-      if (funds.length) q.funds = quotes;
-      for (const [key,row] of Object.entries(quotes)) {
+      const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
+      for (const [key,row] of Object.entries(q.funds || {})) {
         if (monthly[key]) monthly[key].evidence=[...(monthly[key].evidence || []),...row.evidence];
       }
       const missing = new Set();

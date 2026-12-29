@@ -367,6 +367,7 @@ TRADING_FIELDS = {
          'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}, ['key'])}, []),
     'personal_ready': ({
         'baskets': {**STRINGS, 'description': 'Active cash baskets to check for unexpired same-run books.'},
+        'fund_groups': {**STRINGS, 'description': 'Selected monthly groups to check for current same-run USD fund quotes.'},
         'protection_book': {'type': 'boolean', 'description': 'Latest unused BTCUSDT-PERP decision quote under 60 seconds old '
                             'for the bound market, policy and account. Never a dispatch quote.'}}, []),
     'import_accounts': ({}, []),
