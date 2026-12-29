@@ -317,7 +317,9 @@ def intraday_presentation(db, document, base, notices, market, other_subjects, *
     findings = market['payload']['result'].get('findings', {})
     for item, finding in findings.get('markets', {}).items():
         path = 'market.' + item
-        if path not in protected and finding['conclusion'] in base['modules'].get('market', {}).get(item, ''):
+        prior = base['modules'].get('market', {}).get(item, '')
+        # An unchanged conclusion may conceal a different basis or risk.
+        if path not in protected and modules['market'].get(item) == prior and finding['conclusion'] in prior:
             cuts[path] = [finding['conclusion']]
     changed_markets = {p.split('.', 1)[1] for p in affected if p.startswith('market.')}
     risks = reader_risks(findings.get('risks', []))

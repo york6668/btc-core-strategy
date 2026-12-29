@@ -547,6 +547,30 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
     return result
 
 
+def _holding_arguments(reviews):
+    """Return all missing comparisons together, before pricing or recording any member."""
+    required = ('reason', 'countercase', 'alternative', 'tradeoff', 'reconsider_when', 'limitations')
+    problems, arguments = {}, {}
+    for name, row in reviews.items():
+        if not isinstance(row, dict):
+            raise ValueError('each holding assessment must be an object')
+        fields = {k: row[k].strip() for k in required if isinstance(row.get(k), str) and row[k].strip()}
+        arguments[name] = fields
+        missing = [k for k in required if k not in fields]
+        impact = row.get('report_impact')
+        if row.get('decision') == 'UNRESOLVED' and (not isinstance(impact, str) or not impact.strip()):
+            missing.append('report_impact')
+        if missing:
+            problems.setdefault('缺 ' + ', '.join(missing), []).append(name)
+        for a, b in (('countercase', 'reconsider_when'), ('tradeoff', 'reason')):
+            if a in fields and fields[a] == fields.get(b):
+                problems.setdefault(a + ' 复用了 ' + b, []).append(name)
+    if problems:
+        raise ValueError('。'.join(issue + '（' + ', '.join(names) + '）' for issue, names in problems.items())
+                         + '。逐项比较当前持有和净退出。countercase 写最强反证，tradeoff 写释放资金的去向、费用和放弃的收益。')
+    return arguments
+
+
 def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None):
     if not isinstance(raw, dict) or 'decision' in raw:
         raise ValueError('supply spot_discipline.reason and assessments only for the action. '
@@ -556,6 +580,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
     if not isinstance(reviews, dict):
         raise ValueError('spot_discipline.assessments must be an object keyed by assessment name. '
                          'Give assets and compare holding and reduction even for HOLD')
+    arguments = _holding_arguments(reviews)
     coverage = holding_scope(view, selected, at=at)
     required = set(coverage['required'])
     reviewed, unresolved = set(), set()
@@ -564,7 +589,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
                 and (v.get('holding_case') or {}).get('state') == 'IMPAIRED'
                 for asset in v.get('assets', ())}
     for name, review in reviews.items():
-        if not isinstance(review, dict) or not isinstance(review.get('assets'), list):
+        if not isinstance(review.get('assets'), list):
             raise ValueError('each holding assessment identifies its actual assets')
         if not review['assets'] or not all(isinstance(a, str) for a in review['assets']):
             raise ValueError('identify each instrument in work.spot.assessment_scope.required')
@@ -577,8 +602,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         action = review.get('decision')
         if action not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
             raise ValueError('each exposure needs its own holding decision')
-        fields = {k: decisions._text(review.get(k), 'holding assessment ' + k)
-                  for k in ('reason', 'countercase', 'alternative', 'tradeoff', 'reconsider_when', 'limitations')}
+        fields = arguments[name]
         valuation = selected.get(review.get('source'), {})
         if impaired.intersection(assets):
             if not review.get('report_impact'):
@@ -627,8 +651,6 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         normalized[name] = {**fields, **source, 'assets': sorted(assets), 'decision': action}
         if review.get('report_impact'):
             normalized[name]['report_impact'] = decisions._text(review['report_impact'], 'material limitation and its decision impact')
-        if action == 'UNRESOLVED' and not review.get('report_impact'):
-            raise ValueError('explain the unresolved exposure beside its reported action using report_impact')
     if reviewed != required:
         raise Conflict('holding comparison omits exposures: ' + ', '.join(sorted(required - reviewed)))
     result.update(assessments=normalized, unresolved_assets=sorted(unresolved),

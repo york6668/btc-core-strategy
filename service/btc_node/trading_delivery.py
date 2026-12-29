@@ -2250,11 +2250,15 @@ def attempt_review(db, *, destination, run_ref, attempt):
     row = _by_id(db, attempt['report_id'], REPORT)
     report = row['payload']
     sent = report.get('attempt') or {}
-    if (report['report_id'] != attempt['report_id'] or _channel(report['destination']) != _channel(destination)
-            or sent.get('destination') != _receiver(report) or sent.get('run_ref') != run_ref
-            or sent.get('attempt_id') != _text(attempt['attempt_id'], 'original attempt id')):
-        raise Conflict('match this run, destination, report and exact send attempt')
     state = report['status']
+    # A new run owns its own work, but can reconcile an outstanding
+    # display in the original channel. Never use today's route in its place.
+    recoverable = row['active'] and state in ('SENDING', 'UNKNOWN') and sent.get('run_ref')
+    if (report['report_id'] != attempt['report_id'] or report['destination'] != destination
+            or sent.get('destination') != _receiver(report)
+            or (sent.get('run_ref') != run_ref and not recoverable)
+            or sent.get('attempt_id') != _text(attempt['attempt_id'], 'original attempt id')):
+        raise Conflict('match the original channel, report and exact outstanding or current send attempt')
     result = {**attempt, 'status': state, 'ready_to_send': False}
     if state == 'DELIVERED':
         receipt = report['receipt']
@@ -2270,7 +2274,8 @@ def attempt_review(db, *, destination, run_ref, attempt):
         binding['request'] = {k: original[k] for k in ('request_ref', 'request_started_at')}
     return {**result, 'destination': _receiver(report), 'attempt': binding,
             'body_hash': report['body_hash'], 'body': _body(db, report), 'request_prefix': _request_body(''),
-            'transport': report.get('transport'), 'unconfirmed': report.get('unconfirmed')}
+            'transport': report.get('transport'), 'unconfirmed': report.get('unconfirmed'),
+            **({'observed_prefix': report['partial_readback']['assistant']} if report.get('partial_readback') else {})}
 
 
 def check_displayed_correction(db, destination, original, event):

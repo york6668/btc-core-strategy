@@ -695,6 +695,14 @@
           continue;
         }
         const paths = names.filter(x=>x.startsWith(name+'.')).map(x=>x.split('.').slice(1));
+        const helper = {};
+        for (const path of paths) {
+          if (name === 'assess_feedback' && path.length === 1 && path[0] === 'same_spot_reason') {
+            helper.same_spot_reason = '仅传 h.assess(标签,f,{outcome,reason,evidence,same_spot_reason})。' +
+              '实收与本轮逐项比较确无实质变化时，助手按原底稿和组合绑定 unchanged_spot_risk。';
+            path[0] = 'unchanged_spot_risk';
+          }
+        }
         const keys = [...new Set(paths.map(path=>path[0]))];
         const available = Object.keys(original.fields);
         const unknown = keys.filter(k=>!Object.hasOwn(original.fields,k));
@@ -712,6 +720,7 @@
           enclosing[path.join('.')] = path.slice(0,depth).join('.');
         }
         out[name] = copy({required:original.required,available,fields:pick(original.fields,keys),
+          ...(Object.keys(helper).length && {helper}),
           ...(Object.keys(enclosing).length && {defined_at:enclosing})});
       }
       return out;
@@ -956,6 +965,12 @@
             if (blockedAttempt(entry,view.dispatch_blocked))
               return {...pick(entry,['report_id','status','run_ref','obligation_ids','attempt_count','receipt','reason']),
                 attempt:pick(entry.attempt,['attempt_id','anchor_ref','started_at','destination'])};
+            if (['SENDING','UNKNOWN'].includes(entry.status) && entry.attempt?.attempt_id)
+              return {...pick(entry,['report_id','status','run_ref','obligation_ids','attempt_count']),
+                attempt:pick(entry.attempt,['attempt_id','started_at','run_ref']),
+                last_check:entry.unconfirmed?.checked_at,
+                next:'本轮用 h.readback(标签,report_id,attempt.attempt_id,本人核验身份) 核原请求一次。' +
+                  '仅原地址，未决保留，不重复查询、不再派发。'};
             const row = omit(entry,['document']);
             if (row.attempt?.request) row.attempt = {...row.attempt,request:omit(row.attempt.request,['request_body'])};
             return row;
@@ -1247,7 +1262,10 @@
         hedge_options:hedgeOptions(view.work),
         open_questions:Object.fromEntries(Object.entries(view.work.spot?.open_questions || {}).map(([key,row])=>
           [key,omit(row,['evidence','limitations'])])),
-        holding_review:'逐项按缺证与反证设改判边界。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。review_due 或原件变化时复核，来源见 work.spot.open_questions。',
+        holding_review:'每项含 assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations。' +
+          'countercase 写最强反证，tradeoff 比较净退出、改用资金与放弃的收益，分别区别于改判条件和持有理由。' +
+          '未决也要比较，另写 report_impact。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
+          'review_due 或原件变化时复核，来源见 work.spot.open_questions。',
         price_sources:'h.pricing 可按 selection 选 baskets、funds、amounts。美元基金只放 funds。用返回的 monthly[组].evidence 或 q.funds[组].evidence 原引用，勿抄摘要。每个 UNRESOLVED 均要本项 result.gap，含补仓总项。',
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),
@@ -1504,6 +1522,7 @@
         hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
         ...(!f.daily_due && !f.obligations?.length && f.base_report_id && !f.allocation_correction_due ?
           {direct_update:'无已登记义务且非应发日报。确有新变化时用已采纳决定的 digest 作 event_ref，附 change {base_report_id,path,before,after,impact}。实质不变时不创建通知。'} : {}),
+        ...(f.spot_risk_comparison ? {assess_spot:'核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。'} : {}),
         feedback:concise(f)};
       return {p,f,summary,notices:notices(f)};
     }
@@ -1567,7 +1586,9 @@
       const a = r.attempt, dest = r.destination, id = dest?.thread_id;
       if (!id || !a?.anchor_ref || !r.body || !r.request_prefix || !Number.isFinite(Date.parse(a.started_at)))
         throw error('UNKNOWN','feedback','inspect the original receipt and current status');
-      const stop = reason => ({status:r.status,confirmed:false,reason,report_id,attempt_id});
+      const stop = (reason,status=r.status,observed) => ({status,confirmed:false,reason,report_id,attempt_id,
+        ...(observed && {displayed:observed.length,expected:r.body.length}),
+        ready_to_send:false,next:'保留原尝试和反馈。已核过该请求，本轮不再重复查询。后轮核实原地址，禁止重发。'});
       const timestamp = sec => new Date(Math.floor(sec * 1000)).toISOString();
       const plain = s => s.replace(/([^\r\n])\n$/,'$1');
       let pending = 'NO_NEW_TURN';
@@ -1609,9 +1630,16 @@
             !Number.isFinite(t.completedAt) || t.completedAt < t.startedAt || t.completedAt*1000 > Date.now() ||
             reply.toolCalls?.length || reply.tool_calls?.length) return stop('CHECK_ORIGINAL_REPLY');
         const restored = reply.text.replace(/\ue200url\ue202([^\ue200\ue201\ue202]+)\ue202(https?:\/\/[^\ue200\ue201\ue202]+)\ue201/g,'[$1]($2)');
-        if (plain(restored) !== plain(r.body)) {
-          if (plain(r.body).startsWith(plain(restored))) continue;
-          return stop('CHECK_DISPLAY_DIFFERENCE');
+        const prefix = plain(restored) !== plain(r.body);
+        if (prefix) {
+          if (!plain(r.body).startsWith(plain(restored))) return stop('CHECK_DISPLAY_DIFFERENCE');
+          // The native completion flag can precede the rest of a streamed
+          // answer. Only record a literal prefix, never infer interruption.
+          if (Date.now() < Date.parse(a.started_at)+75000) continue;
+          if (!r.body.startsWith(restored) || !restored.trim()) return stop('REPLY_PENDING');
+          const seen = r.observed_prefix;
+          if (seen?.record_ref === reply.id && seen.parent_request_ref === q.id && seen.body === reply.text)
+            return stop('REPLY_PREFIX',r.status,restored);
         }
         const common = {attempt_id,destination:dest,request_ref:q.id};
         if (!a.request) {
@@ -1624,8 +1652,10 @@
           checked_at:new Date().toISOString(),
           assistant:{record_ref:reply.id,parent_request_ref:q.id,role:'assistant',completed:true,tool_calls:[],
             completed_at:timestamp(t.completedAt),body:reply.text},
-          review:{reviewer_role:'MAIN',agent_id,source_hash:r.body_hash,bindings:[],checks:{},unresolved_issues:[]}
+          review:{reviewer_role:'MAIN',agent_id,source_hash:r.body_hash,bindings:[],checks:{},
+            unresolved_issues:prefix ? [{kind:'INCOMPLETE_PREFIX',record_ref:reply.id}] : []}
         }});
+        if (prefix) return stop('REPLY_PREFIX',recorded.status,restored);
         return {...pick(recorded,['status','text_match','receipt_link']),
           confirmed:recorded.status === 'DELIVERED' && !!recorded.receipt_link};
       }
@@ -1705,7 +1735,9 @@
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
           supersedes:'替换未发送稿用 {report_id,reason} 并保留原义务。保护风险已复评时核 draft.reassessed_risks 和新原文，旧草稿条件不入正文。',
           presentation:'可省略。突出原文用 presentation:{lead:{path,quote},additional_lead:[{path,quote}]}，附加至多两项。',
-          public:'公开稿已冻结。市场原句、market_sources 和对应的 reviewed_unchanged 均在市场阶段处理。'},
+          public:'公开稿已冻结。原决定见 view.writing_inputs.public.findings，核 draft.display 和 draft.body。' +
+            '盘中更新的 shortened 只对未改的市场段落保留结论。deduplicated 表示原文已在本稿其他位置呈现。' +
+            'market_sources 和对应的 reviewed_unchanged 均在市场阶段处理。'},
         changes:{
         allocation:fields.filter(key=>!(key in generated)),
         generated:Object.keys(generated),

@@ -3732,8 +3732,12 @@ def feedback(db, run, release, action, params):
                 return {'base_report_id': document['base_report_id'], 'assessed_at': document['assessed_at'],
                         'risk_update': next(entry['text'] for entry in document['risk_updates']
                                             if entry['event_ref'] == support['event_ref'])}
+            layout = document.get('presentation') or {}
             return {'body': body, 'assessed_at': document['assessed_at'],
                     'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],
+                    'display': {'shortened': sorted(layout.get('shorten', {})),
+                                'deduplicated': sorted(layout.get('deduplicated', {})),
+                                'omit_budget_balance': bool(document.get('omit_budget_balance'))},
                     **({'position_line': position_line} if position_line else {}),
                     **({'covered_position_obligations': sorted(bound_directions)} if bound_directions else {}),
                     **({'reassessed_risks': sorted(renewed)} if renewed else {}),
