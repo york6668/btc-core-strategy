@@ -2685,6 +2685,13 @@ def _flat_hedge_focus(result, judgement):
     return dict(focus)
 
 
+def position_options(view, *, original):
+    main_contract = (view.get('account'), view.get('wallet'), view.get('instrument')) == ('MAIN', 'USDⓈ-M', 'BTCUSDT')
+    absent = view.get('status') == 'ABSENT' and (not original or main_contract)
+    feasible = {'KEEP', 'INCREASE'} if absent else SHORT_DIRECTIONS | {'EXIT'}
+    return main_contract, absent, feasible
+
+
 def _position(database, judgement, applied_policy, policy, result, *, subject, market_inputs, at,
               market=None, run_ref=None):
     from . import trading_hedge
@@ -2694,11 +2701,9 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
     confirmation = policy.get('position_confirmation') if original else None
     confirmed_closed = confirmation is not None and confirmation['status'] == 'ABSENT'
     can_cover = choice == 'REDUCE' and not confirmed_closed
-    main_contract = (view.get('account'), view.get('wallet'), view.get('instrument')) == ('MAIN', 'USDⓈ-M', 'BTCUSDT')
-    absent = view.get('status') == 'ABSENT' and (not original or main_contract)
+    main_contract, absent, feasible = position_options(view, original=original)
     observed = bool(confirmation and main_contract and confirmation.get('source') in MAIN_POSITION_SOURCES
                     and confirmation.get('status') == view.get('status') and view.get('status') in ('PRESENT', 'ABSENT'))
-    feasible = {'KEEP', 'INCREASE'} if absent else SHORT_DIRECTIONS | {'EXIT'}
     if original and (choice == 'NO_POSITION' or absent and not observed):
         raise ValueError('compare opening and staying flat from direct, current main-wallet evidence')
     if original and not observed and choice in feasible:

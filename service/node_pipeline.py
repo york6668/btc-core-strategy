@@ -194,6 +194,7 @@ def daily(config, day, baseline=None):
     comparison = compare_day(day, registry, window)
     comparison['usage'] = daily_usage(config, registry, window, comparison, baseline)
     comparison['maintenance'] = window.get('maintenance')
+    comparison['host_capacity'] = window.get('host_capacity')
     comparison['complete_receipts'] = len(window.get('complete_receipts', ()))
     return comparison
 

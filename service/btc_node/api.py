@@ -189,14 +189,8 @@ def dispatch(settings, request):
     if method == 'host.capacity':
         db=Database(settings)
         try:
-            with db.writer(),db.transaction():
-                db.metadata('capacity.host',params,write=True)
-                history=db.metadata('capacity.host.daily') or []
-                prior=[r for r in history if r['day'] != params['day']]
-                if prior:
-                    params={**params,'mysql_growth_bytes':params['mysql_allocated_bytes']-prior[-1]['mysql_allocated_bytes']}
-                db.metadata('capacity.host.daily',(prior+[params])[-2:],write=True)
-                return {'recorded_day':params['day']}
+            from .lifecycle import record_host_capacity
+            return record_host_capacity(db,params)
         finally:db.close()
     if method == 'pipeline.status':
         from .acceptance import pipeline

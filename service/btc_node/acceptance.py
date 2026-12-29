@@ -247,6 +247,8 @@ def window(db, *, day):
                        if entry.get('complete_day') == day and entry.get('link')})
     return {'day': day, 'timezone': 'Asia/Tokyo', 'start': stamp(begin), 'end_exclusive': stamp(end),
             'runs': runs, 'maintenance': maintenance, 'complete_receipts': complete,
+            'host_capacity': next(({k:v for k,v in r.items() if k!='native_logs'}
+                                   for r in (db.metadata('capacity.host.daily') or []) if r['day']==day), None),
             'capacity': measured or next((r for r in (db.metadata('capacity.daily') or []) if r['day'] == day), None),
             'pending_now': db.rows("SELECT operation_id,status FROM operations WHERE status<>'COMMITTED'"),
             'meaning': 'Verify actual decisions, delivery, gaps, and comparable usage independently of operation counts.'}
@@ -324,6 +326,9 @@ def record(db, *, day, checks):
                 or not verified.get('selection') or not verified.get('recovery')
                 or (verified.get('capacity') or {}).get('allocated_file_bytes_status') != 'MEASURED'):
             raise Conflict('verify the original automatic collection, current references and measured file usage')
+        host = snapshot.get('host_capacity') or {}
+        if host.get('growth_status') != 'COMPARABLE' or type(host.get('net_growth_bytes')) is not int:
+            raise Conflict('verify comparable daily host files, recovery, logs and database allocations')
     state['days'][day] = {'reviewed_at': stamp(), 'checks': reviewed,
                           'snapshot_digest': db.put_blob(encode(snapshot)), 'valid': True}
     db.metadata('acceptance', state, write=True)

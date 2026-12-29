@@ -332,7 +332,10 @@ def personal(context, snapshot):
     advice = dict(hedge)
     if hedge.get('policy'):
         from .trading_policy import POSITION_SUBJECT
+        from .trading_decisions import position_options
         policy = hedge['policy']
+        _, _, feasible = position_options(policy.get('account_view') or {}, original=True)
+        advice['directions'] = sorted(feasible)
         advice.update(subject=POSITION_SUBJECT,
                       expected_version=(hedge.get('current') or {}).get('version', 0), policy_basis=policy['basis'],
                       policy=omit(policy, 'account_view'),

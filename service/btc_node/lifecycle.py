@@ -189,6 +189,58 @@ def allocated(paths):
     return total
 
 
+def host_capacity_record(sample, history):
+    """Only consecutive Japanese days measured against the same roots have a daily delta."""
+    parts=sample['file_allocation']
+    keys={'objects','backup_only','service','node_extra','native_log'}
+    if (set(parts)!=keys or any(type(n) is not int or n<0 for n in
+            (*parts.values(),sample['mysql_allocated_bytes'],sample['retained_log_stream_bytes'],
+             sample['managed_allocated_bytes'])) or sample['native_log_allocated_bytes']!=parts['native_log']
+            or sample['node_extra_allocated_bytes']!=parts['node_extra']
+            or sample['managed_allocated_bytes']!=sum(parts.values())+sample['mysql_allocated_bytes']):
+        raise ValueError('allocation must separate recovery links and exclude logical log stream bytes')
+    scope=sample['scope_digest']
+    if not isinstance(scope,str) or len(scope)!=64 or any(c not in '0123456789abcdef' for c in scope):
+        raise ValueError('use the scope of this host measurement')
+    start,end=(datetime.fromisoformat(sample[key]) for key in ('started_at','measured_at'))
+    if (not start.tzinfo or not end.tzinfo or start>end
+            or any(t.astimezone(JST).date().isoformat()!=sample['day'] for t in (start,end))):
+        raise ValueError('one dated host measurement is required')
+    result=dict(sample)
+    for k in ('comparison_day','interval_seconds','net_growth_bytes','file_growth','mysql_growth_bytes'):
+        result.pop(k,None)
+    if history and datetime.fromisoformat(history[-1]['measured_at'])>end:
+        raise Conflict('a more recent host capacity sample is already recorded')
+    prior=next((item for item in reversed(history) if item['day']!=sample['day']),None)
+    if not prior or not prior.get('scope_digest'):
+        result['growth_status']='BASELINE'
+    elif prior['day']!=(end.astimezone(JST).date()-timedelta(days=1)).isoformat():
+        result['growth_status']='DAY_GAP'
+    elif prior['scope_digest']!=scope:
+        result['growth_status']='SCOPE_CHANGED'
+    else:
+        result.update(growth_status='COMPARABLE',comparison_day=prior['day'],
+            interval_seconds=(end-datetime.fromisoformat(prior['measured_at'])).total_seconds(),
+            mysql_growth_bytes=sample['mysql_allocated_bytes']-prior['mysql_allocated_bytes'],
+            file_growth={k:v-prior['file_allocation'][k] for k,v in parts.items()},
+            net_growth_bytes=sample['managed_allocated_bytes']-prior['managed_allocated_bytes'])
+        if result['net_growth_bytes']!=sum(result['file_growth'].values())+result['mysql_growth_bytes']:
+            raise Conflict('the previous allocation does not reconcile')
+    return result
+
+
+def record_host_capacity(db, sample):
+    with db.writer(),db.transaction():
+        history=db.metadata('capacity.host.daily') or []
+        record=host_capacity_record(sample,history)
+        prior=[r for r in history if r['day']!=record['day']]
+        db.metadata('capacity.host',record,write=True)
+        # Keep the three-day acceptance window and the preceding comparison day.
+        db.metadata('capacity.host.daily',(prior+[record])[-4:],write=True)
+        return {'recorded_day':record['day'],'scope_digest':record['scope_digest'],
+                'managed_allocated_bytes':record['managed_allocated_bytes'],'growth_status':record['growth_status']}
+
+
 def record_capacity(db, *, now=None, measured=None):
     """Record daily logical growth and live filesystem pressure without a walk."""
     headroom = filesystem_headroom([db.blobs.root, *db.settings.get('capacity_paths', [])])

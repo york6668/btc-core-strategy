@@ -1243,6 +1243,7 @@
       return {pricing:{...selection(view),order:'先按所选键 h.pricing(标签,p,选项)，后按需 h.sample(原项)。取样后更新 p，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
+        hedge_options:hedgeOptions(view.work),
         open_questions:view.work.spot?.open_questions,
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),
@@ -1496,7 +1497,10 @@
         ...pick(f,['dispatch_blocked','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids']),
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
-        hedge:pick(p.work.hedge || {},['review','expected_version']),feedback:concise(f)};
+        hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
+        ...(!f.daily_due && !f.obligations?.length && f.base_report_id && !f.allocation_correction_due ?
+          {direct_update:'无已登记义务且非应发日报。确有新变化时用已采纳决定的 digest 作 event_ref，附 change {base_report_id,path,before,after,impact}。实质不变时不创建通知。'} : {}),
+        feedback:concise(f)};
       return {p,f,summary,notices:notices(f)};
     }
     async function receiver(f, job, threadId) {
@@ -1847,10 +1851,37 @@
       return {...item, subject:member.subject, expected_version:member.expected_version,
               policy_basis:member.policy_basis, evidence};
     }
+    function hedgeOptions(work) {
+      const actions = work?.hedge?.directions;
+      if (!actions?.length) return;
+      return {actions,direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
+        alternative:'unit_assessment.protection.alternative 从以上动作选最强备选的代码，与本次 decision 不同。'};
+    }
+    function hedgeJudgement(work, result) {
+      const options = hedgeOptions(work);
+      if (!options?.actions.includes(result.decision)) return result;
+      const raw = result.direction_comparison, reasons = {}, issues = [];
+      if (!raw || typeof raw!=='object' || Array.isArray(raw) ||
+          Object.keys(raw).some(k=>!options.actions.includes(k)))
+        issues.push('direction_comparison 按本次可选动作列出 '+options.actions.join('、'));
+      for (const action of options.actions) {
+        const value = raw?.[action];
+        const text = value && typeof value==='object' && !Array.isArray(value) &&
+          Object.keys(value).length===1 && Object.hasOwn(value,'reason') ? value.reason : value;
+        if (typeof text!=='string' || !text.trim()) issues.push(action+' 需净得失原文');
+        else reasons[action]=text;
+      }
+      const allowed = options.actions.filter(k=>k!==result.decision);
+      if (!allowed.includes(result.unit_assessment?.protection?.alternative))
+        issues.push(options.alternative+' 可选 '+allowed.join('、'));
+      if (issues.length) throw error('NOT_SUBMITTED','hedge_advice',issues.join(' '));
+      return {...result,direction_comparison:reasons};
+    }
     async function hedge(label, key, item) {
       if (!key) throw Error('bind the personal work key');
       const {work:w} = await get('personal',{view:'work',key});
       const d = decision(w,w.hedge,item);
+      d.result = hedgeJudgement(w,d.result);
       const unit = d.result.unit_assessment;
       if (unit) {
         const source = unit.cycle_basis?.source, quote = unit.cycle_basis?.quote;
@@ -2160,6 +2191,15 @@
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts);
+      const missing = new Set();
+      for (const policy of Object.values(p.work.policies || {})) {
+        if (policy.kind!=='TOPUP') continue;
+        for (const name of Object.keys(policy.baskets || {}))
+          if (!q.groups[name]?.cases?.length) missing.add(name);
+      }
+      if (missing.size) q.without_cases = {baskets:[...missing],
+        review:'本次未得到这些组的比较档位。先核整组报价或用 sizes 提供档位和成本。已有预算但价值未决且连参考档也无法测算时，说明具体 recovery.path_gap。'};
+      if (protect) q.hedge_options=hedgeOptions(p.work);
       return {p,q:{...pick(p.work,['displayed_topup','product_evidence']),...q},monthly};
     }
     async function monthly(work,quotes,sizes) {
