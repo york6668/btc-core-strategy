@@ -832,6 +832,9 @@
       if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
       if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
       const summary = {day:history?.day, receipt:personal.assistant_review_receipt,gaps,pending,
+        ...(history?.readback_required ? {readback_required:history.readback_required,
+          verify:'本轮尚未核过的原尝试，直接按 attempts 的 report_id 和 attempt_id 调用 h.readback。' +
+            '核实完整回复后重读反馈和个人资料。仍未决时只继续独立工作，不再派发。'} : {}),
         latest:report && omit(report,['body','policy']),yesterday:yesterday && omit(yesterday,['body','policy']),
         changes:history?.changes, ...(history?.outcomes ? {outcomes:omit(history.outcomes,['reliability'])} : {}),
         reports:items.map(r=>({

@@ -201,13 +201,13 @@ def _body(db, value):
     return db.blobs.get(value['body_hash']).decode('utf-8')
 
 
-def _records(db, destination):
+def _records(db, destination, *, recorded_through=None):
     channel = _channel(destination)
     rows = db.rows('SELECT object_id FROM entities WHERE kind=%s AND scope=%s AND product IN (%s,%s) AND active=1',
                    ('DELIVERY', 'PERSONAL', channel, PERSONAL_FEEDBACK))
     for row in rows:
         item = Entities(db).get('DELIVERY', row['object_id'])
-        if item is not None:
+        if item is not None and (recorded_through is None or item['recorded_ms'] <= recorded_through):
             yield item['payload']
 
 
@@ -1584,6 +1584,12 @@ def report_reviews(db, destination, run):
     end = start + timedelta(days=1)
     source = report_base(db, destination, identity_only=True)
     result = {'day': today.isoformat(), 'latest': None, 'yesterday': None, 'changes': {}}
+    # Report reviews run after market freeze and account binding. Identify
+    # unresolved attempts separately from the editions that were received.
+    active = _records(db, destination, recorded_through=millis(now))
+    waiting = _dispatch_constraints(active, destination, now).get('readback_required')
+    if waiting:
+        result['readback_required'] = waiting
     credited = db.metadata(_day_key(destination, result['day']))
     if not credited or millis(credited['completed_at']) > millis(now):
         from .trading_outcomes import daily_outcomes
