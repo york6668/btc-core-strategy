@@ -640,7 +640,7 @@
     // several operations together. Never re-submit a missing receipt.
     // Only release-owned instructions are read here. No directory walks,
     // dynamic paths, persistent cache, or request data in command arguments.
-    const topics = ['项目','闭环','决定','因子','行情核对','公开提交','个人提交','复评提交','交付提交',
+    const topics = ['主任务','策略','项目','闭环','决定','因子','行情核对','公开提交','个人提交','复评提交','交付提交',
       '公开取证','市场采用','市场字段','产品估值','周期核对','账户与成本','定投与存量','补仓与资金',
       '保护','组合采用','有效复评','成稿与实收','原生投递回执'];
     const manuals = new Map();
@@ -657,7 +657,8 @@
           throw Error('select the relevant pinned chapters together; check the original command if incomplete');
         const material = JSON.parse(r.output);
         for (const name of missing) {
-          if (!/^#{1,3} /.test(material[name])) throw Error('missing original chapter: '+name);
+          const heading = name === '策略' ? /^---\r?\nname: btc-core-strategy\r?\n[\s\S]*?\r?\n---\r?\n\s*# / : /^#{1,3} /;
+          if (!heading.test(material[name])) throw Error('missing original chapter: '+name);
           manuals.set(name,material[name]);
         }
       }
@@ -689,13 +690,10 @@
           definitions.set(k,data[k]);
         }
       }
+      const missed = {};
       for (const name of selected) {
         if (!definitions.has(name)) continue;
         const original = definitions.get(name);
-        if (names.includes(name)) {
-          out[name] = copy(original);
-          continue;
-        }
         const paths = names.filter(x=>x.startsWith(name+'.')).map(x=>x.split('.').slice(1));
         const helper = {};
         for (const path of paths) {
@@ -708,14 +706,23 @@
         const keys = [...new Set(paths.map(path=>path[0]))];
         const available = Object.keys(original.fields);
         const unknown = keys.filter(k=>!Object.hasOwn(original.fields,k));
-        if (name === 'personal' && unknown.includes('spot_order'))
-          throw Error('现货委托取 p.work.planning_funds.spot_settlement.open。可卖量取 p.work.spot.sale_capacity。' +
-            '其余请求字段 '+available.join(', '));
-        if (unknown.length) throw Error(name+' has no '+unknown.join(', ')+'. Fields: '+available.join(', '));
+        if (unknown.length) {
+          const help = name === 'personal' && unknown.includes('spot_order') ?
+            '现货委托取 p.work.planning_funds.spot_settlement.open。可卖量取 p.work.spot.sale_capacity。' :
+            name === 'portfolio_decision' && unknown.includes('result') ?
+              '组合按 choice、decisions、spot_discipline 等独立字段提交。保护判断另查 hedge_advice.result。' :
+              '只使用 available 列出的字段。';
+          missed[name] = {unknown,available,help};
+        }
+        if (names.includes(name)) {
+          out[name] = copy(original);
+          continue;
+        }
+        if (unknown.length === keys.length) continue;
         // A business result can be defined in the description of its
         // enclosing field. Don't claim an unchecked subfield is supported.
         const enclosing = {};
-        for (const path of paths.filter(p=>p.length > 1)) {
+        for (const path of paths.filter(p=>p.length > 1 && Object.hasOwn(original.fields,p[0]))) {
           let schema = original.fields[path[0]], depth = 1;
           while (depth < path.length && Object.hasOwn(schema.properties || {},path[depth]))
             schema = schema.properties[path[depth++]];
@@ -724,6 +731,14 @@
         out[name] = copy({required:original.required,available,fields:pick(original.fields,keys),
           ...(Object.keys(helper).length && {helper}),
           ...(Object.keys(enclosing).length && {defined_at:enclosing})});
+      }
+      // Keep valid definitions in the same read, including cached methods.
+      // An unknown path must never appear as a supported field.
+      if (Object.keys(missed).length) {
+        if (!Object.keys(out).some(k=>k!=='unsupported'))
+          throw Error(Object.entries(missed).map(([k,v])=>k+' has no '+v.unknown.join(', ')+
+            '. Fields: '+v.available.join(', ')+'. '+v.help).join(' '));
+        out.unsupported = {...out.unsupported,fields:missed};
       }
       return out;
     }
@@ -1242,7 +1257,35 @@
       }
       return {readings,references,evidence};
     }
-    function selection(personal) {
+    // This is an index of the current public material, not a list of
+    // eligible trades. A quote, a security and its token are different.
+    function selection(view) {
+      const w = view?.work;
+      if (!w?.previous) return personalSelection(view);
+      if (!view.changes?.key || !Array.isArray(w.live_books) || !w.valuation_review)
+        throw error('NOT_SUBMITTED','public','先核未冻结的公开工作表。个人组别只在独立研判后使用。');
+      const usd = new Set(Object.keys(w.fund_histories || {}));
+      for (const row of Object.values(w.holding_inputs || {})) {
+        const stock = row?.underlying;
+        if (stock?.currency === 'USD' && stock.symbol) usd.add(stock.symbol);
+      }
+      const closes = Object.keys(w.regular_closes || {});
+      const pending = view.changes.expired || view.changes.refresh_required ||
+        (Number.isFinite(view.changes.expires_ms) && view.changes.expires_ms <= Date.now());
+      const tokens = view.bstocks || {};
+      return {phase:'public',as_of:view.as_of,market_cutoff:view.market_cutoff,
+        ...pick(view.changes,['key','expires_ms','refresh_required','expired']),
+        ...(!pending ? {
+          spot_pairs:Object.fromEntries(Object.entries(tokens.spot_pairs || {}).filter(([name,pair])=>
+            tokens.currency && pair === name+tokens.currency && /^[A-Z0-9]{3,32}$/.test(pair))),
+          usd_references:[...usd].filter(symbol=>!closes.includes(symbol)),
+          close_only:closes,quoted:w.live_books.map(q=>pick(q,['symbol','currency','valid_until']))
+        } : {}),
+        next:pending ? '先刷新本轮公开资料，再核报价。' :
+          '按需 h.offers 取公开盘口。美元原股及基金带 currency=USD，代币另选交易对。收盘价仅供估值。' +
+          '目录不证明可得或覆盖完整。按原键核已读依据，变化时核 checks.valuation_review、replace_inputs 和相应原件。'};
+    }
+    function personalSelection(personal) {
       const w = personal?.work;
       if (!w || w.previous || !personal.changes?.key)
         throw Error('select quotations from the current personal worksheet');
@@ -1279,7 +1322,10 @@
             'price_usd','implied_realized_price_usd','mvrv','supply_btc','close_usd','close_hkd','currency']),
           references:references[key].length
         }]));
-        return {...main,prices,series,select_sources:"h.inputs(view, ...selectedSeries).evidence"};
+        const quotes = Array.isArray(view.work.live_books) && view.work.valuation_review ? selection(view) : null;
+        return {...main,prices,series,...(quotes ? {public_quotes:omit(quotes,
+          ['as_of','market_cutoff','key','expires_ms','refresh_required','expired','spot_pairs','quoted'])} : {}),
+          select_sources:"h.inputs(view, ...selectedSeries).evidence"};
       }
       const {members,policies,review,spot_comparisons,linked_conditions,...shared} = main;
       const subjects = new Set([members,policies,review,spot_comparisons].flatMap(rows=>Object.keys(rows || {})));
@@ -1291,7 +1337,7 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
-      return {pricing:{...selection(view),order:'先按所选键 h.pricing(标签,p,选项)，后按需 h.sample(原项)。取样后更新 p，勿并发。'},
+      return {pricing:{...personalSelection(view),order:'先按所选键 h.pricing(标签,p,选项)，后按需 h.sample(原项)。取样后更新 p，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         hedge_options:hedgeOptions(view.work),
@@ -2292,7 +2338,7 @@
           (!baskets.length && !funds.length && !Object.keys(amounts).length && !protect))
         throw Error('select spot baskets, monthly alternatives or a contract comparison');
       const check = current => {
-        const allowed = selection(current);
+        const allowed = personalSelection(current);
         if (new Set(funds).size !== funds.length || funds.some(k=>!allowed.funds?.includes(k) ||
             current.work.fund_quote_groups[k].some(a=>!/^[A-Z][A-Z0-9-]{0,15}$/.test(a) || label.length+5+a.length>64)))
           throw error('NOT_SUBMITTED','pricing','funds 只能用本轮 h.selection(p).funds 的不同组键，并给代码预留标签长度。');

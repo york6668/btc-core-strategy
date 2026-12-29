@@ -296,17 +296,25 @@ def native_entry(config):
             'read': '已核本轮原生登记。直接按 next 进入，项目路径和同版方法均由入口返回，勿按启动目录推断。'
                     '首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
                     '内层 yield_time_ms 30000、max_output_tokens 38000。会话未完成只取原会话完整输出。'
+                    '若外层返回 cell_id，functions.wait 按该单元传 max_tokens 32000，勿重做 enter。'
                     '只解析一次 JSON，核 e.run_id。已结束读 receipt_links。开始或恢复时只存 '
                     'store("pin",e.pin);store("adapter",e.adapter)。'
                     'text(Object.values(e.guidance).join("\\n\\n")) 一次读取六份方法，正文不入 store。'
                     '后续沿用上述首行并用 const h=await eval(load("adapter"))({tools,load,store}).client(load("pin"))。'}
 
 
+def hourly_documents(release):
+    refs = release / 'skill/btc-core-strategy/references'
+    project = release / 'project-methods'
+    return {'主任务': release / 'tasks/hourly.md', '策略': refs.parent / 'SKILL.md',
+            '项目': project / 'AGENTS.md', '闭环': refs / 'closed-loop.md',
+            '决定': refs / 'effective-decisions.md', '因子': project / '价值因子.md'}
+
+
 def trading_guide(release, names):
     """Return only the requested original sections from this fixed release."""
     refs = release / 'skill/btc-core-strategy/references'
-    documents = {'项目': release / 'project-methods/AGENTS.md', '闭环': refs / 'closed-loop.md',
-                 '决定': refs / 'effective-decisions.md', '因子': release / 'project-methods/价值因子.md'}
+    documents = hourly_documents(release)
     files, selected = {}, {}
     for name in dict.fromkeys(names):
         path = documents.get(name, release / 'service/README.md' if name == '原生投递回执'
@@ -348,12 +356,7 @@ def briefing(result):
     if result['entry_action'] == 'RETURN_FINISHED_RUN':
         return result
     release = Path(result['release'])
-    refs = release / 'skill/btc-core-strategy/references'
-    # A single handoff of the pinned texts required before collecting data.
-    # Optional chapters and field definitions stay on demand.
-    project = release / 'project-methods'
-    paths = [release / 'tasks/hourly.md', refs.parent / 'SKILL.md', project / 'AGENTS.md',
-             refs / 'closed-loop.md', refs / 'effective-decisions.md', project / '价值因子.md']
+    paths = list(hourly_documents(release).values())
     return {'run_id': result['run_id'], 'entry_action': result['entry_action'],
             'task': str(paths[0]), 'skill': str(paths[1]), 'methods': str(release / 'project-methods'),
             'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
