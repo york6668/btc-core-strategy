@@ -89,6 +89,8 @@ def ranges(estimate, drivers):
 
 
 def _compare(low, high, target, rate):
+    if rate is None:
+        return 'UNRESOLVED'
     if high < target:
         return 'BELOW_THRESHOLD'
     if low < target:
@@ -110,7 +112,7 @@ def _supply_test(facts, price, currency):
 
 def _offer_test(asset, drivers, levels, rate, target):
     """Reprice the operating hurdle at the actual order size. Never infer a fair value."""
-    result = {'basis': 'REQUIRED_RETURN' if rate else 'COST_ONLY'}
+    result = {'basis': 'RETURN_UNRESOLVED' if rate is None else 'REQUIRED_RETURN' if rate else 'COST_ONLY'}
     currency = levels['currency']
     if asset == 'BNB':
         test = _supply_test(drivers.get('facts', {}), target, currency)
@@ -148,7 +150,7 @@ def compare_offer(terms, case):
         asset = estimate.get('asset') or next(iter(item.get('assets', [])), None)
         if asset not in case.get('leg_values', {}) and asset not in case.get('fills', {}):
             continue
-        rate = Decimal(drivers['return_pct'])
+        rate = Decimal(drivers['return_pct']) if drivers['return_pct'] is not None else None
         levels = terminal_cost(case, asset, rate)
         outcome[asset] = {**levels, 'comparison': 'UNRESOLVED'}
         if levels.get('gap'):
@@ -259,11 +261,17 @@ def assess(db, asset, raw, sources, valuation, at):
         raise ValueError('use the public reference before comparing executable private offers')
     _read(db, price, sources, at)
     mark = dec._decimal(price.get('value'), 'observed price')
-    rate = dec._decimal(raw.get('return_pct'), 'return required to change the decision')
+    # An explicitly unpriced risk premium still permits a break-even test.
+    # Omission is ambiguous and must not silently select that assumption.
+    if 'return_pct' not in raw:
+        raise ValueError('state return_pct as an evidenced percentage, 0 for cost parity or null with a reason')
+    rate = None if raw['return_pct'] is None else dec._decimal(raw['return_pct'], 'return required to change the decision')
     if mark <= 0 or price.get('unit') not in ('USDT', 'USDC', 'USD'):
         raise ValueError('price must be positive and tied to one actual pricing currency')
-    target = mark * (1 + rate / 100)
-    output.update(entry=price, return_pct=dec._amount_text(rate),
+    target = mark if rate is None else mark * (1 + rate / 100)
+    if rate is None:
+        output.update(return_status='RETURN_UNRESOLVED', comparison='UNRESOLVED')
+    output.update(entry=price, return_pct=dec._amount_text(rate) if rate is not None else None,
                   return_basis=dec._text(raw.get('return_basis'), 'economic compensation for risk and waiting'),
                   fee_exclusive_break_even=dec._amount_text(mark),
                   minimum_terminal_value=dec._amount_text(target) if rate else None)

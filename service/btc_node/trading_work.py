@@ -122,6 +122,7 @@ def valuation_review(context, changes):
                          for name, parts in replace.items() if name in reviewable and isinstance(parts, dict)},
             'driver_inputs': scope,
             'directions': '逐项重估 driver_inputs。value_drivers 写判断与证据，省略自动绑定的 entry。'
+                          'return_pct 无法量化填 null，0 仅测打平。return_basis 写缺口或同期限回报依据。'
                           '产品估值放 valuations，其他独立判断只用 assessments[名称]=正文。',
             **({'reviewed': 'Nonempty string per product explaining why its prior premise still holds. '
                             'Put changed fields next to reviewed, never inside it.'} if reviewable else {})}

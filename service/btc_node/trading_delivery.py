@@ -2731,7 +2731,16 @@ def _acknowledge(value, receipt):
     if receipt['schema'] != 'BTC_TRANSPORT_RECEIPT_V1' or receipt['status'] not in {'ACCEPTED', 'PROCESSING', 'FAILED'}:
         raise ValueError('unsupported transport status')
     _attempt_receipt(receipt, value, checked='recorded_at')
-    _text(receipt['detail'], 'actual transport result')
+    detail = receipt['detail']
+    if isinstance(detail, dict):
+        # A native thread reference proves acceptance only. Message binding
+        # and content confirmation still require two independent readbacks.
+        _exact(detail, 'threadId', 'native acceptance')
+        if (receipt['status'] != 'ACCEPTED' or
+                _text(detail['threadId'], 'accepted thread') != _receiver(value)['thread_id']):
+            raise Conflict('native acceptance must name the original destination')
+    else:
+        _text(detail, 'actual transport result')
     return 'UNKNOWN' if receipt['status'] == 'FAILED' else 'SENDING'
 
 

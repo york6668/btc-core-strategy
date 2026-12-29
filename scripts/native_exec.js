@@ -150,7 +150,7 @@
   // A later run with no published text can hide an earlier alert in peek.
   // A ChatGPT turn may group many scheduled messages. Its time identifies
   // only the final reply, never the other items or a run's completion time.
-  async function reviewFromThread(task, channel) {
+  async function reviewFromThread(task, channel, read) {
     const runs = task.run_details, history = runs?.run_history?.runs;
     const id = task.conversation_id, last = runs?.last_run;
     if (task.thread_mode !== 'existing_chat' || !Array.isArray(history) || !last?.id
@@ -197,14 +197,6 @@
     if (original && !history.some(r => r.id === original.run_id && r.completed_at === original.completed_at
         && r.recorded_status === 'completed')) return;
     const earliest = Math.min(...eligible.map(r => time(r.started_at)));
-    const read = async params => {
-      const reply = await tools.mcp__codex_app__read_thread({
-        threadId:id, itemLimit:100, maxOutputCharsPerItem:limit, ...params
-      });
-      if (reply.isError || reply.content?.length !== 1 || reply.content[0].type !== 'text')
-        throw Error('incomplete original conversation');
-      return JSON.parse(reply.content[0].text);
-    };
     // Bound traversal by the actual run window. A single message truncated at
     // the host limit cannot be completed by fetching a neighbouring message.
     let cursor, newer = Infinity;
@@ -250,7 +242,7 @@
   // A grouped ChatGPT turn timestamps only its last reply. For an older,
   // still-open review, require the exact native message previously matched
   // to that completed run. Never match older replies by position or topic.
-  async function pendingReview(task, original) {
+  async function pendingReview(task, original, read) {
     const {message_id,run_id,task_id,conversation_id,completed_at,channel} = original;
     const history = task.run_details?.run_history?.runs || [];
     const matches = history.filter(r=>r.id === run_id);
@@ -265,15 +257,23 @@
     for (let count=0; count<history.length; count++) {
       if (seen.has(cursor)) return;
       seen.add(cursor);
-      const response = await tools.mcp__codex_app__read_thread({threadId:conversation_id,
-        turnLimit:1,itemLimit:100,maxOutputCharsPerItem:20000,...(cursor ? {cursor} : {})});
-      if (response.isError || response.content?.length !== 1) return;
-      const page = JSON.parse(response.content[0].text);
+      const page = await read({turnLimit:1,...(cursor ? {cursor} : {})});
       const turn = page.turns?.[0];
       if (page.thread?.kind !== 'chatgpt' || page.thread.id !== conversation_id ||
           page.page?.order !== 'newest_first' || page.turns.length !== 1 || turn.status !== 'completed' ||
-          turn.error || !Array.isArray(turn.items) || turn.completedAt*1000 < Date.parse(record.started_at)) return;
+          turn.error || !Array.isArray(turn.items) || !Number.isFinite(turn.completedAt) ||
+          turn.completedAt*1000 < Date.parse(record.started_at)) return;
       const items = turn.items.filter(i=>i.id === message_id);
+      let itemCursor = turn.nextItemCursor;
+      while (itemCursor) {
+        if (!turn.id || seen.has(itemCursor) || seen.size > 2 * history.length + 1) return;
+        seen.add(itemCursor);
+        const rest = await read({itemCursor});
+        if (rest.threadId !== conversation_id || rest.turnId !== turn.id ||
+            !Array.isArray(rest.items) || !rest.items.length) return;
+        items.push(...rest.items.filter(i=>i.id === message_id));
+        itemCursor = rest.nextItemCursor;
+      }
       if (items.length) {
         const item = items[0];
         if (items.length !== 1 || item.type !== 'agentMessage' || !item.text?.trim()) return;
@@ -331,14 +331,30 @@
         const current = detail[0];
         if (detail.length !== 1 || !relevant(current) || current.id !== task.id
             || current.conversation_id !== task.conversation_id) throw Error('source changed');
+        // Compare the newest and unresolved runs against a single read of
+        // each original page. No prompt, excerpt or report survives this call.
+        const pages = new Map();
+        const read = params => {
+          const key = JSON.stringify(params);
+          if (!pages.has(key)) pages.set(key, (async () => {
+            const reply = await tools.mcp__codex_app__read_thread({
+              threadId:current.conversation_id, itemLimit:100, maxOutputCharsPerItem:20000, ...params
+            });
+            if (reply.isError || reply.content?.length !== 1 || reply.content[0].type !== 'text')
+              throw Error('incomplete original conversation');
+            return JSON.parse(reply.content[0].text);
+          })());
+          return pages.get(key);
+        };
         const runs = current.run_details, r = runs?.latest_result;
         for (const prior of personal.work?.cloud_reviews || []) {
           const old = prior.source;
           if (prior.disposition !== 'PENDING' || old.channel !== channel || !old.run_id || old.run_id === r?.run_id) continue;
           const exact = old.message_id ? old : publication.confirmed_replies?.[old.run_id];
           let previous;
-          if (exact?.channel === channel && exact.run_id === old.run_id && exact.completed_at === old.completed_at) {
-            try { previous = await pendingReview(current,exact); } catch { /* Keep the unresolved item. */ }
+          if (exact?.channel === channel && exact.run_id === old.run_id && exact.completed_at === old.completed_at &&
+              ['task_id','conversation_id'].every(k=>!old[k] || old[k] === exact[k])) {
+            try { previous = await pendingReview(current,exact,read); } catch { /* Keep the unresolved item. */ }
           }
           if (previous) items.push(previous);
           else gaps[old.run_id] = 'ORIGINAL_UNAVAILABLE';
@@ -347,22 +363,9 @@
         if (r === null || ((empty || r?.content_truncated === true) && r?.is_failure_message === false
             && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === task.conversation_id
             && r.run_id?.trim() && /(?:Z|[+-]\d\d:\d\d)$/.test(r.completed_at))) {
-          // A verified completion can be reused within this conversation only while the native
-          // task, version, excerpt, clock, history and policy source are unchanged. Empty or older
-          // results still need their original lookup; never cache a partial reply or a failure.
-          const slot = prefix + 'cloud-source:' + channel;
-          const reusable = r && !empty && runs.last_run?.id === r.run_id
-            && typeof load === 'function' && typeof store === 'function';
-          const version = reusable && JSON.stringify([current.id, current.conversation_id,
-            current.thread_mode, runs.last_run, runs.run_history?.runs, r]);
-          const saved = reusable && load(slot);
-          let recovered = saved && saved.version === version ? copy(saved.item) : null;
-          if (!recovered) {
-            try { recovered = await reviewFromThread(current, channel); }
-            catch { /* preserve any verified excerpt and the original coverage gap */ }
-            if (reusable && recovered?.source.partial === false && recovered.source.run_id === r.run_id
-                && recovered.source.completed_at === r.completed_at) store(slot, copy({version, item:recovered}));
-          }
+          let recovered;
+          try { recovered = await reviewFromThread(current, channel, read); }
+          catch { /* preserve any verified excerpt and the original coverage gap */ }
           if (recovered) {
             if (runs.last_run?.id !== recovered.source.run_id) gaps[channel] = 'OLDER_RESULT';
             if (!items.some(i=>i.source.run_id === recovered.source.run_id))
@@ -388,7 +391,13 @@
         items.push({source, text:r.content_text});
       } catch { gaps[channel] = 'DETAIL_UNAVAILABLE'; }
     }
-    return {items, gaps};
+    const recovered = items.filter(({source:s}) => !s.partial && (personal.work?.cloud_reviews || []).some(row => {
+      const old = row.source;
+      return row.disposition === 'PENDING' && old.partial === true && old.channel === s.channel &&
+        old.run_id === s.run_id && old.completed_at === s.completed_at &&
+        ['task_id','conversation_id','message_id'].every(k=>!old[k] || old[k] === s[k]);
+    }));
+    return {items,gaps,recovered};
   }
   // Read identity, audience and content together. Never broaden access or overwrite a concurrent edit.
   async function reconcilePage(snapshot) {
@@ -635,9 +644,9 @@
     const manuals = new Map();
     async function guide(...names) {
       if (!names.length) return [...topics];
-      const selected = [...new Set(names)];
-      if (selected.some(name=>!topics.includes(name)))
-        throw Error('choose an exact heading: '+topics.join(', '));
+      const requested = [...new Set(names)];
+      const selected = requested.filter(name=>topics.includes(name));
+      if (!selected.length) throw Error('choose an exact heading: '+topics.join(', '));
       const missing = selected.filter(name=>!manuals.has(name));
       if (missing.length) {
         const r = await tools.exec_command({cmd:[...argv,'trading-guide',...missing].map(quote).join(' '),
@@ -650,7 +659,12 @@
           manuals.set(name,material[name]);
         }
       }
-      return selected.map(name=>manuals.get(name)).join('\n\n');
+      const chapters = selected.map(name=>manuals.get(name));
+      if (selected.length !== requested.length) {
+        const missing = requested.flatMap((name,i)=>topics.includes(name) ? [] : [i+1]);
+        chapters.unshift('第 '+missing.join('、')+' 项未命中，以下仅含 '+selected.join('、')+'。可选章节 '+topics.join('、'));
+      }
+      return chapters.join('\n\n');
     }
     const definitions = new Map();
     async function spec(...names) {
@@ -802,7 +816,7 @@
       const [result, history] = await Promise.all([cloudReviews(personal,policy,channels),
         get('personal',{review_reports:true}).catch(()=>null)]);
       const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
-      const {items,gaps} = result;
+      const {items,gaps,recovered} = result;
       const report = history?.latest, yesterday = history?.yesterday;
       if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
       if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
@@ -810,9 +824,12 @@
         latest:report && omit(report,['body','policy']),yesterday:yesterday && omit(yesterday,['body','policy']),
         changes:history?.changes, reports:items.map(r=>({
           source:r.source,message_id:r.message_id,characters:r.text.length,
+          ...(recovered.includes(r) ? {review:'原先只读片段。先核 r.recovered 全文，原分歧仍在时按原身份更新 PENDING。'} : {}),
+          ...(pending.some(c=>c.source.run_id === r.source.run_id && !c.source.partial) ?
+            {pending_evidence:true} : {}),
           already_reviewed:personal.work?.cloud_reviews?.some(c=>c.source.run_id === r.source.run_id &&
             !c.source.partial && c.disposition !== 'PENDING') || false}))};
-      return {summary,items,gaps,pending,history};
+      return {summary,items,recovered,gaps,pending,history};
     }
     async function get(name, params={}) {
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
@@ -1163,6 +1180,13 @@
       }
       return {readings,references,evidence};
     }
+    function selection(personal) {
+      const w = personal?.work;
+      if (!w || w.previous || !personal.changes?.key)
+        throw Error('select quotations from the current personal worksheet');
+      return {baskets:Object.keys(w.spot_comparisons || {}),
+        monthly:Object.keys(w.policies || {}).filter(k=>w.policies[k]?.kind === 'MONTHLY')};
+    }
     function sheet(view) {
       if (!view?.work || !view.changes?.key) throw Error('use the original work view');
       const main = concise(view);
@@ -1190,7 +1214,8 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
-      return {...shared,coverage,linked_conditions,hold_change_usd,agreement:view.agreement,
+      return {pricing:{...selection(view),order:'先按所选键 h.pricing(标签,p,选项)，后按需 h.sample(原项)。取样后更新 p，勿并发。'},
+        agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         open_questions:view.work.spot?.open_questions,
         case_basis:'在 market_refs 内独立选择本组 valuation/名称作 case_basis 和 ranking_basis，自动取本轮原文。资金缺口单独判断。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
@@ -1521,6 +1546,10 @@
       }
       return stop(pending);
     }
+    // A protection sample changes protection_due, which is part of the
+    // personal read key. Do not invalidate a comparison in the same call.
+    const pricingOperations = new Set();
+    let sampling = 0;
     async function sample(label, item) {
       if (item === undefined && label && typeof label === 'object') {
         item = label;
@@ -1531,8 +1560,17 @@
       if (item.sample_gap) throw Error('reconcile the original protection sample before proceeding');
       if (item.sample) return item;
       if (!label) throw error('NOT_SUBMITTED','book_quote','原到期项没有 sample_label。核原操作后用 h.sample(标签,原项)');
-      const sample = await put('book_quote',label,{symbol:'BTCUSDT-PERP',comparison:item.comparison});
-      return {...item,sample};
+      if (pricingOperations.size) {
+        try { await Promise.all(pricingOperations); }
+        catch {
+          throw error('NOT_SUBMITTED','sample','先核同批报价结果和当前到期范围，本项未取样');
+        }
+      }
+      sampling++;
+      try {
+        const sample = await put('book_quote',label,{symbol:'BTCUSDT-PERP',comparison:item.comparison});
+        return {...item,sample};
+      } finally { sampling--; }
     }
     async function measured(label, item, explanation) {
       const {comparison:c,sample:s} = item || {};
@@ -2000,8 +2038,17 @@
     // Use the same verified personal inputs for the author's selected
     // baskets, contract and monthly alternatives. A gap in one quotation
     // cannot replace another leg, currency or holding interval.
-    async function pricing(label, key, options) {
-      if (!key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
+    async function pricing(label, viewOrKey, options) {
+      if (sampling) throw error('NOT_SUBMITTED','pricing','先核正在取样的原结果，再用当前个人视图选择比较组');
+      const operation = priceCurrent(label,viewOrKey,options);
+      pricingOperations.add(operation);
+      try { return await operation; }
+      finally { pricingOperations.delete(operation); }
+    }
+    async function priceCurrent(label, viewOrKey, options) {
+      const view = typeof viewOrKey === 'object' ? viewOrKey : null;
+      const key = view ? view.changes?.key : viewOrKey;
+      if (typeof key !== 'string' || !key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
           Object.keys(options).some(k=>!['baskets','amounts','protect','refresh'].includes(k)))
         throw Error('use a short pricing label, current personal key and {baskets,amounts,protect,refresh}');
       const {baskets=[],amounts={},protect=false,refresh=false} = options;
@@ -2009,13 +2056,24 @@
           !amounts || Array.isArray(amounts) || typeof amounts !== 'object' ||
           (!baskets.length && !Object.keys(amounts).length && !protect))
         throw Error('select spot baskets, monthly alternatives or a contract comparison');
-      const p = await get('personal',{view:'work',key});
-      if (p.changes?.key !== key || p.changes.expired ||
-          baskets.some(k=>typeof k !== 'string' || !Object.hasOwn(p.work.spot_comparisons || {},k) ||
-                         label.length + k.length + 1 > 64) ||
-          Object.entries(amounts).some(([k,values])=>p.work.policies?.[k]?.kind !== 'MONTHLY' ||
+      const check = current => {
+        const allowed = selection(current);
+        if (baskets.some(k=>!allowed.baskets.includes(k)) || new Set(baskets).size !== baskets.length)
+          throw error('NOT_SUBMITTED','pricing','baskets 只能从 h.selection(p).baskets 选取，不能重复或用全部成员。当前可选 '+allowed.baskets.join('、'));
+        if (Object.entries(amounts).some(([k,values])=>!allowed.monthly.includes(k) ||
             !Array.isArray(values) || values.some(x=>typeof x !== 'string' || !x.trim())))
-        throw Error('check current work.spot_comparisons and each MONTHLY subject with its amount strings');
+          throw error('NOT_SUBMITTED','pricing','amounts 按 h.selection(p).monthly 的组键填金额字符串数组。当前可选 '+allowed.monthly.join('、'));
+        if (baskets.some(k=>label.length + k.length + 1 > 64) ||
+            baskets.length + Object.keys(amounts).length > 16)
+          throw error('NOT_SUBMITTED','pricing','标签连同组键不超过 64 字符，每批至多 16 项比较');
+      };
+      // Check the selection locally first. Still re-read the authoritative
+      // worksheet before any quotes. Never price a changed set implicitly.
+      if (view) check(view);
+      const p = await get('personal',{view:'work',key});
+      if (p.changes?.key !== key || p.changes.expired)
+        throw error('NOT_SUBMITTED','pricing','个人依据已变，先核当前保护取样、账户和工作视图');
+      check(p);
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts);
@@ -2106,7 +2164,7 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
+      open, get, put, fields, guide, spec, sheet, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, selection, copy,
       offers, sale, checks, notices, receiver, cursor, attempt, readback, sample, measured, assess, writing, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),

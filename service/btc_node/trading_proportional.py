@@ -2107,15 +2107,17 @@ def payment_coverage(cash):
     coverage, conditional = {}, []
     for day in dates:
         balance = balances.get(day)
-        if projected.get(day) is not None and Decimal(projected[day]) >= 0 and (balance is None or Decimal(balance) < 0):
+        # A planning path can include additional principal on every date.
+        # Its presence never invalidates already sufficient verified cash.
+        if balance is not None and Decimal(balance) >= 0:
+            coverage[day] = 'COVERED'
+        elif projected.get(day) is not None and Decimal(projected[day]) >= 0:
             coverage[day] = 'PROJECTED'
             conditional.append(day)
         elif projected.get(day) is not None:
             coverage[day] = 'SHORTFALL' if cash.get('planning_complete') else 'UNPROVEN'
         elif balance is None:
             coverage[day] = 'UNKNOWN'
-        elif Decimal(balance) >= 0:
-            coverage[day] = 'COVERED'
         elif cash.get('complete') is True:
             coverage[day] = 'SHORTFALL'
         else:

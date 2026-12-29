@@ -50,7 +50,7 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 
 | 动作 | 回执字段 |
 | --- | --- |
-| `ACKNOWLEDGE` | `schema=BTC_TRANSPORT_RECEIPT_V1`，`attempt_id,recorded_at,status,record_refs,detail`。运输状态按实际响应取 `ACCEPTED`、`PROCESSING` 或 `FAILED`。 |
+| `ACKNOWLEDGE` | `schema=BTC_TRANSPORT_RECEIPT_V1`，`attempt_id,recorded_at,status,record_refs,detail`。运输状态按实际响应取 `ACCEPTED`、`PROCESSING` 或 `FAILED`。detail 用实得非空文字，受理时也可原样交 `{threadId}`，须与本次目标一致。仍须核原请求和完成回复。 |
 | `BIND_REQUEST` | `schema=BTC_SENT_REQUEST_V1`，`attempt_id,destination,request_ref,record_refs,request_body,anchor_ref,request_started_at`。 |
 | `CONFIRM`、`CONFIRM_ARCHIVED` | `schema=BTC_CLOUD_READBACK_V5`，`destination,checked_at,attempt_id,request_ref,assistant,record_refs,absence_confirmed,review`。`absence_confirmed=false`。归档核收使用原请求和原尝试。 |
 | `UNKNOWN` | `schema=BTC_UNCONFIRMED_READBACK_V1`，`attempt_id,checked_at,record_refs,detail`。登记实际回读及仍无法确认的效果。 |

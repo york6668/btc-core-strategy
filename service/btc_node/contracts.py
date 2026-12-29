@@ -192,7 +192,8 @@ MARKET_RESULT = {
                    'For BNB, MINIMAXB and ZHIPUB check driver_requests for price, observed, missing and operating_test. '
                    'Assess whether the observed operating distance can realistically close and why. The server binds it. '
                    'Reported-period sensitivities cannot stand in for receipts, coin balances or forecasts. '
-                   'Zero return_pct establishes cost parity only. State any decision-changing premium and its basis. '
+                   'Use null return_pct when risk compensation is unquantifiable and explain why in return_basis. '
+                   'Zero tests cost parity only. Justify any positive percentage for its horizon. '
                    'value_drivers={facts:{driver:{source,quote,value?,unit?}},gaps:{driver:missing},test,'
                    'entry,return_pct,return_basis,cases?}. Copy the current public entry and cite its source. '
                    'When unavailable, supply price_gap. For a supported estimate give base/adverse/delayed '
@@ -564,6 +565,9 @@ TRADING_FIELDS = {
     'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT},
                        ['report_id', 'anchor_ref', 'expected_destination']),
     'record_delivery': ({'report_id': TEXT, 'action': TEXT, 'receipt': {**OBJECT, 'description':
+                         'ACKNOWLEDGE requires schema=BTC_TRANSPORT_RECEIPT_V1, attempt_id, recorded_at, status, '
+                         'record_refs and detail. For ACCEPTED use the original {threadId} matching the target. '
+                         'For other responses use nonempty original text. Acceptance does not confirm delivery. '
                          'For CONFIRM and CONFIRM_ARCHIVED use the original assistant.tool_calls list, [] if '
                          'verified empty. A count is not a valid readback. Recheck the same turn without resending. '
                          'For a verified NOT_DISPATCHED attempt with the exact native error conversation_too_large, '
