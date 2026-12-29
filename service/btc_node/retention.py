@@ -427,6 +427,25 @@ class Scope:
                     self._enqueue(row['source_key'], row['source_version'])
                     break
 
+    def _pending_position_reviews(self, notice):
+        # Closing a condition ends its forecast. A draft can still need the
+        # original review to prove that a later displayed hedge replaced it.
+        from . import trading_decisions as decisions
+        from .entities import Entities
+        from .trading_delivery import pending_position_risk
+        pending = pending_position_risk(self.db, notice, notice.get('destination'))
+        if not pending:
+            return
+        _, _, original = pending
+        objects, versions = Entities(self.db), {}
+        for condition in decisions.position_choice(original['payload']['result'])['conditions']:
+            origin, ids, prior = decisions._condition_review_sources(objects, original, condition, versions)
+            self._enqueue(key(origin['kind'], origin['object_id']), origin['version'])
+            for identifier in ids:
+                self._enqueue(key('REVIEW', identifier))
+            if prior:
+                self._enqueue(key('REVIEW', prior['object_id']), prior['version'])
+
     def _resolve(self):
         db = self.db
         histories, required = {}, set()
@@ -460,6 +479,9 @@ class Scope:
                     for suffix in ('/comparison', '/settlement', '/resolution', '/dispute'):
                         self._enqueue(key('REVIEW', row['object_id'] + suffix))
             if row['kind'] == 'DELIVERY':
+                if (revision == row['current_version'] and payload.get('status') == 'OPEN'
+                        and payload.get('scope') == 'DIRECTION' and payload.get('report_id')):
+                    self._pending_position_reviews(payload)
                 self._comparisons(row['object_id'], payload)
                 attempt = payload.get('attempt') or {}
                 if attempt.get('attempt_id'):

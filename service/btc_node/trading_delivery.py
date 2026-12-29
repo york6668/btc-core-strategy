@@ -3517,22 +3517,140 @@ def reconcile_reverted_updates(db, destination, *, base=None, portfolio=None, un
                  'Unsent allocation change superseded against the last confirmed display', active=False)
 
 
+def pending_position_risk(db, item, destination):
+    """Find only an active, unattempted draft for one complete hedge risk."""
+    ref = item.get('decision') or {}
+    change = item.get('change') or {}
+    subject = trading_policy.POSITION_SUBJECT
+    path = 'allocation.' + subject
+    if (item.get('status') != 'OPEN' or item.get('kind') != 'UPDATE' or item.get('destination') != destination
+            or change.get('impact') != 'RISK' or item.get('scope') != 'DIRECTION' or item.get('subject') != subject or not item.get('report_id')
+            or item.get('due_at') or item.get('public_risk') or item.get('legacy')
+            or ref.get('object_id') != trading_decisions.PERSONAL_PREFIX + subject
+            or ref.get('kind') != 'PLAN' or ref.get('digest') != item['trigger_ref']
+            or item['obligation_id'] != _obligation_id(item) or change.get('path') != path
+            or set(change) != {'base_report_id', 'path', 'before', 'after', 'impact'}):
+        return
+    row = _by_id(db, item['report_id'], REPORT)
+    draft = row['payload']
+    doc = draft['document']
+    if (not row['active'] or row['version'] != 1 or draft['report_id'] != row['object_id']
+            or draft['status'] != 'PENDING' or draft['destination'] != destination
+            or draft['attempt_count'] != 0 or draft['attempt'] is not None
+            or any(draft.get(k) for k in ('supersedes','superseded_by','transport','receipt','unconfirmed',
+                                          'partial_readback','support','decision_coverage','legacy_coverage'))
+            or doc['purpose'] != 'UPDATE' or doc['limited'] is not False or draft['complete']
+            or draft['obligation_ids'] != [item['obligation_id']] or ref not in draft['decisions']
+            or doc['position_explanation']['decision'] != ref or doc['base_report_id'] != change['base_report_id']
+            or not _intact_edition(db, draft)):
+        return
+    notice = _by_id(db, item['obligation_id'], OBLIGATION)
+    if not notice['active'] or notice['version'] != 2 or notice['payload'] != item:
+        return
+    objects = Entities(db)
+    original = trading_decisions._bound_record(objects, ref)
+    old = trading_decisions.position_choice(original['payload']['result'])
+    end = millis(old['valid_until'])
+    if (original['source_ref'] != draft['run_ref'] or original['payload']['market'] != doc['public_market']
+            or old['valid_until'] != doc['valid_until'][path] or not old.get('conditions')
+            or not original['known_ms'] <= millis(item['created_at']) <= millis(draft['created_at']) < end
+            or change['after'] != old['risk'] or old['risk'] not in draft['position_line']
+            or explained_position(original, doc['position_explanation']) != draft['position_line']
+            or not _visible_allocation(doc, subject, draft['position_line'], _body(db, draft))):
+        return
+
+    return notice, row, original
+
+
+def _expired_position_draft(db, item, destination, at):
+    """Retire a never-sent risk window, not a missed action or an uncertain delivery."""
+    pending = pending_position_risk(db, item, destination)
+    if not pending:
+        return
+    notice, row, original = pending
+    draft = row['payload']
+    doc = draft['document']
+    ref, change, subject = item['decision'], item['change'], item['subject']
+    path = change['path']
+    old = trading_decisions.position_choice(original['payload']['result'])
+    end = millis(old['valid_until'])
+    if end > millis(at):
+        return
+
+    # A new displayed hedge on the same baseline must independently replace
+    # the expired window. Its receipt can never be credited to the old draft.
+    base = report_base(db, destination, identity_only=True)
+    if not base or base['report_id'] == doc['base_report_id']:
+        return
+    report = _by_id(db, base['report_id'], REPORT)['payload']
+    before = _by_id(db, doc['base_report_id'], REPORT)['payload']
+    if (report['document'].get('base_report_id') != doc['base_report_id']
+            or report['document']['purpose'] not in ('DAILY', 'UPDATE') or report.get('support')
+            or item['obligation_id'] in report['obligation_ids'] or not _intact_edition(db, report)
+            or not _receiver(before) == _receiver(draft) == _receiver(report)
+            or millis(before['receipt']['checked_at']) > original['known_ms']):
+        return
+    prior = _confirmed_direction(db, before, destination, at)
+    current = _confirmed_direction(db, report, destination, at)
+    if (not current or not prior or not prior['version'] < original['version'] < current['version']
+            or trading_decisions.position_choice(prior['payload']['result'])['risk'] != change['before']
+            or change['before'] not in before['position_line']):
+        return
+    new = trading_decisions.position_choice(current['payload']['result'])
+    policy = original['payload']['policy']
+    latest = current['payload']['policy']
+    assessed = report['document']['assessed_at']
+    if (not policy.get('basis') or any(policy.get(k) != latest.get(k)
+                                      for k in ('basis', 'position_status', 'position_account'))
+            or policy.get('position_account') != 'MAIN' or policy.get('position_status') not in ('ABSENT','PRESENT')
+            or any(old.get(k) != new.get(k) for k in ('decision','plan_steps','hedged_assets'))
+            or new['valid_until'] != report['document']['valid_until'][path]
+            or not end <= current['known_ms'] <= millis(assessed) <= millis(report['created_at'])
+            or millis(report['receipt']['assistant']['completed_at']) >= millis(new['valid_until'])
+            or new['risk'] == old['risk'] or new['risk'] not in report['position_line']
+            or not _visible_allocation(report['document'], subject, report['position_line'],
+                                       _restore_links(report['receipt']['assistant']['body']))):
+        return
+    reviews = []
+    objects = Entities(db)
+    for condition in old['conditions']:
+        check = trading_decisions._condition_check(objects, original, condition, at=assessed, versions={})
+        review = check.get('review') or {}
+        if (check['pending'] or check['due'] or check['prior_due_unchecked'] or not check['observation_closed']
+                or not check['review_ref'] or review.get('impact') != 'KEEP' or review.get('revision_required') is not False
+                or review.get('next_review_at') or not millis(condition['observation_end']) <= check['review_known_ms']
+                <= millis(condition['close_at']) <= current['known_ms']):
+            return
+        reviews.append(check['review_ref'])
+    proof = {'kind':'POSITION_WINDOW_REPLACED_BEFORE_DISPATCH','original':ref,'reviews':reviews,
+             'expired_at':old['valid_until'],'replacement':trading_decisions.binding(current),
+             'report_id':report['report_id'],'receipt_ref':report['receipt']['assistant']['record_ref'],
+             'checked_at':report['receipt']['checked_at']}
+    return notice, row, report, proof, []
+
+
 def reconcile_revised_updates(db, destination, at):
     """Resolve a withdrawn update only with both readbacks and proof for every draft member."""
     for item in _records(db, destination):
         change = item.get('change') or {}
         if (item.get('kind') != 'UPDATE' or item.get('destination') != destination or item.get('status') != 'OPEN'
-                or (item.get('decision') or {}).get('kind') != 'DECISION' or change.get('impact') != 'RISK'
-                or not isinstance(change.get('path'), str) or not change['path'].startswith('market.') or 'review' in change):
+                or change.get('impact') != 'RISK' or 'review' in change):
             continue
+        kind = (item.get('decision') or {}).get('kind')
         try:
-            resolved = _revision_coverage(db, item, destination, at)
+            if kind == 'PLAN':
+                resolved = _expired_position_draft(db, item, destination, at)
+            elif kind == 'DECISION' and isinstance(change.get('path'), str) and change['path'].startswith('market.'):
+                resolved = _revision_coverage(db, item, destination, at)
+            else:
+                continue
         except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
             continue  # Incomplete evidence keeps every member of the draft open.
         if not resolved:
             continue
         original, draft, report, proof, allocations = resolved
-        reason = 'Risk revised before dispatch and independently reassessed in the next confirmed edition'
+        reason = ('Unsent risk window ended, reviewed and replaced by a subsequent displayed hedge'
+                  if kind == 'PLAN' else 'Risk revised before dispatch and independently reassessed in the next confirmed edition')
         _put(db, original['object_id'], original, {**item, 'status': 'SUPERSEDED', 'resolution': proof}, reason, active=False)
         for row, coverage in allocations:
             _close_obligation(db, row, report['receipt']['assistant']['completed_at'], report['report_id'], coverage=coverage)

@@ -55,7 +55,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 用最新实收底稿评估，不把未核稿当底稿。若列 separate_report，先核 original 正是本轮只见前段的原尝试。daily 为真时优先新到期的完整 DAILY。其他时间仅对 changes 所列仍有实质影响的独立变化用 UPDATE。不得重发、替换或引用旧尝试的义务。替换零尝试稿用 supersedes 和该稿原义务，按新判断复评，核对 reassessed_risks 和当前保护条件。仅滚动时间、刷新价格、换说法不发新稿。
 
-按本轮预览核稿后，`const ack=h.adopted(await h.put('report',标签,params));text(ack)`。PENDING 只代表稿件已冻结，按同一 report_id 继续。`const anchor_ref=await h.cursor(f)` 只用于无在途和未决时，按原编号和 report_id 交 begin_delivery。原回读只见前段且有上述独立新稿时，改用 `const start=await h.beginSeparate(标签,ack.report_id)` 一次核原请求、当前回复和末条并申请该独立稿的发送尝试，禁止另取游标或手填顺序。仅首次 ready_to_send=true 按回包投递一次。实得受理回执时，ACKNOWLEDGE 的 detail 可直接用原 {threadId}，须与本次目标一致。核原生发送回执并登记受理后，直接用 `text(await h.readback(标签,report_id,attempt_id,本人核验身份))` 在原地址核对并登记。仅以 DELIVERED 和实收链接结案。未确认按原生投递回执处理，不用 wait_threads 等待 ChatGPT，不重发。
+按本轮预览核稿后，`const ack=h.adopted(await h.put('report',标签,params));text(ack)`。PENDING 只证明冻结。本人已授权的私人报告，核清原生发送入口、目的地和该稿全文后，用同一 report_id 在一个单元完成投递。若跨单元就用实得报告编号。首行给 120000 毫秒，保留本轮 h 初始化。执行 `text(await h.deliver(投递标签,报告编号,本人核验身份,args=>tools.mcp__codex_app__send_message_to_thread(args)))`。此调用会实际发送。沿已授权目的地核原件和末条，只在首次明确许可时原样派发一次，登记真实受理并回读。常规稿和独立新稿用同一入口。不单独申请或缓存发送许可，不从 h.state 或 h.attempt 拼请求。h.state 同步返回状态，运输受理不交 h.adopted。仅以 DELIVERED 和实收链接结案。异常或未知只核原尝试，明确拒绝停止相应发送，不重发。
 
 遇上轮仍未确认的原稿，用同一 `h.readback` 核普通反馈 reconcile 条目的 report_id 和 attempt.attempt_id。该方法内已按原尝试等待和核实。REPLY_PREFIX 已登记只见开头，保留 UNKNOWN 和原反馈。同轮不反复查询，不换会话，不再派发原稿。继续处理其他决定、研究和到期保护。遇身份或内容差异，按原证据分别复核，不能把等待时长或 completed 当作生成中断。
 

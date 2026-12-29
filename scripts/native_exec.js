@@ -896,7 +896,7 @@
         // report body or treat a successful freeze as permission to send.
         pendingReports.set(result,{...pick(result,['report_id','status','attempt_count','created_at','complete']),
           decisions:result.decisions.length,obligations:result.obligation_ids.length,ready_to_send:false,
-          next:'已冻结，尚未派发。独立新稿按 separate_report 用 h.beginSeparate。无未决按原游标申请 begin_delivery。'});
+          next:'只核了冻结。获准且已核稿后用 h.deliver 同一单元申请、派发和回读。h.state 只记录操作状态。'});
       }
       if (name === 'receiver' && result?.action === 'BOUND') {
         const status = await syncPolicy(null,true);
@@ -1671,9 +1671,8 @@
     }
     // Reserve a *different* frozen decision only after re-reading the
     // ordered requests. This never dispatches, confirms or retries either.
-    async function beginSeparate(label,report_id) {
+    async function beginSeparate(label,report_id,f) {
       const stop = reason=>{throw error('NOT_SUBMITTED','begin_delivery',reason || 'CHECK_ORIGINAL_THREAD');};
-      const f = await get('feedback');
       const pending=f.pending?.find(v=>v.report_id===report_id);
       if (f.dispatch_blocked || !f.receiver?.thread_id || f.first_report_due ||
           f.readback_required?.attempts?.length !== 1 || f.reconcile?.length !== 1 ||
@@ -1714,6 +1713,69 @@
       return put('begin_delivery',label,{report_id,anchor_ref:head.items[1].id,
         order:{original,receiver:f.receiver,checked_at:new Date().toISOString(),
           completed_at:priorReply.completed_at,display_hash:partial.review.display_hash}});
+    }
+    // One explicit invocation owns the grant, native call, acceptance and
+    // readback. Never move the request body or a send grant into cell state.
+    async function deliver(label,report_id,agent_id,sendNative) {
+      const fail = reason=>{ throw error('NOT_SUBMITTED','begin_delivery',reason); };
+      if (typeof label!=='string' || !/^[a-zA-Z0-9_-]{1,54}$/.test(label) || typeof report_id!=='string' || !report_id.trim() ||
+          typeof agent_id!=='string' || !agent_id.trim() || typeof sendNative!=='function')
+        fail('use the reviewed report id, main verifier and the authorized native sender in one call');
+      const f=await get('feedback');
+      const candidates=f.pending?.filter(v=>v.report_id===report_id) || [], draft=candidates[0];
+      const to=f.receiver, id=to?.thread_id;
+      const same = x=>x?.thread_id===id && Object.keys(x).length===Object.keys(to).length &&
+        Object.keys(to).every(k=>Object.hasOwn(x,k) && x[k]===to[k]);
+      if (typeof id!=='string' || !id.trim() || f.dispatch_blocked || candidates.length!==1 ||
+          draft.run_ref!==pin.run_id || draft.status!=='PENDING' || draft.attempt_count!==0 || draft.attempt!==null ||
+          draft.transport || draft.superseded_by || draft.receipt || !same(draft.receiver || draft.destination) ||
+          typeof draft.body!=='string' || !draft.body.trim()) fail('先核本轮已冻结、未尝试的原稿及当前授权接收关系');
+      const grant=f.readback_required
+        ? await beginSeparate(label,report_id,f)
+        : await put('begin_delivery',label,{report_id,anchor_ref:await cursor(f)});
+      const attempt_id=grant?.attempt_id, prompt=grant?.request_body;
+      const stop=(reason,extra={})=>({report_id,attempt_id,confirmed:false,ready_to_send:false,reason,
+        next:'只核原请求和原尝试。未确认不重发。明确拒绝保留原范围，只有满载且确证未派发才按原回执办理续接。',...extra});
+      if (grant?.ready_to_send!==true || grant.status!=='SENDING' || grant.report_id!==report_id ||
+          typeof attempt_id!=='string' || !attempt_id.trim() || !same(grant.destination) ||
+          typeof prompt!=='string' || !prompt.startsWith('VERBATIM：') || prompt.indexOf('\n\n')<0 ||
+          prompt.slice(prompt.indexOf('\n\n')+2)!==draft.body.replace(/([^\r\n])\n$/,'$1'))
+        return stop('CHECK_ORIGINAL_GRANT',{transport_called:false});
+      // Pass the original bytes directly. An unknown effect never returns to this call site.
+      try {
+        const result = await sendNative(Object.freeze({threadId:id,prompt}));
+        const parse = s=>{
+          if (typeof s!=='string') return s;
+          try { return JSON.parse(s); } catch { return null; }
+        };
+        const structured=parse(result?.structuredContent);
+        const text=result?.content?.length===1 && result.content[0].type==='text' && parse(result.content[0].text);
+        const ack=structured || text;
+        const ok=x=>x?.threadId===id && !x.error && !x.detail?.code;
+        const conflict=(result?.structuredContent!=null && !ok(structured)) || (result?.content?.length && !ok(text));
+        if (result?.isError || !ok(ack) || conflict) {
+          const full=x=>!x?.threadId && x?.detail?.code==='conversation_too_large';
+          const capacity=result?.isError===true && full(ack) && (result.structuredContent==null || full(structured)) &&
+            (!result.content?.length || full(text));
+          return stop('CHECK_NATIVE_RECEIPT',{transport_called:true,isError:result?.isError===true,
+            ...(capacity && {code:ack.detail.code})});
+        }
+        const accepted=await put('record_delivery',label+'_ack',{report_id,action:'ACKNOWLEDGE',receipt:{
+          schema:'BTC_TRANSPORT_RECEIPT_V1',attempt_id,recorded_at:new Date().toISOString(),status:'ACCEPTED',
+          record_refs:[ack.threadId],detail:{threadId:ack.threadId}}});
+        if (accepted?.status!=='SENDING' || accepted.report_id!==report_id ||
+            accepted.attempt?.attempt_id!==attempt_id || accepted.transport?.status!=='ACCEPTED' ||
+            accepted.transport.attempt_id!==attempt_id || accepted.transport.detail?.threadId!==id)
+          return stop('CHECK_ACCEPTANCE',{transport_called:true});
+        const receipt=await readback(label,report_id,attempt_id,agent_id);
+        return {report_id,attempt_id,transport_called:true,transport:'ACCEPTED',ready_to_send:false,...receipt};
+      } catch (cause) {
+        // The attempt already exists. Preserve the original failure and both
+        // identifiers for recovery, even if the native sender threw.
+        const problem=error('UNKNOWN','delivery',report_id+' '+attempt_id+' 已申请，仅核原尝试。'+String(cause?.message || cause));
+        problem.cause=cause;
+        throw problem;
+      }
     }
     async function attempt(report_id, attempt_id) {
       if (![report_id,attempt_id].every(k => typeof k === 'string' && k.trim()))
@@ -1882,7 +1944,7 @@
     }
     const separateInstructions='先核原会话原请求。本轮已核 REPLY_PREFIX 且另有独立责任时才按 separate_report 取 h.writing()。' +
       '只用新到期的完整 DAILY 或 changes 中仍有实质变化的 UPDATE，重审当前有效依据。原尝试和原义务不动。' +
-      '只替换确未发送的旧稿。独立新稿冻结后用 h.beginSeparate(标签,新报告编号) 核原请求、前段和末条，首次明确许可后才按原入口交付。';
+      '只替换确未发送的旧稿。核稿和授权后按主任务用 h.deliver 核原请求、前段和末条，首次明确许可后才实际派发一次并回读。';
     async function writing() {
       const view = await get('feedback',{writing_inputs:true});
       const generated = view.writing_inputs?.allocation?.generated || {};
@@ -2543,7 +2605,8 @@
     }
     return {
       open, get, put, fields, guide, spec, sheet, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, selection, copy,
-      offers, sale, checks, notices, receiver, cursor, beginSeparate, attempt, readback, sample, measured, assess, writing, preview,
+      offers, sale, checks, notices, receiver, cursor, deliver, readback, sample, measured, assess, writing, preview,
+      attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish
