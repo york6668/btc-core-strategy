@@ -338,7 +338,7 @@ CLOUD_REVIEW = obj({
 }, ['source', 'difference', 'preference', 'disposition', 'basis', 'recheck_when'])
 
 TRADING_FIELDS = {
-    'book_quote': ({'sell': {'const': True, 'type': 'boolean', 'description': 'Only when pricing an existing spot reduction. '
+    'book_quote': ({'sell': {'const': True, 'type': 'boolean', 'description': 'Only to compare an existing direct spot balance, including an unvalued holding. '
                               'Bind the main account, confirm capacity, then supply symbol and sell=true.'},
                     'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
                     'funding_basket': {**TEXT, 'description': 'Only for a chosen stablecoin conversion after account binding. '
@@ -381,7 +381,10 @@ TRADING_FIELDS = {
                       'maxLength': 120, 'description': 'After account binding, select by exact host or by a literal '
                           'title/URL fragment. Use trading.source to check the scope and date of the cited original.'}},
                       ['subject']),
-                  'spot_sale': obj({'asset': TEXT, 'quantity': TEXT, 'currency': TEXT,
+                  'spot_sale': obj({'asset': TEXT, 'quantity': {**TEXT, 'description':
+                      'Exact units, or FREE to compare free spot units rounded down to the lot step. '
+                      'Only explicit units can enter a reduction. A break-even price is not a holding estimate.'},
+                      'currency': TEXT,
                       'book': {**OBJECT, 'description': 'Latest personal book_quote source with sell=true for the spot pair, after the account check. '
                                'Prices a proposed sale against direct free units, open orders, bid depth and verified seller fees. '
                                'No transfer, redemption, order or proceeds in the budget.'}}, ['asset', 'quantity', 'currency', 'book']),

@@ -105,15 +105,16 @@ def spot_books(db, basis, at, evidence, assets, unit):
     return books, gaps
 
 
-def spot_sale(db, run, view, *, asset, quantity, currency, book):
+def spot_sale(db, run, view, *, asset, quantity, currency, book, preview=False):
     """Compare immediate sale of verified free units against the bid side. No order is placed."""
     from datetime import timedelta
     from . import trading
     from .codec import utc, stamp
     capacity = view.get('sale_capacity', {}).get(asset)
-    amount = dec._decimal(quantity, 'quantity of the exact spot asset')
+    use_free = preview and quantity == 'FREE'
+    amount = None if use_free else dec._decimal(quantity, 'quantity of the exact spot asset')
     if (not capacity or capacity['gaps'] or currency not in capacity['fees']
-            or not 0 < amount <= Decimal(capacity['free'])):
+            or (not use_free and not 0 < amount <= Decimal(capacity['free']))):
         raise Conflict('verify the direct free balance, open sells and same-pair selling fee in work.spot.sale_capacity')
     snapshot = trading.material(db, run)
     if (not snapshot.get('account_snapshot') or view.get('snapshot') != snapshot['account_snapshot']
@@ -136,39 +137,50 @@ def spot_sale(db, run, view, *, asset, quantity, currency, book):
     if (not millis(max(verified)) <= observed['observed_ms'] <= millis(run['known_at'])
             or max(millis(run['known_at']), millis()) >= millis(until)):
         raise Conflict('verify the sell depth after the free units, within the same account and fee window')
+    if use_free:
+        # Price only the directly available units. Do not silently resize
+        # explicit requests, or reduce a comparison to whatever the bids cover.
+        step = Decimal(observed['filters']['LOT_SIZE']['stepSize'])
+        if step <= 0:
+            raise Conflict('verify the quantity step before comparing available units')
+        amount = Decimal(capacity['free']) // step * step
+        if amount <= 0:
+            raise Conflict('direct free units are below the first trading increment')
     return {'asset': asset, 'quantity': dec._amount_text(amount), 'currency': currency, 'book': book,
             'observed_at': meta['observed_at'], 'valid_until': stamp(until),
             'free': capacity['free'], 'free_at': capacity['as_of'], 'commission': fee,
+            **({'unused_free': dec._amount_text(Decimal(capacity['free']) - amount)} if use_free else {}),
             'orders_at': capacity['orders_at'], 'open_count': capacity['order_count'][currency],
             **sell_proceeds(observed, amount, fee, meta['direct_book_receipt'], asset + currency,
-                            capacity['order_count'][currency])}
+                            capacity['order_count'][currency], preview=preview)}
 
 
 def retention_alternative(sale, selected, at):
     """Value retaining exactly the offered units against parking today's net proceeds."""
     from .trading_entry import expired_value
     asset, unit = sale['asset'], sale['currency']
-    terms = [(source, v['holding_estimate']) for source, v in selected.items()
-             if source.startswith('valuation/') and (v.get('holding_estimate') or {}).get('asset') == asset
-             and not expired_value(v['holding_estimate'], at)]
-    # A correlated security, an accounting mark or a dollar-denominated
-    # estimate cannot establish the value of units sold for a stablecoin.
-    if len(terms) != 1:
-        return {'gap': 'NO_UNIQUE_CURRENT_ESTIMATE'}
-    source, estimate = terms[0]
-    if estimate.get('currency') != unit:
-        return {'source': source, 'gap': 'UNVERIFIED_EXIT_CONVERSION'}
     amount = Decimal(sale['quantity'])
     net_now = Decimal(sale['net'])
     net_units = amount * (1 - Decimal(sale['commission']['taker_pct']) / 100)
     if net_units <= 0 or net_now <= 0:
         raise Conflict('compare the same positive net units and verified proceeds')
     show = dec._amount_text
-    compare = {'source': source, 'currency': unit,
-               'basis': 'FLAT_CASH_SAME_EXIT_FEE_BEFORE_FUTURE_SLIPPAGE',
-               'break_even_exit': show(net_now / net_units),
-               **{k: estimate[k] for k in ('checkpoint', 'horizon_days', 'horizon', 'base_method', 'risk_method')
-                  if k in estimate}}
+    # This threshold uses only the same units, flat proceeds and the same
+    # fee. No estimate or currency conversion enters it.
+    compare = {'currency': unit, 'basis': 'FLAT_CASH_SAME_EXIT_FEE_BEFORE_FUTURE_SLIPPAGE',
+               'break_even_exit': show(net_now / net_units)}
+    terms = [(source, v['holding_estimate']) for source, v in selected.items()
+             if source.startswith('valuation/') and (v.get('holding_estimate') or {}).get('asset') == asset
+             and not expired_value(v['holding_estimate'], at)]
+    # A related instrument or an accounting mark cannot establish holding value.
+    if len(terms) != 1:
+        return {**compare, 'gap': 'NO_UNIQUE_CURRENT_ESTIMATE'}
+    source, estimate = terms[0]
+    if estimate.get('currency') != unit:
+        return {**compare, 'source': source, 'gap': 'UNVERIFIED_EXIT_CONVERSION'}
+    compare['source'] = source
+    compare.update({k: estimate[k] for k in ('checkpoint', 'horizon_days', 'horizon', 'base_method', 'risk_method')
+                    if k in estimate})
     scenarios = {}
     for name in ('base', 'adverse', 'delayed', 'risk_value'):
         if estimate.get(name) is None:
@@ -176,11 +188,11 @@ def retention_alternative(sale, selected, at):
         prices = {'selected': estimate[name], **estimate.get('ranges', {}).get(name, {})}
         scenarios[name] = {side: show(Decimal(price) * net_units - net_now) for side, price in prices.items()}
     if not scenarios:
-        return {'source': source, 'gap': 'NO_SUPPORTED_HOLDING_CASE'}
+        return {**compare, 'gap': 'NO_SUPPORTED_HOLDING_CASE'}
     return {**compare, 'hold_minus_sale': scenarios}
 
 
-def sell_proceeds(observed, amount, fee, receipt, pair, open_count, *, limit=None):
+def sell_proceeds(observed, amount, fee, receipt, pair, open_count, *, limit=None, preview=False):
     from . import trading_entry as entry
     if not observed.get('bids'):
         raise Conflict('no bids to price the sale')
@@ -191,16 +203,21 @@ def sell_proceeds(observed, amount, fee, receipt, pair, open_count, *, limit=Non
     if not fill['covered']:
         raise Conflict(fill['gap'])
     worst = Decimal(fill['worst_bid'])
-    expires = entry.verify_sale_prices(receipt, pair, observed['filters'], open_count,
-                                       worst if limit is None else limit, worst, bids[0][0])
     gross = Decimal(fill['notional'])
-    floor = worst * amount
     rate = Decimal(fee['taker_pct']) / 100
     show = dec._amount_text
-    return {'best_bid': observed['bids'][0][0], 'limit_price': fill['worst_bid'],
-            'levels_used': fill['levels_used'], 'gross': show(gross), 'fee': show(gross * rate),
-            'slippage': show(bids[0][0] * amount - gross), 'net': show(gross * (1-rate)),
-            'net_at_limit': show(floor * (1-rate)),
+    depth = {'best_bid': observed['bids'][0][0], 'levels_used': fill['levels_used'],
+             'gross': show(gross), 'fee': show(gross * rate),
+             'slippage': show(bids[0][0] * amount - gross), 'net': show(gross * (1-rate))}
+    try:
+        expires = entry.verify_sale_prices(receipt, pair, observed['filters'], open_count,
+                                           worst if limit is None else limit, worst, bids[0][0])
+    except entry.StaleSellAverage as exc:
+        if not preview or limit is not None:
+            raise
+        # No verified limit, minimum proceeds or action from this preview.
+        return {'depth_only': depth, 'execution_gap': exc.gap}
+    return {**depth, 'limit_price': fill['worst_bid'], 'net_at_limit': show(worst * amount * (1-rate)),
             **({'dispatch_before_ms': expires} if limit is not None else {})}
 
 

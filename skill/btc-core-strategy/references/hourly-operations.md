@@ -206,7 +206,11 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 月度三组按原配比评估。另用 trading.portfolio_decision 顶层 `spot_discipline={reason,assessments:{名称:{assets,decision,…}}}` 评估存量。用对象按名称索引，assets 数组确定实际范围。每项给 decision，取 HOLD、REDUCE、UNRESOLVED 之一。服务从逐项动作汇总，勿交 spot_discipline.decision。减持给 reductions、cases。按 work.spot.assessment_scope.required 全覆盖一次，by_valuation 给每项有价格依据的实际持仓。对无公开参考价或 work.regular_closes 已证实收盘的品种，不用收盘价替代盘口。按 by_account_mark[source][asset] 单项核数量、账户标价、两项情景变化和原 holding_case。有 index_proxy 时按原值明填，写明只共用同指数变动率，另核跟踪差异。账户标价只用于比较现有敞口，两项变化未扣处置成本。若即使缺少可成交价也能判断维持，单项写 basis=ACCOUNT_MARK、decision=HOLD 和对应 source，h.portfolio 绑定该轮原 assessment。交代费用、放弃的收益、不确定性是否影响取舍及改判条件。边界可能反转就待核。不能用它支持增减仓或代替成交价。`h.spotOptions(p)` 按实际持仓列当轮可用依据。only 是该依据可支持的动作上限，仍须独立判断。未匹配估值时，若现货标价经稳定币折美元，须核同轮取得的两份报价、最后成交时点及折算结果。仅用于规模判断时，最早观测至最后接收限 60 秒，折算行情的最后成交可略早于采集开始。逐项及零星项合计均严格低于 0.005 美元才列入 observed_size。不放宽可成交价、资金或其他估值时效。无估值的 observed_size 仅在独立判定因金额微小维持时可选 basis=OBSERVED_SIZE，省略 source、quote，仍写判断、反证、备选、代价、限制和改判条件。其他缺口只让相应资产未决。逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持逐项算清可卖量、风险减少、回款用途与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
 
-对现货减持，按 `work.spot.sale_capacity[asset]` 核直接可用量、已挂委托、未结变动与卖出费。仅在 gaps 为空时，按 `fees` 的实际计价币用 `await h.sale(标签,当前个人key,{asset,quantity,currency,levels?})`。它取当前品种的 `book_quote {symbol,sell:true}`，用原 source 作为 book 读 `personal {spot_sale:{asset,quantity,currency,book}}`，返回多档买盘、限价、滑价、手续费、预计净额 net、按限价全量成交的净额 net_at_limit 和截止时间。没有提交委托。上轮已核有现货可用量且本轮有独立估值的交易对，可随原主账户费率请求核费，不扩展委托历史。当前可卖量仍须本次重新核实。
+按 `work.spot.sale_capacity[asset]` 核直接可用量、已挂委托、未结变动和个人卖出费。原主账户费率请求按上轮已签名的现货可用量、同钱包数量和同币对标价选取，略过按面额折算后不足半美分的零星余额，不新增委托或成交历史查询。独立投资估值缺失时仍可比较退出成本。上轮余额仅用于选择费率，当前数量必须重新核实。
+
+只有本轮 gaps 为空且退出成本能改变取舍或补齐未决项时，按 `sheet.exit_comparisons.requests` 的实际计价币用 `await h.sale(标签,p.changes.key,{asset,currency,quantity,levels?})`。quantity 用确切数量，或用 `'FREE'` 将现货可用量按步长向下取整，核返回的 quantity 和 unused_free。指定数量不自动调整。只读 `book_quote {symbol,sell:true}` 和同一原件的 `personal {spot_sale:{asset,quantity,currency,book}}`。核逐档买盘、限价、滑价、手续费、预计净额 net、按限价全量成交的净额 net_at_limit 和截止时间。不提交委托。
+
+有 execution_gap 时只保留 depth_only 的买盘测算及原时点，不能当成可执行限价、最低回款或预算。无匹配估值时，即使价格规则齐全，holding_comparison.break_even_exit 也只是在现金不变、同费率、不计未来滑价下的退出打平价。没有持有估值就不填未来收益或据此减持。正式减持必须用原币明确数量并核原独立依据。
 
 决定减持时给 `reductions[asset]` 原币数量和 `cases[asset]={source,quote,tradeoff,currency,book,minimum_net}`。source 和 quote 对应同一项持仓估值，h.portfolio 可按 source 绑定原句。book 是已比价的同一引用，minimum_net 是全量扣费后可接受的最低回款，须大于零且不超过 net_at_limit。换盘口后按新价重算，按最新个人键提交。实际资产在理财、抵押、其他账户或需先赎回时，须核到实际可用余额再给正式数量。若限制影响取舍，保留对应资产待核及改判条件。
 

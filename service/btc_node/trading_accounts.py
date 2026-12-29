@@ -28,6 +28,7 @@ BASIS_REVISION = 13
 BOT_WALLET = '交易机器人'
 STABLECOINS = ('USDC', 'USDT')
 STABLE_POOL = 'USDC+USDT'
+HALF_CENT_USD = Decimal('0.005')
 SPOT_FIELDS = ('free', 'locked', 'freeze', 'withdrawing', 'ipoable')
 # Savings book entries in the main spot ledger are denominated in the subscribed asset.
 # A similarly named instrument in a derivatives wallet has its own contract and rate.
@@ -113,35 +114,49 @@ def frozen_btc_mark(market, digest):
                 'source': 'binance_spot_1h', 'market_digest': digest}
 
 
-def sale_fee_pairs(previous, market, products, at):
-    """A past confirmed wallet can select a fee query. It cannot establish current availability."""
+def sale_fee_pairs(previous, products, at):
+    """Select fees from direct spot units, independently of their investment valuation.
+
+    A prior, signed balance can only select a read. A sale comparison still
+    needs current free units, orders, seller fees and an actual bid-side book.
+    """
     from .binance_prices import SPOT
     payload = (previous or {}).get('payload', {})
     spot = (payload.get('scopes') or {}).get('main_spot') or {}
     opened = payload.get('account_window_start')
     if (not previous or not previous.get('active') or payload.get('position_owner') != 'MAIN'
             or (previous.get('valid_until') and millis(previous['valid_until']) <= millis(at))
-            or not opened or not spot.get('as_of') or not spot.get('receipt_digest')
+            or not opened or not spot.get('requested_at') or not spot.get('as_of') or not spot.get('receipt_digest')
             or spot.get('tool') != 'BINANCE_API_READONLY' or spot.get('status') != 'CURRENT'
             or spot.get('arguments') != {'scope': 'spot.account'}
-            or not millis(opened) <= millis(spot['as_of']) <= previous['known_ms'] <= millis(at)):
+            or not millis(opened) <= millis(spot['requested_at']) <= millis(spot['as_of'])
+            <= previous['known_ms'] <= millis(at)):
         return set()
-    valued = {asset for row in market['payload']['result']['valuations'].values()
-              if row.get('reference') and row.get('assessment') for asset in row.get('assets', ())}
     result = set()
-    for asset in valued:
-        if products.get(asset) != 'SPOT' or asset in STABLECOINS or asset in (spot.get('wallet_gaps') or {}):
+    for asset, balance in ((spot.get('view') or {}).get('balances') or {}).items():
+        if (products.get(asset) != 'SPOT' or asset in STABLECOINS or asset in (spot.get('wallet_gaps') or {})
+                or not re.fullmatch('[A-Z0-9]{1,24}', asset)):
             continue
-        balance = (spot.get('view') or {}).get('balances', {}).get(asset) or {}
         verified = (spot.get('verified_wallets') or {}).get(asset) or {}
-        wallet = verified.get('wallets', {}).get('现货账户', {})
+        wallet = (verified.get('wallets') or {}).get('现货账户') or {}
         mark = (payload.get('valuation_marks') or {}).get(asset) or {}
         unit = mark.get('currency')
-        if (unit in STABLECOINS and mark.get('source') == SPOT + 'ticker/bookTicker?symbol=' + asset + unit
-                and mark.get('received_at') and millis(opened) <= millis(mark['received_at']) <= previous['known_ms']
-                and balance.get('free') is not None and wallet.get('available') is not None
-                and Decimal(balance['free']) == Decimal(wallet['available']) > 0):
-            result.add((asset, unit))
+        if (unit not in STABLECOINS or mark.get('source') != SPOT + 'ticker/bookTicker?symbol=' + asset + unit
+                or not all(ts and millis(opened) <= millis(ts) <= previous['known_ms']
+                           for ts in (wallet.get('as_of'), verified.get('as_of'), mark.get('received_at')))):
+            continue
+        try:
+            free, locked, quantity = (Decimal(balance[k]) for k in ('free', 'locked', 'quantity'))
+            available, direct = (Decimal(wallet[k]) for k in ('available', 'quantity'))
+            total, price = Decimal(verified['quantity']), Decimal(mark['price'])
+            # Ignore positions that round to zero even before trading costs.
+            # The later order-size and notional checks use the pair's actual filters.
+            if (all(x.is_finite() for x in (free, locked, quantity, available, direct, total, price))
+                    and 0 < free == available <= direct == quantity == free + locked <= total
+                    and free * price >= HALF_CENT_USD):
+                result.add((asset, unit))
+        except (InvalidOperation, KeyError, TypeError, ValueError):
+            continue
     return result
 
 

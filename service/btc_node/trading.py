@@ -1152,7 +1152,7 @@ def account_readiness(db, run, release):
         fees = trading_accounts.spot_fees_refresh(account.get('web', {}), scope, valuation_products,
                                                   run['known_at'], conversion_pair=conversion,
                                                   sales=trading_accounts.sale_fee_pairs(
-                                                      previous, market, valuation_products, run['known_at']))
+                                                      previous, valuation_products, run['known_at']))
     refresh = trading_accounts.futures_refresh(account.get('web', {}), initial['public_known_at'],
                                                run['known_at'], pinned=bool(ref), gap=account.get('futures_check'),
                                                local_check=account.get('local_check'))
@@ -2229,8 +2229,7 @@ def import_local_futures(db, params):
             fee_scope = eligible.copy()
             if set(pairs) - eligible:
                 snapshot = Entities(db).get('FACT_PROJECTION', trading_accounts.OWNER, as_of=run['known_at'])
-                sale_pairs = trading_accounts.sale_fee_pairs(snapshot, frozen_market(db, run),
-                                                              products(previous), run['known_at'])
+                sale_pairs = trading_accounts.sale_fee_pairs(snapshot, products(previous), run['known_at'])
                 fee_scope.update('_'.join(pair) for pair in sale_pairs)
                 conversion = _conversion_pair(db, snapshot, scope, run['known_at'])
                 if conversion:
@@ -2545,7 +2544,9 @@ def invoke(db, method, params):
                 covered = pair in assets
             else:
                 covered = pair in ('USDCUSDT', 'USDTUSDC') or any(pair == asset + unit for asset in assets for unit in ('USDC', 'USDT'))
-            if not covered:
+            # A verified existing balance can be priced for exit even when
+            # the public study has no value estimate. Check it before any I/O.
+            if not covered and params.get('sell') is not True:
                 raise Conflict('refresh only a product assessed in this frozen market')
             execution_basis = {'market': bound, 'run': run['ref']}
         if 'funding_basket' in params:
@@ -2561,7 +2562,7 @@ def invoke(db, method, params):
             if (sell is not True or not bound or perpetual or equity or params.keys() - {'symbol', 'levels', 'sell'}):
                 raise Conflict('request the sell rules with a frozen spot pair after binding the main account')
             holdings = portfolio_holdings(db, trading_accounts.run_reference(db, run), run=run)
-            if not any(asset in assets and not row['gaps'] and pair == asset + unit
+            if not any(not row['gaps'] and pair == asset + unit
                        for asset, row in holdings['sale_capacity'].items() for unit in row['fees']):
                 raise Conflict('check work.spot.sale_capacity before requesting the sell-side book')
         if equity and pair in regular_closes(material(db, run), run['known_at']):
@@ -2670,7 +2671,9 @@ def invoke(db, method, params):
             from .trading_comparison import spot_sale, retention_alternative
             _, inputs = frozen_market(db, run, with_inputs=True)
             view = portfolio_holdings(db, trading_accounts.run_reference(db, run), run=run)
-            sale = spot_sale(db, run, view, **params['spot_sale'])
+            sale = spot_sale(db, run, view, preview=True, **params['spot_sale'])
+            if sale.get('execution_gap'):
+                return {**sale, 'holding_comparison': {'gap': 'UNVERIFIED_SELL_LIMIT'}}
             return {**sale, 'holding_comparison': retention_alternative(sale, inputs, run['known_at'])}
         if params.keys() & {'monthly_comparison', 'topup_comparison', 'comparisons'}:
             return _compare_personal(db, run, release, params)

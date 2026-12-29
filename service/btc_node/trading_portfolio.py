@@ -468,7 +468,7 @@ def holding_scope(view, selected, *, at, explain=False):
         if not pos:
             continue
         amount = Decimal(pos['quantity']) * Decimal(pos['price_usd'])
-        if amount >= Decimal('0.005'):
+        if amount >= trading_accounts.HALF_CENT_USD:
             continue
         total += amount
         observations[asset] = {**pos, 'value_usd': trading_accounts.number(amount)}
@@ -480,7 +480,7 @@ def holding_scope(view, selected, *, at, explain=False):
         unavailable = {asset: limits[asset] for asset in sorted(limits.keys() - supported)}
         if unavailable:
             result['mark_limits'] = unavailable
-    if observations and total < Decimal('0.005'):
+    if observations and total < trading_accounts.HALF_CENT_USD:
         result.update(observed_size=observations, combined_usd=trading_accounts.number(total))
     return result
 

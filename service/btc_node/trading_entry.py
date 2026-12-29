@@ -134,6 +134,16 @@ def _spot_limit_filters(rows):
     return filters
 
 
+class StaleSellAverage(Conflict):
+    """A current response need not include a recent trade."""
+
+    def __init__(self, minutes, last_ms, depth_ms):
+        super().__init__('verify a recent trade in the average used for the sell limit')
+        self.gap = {'reason': 'STALE_AVERAGE_TRADE', 'avg_minutes': minutes,
+                    'last_trade_ms': last_ms, 'depth_requested_ms': depth_ms,
+                    'outside_average_window': depth_ms - last_ms > minutes * 60_000}
+
+
 def verify_sale_prices(receipt, pair, filters, open_count, limit, worst, best):
     """Check the submitted limit and every crossing bid, which have different price rules."""
     base = 'https://api.binance.com/api/v3/'
@@ -203,9 +213,14 @@ def verify_sale_prices(receipt, pair, filters, open_count, limit, worst, best):
                 raise Conflict('verify the exchange averaging window')
             if window:
                 average = read('avgPrice')
-                if average.get('mins') != window:
+                if type(average.get('mins')) is not int or average['mins'] != window:
                     raise Conflict('the weighted average must cover the exact exchange filter window')
-                benchmark = price('avgPrice', average['price'], average.get('closeTime'))
+                last_trade = average.get('closeTime')
+                if (type(last_trade) is int and 0 < last_trade < depth - 60_000
+                        and last_trade <= millis(proof['avgPrice']['received_at'])
+                        and number(average.get('price'), 'avgPrice') > 0):
+                    raise StaleSellAverage(window, last_trade, depth)
+                benchmark = price('avgPrice', average['price'], last_trade)
             else:
                 trade, = read('trades')
                 benchmark = price('trades', trade['price'], trade.get('time'))

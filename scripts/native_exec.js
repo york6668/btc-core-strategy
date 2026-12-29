@@ -1333,12 +1333,18 @@
         ...omit(members?.[subject] || {},['subject']),policy:policies?.[subject],
         review:review?.[subject],comparison:spot_comparisons?.[subject]
       }]));
+      const exits = Object.entries(view.work.spot?.sale_capacity || {}).flatMap(([asset,c]) =>
+        c.gaps?.length === 0 && Number(c.free) > 0 ?
+          Object.keys(c.fees || {}).map(currency=>({asset,currency,quantity:'FREE'})) : []);
       const hold_change_usd = Object.fromEntries(Object.entries(view.work.spot?.forward_scenarios || {})
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
       return {pricing:{...personalSelection(view),order:'先按所选键 h.pricing(标签,p,选项)，后按需 h.sample(原项)。取样后更新 p，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
+        ...(exits.length ? {exit_comparisons:{requests:exits,
+          use:'退出成本可能改变取舍时，用 h.sale(标签,p.changes.key,请求)。FREE 只取现货可用量并向下对齐步长。' +
+            '核实际数量和剩余量。depth_only 只测算买盘，不可据此减持。缺独立估值时不从卖价推断持有选择。'}} : {}),
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         hedge_options:hedgeOptions(view.work),
         open_questions:Object.fromEntries(Object.entries(view.work.spot?.open_questions || {}).map(([key,row])=>
@@ -2039,14 +2045,15 @@
     async function sale(label,key,request) {
       const {asset,quantity,currency,levels} = request || {};
       if (!key || !/^[A-Z0-9]{1,28}$/.test(asset || '') || !['USDT','USDC'].includes(currency) ||
-          !['string','number'].includes(typeof quantity) || !(Number(quantity) > 0) || !Number.isFinite(+quantity) ||
+          (quantity !== 'FREE' && (!['string','number'].includes(typeof quantity) ||
+            !(Number(quantity) > 0) || !Number.isFinite(+quantity))) ||
           Object.keys(request).some(k=>!['asset','quantity','currency','levels'].includes(k)) ||
           (levels !== undefined && (!Number.isInteger(levels) || levels<1 || levels>5000)))
-        throw Error('use the personal work key, one asset, its positive quantity, currency and optional levels');
+        throw Error('use the personal work key, one asset, its positive quantity or FREE, currency and optional levels');
       const {work:w} = await get('personal',{view:'work',key});
       const capacity = w.spot.sale_capacity?.[asset];
       if (!capacity || capacity.gaps.length || !Object.hasOwn(capacity.fees,currency) ||
-          Number(quantity) > Number(capacity.free))
+          !(Number(capacity.free) > 0) || (quantity !== 'FREE' && Number(quantity) > Number(capacity.free)))
         throw error('NOT_SUBMITTED','book_quote','先核同一持仓的现货可用量、挂单和同交易对卖出费。');
       const quote = await put('book_quote',label,{symbol:asset+currency,sell:true,
         ...(levels === undefined ? {} : {levels})});
