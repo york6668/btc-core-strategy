@@ -20,7 +20,7 @@
 
 公开冻结后，先看 `main_account_refresh` 和 `spot_totals_refresh.cash_sources`。核对签名程序、同一主账户、适用查询清单、时间、覆盖交易对和回执版本。同轮 `spot_ref` 直接复用。已绑定沿原账本，晚到事实留给下轮。每项按自己的 as_of 核，漏页与超时只影响对应项。先恢复原未决操作，禁止因为未取得回执改用另一程序重读。
 
-逐币、逐日核 `included` 可支付下限。USDC 和 USDT 按 1:1 联合规划，实际支付按结算币、到账日和换汇成本核实。只计可及时到账的可赎本金及可转资金，排除冻结、在途、抵押和不可用保证金。LD 与活期权益去重，`planning_extra` 已含 `unpaired_earn`，均不能再次增加已核额。扣两期预留与未结占用，成交、冻结与释放按原批次各核一次。`verified_floor` 说明保留下限的理由，不证明账户全部核齐。
+逐币、逐日核 `included` 可支付下限。USDC 和 USDT 按 1:1 联合规划，实际支付按结算币、到账日和换汇成本核实。只计可及时到账的可赎本金及可转资金，排除冻结、在途、抵押和不可用保证金。LD 与活期权益去重，`planning_extra` 已含 `unpaired_earn`，均不能再次增加已核额。预留后续两期预算，去重实际成交、冻结与在途，不按旧建议占用。`verified_floor` 说明保留下限的理由，不证明账户全部核齐。
 
 按[活期赎回历史](https://developers.binance.com/en/docs/catalog/investment-and-services-simple-earn/api/rest-api/flexible-locked)的 `redeemId` 识别赎回，逐笔核币种、金额、时间、状态与目标钱包。签名回执可能没有 `projectId`。此时保留可核对的赎回和额度扣减，具体产品未知，不按币种猜测产品。跨轮读到同一笔不能再计入资金，`PAID` 也不能替代到账钱包的可用额。定期持仓另核。
 
@@ -144,7 +144,7 @@ U 本位线性合约的闭合周期使用币安原始成交 ID、汇总平仓量
 
 需要核实现货个人费率时，在已登录主账户的交易对页面打开“手续费等级”，定位显示个人费率和本交易对的详情，用 binanceSpotFee(tab,detail) 读取原文。通过 binanceSave 提交 spot_fees。单个交易对可直接传该原件，同一主账户的一批交易对可传 {rows,as_of}，rows 为各交易对原件，as_of 取最后一次观察时间。逐对回读费率和各自时点。详情将折后价与普通价连排时，核对交易对、吃单行、折扣比例及 BNB 可用情况。明确显示没有 BNB 可用时按普通吃单费率测算。不要操作抵扣开关。口径有歧义时保留缺口或有依据的公开费率范围。子账户费率、公开费率及实际成交费用分别记录。
 
-已有补仓建议需要对账时，读取实际原币扣款或原币理财确认到账日期的币安单笔资金明细。用 binanceCashDetail(tab,detail,fields) 读取可见的原始详情，按 cash_activity 一起导入。fields 为 reference（完整交易号）、kind（SPEND 或 MATURITY）、currency、quantity、asset、settles_at、time_text，页面另列时区时给 display_offset。客户自定义单号可用 recommendation。其他交易号的用途只有在操作记录明确列出该号和建议 ID 时才能由现有 facts.project 的 OPERATIONS 对象 topup/<交易号> 关联。股票美元成交额与稳定币实际扣款各按其凭据入库。未取得扣款与用途关联时保留原占用。定期资金须有本息之外可确认的同币本金、到账日和已确认赎回状态，撤销时同步同一笔原记录。
+核实资金流水时，读取实际原币扣款或原币理财确认到账日期的币安单笔资金明细。用 binanceCashDetail(tab,detail,fields) 读取可见的原始详情，按 cash_activity 一起导入。fields 为 reference（完整交易号）、kind（SPEND 或 MATURITY）、currency、quantity、asset、settles_at、time_text，页面另列时区时给 display_offset。交易编号用于原件去重，不与用户是否执行建议关联。股票美元成交额与稳定币实际扣款各按其凭据入库。定期资金须有本息之外可确认的同币本金、到账日和已确认赎回状态，撤销时同步同一笔原记录。
 
 ## 主账户成交与资金历史
 
@@ -164,7 +164,7 @@ U 本位线性合约的闭合周期使用币安原始成交 ID、汇总平仓量
 
 RWUSD 派息按每份可赎 1 USDC 的产品条款和派息时 USDC 汇率估值。下载中心选择「理财 → 赚币」「RWUSD → 赎回」和全部信息，用 `binanceFinanceExport(tab,'rwusd_redemptions',period,requested)` 与 `web-sync --rwusd-redemptions <原件>` 绑定净额、手续费及到账信息。主账户资金流水证实赎回扣份和实际收款后按各自时点入账。到账的 USDC 才纳入两币合计。[币安 RWUSD 赎回条款](https://www.binance.com/en/support/faq/detail/62626eed1296460eaa5c0f8e70085389)
 
-定投以组合内的组别和政策日期关联已采用的建议，使用“组标识-YYYY-MM-DD”。可用交易原件的客户订单号关联，也可由操作记录中 monthly/<交易号> 的 recommendation 明确关联。实际扣款已进入余额时按该用途冲减当期预留。到期正式建议仍待扣的部分跨月保留。提前规划的未来日期只预留一次。
+按当前钱包和真实挂单、冻结、在途资金核实新增占用，只扣账面尚未反映的部分。定投和补仓按既定政策前瞻安排，执行结果不产生跨轮责任。
 
 当日下载文件可能尚未包含已在实时历史页出现的成交；申请时间只记录文件申请，不能代替余额勾稽。新旧总量须用区间内净买卖、费用、收益和外部流入流出核对，无法解释的差额保持待核并保留原成本。普通现货与 LD 理财组件变化均传递到数量状态；组件不是全账户总量，不能把新组件加到旧总量。部分范围的变化使旧总量失效时，保留原数量与各观察时点，刷新完整总览后再恢复总量结论。
 

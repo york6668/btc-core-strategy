@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from calendar import monthrange
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -809,179 +809,22 @@ def confirmed_files(db):
             for name, raw in fact_views.sources(db).items()}
 
 
-def monthly_commitments(carried, records, *, scope):
-    # A plan reserves against its policy day. A later unresolved decision
-    # withdraws the amount, without inventing a fill or cancelling a real order.
-    commitments = {k: dict(v) for k, v in carried.items()}
-    for subject, record in records.items():
-        if not record:
-            continue
-        policy, choice = record['payload']['policy'], record['payload']['result']
-        day, amount = choice.get('planned_date'), choice.get('amount')
-        if policy['kind'] != 'MONTHLY' or policy.get('currency') not in trading_accounts.STABLECOINS or not day:
-            continue
-        key = subject + '-' + day
-        old = commitments.get(key, {})
-        if not amount or Decimal(amount) <= 0:
-            if old and choice['decision'] in {'SKIP', 'DEFER', 'UNRESOLVED'}:
-                old['current_amount'] = None if choice['decision'] == 'UNRESOLVED' else '0'
-            continue
-        adopted = datetime.fromtimestamp(record['known_ms']/1000, timezone.utc).isoformat()
-        commitments[key] = {'subject': subject, 'date': day, 'current_amount': amount,
-                            'amount': trading_accounts.number(max(Decimal(amount), Decimal(old.get('amount', '0')))), 'currency': policy['currency'],
-                            'weights': policy['weights'], 'issued_at': old.get('issued_at', adopted),
-                            'due_advice': bool(old.get('due_advice') or choice.get('assessed_on_policy_date') or choice.get('settled_deferral'))}
-        if choice.get('settled_deferral'):
-            commitments[key]['reserve_until'] = choice['valid_until']
-    for entry in commitments.values():
-        if entry.get('reserve_until'):
-            continue
-        calendar = scope.get(entry['subject'], {}).get('calendar')
-        if calendar:
-            following = date.fromisoformat(entry['date']) + timedelta(days=1)
-            entry['reserve_until'] = stamp(datetime.combine(following, datetime.min.time(), ZoneInfo(calendar)))
-    return commitments
-
-
-def _monthly_balance_check(funds, entry, at, gap, orders, frozen, unmatched, disputed):
-    """Only a post-window balance with reconciled orders can release unused advice.
-
-    A free wallet already reflects past fills and confirmed locks. It does
-    not establish whether a specific monthly recommendation was executed.
-    """
-    if not entry.get('reserve_until') or not at or millis(entry['reserve_until']) > millis(at):
-        return 'WINDOW_NOT_CLOSED'
-    if gap:
-        return gap
-    unit = entry['currency']
-    account = funds.get('spot_settlement', {})
-    source = funds.get('cash_sources', {}).get(unit, {})
-    opened = account.get('open', {})
-    times = [source.get('spot_as_of'), account.get('wallets_as_of'), opened.get('as_of'),
-             opened.get('requested_at'), account.get('checked_at')]
-    if (not all(times) or min(map(millis, times)) < millis(entry['reserve_until'])
-            or max(map(millis, times)) > millis(at)):
-        return 'CURRENT_BALANCE_REQUIRED'
-    if (source.get('spot_recheck') or source.get('unpaired_earn') or source.get('funding_recheck')
-            or account.get('in_transit', {}).get(unit) != '0'):
-        return 'TRANSFER_OR_WALLET_GAP'
-    if disputed or account.get('unresolved') is None:
-        return 'SETTLEMENT_GAP'
-    pairs = {asset + unit for asset in entry['weights']}
-    if any(key.split('/')[0] in pairs for key in account['unresolved']):
-        return 'ORDER_FILL_DIFFERENCE'
-    if any(event.get('kind') == 'SPEND' and event.get('active', True) and event.get('currency') == unit
-           and event.get('asset') in entry['weights']
-           and (event.get('reconcile_gap') or not event.get('settles_at')
-                or millis(event['settles_at']) > millis(source['spot_as_of']))
-           for event in funds.get('cash_events', {}).values()):
-        return 'DEBIT_NOT_RECONCILED'
-    if orders > frozen or any(not reflected for _, reflected in unmatched.values()):
-        return 'OPEN_ORDER_NOT_REFLECTED'
-    return None
-
-
-def reconcile_monthly_cash(funds, commitments, topups=(), *, at, remaining=None):
-    from .trading_topup import settlement_refs, _checked_debits, _orders
-    refs = settlement_refs(funds, commitments, {})
-    claims = {r for values in refs.values() for r in values}
-    blocked = set()
-    tags = {fingerprint(k.encode()): k for k in commitments}
-    for plan in topups:
-        issued = plan.get('issued', {})
-        for key, advice in issued.items():
-            for tag in (key, *advice.get('client_tags', {}).values()):
-                tags[fingerprint(tag.encode())] = None
-        shared = settlement_refs(funds, issued, plan.get('settlements', {}))
-        blocked.update(r for values in shared.values() for r in values if r in claims)
-    funds['disputed_refs'] = sorted(blocked)
-    debits, disputed = _checked_debits(funds, commitments, refs, blocked=blocked)
-    pool = funds['pool']
-    dates = pool['scheduled_dates']
-    pending = Decimal(0)
-    pending_units, paid, locked, checks = {}, {}, {}, {}
-    active_keys = set(commitments)
-    for key, entry in commitments.items():
-        day = entry['date']
-        cap = Decimal(entry['amount'])
-        paid[key] = min(cap, sum(map(Decimal, debits[key].values()), Decimal(0)))
-        unmatched = {}
-        gap, orders, frozen, _ = _orders(funds, key, entry, tags, unmatched)
-        locked[key] = min(cap - paid[key], frozen)
-        covered = paid[key] + locked[key]
-        if day in dates:
-            dates[day] = trading_accounts.number(max(Decimal(0), Decimal(dates[day]) - covered))
-            if remaining is not None:
-                by_unit = remaining.get(entry['currency'], {})
-                if day in by_unit:
-                    by_unit[day] = trading_accounts.number(max(Decimal(0), Decimal(by_unit[day]) - covered))
-        else:
-            reason = _monthly_balance_check(funds, entry, at, gap, orders, frozen, unmatched, disputed[key])
-            if reason is None:
-                active_keys.discard(key)
-                continue
-            if not entry['due_advice']:
-                if reason != 'WINDOW_NOT_CLOSED' and not disputed[key] and not orders:
-                    active_keys.discard(key)
-                continue
-            # A gap retains the unreconciled part of the earlier commitment,
-            # never an executable recommendation or a second wallet debit.
-            amount = max(Decimal(0), cap - covered)
-            if amount:
-                checks[key] = {'status': reason, 'unverified_reserve': trading_accounts.number(amount)}
-                pending += amount
-                unit = entry['currency']
-                pending_units[unit] = pending_units.get(unit, Decimal(0)) + amount
-    funds['monthly_keys'] = sorted(active_keys)
-    funds['monthly_refs'] = sorted({ref for k in active_keys for ref in refs.get(k, ())})
-    pool['monthly_rechecks'] = checks
-    pool['monthly_pending'] = trading_accounts.number(pending)
-    pool.pop('monthly_pending_by_currency', None)
-    if pending_units:
-        pool['monthly_pending_by_currency'] = {u: trading_accounts.number(x) for u, x in pending_units.items()}
-    pool['monthly_paid'] = {key: trading_accounts.number(amount) for key, amount in paid.items() if key in active_keys and amount}
-    pool['monthly_frozen'] = {key: trading_accounts.number(amount) for key, amount in locked.items() if key in active_keys and amount}
-    pool['monthly_disputed'] = {key: values for key, values in disputed.items() if values}
-    return pending
-
-
 def reserved_funds(db, scope, baskets, payload, at):
-    """Same dated budget, existing fills and outstanding commitments for preview and final adoption."""
+    """Reserve two policy dates once, independently of acceptance or execution of past advice."""
     schedule = {}
-    last_monthly = {}
     if at:
         for subject, basket in baskets.items():
             policy = scope[subject]
             if not policy.get('day_of_month'):
                 continue
-            last_monthly[subject] = trading_decisions.current_decision(db, subject, as_of=at)
-            target = trading_decisions.planned_date(policy, at, last_monthly[subject])
+            previous = trading_decisions.current_decision(db, subject, as_of=at)
+            target = trading_decisions.planned_date(policy, at, previous)
             following = trading_decisions._next_month(date.fromisoformat(target))
             next_date = following.replace(day=min(policy['day_of_month'], monthrange(following.year, following.month)[1]))
             for day in (target, next_date.isoformat()):
                 by_day = schedule.setdefault(basket['currency'], {})
                 by_day[day] = trading_accounts.number(Decimal(by_day.get(day, '0')) + Decimal(basket['budget']))
-    funds = trading_accounts.planning_funds(payload, baskets, schedule)
-    # All monthly plans see the same unsettled capital as the top-up review.
-    portfolio = trading_portfolio.current(db)
-    carried = (portfolio or {}).get('payload', {}).get('monthly_commitments', {})
-    plans = {}
-    for subject, policy in scope.items():
-        if policy['kind'] == 'TOPUP':
-            previous = trading_decisions.current_decision(db, subject, as_of=at)
-            plans[subject] = (previous or {}).get('payload', {}).get('result', {}).get('topup', {})
-    remaining = {unit: dict(dates) for unit, dates in schedule.items()}
-    pending = reconcile_monthly_cash(funds, monthly_commitments(carried, last_monthly, scope=scope), plans.values(),
-                                     at=at, remaining=remaining)
-    for carried in plans.values():
-        if carried.get('issued'):
-            from . import trading_topup
-            _, _, pending_units = trading_topup.reservations(funds, carried, at)
-            pending += sum(pending_units.values(), Decimal(0))
-    # This total already includes monthly_pending. Components below are
-    # provided separately to computations that reprice new top-up orders.
-    funds['pool']['outstanding'] = trading_accounts.number(pending)
-    return funds, plans, remaining
+    return trading_accounts.planning_funds(payload, baskets, schedule)
 
 
 def run_policies(db, run, release, *, account_ref=None, snapshots=None):
@@ -1029,7 +872,7 @@ def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_c
             p['baskets'] = baskets
     if account_ref:
         payload = trading_accounts.snapshot(db, account_ref, snapshots=snapshots)
-        funds, _, _ = reserved_funds(db, scope, baskets, payload, at)
+        funds = reserved_funds(db, scope, baskets, payload, at)
         for subject, policy in scope.items():
             if policy['kind'] in ('TOPUP', 'MONTHLY'):
                 policy['planning_funds'] = ({**funds, 'hard_limits': policy['inputs']['hard_limits']}
@@ -1301,7 +1144,7 @@ def personal_context(db, run, release):
     for subject, policy in scope.items():
         if policy['kind'] == 'TOPUP' and records[subject]:
             assessed, prior = trading_proportional.previous_assessment(records[subject], policy, run['known_at'])
-            policy['prior_topup'] = {k: prior[k] for k in ('issued', 'settlements', 'groups') if k in prior}
+            policy['prior_topup'] = {k: prior[k] for k in ('issued', 'groups') if k in prior}
             current_baskets[subject] = assessed if prior.get('decision_version') == 3 else None
         if policy['kind'] == 'MONTHLY':
             schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject], run_ref=run['ref'])
@@ -1582,15 +1425,9 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
         from .trading_recovery import adopted_criteria
         if topup_plan.get('decision_version') != 3:
             return {**state, 'status': 'NEEDS_REVIEW', 'review_dated_cash_and_entire_basket': True}
-        if topup_plan.get('issued'):
-            from .trading_topup import reservations
-            checked, _, _ = reservations(policy['planning_funds'], topup_plan, run['known_at'])
-            for key, row in checked.items():
-                previous = topup_plan['issued'][key].get('reconciliation', {})
-                if (previous and previous != row['reconciliation'] or not previous and
-                        (row['reconciliation']['status'] not in ('LIVE', 'NO_EXPLICIT_EXPIRY', 'PRODUCT_HISTORY_REQUIRED')
-                         or Decimal(row['reconciliation']['settled']) or Decimal(row['reconciliation']['reflected']))):
-                    return {**state, 'status': 'NEEDS_REVIEW', 'review_expired_or_settled_tranche': True}
+        if any(row.get('reserve_until') and millis(row['reserve_until']) <= millis(run['known_at'])
+               for row in topup_plan.get('issued', {}).values()):
+            return {**state, 'status': 'NEEDS_REVIEW', 'review_expired_tranche': True}
         for group in topup_plan.get('groups', {}).values():
             recovery = group.get('recovery', {})
             factors = group.get('economics')
@@ -1825,26 +1662,18 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     # All stablecoin baskets draw on the same dated cash; settlement labels stay on the orders.
     totals = {}
     stable_funds = None
-    outstanding = Decimal(0)
+    extra_plan = Decimal(0)
     for subject, record in records.items():
         if scope[subject]['kind'] == 'TOPUP':
             plan = record['payload']['result']['topup']
-            if 'groups' in plan:
-                from .trading_topup import reservations
-                current_funds = scope[subject]['planning_funds']
-                verified, _, unit_debits = reservations(current_funds, plan, run['known_at'])
-                recalculated = sum(unit_debits.values(), Decimal(0))
-                if subject in submitted and recalculated != sum(Decimal(v) for v in plan['outstanding'].values()):
-                    raise Conflict('reconcile the same cash and outstanding orders before adopting the purchases')
-                if subject in reuse and any(row.get('tranche_id') and
-                        verified[row['tranche_id']].get('reserve_until') and
-                        millis(verified[row['tranche_id']]['reserve_until']) <= millis(run['known_at'])
-                        for row in plan['groups'].values() if row.get('decision') == 'BUY'):
-                    raise Conflict('reassess an expired recommendation before reusing the portfolio')
-                assessed.setdefault('reservation_review', {})[subject] = {k: v['reconciliation'] for k, v in verified.items()}
-                outstanding += recalculated
-            else:
-                outstanding += sum(Decimal(v) for v in plan['outstanding'].values())
+            selected_topups = [v for v in plan['groups'].values() if v['decision'] == 'BUY']
+            if any(row.get('reserve_until') and millis(row['reserve_until']) <= millis(run['known_at'])
+                   for row in selected_topups):
+                raise Conflict('reassess an expired recommendation before reusing the portfolio')
+            total = sum((Decimal(v['amount']) for v in selected_topups), Decimal(0))
+            if total != Decimal(plan['planned'][trading_accounts.STABLE_POOL]):
+                raise Conflict('the supplemental budget must equal the selected baskets')
+            extra_plan += total
         if scope[subject]['kind'] != 'MONTHLY':
             continue
         policy, monthly = scope[subject], record['payload']['result']
@@ -1854,11 +1683,6 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             stable_funds = (policy.get('account_view') or {}).get('planning_funds')
         key = (monthly.get('planned_date', monthly.get('month')), unit)
         totals.setdefault(key, []).append((subject, policy, monthly))
-    carried = last_plan.get('monthly_commitments', {})
-    if stable_funds is not None and 'monthly_keys' in stable_funds:
-        live = set(stable_funds['monthly_keys'])
-        carried = {k: v for k, v in carried.items() if k in live}
-    assessed['monthly_commitments'] = monthly_commitments(carried, records, scope=scope)
     timeline = {}
     if account_ref and any(scope[s]['kind'] == 'TOPUP' and records[s]['payload']['result']['decision'] == 'BUY'
                            for s in submitted):
@@ -1871,9 +1695,13 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                 raise Conflict('a new funding observation requires a fresh review before reserving cash')
     if stable_funds:
         from .trading_topup import cash_forecast
-        outstanding += Decimal(stable_funds['pool'].get('monthly_pending','0'))
-        timeline = {v['date']: v for v in cash_forecast(stable_funds, outstanding, Decimal(0), run['known_at']) or ()}
-        assessed['cash_pool'] = {**stable_funds['pool'], 'outstanding': trading_accounts.number(outstanding),
+        pool = stable_funds['pool']
+        # Compare the simultaneous plan to dated principal. Payment capability
+        # today remains visible without vetoing an otherwise supported plan.
+        held = Decimal(pool['outstanding']) + extra_plan
+        forecasts = cash_forecast(stable_funds, held, Decimal(0), run['known_at'], planning=True)
+        timeline = {row['date']: row for row in forecasts or ()}
+        assessed['cash_pool'] = {**pool, 'planned_topups': trading_accounts.number(extra_plan),
                                  'snapshot': account_ref, 'ledger': stable_funds.get('ledger'),
                                  'sources': stable_funds['cash_sources']}
     saved = Decimal(0)
@@ -1881,21 +1709,16 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         if unit == trading_accounts.STABLE_POOL:
             row = timeline.get(day)
             selected = [(s, p, c) for s, p, c in group if c.get('amount') is not None]
-            paid = dict(stable_funds['pool'].get('monthly_paid', {}))
-            for key, frozen in stable_funds['pool'].get('monthly_frozen', {}).items():
-                paid[key] = Decimal(paid.get(key, '0')) + Decimal(frozen)
-            recommended = sum(max(Decimal(0), Decimal(c['amount']) - Decimal(paid.get(s + '-' + day, '0')))
-                              for s, _, c in selected)
+            recommended = sum((Decimal(c['amount']) for _, _, c in selected), Decimal(0))
             capacity = (max(Decimal(0), Decimal(row['contribution']) + Decimal(row['balance']) + saved)
                         if row else None)
             if recommended and (capacity is None or recommended > capacity):
-                if capacity is not None and stable_funds['pool'].get('complete') is True:
+                if capacity is not None and stable_funds['pool']['planning_complete'] and not stable_funds['pool'].get('hold_gaps'):
                     raise Conflict('the combined scheduled amounts exceed the observed shared cash at ' + day)
-                raise Conflict('only confirmed cash can fund a scheduled amount on ' + day +
-                               '. Reassess the affected amount as UNRESOLVED with FUNDING_GAP')
+                raise Conflict('the combined amounts exceed supported planning principal at ' + day +
+                               '. Compare a smaller plan or identify the missing capital source')
             if row:
-                saved += sum(max(Decimal(0), Decimal(p['budget']) - max(Decimal(c['amount']), Decimal(paid.get(s + '-' + day, '0'))))
-                             for s, p, c in selected)
+                saved += sum(Decimal(p['budget']) - Decimal(c['amount']) for _, p, c in selected)
             continue
         recommended = sum((Decimal(c['amount']) for _, _, c in group if c.get('amount') is not None), Decimal(0))
         funds = (group[0][1].get('account_view') or {}).get('planning_funds') or {}
@@ -3553,8 +3376,13 @@ def feedback(db, run, release, action, params):
             if params:
                 raise ValueError('request the report writing inputs separately from prior decision displays')
             from .trading_report_inputs import previous_display, prior_position, writing_inputs
-            if block := delivery.capacity_block(db, target, at=run['known_at']):
-                edition['dispatch_blocked'] = block
+            # A correction, a position notice and the daily edition can all
+            # be due. Bind the authoring view to one current set of obligations.
+            status = delivery.context(db, destination=target, at=run['known_at'])
+            edition.update({k: status[k] for k in ('daily_due', 'obligations', 'due_obligation_ids', 'dispatch_blocked')
+                            if k in status})
+            edition['pending_report_ids'] = [p['report_id'] for p in status['pending']]
+            edition['reconcile_report_ids'] = [p['report_id'] for p in status['reconcile']]
             portfolio = trading_portfolio.current(db)
             due = delivery.allocation_correction(db, base, portfolio, reference(market))
             if due:
@@ -3695,6 +3523,7 @@ def feedback(db, run, release, action, params):
                                 and expected_copy != document['public_copy_id']):
             raise Conflict('preview the current public copy, then submit its public_copy_id')
         document['purpose'] = purpose
+        due = None
         if support is None and base and purpose != 'RISK':
             due = delivery.allocation_correction(db, base, trading_portfolio.current(db), document['public_market'])
             if due and (not displayed_correction or event != due['report_id']):
@@ -3703,7 +3532,10 @@ def feedback(db, run, release, action, params):
         if displayed_correction:
             delivery.check_displayed_correction(db, target, params.get('supersedes'), event)
             document['corrects'] = event
-            document['correction_reason'] = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
+            explanation = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
+            if support is None and base and due and due.get('planning_correction'):
+                explanation = due['reason']
+            document['correction_reason'] = explanation
         if presentation is not None:
             document = trading_report.present(document, presentation)
         if presentation is not None or displayed_correction or document.get('decision_display'):
@@ -3769,7 +3601,22 @@ def feedback(db, run, release, action, params):
             if consolidate_observations(document, protected, coverage) or reduced:
                 body = trading_report.render(document)
         bound_directions = {}
-        if not support and purpose == 'UPDATE' and position_line:
+        if not support and document.get('portfolio_conclusion'):
+            lead = document['portfolio_conclusion']
+            manual = params.get('decision_coverage') or {}
+            if not isinstance(manual, dict):
+                raise ValueError('key decision_coverage by obligation id')
+            manual = manual.copy()
+            for key in obligations:
+                item = open_notices.get(key) or {}
+                if (item.get('subject') == delivery.PORTFOLIO_RISK and key not in manual
+                        and item.get('decision') != lead.get('source') and lead.get('choice')):
+                    # Bind the exact successor phrase. The normal check below
+                    # still verifies versions, provenance and actual display.
+                    manual[key] = {'excerpt': trading_report.response_text(lead['choice'])}
+            if manual:
+                params['decision_coverage'] = manual
+        if not support and (purpose == 'UPDATE' or displayed_correction) and position_line:
             manual = params.get('decision_coverage') or {}
             if not isinstance(manual, dict):
                 raise ValueError('key decision_coverage by obligation id')

@@ -565,6 +565,9 @@
         const keys = [...new Set(paths.map(path=>path[0]))];
         const available = Object.keys(original.fields);
         const unknown = keys.filter(k=>!Object.hasOwn(original.fields,k));
+        if (name === 'personal' && unknown.includes('spot_order'))
+          throw Error('现货委托取 p.work.planning_funds.spot_settlement.open。可卖量取 p.work.spot.sale_capacity。' +
+            '其余请求字段 '+available.join(', '));
         if (unknown.length) throw Error(name+' has no '+unknown.join(', ')+'. Fields: '+available.join(', '));
         // A business result can be defined in the description of its
         // enclosing field. Don't claim an unchecked subfield is supported.
@@ -705,6 +708,12 @@
         row.receipt?.absence_confirmed === true && row.receipt?.dispatch_evidence?.outcome === 'NOT_DISPATCHED' &&
         !row.attempt?.request && !row.attempt?.request_ref && !row.receipt?.request_ref && !row.receipt?.assistant;
     }
+    function notices(view) {
+      return (view.obligations || []).map(o=>({
+        ...pick(o,['obligation_id','subject','scope','kind','decision','reason','due_at','trigger_ref']),
+        ...pick(o.change || {},['path','impact'])
+      }));
+    }
     function feedbackView(view, part) {
       // Retain all outstanding states, correction scopes and actual receipt
       // text. Do not print the same complete frozen base a second time.
@@ -739,7 +748,8 @@
         const impacts = Object.fromEntries(Object.entries(spot?.assessments || {})
           .filter(([,item])=>item.report_impact).map(([k,item])=>[k,item.report_impact]));
         return {...pick(view,['base_report_id','feedback_assessment','previous_display','dispatch_blocked',
-            'allocation_correction_due','monthly_comparison_due','first_report_due']),
+            'allocation_correction_due','monthly_comparison_due','first_report_due','daily_due','pending_report_ids','reconcile_report_ids']),
+          notices:notices(view), due_obligation_ids:view.due_obligation_ids,
           market:w.public?.decision,
           allocation:{...pick(allocation,['portfolio','choice','conclusion','status','unavailable_members']),
             members,spot:spot && {...pick(spot,['decision','reason','reductions','unresolved_assets']),impacts}},
@@ -876,7 +886,7 @@
           .map(([k,v]) => [k,omit(v,['thesis_refs'])]))};
       if (part === 'scenarios') return {...binding,market:w.market,cycle_evidence:w.cycle_evidence,
         market_inputs:Object.fromEntries(Object.entries(w.market_inputs || {}).filter(([k]) => !k.startsWith('valuation/')))};
-      const funding_rule = funds.pool && '可调配 USDC 与 USDT 按 1:1 合计，同一日期预留只扣一次。原币另核结算和费用。';
+      const funding_rule = funds.pool && '规划按可调配 USDC 与 USDT 1:1、真实占用及后续两期预算。COVERED 和 PROJECTED 均可规划金额。payment 仅说明支付，原币到账不限制未来定投。不追踪建议是否执行。';
       if (part === 'funds') return {...binding,funding_rule,planning_funds:funds,prior_topup:w.prior_topup};
       if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
         market_keys:w.market_keys,cycle_evidence:w.cycle_evidence,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
@@ -902,7 +912,7 @@
         account:pick(w.account,['reference','account_window_start','position_owner','evidence_checks','trading_bots_refresh']),
         planning_funds:{...pick(funds,['ledger','valuation_fx','valuation_as_of','complete','total_usd','balances','wallets',
           'eligible','eligible_as_of','cash_sources','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
-          'basket_values_usd','monthly_refs','disputed_refs','exposures']),
+          'basket_values_usd','exposures']),
           spot_settlement:settlement && omit(settlement,['observed','coverage'])},
         prior_topup:omit(w.prior_topup || {},['groups','cash']),
         hedge:{...omit(hedge,['account','market']),account:hedge.account && {
@@ -972,6 +982,8 @@
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
       return {...shared,coverage,linked_conditions,hold_change_usd,
+        case_basis:'在 market_refs 中选本组 risk_sources 的 valuation/名称作 case_basis，自动核原句。资金缺口单独判断。',
+        open_orders:'work.planning_funds.spot_settlement.open',
         review_required_for_reuse:'CONTINUE / READY / UNRESOLVED. Changed terms require a new decision.'};
     }
     function closed(view, periods) {
@@ -1004,7 +1016,7 @@
       if (!Array.isArray(windows)) throw Error('use an array of dated BTC windows');
       // A later unclosed interval must not partially register an earlier
       // window in this call. The host validates each exact request as well.
-      const checked = Date.now();
+      const checked = Date.now(), maxWait = 180000;
       const recent = [];
       let closeAt = 0;
       for (const [i, window] of windows.entries()) {
@@ -1020,7 +1032,7 @@
         // A five-minute bar and the hourly bar can close at the same
         // instant. Wait once, without rolling or shortening either window.
         const step = window.step_seconds * 1000;
-        if (![300,3600].includes(window.step_seconds) || stop - checked > 30000 || stop % step ||
+        if (![300,3600].includes(window.step_seconds) || stop - checked > maxWait || stop % step ||
             typeof window.start !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(window.start) ||
             !(0 <= start && start <= checked) || start % step || stop-start > 240*step ||
             !Array.isArray(window.venues) || !window.venues.length || new Set(window.venues).size !== window.venues.length)
@@ -1033,7 +1045,7 @@
         const live = await get('public');
         const left = closeAt - Date.now();
         const hour = t => t - t % 3600000;
-        if (!Array.isArray(live.work?.live_books) || left > 30000 ||
+        if (!Array.isArray(live.work?.live_books) || left > maxWait ||
             ![hour(checked),hour(closeAt)].includes(Date.parse(live.market_cutoff)))
           throw error('NOT_SUBMITTED','public','未核实本轮未冻结的对应时段，本批窗口均未提交。');
         if (left > 0) await new Promise(resolve => setTimeout(resolve,left));
@@ -1132,7 +1144,7 @@
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:pick(p.work.hedge || {},['review','expected_version']),feedback:concise(f)};
-      return {p,f,summary};
+      return {p,f,summary,notices:notices(f)};
     }
     async function receiver(f, job, threadId) {
       const block = f?.dispatch_blocked;
@@ -1357,6 +1369,11 @@
           throw error('NOT_SUBMITTED','market','evidence['+i+'] requires a frozen reference. '+
             'Use h.sources(label,originals) first for new public content and assess its returned view and key.');
       }
+      if (Array.isArray(body.thesis_reviews)) {
+        if (body.thesis_reviews.length)
+          throw error('NOT_SUBMITTED','market','thesis_reviews 按原判断键提交对象，先核对应观察。');
+        body = {...body,thesis_reviews:{}};
+      }
       return put('market',label,{evidence:[],...body,work:key},key);
     }
     function decision(work, member, item) {
@@ -1376,6 +1393,14 @@
         if (!member.account_basis || ('basis' in constraint && constraint.basis !== member.account_basis))
           throw Error('changed account basis for ' + member.subject);
         item = {...item,result:{...item.result,account_constraint:{...constraint,basis:member.account_basis}}};
+      }
+      const anchor = item.result.case_basis;
+      if (typeof anchor === 'string') {
+        const quote = work.market_inputs?.[anchor]?.assessment;
+        if (!anchor.startsWith('valuation/') || !item.market_refs.includes(anchor) ||
+            typeof quote !== 'string' || !quote.trim())
+          throw error('NOT_SUBMITTED','portfolio_decision',member.subject+' 的 case_basis 需选 market_refs 中本轮有效的完整估值键');
+        item = {...item,result:{...item.result,case_basis:{source:anchor,quote}}};
       }
       const evidence = [...work.evidence];
       for (const ref of item.evidence || [])
@@ -1753,7 +1778,7 @@
     }
     return {
       open, get, put, fields, guide, spec, sheet, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
-      offers, sale, checks, receiver, attempt, readback, sample, measured, assess, writing, preview,
+      offers, sale, checks, notices, receiver, attempt, readback, sample, measured, assess, writing, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish

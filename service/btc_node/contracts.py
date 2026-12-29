@@ -247,11 +247,12 @@ ALLOCATION_RESULT = {
                    'via source=valuation/<name>, quote=its full assessment, or bind account_constraint={kind:FUNDING, FUNDING_GAP or CONCENTRATION,basis,reason} '
                    'to account_view when the reconciled funding or exposure independently changes the contribution. Write reason as the policy trade-off independently of scenario payouts. '
                    'DEFER includes defer_until and a review within that window. SKIP includes month_close_reason. '
-                   'Monthly UNRESOLVED needs gap, reason, risk, opportunity_cost and no amount. For dated funding_check.status=UNVERIFIED '
-                   'bind account_constraint={kind:FUNDING_GAP,basis,reason} to the affected account, without inferring any impairment. '
+                   'Monthly funding_check COVERED or PROJECTED supports a forward amount. Payment and actual orders are distinct. '
+                   'Never infer whether a prior recommendation was executed. Monthly UNRESOLVED needs gap, reason, risk, opportunity_cost and no amount. '
+                   'Use FUNDING only for a confirmed shortfall. Use FUNDING_GAP only for UNVERIFIED planning principal that changes the amount. '
                    'For product risk cite an OPEN_RISK, IMPAIRED or UNESTABLISHED group valuation in case_basis {source,quote} and explain material_risk. '
                    'For TOPUP policy sizing=AVAILABLE_CASH_PERCENT read topup_comparison:{} for the common base and eligible groups. '
-                   'Submit topup={groups:{basket_id:{decision,reason,reconsider_when?,gap?,watch?,pct?,sizes?,comparison_pct?,observation?,basket_comparison?,exclusion_basis?}},retention_reason,settlements?}. '
+                   'Submit topup={groups:{basket_id:{decision,reason,reconsider_when?,gap?,watch?,pct?,sizes?,comparison_pct?,observation?,basket_comparison?,exclusion_basis?}},retention_reason}. '
                    'Use retention_reason for the investment trade-off. Available funds include verified redeemable Earn. Only cash.conditional_base can support additional conditional funding. '
                    'For discounted baskets give economics={thesis:INTACT|WEAKENED|IMPAIRED|UNKNOWN,'
                    'value:ATTRACTIVE|INSUFFICIENT|UNKNOWN,direction:ADD|HOLD|REDUCE|PAUSE|UNKNOWN,tradeoff} '
@@ -384,7 +385,7 @@ TRADING_FIELDS = {
                       ['from_at']),
                   'topup_comparison': obj({'groups': OBJECT, 'funding_basis': TEXT, 'loss_capacity': OBJECT, 'basket': TEXT, 'research': OBJECT, 'paths': OBJECTS, 'sizes': OBJECTS, 'books': OBJECT, 'fees': OBJECT, 'decision_case': TEXT, 'pct': TEXT, 'amount': TEXT, 'market_refs': STRINGS, 'reduced_amount': TEXT, 'cost_pct': TEXT,
                                            'cost_basis': TEXT, 'horizon': TEXT, 'horizon_days': VERSION,
-                                           'comparison_amount': TEXT, 'basket_comparison': OBJECT, 'settlements': OBJECT}), 'hedge_only': {'type': 'boolean'},
+                                           'comparison_amount': TEXT, 'basket_comparison': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
     'bind_policy': ({}, []),
     'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':BUSINESS_VERSION,

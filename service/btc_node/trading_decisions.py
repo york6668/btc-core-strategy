@@ -328,6 +328,25 @@ def shared_funding(policy, account):
             or bool(funds.get('pool')))
 
 
+# A real transfer, an open order and a recommendation are separate facts.
+# Detect an explicit dependency in the author's own decision, not a mention
+# of a payment cost in an alternative or an instruction to check before use.
+_PLAN_PAYMENT_GATE = re.compile(
+    r'(?:在)?(?:确认|核实|核清|核足|等到|待)(?:各组|三组|全部组|两期|下两期|各期|未来两期|计划日|定投)'
+    r'[^。，；\n]{0,18}(?:原币|到款|到账)[^。，；\n]{0,6}(?:前[，,]?[^。；\n]{0,12}(?:暂缓|暂停|不再|不新增|不投|不买|不加)'
+    r'|后[，,]?(?:才|再)(?:考虑|确定|核定|重比|评估|决定)(?:各组|定投|投入|新增|金额))'
+    r'|(?:^|[。；\n])(?:先|须先|需先)?(?:核足|确认|等到|核清)(?:各组|三组|两期|全部组|未来两期)[^。，；\n]{0,8}原币到账'
+    r'(?:[，,](?:并|再|才|然后)|后(?:再|方可|才))'
+    r'|(?:上月|上期|前期|上次)(?:的)?(?:定投|建议|计划)[^。，；\n]{0,8}(?:未执行|未采纳|未确认执行|待确认执行|未核销)'
+    r'[^。；\n]{0,15}(?:继续占用|补投|补足|暂缓|暂停|留作扣款|扣减)')
+PLANNING_REASON = ('规划日按政策、当前持仓和两期资金测算。原建议是否执行、未来是否已经赎回或到账都不能作为定投前提。'
+                   '实际资金不足、估值或产品风险按受影响的组独立说明。')
+
+
+def payment_gate(text):
+    return isinstance(text, str) and bool(_PLAN_PAYMENT_GATE.search(text))
+
+
 def policy_reason_gap(kind, result, subject, *, shared_funds=False):
     """Check the author's own claims; public quotes and historical receipts retain their original wording."""
     claims = [result.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'material_risk', 'amount_basis',
@@ -361,6 +380,8 @@ def policy_reason_gap(kind, result, subject, *, shared_funds=False):
         if (isinstance(reason, str) and all(isinstance(part, str) and part.strip() for part in parts)
                 and reason.strip() == ' '.join(dict.fromkeys(part.strip() for part in parts))):
             return 'adopt the decisive reason for this opportunity from the comparison of buying and waiting'
+    if kind == 'MONTHLY' and any(payment_gate(c) for c in claims):
+        return PLANNING_REASON
     if kind == 'MONTHLY' and any(_proposes_advance(c) for c in claims if isinstance(c, str)):
         return 'assess the scheduled amount and its holding-period risk; an early purchase of the monthly budget is outside this policy'
     if kind == 'POSITION' and subject == POSITION_SUBJECT and result.get('decision') != 'REDUCE':
@@ -376,6 +397,8 @@ def joint_reason_gap(conclusion, records, *, scenarios=()):
     monthly = any(r['payload']['policy']['kind'] == 'MONTHLY' for r in records.values())
     pooled = any(shared_funding(r['payload']['policy'], r['payload'].get('account_basis')) for r in records.values())
     for text in (conclusion, *scenarios):
+        if monthly and payment_gate(text):
+            return PLANNING_REASON
         if pooled and single_currency_funding(text):
             return SHARED_FUNDING_REASON
         clauses = re.split(r'[。；，\n]', text)
@@ -410,9 +433,12 @@ def assessment_gap(payload):
     if payload.get('allocation_method') != ALLOCATION_METHOD:
         return 'new_policy_assessment'
     result = payload['result']
+    if (payload['policy']['kind'] == 'MONTHLY' and result.get('planned_date')
+            and not (result.get('funding_check') or {}).get('payment')):
+        return 'review_forward_budget_separately_from_payment'
     if payload['policy']['kind'] == 'TOPUP':
         plan = result.get('topup') or {}
-        if (plan.get('decision_version') != 3 or not plan.get('groups') or 'outstanding' not in plan
+        if (plan.get('decision_version') != 3 or not plan.get('groups') or 'planned' not in plan
                 or not all(g.get('economics') for g in plan['groups'].values())):
             return 'reassess_basket_entry_from_product_value'
     sizing = result.get('size_review')
@@ -1223,6 +1249,12 @@ def cycle_evidence(database, inputs, at):
 
 def _ranking_basis(database, selected, anchor, at):
     """Bind the reason for preferring an amount to a public input independent of the basket simulation."""
+    if isinstance(anchor, dict) and 'state' in anchor and isinstance(anchor.get('source'), str):
+        ref = selected.get(anchor['source'])
+        if (anchor['source'].startswith('valuation/') and isinstance(ref, dict)
+                and (ref.get('holding_case') or {}).get('state') == anchor['state']
+                and ref.get('assessment') == anchor.get('quote')):
+            anchor = {k: v for k, v in anchor.items() if k != 'state'}
     if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'}:
         raise ValueError('in comparison_at_price.ranking_basis cite {source,quote} from a selected public market input')
     name = _text(anchor['source'], 'bound market input used to rank the amounts')
@@ -1452,33 +1484,57 @@ def planned_date(policy, at, previous=None):
 
 
 def contribution_funding(funds, unit, day, at):
-    """Payability of the common policy day. Only the reconciled lower bound is spendable."""
-    from .trading_accounts import STABLECOINS
+    """Scheduled principal and current settlement capacity answer different questions."""
+    from .trading_accounts import STABLECOINS, STABLE_POOL
     from .trading_topup import cash_forecast
     pool = funds.get('pool') or {}
+    immediate = (funds.get('eligible') or {}).get(unit)
+    source = (funds.get('cash_sources') or {}).get(unit, {})
+    hold = Decimal(pool.get('holds_by_currency', {}).get(unit, '0'))
+
+    def net(value):
+        return _amount_text(max(Decimal(0), Decimal(value) - hold)) if value is not None else None
+
+    immediate = net(immediate)
+    payment = {'currency': unit, 'available_now': net(source.get('spot_free')),
+               'verified_with_transfers': immediate, 'status': 'UNVERIFIED',
+               'gaps': dict(pool.get('funding_gaps', {})), 'holds': dict(pool.get('hold_gaps', {}))}
+    result = {'planned_date': day, 'currency': STABLE_POOL if unit in STABLECOINS else unit,
+              'scheduled': None, 'capacity': None, 'status': 'UNVERIFIED', 'payment': payment}
     if unit in STABLECOINS:
-        result = {'planned_date': day, 'currency': pool.get('currency'), 'scheduled': None, 'eligible': None}
-        if not at or pool.get('outstanding') is None or not pool.get('scheduled_dates'):
-            return {**result, 'status': 'UNVERIFIED'}
-        result['scheduled'] = pool['scheduled_dates'].get(day)
-        if pool.get('eligible') is None:
-            return {**result, 'status': 'UNVERIFIED'}
-        rows = cash_forecast(funds, Decimal(pool['outstanding']), Decimal(0), at)
-        row = next((r for r in rows or () if r['date'] == day), None)
-        if row is None:
-            return {**result, 'status': 'UNVERIFIED'}
-        scheduled = Decimal(row['contribution'])
-        available = max(Decimal(0), scheduled + Decimal(row['balance']))
-        complete = pool.get('complete') is True
+        dates = pool.get('scheduled_dates') or {}
+        result['scheduled'] = dates.get(day)
+        if not at or pool.get('outstanding') is None or day not in dates:
+            return result
+        scheduled = Decimal(dates[day])
+
+        def capacity(planning):
+            rows = cash_forecast(funds, Decimal(pool['outstanding']), Decimal(0), at, planning=planning)
+            row = next((r for r in rows or () if r['date'] == day), None)
+            return max(Decimal(0), scheduled + Decimal(row['balance'])) if row else None
+
+        verified, projected = capacity(False), capacity(True)
+        complete = pool.get('complete') is True and not pool.get('hold_gaps')
+        planning_complete = pool.get('planning_complete', complete) is True and not pool.get('hold_gaps')
+        result['currency'] = pool.get('currency', STABLE_POOL)
+        payment['dated_currency'] = result['currency']
     else:
-        result = {'planned_date': day, 'currency': unit, 'scheduled': (funds.get('monthly') or {}).get(unit),
-                  'eligible': (funds.get('eligible') or {}).get(unit)}
-        if result['scheduled'] is None or result['eligible'] is None:
-            return {**result, 'status': 'UNVERIFIED'}
-        available, scheduled = Decimal(result['eligible']), Decimal(result['scheduled'])
-        complete = (funds.get('funding_coverage') or {}).get(unit) is True
-    return {**result, 'eligible': _amount_text(available),
-            'status': 'COVERED' if available >= scheduled else 'SHORTFALL' if complete else 'UNVERIFIED'}
+        result['scheduled'] = (funds.get('monthly') or {}).get(unit)
+        if result['scheduled'] is None or immediate is None:
+            return result
+        scheduled = Decimal(result['scheduled'])
+        verified = projected = Decimal(immediate)
+        complete = planning_complete = (funds.get('funding_coverage') or {}).get(unit) is True
+    if verified is not None:
+        payment['dated_floor'] = _amount_text(verified)
+        payment['status'] = 'COVERED' if verified >= scheduled else 'SHORTFALL' if complete else 'UNVERIFIED'
+    if projected is not None:
+        result['capacity'] = _amount_text(projected)
+        if projected >= scheduled:
+            result['status'] = 'COVERED' if payment['status'] == 'COVERED' else 'PROJECTED'
+        elif planning_complete:
+            result['status'] = 'SHORTFALL'
+    return result
 
 
 def account_constraint(result, policy, selected=None, *, at=None):
@@ -1496,7 +1552,9 @@ def account_constraint(result, policy, selected=None, *, at=None):
         if kind == 'FUNDING_GAP':
             if (result.get('decision') != 'UNRESOLVED' or result.get('amount') is not None
                     or facts['status'] != 'UNVERIFIED'):
-                raise ValueError('FUNDING_GAP needs unverified coverage, UNRESOLVED and no amount')
+                raise ValueError('FUNDING_GAP requires an uncertain source of planning principal that changes '
+                                 'the amount. A redemption limit or pending payment alone cannot stop a plan. '
+                                 'For investment risk use case_basis and material_risk')
         elif facts['status'] != 'SHORTFALL':
             raise ValueError('a confirmed funding shortfall requires complete dated coverage')
     elif kind == 'CONCENTRATION':
@@ -1591,6 +1649,9 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
             judgement['deferred_from'] = origin
     if target < utc(run['known_at']).astimezone(ZoneInfo(policy['calendar'])).date().isoformat() and choice != 'DEFER':
         judgement['settled_deferral'] = True
+    judgement['funding_check'] = contribution_funding(
+        (policy.get('account_view') or {}).get('planning_funds') or policy.get('planning_funds') or {},
+        unit, target, run['known_at'])
     constraint = account_constraint(result, policy, selected, at=run['known_at'])
     if constraint:
         judgement['account_constraint'] = constraint
@@ -2246,12 +2307,13 @@ def product_valuations(result):
 
 def _decision_case(selected, anchor, policy, *, states=None, subject=None):
     """Use the public economic conclusion for the affected asset, formed before allocation."""
-    if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'} or not isinstance(anchor['source'], str):
+    if not isinstance(anchor, dict) or set(anchor) - {'state'} != {'source', 'quote'} or not isinstance(anchor['source'], str):
         raise ValueError('cite case_basis {source:"valuation/<name>",quote:<its full assessment>}')
     name = anchor['source']
     valuation = selected.get(name, {}) if name.startswith('valuation/') else {}
     case = valuation.get('holding_case')
-    if not case or anchor['quote'] != valuation['assessment']:
+    if (not case or anchor['quote'] != valuation['assessment']
+            or ('state' in anchor and anchor['state'] != case['state'])):
         raise ValueError('cite the complete adopted holding-period assessment for the relevant product; '
                          'a price observation, simulated outcome or excerpt cannot rank the choices')
     fields = policy.get('inputs', {})

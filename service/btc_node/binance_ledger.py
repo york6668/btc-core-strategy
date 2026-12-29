@@ -127,12 +127,8 @@ def cash_event(row, at, path):
     elif kind != 'MATURITY' or not path.endswith('/earn') or asset != currency or not re.search(
             r'已预约赎回|已确认赎回|赎回中|Redeeming|Redemption confirmed|已撤销|已取消|Canceled|Cancelled', original, re.I):
         raise ValueError('count only a confirmed same-currency payment from outside the available balance')
-    tag = row.get('recommendation')
-    if tag is not None and (not isinstance(tag, str) or
-            not re.search(r'(?:Client order ID|客户订单号|客户自定义订单号)\s*[:：]?\s*' + re.escape(tag) + r'(?![\w-])', original, re.I)):
-        raise ValueError('only an original client reference can tie a transaction directly to a recommendation')
     return reference, {'kind': kind, 'currency': currency, 'asset': asset, 'quantity': num(amount),
-                       **({'recommendation': tag} if tag else {}), 'active': not bool(re.search(r'已撤销|已取消|Canceled|Cancelled', original, re.I)),
+                       'active': not bool(re.search(r'已撤销|已取消|Canceled|Cancelled', original, re.I)),
                        'settles_at': due, 'as_of': at, 'source_path': path, 'original': original}
 
 

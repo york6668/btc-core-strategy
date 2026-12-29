@@ -145,29 +145,27 @@ def open_purchase_risk(funds, selected, at, prior=None):
     return result, paths
 
 
-def capital(funds, prior, at, additions=None, *, selected=None):
-    issued, assignments, encumbered = topup.reservations(funds, prior, at, additions)
-    pending = sum(encumbered.values(), Decimal(0))
+def capital(funds, prior, at, *, selected=None):
+    """Price this whole plan against the account. Advice is not an account debit."""
     pool = funds.get('pool', {})
-    committed = pending + Decimal(pool.get('monthly_pending', '0'))
+    committed = Decimal(pool.get('outstanding', '0'))
 
-    def available(eligible):
+    def available(planning):
+        eligible = pool.get('planning_eligible', pool.get('eligible')) if planning else pool.get('eligible')
         if eligible is None:
             return None, None
-        dated = {**funds, 'pool': {**pool, 'eligible': eligible}}
-        dates = topup.cash_forecast(dated, committed, Decimal(0), at)
+        dates = topup.cash_forecast(funds, committed, Decimal(0), at, planning=planning)
         if not dates or len(dates) < 2:
             return None, dates
         now = Decimal(eligible) - committed
         return max(Decimal(0), min(now, *(Decimal(row['balance']) for row in dates))), dates
 
-    base, dates = available(pool.get('eligible'))
-    projection, conditional_dates = available(pool.get('planning_eligible', pool.get('eligible')))
+    base, dates = available(False)
+    projection, conditional_dates = available(True)
     result = {'base': amount_text(base), 'eligible': pool.get('eligible'), 'eligible_as_of': pool.get('eligible_as_of'),
-              'complete': pool.get('complete', False), 'balance_as_of': pool.get('balance_as_of'), 'after_contributions': dates,
-              'pending_topups_by_currency': {u: amount_text(x) for u, x in encumbered.items()},
-              'pending_topups': amount_text(pending), 'pending_monthly': pool.get('monthly_pending', '0'),
-              'reservations': {k: v['reconciliation'] for k, v in issued.items()}}
+              'complete': pool.get('complete', False), 'planning_complete': pool.get('planning_complete', False),
+              'balance_as_of': pool.get('balance_as_of'), 'after_contributions': dates,
+              'holds_by_currency': pool.get('holds_by_currency', {}), 'ledger_holds': amount_text(committed)}
     if pool.get('observation_basis') == 'AVAILABLE_WALLETS_V2' and funds.get('cash_sources'):
         # Part of eligible, never a second credit. Keep old decisions reproducible.
         earn = [Decimal(s['redeemable']) for s in funds['cash_sources'].values() if s.get('redeemable') is not None]
@@ -187,22 +185,6 @@ def capital(funds, prior, at, additions=None, *, selected=None):
                 unpriced.append('open/' + unit)
             else:
                 risk += Decimal(entry['change_usd'])
-    for key, item in issued.items():
-        row = item['reconciliation']
-        left = Decimal(row['outstanding']) - Decimal(row.get('shared_hold_elsewhere', '0'))
-        unit = item.get('funding_unit', item['currency'])
-        if 'change_usd' in orders.get(unit, {}):
-            # Only the part shown to be in the observed locks was already
-            # stressed above. Unfunded advice keeps its own risk allowance.
-            left -= Decimal(row['reflected'])
-            if left < 0:
-                raise Conflict('open order risk overlap exceeds the remaining recommendation')
-        if not left:
-            continue
-        if item.get('adverse_change_usd') is None:
-            unpriced.append(key)
-        else:
-            risk += min(Decimal(0), Decimal(item['adverse_change_usd'])) * left / Decimal(item['amount'])
     result.update(committed_stress_usd=amount_text(risk), unpriced_commitments=unpriced)
     if dates is None and pool.get('scheduled_dates'):
         result['scheduled_dates'] = sorted(pool['scheduled_dates'])
@@ -212,7 +194,7 @@ def capital(funds, prior, at, additions=None, *, selected=None):
     if projection is not None and (base is None or projection > base):
         result.update(conditional_base=amount_text(projection),
                       funding_gaps=pool.get('funding_gaps', {}))
-    return result, issued, assignments
+    return result, _active_quotes(prior, at)
 
 
 def comparison_cash(cash, request):
@@ -472,11 +454,9 @@ def risk_probes(cases, cash, funds, loss, band):
             + trading_recovery.order_exposure(cash, smallest['existing_forward_adverse']['change_by_asset_usd']))
     remaining = capacity + held
     unit = smallest['charges']['funding_unit']
-    available = (Decimal(funds['eligible'].get(unit) or '0')
-                 - Decimal(cash['pending_topups_by_currency'].get(unit, '0'))
-                 - Decimal(funds['pool'].get('monthly_pending_by_currency', {}).get(unit, '0')))
+    available = Decimal(funds['eligible'].get(unit) or '0') - Decimal(cash['holds_by_currency'].get(unit, '0'))
     if cash.get('conditional_only'):
-        available += Decimal(funds.get('cash_sources', {}).get(unit, {}).get('planning_extra') or '0')
+        available += Decimal(funds['pool'].get('planning_extra_by_currency', {}).get(unit, '0'))
     base = Decimal(cash['base'])
     limit = min(available - minimum, Decimal(band['largest_with_minimum_next']))
     probes, seen = [], {c['amount'] for c in cases}
@@ -502,7 +482,7 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     if cash['base'] is None or 'cost_account' not in funds:
         raise Conflict('a measured size needs confirmed spendable cash and the bound account')
     base = Decimal(cash['base'])
-    pending = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
+    pending = Decimal(cash['ledger_holds'])
     cases = []
     amounts = set()
     quotes = {**(books or {}), **(offer or {}).get('legs', {})}
@@ -916,8 +896,16 @@ def _retain_partial_comparison(group, cases):
         review['partial_comparison_kind'] = 'positive_subset'
 
 
+def _active_quotes(plan, at):
+    """Keep only live economic comparisons. None imply a purchase or an order."""
+    return {k: {name: v for name, v in row.items() if name not in ('reconciliation', 'client_tags')}
+            for k, row in plan.get('issued', {}).items()
+            if (row.get('reserve_until') or row.get('valid_through'))
+            and millis(row.get('reserve_until') or row['valid_through']) > millis(at)}
+
+
 def previous_assessment(previous, policy, at):
-    """Keep actual unsettled debits separate from the right to reuse an old comparison."""
+    """A superseded comparison cannot supply cash or prove an order was cancelled."""
     from .trading_accounts import same_member_facts
 
     payload = (previous or {}).get('payload') or {}
@@ -927,7 +915,10 @@ def previous_assessment(previous, policy, at):
             or payload['policy']['basis'] != policy['basis']
             or not result.get('valid_until') or millis(result['valid_until']) <= millis(at)
             or not (policy.get('account_view') or {}).get('basis') or not same_member_facts(payload, policy)):
-        carry = {k: plan[k] for k in ('issued', 'settlements') if plan.get(k)}
+        carry = {}
+        if (previous and previous.get('active') and result.get('valid_until') and millis(result['valid_until']) > millis(at)
+                and payload.get('policy', {}).get('basis') == policy['basis'] and not decisions.assessment_gap(payload)):
+            carry['issued'] = _active_quotes(plan, at)
         # Missing order coverage cannot establish that a previously observed
         # order is gone. Never import its old notional or valuation.
         units = (plan.get('cash') or {}).get('pending_buys') or {}
@@ -937,13 +928,14 @@ def previous_assessment(previous, policy, at):
 
     view = decisions.analysis_view(previous, at)
     live = view['payload']['result']['topup']
+    live['issued'] = _active_quotes(live, at)
     groups = {name: item for name, item in live['groups'].items()
               if all(not limit or millis(limit) > millis(at)
                      for limit in (item.get('reserve_until'), (item.get('watch') or {}).get('valid_through')))}
     if len(groups) != len(live['groups']):
         # Group totals or watch terms for a lapsed instruction cannot
         # represent the remaining subset. Carry only the actual claims.
-        live = {**{k: live[k] for k in ('issued', 'settlements', 'cash') if k in live}, 'groups': groups}
+        live = {**{k: live[k] for k in ('issued', 'cash') if k in live}, 'groups': groups}
         view['payload']['result']['topup'] = live
     return view, live
 
@@ -952,7 +944,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     require_current_topup(policy['inputs'])
     previous, prior = previous_assessment(previous, policy, at)
     funds = policy.get('planning_funds', {})
-    cash, _, _ = capital(funds, prior, at, request.get('settlements'), selected=selected)
+    cash, _ = capital(funds, prior, at, selected=selected)
     baskets = policy['baskets']
     recovery = policy['inputs'].get('opportunity_basis') == 'DISCOUNT_RECOVERY'
     result = {'cash': cash, 'market': market, 'account_basis': policy.get('account_view', {}).get('basis'),
@@ -973,15 +965,15 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
                                       for k, g in prior.get('groups', {}).items()})
     if recovery and 'groups' in request:
         requests = request['groups']
-        if (request.keys() - {'groups', 'settlements'} or not isinstance(requests, dict)
+        if (request.keys() - {'groups'} or not isinstance(requests, dict)
                 or not requests or requests.keys() - baskets.keys()):
             raise ValueError('preview active baskets against one shared pool')
         groups = {}
         for key, spec in requests.items():
-            if not isinstance(spec, dict) or spec.keys() & {'basket', 'settlements', 'groups'}:
+            if not isinstance(spec, dict) or spec.keys() & {'basket', 'groups'}:
                 raise ValueError('supply one measured size request per basket')
             sub = {k: v for k, v in spec.items() if k not in ('next_pct', 'minimum_edge_pct')}
-            sub.update(basket=key, settlements=request.get('settlements'), funding_basis='VERIFIED')
+            sub.update(basket=key, funding_basis='VERIFIED')
             check = preview(db, policy, selected, market, previous, at, sub, run_ref)
             loss, pct = check.get('loss_comparison'), percent(spec.get('pct'))
             target = next((c for c in check['cases'] if Decimal(c['pct']) == pct), None)
@@ -997,12 +989,12 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
                            'recovery': {'sizing': {'next': follow}, 'loss_capacity': loss,
                                         'minimum_edge_pct': amount_text(floor)}}
         return {**result, 'joint_preview_only': combination_choices(groups, funds, cash, at)}
-    fields = {'basket', 'sizes', 'pct', 'basket_comparison', 'books', 'fees', 'decision_case', 'settlements',
+    fields = {'basket', 'sizes', 'pct', 'basket_comparison', 'books', 'fees', 'decision_case',
               'funding_basis', 'loss_capacity'}
     if not request.keys() <= (fields | {'research', 'paths'} if recovery else fields):
         raise ValueError('use basket and percentage sizes under the proportional policy')
     if not request.get('basket'):
-        if request.keys() - {'settlements'}:
+        if request:
             raise ValueError('choose a basket to compare its percentage sizes')
         return result
     group = request['basket']
@@ -1102,7 +1094,7 @@ def verify_buy(db, basket, terms, funds, market, run_ref, at, row, watch, amount
              else (observed['currency'], observed['price'], observed['observed_ms']))
     signal = fingerprint(encode([watch['basket'], observed['asset'], entry['measure'], entry.get('test'), event]))
     if any(item.get('signal') == signal for item in issued.values()):
-        raise Conflict('the same observed opportunity has already been funded')
+        raise Conflict('the same observed opportunity already has a current quote')
     offer = trading_entry.basket_value(db, row.get('basket_comparison'), basket['weights'], terms, at,
                                        millis(watch['registered_at']), observed, funds, basket['currency'], amount,
                                        execution_basis=execution, cash_budget=True, require_positive=False)
@@ -1140,7 +1132,7 @@ def combination_choices(groups, funds, cash, at):
 
     held = (Decimal(cash.get('committed_stress_usd', '0')) + sum(pressure(x) for x in exposure.values())
             + trading_recovery.order_exposure(cash, {a: pressure(x) for a, x in exposure.items()}))
-    pending = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
+    pending = Decimal(cash['ledger_holds'])
     variants = [('PROPOSED', selected), ('REDUCED', smallest)]
     if len(selected) > 1:
         for group in selected:
@@ -1168,8 +1160,7 @@ def combination_choices(groups, funds, cash, at):
             horizon = str(c['horizon_days']) + ' 天' if c.get('horizon_days') else c['horizon']
             changes[horizon] = changes.get(horizon, Decimal(0)) + Decimal(c['net_after_exit'][c['supported_case']])
         for unit in cost:
-            already = (Decimal(cash['pending_topups_by_currency'].get(unit, '0'))
-                       + Decimal(funds['pool'].get('monthly_pending_by_currency', {}).get(unit, '0')))
+            already = Decimal(cash['holds_by_currency'].get(unit, '0'))
             missing = cost[unit] + future[unit] + already - Decimal(funds['eligible'].get(unit) or '0')
             if missing > 0:
                 gaps[unit] = amount_text(missing)
@@ -1209,8 +1200,7 @@ def combined_allocation(groups, funds, cash, total, at, *, recovery=False):
     for case in chosen:
         unit = case['charges']['funding_unit']
         funding[unit] = funding.get(unit, Decimal(0)) + Decimal(case['amount'])
-    if any(Decimal(funds['eligible'].get(unit) or '0') - Decimal(cash.get('pending_topups_by_currency', {}).get(unit, '0'))
-           - Decimal(funds['pool'].get('monthly_pending_by_currency', {}).get(unit, '0')) < draw for unit, draw in funding.items()):
+    if any(Decimal(funds['eligible'].get(unit) or '0') - Decimal(cash['holds_by_currency'].get(unit, '0')) < draw for unit, draw in funding.items()):
         raise Conflict('combine the actual settlement currency draws before sizing concurrent purchases')
     combined['funding_by_currency'] = {k: amount_text(v) for k, v in funding.items()}
     if recovery:
@@ -1226,7 +1216,7 @@ def combined_allocation(groups, funds, cash, total, at, *, recovery=False):
             combined['simultaneous_adverse_change_cash'] = amount_text(sum(Decimal(c['adverse_change_cash']) for c in chosen))
     else:
         combined['simultaneous_adverse_change_cash'] = amount_text(sum(Decimal(c['adverse_change_cash']) for c in chosen))
-    committed = Decimal(cash['pending_topups']) + Decimal(cash['pending_monthly'])
+    committed = Decimal(cash['ledger_holds'])
     combined['after_contributions'] = topup.cash_forecast(funds, committed, total, at)
     if recovery or len(chosen) == 1:
         return combined
@@ -1316,7 +1306,7 @@ PRODUCT_EVIDENCE = {
 
 def _unknown_product(kind, detail, assets):
     gaps = detail.get('gaps')
-    if (set(detail) - {'status', 'gaps', 'assets'} or not isinstance(gaps, list) or not gaps
+    if (set(detail) - {'status', 'gaps', 'assets', 'reason', 'recheck'} or not isinstance(gaps, list) or not gaps
             or any(not isinstance(g, str) or g not in PRODUCT_EVIDENCE[kind] for g in gaps)
             or len(set(gaps)) != len(gaps)):
         raise ValueError(f'access.{kind} UNKNOWN takes only status, gaps and optional affected assets. '
@@ -1326,11 +1316,19 @@ def _unknown_product(kind, detail, assets):
     if (not isinstance(affected, list) or not affected or any(not isinstance(a, str) or a not in assets for a in affected)
             or len(set(affected)) != len(affected)):
         raise ValueError(f'access.{kind} must refer to distinct members of this basket')
-    issues = '、'.join(PRODUCT_EVIDENCE[kind][k] for k in gaps)
+    # A reviewed result can be submitted again. Accept previously derived
+    # copy only when both the assets and the issue codes still support it.
     scope = '、'.join(sorted(affected))
-    return {'status': 'UNKNOWN', 'gaps': sorted(gaps), 'assets': sorted(affected),
-            'reason': f'{scope} 的{issues}尚未核实。',
-            'recheck': f'取得适用于 {scope} 的原始依据，逐项核对{issues}后重评。'}
+    def wording(keys):
+        issues = '、'.join(PRODUCT_EVIDENCE[kind][k] for k in keys)
+        return {'reason': f'{scope} 的{issues}尚未核实。',
+                'recheck': f'取得适用于 {scope} 的原始依据，逐项核对{issues}后重评。'}
+
+    text = wording(sorted(gaps))
+    for key in ('reason', 'recheck'):
+        if key in detail and detail[key] not in (text[key], wording(gaps)[key]):
+            raise ValueError(f'access.{kind} {key} does not match these product gaps. Supply status, gaps and assets')
+    return {'status': 'UNKNOWN', 'gaps': sorted(gaps), 'assets': sorted(affected), **text}
 
 
 def product_checks(db, raw, at, *, assets, executable):
@@ -1546,7 +1544,9 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
     retention = decisions._text(plan.get('retention_reason'), 'why the combined exposure and value of waiting justify this total')
     previous, prior = previous_assessment(previous, policy, at)
     funds = policy.get('planning_funds', {})
-    cash, issued, assignments = capital(funds, prior, at, plan.get('settlements'), selected=selected)
+    if 'settlements' in plan:
+        raise ValueError('do not attribute payments to advice. Use the signed account position for the new plan')
+    cash, issued = capital(funds, prior, at, selected=selected)
     effect = proposal.get('account_effect')
     topup.check_conditional_funding(cash, retention, effect.get('assessment') if isinstance(effect, dict) else None)
     base = Decimal(cash['base']) if cash['base'] is not None else None
@@ -1598,8 +1598,6 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                 offer, observation, issued_row = trading_recovery.verify_buy(
                     db, group, basket, terms, funds, market, run_ref, at, row, result.get('watch'), amount, issued)
                 issue_id = row['tranche_id']
-                if issue_id in funds.get('monthly_keys', ()):
-                    raise Conflict('keep each top-up identity separate from existing monthly commitments')
                 issued[issue_id] = {**issued_row, 'pct': amount_text(pct), 'base': cash['base']}
                 result.update(tranche_id=issue_id, opportunity_id=issued_row['opportunity_id'])
             else:
@@ -1693,7 +1691,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             if recovery:
                 deadline = row.get('reserve_until')
                 if not isinstance(deadline, str) or millis(deadline) <= millis(at):
-                    raise ValueError('give the future funding reservation deadline separately from the watch')
+                    raise ValueError('give the plan expiry separately from the observation window')
                 item = issued[issue_id]
                 selected_case = next(c for c in cases if Decimal(c['pct']) == pct)
                 item.update(reserve_until=deadline, edge_pct=selected_case['supported_edge_pct'],
@@ -1712,12 +1710,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                     result['increment_review'] = {
                         'previous_amount': item['previous_amount'], 'prior_edge_pct': prior_edge,
                         'period_status': item['period_status'], 'matched_execution': item['matched_execution'],
-                        'edge_pct': item['edge_pct'], 'remaining_earlier_commitment': cash['pending_topups'],
+                        'edge_pct': item['edge_pct'],
                         'same_thesis': item['same_thesis'], 'revaluation': item.get('revaluation')}
-                item['client_tags'] = {a: 'tb-' + fingerprint(encode([group, issue_id, a]))[:28]
-                                       for a in basket['weights']}
-                item['spot_pairs'] = {a: a + leg['offer']['currency'] for a, leg in offer['legs'].items()
-                                      if a + leg['offer']['currency'] in funds.get('spot_fees', {})}
                 result['reserve_until'] = deadline
             marginal = None if recovery else incremental_size(cases, amount_text(pct))
             if marginal:
@@ -1745,11 +1739,15 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         raise ValueError('basket aggregate is ' + action + ': only confirmed purchases count; a pending group cannot mean WAIT')
     if proposal.get('amount') is not None and (action == 'UNRESOLVED' or decisions._decimal(proposal['amount'], 'total recommended cash') != total):
         raise Conflict('the total must equal the newly recommended amounts across groups')
-    outstanding = Decimal(cash['pending_topups']) + total
+    # This review supersedes the previous budget. Retain quotes for the
+    # chosen groups only. Recurring advice never accumulates as an arrear.
+    current = {r.get('tranche_id') or (r.get('watch') or {}).get('id')
+               for r in groups.values() if r['decision'] == 'BUY'}
+    issued = {k: v for k, v in issued.items() if k in current}
     judgement.update(amount=None if action == 'UNRESOLVED' else amount_text(total),
                      topup={'decision_version': 3, 'cash': cash, 'groups': groups, **summary,
-                            'issued': issued, 'settlements': assignments,
-                            'outstanding': {STABLE_POOL: amount_text(outstanding)}, 'total_pct': amount_text(total_pct),
+                            'issued': issued,
+                            'planned': {STABLE_POOL: amount_text(total)}, 'total_pct': amount_text(total_pct),
                             'retained': amount_text(base - total) if base is not None else None,
                             'retention_reason': retention, 'combined': combined_allocation(groups, funds, cash, total, at, recovery=recovery)})
 
@@ -1921,8 +1919,8 @@ def group_update(before, plan):
                 notes.append('配比改为' + '、'.join(a + ' ' + str(w) for a, w in sorted(right['weights'].items())))
             if 'reserve_until' in diff:
                 expiry = right.get('reserve_until')
-                notes.append('预留至' + utc(expiry).astimezone(ZoneInfo('Asia/Tokyo')).strftime('%m/%d %H:%M JST')
-                             if expiry else '原批次预留结束')
+                notes.append('建议最迟有效至' + utc(expiry).astimezone(ZoneInfo('Asia/Tokyo')).strftime('%m/%d %H:%M JST')
+                             if expiry else '原批次建议已结束')
         for k, (term, words) in _TRANSITIONS.items():
             if k not in diff or right.get(k) not in words:
                 continue
@@ -1999,10 +1997,13 @@ def payment_transitions(before, current):
             changed = [term for field, term in (('legs', '余量或限价'), ('locked', '锁款'), ('count', '笔数'),
                                                 ('gap', '风险核算条件')) if old[field] != new[field]]
             lines.append(unit + ' 未结买单的' + '、'.join(changed) + '有变化，已按本轮记录重估。')
-    status = {'COVERED': '已确认足额', 'UNKNOWN': '缺支付依据', 'SHORTFALL': '已确认不足',
-              'UNPROVEN': '尚未证实足额', 'CONDITIONAL': '待核款项按时到账才足额'}
+    status = {'COVERED': '规划本金足额', 'UNKNOWN': '规划资金来源待核', 'SHORTFALL': '已确认不足',
+              'UNPROVEN': '尚未证实足额', 'CONDITIONAL': '规划本金可覆盖，支付额度另核'}
+    immediate = _payment_changes_action(current)
     def capacity(facts, day):
-        return 'CONDITIONAL' if day in facts['conditional_coverage'] else facts['coverage'].get(day)
+        if day in facts['conditional_coverage']:
+            return 'CONDITIONAL' if immediate else 'COVERED'
+        return facts['coverage'].get(day)
     by_change = {}
     for day in sorted(before['coverage'].keys() | after['coverage'].keys()):
         left, right = capacity(before, day), capacity(after, day)
@@ -2016,7 +2017,7 @@ def payment_transitions(before, current):
             lines.append(prefix + '新纳入本轮，' + status[right] + '。')
         else:
             lines.append(prefix + '由“' + status[left] + '”变为“' + status[right] + '”。')
-    if before['unknown'] != after['unknown']:
+    if immediate and before['unknown'] != after['unknown']:
         lines.append('可按期动用的金额转为待核。' if after['unknown'] else '本轮已能按到账时间核算资金，仍先扣除预留和未结占用。')
     for field, name in (('spot_recheck', '现货'), ('funding_recheck', '资金钱包')):
         added = sorted(set(after[field]) - set(before[field]))
@@ -2064,14 +2065,19 @@ def _order_clauses(cash):
 
 
 def payment_coverage(cash):
-    """Evaluate each dated reserve against the verified path, independently of basket advice."""
+    """Evaluate each policy date against verified cash and then the dated principal."""
     balances = {row['date']: row.get('balance') for row in cash.get('after_contributions') or ()}
     projected = {row['date']: row.get('balance') for row in cash.get('conditional_dates') or ()}
     dates = sorted(set(cash.get('scheduled_dates', ())) | balances.keys() | projected.keys())
     coverage, conditional = {}, []
     for day in dates:
         balance = balances.get(day)
-        if balance is None:
+        if projected.get(day) is not None and Decimal(projected[day]) >= 0 and (balance is None or Decimal(balance) < 0):
+            coverage[day] = 'PROJECTED'
+            conditional.append(day)
+        elif projected.get(day) is not None:
+            coverage[day] = 'SHORTFALL' if cash.get('planning_complete') else 'UNPROVEN'
+        elif balance is None:
             coverage[day] = 'UNKNOWN'
         elif Decimal(balance) >= 0:
             coverage[day] = 'COVERED'
@@ -2079,9 +2085,13 @@ def payment_coverage(cash):
             coverage[day] = 'SHORTFALL'
         else:
             coverage[day] = 'UNPROVEN'
-            if projected.get(day) is not None and Decimal(projected[day]) >= 0:
-                conditional.append(day)
     return coverage, conditional
+
+
+def _payment_changes_action(plan):
+    return any(row.get('decision') == 'BUY' or (row.get('recovery') or {}).get('conditional')
+               or (row.get('recovery') or {}).get('assessment') == 'NO_FREE_CASH'
+               for row in plan['groups'].values())
 
 
 def payment_terms(plan):
@@ -2119,20 +2129,20 @@ def required_clauses(plan):
         clauses.append('可按期支付的补仓金额待核，未核资金不计入可用额。')
     coverage, projected = payment_coverage(cash)
     if projected:
-        clauses.append('、'.join(projected) + ' 的定投预留尚未确认足额，待核资金按期到账才可覆盖。')
+        clauses.append('、'.join(projected) + ' 的定投预算按现有规划本金测算可覆盖。')
     limited = [day for day, status in coverage.items() if status == 'UNPROVEN' and day not in projected]
     if limited:
         clauses.append('、'.join(limited) + ' 的定投预留按已知来源尚不能覆盖，其他可用资金仍待核实。')
     unknown = [day for day, status in coverage.items() if status == 'UNKNOWN']
     if unknown:
-        clauses.append('、'.join(unknown) + ' 的定投预留尚缺可用资金或付款时点，暂无法核算。')
-    for row in cash.get('after_contributions') or ():
+        clauses.append('、'.join(unknown) + ' 的定投规划资金来源待核，暂无法核算。')
+    for row in cash.get('conditional_dates') or cash.get('after_contributions') or ():
         if coverage[row['date']] == 'SHORTFALL':
             clauses.append(f"截至 {row['date']}，累计定投预留已确认不足 {amount_text(-Decimal(row['balance']))} U。")
     if cash.get('spot_recheck'):
-        clauses.append('、'.join(cash['spot_recheck']) + ' 同轮现货可用额下降，按较低值计算，核清去向再释放预留。')
+        clauses.append('、'.join(cash['spot_recheck']) + ' 同轮现货可用额下降，按较低值计算。')
     if cash.get('funding_recheck'):
-        clauses.append('、'.join(cash['funding_recheck']) + ' 钱包分项已变化，剔除未核差额，核清后再释放预留。')
+        clauses.append('、'.join(cash['funding_recheck']) + ' 钱包分项已变化，剔除未核差额。')
     if any(row.get('sizing_basis') == 'CONDITIONAL' and (row.get('recovery') or {}).get('conditional')
            for row in plan['groups'].values()):
         condition = '核实与现货没有重叠且能按期到账' if cash.get('unpaired_earn') else '核实可赎金额及到账时间'
@@ -2235,7 +2245,7 @@ def entry_text(group):
     when = utc(group['reserve_until']).astimezone(ZoneInfo('Asia/Tokyo')).strftime('%m/%d %H:%M JST')
     stage = '追加' if group.get('increment_review') else '首批'
     words = [f"按原配比，{stage}估算扣买卖费后相对投入多 {Decimal(review['edge_pct']):.2f}%，"
-             f"资金预留至 {when}，到期核清未用部分后释放。"]
+             f"本批建议最迟有效至 {when}，到期重新评估。"]
     high = review.get('above_ideal') or {}
     if high:
         costs = '、'.join(f"{a} 约 {Decimal(p['overpay_on_net']):.3f} {p['currency']}" for a, p in high.items()

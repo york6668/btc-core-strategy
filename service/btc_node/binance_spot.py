@@ -515,8 +515,7 @@ def merge_payments(web, activity=None):
             tags = {f.get('client_ref') for f in fills.values()} - {None}
             event['order_ref'] = parent
             event['trade_refs'] = sorted(fills)
-            if (total != Decimal(event['quantity']) or len(tags) > 1 or parent in activity.get('unresolved', {})
-                    or tags and event.get('recommendation') and fingerprint(event['recommendation'].encode()) not in tags):
+            if (total != Decimal(event['quantity']) or len(tags) > 1 or parent in activity.get('unresolved', {})):
                 event['reconcile_gap'] = 'CONFLICTING_DEBIT'
                 event['disputed_amount'] = num(max(total, Decimal(event['quantity'])))
             elif tags:

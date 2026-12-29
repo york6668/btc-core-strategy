@@ -604,11 +604,12 @@ def _cash_floor(db, run, material, scope, market, web):
     baskets = policies[0]['baskets']
     if not baskets or any(not scope.get(k, {}).get('day_of_month') for k in baskets):
         return None
-    funds, plans, schedule = trading.reserved_funds(db, scope, baskets, payload, run['known_at'])
+    funds = trading.reserved_funds(db, scope, baskets, payload, run['known_at'])
+    schedule = funds['scheduled_dates']
     pool = funds['pool']
-    if pool.get('monthly_disputed') or funds.get('disputed_refs'):
+    if pool.get('hold_gaps'):
         return None
-    cash, _, _ = trading_proportional.capital(funds, next(iter(plans.values())), run['known_at'])
+    cash, _ = trading_proportional.capital(funds, {}, run['known_at'])
     # A missing mandatory leg independently excludes this basket from funded entry.
     # A policy price, a previous order or a mark is never a new executable quote.
     terms = market['payload']['result'].get('valuations', {})
@@ -641,16 +642,15 @@ def verified_floor(funds, cash, schedule, open_baskets):
                    for src in sources.values())):
         return None
     by_unit = {}
-    pending = funds['pool'].get('monthly_pending_by_currency', {})
-    outstanding = cash.get('pending_topups_by_currency', {})
-    for unit in schedule.keys() | pending.keys() | outstanding.keys():
+    outstanding = funds['pool'].get('holds_by_currency', {})
+    for unit in schedule.keys() | outstanding.keys():
         included = sources.get(unit, {}).get('included')
         dates = schedule.get(unit, {})
         if included is None or (dates and len(dates) < 2):
             return None
         # Deliberately ignore unconfirmed conversions, future income and disputed releases.
         required = (sum(map(Decimal, dates.values()), Decimal(0))
-                    + Decimal(pending.get(unit, 0)) + Decimal(outstanding.get(unit, 0)))
+                    + Decimal(outstanding.get(unit, 0)))
         if Decimal(included) < required:
             return None
         by_unit[unit] = number(Decimal(included) - required)
@@ -836,22 +836,6 @@ def import_snapshot(db, run, material, *, checks):
                                                          (previous or {}).get('payload', {}).get('cost_account'),
                                                          bot_holdings=payload['bot_holdings'])
         payload['valuation_marks'] = marks
-        for key, event in payload['web'].get('cash_events', {}).items():
-            if event['kind'] != 'SPEND' or event.get('recommendation'):
-                continue
-            uses = set()
-            for purpose in ('topup', 'monthly'):
-                fact = objects.get('FACT_PROJECTION', 'confirmed:OPERATIONS:' + purpose + '/' + key, as_of=run['known_at'])
-                data = (objects.available(fact) or {}).get('payload', {})
-                use = data.get('fields', {}).get('recommendation')
-                if isinstance(use, str) and use and any(ref.get('file') == '操作记录.md' and
-                        key in ref.get('quote', '') and use in ref['quote'] for ref in data.get('source_refs', ())):
-                    uses.add(use)
-            if len(uses) == 1:
-                event['recommendation'] = uses.pop()
-                event['confirmed_operation'] = True
-            elif len(uses) > 1:
-                event['reconcile_gap'] = 'MULTIPLE_RECOMMENDATIONS'
     current = scopes['main_spot']
     if current['status'] == 'CURRENT' and 'LDBTC' in current['view']['balances']:
         mark = frozen_btc_mark(db.value(material['market']), material['market'])
@@ -1454,6 +1438,91 @@ def cash_observation(payload):
     return out, max(times, key=millis) if times else None
 
 
+def _wallet_holds(sources, settlement, events):
+    """Only account events not reflected in the free balance can consume it again."""
+    holds, gaps = {}, {}
+    orders = settlement.get('open') or {}
+    for unit in STABLECOINS:
+        source = sources.get(unit) or {}
+        observed = source.get('spot_as_of')
+        if not observed:
+            continue
+        cutoff = millis(observed)
+        # Binance free excludes locks, withdrawals and freezes. Compare the
+        # whole open book with that lock once, including partially filled buys.
+        needed = later = Decimal(0)
+        opened_later = set()
+        for ref, item in orders.get('rows', {}).items():
+            if item['side'] != 'BUY' or not item['symbol'].endswith(unit):
+                continue
+            if item.get('time') and millis(item['time']) > cutoff:
+                opened_later.add(ref)
+            if item.get('open_quote') is None:
+                gaps[unit] = 'UNPRICED_OPEN_ORDER'
+            elif ref in opened_later:
+                # An order created after the wallet read cannot use a lock
+                # already reflected in it, even when the amounts coincide.
+                later += Decimal(item['open_quote'])
+            else:
+                needed += Decimal(item['open_quote'])
+        locked = Decimal(source.get('spot_locked') or 0)
+        # A later trade can turn a previously frozen quote into a debit.
+        # Add only changes newer than the wallet and offset the lock once.
+        for event in events.values():
+            if event['currency'] != unit or event['kind'] != 'SPEND' or not event.get('active', True):
+                continue
+            if not event.get('settles_at'):
+                gaps[unit] = 'UNDATED_DEBIT'
+            elif millis(event['settles_at']) > cutoff:
+                debit = Decimal(event.get('disputed_amount') or event['quantity'])
+                if event.get('order_ref') in opened_later:
+                    later += debit
+                else:
+                    needed += debit
+        amount = later + max(Decimal(0), needed - locked)
+        if unit in gaps:
+            # Do not invent an amount or withhold the other currency or
+            # disjoint, observed Earn principal for a gap in the spot book.
+            amount = max(amount, Decimal(source.get('spot_free') or 0))
+        if amount:
+            holds[unit] = number(amount)
+    return holds, gaps
+
+
+def _planning_principal(source):
+    # Own principal may support a future plan without proving today's
+    # redemption limit. Conflicting balances and duplicate shares may not.
+    if (source.get('unpaired_earn') or source.get('check_earn_wallet') or source.get('funding_recheck')
+            or source.get('spot_recheck') or source.get('gap') == 'RECONCILE_EARN_SHARES'):
+        return Decimal(0)
+    return Decimal(source.get('planning_extra') or 0)
+
+
+def _wallet_coverage(spot, direct, sources, extra, settlement, hold_gaps):
+    # A component floor can prove that a budget fits. To prove a deficit
+    # reconcile both units to one full, signed wallet observation as well.
+    current = (spot.get('status') == 'CURRENT' and spot.get('tool') == 'BINANCE_API_READONLY'
+               and all(unit in direct for unit in STABLECOINS)
+               and len({direct[unit]['as_of'] for unit in STABLECOINS}) == 1)
+    coverage, planned = {}, {}
+    for unit in STABLECOINS:
+        source = sources.get(unit) or {}
+        covered = (current and unit not in hold_gaps and unit not in (spot.get('wallet_gaps') or {})
+                   and source.get('included') is not None and source.get('spot_as_of') == spot['as_of']
+                   and (not settlement.get('wallets_as_of') or settlement['wallets_as_of'] == direct[unit]['as_of'])
+                   and not Decimal((settlement.get('in_transit') or {}).get(unit) or 0)
+                   and not any(source.get(k) for k in ('spot_recheck', 'funding_recheck', 'check_earn_wallet',
+                                                      'unpaired_earn', 'earn_overlap_held', 'exclude_maturities')))
+        if not covered:
+            coverage[unit] = planned[unit] = False
+            continue
+        available = Decimal(source['included']) + Decimal(source.get('spot_locked') or 0)
+        total = Decimal(direct[unit]['quantity'])
+        coverage[unit] = available == total
+        planned[unit] = available + extra.get(unit, Decimal(0)) == total
+    return coverage, all(planned.values())
+
+
 def planning_funds(payload, baskets, schedule=None):
     """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
     latest = payload.get('web', {}).get('overview') or {}
@@ -1466,12 +1535,25 @@ def planning_funds(payload, baskets, schedule=None):
     for basket in baskets.values():
         unit = basket['currency']
         scheduled[unit] = scheduled.get(unit, Decimal(0)) + Decimal(basket['budget'])
-    balances, eligible, wallets, observed_at, coverage, unit_usd = {}, {}, {}, {}, {}, {}
+    balances, eligible, wallets, observed_at, unit_usd = {}, {}, {}, {}, {}
     cash_sources, cash_at = cash_observation(payload)
     web = payload.get('web', {})
     exclude = {ref for source in cash_sources.values() for ref in source.get('exclude_maturities', ())}
-    cash_events = {key: ({**event, 'active': False} if key in exclude else event)
-                   for key, event in web.get('cash_events', {}).items()}
+    cash_events = {key: {k: v for k, v in event.items()
+                         if k not in ('recommendation', 'confirmed_operation', 'client_ref', 'original')}
+                   for key, event in web.get('cash_events', {}).items() if key not in exclude}
+    settlement = ({'open': web['spot_open'], 'orders_only': True,
+                   **({'unresolved': web['spot_order_gaps']} if web.get('spot_order_gaps') else {})}
+                  if 'spot_open' in web else web.get('main_api', {}).get('settlement', {}))
+    if settlement.get('open'):
+        opened = settlement['open']
+        # Client tags are technical reconciliation inputs, not evidence of
+        # accepting a recommendation. Exclude them from decision identities.
+        settlement = {**settlement, 'open': {**opened, 'rows': {
+            key: {k: v for k, v in item.items() if k != 'client_ref'}
+            for key, item in opened.get('rows', {}).items()}}}
+    holds, hold_gaps = _wallet_holds(cash_sources, settlement, cash_events)
+    extra = {u: _planning_principal(row) for u, row in cash_sources.items()}
     verified = spot.get('verified_wallets', {})
     direct = {a: item for a, item in verified.items()
               if a not in rows or millis(item['as_of']) >= millis(rows[a]['as_of'])}
@@ -1487,7 +1569,7 @@ def planning_funds(payload, baskets, schedule=None):
         source = cash_sources.get(unit, {})
         eligible[unit] = source.get('included')
         observed_at[unit] = source.get('spot_as_of') or source.get('as_of')
-        coverage[unit] = False  # Components do not establish full-wallet coverage.
+    coverage, planning_complete = _wallet_coverage(spot, direct, cash_sources, extra, settlement, hold_gaps)
     dates = {}
     for unit in STABLECOINS:
         for day, amount in (schedule or {}).get(unit, {}).items():
@@ -1505,15 +1587,16 @@ def planning_funds(payload, baskets, schedule=None):
         'balance': number(sum(Decimal(total_rows.get(u, {}).get('quantity', '0')) for u in STABLECOINS)) if has_total else None,
         'balance_as_of': balance_at,
         'eligible': number(sum(known)) if known else None,
-        'complete': all(coverage[u] for u in STABLECOINS),
+        'complete': all(coverage[u] for u in STABLECOINS), 'planning_complete': planning_complete,
         'monthly': number(sum(scheduled.get(u, Decimal(0)) for u in STABLECOINS)),
         'scheduled_dates': {day: number(amount) for day, amount in sorted(dates.items())},
-        'outstanding': '0',
+        'outstanding': number(sum(map(Decimal, holds.values()), Decimal(0))),
+        'holds_by_currency': holds, 'hold_gaps': hold_gaps,
+        'planning_extra_by_currency': {u: number(v) for u, v in extra.items() if v},
         'cash_yields': rates,
         'eligible_as_of': cash_at,
         'observation_basis': 'AVAILABLE_WALLETS_V2',
-        'planning_eligible': (number(sum(known) + sum(Decimal(s.get('planning_extra') or 0) for s in cash_sources.values()))
-                              if known or any(s.get('planning_earn') for s in cash_sources.values()) else None),
+        'planning_eligible': number(sum(known) + sum(extra.values())) if known or any(extra.values()) else None,
         'funding_gaps': {u: s['gap'] for u, s in cash_sources.items() if s.get('gap')},
         'quality': {'status': 'CONFIRMED_COMPONENTS' if known else 'UNKNOWN', 'as_of': cash_at},
     }
@@ -1558,10 +1641,7 @@ def planning_funds(payload, baskets, schedule=None):
             'cash_sources': cash_sources, 'pool': pool, 'spot_fees': web.get('spot_fees', {}),
             'funding_coverage': coverage, 'usd_per_unit': unit_usd, 'exposures': exposures,
             'scheduled_dates': schedule or {}, 'cash_events': cash_events,
-            'spot_settlement': ({'open': web['spot_open'], 'orders_only': True,
-                                 **({'unresolved': web['spot_order_gaps']} if web.get('spot_order_gaps') else {})}
-                                if 'spot_open' in web
-                                else web.get('main_api', {}).get('settlement', {})),
+            'spot_settlement': settlement,
             'cash_yield': rates,
             'monthly': {unit: number(amount) for unit, amount in scheduled.items()},
             'floating_pnl_usd': {a: row['known_unrealized_usd'] for a,row in cost['positions'].items() if 'known_unrealized_usd' in row},

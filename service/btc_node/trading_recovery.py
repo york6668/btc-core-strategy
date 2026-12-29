@@ -254,10 +254,14 @@ def _reprice(previous, offer, basket, funds):
 def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch, amount, issued):
     tranche = decisions._text(row.get('tranche_id'), 'unique recommendation tranche_id')
     opportunity = decisions._text(row.get('opportunity_id') or (watch or {}).get('id'), 'ongoing opportunity_id')
-    if tranche in issued:
-        raise Conflict('retain the existing recommendation for this tranche; its capital is already reserved')
+    replaced = issued.get(tranche)
+    if replaced and (replaced['basket'] != group or replaced.get('opportunity_id') != opportunity
+                     or replaced['weights'] != basket['weights'] or replaced['currency'] != basket['currency']):
+        raise Conflict('a revised quote must keep the basket and opportunity of the original tranche')
     basis = decisions._ranking_basis(db, terms, row['recovery'].get('basis'), at)
-    prior = [v for v in issued.values() if v['basket'] == group]
+    # Repricing the same plan replaces that plan. Only a distinct new
+    # tranche needs evidence of incremental value over an earlier one.
+    prior = [v for k, v in issued.items() if v['basket'] == group and k != tranche]
     increment = None
     if prior:
         latest = max(prior, key=lambda v: millis(v['issued_at']))
@@ -276,8 +280,9 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
     offer = trading_entry.basket_value(db, row.get('basket_comparison'), basket['weights'], terms, at,
                                        after, observed, funds, basket['currency'], amount,
                                        execution_basis=execution, cash_budget=True, require_positive=False, recovery=True)
-    if prior and min(leg['offer']['observed_ms'] for leg in offer['legs'].values()) <= millis(latest['issued_at']):
-        raise Conflict('reprice the new tranche with quotes observed after the preceding recommendation')
+    preceding = replaced or (latest if prior else None)
+    if preceding and min(leg['offer']['observed_ms'] for leg in offer['legs'].values()) <= millis(preceding['issued_at']):
+        raise Conflict('reprice the current plan with quotes observed after the preceding recommendation')
     # A reworded excerpt, another size or a new quote id is not another opportunity.
     economics = {a: {'price': decisions._amount_text(Decimal(leg['offer']['price'])),
                      'currency': leg['offer']['currency'], 'state': leg['state'], 'value': leg['holding_value'],
@@ -481,8 +486,7 @@ def size_capacity(cases, cash, funds):
         unit = charges.get('funding_unit')
         if unit:
             eligible = funds.get('eligible', {}).get(unit)
-            pending = (Decimal(cash.get('pending_topups_by_currency', {}).get(unit, '0'))
-                       + Decimal(funds['pool'].get('monthly_pending_by_currency', {}).get(unit, '0')))
+            pending = Decimal(cash['holds_by_currency'].get(unit, '0'))
             capacity['funding_unit'] = unit
             capacity['settlement_room'] = (decisions._amount_text(Decimal(eligible) - pending - current)
                                            if eligible is not None else None)

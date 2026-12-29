@@ -503,6 +503,48 @@ def corrected_cash_shortfall(db, old, now):
     return '前次测出的定投资金缺口沿用了较早的活期余额。当时已确认的可赎回份额已超过该数，本次已按更新后的可调配资金重算。'
 
 
+def _planning_correction(base, portfolio, original, visible):
+    """Correct a payment gate in the actual edition, once a new decision has superseded it."""
+    old = original['payload']
+    current = portfolio['payload']['choice']['members']
+    prior = old.get('choice', {}).get('members', {})
+    pool = old.get('cash_pool', {})
+    members = [s for s, row in current.items() if row.get('kind') == 'MONTHLY'
+               and row.get('planning_status') and prior.get(s, {}).get('kind') == 'MONTHLY'
+               and 'planning_status' not in prior[s] and prior[s].get('planned_date') == row.get('planned_date')]
+    if not members:
+        return None
+    lead = trading_report.portfolio_lead(base['portfolio_conclusion'])
+    affected = [s for s in members if trading_decisions.payment_gate(visible.get(s))]
+    if trading_decisions.payment_gate(lead):
+        affected = members
+    elif affected:
+        # A common restriction may appear once after repeated member text
+        # is merged. Include the affected peers sharing that dated premise.
+        days = {prior[s].get('planned_date') for s in affected}
+        affected = [s for s in members if s in affected or
+                    (prior[s].get('planned_date') in days and prior[s].get('funding_unverified'))]
+    else:
+        # Distinguish genuine uncertainty about the capital source from
+        # an older decision that discarded identified planning principal.
+        principal = pool.get('planning_eligible')
+        if principal is None:
+            return None
+        left = Decimal(principal) - Decimal(pool.get('outstanding', '0'))
+        for day, amount in sorted((pool.get('scheduled_dates') or {}).items()):
+            left -= Decimal(amount)
+            if left >= 0:
+                affected.extend(s for s in members if prior[s].get('planned_date') == day
+                                and prior[s].get('funding_unverified') and visible.get(s)
+                                and re.search('到账|到款|可赎', visible[s]))
+        if not affected:
+            return None
+    return {'report_id': base['report_id'], 'subjects': affected or members, 'policy_scope': True,
+            'planning_correction': True, 'joint_conclusion': True,
+            'reason': '此前将原币到账当成定投规划的前提，现撤回这一限制。按政策和现有资金规划各组金额，'
+                      '不推断此前建议是否执行。实际付款时再核赎回、换汇和到账条件。'}
+
+
 def _edition_correction(db, base, portfolio, market):
     if not base or not portfolio or portfolio['payload']['market'] != market:
         return None
@@ -638,6 +680,8 @@ def _edition_correction(db, base, portfolio, market):
             and not trading_decisions.single_currency_funding(portfolio['payload']['conclusion'])):
         original = objects.get('PLAN', joint_ref['object_id'], version=joint_ref['version'])
         if original and trading_decisions.binding(original) == joint_ref and original['payload'].get('cash_pool'):
+            if correction := _planning_correction(base, portfolio, original, visible):
+                return correction
             wrong_lead = trading_decisions.single_currency_funding(trading_report.portfolio_lead(conclusion))
             wrong_members = [s for s, v in base.get('allocation_terms', {}).items() if v.get('kind') in ('MONTHLY','TOPUP')
                              and trading_decisions.single_currency_funding(visible.get(s))]
@@ -707,7 +751,7 @@ def allocation_correction(db, base, portfolio, market):
         return None
     previous = {**document, 'report_id': prior_id, 'decisions': original['decisions']}
     missed = _edition_correction(db, previous, portfolio, market)
-    if missed and missed.get('accounting_correction'):
+    if missed and (missed.get('accounting_correction') or missed.get('planning_correction')):
         return missed
     if missed and missed.get('unconfirmed_spot'):
         return {**missed, 'reason': '此前实收将计划配置或产品单位表述为已有的 ' + '、'.join(missed['unconfirmed_spot']) +

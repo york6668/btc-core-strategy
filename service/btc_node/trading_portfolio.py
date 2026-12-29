@@ -16,9 +16,13 @@ def current(database):
 
 
 def effective(record, at):
-    # Retain the version and outstanding cash obligations for reconciliation.
+    # Keep historical versions for receipts. Reassess old payment-gated plans.
     # Reassess before using a previous holding comparison in a new decision.
-    spot = (record or {}).get('payload', {}).get('spot_discipline') or {}
+    payload = (record or {}).get('payload', {})
+    if any(row.get('kind') == 'MONTHLY' and 'planning_status' not in row
+           for row in (payload.get('choice') or {}).get('members', {}).values()):
+        return False
+    spot = payload.get('spot_discipline') or {}
     if spot.get('decision') == 'REDUCE':
         sales = spot.get('effects') or {}
         if (not spot.get('reductions') or sales.keys() != spot['reductions'].keys() or not record.get('valid_until')
@@ -796,6 +800,10 @@ def check_proposal(plan, choice, scopes):
         fields = {'conclusion': plan['conclusion'], **_scenario_fields(plan)}
         if isinstance(choice, dict):
             fields.update(('choice.' + key, choice.get(key)) for key in CHOICE_FIELDS)
+        if any(p['kind'] == 'MONTHLY' for p in scopes.values()):
+            gates = [key for key, text in fields.items() if decisions.payment_gate(text)]
+            if gates:
+                raise ValueError(', '.join(gates) + ' ' + decisions.PLANNING_REASON)
         invalid = [key for key, text in fields.items() if decisions.single_currency_funding(text)]
         if invalid:
             raise ValueError(', '.join(invalid) + ' ' + decisions.SHARED_FUNDING_REASON)
@@ -828,10 +836,11 @@ def joint_choice(conclusion, arguments, records, assessed):
                                       'decision': r['decision'], 'amount': r.get('amount'), 'valid_until': end}
         elif policy['kind'] == 'MONTHLY':
             order.update(label=BASKET_NAMES.get(subject, '／'.join(policy['weights']) + ' 组'),
-                         planned_date=result.get('planned_date'), defer_until=result.get('defer_until'))
+                         planned_date=result.get('planned_date'), defer_until=result.get('defer_until'),
+                         planning_status=(result.get('funding_check') or {}).get('status'))
             if (result.get('account_constraint') or {}).get('kind') == 'FUNDING_GAP':
                 if result['decision'] != 'UNRESOLVED' or result.get('amount') is not None:
-                    raise Conflict('unverified funding cannot create a contribution instruction')
+                    raise Conflict('unverified planning principal cannot set an unconditional amount')
                 order['funding_unverified'] = True
         elif policy['kind'] == 'OPPORTUNITY':
             order['asset'] = policy['asset']
