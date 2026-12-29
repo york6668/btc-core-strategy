@@ -1187,9 +1187,7 @@ def personal_context(db, run, release):
             policy.update(schedule)
             policy['funding_check'] = decisions.contribution_funding(
                 policy.get('planning_funds') or {}, policy['currency'], schedule['planned_date'], run['known_at'])
-            policy['risk_sources'] = {
-                k: v['holding_case']['state'] for k, v in decisions.basket_valuations(inputs, policy).items()
-                if v.get('holding_case', {}).get('state') in {'OPEN_RISK', 'IMPAIRED', 'UNESTABLISHED'}}
+            policy['risk_sources'] = decisions.monthly_risk_sources(inputs, policy)
             if schedule.get('deferred_until'):
                 policy['deferral_source'] = reference(records[subject])
     portfolio = trading_portfolio.current(db)
@@ -1645,6 +1643,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     reviews = {} if member_reviews is None else member_reviews
     trading_decisions.require_economic_reason([conclusion, choice, primary, alternatives, interactions, compensation, reviews],
                                               measured=any(p.get('account_view') for p in scope.values()))
+    trading_portfolio.check_member_inputs(db, scope, submitted, market_inputs, prior_refs, member_reviews)
     input_reviews = {}
     holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
     if holdings.get('risk_account'):
@@ -3459,6 +3458,9 @@ def feedback(db, run, release, action, params):
                 before['portfolio_risk_update'] = risk
             before['allocation_updates'] = delivery.allocation_updates(
                 db, base, joint, reference(market), unchanged_spot_risk=spot_review)
+            if any(item['change']['path'] == 'allocation.spot' and item['change']['impact'] == 'RISK'
+                   for item in before['allocation_updates']):
+                before['spot_risk_comparison'] = delivery.spot_risk_comparison(base, joint)
             missing = delivery.allocation_correction(db, base, joint, reference(market))
             if missing:
                 before['allocation_correction_due' if missing.get('policy_scope') else 'monthly_comparison_due'] = missing

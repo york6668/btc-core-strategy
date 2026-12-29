@@ -696,6 +696,57 @@ def _choice(record):
     return choice
 
 
+def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews):
+    """Report independent, repairable input errors before adopting the first member.
+
+    Leave the final quantity, account and normalized terms checks with adoption.
+    A changed economic argument does not itself establish a report obligation.
+    """
+    issues = []
+    for subject, proposal in submitted.items():
+        policy, result = scope[subject], proposal.get('result')
+        if not isinstance(result, dict):
+            continue
+        if (policy['kind'] == 'MONTHLY' and result.get('decision') == 'UNRESOLVED'
+                and result.get('account_constraint') is None):
+            sources = decisions.monthly_risk_sources(inputs, policy)
+            refs = proposal.get('market_refs') or ()
+            anchor = result.get('case_basis')
+            source = anchor.get('source') if isinstance(anchor, dict) else None
+            missing = [field for field in ('material_risk', 'reason')
+                       if not isinstance(result.get(field), str) or not result[field].strip()]
+            if not isinstance(source, str) or source not in sources or source not in refs:
+                missing.append('case_basis 需同时在 market_refs 和本组 monthly_risks 内'
+                               if sources else '本组没有符合条件的产品风险，重审未决依据')
+            if missing:
+                issues.append(subject + ' UNRESOLVED: ' + ', '.join(missing))
+        review = reviews.get(subject) if isinstance(reviews, dict) else None
+        if (policy['kind'] != 'TOPUP' or not isinstance(review, dict) or review.get('relation') != 'REPRICE'
+                or not isinstance(result.get('topup'), dict) or not prior_refs.get(subject)):
+            continue
+        previous = prior_refs[subject]
+        prior = Entities(db).get(previous['kind'], previous['object_id'], version=previous['version'])
+        if not prior or decisions.binding(prior) != previous:
+            continue
+        groups = result['topup'].get('groups')
+        if not isinstance(groups, dict):
+            continue
+        before = _choice(prior).get('groups') or {}
+        changes = []
+        for group, row in groups.items():
+            old = (before.get(group) or {}).get('decisive_source')
+            recovery = row.get('recovery') if isinstance(row, dict) else None
+            basis = recovery.get('basis') if isinstance(recovery, dict) else None
+            source = basis.get('source') if isinstance(basis, dict) else None
+            if old and isinstance(source, str) and old != source and source in inputs:
+                changes.append(f'{group} {old} -> {source}')
+        if changes:
+            issues.append(subject + ' 决定性产品变化，核 REVISE 或 UNRESOLVED 并说明原因，不能只写 REPRICE。'
+                          + '，'.join(changes))
+    if issues:
+        raise ValueError(' | '.join(issues))
+
+
 def compare_members(database, prior_refs, records, reuse, reviews):
     """Bind each author's economic comparison to the actual previous and adopted choices."""
     if not isinstance(reviews, dict) or not reviews.keys() <= records.keys():

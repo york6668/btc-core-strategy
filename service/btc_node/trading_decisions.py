@@ -1662,7 +1662,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
                      'which material risk could reverse the scheduled allocation')
         if not constraint:
             judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
-                                                    states={'IMPAIRED', 'OPEN_RISK', 'UNESTABLISHED'})
+                                                    states=UNRESOLVED_HOLDING_STATES)
         reason = _text(result.get('reason'), 'why the outstanding risk could change the scheduled amount')
         judgement.update(amount=None, material_risk=risk, amount_reason=reason, reason=unresolved_contribution(
             target, group, budget, unit, risk, reason, judgement['gap'], judgement['opportunity_cost']))
@@ -2349,6 +2349,14 @@ def overlay_thesis_valuations(inputs, subject, policy):
 def valuation_theses(result, terms):
     # Resolve through this market's frozen bindings. Never look up the latest thesis by name.
     return {key: result['theses'][key] for key in terms.get('thesis_keys', ())}
+
+
+UNRESOLVED_HOLDING_STATES = frozenset({'IMPAIRED', 'OPEN_RISK', 'UNESTABLISHED'})
+
+
+def monthly_risk_sources(inputs, policy):
+    return {key: value['holding_case']['state'] for key, value in basket_valuations(inputs, policy).items()
+            if (value.get('holding_case') or {}).get('state') in UNRESOLVED_HOLDING_STATES}
 
 
 def monthly_holding_risks(inputs, policy):

@@ -852,10 +852,21 @@
       }
       return ['public','personal'].includes(name) && params?.view === 'work' ? worksheet(result) : result;
     }
+    const pendingReports = new WeakMap();
     async function put(name, label, params, worksheetKey) {
       if (readable.includes(name) || name === 'open') throw Error('use get or open');
       if (opening) await opening;
       const result = await request(name, params, label, worksheetKey);
+      if (name==='report' && result?.run_ref===pin.run_id && result.status==='PENDING' &&
+          result.attempt===null && result.attempt_count===0 && typeof result.report_id==='string' &&
+          result.report_id && /^[0-9a-f]{64}$/.test(result.body_hash) && result.body &&
+          typeof result.complete==='boolean' && Array.isArray(result.decisions) && Array.isArray(result.obligation_ids)) {
+        // Bind the compact acknowledgement to this call. Do not copy the
+        // report body or treat a successful freeze as permission to send.
+        pendingReports.set(result,{...pick(result,['report_id','status','attempt_count','created_at','complete']),
+          decisions:result.decisions.length,obligations:result.obligation_ids.length,ready_to_send:false,
+          next:'已冻结，尚未派发。核原会话最近完成回复，再按原报告身份申请 begin_delivery。'});
+      }
       if (name === 'receiver' && result?.action === 'BOUND') {
         const status = await syncPolicy(null,true);
         result.page = {verified_sequence:status.verified_sequence,pending:status.pending};
@@ -996,6 +1007,7 @@
     function adopted(reply) {
       // Return the actual binding and decision, never a guessed status. In
       // particular, adoption or a frozen draft is not a delivery receipt.
+      if (pendingReports.has(reply)) return copy(pendingReports.get(reply));
       if (reply?.recorded_by === 'ASSESS_FEEDBACK') {
         if (!['SILENT','EVIDENCE_LIMITED','REPORT_REQUIRED'].includes(reply.outcome) ||
             typeof reply.reason !== 'string' || !reply.reason.trim() || !Array.isArray(reply.evidence) ||
@@ -1232,14 +1244,19 @@
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         open_questions:view.work.spot?.open_questions,
-        case_basis:'在 market_refs 内独立选择本组 valuation/名称作 case_basis 和 ranking_basis，自动取本轮原文。资金缺口单独判断。',
+        monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
+          .map(([key,p])=>[key,p.risk_sources ?? null])),
+        case_basis:'因投资风险选择 UNRESOLVED 时同时交 material_risk、reason、gap、opportunity_cost。case_basis 必须是本组 monthly_risks 中实际致因的键，并列入 market_refs。' +
+          '没有对应风险时重审选择。账户约束需独立取证。ranking_basis 在本组 ranking_sources 内另选。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
         methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
           ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',
             measured:'h.measured(标签,item,解释) → review.benchmark_comparison'} : {})},
         conditional_pct:'先读每个金额的 conditional_requirements。blocked_by 非空时保留比较，不能作为条件金额。',
         open_orders:'work.planning_funds.spot_settlement.open',
-        review_required_for_reuse:'CONTINUE / READY / UNRESOLVED. Changed terms require a new decision.'};
+        prior_topup_sources:Object.fromEntries(Object.entries(view.work.prior_topup?.groups || {})
+          .map(([key,row])=>[key,row.decisive_source ?? null])),
+        member_review:'用本次各组 recovery.basis.source 对照 prior_topup_sources，换关键产品或改变条款时在 member_reviews 说明。不能仅记 REPRICE。复用只用 CONTINUE、READY 或 UNRESOLVED。'};
     }
     async function brief(view) {
       const work = sheet(view);
@@ -1301,7 +1318,22 @@
           step_seconds, venues:[...venues]};
       });
     }
-    function publicChecks(view,rates) {
+    function macroKey(query) {
+      const date = day => typeof day === 'string' && /^(?!0000)\d{4}-\d{2}-\d{2}$/.test(day) &&
+        Number.isFinite(Date.parse(day)) && new Date(day).toISOString().slice(0,10) === day;
+      if (!query || typeof query!=='object' || Array.isArray(query)) return null;
+      const keys = Object.keys(query).sort().join(',');
+      if (keys==='source' && ['EFFR','CME_FED_FUNDS'].includes(query.source)) return query.source;
+      if (keys==='date,source' && query.source==='FOMC' && date(query.date)) return 'FOMC/'+query.date;
+      const {start,end,series} = query;
+      if (keys==='end,series,source,start' && query.source==='FRED' &&
+          Array.isArray(series) && series.length && series.length<=20 &&
+          series.every(k=>typeof k==='string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(k)) &&
+          new Set(series).size===series.length && date(start) && date(end) && start<=end)
+        return ['FRED',start,end,...series].join('/');
+      return null;
+    }
+    function publicChecks(view,originals) {
       const w = view.work, review = w.review || {}, prior = w.previous || {};
       // Include the exact in-scope index. Never infer coverage from a
       // previous conclusion, an unquoted series or a later receipt.
@@ -1310,19 +1342,18 @@
         originals:w.run_originals ?? null,index:w.source_index ?? null,
         fund_flow:{basis:w.fund_flow_basis ?? null,prior:prior.fund_flow ?? null,
           window:prior.fund_flow_window ?? null,sources:w.source_index?.fund_flow_sources?.length ?? null},
-        rates:{question:review.rate_expectation_to_check ?? null,prior:prior.rate_expectation ?? null,
-          clocks:review.rate_evidence_clocks ?? null,originals:rates,
-          gaps:Object.fromEntries(Object.entries(rates).filter(([,r])=>r.status!=='OBSERVED')
+        macro:{originals,rate_question:review.rate_expectation_to_check ?? null,prior_rate:prior.rate_expectation ?? null,
+          rate_clocks:review.rate_evidence_clocks ?? null,
+          gaps:Object.fromEntries(Object.entries(originals).filter(([,r])=>r.status!=='OBSERVED')
             .map(([key,r])=>[key,pick(r,['status','reason','next'])])),
           timing:'按各自原件核取得及适用时点。有效利率不代替期货报价，后取资料不反填估价日。'},
         writing:pick(view.writing || {},['previous_public','public_risk_updates','copy_ready'])};
     }
-    async function observe(windows=[], rateRequests=[]) {
+    async function observe(windows=[], macroRequests=[]) {
       if (!Array.isArray(windows)) throw Error('use an array of dated BTC windows');
-      if (!Array.isArray(rateRequests) || rateRequests.some(q=>!q || Object.keys(q).length!==1 ||
-            !Object.hasOwn(q,'source') || !['EFFR','CME_FED_FUNDS'].includes(q.source)) ||
-          new Set(rateRequests.map(q=>q.source)).size!==rateRequests.length)
-        throw error('NOT_SUBMITTED','public','利率按需选择 [{source:"EFFR"},{source:"CME_FED_FUNDS"}] 的不同原项。本批未取证。');
+      const keys = Array.isArray(macroRequests) ? macroRequests.map(macroKey) : null;
+      if (!keys || keys.includes(null) || new Set(keys).size!==keys.length)
+        throw error('NOT_SUBMITTED','public','选不同的 public.macro 原项。EFFR 或 CME_FED_FUNDS 只传 source，FRED 另给 series、start、end，FOMC 另给 date。本批未取证。');
       // A later unclosed interval must not partially register an earlier
       // window in this call. The host validates each exact request as well.
       const checked = Date.now(), maxWait = 180000;
@@ -1375,19 +1406,19 @@
       }
       // Register only the requested originals, in order, before acquiring
       // short-lived offers. A retrieval gap stays attached to its own series.
-      const rates = {};
-      for (const macro of rateRequests) {
+      const originals = {};
+      for (const [i,macro] of macroRequests.entries()) {
         const result = await get('public',{macro});
-        if (result?.requested?.source !== macro.source || !result.status ||
-            (result.status==='OBSERVED' && (result.evidence?.type!=='BLOB' ||
+        if (macroKey(result?.requested) !== keys[i] || !result.status ||
+            (result.status!=='SOURCE_UNAVAILABLE' && (result.evidence?.type!=='BLOB' ||
               !/^[0-9a-f]{64}$/.test(result.evidence.digest) || !Number.isFinite(Date.parse(result.retrieved_at)))))
           throw error('UNKNOWN','public','原件和查询身份不符，先核当轮 run_originals，勿重复取证。');
-        rates[macro.source] = result;
+        originals[keys[i]] = result;
       }
       const view = await get('public',{view:'work'});
-      return {observations,view,checks:publicChecks(view,rates)};
+      return {observations,view,checks:publicChecks(view,originals)};
     }
-    async function offers(label, requests, windows=[], rateRequests=[]) {
+    async function offers(label, requests, windows=[], macroRequests=[]) {
       if (!Array.isArray(requests) || !requests.length || !/^[a-zA-Z0-9_-]{1,48}$/.test(label || '') ||
           requests.some(q=>!q || typeof q.symbol !== 'string'
             || !(q.currency === 'USD' ? /^[A-Z][A-Z0-9.-]{0,15}$/ : /^[A-Z0-9]{3,32}$/).test(q.symbol) || Object.keys(q).some(k=>!['symbol','currency','levels'].includes(k))
@@ -1395,7 +1426,7 @@
             || ('levels' in q && (q.currency || !Number.isInteger(q.levels) || q.levels<1 || q.levels>5000))) ||
           new Set(requests.map(q=>q.symbol)).size !== requests.length)
         throw Error('select distinct public symbols with optional USD or spot depth');
-      const {observations,view:before,checks} = await observe(windows,rateRequests);
+      const {observations,view:before,checks} = await observe(windows,macroRequests);
       if (!Array.isArray(before.work.live_books)) throw Error('use public offers only before the market freeze');
       // Resolve only the exact public listing in this read. A token and
       // its underlying equity must never share a quote.
@@ -1439,7 +1470,7 @@
         if (book) books[q.symbol] = book;
         else gaps[q.symbol] ??= 'no current offer after collection';
       }
-      return {books,gaps,view,observations,checks:publicChecks(view,checks.rates.originals)};
+      return {books,gaps,view,observations,checks:publicChecks(view,checks.macro.originals)};
     }
     // Economic checks and receipt-based samples run on separate clocks.
     // Only the service can decide which earlier tests still belong here.
@@ -2097,7 +2128,13 @@
       if (typeof key !== 'string' || !key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
           Object.keys(options).some(k=>!['baskets','amounts','protect','refresh'].includes(k)))
         throw Error('use a short pricing label, current personal key and {baskets,amounts,protect,refresh}');
-      const {baskets=[],amounts={},protect=false,refresh=false} = options;
+      const {baskets=[],amounts:selected={},protect=false,refresh=false} = options;
+      // A selected group alone requests the two existing policy paths,
+      // zero and full budget. Never choose an intermediate amount here.
+      if (Array.isArray(selected) && (selected.some(k=>typeof k!=='string'||!k) ||
+          new Set(selected).size!==selected.length))
+        throw error('NOT_SUBMITTED','pricing','定投组不能重复。只选组键比较零额和预算，其他金额按组明确给出。');
+      const amounts = Array.isArray(selected) ? Object.fromEntries(selected.map(k=>[k,[]])) : selected;
       if (!Array.isArray(baskets) || (protect && (label+'-BTCUSDT-PERP').length > 64) ||
           !amounts || Array.isArray(amounts) || typeof amounts !== 'object' ||
           (!baskets.length && !Object.keys(amounts).length && !protect))
@@ -2108,7 +2145,7 @@
           throw error('NOT_SUBMITTED','pricing','baskets 只能从 h.selection(p).baskets 选取，不能重复或用全部成员。当前可选 '+allowed.baskets.join('、'));
         if (Object.entries(amounts).some(([k,values])=>!allowed.monthly.includes(k) ||
             !Array.isArray(values) || values.some(x=>typeof x !== 'string' || !x.trim())))
-          throw error('NOT_SUBMITTED','pricing','amounts 按 h.selection(p).monthly 的组键填金额字符串数组。当前可选 '+allowed.monthly.join('、'));
+          throw error('NOT_SUBMITTED','pricing','amounts 选定投组键数组，或按组键填金额字符串数组。当前可选 '+allowed.monthly.join('、'));
         if (baskets.some(k=>label.length + k.length + 1 > 64) ||
             baskets.length + Object.keys(amounts).length > 16)
           throw error('NOT_SUBMITTED','pricing','标签连同组键不超过 64 字符，每批至多 16 项比较');

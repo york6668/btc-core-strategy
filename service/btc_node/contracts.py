@@ -490,7 +490,8 @@ TRADING_FIELDS = {
                              'monthly_rechecks from trading.personal. Verify applied_public_reviews on that member. '
                              'Handle any remaining due conditions separately. review_basis is only for an exact '
                              'reuse. A fresh or repriced member already binds its inputs. public_review_basis '
-                             'still belongs to the applicable public change.',
+                             'still belongs to the applicable public change. A different decisive product in '
+                             'topup.groups[].recovery.basis is a revised or unresolved judgement, not REPRICE.',
                             'additionalProperties': obj({
              'relation': {'type': 'string', 'enum': ['CONTINUE', 'REPRICE', 'REVISE', 'NEW', 'UNRESOLVED',
                                                     'READY', 'ADDITIONAL']},

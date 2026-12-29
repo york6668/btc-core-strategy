@@ -325,7 +325,8 @@ def personal(context, snapshot):
         if policy.get('prior_topup'):
             topup = policy['prior_topup']
             groups = {**omit(topup, 'groups'), 'groups': {
-                name: select(value, 'decision', 'amount', 'reason', 'watch', 'economics', 'order')
+                name: {**select(value, 'decision', 'amount', 'reason', 'watch', 'economics', 'order'),
+                       'decisive_source': ((value.get('recovery') or {}).get('basis') or {}).get('source')}
                 for name, value in topup.get('groups', {}).items()}}
     hedge = context['hedge_advice']
     advice = dict(hedge)
