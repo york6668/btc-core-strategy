@@ -128,6 +128,51 @@ def valuation_review(context, changes):
                             'Put changed fields next to reviewed, never inside it.'} if reviewable else {})}
 
 
+def _fund_history_review(histories, valuations):
+    """Find listed funds that have observations but no individual prior view."""
+    from decimal import Decimal
+    from .trading_accounts import COMMON_EXPOSURES
+
+    def windows(history):
+        # fund_observations already returns completed, disjoint intervals.
+        return {(v['from'], v['to']): Decimal(str(v['total_return_pct']))
+                for v in history.get('periods', [])}
+
+    individual = set()
+    for name, row in valuations.items():
+        assets = row.get('assets') or [name]
+        if len(assets) == 1:
+            individual.add(assets[0])
+    pending = {}
+    for symbol, history in histories.items():
+        if symbol in individual or not history.get('source'):
+            continue
+        row = select(history, 'last_session', 'source', 'close_usd')
+        pending[symbol] = row
+        periods = windows(history)
+        row['periods'] = len(periods)
+        for index, members in COMMON_EXPOSURES.items():
+            if symbol not in members:
+                continue
+            for peer in members:
+                if peer not in individual or peer not in histories:
+                    continue
+                other = histories[peer]
+                if not other.get('source') or other['source'] == history['source']:
+                    continue
+                compared = windows(other)
+                dates = sorted(periods.keys() & compared.keys())
+                if not dates:
+                    continue
+                spread = [periods[date] - compared[date] for date in dates]
+                row.setdefault('history_comparison', {})[peer] = {
+                    'index': index, 'source': other['source'], 'matched_periods': len(dates),
+                    'from': dates[0][0], 'to': dates[-1][1],
+                    'own_minus_peer_pp': {'min': str(min(spread)), 'max': str(max(spread)),
+                                          'latest': str(spread[-1])}}
+    return pending
+
+
 def public(context, changes):
     current = context.get('current_market') or {}
     prior = current.get('payload', {}).get('result', {})
@@ -140,6 +185,9 @@ def public(context, changes):
     assessments = prior.get('assessments', {})
     eligibility = valuation_review(context, changes)
     values = prior.get('valuations') or {}
+    unpriced = _fund_history_review(context.get('fund_histories') or {}, values)
+    if unpriced:
+        eligibility['funds_without_prior_valuation'] = unpriced
     # Expose the original observations separately. Recomputing the thesis
     # must not force another network request or silently adopt an old view.
     facts = {}
