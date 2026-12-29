@@ -849,7 +849,7 @@
       const summary = {day:history?.day, receipt:personal.assistant_review_receipt,gaps,pending,
         ...(history?.readback_required ? {readback_required:history.readback_required,
           verify:'本轮尚未核过的原尝试，直接按 attempts 的 report_id 和 attempt_id 调用 h.readback。' +
-            '核实完整回复后重读反馈和个人资料。仍未决时只继续独立工作，不再派发。'} : {}),
+            '核实完整回复后重读反馈和个人资料。未决不重发。其他独立工作照常，另有新责任以 h.assess 的 separate_report 为准。'} : {}),
         latest:report && omit(report,['body','policy']),yesterday:yesterday && omit(yesterday,['body','policy']),
         changes:history?.changes, ...(history?.outcomes ? {outcomes:omit(history.outcomes,['reliability'])} : {}),
         reports:items.map(r=>({
@@ -895,7 +895,7 @@
         // report body or treat a successful freeze as permission to send.
         pendingReports.set(result,{...pick(result,['report_id','status','attempt_count','created_at','complete']),
           decisions:result.decisions.length,obligations:result.obligation_ids.length,ready_to_send:false,
-          next:'已冻结，尚未派发。核原会话最近完成回复，再按原报告身份申请 begin_delivery。'});
+          next:'已冻结，尚未派发。独立新稿按 separate_report 用 h.beginSeparate。无未决按原游标申请 begin_delivery。'});
       }
       if (name === 'receiver' && result?.action === 'BOUND') {
         const status = await syncPolicy(null,true);
@@ -1012,7 +1012,7 @@
                 attempt:pick(entry.attempt,['attempt_id','started_at','run_ref']),
                 last_check:entry.unconfirmed?.checked_at,
                 next:'本轮用 h.readback(标签,report_id,attempt.attempt_id,本人核验身份) 核原请求一次。' +
-                  '仅原地址，未决保留，不重复查询、不再派发。'};
+                  '仅原地址，未决保留，不重复查询、不再派发原稿。'};
             if (view.readback_required && entry.status === 'PENDING' && entry.attempt_count === 0 &&
                 entry.attempt === null && !entry.transport && !entry.unconfirmed && !entry.partial_readback &&
                 !entry.superseded_by)
@@ -1035,7 +1035,7 @@
         const spot = allocation.spot_discipline;
         const impacts = Object.fromEntries(Object.entries(spot?.assessments || {})
           .filter(([,item])=>item.report_impact).map(([k,item])=>[k,item.report_impact]));
-        return {...pick(view,['base_report_id','feedback_assessment','previous_display','dispatch_blocked','readback_required',
+        return {...pick(view,['base_report_id','feedback_assessment','previous_display','dispatch_blocked','readback_required','separate_report',
             'allocation_correction_due','monthly_comparison_due','first_report_due','daily_due','pending_report_ids','reconcile_report_ids']),
           notices:notices(view), due_obligation_ids:view.due_obligation_ids,
           market:w.public?.decision,
@@ -1630,19 +1630,32 @@
     }
     // Bind a new attempt to the final item of the latest completed turn.
     // The cursor proves ordering only. No report, request or send is created.
-    async function originalTurns(id) {
-      const answer = await tools.mcp__codex_app__read_thread({
-        threadId:id,includeTurns:true,turnLimit:6,maxOutputCharsPerItem:20000
-      });
-      if (answer?.isError || answer?.content?.length !== 1 || answer.content[0].type !== 'text')
-        return {reason:'READBACK_UNAVAILABLE'};
-      let page;
-      try { page = JSON.parse(answer.content[0].text); }
-      catch (_) { return {reason:'READBACK_UNAVAILABLE'}; }
-      if (page?.thread?.id !== id || page.thread.kind !== 'chatgpt' || page.thread.isWork !== false ||
-          page.thread.projectId != null || page.page?.order !== 'newest_first' || !Array.isArray(page.turns))
-        return {reason:'CHECK_ORIGINAL_THREAD'};
-      return {turns:page.turns};
+    async function originalTurns(id,a) {
+      // A later edition can move a pending original off the first page.
+      // Read back only to its anchor, in the same chat and in native order.
+      const turns = [], seen = new Set();
+      let cursor;
+      for (;;) {
+        if (seen.has(cursor)) return {reason:'CHECK_ORIGINAL_ANCHOR'};
+        seen.add(cursor);
+        const answer = await tools.mcp__codex_app__read_thread({
+          threadId:id,includeTurns:true,turnLimit:6,maxOutputCharsPerItem:20000,...(cursor ? {cursor} : {})
+        });
+        if (answer?.isError || answer?.content?.length !== 1 || answer.content[0].type !== 'text')
+          return {reason:'READBACK_UNAVAILABLE'};
+        let page;
+        try { page = JSON.parse(answer.content[0].text); }
+        catch (_) { return {reason:'READBACK_UNAVAILABLE'}; }
+        if (page?.thread?.id !== id || page.thread.kind !== 'chatgpt' || page.thread.isWork !== false ||
+            page.thread.projectId != null || page.page?.order !== 'newest_first' || !Array.isArray(page.turns))
+          return {reason:'CHECK_ORIGINAL_THREAD'};
+        if (cursor && (!page.turns.length || !(page.turns[0].startedAt < turns.at(-1).startedAt)))
+          return {reason:'CHECK_ORIGINAL_ANCHOR'};
+        turns.push(...page.turns);
+        cursor=page.page.nextCursor;
+        if (!cursor || !a?.anchor_ref || !a.request || !(turns.at(-1)?.startedAt*1000 >= Date.parse(a.started_at)) ||
+            page.turns.some(t=>t.items?.some(i=>i.id===a.anchor_ref))) return {turns};
+      }
     }
     async function cursor(f) {
       if (!f?.receiver?.thread_id || f.dispatch_blocked || f.readback_required || f.reconcile?.length || f.reconcile_report_ids?.length)
@@ -1654,6 +1667,52 @@
           !Number.isFinite(latest.completedAt) || latest.completedAt*1000 > Date.now())
         throw error('NOT_SUBMITTED','begin_delivery',reason || 'CHECK_ORIGINAL_ANCHOR');
       return last.id;
+    }
+    // Reserve a *different* frozen decision only after re-reading the
+    // ordered requests. This never dispatches, confirms or retries either.
+    async function beginSeparate(label,report_id) {
+      const stop = reason=>{throw error('NOT_SUBMITTED','begin_delivery',reason || 'CHECK_ORIGINAL_THREAD');};
+      const f = await get('feedback');
+      const pending=f.pending?.find(v=>v.report_id===report_id);
+      if (f.dispatch_blocked || !f.receiver?.thread_id || f.first_report_due ||
+          f.readback_required?.attempts?.length !== 1 || f.reconcile?.length !== 1 ||
+          !pending || pending.run_ref !== pin.run_id || pending.status !== 'PENDING' ||
+          pending.attempt || pending.attempt_count !== 0) stop();
+      const prior=f.reconcile[0], a=prior.attempt, req=a?.request, partial=prior.partial_readback;
+      const priorReply=partial?.assistant, id=f.receiver.thread_id;
+      const expected=f.readback_required.attempts[0], base=f.last_delivered;
+      if (prior.status !== 'UNKNOWN' || !base?.receipt_ref || !req?.request_ref || !priorReply?.record_ref ||
+          !a.anchor_ref || !req.request_body || !priorReply.body || !partial.review?.display_hash || a.destination?.thread_id !== id ||
+          prior.report_id !== expected.report_id || a.attempt_id !== expected.attempt_id ||
+          prior.report_id === report_id || !pending.body) stop();
+      const {turns,reason}=await originalTurns(id,a);
+      if (reason || !turns?.length) stop(reason);
+      const head=turns[0], hits=turns.filter(t=>t.items?.[0]?.id===req.request_ref);
+      if (hits.length!==1) stop('CHECK_ORIGINAL_REQUEST');
+      const earlier=hits[0], initial=turns[turns.indexOf(earlier)+1];
+      const pair=t=>t?.status==='completed' && !t.error && !t.nextItemCursor && t.items?.length===2 &&
+        t.items[0].type==='userMessage' && !!t.items[0].id && !t.items[0].truncated &&
+        t.items[0].content?.length===1 && !t.items[0].content[0].truncated && t.items[0].content[0].text &&
+        t.items[1].type==='agentMessage' && t.items[1].id && !t.items[1].truncated && t.items[1].text &&
+        t.items[1].id!==t.items[0].id && !t.items[1].toolCalls?.length && !t.items[1].tool_calls?.length &&
+        Number.isFinite(t.startedAt) && Number.isFinite(t.completedAt) && t.startedAt<=t.completedAt &&
+        t.completedAt*1000<=Date.now();
+      if (!pair(initial) || !pair(earlier) || !pair(head) || initial.items[1].id!==a.anchor_ref ||
+          initial.completedAt*1000>Date.parse(a.started_at) ||
+          Math.floor(earlier.startedAt*1000)!==Date.parse(req.request_started_at) ||
+          earlier.items[0].content[0].text!==req.request_body ||
+          earlier.items[1].id!==priorReply.record_ref || earlier.items[1].text!==priorReply.body ||
+          Math.floor(earlier.completedAt*1000)!==Date.parse(priorReply.completed_at) ||
+          turns.filter(t=>t.items?.[0]?.content?.[0]?.text===req.request_body).length!==1 ||
+          turns.some(t=>t.items?.[0]?.content?.[0]?.text?.endsWith(pending.body))) stop('RECHECK_ORIGINAL_DISPLAY');
+      const latest=earlier===head ? initial : head;
+      if (latest.items[1].id!==base.receipt_ref || latest.items[1].text!==base.body ||
+          Math.floor(latest.completedAt*1000)!==Date.parse(base.completed_at)) stop('RECHECK_CURRENT_HEAD');
+      const original={report_id:prior.report_id,attempt_id:a.attempt_id,request_ref:req.request_ref,
+        record_ref:earlier.items[1].id};
+      return put('begin_delivery',label,{report_id,anchor_ref:head.items[1].id,
+        order:{original,receiver:f.receiver,checked_at:new Date().toISOString(),
+          completed_at:priorReply.completed_at,display_hash:partial.review.display_hash}});
     }
     async function attempt(report_id, attempt_id) {
       if (![report_id,attempt_id].every(k => typeof k === 'string' && k.trim()))
@@ -1686,7 +1745,7 @@
         const left = Date.parse(a.started_at) + delay - Date.now();
         if (delay && left <= 0) continue;
         if (left > 0) await new Promise(resolve=>setTimeout(resolve,Math.min(left,delay)));
-        const {turns,reason} = await originalTurns(id);
+        const {turns,reason} = await originalTurns(id,a);
         if (reason) return stop(reason);
         const anchored = turns.filter(t=>t.items?.some(i=>i.id === a.anchor_ref));
         if (anchored.length !== 1) return stop('CHECK_ORIGINAL_ANCHOR');
@@ -1814,17 +1873,22 @@
         body.unchanged_spot_risk = {base_report_id:change.base_report_id,portfolio:member,reason:same_spot_reason};
       }
       const assessment = await put('assess_feedback',label,body);
+      if (assessment?.separate_report) return {...assessment,next:separateInstructions};
       if (!assessment?.readback_required) return assessment;
       return {...assessment,next:'仍应报告，先按原请求核收。本轮已核仍未决时保留原稿和反馈，处理独立工作后按实结束。' +
         '不取新游标、不尝试新派发、不更换接收会话。确认原回复后重读反馈和决定再核稿。' +
         '已核仍未决且本轮独立工作已完成时，用 const done=await h.finish()，核 done.state 和 JSON.parse(done.output)。'};
     }
+    const separateInstructions='先核原会话原请求。本轮已核 REPLY_PREFIX 且另有独立责任时才按 separate_report 取 h.writing()。' +
+      '只用新到期的完整 DAILY 或 changes 中仍有实质变化的 UPDATE，重审当前有效依据。原尝试和原义务不动。' +
+      '只替换确未发送的旧稿。独立新稿冻结后用 h.beginSeparate(标签,新报告编号) 核原请求、前段和末条，首次明确许可后才按原入口交付。';
     async function writing() {
       const view = await get('feedback',{writing_inputs:true});
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
       return {view,summary:{...feedbackView(view,'draft'),
-        ...(view.readback_required ? {next:'既有回执未核实。此处只核资料。保留在途尝试和未派发稿，禁止启动新派发。'} : {}),
+        ...(view.separate_report ? {next:separateInstructions} :
+          view.readback_required ? {next:'既有回执未核实。此处只核资料。保留在途尝试和未派发稿，禁止启动新派发。'} : {}),
         preview:{required:['purpose','complete','reason','assessed_at','obligation_ids'],
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
@@ -2478,7 +2542,7 @@
     }
     return {
       open, get, put, fields, guide, spec, sheet, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, selection, copy,
-      offers, sale, checks, notices, receiver, cursor, attempt, readback, sample, measured, assess, writing, preview,
+      offers, sale, checks, notices, receiver, cursor, beginSeparate, attempt, readback, sample, measured, assess, writing, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish

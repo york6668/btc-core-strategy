@@ -2661,20 +2661,171 @@ def _risk_window_changed(document, at):
             != trading_report.expired_risks(document, at))
 
 
-def _check_inflight_editions(db, destination, report):
-    # Once either external request has been dispatched their display order is
-    # outside the writer transaction. Different full editions can undo one
-    # another even if their authors changed disjoint items of the same base.
-    for other in _records(db, destination):
-        if (other.get('status') not in {'SENDING', 'UNKNOWN'} or 'document' not in other
-                or other['report_id'] == report['report_id']):
-            continue
-        if report['document'] != other['document'] or report['decisions'] != other['decisions']:
-            raise Conflict('resolve the outstanding display before sending a different report edition: '
-                           + other['report_id'])
+def _visible_prefix(db, destination, status, at):
+    """The request's position can be known while its display remains unconfirmed."""
+    if (status.get('dispatch_blocked') or status.get('first_report_due')
+            or len(status['reconcile']) != 1 or not status.get('last_delivered')):
+        return
+    old, = status['reconcile']
+    sent = old.get('attempt') or {}
+    request = sent.get('request') or {}
+    partial = old.get('partial_readback') or {}
+    reply = partial.get('assistant') or {}
+    seen = old.get('unconfirmed') or {}
+    transport = old.get('transport') or {}
+    last = status['last_delivered']
+    if (old.get('status') != 'UNKNOWN' or not request or not reply or old.get('superseded_by')
+            or old['destination'] != destination or _receiver(old) != status['receiver']
+            or old.get('attempt_count') != 1 or old.get('support')
+            or old['document']['purpose'] not in ('UPDATE', 'DAILY') or old['document'].get('limited')
+            or sent['attempt_id'] != 'sha256:' + identity(old['report_id'], old['attempt_count'])
+            or transport.get('status') != 'ACCEPTED' or _acknowledge(old, transport) != 'SENDING'
+            or request['schema'] != 'BTC_SENT_REQUEST_V1' or seen.get('schema') != 'BTC_UNCONFIRMED_READBACK_V1'
+            or millis(request['request_started_at']) < millis(sent['started_at'])
+            or request['attempt_id'] != sent['attempt_id'] or request['destination'] != status['receiver']
+            or request['anchor_ref'] != sent['anchor_ref'] or request['request_ref'] == sent['anchor_ref']
+            or request['request_ref'] not in request['record_refs']
+            or seen.get('attempt_id') != sent['attempt_id'] or seen.get('record_refs') != partial['record_refs']
+            or seen.get('checked_at') != partial['checked_at'] or millis(partial['checked_at']) > millis(at)
+            or partial['review']['unresolved_issues'] != [{'kind': 'INCOMPLETE_PREFIX', 'record_ref': reply['record_ref']}]
+            or db.metadata('trading.request.' + identity(_channel(status['receiver']), request['request_ref'])) != sent['attempt_id']
+            or (db.metadata(_route_key(destination)) or {}).get('pending')):
+        return
+    body = _body(db, old)
+    if (not _intact_edition(db, old) or _message_text(request['request_body']) != _message_text(_request_body(body))
+            or _confirmed_display(db, old, partial, body=body) != 'MISMATCH' or not _pending_prefix(body, partial)):
+        return
+    delivered = _by_id(db, last['report_id'], REPORT)['payload']
+    if (not _confirmed_edition(db, delivered, destination, at) or _receiver(delivered) != status['receiver']
+            or last['receipt_ref'] != delivered['receipt']['assistant']['record_ref']
+            or (db.metadata(_edition_key(destination)) or {}).get('report_id') != last['report_id']):
+        return
+    link = {'report_id': old['report_id'], 'attempt_id': sent['attempt_id'],
+            'request_ref': request['request_ref'], 'record_ref': reply['record_ref']}
+    if old['document']['base_report_id'] == last['report_id']:
+        if sent['anchor_ref'] != last['receipt_ref'] or millis(last['completed_at']) > millis(sent['started_at']):
+            return
+        head = reply['record_ref']
+    elif ((delivered['attempt'].get('following') or {}).get('original') == link
+          and delivered['attempt']['destination'] == status['receiver']):
+        head = last['receipt_ref']
+    else:
+        return
+    return old, link, head
 
 
-def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, spot_check=None):
+def _separate_change(db, item, old, last_id, at):
+    """Require an existing, different notice supported by a newer decision, not a new price or run id."""
+    change = item.get('change') or {}
+    ref = item.get('decision') or {}
+    if (item.get('status') != 'OPEN' or item.get('kind') != 'UPDATE'
+            or item.get('destination') != old['destination'] or not ref
+            or item['obligation_id'] in old['obligation_ids'] or item['report_id'] == old['report_id']
+            or item['obligation_id'] != _obligation_id(item) or change.get('base_report_id') != last_id
+            or change.get('impact') not in ('RISK', 'PLAN', 'VALUE') or not change.get('after')
+            or not millis(old['partial_readback']['checked_at']) < millis(item['created_at']) <= millis(at)
+            or item.get('due_at') and millis(item['due_at']) > millis(at)):
+        return False
+    before = next((v for v in old['decisions'] if v['kind'] == ref['kind'] and v['object_id'] == ref['object_id']), None)
+    if not before or before['version'] >= ref['version'] or change['after'] in _body(db, old):
+        return False
+    objects = Entities(db)
+    member = (trading_portfolio.bound(objects, ref) if ref['object_id'] == trading_portfolio.OBJECT_ID
+              else trading_decisions._bound_record(objects, ref))
+    market = member['payload'].get('market') or ref
+    prior = old['document']['public_market']
+    if (prior['object_id'] != market['object_id'] or prior['version'] >= market['version']
+            or not millis(old['partial_readback']['checked_at']) < member['known_ms'] <= millis(item['created_at'])):
+        return False
+    # A replacement of the very same watch condition must be for a new
+    # window. An elapsed clock alone never supplies a new notice.
+    path = change['path']
+    if any((_by_id(db, key, OBLIGATION)['payload'].get('change') or {}).get('path') == path
+           for key in old['obligation_ids']):
+        end = old['document']['valid_until'].get(path)
+        if change['impact'] == 'RISK' and (not end or millis(end) > member['known_ms']):
+            return False
+    return True
+
+
+def separate_report(db, destination, status, at):
+    """Describe a distinct obligation, never a retry or a grant to send."""
+    if not status.get('readback_required'):
+        return
+    try:
+        prior = _visible_prefix(db, destination, status, at)
+        if not prior:
+            return
+        old, original, head = prior
+        last = status['last_delivered']['report_id']
+        daily = status['daily_due'] and utc(old['attempt']['request']['request_started_at']).astimezone(DAY).date().isoformat() < status['day']
+        changes = [v['obligation_id'] for v in status['obligations'] if _separate_change(db, v, old, last, at)]
+        if daily or changes:
+            return {'original': original, 'anchor_ref': head, 'base_report_id': last,
+                    'daily': daily, 'changes': sorted(changes), 'ready_to_send': False}
+    except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+        return  # Ambiguous evidence never permits a second dispatch.
+
+
+def _check_inflight_editions(db, destination, report, *, run_ref, anchor_ref, order):
+    # An unlocated request can still arrive after a newer edition. A request
+    # with a verified position in this very chat is different: its display
+    # can be incomplete while a later, independent duty becomes due.
+    if not any(v.get('status') in {'SENDING', 'UNKNOWN'} and v.get('report_id') != report['report_id']
+               for v in _records(db, destination)):
+        if order is not None:
+            raise Conflict('the earlier display changed; review the latest receipt before sending')
+        return
+    now = stamp()
+    status = context(db, destination=destination, at=now)
+    candidate = separate_report(db, destination, status, now)
+    if not candidate or order is None:
+        raise Conflict('resolve the outstanding display before sending a different report edition')
+    _exact(order, 'original receiver checked_at completed_at display_hash', 'current native order')
+    old, = status['reconcile']
+    partial = old['partial_readback']
+    reply = partial['assistant']
+    if (order['original'] != candidate['original'] or order['receiver'] != status['receiver']
+            or order['display_hash'] != partial['review']['display_hash'] or order['completed_at'] != reply['completed_at']
+            or anchor_ref != candidate['anchor_ref']
+            or not millis(partial['checked_at']) < millis(report['created_at']) <= millis(order['checked_at']) <= millis(now)):
+        raise Conflict('verify the original bound request, exact reply and current native head after freezing')
+    doc = report['document']
+    current = doc['public_market']
+    previous = old['document']['public_market']
+    ids = set(report['obligation_ids'])
+    assessment = report.get('feedback_assessment') or {}
+    if (report['run_ref'] != run_ref or run_ref == old['run_ref'] or report['attempt_count'] or report.get('attempt')
+            or report.get('support') or doc.get('limited') or report['body_hash'] == old['body_hash']
+            or not _intact_edition(db, report) or doc['base_report_id'] != candidate['base_report_id']
+            or assessment.get('outcome') != 'REPORT_REQUIRED' or assessment.get('report_id') != report['report_id']
+            or assessment.get('purpose') != doc['purpose'] or sorted(assessment.get('decisions') or [], key=encode) != report['decisions']
+            or assessment.get('base_report_id') != doc['base_report_id'] or set(assessment.get('obligation_ids', [])) != ids
+            or not millis(partial['checked_at']) < millis(doc['assessed_at']) <= millis(report['created_at'])
+            or current['object_id'] != previous['object_id'] or current['version'] <= previous['version']
+            or ids.intersection(old['obligation_ids']) or (report.get('supersedes') or {}).get('report_id') == old['report_id']):
+        raise Conflict('reassess a new edition with its own market, decisions and obligations')
+    if doc['purpose'] == 'DAILY' and candidate['daily'] and report['complete']:
+        day = status['day']
+        if (not any(v['kind'] == 'DAILY' and v['subject'] == 'daily-feedback' and v['trigger_ref'] == day
+                    and v['obligation_id'] in ids and v['report_id'] == report['report_id'] for v in status['obligations'])
+                or any(utc(t).astimezone(DAY).date().isoformat() != day
+                       for t in (report['created_at'], doc['assessed_at']))):
+            raise Conflict('bind the new full edition to its own due calendar day')
+    elif doc['purpose'] == 'UPDATE' and ids.intersection(candidate['changes']):
+        # For an unsent draft with a repriced risk use the *new* bound
+        # excerpt. Original text is never a reason to repeat that update.
+        before, after = _body(db, old), _body(db, report)
+        if not any((excerpt := (report['decision_coverage'].get(v['obligation_id']) or {}).get('excerpt')
+                    or v['change']['after']) and excerpt in after and excerpt not in before
+                   for v in status['obligations'] if v['obligation_id'] in ids.intersection(candidate['changes'])):
+            raise Conflict('require a new, independently reviewed material decision in the actual display')
+    else:
+        raise Conflict('the new daily or independent material notice is not part of this report')
+    return {'original': candidate['original'], 'checked_at': order['checked_at']}
+
+
+def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, spot_check=None, order=None):
     row = _by_id(db, report_id, REPORT)
     value = row['payload']
     if _channel(value['destination']) != _channel(destination):
@@ -2690,7 +2841,7 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
     _check_report_base(db, destination, value['document']['base_report_id'])
     if _risk_window_changed(value['document'], None):
         raise Conflict('an earlier risk note reached its review boundary; recompose before sending')
-    _check_inflight_editions(db, destination, value)
+    following = _check_inflight_editions(db, destination, value, run_ref=run_ref, anchor_ref=anchor_ref, order=order)
     if value.get('support') and millis(value['support']['valid_until']) <= millis():
         raise Conflict('review the now-expired public report before sending')
     # The lead may carry the only full occurrence of an adopted change.
@@ -2725,6 +2876,8 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
     attempt_id = 'sha256:' + identity(report_id, number)
     attempt = {'attempt_id': attempt_id, 'destination': _receiver(value), 'anchor_ref': anchor_ref,
                'run_ref': run_ref, 'started_at': stamp()}
+    if following:
+        attempt['following'] = following
     if hedge_check:
         attempt['hedge_check'] = hedge_check
     if spot_check:
@@ -2862,11 +3015,22 @@ def _finalize_feedback(db, value, receipt):
     route = db.metadata(_route_key(destination))
     if (route and route.get('first_report_due') and value['complete'] and _receiver(value) == route['receiver']):
         db.metadata(_route_key(destination), {**route, 'first_report_due': False}, write=True)
-    previous = db.metadata(_last_key(destination))
-    if _later_display(delivered, previous):
-        db.metadata(_last_key(destination), delivered, write=True)
-    if 'document' in value and _later_display(delivered, db.metadata(_edition_key(destination))):
-        db.metadata(_edition_key(destination), delivered, write=True)
+    # Completing the older display can change its native timestamp. A
+    # subsequent verified answer still follows it in the original chat.
+    for key in (_last_key(destination), _edition_key(destination)):
+        if key == _edition_key(destination) and 'document' not in value:
+            continue
+        previous = db.metadata(key)
+        original = (value['attempt'].get('following') or {}).get('original') or {}
+        follows_previous = bool(previous and original.get('report_id') == previous['report_id'])
+        if not follows_previous and not _later_display(delivered, previous):
+            continue
+        if previous and value.get('partial_readback') and not previous.get('archived_confirmation'):
+            later = _by_id(db, previous['report_id'], REPORT)['payload']
+            preceding = ((later.get('attempt') or {}).get('following') or {}).get('original') or {}
+            if preceding.get('report_id') == report_id and preceding.get('attempt_id') == receipt['attempt_id']:
+                continue
+        db.metadata(key, delivered, write=True)
     day = utc(assistant['completed_at']).astimezone(DAY).date().isoformat()
     daily_key = _day_key(destination, day)
     credited = db.metadata(daily_key)

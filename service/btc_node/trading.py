@@ -3451,6 +3451,8 @@ def feedback(db, run, release, action, params):
             status = delivery.context(db, destination=target, at=run['known_at'])
             edition.update({k: status[k] for k in ('daily_due', 'obligations', 'due_obligation_ids', 'dispatch_blocked', 'readback_required')
                             if k in status})
+            if following := delivery.separate_report(db, target, status, run['known_at']):
+                edition['separate_report'] = following
             edition['pending_report_ids'] = [p['report_id'] for p in status['pending']]
             edition['reconcile_report_ids'] = [p['report_id'] for p in status['reconcile']]
             portfolio = trading_portfolio.current(db)
@@ -4731,6 +4733,10 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
             constraints = delivery.dispatch_constraints(db, target, at=run['known_at'])
             if 'dispatch_blocked' in constraints:
                 result['dispatch_blocked'] = constraints['dispatch_blocked']
+            elif constraints.get('readback_required') and comparison_ready and not correction:
+                status = delivery.context(db, destination=target, at=run['known_at'])
+                if following := delivery.separate_report(db, target, status, run['known_at']):
+                    constraints['separate_report'] = following
     if unchanged_spot_risk is not None:
         result['unchanged_spot_risk'] = unchanged_spot_risk
     if correction:

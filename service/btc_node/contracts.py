@@ -574,7 +574,7 @@ TRADING_FIELDS = {
     'receiver': ({'report_id': TEXT, 'attempt_id': TEXT, 'expected_destination': OBJECT,
                   'proof': OBJECT, 'creation_marker': TEXT},
                  ['report_id', 'attempt_id', 'expected_destination']),
-    'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT},
+    'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT, 'order': OBJECT},
                        ['report_id', 'anchor_ref', 'expected_destination']),
     'record_delivery': ({'report_id': TEXT, 'action': TEXT, 'receipt': {**OBJECT, 'description':
                          'ACKNOWLEDGE requires schema=BTC_TRANSPORT_RECEIPT_V1, attempt_id, recorded_at, status, '
