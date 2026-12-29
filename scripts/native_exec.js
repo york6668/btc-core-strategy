@@ -642,7 +642,7 @@
       }
       if (payload.choice && payload.decisions)
         return {...common, ...pick(payload,['allocation_method','market','decisions','choice','unavailable_members']),
-          spot:pick(payload.spot_discipline || {},['decision','reason','reductions','unresolved_assets'])};
+          spot:pick(payload.spot_discipline || {},['decision','reason','reductions','sale_terms','unresolved_assets'])};
       if (payload.result && payload.subject) {
         const unit = payload.result.unit_assessment;
         return {...common,...pick(payload,['subject','allocation_method','market']),
@@ -672,7 +672,7 @@
           // The service has withdrawn stale terms and unreviewable prices.
           // Read the surviving operating case and bounds before affirming it.
           return {...binding,valuation_review:w.valuation_review,valuation_facts:w.valuation_facts,
-            live_books:w.live_books,regular_closes:w.regular_closes,driver_requests:view.driver_requests,
+            live_books:w.live_books,regular_closes:w.regular_closes,spot_pairs:view.bstocks?.spot_pairs,driver_requests:view.driver_requests,
             required_even_if_reviewed:Object.keys(view.driver_requests || {}).map(k=>'valuations.'+k+'.value_drivers'),
             review:pick(review,pricing),
             valuations:previous.valuations,scenario_sources:previous.scenario_sources,cross_market:previous.cross_market,
@@ -725,10 +725,11 @@
           .map(([k,v]) => [k,omit(v,['thesis_refs'])]))};
       if (part === 'scenarios') return {...binding,market:w.market,cycle_evidence:w.cycle_evidence,
         market_inputs:Object.fromEntries(Object.entries(w.market_inputs || {}).filter(([k]) => !k.startsWith('valuation/')))};
-      if (part === 'funds') return {...binding,planning_funds:funds,prior_topup:w.prior_topup};
+      const funding_rule = funds.pool && '可调配 USDC 与 USDT 按 1:1 合计，同一日期预留只扣一次。原币另核结算和费用。';
+      if (part === 'funds') return {...binding,funding_rule,planning_funds:funds,prior_topup:w.prior_topup};
       if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
         market_keys:w.market_keys,cycle_evidence:w.cycle_evidence,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
-        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','assessment_scope','holdings']),
+        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity','holdings']),
         protection_due:view.protection_due};
       if (part !== 'main') throw Error('personal parts: main, positions, funds, prices, scenarios');
       const inputs = Object.entries(w.market_inputs || {});
@@ -737,7 +738,7 @@
         'local_check','orders_through','pending_short','btc_exposure']),
         readonly_api:refresh.readonly_api && pick(refresh.readonly_api,['symbol','completed_at','last_positions_at',
           'commission_quote','positions','open','conditional','execution_check'])};
-      return {review_scope:reviewScope(view),...pick(w,['displayed_topup','product_evidence']),...common,
+      return {review_scope:reviewScope(view),funding_rule,...pick(w,['displayed_topup','product_evidence']),...common,
         policy_status:view.policy_status,cycle_evidence:w.cycle_evidence,
         ...pick(w,['market','market_valid_until','market_keys','previous_available','evidence','expected_version','members','policies','review',
                    'spot_comparisons','equity_references','scenario_review','previous_choice','cloud_reviews']),
@@ -755,7 +756,7 @@
         prior_topup:omit(w.prior_topup || {},['groups','cash']),
         hedge:{...omit(hedge,['account','market']),account:hedge.account && {
           ...omit(hedge.account,['futures_refresh','native_spot','assets']),futures_refresh:current}},
-        spot:pick(spot,['basis','assets','native_spot','assessment_scope']),parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
+        spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity']),sections:view.sections,parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
     }
     function closed(view, periods) {
       // Unscheduled comparisons end at an already closed interval. Never
@@ -838,10 +839,23 @@
             || ('levels' in q && (q.currency || !Number.isInteger(q.levels) || q.levels<1 || q.levels>5000))) ||
           new Set(requests.map(q=>q.symbol)).size !== requests.length)
         throw Error('select distinct public symbols with optional USD or spot depth');
-      const labels = requests.map(q=>label+'-'+q.symbol.replace(/[.:-]/g,ch=>'_'+ch.charCodeAt(0)+'_'));
-      if (labels.some(key=>key.length>64)) throw Error('use a shorter public quote label');
       const {observations, view:before} = await observe(windows);
       if (!Array.isArray(before.work.live_books)) throw Error('use public offers only before the market freeze');
+      // Resolve only the exact public listing in this read. A token and
+      // its underlying equity must never share a quote.
+      const pairs = before.bstocks?.spot_pairs || {};
+      requests = requests.map(q=>{
+        if (!Object.hasOwn(pairs,q.symbol)) return q;
+        if (q.currency || !before.bstocks.currency ||
+            pairs[q.symbol] !== q.symbol + before.bstocks.currency ||
+            !/^[A-Z0-9]{3,32}$/.test(pairs[q.symbol]))
+          throw error('NOT_SUBMITTED','book_quote','核实股票代币交易对与原股代码，各自单独取价。');
+        return {...q,symbol:pairs[q.symbol]};
+      });
+      if (new Set(requests.map(q=>q.symbol)).size !== requests.length)
+        throw error('NOT_SUBMITTED','book_quote','同一交易对只取一次。');
+      const labels = requests.map(q=>label+'-'+q.symbol.replace(/[.:-]/g,ch=>'_'+ch.charCodeAt(0)+'_'));
+      if (labels.some(key=>key.length>64)) throw Error('use a shorter public quote label');
       const matched = (view,q) => view.work.live_books?.find(b=>b.symbol===q.symbol &&
         b.currency===q.currency && (b.levels??20)===(q.levels??20) && Date.parse(b.valid_until)>Date.now());
       const gaps = {};
@@ -1039,9 +1053,34 @@
       }
       return put('hedge_advice',label,d);
     }
+    async function sale(label,key,request) {
+      const {asset,quantity,currency,levels} = request || {};
+      if (!key || !/^[A-Z0-9]{1,28}$/.test(asset || '') || !['USDT','USDC'].includes(currency) ||
+          !['string','number'].includes(typeof quantity) || !(Number(quantity) > 0) || !Number.isFinite(+quantity) ||
+          Object.keys(request).some(k=>!['asset','quantity','currency','levels'].includes(k)) ||
+          (levels !== undefined && (!Number.isInteger(levels) || levels<1 || levels>5000)))
+        throw Error('use the personal work key, one asset, its positive quantity, currency and optional levels');
+      const {work:w} = await get('personal',{view:'work',key});
+      const capacity = w.spot.sale_capacity?.[asset];
+      if (!capacity || capacity.gaps.length || !Object.hasOwn(capacity.fees,currency) ||
+          Number(quantity) > Number(capacity.free))
+        throw error('NOT_SUBMITTED','book_quote','先核同一持仓的现货可用量、挂单和同交易对卖出费。');
+      const quote = await put('book_quote',label,{symbol:asset+currency,sell:true,
+        ...(levels === undefined ? {} : {levels})});
+      return get('personal',{spot_sale:{asset,quantity,currency,book:quote.source}});
+    }
+
     async function portfolio(label,key,body) {
       if (!key || !Array.isArray(body?.decisions))
         throw Error('supply p.changes.key and the decisions array');
+      const phrasing = new Map();
+      for (const name of ['conclusion','reason','alternative','opportunity_cost','risk','switch_when']) {
+        const value = name === 'conclusion' ? body.conclusion : body.choice?.[name];
+        if (typeof value !== 'string' || !value.trim()) continue;
+        if (phrasing.has(value.trim())) throw error('NOT_SUBMITTED','portfolio_decision',
+          phrasing.get(value.trim())+' 与 '+name+' 重复。首选动作、依据、备选、代价、风险和改判条件要各自说清。');
+        phrasing.set(value.trim(), name);
+      }
       const {reuse:confirmed=[]} = body;
       if (!Array.isArray(confirmed))
         throw Error('h.portfolio takes reuse as a list of confirmed subjects. Omit it when assessing every member');
@@ -1093,6 +1132,18 @@
             throw error('NOT_SUBMITTED','portfolio_decision',
               'by_account_mark 只支持单一持仓。核现值、两档情景、代价和限制，有 index_proxy 时须明示同一标的。' +
               '确认缺少可成交价不改持有时明选 basis=ACCOUNT_MARK，否则重新比较并说明待核影响。');
+        }
+        if (issue.decision === 'REDUCE') {
+          for (const asset of issue.assets) {
+            const sale = spot.cases?.[asset];
+            const capacity = w.spot.sale_capacity?.[asset];
+            if (!capacity || capacity.gaps.length || !sale?.book?.digest || sale.source !== issue.source ||
+                !Object.hasOwn(capacity.fees,sale.currency) || !sale.minimum_net ||
+                ('quote' in sale && sale.quote !== value))
+              throw error('NOT_SUBMITTED','portfolio_decision',
+                '先核 work.spot.sale_capacity 与 personal.spot_sale。逐项交同一估值、币种、买盘凭据与扣费后最低回款。');
+            sale.quote = value;
+          }
         }
         issue.quote = value;
       }
@@ -1307,7 +1358,7 @@
     }
     return {
       open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, pricing, copy,
-      offers, checks, attempt, sample, measured, assess, preview,
+      offers, sale, checks, attempt, sample, measured, assess, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish

@@ -96,6 +96,8 @@ findings.risks 说明可观察的失效条件及后果，必须给出。仅在�
 
 先独立判定持有状态。风险已解除、恶化或无法确立时，重定估计或说明缺口，移除原风险情景及其区间。不能为沿用数字改变判断。逐项回看 review.holding_risk_values_to_assess。沿原估值、原经济观察与最强反证，判断风险已获补偿、仍在持续，还是已经损害持有依据。若仍为 OPEN_RISK，按同一产品、币种和检查点，估算风险持续时的单位价值，在 holding_estimate 给 risk_value 和 risk_basis。只有可信区间时给 ranges.risk_value 和 risk_basis。先核新增证据与原假设，不用压力值、插值或保本价代替估值。缺证据时保留缺口，在估值依据或沿用理由中交代影响结论的缺项和下一项可核事实。没有实质变化可复用原判断，不重复发布。
 
+`h.offers` 只按当次公开 `bstocks.spot_pairs` 解析已登记的代币代码。原股单独指定 USD。同一交易对只选一次。`trading.book_quote` 直接调用时须写完整交易对。
+
 先核 `work.valuation_review`、`review.replace_inputs` 和 `work.live_books`。REBUILD 时只用 `work.valuation_facts` 回原件核实，逐项重作全部判断。REVIEW 也只对 reviewable 的项目提交 `reviewed`。该字段只收本产品的复核理由字符串。对 driver_requests 中的每项，在同一估值对象另交本期 `value_drivers`，其余改动也按字段交。失效字段退出本轮估值，仍适用的持有依据可经逐项复核使用。QUOTE_REQUIRED 或价格依据缺失时重判该产品的 reference、basis、assessment、price_implication。独立市场冻结前按需调用 `const {books,gaps,view,observations}=await h.offers(标签,品种数组,窗口数组)`。窗口参数可省略，使用 h.observe 相同的闭合条件。按指定顺序取窗口后再核报价，最后以同次 `h.concise(view,'base')` 一次核基金、挂牌报价、底层股、原件目录及公开底稿。美股项为 `{symbol,currency:'USD'}`，现货项为 `{symbol,levels:20}`。按品种、币种和深度复用同轮有效公开盘口，按 symbol 读 quote、source、observed_at、received_at 和 valid_until。币对只展示首档与可见档数，美股附常规交易时间。gaps 只代表受影响品种缺证，未知状态先核原调用。后续用最新 view 的 changes.key。深度、费用和成交判断需要原件时用 `h.get('source',{digests:[source.digest]})` 取原件。核品种、币种、时点和实际深度。同一采集不重复请求。保护和委托执行报价须等市场冻结后另取。经营原件退出时重判 holding_case、依赖该项的情景、区间和定价。未获新原件则明确 UNESTABLISHED 及 holding_value_gap。期限已到的经营假设重估或说明实际缺口。不得只延展旧日期。
 
 原行情和宏观观察无法建立价格比较时，先查发行方、指数方或原始网络资料。确实仍缺直接对照，给 reference:null，用 basis 和 evidence 保存已查来源及估值限制，由组合给出当前资金安排。单项直接用产品代码；沿用原名或合并研究时用 assets 指明覆盖的产品。有依据时附 value_zone 和 condition_ids。组合选择覆盖本组全部成分的 valuation/<名称>。
@@ -196,7 +198,11 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 
 美股收盘按[有效决定](effective-decisions.md)核两次日线与当期账户。若有 confirmed_source，一并核本轮 source、原取证时间和有效期。复权数据只用到 periods_through。缺少交叉确认时不沿用旧价。
 
-月度三组按原配比评估。另用 trading.portfolio_decision 顶层 `spot_discipline={reason,assessments:{名称:{assets,decision,…}}}` 评估存量。用对象按名称索引，assets 数组确定实际范围。每项给 decision，取 HOLD、REDUCE、UNRESOLVED 之一。服务从逐项动作汇总，勿交 spot_discipline.decision。减持给 reductions、cases。按 work.spot.assessment_scope.required 全覆盖一次，by_valuation 给每项有价格依据的实际持仓。对无公开参考价或 work.regular_closes 已证实收盘的品种，不用收盘价替代盘口。按 by_account_mark[source][asset] 单项核数量、账户标价、两项情景变化和原 holding_case。有 index_proxy 时按原值明填，写明只共用同指数变动率，另核跟踪差异。账户标价只用于比较现有敞口，两项变化未扣处置成本。若即使缺少可成交价也能判断维持，单项写 basis=ACCOUNT_MARK、decision=HOLD 和对应 source，h.portfolio 绑定该轮原 assessment。交代费用、放弃的收益、不确定性是否影响取舍及改判条件。边界可能反转就待核。不能用它支持增减仓或代替成交价。无估值的 observed_size 仅在独立判定因金额微小维持时可选 basis=OBSERVED_SIZE，省略 source、quote，仍写判断、反证、备选、代价、限制和改判条件。其他缺口只让相应资产未决。逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持给 reductions（原币数量）及 cases[asset]={source,quote,tradeoff}，核对减持前后数量与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
+月度三组按原配比评估。另用 trading.portfolio_decision 顶层 `spot_discipline={reason,assessments:{名称:{assets,decision,…}}}` 评估存量。用对象按名称索引，assets 数组确定实际范围。每项给 decision，取 HOLD、REDUCE、UNRESOLVED 之一。服务从逐项动作汇总，勿交 spot_discipline.decision。减持给 reductions、cases。按 work.spot.assessment_scope.required 全覆盖一次，by_valuation 给每项有价格依据的实际持仓。对无公开参考价或 work.regular_closes 已证实收盘的品种，不用收盘价替代盘口。按 by_account_mark[source][asset] 单项核数量、账户标价、两项情景变化和原 holding_case。有 index_proxy 时按原值明填，写明只共用同指数变动率，另核跟踪差异。账户标价只用于比较现有敞口，两项变化未扣处置成本。若即使缺少可成交价也能判断维持，单项写 basis=ACCOUNT_MARK、decision=HOLD 和对应 source，h.portfolio 绑定该轮原 assessment。交代费用、放弃的收益、不确定性是否影响取舍及改判条件。边界可能反转就待核。不能用它支持增减仓或代替成交价。无估值的 observed_size 仅在独立判定因金额微小维持时可选 basis=OBSERVED_SIZE，省略 source、quote，仍写判断、反证、备选、代价、限制和改判条件。其他缺口只让相应资产未决。逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持逐项算清可卖量、风险减少、回款用途与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
+
+对现货减持，按 `work.spot.sale_capacity[asset]` 核直接可用量、已挂委托、未结变动与卖出费。仅在 gaps 为空时，按 `fees` 的实际计价币用 `await h.sale(标签,当前个人key,{asset,quantity,currency,levels?})`。它取当前品种的 `book_quote {symbol,sell:true}`，用原 source 作为 book 读 `personal {spot_sale:{asset,quantity,currency,book}}`，返回多档买盘、限价、滑价、手续费、预计净额 net、按限价全量成交的净额 net_at_limit 和截止时间。没有提交委托。上轮已核有现货可用量且本轮有独立估值的交易对，可随原主账户费率请求核费，不扩展委托历史。当前可卖量仍须本次重新核实。
+
+决定减持时给 `reductions[asset]` 原币数量和 `cases[asset]={source,quote,tradeoff,currency,book,minimum_net}`。source 和 quote 对应同一项持仓估值，h.portfolio 可按 source 绑定原句。book 是已比价的同一引用，minimum_net 是全量扣费后可接受的最低回款，须大于零且不超过 net_at_limit。换盘口后按新价重算，按最新个人键提交。实际资产在理财、抵押、其他账户或需先赎回时，须核到实际可用余额再给正式数量。若限制影响取舍，保留对应资产待核及改判条件。
 
 公开市场冻结后，在采纳组合前核对 `trading.feedback {}` 中的 `spot_display_review`。这里仅列原报告和实收未逐字呈现的逐项说明名称。按本轮证据独立裁决。存量 reason 说整体取舍，单项动作、限制及改判条件由对应 report_impact 完整说明，避免把同一个判断用近似句写两遍。重评这些项时核对新原句、原方向、费用、单位和适用条件。文字修正不改变投资判断，不省略尚未解决的限制。
 
@@ -281,6 +287,8 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 核对 CONFIRM 返回的 hedge_readback 和对冲作者读取的 review.hedge_readback。若核收后已越界、过期或无法核价，结语保留已核仓位及时间，说明原测算的限制，不能继续引用原方向和金额作为当前建议。原任务按最新有效证据优先重评，已过期或需更新独立市场时由下一自然轮接续。动作不变也要核实关键理由。行情变化和取价失败均不改变送达事实，不因此重发。
 
 ## 组合采用
+
+conclusion 写唯一首选和动作，choice.reason 写使它胜过备选的事实。其余字段分别给可行替代、代价、风险和改判条件。可调配 USDC 与 USDT 按 1:1 合并，同日预算只预留一次。单币余额只用于判断结算与费用。
 
 使用 h.portfolio 时，decisions 为新判断数组，全部重判省略 reuse。有明确沿用时，给 reuse 本轮经复核的 subject 数组，适配器按原版本组成映射。底层一次提交 `trading.portfolio_decision {expected_version,market,conclusion,choice,spot_discipline,primary,alternatives,interactions,compensation,decisions,reuse,member_reviews}`。版本取 personal.portfolio.version，初次为 0。choice 必填 reason、alternative、opportunity_cost、risk、response_needed、switch_when。response_needed 对本人组合是否需要风险应对独立给 true、false 或 null，影响、理由和应对手段的实际限制写在 risk。不要在 risk 重复程序生成的是、否或待核首句。每个新增成员给 subject、expected_version、policy_basis、market_refs、result、evidence；市场引用选实际依赖的冻结字段，result 提供 risk、opportunity_cost、valid_until 与可观察的 conditions。TOPUP 每项个人条件给 {id,review_at,observation_end,close_at,criterion,review_of,market_condition?}，review_of 指向本组采用的估值。interactions 中用 {subject,depends_on,reason} 将独立现货机会连到确实影响其取舍的月度组。depends_on 是一个月度组标识，多组逐项列。组合只提交月度组与独立现货机会。compensation 对每项独立现货机会给 {primary,alternatives}，说明追加与等待的组合影响。替代路径顺序与冻结市场一致。保留现金和共同风险各计一次。
 

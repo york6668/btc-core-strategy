@@ -113,8 +113,40 @@ def frozen_btc_mark(market, digest):
                 'source': 'binance_spot_1h', 'market_digest': digest}
 
 
-def spot_fees_refresh(web, policies, products, at, *, conversion_pair=None):
-    """Only refresh the dated spot pairs used for active original-weight recovery comparisons."""
+def sale_fee_pairs(previous, market, products, at):
+    """A past confirmed wallet can select a fee query. It cannot establish current availability."""
+    from .binance_prices import SPOT
+    payload = (previous or {}).get('payload', {})
+    spot = (payload.get('scopes') or {}).get('main_spot') or {}
+    opened = payload.get('account_window_start')
+    if (not previous or not previous.get('active') or payload.get('position_owner') != 'MAIN'
+            or (previous.get('valid_until') and millis(previous['valid_until']) <= millis(at))
+            or not opened or not spot.get('as_of') or not spot.get('receipt_digest')
+            or spot.get('tool') != 'BINANCE_API_READONLY' or spot.get('status') != 'CURRENT'
+            or spot.get('arguments') != {'scope': 'spot.account'}
+            or not millis(opened) <= millis(spot['as_of']) <= previous['known_ms'] <= millis(at)):
+        return set()
+    valued = {asset for row in market['payload']['result']['valuations'].values()
+              if row.get('reference') and row.get('assessment') for asset in row.get('assets', ())}
+    result = set()
+    for asset in valued:
+        if products.get(asset) != 'SPOT' or asset in STABLECOINS or asset in (spot.get('wallet_gaps') or {}):
+            continue
+        balance = (spot.get('view') or {}).get('balances', {}).get(asset) or {}
+        verified = (spot.get('verified_wallets') or {}).get(asset) or {}
+        wallet = verified.get('wallets', {}).get('现货账户', {})
+        mark = (payload.get('valuation_marks') or {}).get(asset) or {}
+        unit = mark.get('currency')
+        if (unit in STABLECOINS and mark.get('source') == SPOT + 'ticker/bookTicker?symbol=' + asset + unit
+                and mark.get('received_at') and millis(opened) <= millis(mark['received_at']) <= previous['known_ms']
+                and balance.get('free') is not None and wallet.get('available') is not None
+                and Decimal(balance['free']) == Decimal(wallet['available']) > 0):
+            result.add((asset, unit))
+    return result
+
+
+def spot_fees_refresh(web, policies, products, at, *, conversion_pair=None, sales=()):
+    """Fee queries only. Never extend the scope of order or trade history from a holding."""
     fees = web.get('spot_fees', {})
     pairs = set()
     for policy in policies.values():
@@ -129,7 +161,9 @@ def spot_fees_refresh(web, policies, products, at, *, conversion_pair=None):
                     pairs.add((asset, unit))
     if conversion_pair:
         pairs.add(conversion_pair)
-    missing = [f'{asset}_{unit}' for asset, unit in sorted(pairs, key=lambda p: (p != conversion_pair, p))
+    core = pairs.copy()
+    pairs.update(sales)
+    missing = [f'{asset}_{unit}' for asset, unit in sorted(pairs, key=lambda p: (p != conversion_pair, p not in core, p))
                if not binance_ledger.current_spot_fee(fees.get(asset + unit), at)]
     uncertain = [f'{asset}_{unit}' for asset, unit in sorted(pairs)
                  if binance_ledger.current_spot_fee(fees.get(asset + unit), at)

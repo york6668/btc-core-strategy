@@ -636,4 +636,5 @@ def dispatch_check(record):
     except binance_prices.ERRORS as error:
         raise Conflict('no current dispatch book; reassess conditionally with quote_gap before sending') from error
     return {**check_price(result, quote, stamp(), policy=record['payload']['policy']),
+            'dispatch_before_ms': min(millis(advice_deadline(result)), millis(quote['observed_at']) + 60_000),
             'receipt': receipt, 'decision': dec.binding(record)}

@@ -494,7 +494,7 @@ def _spot_shown(report, record):
     spot = record['payload'].get('spot_discipline') or {}
     return (dec.binding(record) in report.get('decisions', ()) and bool(spot.get('assessments'))
             and 'allocation.spot' not in (doc.get('pending_review') or {}) and terms.get('kind') == 'SPOT'
-            and all(terms.get(k) == spot.get(k) for k in ('decision', 'assessments', 'reductions', 'unresolved_assets'))
+            and all(terms.get(k) == spot.get(k) for k in ('decision', 'assessments', 'reductions', 'unresolved_assets', 'sale_terms'))
             and delivery.allocation_shown(report, 'spot'))
 
 

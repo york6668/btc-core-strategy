@@ -18,9 +18,41 @@ def current(database):
 def effective(record, at):
     # Retain the version and outstanding cash obligations for reconciliation.
     # Reassess before using a previous holding comparison in a new decision.
+    spot = (record or {}).get('payload', {}).get('spot_discipline') or {}
+    if spot.get('decision') == 'REDUCE':
+        sales = spot.get('effects') or {}
+        if (not spot.get('reductions') or sales.keys() != spot['reductions'].keys() or not record.get('valid_until')
+                or sales.keys() != (spot.get('sale_terms') or {}).keys()
+                or any(not eff.get('sale', {}).get('minimum_net') for eff in sales.values())):
+            return False
     return bool(record and record.get('active')
                 and record['payload'].get('allocation_method') == decisions.ALLOCATION_METHOD
                 and (not record.get('valid_until') or millis(at) < millis(record['valid_until'])))
+
+
+def sale_current(db, record, run):
+    """A superseding execution book or a different account invalidates an unexecuted sale."""
+    from . import trading
+    spot = record['payload'].get('spot_discipline') or {}
+    if spot.get('decision') != 'REDUCE':
+        return True
+    if record.get('source_ref') != run['ref'] or not effective(record, run['known_at']):
+        return False
+    frozen = trading.material(db, run)
+    if (frozen.get('market_binding') != record['payload']['market']
+            or not frozen.get('account_snapshot') or spot.get('snapshot') != frozen['account_snapshot']):
+        return False
+    for asset, effect in spot['effects'].items():
+        sale = effect['sale']
+        key = 'execution/spot/' + asset + sale['currency']
+        if frozen.get('latest_books', {}).get(key) != sale['book']:
+            return False
+        meta = db.metadata('trading.public.' + sale['book']['digest']) or {}
+        if (meta.get('execution_basis') != {'market': frozen['market_binding'], 'run': run['ref']}
+                or not meta.get('valid_until') or millis(meta['valid_until']) <= max(millis(), millis(run['known_at']))
+                or not db.blobs.path(sale['book']['digest']).is_file()):
+            return False
+    return True
 
 
 def spot_expiry(record, market_end):
@@ -218,6 +250,78 @@ def _holding_mark(view, value, required, at):
     return marks
 
 
+def sale_capacity(view, account, funds, at):
+    """A sale is limited by the verified spot wallet, not by the size of the exposure."""
+    from .binance_ledger import current_spot_fee, received_fee_known
+    start = account.get('account_window_start')
+    spot = (account.get('scopes') or {}).get('main_spot') or {}
+    opening = (funds.get('spot_settlement') or {}).get('open') or {}
+    balances = (spot.get('view') or {}).get('balances') or {}
+    orders = opening.get('rows')
+    cutoff = millis(at)
+
+    def current(value):
+        return bool(value and start and millis(start) <= millis(value) <= cutoff)
+
+    verified = (spot.get('tool') == 'BINANCE_API_READONLY' and spot.get('status') == 'CURRENT'
+                and spot.get('arguments') == {'scope': 'spot.account'} and spot.get('receipt_digest')
+                and current(spot.get('requested_at')) and current(spot.get('as_of'))
+                and millis(spot['requested_at']) <= millis(spot['as_of']))
+    result = {}
+    for asset, holding in view.get('holdings', {}).items():
+        if asset in trading_accounts.STABLECOINS or not held_exposure(holding):
+            continue
+        row = (spot.get('verified_wallets') or {}).get(asset) or {}
+        wallets = row.get('wallets') or {}
+        wallet = wallets.get('现货账户') or {}
+        balance = balances.get(asset) or {}
+        item = result[asset] = {'wallets': sorted(wallets), 'gaps': [], 'fees': {}}
+        gaps = item['gaps']
+        if (not verified or not row or asset in (spot.get('wallet_gaps') or {})
+                or holding.get('quantity_basis') != 'VERIFIED_WALLETS' or holding.get('newer_component_change')
+                or not current(row.get('as_of')) or not current(holding.get('as_of'))
+                or not holding.get('quantity') or not row.get('quantity')
+                or Decimal(holding['quantity']) != Decimal(row['quantity'])):
+            gaps.append('VERIFY_WALLETS')
+        if not wallet and not balance:
+            gaps.append('NO_DIRECT_SPOT_BALANCE' if wallets and not gaps else 'VERIFY_SPOT_BALANCE')
+        elif (not current(wallet.get('as_of')) or wallet.get('available') is None
+                or not all(balance.get(k) is not None for k in ('quantity', 'free', 'locked'))
+                or not wallet.get('quantity')
+                or not Decimal(wallet['quantity']) == Decimal(balance['quantity']) ==
+                Decimal(balance['free']) + Decimal(balance['locked'])
+                or not 0 <= Decimal(balance['free']) == Decimal(wallet['available']) <= Decimal(wallet['quantity'])
+                or Decimal(wallet['quantity']) > Decimal(row.get('quantity') or 0)):
+            gaps.append('VERIFY_SPOT_BALANCE')
+        elif not gaps:
+            item.update(free=balance['free'], as_of=spot['as_of'], locked=balance['locked'])
+            if Decimal(item['free']) == 0:
+                gaps.append('NO_FREE_UNITS')
+        units = trading_accounts.STABLECOINS
+        symbols = {asset + unit for unit in units}
+        unsettled = (funds.get('spot_settlement') or {}).get('unresolved')
+        if (not isinstance(orders, dict) or opening.get('gap') or not current(opening.get('requested_at'))
+                or not current(opening.get('as_of')) or millis(opening['requested_at']) > millis(opening['as_of'])
+                or not isinstance(unsettled, dict)):
+            gaps.append('VERIFY_OPEN_ORDERS')
+        elif any(order.split('/', 1)[0] in symbols for order in unsettled):
+            gaps.append('CHECK_UNSETTLED_ORDER')
+        elif any(o.get('side') == 'SELL' and o.get('symbol') in symbols for o in orders.values()):
+            gaps.append('CHECK_EXISTING_SELL')
+        else:
+            item['orders_at'] = opening['as_of']
+            item['order_count'] = {unit: sum(o.get('symbol') == asset + unit for o in orders.values())
+                                   for unit in sorted(units)}
+        for unit in sorted(trading_accounts.STABLECOINS):
+            fee = funds.get('spot_fees', {}).get(asset + unit)
+            if (current_spot_fee(fee, at) and received_fee_known(fee) and fee.get('source') == 'MACOS_KEYCHAIN'
+                    and 0 <= Decimal(fee['taker_pct']) < 100):
+                item['fees'][unit] = {k: fee[k] for k in ('as_of', 'taker_pct', 'source')}
+        if not item['fees']:
+            gaps.append('VERIFY_SELL_FEE')
+    return result
+
+
 def holding_scope(view, selected, *, at):
     """The account determines coverage. A rounded web mark never removes an instrument."""
     holdings = view.get('holdings', {})
@@ -261,7 +365,7 @@ def holding_scope(view, selected, *, at):
     return result
 
 
-def holding_discipline(raw, view, selected, scope=None, *, at):
+def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None):
     if not isinstance(raw, dict) or 'decision' in raw:
         raise ValueError('supply spot_discipline.reason and assessments only for the action. '
                          'The service derives the joint decision from individual assessments')
@@ -373,10 +477,24 @@ def holding_discipline(raw, view, selected, scope=None, *, at):
         if (set(peer_assets).isdisjoint(valuation.get('assets', ())) or not valuation.get('reference') or
                 basis.get('quote') != valuation.get('assessment') or not state.get('observation')):
             raise Conflict('tie the reduction to the holding value and the actual shared risk of this asset')
+        choice = next(r for r in normalized.values() if asset in r['assets'])
+        if db is None or not run or run['known_at'] != at or basis.get('source') != choice.get('source'):
+            raise Conflict('use the same holding assessment and a verified sell comparison for this run')
+        from .trading_comparison import spot_sale
+        sale = spot_sale(db, run, view, asset=asset, quantity=quantity,
+                         currency=basis.get('currency'), book=basis.get('book'))
+        minimum = decisions._decimal(basis.get('minimum_net'), 'required proceeds after selling fees')
+        if not 0 < minimum <= Decimal(sale['net_at_limit']):
+            raise Conflict('the full quantity must meet the minimum proceeds even at the limit price after fees')
+        sale['minimum_net'] = decisions._amount_text(minimum)
         effect = decisions._text(basis.get('tradeoff'), 'risk relieved versus upside forfeited on the quantity reduced')
         result['effects'][asset] = {'before': holding['quantity'], 'after': decisions._amount_text(Decimal(holding['quantity']) - amount),
-                                    'source': basis['source'], 'quote': basis['quote'], 'tradeoff': effect}
+                                    'source': basis['source'], 'quote': basis['quote'], 'tradeoff': effect, 'sale': sale}
         result['reductions'][asset] = decisions._amount_text(amount)
+    if cuts:
+        result['sale_terms'] = {asset: {k: effect['sale'][k] for k in
+                                ('currency', 'limit_price', 'minimum_net', 'valid_until')}
+                                for asset, effect in result['effects'].items()}
     return result
 
 
@@ -429,7 +547,17 @@ def scenario_review(database, portfolio, market):
 def spot_action(discipline):
     action = discipline['decision']
     if action == 'REDUCE':
-        quantities = '、'.join(f'{qty} {asset}' for asset, qty in discipline['reductions'].items())
+        from .trading_report import _display_time
+        orders = []
+        for asset, qty in discipline['reductions'].items():
+            terms = discipline.get('sale_terms', {}).get(asset)
+            if not terms:
+                raise Conflict('reassess the reduction with current wallet, depth and fee evidence')
+            unit = terms['currency']
+            orders.append(f"{qty} {asset}，限价不低于 {terms['limit_price']} {unit}，"
+                          f"全量成交预计扣费后至少收回 {terms['minimum_net']} {unit}，"
+                          f"{_display_time(terms['valid_until'])} 前有效")
+        quantities = '。减持 '.join(orders)
         pending = discipline.get('unresolved_assets') or []
         return '已有现货减持 ' + quantities + '。' + (' ' + '、'.join(pending) + '的存量安排待核。' if pending else '')
     if action == 'HOLD':
@@ -647,8 +775,12 @@ def joint_choice(conclusion, arguments, records, assessed):
     if response is not None and type(response) is not bool:
         raise ValueError('assess the need for a portfolio risk response as true, false or null and explain it in risk')
     choice = {k: decisions._text(arguments.get(k), 'joint choice ' + k).strip() for k in CHOICE_FIELDS}
-    if len({conclusion.strip(), *choice.values()}) != len(choice) + 1:
-        raise ValueError('separate the preferred action, its reason, real comparator, cost, risk and reversal')
+    fields = {}
+    for name, value in {'conclusion': conclusion.strip(), **choice}.items():
+        if value in fields:
+            raise ValueError(f'{fields[value]} 与 {name} 重复。conclusion 写首选动作，reason 写改变取舍的依据，'
+                             'alternative 写真实备选，opportunity_cost 写放弃什么，risk 写风险，switch_when 写改判条件。')
+        fields[value] = name
     decisions.check_joint_reason(' '.join([conclusion, *choice.values()]), records)
     instructions = {}
     for subject, row in sorted(records.items()):
@@ -680,7 +812,7 @@ def joint_choice(conclusion, arguments, records, assessed):
         instructions[subject] = order
     return {'preferred': conclusion, **choice, 'response_needed': response, 'members': instructions,
             'spot': {k: v for k, v in assessed['spot_discipline'].items()
-                     if k in ('decision', 'reductions', 'unresolved_assets')}}
+                     if k in ('decision', 'reductions', 'unresolved_assets', 'sale_terms')}}
 
 
 def scenario_effects(plan):
@@ -751,7 +883,13 @@ def save(database, *, market, records, assessed, run, expected_version):
     until = min((mark[key]['valid_until'] for item in payload.get('spot_discipline', {}).get('assessments', {}).values()
                  for mark in item.get('account_mark', {}).values() for key in ('regular_close', 'proxy_close') if key in mark),
                 default=None, key=millis)
+    sales = [effect['sale'] for effect in payload.get('spot_discipline', {}).get('effects', {}).values()]
+    if sales:
+        until = min([sale['valid_until'] for sale in sales] + ([until] if until else []), key=millis)
+        if millis(until) <= millis():
+            raise Conflict('refresh the sale comparison before adoption')
     evidence = [{'type': 'BLOB', 'digest': market_ref['digest'], 'relation': 'FROZEN_MARKET_BASIS'}]
+    evidence += [{**sale['book'], 'relation': 'SPOT_SALE_DEPTH'} for sale in sales]
     evidence += [{'type': 'BLOB', 'digest': refs[subject]['digest'], 'relation': 'PORTFOLIO_DECISION'}
                  for subject in sorted(refs)]
     objects.put({

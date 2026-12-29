@@ -105,6 +105,103 @@ def spot_books(db, basis, at, evidence, assets, unit):
     return books, gaps
 
 
+def spot_sale(db, run, view, *, asset, quantity, currency, book):
+    """Compare immediate sale of verified free units against the bid side. No order is placed."""
+    from datetime import timedelta
+    from . import trading
+    from .codec import utc, stamp
+    capacity = view.get('sale_capacity', {}).get(asset)
+    amount = dec._decimal(quantity, 'quantity of the exact spot asset')
+    if (not capacity or capacity['gaps'] or currency not in capacity['fees']
+            or not 0 < amount <= Decimal(capacity['free'])):
+        raise Conflict('verify the direct free balance, open sells and same-pair selling fee in work.spot.sale_capacity')
+    snapshot = trading.material(db, run)
+    if (not snapshot.get('account_snapshot') or view.get('snapshot') != snapshot['account_snapshot']
+            or not snapshot.get('market_binding') or not book
+            or snapshot.get('latest_books', {}).get('execution/spot/' + asset + currency) != book):
+        raise Conflict('use the latest execution depth for this spot asset after binding the account')
+    basis = {'market': snapshot['market_binding'], 'run': run['ref']}
+    books, gaps = spot_books(db, basis, run['known_at'], [book], [asset], currency)
+    if asset in gaps or asset not in books or not books[asset].get('bids'):
+        raise Conflict('a reduction needs current same-instrument bids and trading rules')
+    observed = books[asset]
+    meta = db.metadata('trading.public.' + book['digest'])
+    fee = capacity['fees'][currency]
+    # The account fee day changes at 08:00 UTC. The frozen book and the
+    # available units must both still support the choice at first dispatch.
+    day = utc(fee['as_of']).replace(hour=8, minute=0, second=0, microsecond=0)
+    fee_end = day + timedelta(days=1) if utc(fee['as_of']) >= day else day
+    verified = [utc(capacity[k]) for k in ('as_of', 'orders_at')]
+    until = min(utc(meta['valid_until']), min(verified) + timedelta(minutes=15), fee_end)
+    if (not millis(max(verified)) <= observed['observed_ms'] <= millis(run['known_at'])
+            or max(millis(run['known_at']), millis()) >= millis(until)):
+        raise Conflict('verify the sell depth after the free units, within the same account and fee window')
+    return {'asset': asset, 'quantity': dec._amount_text(amount), 'currency': currency, 'book': book,
+            'observed_at': meta['observed_at'], 'valid_until': stamp(until),
+            'free': capacity['free'], 'free_at': capacity['as_of'], 'commission': fee,
+            'orders_at': capacity['orders_at'], 'open_count': capacity['order_count'][currency],
+            **sell_proceeds(observed, amount, fee, meta['direct_book_receipt'], asset + currency,
+                            capacity['order_count'][currency])}
+
+
+def sell_proceeds(observed, amount, fee, receipt, pair, open_count, *, limit=None):
+    from . import trading_entry as entry
+    if not observed.get('bids'):
+        raise Conflict('no bids to price the sale')
+    bids = [(Decimal(p), Decimal(q)) for p, q in observed['bids']]
+    if bids[-1][0] <= 0 or bids[0][0] >= Decimal(observed['asks'][0][0]):
+        raise Conflict('use a positive uncrossed bid and ask book')
+    fill = entry.quantity_fill(observed['filters'], bids, amount, sell=True)
+    if not fill['covered']:
+        raise Conflict(fill['gap'])
+    worst = Decimal(fill['worst_bid'])
+    expires = entry.verify_sale_prices(receipt, pair, observed['filters'], open_count,
+                                       worst if limit is None else limit, worst, bids[0][0])
+    gross = Decimal(fill['notional'])
+    floor = worst * amount
+    rate = Decimal(fee['taker_pct']) / 100
+    show = dec._amount_text
+    return {'best_bid': observed['bids'][0][0], 'limit_price': fill['worst_bid'],
+            'levels_used': fill['levels_used'], 'gross': show(gross), 'fee': show(gross * rate),
+            'slippage': show(bids[0][0] * amount - gross), 'net': show(gross * (1-rate)),
+            'net_at_limit': show(floor * (1-rate)),
+            **({'dispatch_before_ms': expires} if limit is not None else {})}
+
+
+def dispatch_sales(portfolio):
+    """Refresh the bid side at first dispatch. Never alter the adopted limit or amount."""
+    import json
+    from . import binance_prices, trading_entry as entry
+    spot = (portfolio or {}).get('payload', {}).get('spot_discipline') or {}
+    if spot.get('decision') != 'REDUCE':
+        return None
+    checked = {}
+    for asset, qty in spot['reductions'].items():
+        sale = spot['effects'][asset]['sale']
+        unit = sale['currency']
+        amount, limit = Decimal(qty), Decimal(sale['limit_price'])
+        try:
+            content, receipt = binance_prices.spot_book(asset + unit, sell=True)
+            live = entry.spot_depth(json.loads(content), receipt, asset, unit)
+            if millis(receipt['requested_at']) < millis(sale['observed_at']):
+                raise Conflict('the dispatch quote predates the adopted comparison')
+            estimate = sell_proceeds(live, amount, sale['commission'], receipt, asset + unit,
+                                     sale['open_count'], limit=limit)
+            valid = entry.quantity_fill(live['filters'], [(limit, amount)], amount, sell=True)
+        except binance_prices.ERRORS as exc:
+            raise Conflict('recheck the original sale comparison before sending. No verified bids for ' + asset) from exc
+        if (not valid['covered'] or Decimal(estimate['limit_price']) < limit
+                or Decimal(estimate['net_at_limit']) < Decimal(sale['minimum_net'])):
+            raise Conflict('reassess the quantity, limit and minimum proceeds for ' + asset + ' before delivery')
+        checked[asset] = {'receipt': receipt, 'content': content, 'estimate': estimate}
+    now = millis()
+    expires = min(millis(portfolio['valid_until']),
+                  *(q['estimate']['dispatch_before_ms'] for q in checked.values()))
+    if now >= expires or any(millis(q['receipt']['received_at']) > now for q in checked.values()):
+        raise Conflict('review expired account or sale terms before dispatch')
+    return {'decision': dec.binding(portfolio), 'sales': checked, 'dispatch_before_ms': expires}
+
+
 def _monthly_spot_path(path, budget, unit, books, fees, funds, gaps):
     from . import trading_entry as entry
     legs, unavailable = {}, {}

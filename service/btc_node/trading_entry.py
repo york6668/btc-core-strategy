@@ -134,10 +134,116 @@ def _spot_limit_filters(rows):
     return filters
 
 
+def verify_sale_prices(receipt, pair, filters, open_count, limit, worst, best):
+    """Check the submitted limit and every crossing bid, which have different price rules."""
+    base = 'https://api.binance.com/api/v3/'
+    depth = millis(receipt['requested_at'])
+    info = receipt['exchange_info']
+    if not depth - 60_000 <= millis(info['requested_at']) <= millis(info['received_at']) <= depth:
+        raise Conflict('the spot rules must be current at the time of the book')
+    instrument, = json.loads(info['content'])['symbols']
+    if (info['url'] != base + 'exchangeInfo?symbol=' + pair or instrument['symbol'] != pair
+            or instrument.get('isSpotTradingAllowed') is not True
+            or _spot_limit_filters(instrument['filters']) != filters):
+        raise Conflict('verify the same open spot instrument and its actual order rules')
+    ceiling = filters.get('MAX_NUM_ORDERS')
+    if type(open_count) is not int or open_count < 0 or (ceiling is not None and (
+            type(ceiling.get('maxNumOrders')) is not int or open_count >= ceiling['maxNumOrders'])):
+        raise Conflict('verify the available order slots for this pair')
+    checks = [millis(info['requested_at'])]
+    proof = receipt.get('sell_rules') or {}
+
+    def read(route):
+        part = proof.get(route) or {}
+        url = base + route + '?symbol=' + pair + ('&limit=1' if route == 'trades' else '')
+        if (part.get('url') != url or not part.get('requested_at') or not part.get('received_at')
+                or not millis(info['received_at']) <= millis(part['requested_at']) <= millis(part['received_at']) <= depth):
+            raise Conflict('capture current sell rules for the same pair using book_quote with sell=true')
+        return json.loads(part['content'])
+
+    def price(route, raw, when):
+        if (type(when) is not int or not depth - 60_000 <= when <= millis(proof[route]['received_at'])
+                or number(raw, route) <= 0):
+            raise Conflict('verify the price and original time for ' + route)
+        checks.append(when)
+        return number(raw, route)
+
+    def inside(rule, prefix, ref, low, high, *, optional=False):
+        for suffix, current in (('Down', low), ('Up', high)):
+            field = prefix + suffix
+            if optional and field not in rule:
+                continue
+            factor = number(rule.get(field), field)
+            if factor <= 0 or (current < ref * factor if suffix == 'Down' else current > ref * factor):
+                raise Conflict('the adopted sell limit or an executable bid violates ' + field)
+
+    ref = read('referencePrice')
+    if proof['referencePrice'].get('status') == 400 and ref.get('code') == -2043:
+        reference = None
+    elif ref.get('symbol') == pair and 'referencePrice' in ref:
+        reference = (None if ref['referencePrice'] is None else
+                     price('referencePrice', ref['referencePrice'], ref.get('timestamp')))
+    else:
+        raise Conflict('verify the exchange reference price for this pair')
+    group, = read('executionRules')['symbolRules']
+    rules = group['rules']
+    if (group['symbol'] != pair or not isinstance(rules, list) or len(rules) > 1
+            or any(r.get('ruleType') != 'PRICE_RANGE' for r in rules)):
+        raise Conflict('verify the actual taker execution rules for this pair')
+    if rules and reference is not None:
+        inside(rules[0], 'askLimitMult', reference, worst, best, optional=True)
+    for kind, prefix in (('PERCENT_PRICE', 'multiplier'), ('PERCENT_PRICE_BY_SIDE', 'askMultiplier')):
+        if kind not in filters:
+            continue
+        rule = filters[kind]
+        window = rule.get('avgPriceMins')
+        benchmark = reference
+        if benchmark is None:
+            if type(window) is not int or window < 0:
+                raise Conflict('verify the exchange averaging window')
+            if window:
+                average = read('avgPrice')
+                if average.get('mins') != window:
+                    raise Conflict('the weighted average must cover the exact exchange filter window')
+                benchmark = price('avgPrice', average['price'], average.get('closeTime'))
+            else:
+                trade, = read('trades')
+                benchmark = price('trades', trade['price'], trade.get('time'))
+        inside(rule, prefix, benchmark, limit, limit)
+    return min(checks) + 60_000
+
+
 def equity_hours(at):
     # A necessary condition only. A real session receipt is still required for execution.
     local = utc(at).astimezone(ZoneInfo('America/New_York'))
     return local.weekday() < 5 and time(9, 30) <= local.time() < time(16)
+
+
+def spot_depth(record, receipt, asset, currency, *, price=None):
+    pair = asset + currency
+    endpoint = urlsplit(receipt.get('url', ''))
+    info = receipt.get('exchange_info') or {}
+    if (endpoint.scheme != 'https' or endpoint.netloc != 'api.binance.com' or endpoint.path != '/api/v3/depth'
+            or parse_qs(endpoint.query).get('symbol') != [pair]
+            or not receipt.get('received_at') or not receipt.get('requested_at')
+            or not 0 <= millis(receipt['received_at']) - millis(receipt['requested_at']) <= 60_000
+            or info.get('url') != 'https://api.binance.com/api/v3/exchangeInfo?symbol=' + pair):
+        raise Conflict('use the native depth and instrument rules captured for this pair')
+    rows = json.loads(info['content'])['symbols']
+    if (len(rows) != 1 or rows[0]['symbol'] != pair or rows[0]['baseAsset'] != asset or rows[0]['quoteAsset'] != currency
+            or rows[0]['status'] != 'TRADING' or 'LIMIT' not in rows[0]['orderTypes']):
+        raise Conflict('the execution rules do not belong to the open spot pair')
+    asks = record['asks']
+    prices = [number(level[0], 'native ask') for level in asks]
+    bid_prices = [number(level[0], 'native bid') for level in record.get('bids', ())]
+    if (bid_prices != sorted(set(bid_prices), reverse=True) or any(number(q, 'native bid quantity') <= 0 for _, q in record.get('bids', ()))
+            or not prices or prices[0] <= 0 or (price is not None and prices[0] != price)
+            or prices != sorted(set(prices))
+            or any(number(level[1], 'native ask quantity') <= 0 for level in asks)):
+        raise Conflict('use the ordered price and quantity levels from the native book')
+    return dict(observed_ms=millis(receipt['requested_at']), quantity=asks[0][1], asks=asks,
+                 filters=_spot_limit_filters(rows[0]['filters']), bids=record.get('bids', []),
+                 update_id=record['lastUpdateId'])
 
 
 def ask(db, raw, valuation, asset, at, after, *, execution_basis=None, funds=None):
@@ -196,28 +302,10 @@ def ask(db, raw, valuation, asset, at, after, *, execution_basis=None, funds=Non
             proof.update(filters=equity_rules(db, raw['rules'], asset, at, funds=funds), rules_source=raw['rules']['source'])
     elif isinstance(record, dict) and 'asks' in record:
         receipt = (db.metadata('trading.public.' + proof['source']['digest'].removeprefix('sha256:')) or {}).get('direct_book_receipt') or {}
-        pair = asset + currency
-        info = receipt.get('exchange_info') or {}
-        if (quote != venue.get('content') or endpoint.hostname != 'api.binance.com' or endpoint.path != '/api/v3/depth'
-                or parse_qs(endpoint.query).get('symbol') != [pair] or receipt.get('url') != venue.get('url')
-                or receipt.get('received_at') != venue.get('known_at') or not receipt.get('requested_at')
-                or not 0 <= millis(receipt['received_at']) - millis(receipt['requested_at']) <= 60_000
-                or info.get('url') != 'https://api.binance.com/api/v3/exchangeInfo?symbol=' + pair):
-            raise Conflict('use the native depth and instrument rules captured for this pair')
-        rows = json.loads(info['content'])['symbols']
-        if (len(rows) != 1 or rows[0]['symbol'] != pair or rows[0]['baseAsset'] != asset or rows[0]['quoteAsset'] != currency
-                or rows[0]['status'] != 'TRADING' or 'LIMIT' not in rows[0]['orderTypes']):
-            raise Conflict('the execution rules do not belong to the open spot pair')
-        asks = record['asks']
-        prices = [number(level[0], 'native ask') for level in asks]
-        bid_prices = [number(level[0], 'native bid') for level in record.get('bids', ())]
-        if (bid_prices != sorted(set(bid_prices), reverse=True) or any(number(q, 'native bid quantity') <= 0 for _, q in record.get('bids', ()))
-                or not prices or prices[0] != price or prices != sorted(set(prices))
-                or any(number(level[1], 'native ask quantity') <= 0 for level in asks)):
-            raise Conflict('use the ordered price and quantity levels from the native book')
-        proof.update(observed_ms=millis(receipt['requested_at']), quantity=asks[0][1], asks=asks,
-                     filters=_spot_limit_filters(rows[0]['filters']), bids=record.get('bids', []),
-                     update_id=record['lastUpdateId'])
+        if (quote != venue.get('content') or receipt.get('url') != venue.get('url')
+                or receipt.get('received_at') != venue.get('known_at')):
+            raise Conflict('the observed depth, request and original source must agree')
+        proof.update(spot_depth(record, receipt, asset, currency, price=price))
     elif isinstance(record, dict):
         pair = record.get('symbol', record.get('asset'))
         unit = record.get('currency', record.get('quoteAsset'))

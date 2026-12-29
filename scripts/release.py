@@ -288,12 +288,16 @@ def native_entry(config):
         return None
     if scope['thread_id'] != scope['root_thread_id']:
         return None
-    return {'run_id': scope['root_thread_id'], 'automation_id': scope['automation_id'],
-            'next': 'enter --run-id ' + scope['root_thread_id'] + ' --briefing',
-            'read': '首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
-                    '内层 yield_time_ms 30000、max_output_tokens 60000。会话未完成只取原输出，解析一次 JSON，存 pin 和 adapter。'
-                    '只展示 Object.values(e.guidance).join("\\n\\n")，即同版六份方法原文。'
-                    '按需用 h.guide 补读章节，h.spec 取接口，正文不入 store。'}
+    run_id = scope['root_thread_id']
+    return {'run_id': run_id, 'automation_id': scope['automation_id'],
+            'next': 'enter --run-id ' + run_id + ' --briefing',
+            'read': '已核本轮原生登记。直接按 next 进入，项目路径和同版方法均由入口返回，勿按启动目录推断。'
+                    '首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
+                    '内层 yield_time_ms 30000、max_output_tokens 60000。会话未完成只取原会话完整输出。'
+                    '只解析一次 JSON，核 e.run_id。已结束读 receipt_links。开始或恢复时只存 '
+                    'store("pin",e.pin);store("adapter",e.adapter)。'
+                    'text(Object.values(e.guidance).join("\\n\\n")) 一次读取六份方法，正文不入 store。'
+                    '后续沿用上述首行，短调用完成即返回。'}
 
 
 def briefing(result):

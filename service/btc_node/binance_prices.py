@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import tempfile
 from time import monotonic
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
@@ -997,18 +997,48 @@ def perpetual_book(*, timeout=6):
     return content, {**receipt, 'instrument': 'BTCUSDT-PERP'}
 
 
-def spot_book(pair, limit=20):
+def _sell_rules(pair, instrument):
+    """Capture both order price filters and the separate taker execution limits."""
+    def query(route):
+        url = SPOT + route + '?' + urlencode({'symbol': pair})
+        if route == 'trades':
+            url += '&limit=1'
+        start = stamp()
+        try:
+            content, proof = get(url)
+        except HTTPError as exc:
+            if route != 'referencePrice' or exc.code != 400 or exc.geturl() != url:
+                raise
+            with exc:
+                content = exc.read(4097).decode()
+            if len(content) > 4096 or json.loads(content).get('code') != -2043:
+                raise
+            proof = {'url': url, 'requested_at': start, 'received_at': stamp(), 'status': 400}
+        return {**proof, 'content': content}
+
+    proof = {route: query(route) for route in ('executionRules', 'referencePrice')}
+    ref = json.loads(proof['referencePrice']['content'])
+    if ref.get('referencePrice') is None:
+        windows = {row['avgPriceMins'] for row in instrument['filters']
+                   if row['filterType'] in ('PERCENT_PRICE', 'PERCENT_PRICE_BY_SIDE')}
+        for route in sorted({'avgPrice' if minutes else 'trades' for minutes in windows}):
+            proof[route] = query(route)
+    return proof
+
+
+def spot_book(pair, limit=20, *, sell=False):
     if not re.fullmatch('[A-Z0-9]{3,32}', pair) or type(limit) is not int or not 1 <= limit <= 5000:
         raise ValueError('invalid native depth request')
     info, info_receipt = get(SPOT + 'exchangeInfo?' + urlencode({'symbol': pair}))
     rows = json.loads(info)['symbols']
     if len(rows) != 1 or rows[0]['symbol'] != pair or rows[0]['status'] != 'TRADING' or 'LIMIT' not in rows[0]['orderTypes']:
         raise ValueError('the spot instrument is not open for limit orders')
+    rules = {'sell_rules': _sell_rules(pair, rows[0])} if sell else {}
     data, receipt = get(SPOT + 'depth?' + urlencode({'symbol': pair, 'limit': limit}))
     book = json.loads(data)
     if not book.get('asks') or type(book.get('lastUpdateId')) != int:
         raise ValueError('no visible asks in native depth response')
-    return data, {**receipt, 'exchange_info': {'content': info, **info_receipt}}
+    return data, {**receipt, **rules, 'exchange_info': {'content': info, **info_receipt}}
 
 
 def _equity_session(asset):

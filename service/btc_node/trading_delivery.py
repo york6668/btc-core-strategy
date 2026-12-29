@@ -687,8 +687,13 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         return {asset: row['report_impact'] for row in item.get('assessments', {}).values()
                 if row.get('report_impact') for asset in row['assets']}
 
-    plan_changed = bool(spot and prior_spot and any(
-        spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets')))
+    def sale_terms(item):
+        return {asset: (term['currency'], term['limit_price'], term['minimum_net'])
+                for asset, term in item.get('sale_terms', {}).items()}
+
+    plan_changed = bool(spot and prior_spot and (
+        any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets'))
+        or sale_terms(spot) != sale_terms(prior_spot)))
     prior_impact, current_impact = impact(prior_spot), impact(spot or {})
     risk_changed = (current_impact != prior_impact
                     and not matches_spot_risk_review(unchanged_spot_risk, base, portfolio))
@@ -2214,7 +2219,7 @@ def _check_inflight_editions(db, destination, report):
                            + other['report_id'])
 
 
-def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None):
+def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, spot_check=None):
     row = _by_id(db, report_id, REPORT)
     value = row['payload']
     if _channel(value['destination']) != _channel(destination):
@@ -2242,6 +2247,12 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None):
                                      coverage, value.get('position_line'), value.get('document'))
     _text(anchor_ref, 'actual target readback cursor')
     _text(run_ref, 'actual sending run')
+    # Recheck after all dependent reads. Pricing another leg or resolving
+    # feedback must not extend the first leg's permitted dispatch window.
+    now = millis()
+    for check in (hedge_check, spot_check):
+        if check and now >= check['dispatch_before_ms']:
+            raise Conflict('refresh the expired dispatch comparison before reserving a send attempt')
     number = value['attempt_count'] + 1
     if number > 1:
         recovery_key = 'trading.send.recovery.' + identity(_channel(destination), run_ref)
@@ -2257,6 +2268,8 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None):
                'run_ref': run_ref, 'started_at': stamp()}
     if hedge_check:
         attempt['hedge_check'] = hedge_check
+    if spot_check:
+        attempt['spot_check'] = spot_check
     value = {**value, 'attempt': attempt, 'attempt_count': number, 'status': 'SENDING'}
     _put(db, report_id, row, value, 'Reserve one native send attempt', dependencies=_body_dependency(value))
     return {'report_id': report_id, 'attempt_id': attempt_id, 'ready_to_send': True, 'status': 'SENDING',
