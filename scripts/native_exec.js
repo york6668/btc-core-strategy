@@ -295,6 +295,7 @@
         || !bound(personal?.account_snapshot?.reference, 'FACT_PROJECTION', 'trading/accounts/binance'))
       throw Error('use the frozen market and bound account from trading.personal');
     const roles = ['RISK','WEEKLY','ASIA','HOURLY','DAILY'];
+    if (channels != null && !Array.isArray(channels)) throw Error('choose review sources as an array');
     const requested = [...new Set(channels ?? roles)];
     if (!requested.every(k => roles.includes(k))) throw Error('unknown review source');
     const registered = publication?.sources || {};
@@ -307,30 +308,29 @@
         throw Error('incomplete task lookup');
       return data.automations;
     };
-    let list;
-    if (requested.some(k => registered[k]?.task_id && registered[k]?.conversation_id)) {
-      try { list = await peek({}); } catch { /* keep other personal inputs available */ }
-    }
-    for (const channel of requested) {
+    // Each source already has an exact task and chat. Query only those
+    // tasks, then process their replies in the requested order.
+    const details = await Promise.all(requested.map(async channel => {
       const origin = registered[channel];
-      if (!origin?.task_id || !origin.conversation_id) {
-        gaps[channel] = ['HOURLY','DAILY'].includes(channel) ? 'CHECK_ORIGINAL_ACTIVITY' : 'SOURCE_UNBOUND';
-        continue;
-      }
-      if (!list) { gaps[channel] = 'LOOKUP_UNAVAILABLE'; continue; }
-      const relevant = t => t?.id === origin.task_id && t.conversation_id === origin.conversation_id
-        && t.is_enabled && t.schedule_status === 'active' && t.thread_mode === 'existing_chat';
-      const matches = list.filter(relevant);
-      if (matches.length !== 1 || !matches[0].id || !matches[0].conversation_id) {
-        gaps[channel] = matches.length > 1 ? 'AMBIGUOUS' : 'SOURCE_UNAVAILABLE';
-        continue;
-      }
-      const task = matches[0];
+      const task = origin?.task_id, conversation = origin?.conversation_id;
+      if (typeof task !== 'string' || !task.trim() || typeof conversation !== 'string' || !conversation.trim())
+        return {gap:['HOURLY','DAILY'].includes(channel) ? 'CHECK_ORIGINAL_ACTIVITY' : 'SOURCE_UNBOUND'};
+      if (roles.some(k => k !== channel && registered[k]?.task_id === task))
+        return {gap:'AMBIGUOUS'};
       try {
-        const detail = await peek({jawbone_id:task.id, include_recent_runs:true});
+        const detail = await peek({jawbone_id:task, include_recent_runs:true});
         const current = detail[0];
-        if (detail.length !== 1 || !relevant(current) || current.id !== task.id
-            || current.conversation_id !== task.conversation_id) throw Error('source changed');
+        if (detail.length !== 1 || current?.id !== task || current.conversation_id !== conversation ||
+            current.is_enabled !== true || current.schedule_status !== 'active' || current.thread_mode !== 'existing_chat')
+          return {gap:detail.length > 1 ? 'AMBIGUOUS' : 'SOURCE_UNAVAILABLE'};
+        return {current};
+      } catch { return {gap:'DETAIL_UNAVAILABLE'}; }
+    }));
+    for (const [index,channel] of requested.entries()) {
+      const {current,gap} = details[index];
+      if (gap) { gaps[channel]=gap; continue; }
+      const origin = registered[channel];
+      try {
         // Compare the newest and unresolved runs against a single read of
         // each original page. No prompt, excerpt or report survives this call.
         const pages = new Map();
@@ -361,7 +361,7 @@
         }
         const empty = r && (r.content_text == null || (typeof r.content_text === 'string' && !r.content_text.trim()));
         if (r === null || ((empty || r?.content_truncated === true) && r?.is_failure_message === false
-            && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === task.conversation_id
+            && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === current.conversation_id
             && r.run_id?.trim() && /(?:Z|[+-]\d\d:\d\d)$/.test(r.completed_at))) {
           let recovered;
           try { recovered = await reviewFromThread(current, channel, read); }
@@ -376,7 +376,7 @@
         const record = runs?.last_run?.id === r?.run_id ? runs?.last_run
           : runs?.run_history?.runs?.find(row => row.id === r?.run_id);
         if (!r?.run_id?.trim() || r.is_failure_message !== false || !r.content_text?.trim()
-            || typeof r.content_truncated !== 'boolean' || r.chat_ref?.type !== 'chatgpt' || r.chat_ref.id !== task.conversation_id
+            || typeof r.content_truncated !== 'boolean' || r.chat_ref?.type !== 'chatgpt' || r.chat_ref.id !== current.conversation_id
             || (runs.run_history?.runs || []).filter(row => row.id === r.run_id).length > 1
             || !/(?:Z|[+-]\d\d:\d\d)$/.test(record?.started_at)
             || !/(?:Z|[+-]\d\d:\d\d)$/.test(r.completed_at)
@@ -846,7 +846,8 @@
       const report = history?.latest, yesterday = history?.yesterday;
       if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
       if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
-      const summary = {day:history?.day, receipt:personal.assistant_review_receipt,gaps,pending,
+      const summary = {day:history?.day, receipt:personal.assistant_review_receipt,
+        ...(channels == null ? {} : {requested_sources:[...new Set(channels)]}),gaps,pending,
         ...(history?.readback_required ? {readback_required:history.readback_required,
           verify:'本轮尚未核过的原尝试，直接按 attempts 的 report_id 和 attempt_id 调用 h.readback。' +
             '核实完整回复后重读反馈和个人资料。未决不重发。其他独立工作照常，另有新责任以 h.assess 的 separate_report 为准。'} : {}),
