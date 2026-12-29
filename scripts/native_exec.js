@@ -831,7 +831,8 @@
       if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
       const summary = {day:history?.day, receipt:personal.assistant_review_receipt,gaps,pending,
         latest:report && omit(report,['body','policy']),yesterday:yesterday && omit(yesterday,['body','policy']),
-        changes:history?.changes, reports:items.map(r=>({
+        changes:history?.changes, ...(history?.outcomes ? {outcomes:omit(history.outcomes,['reliability'])} : {}),
+        reports:items.map(r=>({
           source:r.source,message_id:r.message_id,characters:r.text.length,
           ...(recovered.includes(r) ? {review:'原先只读片段。先核 r.recovered 全文，原分歧仍在时按原身份更新 PENDING。'} : {}),
           ...(pending.some(c=>c.source.run_id === r.source.run_id && !c.source.partial) ?

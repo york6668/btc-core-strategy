@@ -748,7 +748,8 @@ def report_evaluations(db, report):
         for term in record['payload']['evaluation']:
             if (term.get('close_ms') or 0) > millis():
                 limits.append({'target': ref, 'kind': term['kind'], 'condition_id': term['condition_id'],
-                               'due_ms': term['due_ms'], 'close_ms': term['close_ms']})
+                               'due_ms': term['due_ms'], 'close_ms': term['close_ms'],
+                               **{k: term[k] for k in ('asset', 'basket') if term.get(k)}})
     return limits
 
 
@@ -762,10 +763,25 @@ def require_window(record, condition_id, request, known):
     raise Conflict('no open prospective measurement window for this decision')
 
 
-def _applicable(record, question, known):
-    return any(t.get('close_ms', 0) > known and t['kind'] == question['kind']
-               and all(t.get(k) == question.get(k) for k in ('condition_id', 'asset', 'basket', 'due_ms'))
-               for t in record['payload'].get('evaluation', ()))
+def _window(record, question, report, known, *, open_only, closed):
+    from .retention import comparison_until, same_comparison
+    for term in record['payload'].get('evaluation', ()):
+        close = term.get('close_ms') or 0
+        if (not close or term.get('status') != 'SCHEDULED' or term['kind'] != question['kind']
+                or any(term.get(k) != question.get(k) for k in ('condition_id', 'asset', 'basket', 'due_ms'))):
+            continue
+        if close > known:
+            return None if closed else {}
+        if open_only or (closed and not closed[0] <= close < closed[1]):
+            continue
+        # The original receipt must already have enrolled this comparison. A retained
+        # portfolio or later amendment cannot create a retrospective opportunity.
+        original = {**term, 'target': dec.binding(record)}
+        until = comparison_until(original)
+        if until > max(known, millis()) and any(t['close_ms'] == close and same_comparison(original, t)
+                                               for t in report.get('evaluation', ())):
+            return {'close_ms': close, 'review_until_ms': until}
+    return None
 
 
 def _questions(record):
@@ -817,13 +833,13 @@ def _questions(record):
                    'due_ms': topup_end(record, case) if complete else None}
 
 
-def _observations(db, targets, known):
+def _observations(db, targets, known, closed=None):
     # The dependency index resolves all versions of a review, including an assessment of a
     # decision that has since been superseded. Never infer a result from the current plan.
     result = {}
     for offset in range(0, len(targets), 100):
         chunk = targets[offset:offset + 100]
-        rows = db.rows('SELECT v.digest FROM dependencies d JOIN entity_versions v '
+        rows = db.rows('SELECT v.digest,v.known_ms,v.recorded_ms FROM dependencies d JOIN entity_versions v '
                        'ON d.source_key=v.entity_key AND d.source_version=v.version '
                        "WHERE d.target_type='BLOB' AND d.relation='BENCHMARK_TARGET' AND d.target_key IN ("
                        + ','.join(['%s'] * len(chunk)) + ') AND v.recorded_ms<=%s AND v.known_ms<=%s '
@@ -833,6 +849,11 @@ def _observations(db, targets, known):
             if view.get('clock') != 'DELIVERED' or view.get('interim') is not False:
                 continue
             key = _key(view)
+            if closed and key in closed:
+                from .retention import settled_comparison
+                item = closed[key]
+                if not settled_comparison(row, view, item, item['report_id']):
+                    continue
             if view.get('sampling') and key in result and not result[key].get('sampling'):
                 continue
             result[key] = view
@@ -954,7 +975,7 @@ def _status(item, view, known):
     if item['due_ms'] > known:
         return 'NOT_DUE'
     if not view:
-        return 'DUE_UNASSESSED'
+        return 'CLOSED_UNVERIFIED' if 'review_until_ms' in item else 'DUE_UNASSESSED'
     if item['kind'] == 'HEDGE' and millis(view['start_at']) >= item.get('entry_until_ms', item['due_ms']):
         # Older comparisons could use a first trade after the advice had expired.
         return 'NO_ACTIONABLE_WINDOW'
@@ -1052,7 +1073,8 @@ def _group_revisions(items, identities, limit):
         totals['versions'] += 1
         if groups[key] is not None:
             revision = {k: item[k] for k in ('target', 'report_id', 'condition_id', 'shown_at', 'basket', 'date',
-                        'eligible_ms', 'due_ms', 'entry_until_ms', 'status', 'decision', 'amount',
+                        'eligible_ms', 'due_ms', 'entry_until_ms', 'close_ms', 'review_until_ms',
+                        'status', 'decision', 'amount',
                         'alternative', 'pct', 'position_status', 'branches', 'assessment', 'timing', 'overlaps',
                         'asset', 'held_quantity', 'reduction', 'currency', 'gap', 'method_version', 'stage',
                         'condition_amount', 'research_budget', 'subset_review', 'quote_review',
@@ -1272,7 +1294,7 @@ def due_protection(db, run):
         return {'as_of': at, 'due': 0, 'items': []}
     since = timestamp(start - 1)
     try:
-        history = performance(db, at, from_at=since, kind='HEDGE', timing='PROTECTION', limit=100)
+        history = _performance(db, at, from_at=since, kind='HEDGE', timing='PROTECTION', limit=100, open_only=True)
     except (ValueError, Conflict, KeyError, OSError) as error:
         # An unavailable old receipt must not suppress today's time-sensitive decision.
         return {'as_of': at, 'from_at': since, 'due': None, 'items': [], 'history_gap': type(error).__name__}
@@ -1291,8 +1313,29 @@ def due_protection(db, run):
             'unverified_receipts': history['excluded'].get('unverified_receipts', 0)}
 
 
+def daily_outcomes(db, at, start, end):
+    """Summarize by the original close day, even if the receipt is much older."""
+    if not millis(start) < millis(end) <= millis(at):
+        raise ValueError('review only a completed day')
+    period = millis(start), millis(end)
+    summary = {'day': start.date().isoformat(), 'hypothetical': True}
+    try:
+        history = _performance(db, at, from_at=timestamp(0), closed=period, limit=1)
+    except (Conflict, ValueError, TypeError, KeyError, OSError) as error:
+        return {**summary, 'history_gap': type(error).__name__}
+    # A missed observation and an incomplete price comparison are not a new
+    # recommendation. Only non-overlapping original pairs can contribute to net results.
+    return {**summary, 'versions': history['counts'], 'excluded': history['excluded'],
+            'opportunities': history['opportunity_counts'], 'reliability': history['reliability']}
+
+
 def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False, timing=None):
     """Coverage by delivered recommendation. A group or a window is not an independent trial."""
+    return _performance(db, at, from_at=from_at, to_at=to_at, kind=kind, limit=limit, grouped=grouped, timing=timing)
+
+
+def _performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False, timing=None,
+                 open_only=False, closed=None):
     from .trading import destination
     since, until, known = millis(from_at), millis(to_at or at), millis(at)
     if not since < until <= known or type(limit) is not int or not 1 <= limit <= 100:
@@ -1315,41 +1358,53 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
         report = db.value(row['digest'])['payload']
         if report.get('status') != 'DELIVERED':
             continue
+        selected = report.get('decisions', ())
+        if open_only or closed:
+            selected = [t['target'] for t in report.get('evaluation', ()) if (not kind or t['kind'] == kind)
+                        and (t['close_ms'] > known if open_only else closed[0] <= t['close_ms'] < closed[1])]
+            if not selected:
+                continue
         try:
             shown = _receipt_time(db, report, known)
         except (ValueError, KeyError, TypeError):
             excluded['unverified_receipts'] += 1
             continue
         if since <= shown < until:
-            receipts.append((shown, row['object_id'], report))
+            receipts.append((shown, row['object_id'], report, selected))
     items, seen, identities = [], set(), {}
-    for shown, report_id, report in sorted(receipts):
+
+    def add_spot(shown, report_id, report):
+        ref = next((r for r in report.get('decisions', ()) if r['object_id'] == trading_portfolio.OBJECT_ID), None)
+        if not ref:
+            excluded['no_portfolio'] += 1
+            return
+        record = trading_portfolio.bound(objects, ref)
+        if not _spot_shown(report, record):
+            excluded['not_shown_as_current'] += 1
+            return
+        if shown < max(record['known_ms'], record['recorded_ms']):
+            excluded['inconsistent_clock'] += 1
+            return
+        if ref['version'] in seen:
+            excluded['repeated_decisions'] += 1
+            return
+        seen.add(ref['version'])
+        for question, basis in _spot_questions(objects, record):
+            window = _window(record, question, report, known, open_only=open_only, closed=closed)
+            if window is None:
+                continue
+            item = {**question, **window, **delivery.delayed_readback(report), 'target': ref, 'report_id': report_id,
+                    'clock': 'DELIVERED', 'shown_at': timestamp(shown), 'eligible_ms': shown}
+            items.append(item)
+            identities[_key(item)] = (basis, None)
+
+    for shown, report_id, report, selected in sorted(receipts):
+        if kind == 'SPOT' or (closed and any(r['object_id'] == trading_portfolio.OBJECT_ID for r in selected)):
+            add_spot(shown, report_id, report)
         if kind == 'SPOT':
-            ref = next((r for r in report.get('decisions', ()) if r['object_id'] == trading_portfolio.OBJECT_ID), None)
-            if not ref:
-                excluded['no_portfolio'] += 1
-                continue
-            record = trading_portfolio.bound(objects, ref)
-            if not _spot_shown(report, record):
-                excluded['not_shown_as_current'] += 1
-                continue
-            if shown < max(record['known_ms'], record['recorded_ms']):
-                excluded['inconsistent_clock'] += 1
-                continue
-            if ref['version'] in seen:
-                excluded['repeated_decisions'] += 1
-                continue
-            seen.add(ref['version'])
-            for question, basis in _spot_questions(objects, record):
-                if not _applicable(record, question, known):
-                    continue
-                item = {**question, **delivery.delayed_readback(report), 'target': ref, 'report_id': report_id,
-                        'clock': 'DELIVERED', 'shown_at': timestamp(shown), 'eligible_ms': shown}
-                items.append(item)
-                identities[_key(item)] = (basis, None)
             continue
         for ref in report.get('decisions', ()):
-            if ref['kind'] != 'PLAN' or not ref['object_id'].startswith(dec.PERSONAL_PREFIX):
+            if ref not in selected or ref['kind'] != 'PLAN' or not ref['object_id'].startswith(dec.PERSONAL_PREFIX):
                 continue
             subject = ref['object_id'].removeprefix(dec.PERSONAL_PREFIX)
             if kind and kind != ('HEDGE' if subject == dec.POSITION_SUBJECT else
@@ -1368,13 +1423,14 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                 continue
             seen.add(key)
             for question in _questions(record):
-                if not _applicable(record, question, known):
+                window = _window(record, question, report, known, open_only=open_only, closed=closed)
+                if window is None:
                     continue
                 if not kind or kind == question['kind']:
                     if timing and question['timing'] != timing:
                         excluded['other_timing'] += 1
                         continue
-                    item = {**question, **delivery.delayed_readback(report),
+                    item = {**question, **window, **delivery.delayed_readback(report),
                             'target': ref, 'report_id': report_id, 'clock': 'DELIVERED',
                             'shown_at': timestamp(shown), 'eligible_ms': _eligible(record, shown, question['kind'])}
                     if question['kind'] == 'HEDGE':
@@ -1385,9 +1441,10 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
                     if group and (study := _subset_review(group, report)):
                         item['subset_review'] = study
                     identities[_key(item)] = (_opportunity(record, question), group.get('tranche_id'))
-    results = _observations(db, sorted({item['target']['digest'] for item in items}), known)
+    completed = {_key(i): i for i in items if 'review_until_ms' in i}
+    results = _observations(db, sorted({item['target']['digest'] for item in items}), known, completed)
     replacements = _replacements(db, (i['target'] for i in items), known)
-    reports = {name: report for _, name, report in receipts}
+    reports = {name: report for _, name, report, _ in receipts}
     counts = defaultdict(Counter)
     occupied = {}
     for item in items:
@@ -1396,7 +1453,8 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
         item['status'] = _status(item, results.get(_key(item)), known)
         totals = counts[item['kind']]
         totals[item['status']] += 1
-        if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS', 'PRICE_PROXY', 'PARTIAL_WINDOW'):
+        if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS', 'PRICE_PROXY',
+                              'PARTIAL_WINDOW', 'CLOSED_UNVERIFIED'):
             series = (item['kind'], item.get('asset') or item.get('basket', item['subject']))
             item['overlaps'] = occupied.get(series, 0) > item['eligible_ms']
             if not item['overlaps']:

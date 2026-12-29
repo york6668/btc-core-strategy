@@ -310,7 +310,11 @@ conclusion 写唯一首选和动作，choice.reason 写使它胜过备选的事�
 
 交付、保护复评和各项独立责任均已核完，明确判断静默且打算结束时才可用 `h.closeIfSilent(标签,本单元h.checks的回包,静默评估参数)`。该操作包含一次 h.assess。服务要求更正、报告或进一步核查时继续同轮，禁止对同一意图重提。若显示已结束，仍按 receipt.receipt_links_status 与 receipt.receipt_links分别核发出与实收。
 
-个人阶段用 `trading.personal {performance:{from_at,kind?,limit?}}` 核实收与待评窗口。小时轮承接最近实收的到期保护，日报按原期限回查补仓与定投。较早的保护若因实收时间冲突暂留 DUE_UNASSESSED，起点可核实后沿原回执和原截止补核，不能用较晚建议代替。处理 DUE_UNASSESSED 时按“保护、减持与事后收益”取样并以 `trading.review` 的 outcome=MEASURED 单独记账。汇总时核 opportunity_counts，按需以 grouped=true 展开同一计划、机会或保护期限内的修订。复核样本时保留原截止，费用不明留缺，重复、未到期或仅研究价的记录不能算作有效胜率。复盘不改旧条件、不触发补发，不阻塞有时效的现价判断。
+个人阶段用 `trading.personal {performance:{from_at,kind?,limit?}}` 按实收日期核对应建议。小时轮只承接仍开放的到期保护。日报前 `r.summary.outcomes` 按上一日本自然日的原关窗时间汇总保护、定投、补仓和存量，含此前实收且在昨日关窗的建议。按需展开 `r.history.outcomes.reliability` 并按原实收区间核对。仅在结果影响本次判断时写入报告。
+
+已登记的实收比较到 close_ms 即停止取样。价格结果、缺失成本与完整净结果分开。CLOSED_UNVERIFIED 表示原期限内没有可核实的终值，不能推断从未取样或用户是否行动。核对 history_gap 及 excluded，不可将缺证据当作没有风险。关窗后的四周内可按原证据复盘，超过 review_until_ms 的结果退出该用途。独立比较不能替代原建议或延长其有效期。
+
+较早的保护若因实收时间冲突暂留 DUE_UNASSESSED，起点可核实后沿原回执和原截止补核，不能用较晚建议代替。处理 DUE_UNASSESSED 时按“保护、减持与事后收益”取样并以 `trading.review` 的 outcome=MEASURED 单独记账。汇总时核 opportunity_counts，按需以 grouped=true 展开同一计划、机会或保护期限内的修订。复核样本时保留原截止，费用不明留缺，重复、未到期或仅研究价的记录不能算作有效胜率。复盘不改旧条件、不触发补发，不阻塞有时效的现价判断。
 
 复评先分开执行条件和测量结果。samples.depth 按原比较数量核决策、发前与实收回读时点的双边可见挂量。immediate_reversal_usdt 仅表示同一时点买卖价差及两边参考吃单费，不能再从成交均价或持有期差额中扣一遍。原比较数量可能只是有条件的上限，保证金、退出深度和滑点未核实就保留缺口。后到挂量不能替代入场时点。
 

@@ -1584,6 +1584,10 @@ def report_reviews(db, destination, run):
     end = start + timedelta(days=1)
     source = report_base(db, destination, identity_only=True)
     result = {'day': today.isoformat(), 'latest': None, 'yesterday': None, 'changes': {}}
+    credited = db.metadata(_day_key(destination, result['day']))
+    if not credited or millis(credited['completed_at']) > millis(now):
+        from .trading_outcomes import daily_outcomes
+        result['outcomes'] = daily_outcomes(db, run['known_at'], start, end)
     if not source:
         return result
 

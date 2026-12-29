@@ -104,6 +104,28 @@ def active_runs(db):
                 yield row['run_id']
 
 
+def comparison_until(term):
+    """Allow four weekly reviews of a delivered result. Never a new collection window."""
+    close = term.get('close_ms') or 0
+    if (term.get('kind') in ('HEDGE', 'SPOT', 'MONTHLY', 'TOPUP') and term.get('target')
+            and term.get('condition_id') and 0 < (term.get('due_ms') or 0) < close):
+        return close + 28 * DAY
+    return close
+
+
+def same_comparison(view, term):
+    return (all(view.get(k) == term[k] for k in ('target', 'condition_id', 'kind', 'due_ms'))
+            and all(view.get(k) == term[k] for k in ('asset', 'basket') if term.get(k)))
+
+
+def settled_comparison(row, view, term, report_id):
+    """Use only the exact original, completed observation known and recorded before closure."""
+    return (view.get('clock') == 'DELIVERED' and view.get('interim') is False
+            and view.get('report_id') == report_id and same_comparison(view, term)
+            and term['due_ms'] <= row['known_ms'] <= row['recorded_ms'] < term['close_ms']
+            and view.get('end_at') and millis(view['end_at']) == term['due_ms'])
+
+
 def effective_until(payload, valid):
     result = payload.get('result') if isinstance(payload, dict) else None
     result = result if isinstance(result, dict) else {}
@@ -115,7 +137,7 @@ def effective_until(payload, valid):
     if isinstance(payload, dict) and payload.get('cutoff') and (payload.get('window') or {}).get('close_at'):
         required = millis(payload['window']['close_at'])
     if isinstance(payload, dict) and payload.get('status') == 'DELIVERED' and payload.get('receipt'):
-        required = max((t['close_ms'] for t in payload.get('evaluation', ()) if t.get('close_ms')), default=None)
+        required = max((comparison_until(t) for t in payload.get('evaluation', ()) if t.get('close_ms')), default=None)
     return end, required
 
 
@@ -288,8 +310,8 @@ class Scope:
                 if prior:
                     self._enqueue(row['entity_key'], prior['version'])
         if self.supported:
-            # A replaced proposal is no longer executable. Keep only explicitly
-            # open tests, including delayed evidence, until their committed close.
+            # Only open tests and bounded review of displayed comparisons survive
+            # replacement. Neither purpose makes old advice executable.
             for row in db.rows('SELECT entity_key,version FROM revision_index WHERE required_until_ms>%s',
                                (self.at,)):
                 self._enqueue(row['entity_key'], row['version'])
@@ -381,6 +403,30 @@ class Scope:
             raise Conflict('main-account components do not reconstruct the signed projection')
         return {'payload': payload, 'dependencies': state.get('dependencies', ())}
 
+    def _comparisons(self, report_id, payload):
+        if payload.get('status') != 'DELIVERED' or not payload.get('receipt'):
+            return
+        by_target = {}
+        for term in payload.get('evaluation', ()):
+            if comparison_until(term) > self.at:
+                by_target.setdefault(term['target']['digest'], []).append(term)
+        for target, terms in by_target.items():
+            for row in self.db.rows('SELECT d.source_key,d.source_version,v.digest,v.known_ms,v.recorded_ms '
+                    'FROM dependencies d JOIN entity_versions v ON d.source_key=v.entity_key AND d.source_version=v.version '
+                    "WHERE d.target_type='BLOB' AND d.relation='BENCHMARK_TARGET' AND d.target_key=%s", (target,)):
+                view = self.db.value(row['digest'])['payload'].get('benchmark_comparison') or {}
+                for term in terms:
+                    if self.at < term['close_ms']:
+                        # Several assets in a single portfolio share the target digest.
+                        # An open sibling cannot extend the life of another comparison.
+                        if not same_comparison(view, term) or (view.get('clock') == 'DELIVERED'
+                                                               and view.get('report_id') != report_id):
+                            continue
+                    elif not settled_comparison(row, view, term, report_id):
+                        continue
+                    self._enqueue(row['source_key'], row['source_version'])
+                    break
+
     def _resolve(self):
         db = self.db
         histories, required = {}, set()
@@ -414,13 +460,7 @@ class Scope:
                     for suffix in ('/comparison', '/settlement', '/resolution', '/dispute'):
                         self._enqueue(key('REVIEW', row['object_id'] + suffix))
             if row['kind'] == 'DELIVERY':
-                for term in payload.get('evaluation', ()):
-                    if term.get('close_ms', 0) <= self.at:
-                        continue
-                    for evidence in db.rows("SELECT source_key,source_version FROM dependencies "
-                            "WHERE target_type='BLOB' AND relation='BENCHMARK_TARGET' AND target_key=%s",
-                            (term['target']['digest'],)):
-                        self._enqueue(evidence['source_key'], evidence['source_version'])
+                self._comparisons(row['object_id'], payload)
                 attempt = payload.get('attempt') or {}
                 if attempt.get('attempt_id'):
                     self.attempts.add(attempt['attempt_id'])
