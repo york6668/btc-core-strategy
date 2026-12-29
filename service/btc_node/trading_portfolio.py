@@ -259,6 +259,28 @@ def _observed_position(view, asset, *, session=None, at=None, size_only=False):
     return result
 
 
+def _intraday_equity_mark(view, asset, position, at):
+    """The ledger price, product, provider clock and account collection must all agree."""
+    from .binance_prices import equity_mark_url
+    from .trading_entry import equity_hours
+    quote = view.get('valuation_marks', {}).get(asset) or {}
+    ledger = view['risk_account']['cost_account']['positions'][asset]
+    if (quote.get('currency') != 'USD' or not quote.get('received_at') or not quote.get('as_of')
+            or quote.get('source') != equity_mark_url(asset) or ledger.get('mark_source') != quote['source']):
+        return None
+    try:
+        marked = utc(quote['as_of'])
+        start, end = utc(view['account_window_start']), utc(at)
+        if (not start <= marked <= utc(quote['received_at']) <= end
+                or not start <= utc(position['quantity_as_of']) <= end
+                or marked != utc(position['mark_as_of']) or not equity_hours(marked) or not equity_hours(at)
+                or Decimal(quote['price']) != Decimal(position['price_usd'])):
+            return None
+        return {k: quote[k] for k in ('source', 'price', 'as_of', 'received_at', 'currency')}
+    except (ValueError, TypeError, KeyError, InvalidOperation):
+        return None
+
+
 def _holding_mark(view, value, required, at):
     """A private mark supports a holding comparison, never an executable price."""
     from .trading_entry import expired_value
@@ -292,18 +314,25 @@ def _holding_mark(view, value, required, at):
         pos[name + '_change_usd'] = scenario['change_usd']
     pos['liquidation_cost_included'] = False
     marks = {asset: pos}
-    if asset not in sessions:
-        return marks
-    # Only the return shock is shared. Bind both closes separately and
-    # apply the source's percentage move to the other instrument's own mark.
+    # Share a return shock only. Both prices come from the two instruments,
+    # at a common verified close or the same observed intraday instant.
     peers = next((g for g in trading_accounts.COMMON_EXPOSURES.values() if asset in g), ())
     for peer in peers:
-        if (peer == asset or peer not in required or peer not in sessions
-                or sessions[peer]['session'] != sessions[asset]['session']):
+        if peer == asset or peer not in required or (asset in sessions) != (peer in sessions):
             continue
-        other = _observed_position(view, peer, session=sessions[peer], at=at)
+        other = _observed_position(view, peer, session=sessions.get(peer), at=at)
         if not other:
             continue
+        if asset in sessions:
+            if sessions[peer]['session'] != sessions[asset]['session']:
+                continue
+            clocks = {'proxy_close': pos['regular_close']}
+        else:
+            anchor = _intraday_equity_mark(view, asset, pos, at)
+            own = _intraday_equity_mark(view, peer, other, at)
+            if not anchor or not own or utc(own['as_of']) != utc(anchor['as_of']):
+                continue
+            clocks = {'intraday_marks': {asset: anchor, peer: own}}
         group = {asset: {**pos, 'quantity': '0'}, peer: other}
         for name in ('base', 'adverse'):
             case = held_group_change(group, {asset: estimate}, horizon, fx, estimate.get('horizon_days'), name)
@@ -311,7 +340,7 @@ def _holding_mark(view, value, required, at):
                 break
             other[name + '_change_usd'] = case['change_usd']
         else:
-            other.update(index_proxy=asset, proxy_close=pos['regular_close'], liquidation_cost_included=False)
+            other.update(index_proxy=asset, liquidation_cost_included=False, **clocks)
             marks[peer] = other
     return marks
 
@@ -403,15 +432,17 @@ def holding_scope(view, selected, *, at):
                 peers.update(group)
         unmatched.difference_update(peers)
         covered = peers & required
+        direct = covered.intersection(value.get('assets', ()))
         closed = covered.intersection(view.get('regular_closes', {}))
-        if covered - closed and value.get('reference') and value.get('assessment'):
-            by_valuation[source_key] = sorted(covered - closed)
-        if covered and (value.get('reference') is None or closed):
+        quoted = direct - closed if value.get('reference') and value.get('assessment') else set()
+        if quoted:
+            by_valuation[source_key] = sorted(quoted)
+        if covered - quoted:
             marks = _holding_mark(view, value, required, at)
-            if marks and value.get('reference') is not None:
-                marks = {k: v for k, v in marks.items() if k in closed}
             if marks:
-                by_account_mark[source_key] = marks
+                marks = {k: v for k, v in marks.items() if k not in quoted}
+                if marks:
+                    by_account_mark[source_key] = marks
     # Compare the combined carrying amount before rounding tiny balances.
     observations, total = {}, Decimal(0)
     for asset in sorted(unmatched):
@@ -441,6 +472,9 @@ def _holding_research(asset):
                       else 'API 和部署分部实收、应收账龄和资本开支')
         return ('发行人交易所财报、现金流及附注，代币产品权益和退出条款',
                 operations + '能否支持摊薄后每份价值，经汇兑、代币折价和退出成本后与同量净卖出比较')
+    if any(asset in group for group in trading_accounts.COMMON_EXPOSURES.values()):
+        return ('基金自身净值、跟踪差异、费用和独立盘口，核对同指数两只基金各自的标价时点',
+                '比较持有和净退出时，只共用指数变动率。跟踪差异或处置费用足以改判时单独估值')
     if asset == 'BFUSD':
         return ('产品正式兑付及赎回规则、抵押品占用、费用和可兑净额',
                 '净赎回额和替代收益能否覆盖放弃的净回报、信用风险和释放抵押品的影响')
@@ -765,6 +799,14 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews):
         policy, result = scope[subject], proposal.get('result')
         if not isinstance(result, dict):
             continue
+        if 'evidence' in proposal:
+            try:
+                decisions._evidence(proposal['evidence'], required=False)
+            except ValueError as exc:
+                issues.append(subject + ' ' + str(exc))
+        if (result.get('decision') == 'UNRESOLVED'
+                and (not isinstance(result.get('gap'), str) or not result['gap'].strip())):
+            issues.append(subject + ' UNRESOLVED: result.gap 说明什么新证据会改变本组选择，组内条目不能代替。')
         if (policy['kind'] == 'MONTHLY' and result.get('decision') == 'UNRESOLVED'
                 and result.get('account_constraint') is None):
             sources = decisions.monthly_risk_sources(inputs, policy)

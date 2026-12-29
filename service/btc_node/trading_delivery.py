@@ -2617,14 +2617,16 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
     _check_inflight_editions(db, destination, value)
     if value.get('support') and millis(value['support']['valid_until']) <= millis():
         raise Conflict('review the now-expired public report before sending')
+    # The lead may carry the only full occurrence of an adopted change.
+    # Validate the same frozen bytes that will be handed to the transport.
+    body = _body(db, value)
     for identifier in value['obligation_ids']:
         obligation = _by_id(db, identifier, OBLIGATION)
         if not obligation['active'] or obligation['payload']['report_id'] != report_id:
             raise Conflict('this report no longer owns its outstanding feedback')
         if 'decision_coverage' in value:
             coverage = value['decision_coverage'].get(identifier)
-            _check_decision_coverage(db, obligation['payload'], value['decisions'],
-                                     _body(db, value) if coverage or obligation['payload'].get('public_risk') else '',
+            _check_decision_coverage(db, obligation['payload'], value['decisions'], body,
                                      coverage, value.get('position_line'), value.get('document'), frozen=value)
     _text(anchor_ref, 'actual target readback cursor')
     _text(run_ref, 'actual sending run')
@@ -2654,7 +2656,7 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
     value = {**value, 'attempt': attempt, 'attempt_count': number, 'status': 'SENDING'}
     _put(db, report_id, row, value, 'Reserve one native send attempt', dependencies=_body_dependency(value))
     return {'report_id': report_id, 'attempt_id': attempt_id, 'ready_to_send': True, 'status': 'SENDING',
-            'destination': _receiver(value), 'request_body': _request_body(_body(db, value)),
+            'destination': _receiver(value), 'request_body': _request_body(body),
             'started_at': attempt['started_at']}
 
 

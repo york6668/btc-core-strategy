@@ -365,4 +365,4 @@ def personal(context, snapshot):
             'previous_choice': (portfolio or {}).get('payload', {}).get('choice'),
             'displayed_topup': context.get('displayed_topup'),
             **({'product_evidence': PRODUCT_EVIDENCE} if any(p.get('kind') == 'TOPUP' for p in policy_set.values()) else {}),
-            **select(context, 'spot_comparisons', 'equity_references', 'cloud_reviews', 'scenario_review', 'cycle_evidence')}
+            **select(context, 'spot_comparisons', 'fund_quote_groups', 'equity_references', 'cloud_reviews', 'scenario_review', 'cycle_evidence')}

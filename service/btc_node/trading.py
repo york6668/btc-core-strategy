@@ -1095,6 +1095,22 @@ def _stable_instrument(receipt):
     return None
 
 
+def fund_quote_groups(scope, values, holdings, at):
+    """Select eligible USD fund symbols, never infer session availability or FX."""
+    from .binance_prices import PUBLIC_FUNDS
+    from .trading_entry import equity_hours
+    if not equity_hours(at):
+        return {}
+    covered = {asset for name, row in values.items() if name.startswith('valuation/')
+               for asset in row.get('assets', ()) if asset in PUBLIC_FUNDS}
+    eligible = covered.difference(holdings.get('regular_closes') or {})
+    requests = {}
+    for key, policy in scope.items():
+        if policy['kind'] == 'MONTHLY' and (symbols := eligible.intersection(policy['inputs']['weights'])):
+            requests[key] = sorted(symbols)
+    return requests
+
+
 def account_readiness(db, run, release):
     market = frozen_market(db, run)
     binding = reference(market)
@@ -1262,6 +1278,7 @@ def personal_context(db, run, release):
     # An unchanged order book does not close an independent report review.
     return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
+            'fund_quote_groups': fund_quote_groups(scope, inputs, holding_view, run['known_at']),
             'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
             'equity_references': trading_proportional.equity_references(
                 db, scope.get('basket-topup'), inputs, run['known_at'], run['ref']),
@@ -2679,6 +2696,11 @@ def invoke(db, method, params):
     if action == 'personal_ready':
         ready = account_readiness(db, run, release)
         if params.get('baskets') and ready['account_snapshot']:
+            from . import trading_proportional
+            scope, _ = run_policies(db, run, release, account_ref=ready['account_snapshot'])
+            _, values = frozen_market(db, run, with_inputs=True)
+            ready['spot_groups'] = sorted(trading_proportional.spot_comparisons(
+                scope.get('basket-topup'), values, run['known_at']))
             ready['basket_books'] = _current_basket_books(db, run, ready['market'], params['baskets'])
         if params.get('protection_book') and ready['account_snapshot']:
             scope, _ = run_policies(db, run, release)

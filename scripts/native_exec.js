@@ -1197,6 +1197,7 @@
       if (!w || w.previous || !personal.changes?.key)
         throw Error('select quotations from the current personal worksheet');
       return {baskets:Object.keys(w.spot_comparisons || {}),
+        ...(Object.keys(w.fund_quote_groups || {}).length ? {funds:Object.keys(w.fund_quote_groups)} : {}),
         monthly:Object.keys(w.policies || {}).filter(k=>w.policies[k]?.kind === 'MONTHLY')};
     }
     function spotOptions(personal) {
@@ -1246,7 +1247,8 @@
         hedge_options:hedgeOptions(view.work),
         open_questions:Object.fromEntries(Object.entries(view.work.spot?.open_questions || {}).map(([key,row])=>
           [key,omit(row,['evidence','limitations'])])),
-        holding_review:'逐项按缺证与反证设改判边界，价值与净卖出分别核。review_due 或原件变化时复核，无变化勿重查。来源见 work.spot.open_questions。',
+        holding_review:'逐项按缺证与反证设改判边界。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。review_due 或原件变化时复核，来源见 work.spot.open_questions。',
+        price_sources:'h.pricing 可按 selection 选 baskets、funds、amounts。美元基金只放 funds。用返回的 monthly[组].evidence 或 q.funds[组].evidence 原引用，勿抄摘要。每个 UNRESOLVED 均要本项 result.gap，含补仓总项。',
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),
         case_basis:'因投资风险选择 UNRESOLVED 时同时交 material_risk、reason、gap、opportunity_cost。case_basis 必须是本组 monthly_risks 中实际致因的键，并列入 market_refs。' +
@@ -2029,12 +2031,16 @@
           !baskets.every(k => typeof k === 'string' && /^[a-zA-Z0-9_-]+$/.test(k)))
         throw Error('use distinct current spot_comparisons keys');
       if (typeof refresh !== 'boolean' || typeof protect !== 'boolean') throw Error('use protect and refresh as booleans');
-      const ready = await get('personal_ready',refresh ? {} : {
-        ...(baskets.length ? {baskets} : {}), ...(protect ? {protection_book:true} : {})});
+      const ready = await get('personal_ready',{
+        ...(baskets.length ? {baskets} : {}), ...(protect && !refresh ? {protection_book:true} : {})});
       if (!ready.account_snapshot) throw Error('read bound personal work before pricing execution');
       const rows = {}, gaps = {};
       for (const basket of [...baskets,...(protect ? [null] : [])]) {
         const key = basket ?? 'BTCUSDT-PERP';
+        if (basket && ready.spot_groups && !ready.spot_groups.includes(basket)) {
+          gaps[basket] = '不在本轮整组现货范围。美元基金按 h.selection(p).funds 选，定投预算按 monthly 比较。';
+          continue;
+        }
         const prior = !refresh && (basket ? ready.basket_books?.[basket] : ready.protection_book);
         if (prior && Date.parse(prior.valid_until) > Date.now()) {
           rows[key] = prior;
@@ -2155,25 +2161,62 @@
       try { return await operation; }
       finally { pricingOperations.delete(operation); }
     }
+    async function fundQuotes(label,groups,work) {
+      const result = {}, seen = new Map();
+      for (const key of groups) {
+        const books = {}, sessions = {}, gaps = {}, evidence = [];
+        for (const asset of work.fund_quote_groups[key]) {
+          if (!seen.has(asset)) {
+            try {
+              const item = await put('book_quote',label+'-usd-'+asset,{symbol:asset,currency:'USD'});
+              const {source,receipt,quote} = item;
+              let data;
+              try { data=JSON.parse(quote)?.data; } catch {}
+              const {open,close} = receipt?.regular_session || {};
+              const at = Date.parse(receipt?.received_at);
+              if (source?.type !== 'BLOB' || !/^[a-f0-9]{64}$/.test(source.digest) ||
+                  data?.s !== asset || data?.e !== 'quote' || typeof data.ap !== 'string' ||
+                  !Number.isFinite(Number(data.ap)) || !(Number(data.ap)>0) ||
+                  !(Date.parse(open)<=at && at<Date.parse(close)))
+                throw error('UNKNOWN','book_quote','核对原始美元基金凭据、代码、卖价和时段。不要重发。');
+              seen.set(asset,{book:{asset,currency:'USD',source,quote,price:data.ap},
+                              session:{open,close,received_at:receipt.received_at}});
+            } catch (err) {
+              if (err.state !== 'REJECTED') throw err;
+              seen.set(asset,{gap:err.message});
+            }
+          }
+          const leg = seen.get(asset);
+          if (leg.gap) gaps[asset]=leg.gap;
+          else { books[asset]=leg.book; sessions[asset]=leg.session; evidence.push(leg.book.source); }
+        }
+        result[key]={books,sessions,evidence,gaps};
+      }
+      return result;
+    }
     async function priceCurrent(label, viewOrKey, options) {
       const view = typeof viewOrKey === 'object' ? viewOrKey : null;
       const key = view ? view.changes?.key : viewOrKey;
       if (typeof key !== 'string' || !key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
-          Object.keys(options).some(k=>!['baskets','amounts','protect','refresh'].includes(k)))
-        throw Error('use a short pricing label, current personal key and {baskets,amounts,protect,refresh}');
-      const {baskets=[],amounts:selected={},protect=false,refresh=false} = options;
+          Object.keys(options).some(k=>!['baskets','funds','amounts','protect','refresh'].includes(k)))
+        throw Error('use a short pricing label, current personal key and {baskets,funds,amounts,protect,refresh}');
+      const {baskets=[],funds=[],amounts:selected={},protect=false,refresh=false} = options;
       // A selected group alone requests the two existing policy paths,
       // zero and full budget. Never choose an intermediate amount here.
       if (Array.isArray(selected) && (selected.some(k=>typeof k!=='string'||!k) ||
           new Set(selected).size!==selected.length))
         throw error('NOT_SUBMITTED','pricing','定投组不能重复。只选组键比较零额和预算，其他金额按组明确给出。');
       const amounts = Array.isArray(selected) ? Object.fromEntries(selected.map(k=>[k,[]])) : selected;
-      if (!Array.isArray(baskets) || (protect && (label+'-BTCUSDT-PERP').length > 64) ||
+      if (!Array.isArray(baskets) || !Array.isArray(funds) ||
+          typeof protect !== 'boolean' || typeof refresh !== 'boolean' || (protect && (label+'-BTCUSDT-PERP').length > 64) ||
           !amounts || Array.isArray(amounts) || typeof amounts !== 'object' ||
-          (!baskets.length && !Object.keys(amounts).length && !protect))
+          (!baskets.length && !funds.length && !Object.keys(amounts).length && !protect))
         throw Error('select spot baskets, monthly alternatives or a contract comparison');
       const check = current => {
         const allowed = selection(current);
+        if (new Set(funds).size !== funds.length || funds.some(k=>!allowed.funds?.includes(k) ||
+            current.work.fund_quote_groups[k].some(a=>!/^[A-Z][A-Z0-9-]{0,15}$/.test(a) || label.length+5+a.length>64)))
+          throw error('NOT_SUBMITTED','pricing','funds 只能用本轮 h.selection(p).funds 的不同组键，并给代码预留标签长度。');
         if (baskets.some(k=>!allowed.baskets.includes(k)) || new Set(baskets).size !== baskets.length)
           throw error('NOT_SUBMITTED','pricing','baskets 只能从 h.selection(p).baskets 选取，不能重复或用全部成员。当前可选 '+allowed.baskets.join('、'));
         if (Object.entries(amounts).some(([k,values])=>!allowed.monthly.includes(k) ||
@@ -2192,7 +2235,12 @@
       check(p);
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
+      const quotes = await fundQuotes(label,funds,p.work);
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts);
+      if (funds.length) q.funds = quotes;
+      for (const [key,row] of Object.entries(quotes)) {
+        if (monthly[key]) monthly[key].evidence=[...(monthly[key].evidence || []),...row.evidence];
+      }
       const missing = new Set();
       for (const policy of Object.values(p.work.policies || {})) {
         if (policy.kind!=='TOPUP') continue;
