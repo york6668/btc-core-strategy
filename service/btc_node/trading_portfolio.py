@@ -1,7 +1,8 @@
 """The joint decision and the specific exposures its choices depend on."""
 from __future__ import annotations
 
-from decimal import Decimal
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 
 from . import trading_accounts, trading_decisions as decisions
 from .codec import Conflict, identity, millis, utc
@@ -178,7 +179,40 @@ def holding_scenarios(view, selected, at):
     return result
 
 
-def _observed_position(view, asset, *, session=None, at=None):
+def _size_conversion(view, asset, position, source, at):
+    """Validate both clocks of a converted account mark for sub-cent sizing only."""
+    from . import binance_costs, binance_prices
+    marks = view.get('valuation_marks') or {}
+    book = marks.get(asset) or {}
+    fx = marks.get('USDT') or {}
+    if (not isinstance(book, dict) or not isinstance(fx, dict)
+            or book.get('currency') != 'USDT' or fx.get('currency') != 'USD'
+            or book.get('source') != source or position.get('mark_source') != source
+            or fx.get('source') != binance_prices.COINBASE + 'ticker'
+            or not all(isinstance(row.get(k), str) and row[k]
+                       for row in (book, fx) for k in ('price', 'as_of', 'received_at'))):
+        return None
+    # bookTicker is dated at receipt. The FX ticker dates its last trade.
+    # Both reads must be in this account window. Bound the total span as
+    # well, including a last trade that may just precede that window.
+    try:
+        start, end = utc(view['account_window_start']), utc(at)
+        trade, received = utc(fx['as_of']), utc(fx['received_at'])
+        observed = utc(book['received_at'])
+        if (not start <= observed <= end or not start <= received <= end
+                or utc(book['as_of']) != observed or trade > received
+                or max(observed, received) - min(observed, trade) > timedelta(minutes=1)
+                or not all(Decimal(row['price']).is_finite() and Decimal(row['price']) > 0 for row in (book, fx))):
+            return None
+        price, as_of = binance_costs.dollar_mark(asset, marks)
+        if price != Decimal(position['price_usd']) or utc(as_of) != utc(position['mark_as_of']):
+            return None
+    except (ValueError, TypeError, InvalidOperation, OverflowError):
+        return None
+    return {'book_at': book['received_at'], 'fx_trade_at': fx['as_of'], 'fx_received_at': fx['received_at']}
+
+
+def _observed_position(view, asset, *, session=None, at=None, size_only=False):
     row = view['holdings'][asset]
     pos = view.get('risk_account', {}).get('cost_account', {}).get('positions', {}).get(asset, {})
     start = view.get('account_window_start')
@@ -205,6 +239,20 @@ def _observed_position(view, asset, *, session=None, at=None):
                 or not price == Decimal(mark.get('price') or '0') == Decimal(session['price_usd'])):
             return None
         result['regular_close'] = {**session, 'account_received_at': mark['received_at']}
+    elif size_only and at:
+        if max(utc(pos['mark_as_of']), utc(row['as_of'])) > utc(at):
+            return None
+        from . import binance_prices
+        source = binance_prices.spot_book_url(asset + 'USDT')
+        mark = view.get('valuation_marks', {}).get(asset, {})
+        if not isinstance(mark, dict):
+            return None
+        if (pos.get('mark_source') == source or mark.get('currency') == 'USDT'
+                or utc(pos['mark_as_of']) < utc(start)):
+            conversion = _size_conversion(view, asset, pos, source, at)
+            if not conversion:
+                return None
+            result['conversion'] = conversion
     elif millis(pos['mark_as_of']) < millis(start):
         return None
     return result
@@ -366,7 +414,7 @@ def holding_scope(view, selected, *, at):
     # Compare the combined carrying amount before rounding tiny balances.
     observations, total = {}, Decimal(0)
     for asset in sorted(unmatched):
-        pos = _observed_position(view, asset)
+        pos = _observed_position(view, asset, at=at, size_only=True)
         if not pos:
             continue
         amount = Decimal(pos['quantity']) * Decimal(pos['price_usd'])

@@ -996,7 +996,8 @@ def portfolio_holdings(db, account_ref, *, run, snapshots=None):
     closes = binance_prices.regular_closes(snapshot, run['known_at'])
     view['regular_closes'] = closes
     view['sale_capacity'] = trading_portfolio.sale_capacity(view, account, risk, run['known_at'])
-    view['valuation_marks'] = {k: v for k, v in account.get('valuation_marks', {}).items() if k in closes}
+    view['valuation_marks'] = {k: v for k, v in account.get('valuation_marks', {}).items()
+                               if k in closes or k in view.get('holdings', {}) or k == 'USDT'}
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
     return view
 
@@ -1029,7 +1030,9 @@ def holding_risk_basis(view, inputs, at):
             for key in ('regular_close', 'proxy_close'):
                 if key in mark:
                     marks[asset][key] = {k: mark[key][k] for k in ('session', 'price_usd', 'valid_until')}
-    # A refreshed clock alone cannot change the economic question.
+    # Recompute the aggregate on every read. Only membership below the
+    # threshold is decision-relevant. The account separately binds quantities.
+    coverage.pop('combined_usd', None)
     risks['spot_scope'] = {**coverage, 'observed_size': sorted(coverage.get('observed_size', ()))}
     risks['spot_exit'] = {asset: {**{k: row.get(k) for k in ('free', 'locked', 'wallets', 'gaps', 'order_count')},
                                  'fees': {unit: fee['taker_pct'] for unit, fee in row['fees'].items()}}

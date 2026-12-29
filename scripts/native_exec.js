@@ -1187,6 +1187,20 @@
       return {baskets:Object.keys(w.spot_comparisons || {}),
         monthly:Object.keys(w.policies || {}).filter(k=>w.policies[k]?.kind === 'MONTHLY')};
     }
+    function spotOptions(personal) {
+      const scope = personal?.work?.spot?.assessment_scope;
+      if (!Array.isArray(scope?.required)) throw Error('read work.spot.assessment_scope for the current holdings');
+      const valuations = Object.entries(scope.by_valuation || {});
+      const marks = Object.entries(scope.by_account_mark || {});
+      return Object.fromEntries(scope.required.map(asset=>{
+        const options = valuations.filter(([,assets])=>assets.includes(asset)).map(([source])=>({source}));
+        for (const [source,group] of marks) if (Object.hasOwn(group,asset))
+          options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD'});
+        if (Object.hasOwn(scope.observed_size || {},asset))
+          options.push({basis:'OBSERVED_SIZE',only:'HOLD'});
+        return [asset,options.length ? options : [{only:'UNRESOLVED'}]];
+      }));
+    }
     function sheet(view) {
       if (!view?.work || !view.changes?.key) throw Error('use the original work view');
       const main = concise(view);
@@ -1216,6 +1230,7 @@
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
       return {pricing:{...selection(view),order:'先按所选键 h.pricing(标签,p,选项)，后按需 h.sample(原项)。取样后更新 p，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
+        spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         open_questions:view.work.spot?.open_questions,
         case_basis:'在 market_refs 内独立选择本组 valuation/名称作 case_basis 和 ranking_basis，自动取本轮原文。资金缺口单独判断。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
@@ -1252,13 +1267,13 @@
         const method = await guide('公开提交','行情核对');
         const fields = await spec('public.macro','public.btc_window','market.result',
           'market.thesis_reviews','market.condition_reviews');
-        return {sheet:work,method,fields};
+        return {sheet:work,method,fields,topics:[...topics]};
       }
       const due = view.protection_due?.items?.length;
       const method = due ? await guide('个人提交','复评提交') : await guide('个人提交');
       const fields = await spec('portfolio_decision.choice','portfolio_decision.decisions',
         'portfolio_decision.reuse','hedge_advice.result',...(due ? ['review','book_quote.comparison'] : []));
-      return {sheet:work,method,fields};
+      return {sheet:work,method,fields,topics:[...topics]};
     }
     function closed(view, periods) {
       // Unscheduled comparisons end at an already closed interval. Never
@@ -2164,7 +2179,7 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, selection, copy,
+      open, get, put, fields, guide, spec, sheet, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, selection, copy,
       offers, sale, checks, notices, receiver, cursor, attempt, readback, sample, measured, assess, writing, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),

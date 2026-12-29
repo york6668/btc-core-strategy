@@ -232,6 +232,18 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
     return {**fields, 'evidence': sources}
 
 
+def _independent_assessments(assessments, valuations):
+    # Do not silently choose between two different judgements of one product.
+    result = {}
+    for name, part in assessments.items():
+        text = part['assessment'] if isinstance(part, dict) and set(part) == {'assessment'} else part
+        if name not in valuations:
+            result[name] = text
+        elif not isinstance(text, str) or not text.strip() or text != valuations[name].get('assessment'):
+            raise ValueError('conflicting judgement for ' + name + '. Use only valuations for the product')
+    return result
+
+
 def market(db, run, params):
     """Expand a review inside the original market transaction, before any writes."""
     from . import trading, trading_brief
@@ -275,11 +287,7 @@ def market(db, run, params):
         for name, item in values.items()})
     body['valuations'] = expanded
     if isinstance(body.get('assessments'), dict):
-        body['assessments'] = {name: part['assessment'] if isinstance(part, dict) and set(part) == {'assessment'}
-                               else part for name, part in body['assessments'].items()}
-    if set(body.get('assessments', {})).intersection(expanded):
-        raise ValueError('put the price judgement only in valuations for ' +
-                         ', '.join(sorted(set(body['assessments']).intersection(expanded))))
+        body['assessments'] = _independent_assessments(body['assessments'], expanded)
     refs.extend(proofs(body))
     return {**packet, 'result': body, 'expected_version': version, 'evidence': unique(refs)}
 

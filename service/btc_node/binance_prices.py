@@ -982,10 +982,14 @@ def archived_perpetual(ranges):
     return result
 
 
+def spot_book_url(pair):
+    return SPOT + 'ticker/bookTicker?' + urlencode({'symbol': pair})
+
+
 def ticker(pair):
     if not re.fullmatch('[A-Z0-9]{3,32}', pair):
         raise ValueError('invalid spot pair')
-    content, receipt = get(SPOT + 'ticker/bookTicker?' + urlencode({'symbol': pair}))
+    content, receipt = get(spot_book_url(pair))
     data = json.loads(content)
     if data.get('symbol') != pair or min(Decimal(data[k]) for k in ('bidPrice', 'askPrice', 'askQty')) <= 0:
         raise ValueError('no executable native book')
