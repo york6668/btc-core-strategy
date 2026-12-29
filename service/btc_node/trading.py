@@ -4692,7 +4692,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
                 register_notification(db, member, {'reason': reason, 'change': item['change']}, assessed_change=True)
             outcome = 'REPORT_REQUIRED'
         # Reconcile only after any replacement notice exists in this transaction.
-        delivery.reconcile_reverted_updates(db, target, base=base, portfolio=joint)
+        delivery.reconcile_reverted_updates(db, target, base=base, portfolio=joint,
+                                           unchanged_spot_risk=unchanged_spot_risk)
     comparison_ready = bool(current_binding and base and base.get('report_id') and joint
                             and joint['payload']['market'] == snapshot['market_binding']
                             and joint['payload'].get('allocation_method') == trading_decisions.ALLOCATION_METHOD)

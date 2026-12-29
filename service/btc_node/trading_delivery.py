@@ -3263,7 +3263,7 @@ def _unsent_spot(db, item, original, reports):
     return True
 
 
-def _superseded_spot(db, objects, item, base, portfolio, candidates, reports):
+def _superseded_spot(db, objects, item, base, portfolio, candidates, reports, *, unchanged_spot_risk=None):
     # Only the automatically compared action is replaceable. Separate risk
     # judgements, manual excerpts and uncertain attempts remain outstanding.
     if (item['change']['impact'] != 'PLAN' or item['decision']['version'] >= portfolio['version']
@@ -3272,11 +3272,19 @@ def _superseded_spot(db, objects, item, base, portfolio, candidates, reports):
             or not portfolio['payload'].get('spot_discipline') or not trading_portfolio.effective(portfolio, stamp())):
         return None
     displayed = trading_report.displayed_modules(base)['allocation']
-    change = _spot_change(base, portfolio, displayed)
+    # Use the same comparison as the assessment that creates a replacement.
+    # A reviewed wording difference cannot keep an unsent, reverted plan alive.
+    review = unchanged_spot_risk
+    if review is not None and (not matches_spot_risk_review(review, base, portfolio)
+                               or not isinstance(review.get('reason'), str) or not review['reason'].strip()):
+        return None
+    change = _spot_change(base, portfolio, displayed, review)
     if change == item['change']:
         return None
     proof = {'kind': 'SPOT_REVERTED_BEFORE_DISPATCH', 'base_report_id': base['report_id'],
              'original': item['decision'], 'portfolio': trading_decisions.binding(portfolio), 'checked_at': stamp()}
+    if review and not change:
+        proof['unchanged_spot_risk'] = review
     if change:
         # The same open change has a stable identity across adoptions. When
         # A -> B -> A was never sent, the current adoption can point back to
@@ -3301,7 +3309,7 @@ def _superseded_spot(db, objects, item, base, portfolio, candidates, reports):
     return proof
 
 
-def reconcile_reverted_updates(db, destination, *, base=None, portfolio=None):
+def reconcile_reverted_updates(db, destination, *, base=None, portfolio=None, unchanged_spot_risk=None):
     """Withdraw obsolete, provably unsent changes against the same actual display."""
     from .trading import MARKET
     entries = list(_records(db, destination))
@@ -3332,7 +3340,8 @@ def reconcile_reverted_updates(db, destination, *, base=None, portfolio=None):
     for item in candidates:
         try:
             if item['subject'] == 'spot':
-                proof = _superseded_spot(db, objects, item, base, portfolio, candidates, reports)
+                proof = _superseded_spot(db, objects, item, base, portfolio, candidates, reports,
+                                         unchanged_spot_risk=unchanged_spot_risk)
             else:
                 proof = _reverted_basket(objects, item, base, portfolio)
         except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
