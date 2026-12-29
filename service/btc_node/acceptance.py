@@ -132,6 +132,7 @@ def observe(db, method, params, result, request_digest, result_digest, at):
                     entry['attempt'] = identity(attempt)
                 if result.get('status') == 'DELIVERED' and result.get('receipt_link'):
                     from .trading import material_key
+                    from .trading_delivery import MATCHED_DISPLAYS
                     confirmed = (db.metadata(material_key(run)) or {}).get('confirmed_reports', ())
                     if {'report_id': report_id, 'attempt_id': attempt} in confirmed:
                         entry['link'] = identity(result['receipt_link'])
@@ -147,7 +148,7 @@ def observe(db, method, params, result, request_digest, result_digest, at):
                         choice = lead.get('choice') or {}
                         if (not document.get('limited') and result.get('run_ref') == run
                                 and 'response_needed' in choice and lead.get('source') in result.get('decisions', ())
-                                and result.get('text_match') in ('EXACT', 'PLATFORM_URL_MARKUP')):
+                                and result.get('text_match') in MATCHED_DISPLAYS):
                             from .trading_report import response_text
                             visible = receipt.get('assistant', {}).get('body', '')
                             if response_text(choice) in visible:

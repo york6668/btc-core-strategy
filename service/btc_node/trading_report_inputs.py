@@ -556,7 +556,7 @@ def consolidate_observations(document, notices, coverage):
         changes['allocation.spot'] = [rest]
     if not changes:
         return False
-    document['presentation'] = {**presentation, 'shorten': {**presentation.get('shorten', {}), **changes}}
+    document['presentation'] = {**presentation, 'deduplicated': {**presentation.get('deduplicated', {}), **changes}}
     return True
 
 
@@ -566,7 +566,7 @@ def consolidate_allocation(document, records, notices, coverage):
     if not _can_consolidate(document):
         return
     presentation = document.get('presentation', {})
-    others = presentation.get('shorten', {})
+    others = presentation.get('deduplicated', {})
     if (not isinstance(coverage, dict)
             or any(not isinstance(c, dict) or not isinstance(c.get('excerpt', ''), str) for c in coverage.values())):
         return
@@ -589,7 +589,7 @@ def consolidate_allocation(document, records, notices, coverage):
             check_allocation_amounts(subject, text, document['allocation_terms'][subject])
         except Conflict:
             return
-    document['presentation'] = {**presentation, 'shorten': {**others, **cuts}}
+    document['presentation'] = {**presentation, 'deduplicated': {**others, **cuts}}
     return True
 
 

@@ -424,7 +424,11 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             limited = coverage.get('observed_size', {})
             if (review['basis'] != 'OBSERVED_SIZE' or action != 'HOLD' or not assets <= limited.keys()
                     or 'source' in review or 'quote' in review):
-                raise Conflict('use OBSERVED_SIZE only for an explicit HOLD of observed_size assets without a valuation claim')
+                raise Conflict('check ' + ', '.join(sorted(assets)) + ' in work.spot.assessment_scope. '
+                               'OBSERVED_SIZE requires HOLD, no source or quote, and only assets in observed_size. '
+                               'Outside observed_size: ' + (', '.join(sorted(assets - limited.keys())) or 'none') +
+                               '. For by_valuation omit basis and use its source and exact assessment as quote. '
+                               'Review unsupported instruments separately')
             source = {'basis': 'OBSERVED_SIZE', 'observed_size': {a: limited[a] for a in sorted(assets)}}
         elif action != 'UNRESOLVED':
             peers = coverage['by_valuation'].get(review.get('source'), ())

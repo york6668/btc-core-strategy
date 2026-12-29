@@ -392,9 +392,15 @@ def present(document, presentation):
     return {**document, 'presentation': presentation}
 
 
+def display_edits(document):
+    """Only intraday cuts omit content. Deduplication keeps the material in this edition."""
+    presentation = document.get('presentation') or {}
+    return {**presentation.get('shorten', {}), **presentation.get('deduplicated', {})}
+
+
 def displayed_modules(document):
     """Text actually shown under each item, independent of the full decision copy and the lead."""
-    shorten = document.get('presentation', {}).get('shorten', {})
+    shorten = display_edits(document)
     sections = document['modules']
     if shorten:
         sections = {name: {item: '\n\n'.join(shorten[name + '.' + item]) if name + '.' + item in shorten else text

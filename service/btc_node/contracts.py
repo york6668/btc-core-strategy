@@ -416,7 +416,7 @@ TRADING_FIELDS = {
     'source': ({'digest': TEXT, 'digests': {'type': 'array', 'items': TEXT, 'maxItems': 16}, 'spot_utc_day': {**TEXT, 'description':
                 'For a registered Binance spot daily kline, calculate turnover and net taker buying in quote units '
                 'for one closed UTC day (YYYY-MM-DD). Omit for the unchanged original.'},
-                'macro': {**OBJECT, 'description': 'Read the exact original FRED series dates or FOMC press conference PDF.'}},
+                'macro': {**OBJECT, 'description': 'Read the original FRED dates, FOMC transcript, EFFR table or CME_FED_FUNDS bulletin.'}},
                []),
     'research_result': ({'object_id': TEXT, 'version': BUSINESS_VERSION, 'digest': TEXT}, ['object_id','version','digest']),
     'evidence': ({'source': TEXT, 'url': TEXT, 'observed_at': TIME, 'retrieved_at': TIME, 'content': TEXT},

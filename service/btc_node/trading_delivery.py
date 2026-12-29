@@ -18,6 +18,7 @@ OBLIGATION = 'trading/feedback/'
 PERSONAL_FEEDBACK = 'trading-personal-feedback'
 DAY = ZoneInfo('Asia/Tokyo')
 HASH = re.compile(r'[a-f0-9]{64}')
+MATCHED_DISPLAYS = ('EXACT', 'TERMINAL_LF_ONLY', 'PLATFORM_URL_MARKUP')
 URL_TOKEN = re.compile(r'\ue200url\ue202([^\ue200\ue201\ue202]+)\ue202(https?://[^\ue200\ue201\ue202]+)\ue201')
 SECRET = re.compile(r'(?i)authorization\s*:|cookie\s*:|(?:api[_-]?key|password|access[_-]?token)\s*[:=]|钱包助记词')
 
@@ -252,7 +253,7 @@ def receipt_link(report, run_ref, destination):
     request = receipt.get('request_ref')
     attempt = report.get('attempt') or {}
     archived = 'artifact_digest' in report
-    if (report.get('status') != 'DELIVERED' or report.get('text_match') not in {'EXACT', 'PLATFORM_URL_MARKUP'}
+    if (report.get('status') != 'DELIVERED' or report.get('text_match') not in MATCHED_DISPLAYS
             or not thread or (archived and thread != destination['thread_id'])
             or not message or not request or request == message
             or receipt.get('schema') != 'BTC_CLOUD_READBACK_V5' or receipt.get('absence_confirmed') is not False
@@ -320,10 +321,11 @@ def report_base(db, destination, *, identity_only=False, stored=False):
         return {'report_id': displayed['report_id']}
     record = _by_id(db, displayed['report_id'], REPORT)['payload']
     base = {**record['document'], **displayed, **_readback_times(record), 'decisions': record['decisions']}
-    if not stored and base.get('presentation', {}).get('shorten'):
+    if not stored and (edits := trading_report.display_edits(base)):
         base['modules'] = trading_report.displayed_modules(base)
-        base['_excerpted_items'] = list(base['presentation']['shorten'])
-        base['presentation'] = {k: v for k, v in base['presentation'].items() if k != 'shorten'}
+        base['_excerpted_items'] = list(edits)
+        base['presentation'] = {k: v for k, v in base['presentation'].items()
+                                if k not in ('shorten', 'deduplicated')}
     if 'feedback_assessment' in record:
         base['feedback_assessment'] = record['feedback_assessment']
     # The receipt preceding a cutover may have shown the constraints
@@ -2065,7 +2067,8 @@ def attempt_review(db, *, destination, run_ref, attempt):
         receipt = report['receipt']
         if receipt['attempt_id'] != sent['attempt_id']:
             raise Conflict('the final receipt belongs to a different attempt')
-        return {**result, 'checked_at': receipt['checked_at'], 'completed_at': receipt['assistant']['completed_at']}
+        return {**result, 'checked_at': receipt['checked_at'], 'completed_at': receipt['assistant']['completed_at'],
+                'receipt_link': receipt_link(report, run_ref, destination), 'text_match': report['text_match']}
     if not row['active'] or state not in ('SENDING', 'UNKNOWN', 'CORRECTION_REQUIRED'):
         return result
     original = sent.get('request')
@@ -2073,7 +2076,7 @@ def attempt_review(db, *, destination, run_ref, attempt):
     if original:
         binding['request'] = {k: original[k] for k in ('request_ref', 'request_started_at')}
     return {**result, 'destination': _receiver(report), 'attempt': binding,
-            'body_hash': report['body_hash'], 'body': _body(db, report),
+            'body_hash': report['body_hash'], 'body': _body(db, report), 'request_prefix': _request_body(''),
             'transport': report.get('transport'), 'unconfirmed': report.get('unconfirmed')}
 
 
@@ -2088,6 +2091,16 @@ def check_displayed_correction(db, destination, original, event):
             draft = _by_id(db, original['report_id'], REPORT)['payload']
             if draft.get('document', {}).get('corrects') != event:
                 raise Conflict('replace the outstanding draft of this correction')
+
+
+def spot_in_lead(document, decision, passage, body):
+    """Accept only a whole adopted spot passage in this portfolio's actual lead."""
+    joint = (document or {}).get('portfolio_conclusion') or {}
+    return bool(decision and decision.get('kind') == 'PLAN'
+                and decision.get('object_id') == trading_portfolio.OBJECT_ID
+                and joint.get('source') == decision and passage
+                and passage in trading_report.spot_lead_passages(document)
+                and trading_report.portfolio_lead(joint) in body)
 
 
 def _check_decision_coverage(db, obligation, decisions, body, coverage, position_line=None, document=None):
@@ -2147,7 +2160,9 @@ def _check_decision_coverage(db, obligation, decisions, body, coverage, position
         if coverage is not None:
             _exact(coverage, 'excerpt', 'displayed investment change')
             excerpt = _text(coverage['excerpt'], 'displayed investment change')
-        if change['after'] not in excerpt or not any(excerpt in text for text in visible):
+        in_lead = (subject == 'spot' and change['path'] == 'allocation.spot'
+                   and spot_in_lead(document, ref, excerpt, body))
+        if change['after'] not in excerpt or not (in_lead or any(excerpt in text for text in visible)):
             raise Conflict('show the material judgement or its reviewed excerpt in the affected report item')
         return
     if subject == trading_policy.POSITION_SUBJECT and origin and position_line and ref:
@@ -2203,7 +2218,9 @@ def covered_updates(notices, destination, decisions, document, body):
                 and decision in decisions and change.get('impact') in {'PLAN', 'RISK', 'VALUE'}
                 and change.get('base_report_id') == document['base_report_id'] and change.get('path') == path
                 and path not in document.get('pending_review', {}) and change.get('after')
-                and change['after'] in allocation.get(subject, '') and change['after'] in body):
+                and (change['after'] in allocation.get(subject, '') or
+                     subject == 'spot' and spot_in_lead(document, decision, change['after'], body))
+                and change['after'] in body):
             yield item
 
 
@@ -2225,6 +2242,12 @@ def _intact_edition(db, report):
                      report['decisions'], report['complete'], report.get('support'), report.get('supersedes'),
                      report.get('decision_coverage'), report.get('position_line'), _receiver(report))
     return key == report['report_id'] and trading_report.render(report['document']) == _body(db, report)
+
+
+def check_receiver_edition(route, document, complete):
+    if route['first_report_due'] and (not complete or document.get('limited')
+                                      or (document.get('presentation') or {}).get('shorten')):
+        raise Conflict('send the complete current edition to the new receiver before intraday excerpts')
 
 
 def prepare(db, *, destination, body, document, decisions, obligation_ids, reason, run_ref, complete,
@@ -2267,8 +2290,8 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
             or any(not isinstance(value, dict) for value in decision_coverage.values())):
         raise ValueError('decision coverage requires an original obligation and its exact displayed explanation')
     route = receiver(db, destination)
-    if route['first_report_due'] and not support and (not complete or (document.get('presentation') or {}).get('shorten')):
-        raise Conflict('send the complete current edition to the new receiver before intraday excerpts')
+    if not support:
+        check_receiver_edition(route, document, complete)
     key = _frozen_id(destination, body_hash, document, obligation_ids, decisions, complete, support,
                      supersedes, decision_coverage, position_line, route['receiver'])
     prior = Entities(db).get('DELIVERY', key)

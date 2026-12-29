@@ -525,6 +525,9 @@ def _rate_expectation(terms, evidence, at):
     if future is not None:
         if not isinstance(future, dict):
             raise ValueError('identify the monthly Fed funds contract used before the cutoff')
+        if any(not isinstance(future.get(k), dict) or future[k].get('type') != 'BLOB'
+               or future[k] not in sources for k in ('price_source', 'effr_source')):
+            raise ValueError('cite both the actual price_source and effr_source or omit fed_funds')
         effective = date.fromisoformat(_text(future.get('effective_on'), 'first date at the expected new rate'))
         if (future.get('contract_month') != effective.strftime('%Y-%m')
                 or _time(future.get('known_at'), 'known futures price time') > cutoff):
@@ -534,6 +537,7 @@ def _rate_expectation(terms, evidence, at):
         days = monthrange(effective.year, effective.month)[1]
         change = (100 - quote - prior) * 100 * days / (days - effective.day + 1)
         result['fed_funds'] = {'price': _amount_text(quote), 'effr_pct': _amount_text(prior),
+                               'price_source': future['price_source'], 'effr_source': future['effr_source'],
                                'effective_on': effective.isoformat(), 'contract_month': future['contract_month'],
                                'known_at': future['known_at'], 'implied_change_bp': _amount_text(change.quantize(Decimal('.01')))}
     return result

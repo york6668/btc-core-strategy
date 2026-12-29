@@ -10,12 +10,14 @@
 
 ```javascript
 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}
-const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
+const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 ```
 
 `h.copy(对象)` 复制当前 JSON。本机单元不用 structuredClone、Buffer 或 Node。一次按需查字段 `text(await h.spec("public.btc_window","public.macro","market.condition_reviews"))`。仅要一个字段时用 方法名.字段名，需全部字段才用短方法名。目录用 `await h.spec()`。同版原件按需 `text(await h.guide('行情核对','公开提交'))`，目录用 `await h.guide()`。同一问题已核资料不再展开。先读适用提交方法，不把整章、完整接口和大批原件反复输出。具体证据不足时再查对应原件和专业章节。
 
 ## 同轮取证和等待
+
+同轮禁止网页搜索和 HTML 取证。利率原件按「公开提交」用 `h.get('public',{macro:{source:'EFFR'}})` 或 `CME_FED_FUNDS`。新取得的其他公开结构化原件用 `h.sources(标签,原件数组)`，先核返回的 view 和 evidence。只有收到明确业务校验退回并附恢复提示，才用 `h.draft('market' 或 'portfolio_decision',原标签)` 取原稿核错并按新标签交修订，绝不重发未知操作。
 
 1. 公开阶段只用本机正式公开接口与结构化原件。`const v=await h.open()` 先登记，再一次取证并读公开底稿，不提前或并发读后续项。用 `text(h.concise(v))` 读变化、到期、行情、周期反证。windows 按 periods 和 sources 分组，按每个来源的 fields 逐列对应 measurements，保留独立时间、缺值与实际覆盖。
 2. 同单元核 `h.concise(v,'prices')` 的逐项估值、经营缺口和反证，`h.concise(v,'base')` 同时给已核公开底稿、风险、情景、原件、挂牌品种报价、底层股、基金历史与资金流依据。首读主视图按有效性给 `prior_fund_flow`、`prior_fund_flow_window`、`fund_flow_basis` 和 `source_index` 的原件引用。按实际经济日、版本及可用范围比较，宏观的前次读数不当成本轮新证。需补证时在补完的同一单元读 base。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。字段路径从原公开或个人对象根开始，也可按 `work` 和公开 `writing` 原路径取。h.fields 返回数组，各项为 {path,present,value}，按 present 核存在性。已有 v 时直接读 v.work，不要为猜字段反复取公开全文。`v.current_market` 只有引用，直接可读的判断在 `v.work.previous`。原估值只用于查证，用 h.fields 查 `['current_market','payload','result','valuations',名称]`。只取一项时不要将所有原件目录和全文同时打印。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。
@@ -48,6 +50,8 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 独立评经营、权利、净价、风险、同资金同期限备选和执行条件。区分有依据等待、价值未决、资金待核和确定不足。分别核现有持仓、定投、额外补仓与保护，再核组合。按需选产品估值、账户与成本、定投与存量、补仓与资金、保护、组合采用。组合逐项明确评估或沿用，REVISE、NEW、REPRICE、ADDITIONAL 不得复用。保护按真实风险期限、成交深度、成本和到期效果核实。
 
 ## 报告、投递和下一轮
+
+核原生发送回执并登记受理后，直接用 `text(await h.readback(标签,report_id,attempt_id,本人核验身份))` 在原地址核对并登记。仅以 DELIVERED 和实收链接结案。未确认按原生投递回执处理，不用 wait_threads 等待 ChatGPT，不重发。
 
 采用后依交付提交核反馈。仅证实原生满载且明确未派发，按成稿与实收和原生投递回执自动创建或绑定同账户私人会话。PREPARE 只准备普通空白页，CREATE 才提交一次标记，RECONCILE 只查原结果。新地址首份发送最新完整报告，承接有效未结。未知操作沿原地址核实。报告只按本人已授权目的地发出，原回读核正文后才算送达，禁止用网页发送报告。
 

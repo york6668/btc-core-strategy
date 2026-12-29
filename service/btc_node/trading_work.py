@@ -79,6 +79,20 @@ def live_premises(db, run, snapshot, record):
                     withdrawn[field] = 'REASSESS_PRICE'
         renew[name] = withdrawn
         values[name] = omit(row, *withdrawn, 'evidence')
+    rate = result.get('rate_expectation')
+    if rate:
+        from .trading_macro import check_rate_quote
+        try:
+            check_rate_quote(db, rate)
+            for ref in rate['evidence']:
+                if ref['type'] == 'BLOB':
+                    digest = ref['digest'].removeprefix('sha256:')
+                    meta = db.metadata('trading.public.' + digest) or {}
+                    if not source_available(db, run, digest, meta, snapshot=snapshot):
+                        raise ValueError('rate evidence unavailable. Reassess from active sources')
+        except ValueError as issue:
+            result = omit(result, 'rate_expectation')
+            renew['rate_expectation'] = str(issue)
     if not renew:
         return record, renew
     payload = {**record['payload'], 'result': {**result, 'valuations': values}}
@@ -131,8 +145,11 @@ def public(context, changes):
         if prior.get('fund_flow'):
             summary['assessments'].update(select(assessments, 'BTC_ETF'))
             summary['fund_flow'] = prior['fund_flow']
-        summary.update(select(prior, 'fund_flow_window'))
-    return {'previous': summary, 'cycle': cycle, 'review': context.get('review'),
+        summary.update(select(prior, 'fund_flow_window', 'rate_expectation'))
+    review = context.get('review')
+    if not active and review and 'rate_evidence_clocks' in review:
+        review = omit(review, 'rate_evidence_clocks')
+    return {'previous': summary, 'cycle': cycle, 'review': review,
             **({'source_index': select(index, 'market', 'macro_sources', 'fund_flow_sources',
                                        'unreadable_source_digests'),
                 **select(context, 'fund_flow_basis')} if active else {}),

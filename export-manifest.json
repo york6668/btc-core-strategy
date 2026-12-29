@@ -185,7 +185,8 @@
     "skill/btc-core-strategy/scripts/v4/storage.py",
     "skill/btc-core-strategy/scripts/v4/strategy_validation.py",
     "tasks/hourly.md",
-    "scripts/native_exec.js"
+    "scripts/native_exec.js",
+    "scripts/native_entry.js"
   ],
   "content_contract": {
     "node_schema": 2,

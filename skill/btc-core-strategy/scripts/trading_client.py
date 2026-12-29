@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 
 from native_usage import require_admission
@@ -36,6 +37,7 @@ def native_fields():
                            'items': {'type': 'string', 'enum': list(BTC_VENUES)}}}, [*names, 'venues']),
         'bitstamp_window': obj(interval, names),
         'macro': {'oneOf': [
+            obj({'source': {'enum': ['EFFR', 'CME_FED_FUNDS']}}, ['source']),
             obj({'source': {'const': 'FRED'}, 'series': {'type': 'array', 'minItems': 1, 'maxItems': 20,
                  'uniqueItems': True, 'items': {'type': 'string', 'pattern': '^[A-Z][A-Z0-9_]{0,63}$'}},
                  'start': day, 'end': day}, ['source', 'series', 'start', 'end']),
@@ -301,6 +303,7 @@ def bitstamp_request(query, public, call, run_key):
 def macro_request(query, public, call, run_key):
     """Read an immutable original first. Do not treat a ZIP response as failed text retrieval."""
     import base64
+    from http.client import HTTPException
     from urllib.request import urlopen
     from btc_node import trading_macro
     url = trading_macro.endpoint(query)
@@ -317,7 +320,7 @@ def macro_request(query, public, call, run_key):
             data = response.read(1_499_995)
             if response.geturl() != url or not data or len(data) > 1_499_994:
                 raise ValueError('check original location and receipt size')
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, HTTPException) as exc:
         code = getattr(exc, 'code', None)
         return {'ok': True, 'result': {'status': 'SOURCE_UNAVAILABLE', 'requested': query, 'url': url,
                 'next': 'LIMITED' if code in (401, 403, 429) else 'CHECK_COVERAGE',
@@ -548,6 +551,62 @@ def with_readback_hash(params):
     return {**params, 'receipt': {**receipt, 'review': {**review, 'display_hash': digest}}}
 
 
+_EDITABLE = {'trading.market', 'trading.portfolio_decision'}
+
+
+def _draft_folder(root, run_id):
+    if not re.fullmatch('[a-fA-F0-9-]{36}', run_id):
+        raise ValueError('a native run is required')
+    folder = root / 'run-work' / run_id
+    if folder.parent.is_symlink() or folder.is_symlink():
+        raise ValueError('unexpected run work link')
+    return folder
+
+
+def _rejected_input(root, run, native, request, response):
+    """Keep a rejected *decision* editable until this same run finishes.
+
+    No transport failures, dispatches, account captures or successes enter
+    this path. The original business rejection always remains a rejection.
+    """
+    method = request['method']
+    key = request.get('worksheet_key')
+    if (method not in _EDITABLE or not native or not key or response.get('ok') is not False
+            or response.get('effect') == 'UNKNOWN' or response.get('error') not in ('Conflict', 'ValueError')):
+        return response
+    owner = run['run_id']
+    if not re.fullmatch('hourly:' + re.escape(owner) + ':' + method[8:] + ':[A-Za-z0-9_-]{1,64}',
+                        request.get('operation_id') or ''):
+        return response
+    content = json.dumps({'run': owner, 'thread': native, 'commit': run['commit'], 'input': request},
+                         ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+    digest = hashlib.sha256(content).hexdigest()
+    folder = _draft_folder(root, owner)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+        f.write(content)
+    os.replace(f.name, folder / ('rejected-' + digest + '.json'))
+    return {**response, 'rejected_input': digest}
+
+
+def _read_rejected(root, run, native, ref):
+    if (not native or set(ref) != {'digest', 'operation_id'} or
+            not re.fullmatch('[a-f0-9]{64}', ref.get('digest') or '')):
+        raise ValueError('use the original local rejection receipt')
+    path = _draft_folder(root, run['run_id']) / ('rejected-' + ref['digest'] + '.json')
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('missing original rejected decision')
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != ref['digest']:
+        raise ValueError('rejected input changed')
+    item = json.loads(data)
+    raw = item['input']
+    if (item['run'] != run['run_id'] or item['thread'] != native or item['commit'] != run['commit']
+            or raw['operation_id'] != ref['operation_id'] or raw['method'] not in _EDITABLE):
+        raise ValueError('read only this native operation and release')
+    return {'ok': True, 'result': {'key': raw['worksheet_key'], 'body': raw['params']}}
+
+
 def request(config, run_id, arguments, stdin):
     key = hashlib.sha256(run_id.encode()).hexdigest()
     root = Path(config['release_root']).resolve()
@@ -567,8 +626,17 @@ def request(config, run_id, arguments, stdin):
     if method.removeprefix('trading.') in _DEDICATED:
         raise ValueError('this operation uses its dedicated host entry')
     params = value.get('params', {})
-    if not isinstance(params, dict) or 'run_ref' in params or set(value) - {'method', 'params', 'operation_id'}:
+    extras = set(value) - {'method', 'params', 'operation_id'}
+    if (method in _EDITABLE and extras == {'worksheet_key'} and isinstance(value['worksheet_key'], str)
+            and re.fullmatch('[0-9a-f]{64}', value['worksheet_key'])
+            and (method != 'trading.market' or isinstance(params, dict) and params.get('work') == value['worksheet_key'])):
+        extras.clear()
+    if not isinstance(params, dict) or 'run_ref' in params or extras:
         raise ValueError('supply only the method, its parameters and the stable write identity')
+    if method == 'trading.rejected_input':
+        if 'operation_id' in value:
+            raise ValueError('read the existing rejection without submitting an operation')
+        return _read_rejected(root, run, native, params)
 
     if method == 'trading.record_delivery':
         params = with_readback_hash(params)
@@ -691,4 +759,10 @@ def request(config, run_id, arguments, stdin):
         params = {**params, 'expected_destination': config['report_destination']}
     if method == 'trading.research' and params.get('outcome') is not None:
         params = {**params, 'outcome': read_native_result(config, root, params['outcome'], receiving_run=run)}
-    return call(method, params, value.get('operation_id'))
+    response = call(method, params, value.get('operation_id'))
+    if method in _EDITABLE and not response.get('ok') and 'worksheet_key' in value:
+        try:
+            return _rejected_input(root, run, native, value, response)
+        except (OSError, ValueError, TypeError):
+            return {**response, 'draft_unavailable': True}
+    return response

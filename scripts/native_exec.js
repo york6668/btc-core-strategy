@@ -409,23 +409,24 @@
       problem.key = key;
       return problem;
     }
-    async function request(method, params, label) {
+    async function request(method, params, label, worksheetKey) {
       if (!/^[a-z_]+$/.test(method) || !params || Array.isArray(params) || typeof params !== 'object')
         throw Error('supply the short method name and a parameter object');
-      const read = readable.includes(method);
+      const read = readable.includes(method) || method === 'rejected_input';
       if (read ? label !== undefined : !/^[a-zA-Z0-9_-]{1,64}$/.test(label ?? ''))
         throw Error(read ? 'no write identity on reads' : 'stable operation label required');
       const operation = read ? null : 'hourly:' + pin.run_id + ':' + method + ':' + label;
       const value = {method:'trading.' + method, params};
       if (!read && method !== 'open') value.operation_id = operation;
+      if (worksheetKey) value.worksheet_key = worksheetKey;
       const frame = JSON.stringify(value, (k,v) => {
         if (v === undefined || (typeof v === 'number' && !Number.isFinite(v)))
           throw Error('missing or non-finite field ' + k);
         return v;
       }) + '\n';
       const key = operation || method;
-      const saveState = (state,session_id=null) => {
-        if (!read) store(id(key), {state,session_id});
+      const saveState = (state,session_id=null,digest) => {
+        if (!read) store(id(key), {state,session_id,...(digest ? {rejected_input:digest} : {})});
       };
       const prior = !read && load(id(key));
       if (prior) throw error(prior.state, key, 'reconcile the original receipt, never resubmit');
@@ -498,8 +499,12 @@
       if (!packet.ok) {
         const state = packet.effect === 'UNKNOWN' ? 'UNKNOWN' :
           (read && packet.effect === 'NOT_SUBMITTED' ? 'NOT_SUBMITTED' : 'REJECTED');
-        saveState(state);
-        throw error(state, key, String(packet.message || packet.error || 'check receipt').slice(0,600));
+        const draft = state === 'REJECTED' && worksheetKey && packet.rejected_input;
+        saveState(state,null,draft);
+        const help = draft ? " 原输入已临时保留。用 const {key,body,view}=await h.draft('"+method+"','"+label+
+          "')，核原错、直接改 body 并按新标签重新评定。禁止原样重发。" :
+          packet.draft_unavailable ? ' 原输入未留存，按当前工作视图重新评定。' : '';
+        throw error(state, key, String(packet.message || packet.error || 'check receipt').slice(0,600)+help);
       }
       saveState('COMPLETED');
       return packet.result;
@@ -578,8 +583,30 @@
       return JSON.parse(r.output);
     }
     let opening;
+    // The worksheet and the rendered sheet describe one read. Resolve the
+    // displayed fields back to those same objects, without serializing another
+    // copy or overriding a field returned by the service.
+    function worksheet(view) {
+      const w = view?.work;
+      if (!w) return view;
+      const link = (row,name,source,key) => {
+        if (source && Object.hasOwn(source,key) && !Object.hasOwn(row,name))
+          Object.defineProperty(row,name,{get:()=>source[key]});
+      };
+      if (w.previous) {
+        for (const name of ['live_books','regular_closes','source_index','run_originals','fund_flow_basis','fund_histories'])
+          link(view,name,w,name);
+      } else {
+        for (const [subject,member] of Object.entries(w.members || {})) {
+          link(member,'policy',w.policies,subject);
+          link(member,'review',w.review,subject);
+          link(member,'comparison',w.spot_comparisons,subject);
+        }
+      }
+      return view;
+    }
     function open() {
-      return opening ??= request('open',{view:'work'},'open');
+      return opening ??= request('open',{view:'work'},'open').then(worksheet);
     }
     async function get(name, params={}) {
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
@@ -593,12 +620,33 @@
       if (opening) await opening;
       if (['public','personal'].includes(name) && params && typeof params === 'object' &&
           !Array.isArray(params) && !Object.keys(params).length) params = {view:'work'};
-      return request(name, params);
+      const result = await request(name,params);
+      return ['public','personal'].includes(name) && params?.view === 'work' ? worksheet(result) : result;
     }
-    async function put(name, label, params) {
+    async function put(name, label, params, worksheetKey) {
       if (readable.includes(name) || name === 'open') throw Error('use get or open');
       if (opening) await opening;
-      return request(name, params, label);
+      return request(name, params, label, worksheetKey);
+    }
+    // Only an explicit business rejection has an editable input. Validate
+    // the original key again. This read never starts or retries a write.
+    async function draft(method,label) {
+      const operation_id = 'hourly:'+pin.run_id+':'+method+':'+label;
+      const previous = load(id(operation_id));
+      if (!['market','portfolio_decision'].includes(method) || previous?.state !== 'REJECTED' ||
+          !previous.rejected_input) throw Error('require a local decision rejection with its original digest');
+      const {key,body} = await request('rejected_input',{operation_id,digest:previous.rejected_input});
+      if (!key || !body || (method === 'market' && body.work !== key))
+        throw Error('unable to bind the original worksheet');
+      const view = await get(method === 'market' ? 'public' : 'personal',{view:'work',key});
+      if (view.changes?.key !== key || view.changes.expired || view.changes.refresh_required)
+        throw Error('the original decision inputs changed. Reassess from the current work view');
+      if (method === 'portfolio_decision') {
+        for (const [name,ref] of Object.entries(body.reuse))
+          if (view.current?.[name]?.digest !== ref.digest) throw Error('reused member changed');
+        body.reuse = Object.keys(body.reuse);
+      } else delete body.work;
+      return {view,body,key};
     }
     async function fields(name, key, paths) {
       if (!['public','personal'].includes(name) || !key || !Array.isArray(paths))
@@ -776,6 +824,7 @@
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           prior_fund_flow:previous.fund_flow && pick(previous.fund_flow,['source','known_at','funds']),
           prior_fund_flow_window:previous.fund_flow_window,fund_flow_basis:w.fund_flow_basis,
+          prior_rate_expectation:previous.rate_expectation,
           source_index:index,
           pricing_checks:Object.keys(pick(review,pricing)),valuation_review:w.valuation_review,
           valuation_keys:[...Object.keys(previous.valuations),...Object.keys(w.valuation_facts || {})],
@@ -1031,6 +1080,83 @@
         throw error('UNKNOWN','feedback','inspect the original attempt. Do not send again');
       return row;
     }
+    // Verification only. No dispatch, resend, destination selection, or
+    // inference from a successful tool call. Never read the Codex wait API
+    // as evidence of a ChatGPT reply.
+    async function readback(label,report_id,attempt_id,agent_id) {
+      if (!/^[a-zA-Z0-9_-]{1,54}$/.test(label || '') || !agent_id?.trim())
+        throw Error('use a short readback label and the actual main verifier');
+      const r = await attempt(report_id,attempt_id);
+      if (!['SENDING','UNKNOWN'].includes(r.status))
+        return {...pick(r,['status','checked_at','completed_at','receipt_link','text_match']),
+          confirmed:r.status === 'DELIVERED' && !!r.receipt_link};
+      const a = r.attempt, dest = r.destination, id = dest?.thread_id;
+      if (!id || !a?.anchor_ref || !r.body || !r.request_prefix || !Number.isFinite(Date.parse(a.started_at)))
+        throw error('UNKNOWN','feedback','inspect the original receipt and current status');
+      const stop = reason => ({status:r.status,confirmed:false,reason,report_id,attempt_id});
+      const timestamp = sec => new Date(Math.floor(sec * 1000)).toISOString();
+      const plain = s => s.replace(/([^\r\n])\n$/,'$1');
+      let pending = 'NO_NEW_TURN';
+      for (const delay of [0,23000,75000]) {
+        const left = Date.parse(a.started_at) + delay - Date.now();
+        if (delay && left <= 0) continue;
+        if (left > 0) await new Promise(resolve=>setTimeout(resolve,Math.min(left,delay)));
+        const answer = await tools.mcp__codex_app__read_thread({
+          threadId:id,includeTurns:true,turnLimit:6,maxOutputCharsPerItem:20000
+        });
+        if (answer?.isError || answer?.content?.length !== 1 || answer.content[0].type !== 'text')
+          return stop('READBACK_UNAVAILABLE');
+        let page;
+        try { page = JSON.parse(answer.content[0].text); }
+        catch (_) { return stop('READBACK_UNAVAILABLE'); }
+        if (page?.thread?.id !== id || page.thread.kind !== 'chatgpt' || page.thread.isWork !== false ||
+            page.thread.projectId != null || page.page?.order !== 'newest_first' || !Array.isArray(page.turns))
+          return stop('CHECK_ORIGINAL_THREAD');
+        const turns = page.turns;
+        const before = turns.findIndex(t=>t.items?.at(-1)?.id === a.anchor_ref);
+        if (before < 0) return stop('CHECK_ORIGINAL_ANCHOR');
+        if (!before) continue;
+        const t = turns[before-1], q = t.items?.[0], reply = t.items?.[1];
+        if (q?.type !== 'userMessage' || !q.id || q.truncated || !Array.isArray(q.content) || q.content.length !== 1 ||
+            typeof q.content[0]?.text !== 'string' || q.content[0].truncated ||
+            !Number.isFinite(t.startedAt) || t.startedAt*1000 < Date.parse(a.started_at) ||
+            (a.request && a.request.request_ref !== q.id)) return stop('CHECK_ORIGINAL_REQUEST');
+        const raw = q.content[0].text;
+        if (plain(raw) !== r.request_prefix+plain(r.body) ||
+            turns.filter(turn=>{
+              const text = turn.items?.[0]?.content?.[0]?.text;
+              return typeof text === 'string' && plain(text) === plain(raw);
+            }).length !== 1)
+          return stop('CHECK_REQUEST_AND_DUPLICATES');
+        pending = 'REPLY_PENDING';
+        if (t.error || t.items.length > 2 || reply?.truncated) return stop('CHECK_ORIGINAL_ITEMS');
+        if (t.status !== 'completed' || !reply || !reply.text) continue;
+        if (reply.type !== 'agentMessage' || typeof reply.text !== 'string' || !reply.id || reply.id === q.id ||
+            !Number.isFinite(t.completedAt) || t.completedAt < t.startedAt || t.completedAt*1000 > Date.now() ||
+            reply.toolCalls?.length || reply.tool_calls?.length) return stop('CHECK_ORIGINAL_REPLY');
+        const restored = reply.text.replace(/\ue200url\ue202([^\ue200\ue201\ue202]+)\ue202(https?:\/\/[^\ue200\ue201\ue202]+)\ue201/g,'[$1]($2)');
+        if (plain(restored) !== plain(r.body)) {
+          if (plain(r.body).startsWith(plain(restored))) continue;
+          return stop('CHECK_DISPLAY_DIFFERENCE');
+        }
+        const common = {attempt_id,destination:dest,request_ref:q.id};
+        if (!a.request) {
+          await put('record_delivery',label+'_request',{report_id,action:'BIND_REQUEST',
+            receipt:{...common,schema:'BTC_SENT_REQUEST_V1',record_refs:[q.id],request_body:raw,
+              anchor_ref:a.anchor_ref,request_started_at:timestamp(t.startedAt)}});
+        }
+        const recorded = await put('record_delivery',label+'_confirm',{report_id,action:'CONFIRM',receipt:{
+          ...common,schema:'BTC_CLOUD_READBACK_V5',record_refs:[q.id,reply.id],absence_confirmed:false,
+          checked_at:new Date().toISOString(),
+          assistant:{record_ref:reply.id,parent_request_ref:q.id,role:'assistant',completed:true,tool_calls:[],
+            completed_at:timestamp(t.completedAt),body:reply.text},
+          review:{reviewer_role:'MAIN',agent_id,source_hash:r.body_hash,bindings:[],checks:{},unresolved_issues:[]}
+        }});
+        return {...pick(recorded,['status','text_match','receipt_link']),
+          confirmed:recorded.status === 'DELIVERED' && !!recorded.receipt_link};
+      }
+      return stop(pending);
+    }
     async function sample(label, item) {
       if (!item?.comparison?.target || !item.comparison.condition_id || !item.due_at || !item.eligible_at)
         throw Error('select the original item from protection_due.items');
@@ -1110,9 +1236,50 @@
       const params = copy({...request,assessed_at:draft.assessed_at,public_copy_id:draft.public_copy_id});
       return {draft,params};
     }
+    // Register originals before composing the decision: a new receipt can
+    // change the public worksheet key. Never re-key an existing decision.
+    async function sources(label, originals) {
+      const fields = ['content','observed_at','retrieved_at','source','url'];
+      if (!/^[a-zA-Z0-9_-]+$/.test(label || '') || !Array.isArray(originals) || !originals.length ||
+          label.length + 1 + String(originals.length).length > 64)
+        throw Error('use a short evidence label and the actual public source records');
+      const seen = new Set();
+      for (const [i,r] of originals.entries()) {
+        if (!r || Object.keys(r).sort().join(',') !== fields.join(',') ||
+            fields.some(k=>typeof r[k] !== 'string' || !r[k].trim()) ||
+            !/^https:\/\/[^/?#@\s]+(?:[/?][^#\s]*)?$/.test(r.url) ||
+            ![r.observed_at,r.retrieved_at].every(t=>/(?:Z|[+-]\d\d:\d\d)$/.test(t)) ||
+            !(Date.parse(r.observed_at) <= Date.parse(r.retrieved_at) && Date.parse(r.retrieved_at) <= Date.now()))
+          throw Error('check original '+(i+1)+' before submission: '+fields.join(', '));
+        const key = JSON.stringify(fields.map(k=>r[k]));
+        const query = r.url.split('?').slice(1).join('?');
+        if (query.split('&').some(pair=>/^(?:key|api_key|apikey|token|signature)$/i.test(decodeURIComponent(pair.split('=')[0]))) ||
+            r.content.length > 2000000 || encodeURIComponent(r.content).replace(/%[0-9a-f]{2}/gi,'x').length > 2000000)
+          throw Error('original '+(i+1)+' needs a public address without credentials and at most 2 MB of content');
+        if (seen.has(key)) throw Error('duplicate original '+(i+1));
+        seen.add(key);
+      }
+      const evidence = [];
+      for (const [i,r] of originals.entries()) {
+        const ref = await put('evidence',label+'_'+(i+1),r);
+        if (ref?.type !== 'BLOB' || !/^[a-f0-9]{64}$/.test(ref.digest))
+          throw error('UNKNOWN','evidence','check original '+(i+1)+' for this run. Do not resubmit');
+        evidence.push(ref);
+      }
+      const view = await get('public');
+      const listed = new Set((view.work?.run_originals?.sources || []).map(s=>s.digest));
+      if (!view.changes?.key || view.changes.expired || evidence.some(ref=>!listed.has(ref.digest)))
+        throw Error('check the current public worksheet and registered originals before adoption. Do not resubmit');
+      return {view,evidence};
+    }
     function market(label, key, body) {
       if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
-      return put('market',label,{evidence:[],...body,work:key});
+      for (const [i,ref] of (body.evidence || []).entries()) {
+        if (!['BLOB','OBSERVATION','ENTITY'].includes(ref?.type))
+          throw error('NOT_SUBMITTED','market','evidence['+i+'] requires a frozen reference. '+
+            'Use h.sources(label,originals) first for new public content and assess its returned view and key.');
+      }
+      return put('market',label,{evidence:[],...body,work:key},key);
     }
     function decision(work, member, item) {
       if (!member?.policy_basis || !Array.isArray(item?.market_refs) || !item?.result)
@@ -1272,7 +1439,7 @@
         issue.quote = value;
       }
       return put('portfolio_decision',label,{...body,spot_discipline:spot,decisions:entries, reuse,
-                 member_reviews:reviews, market:w.market, expected_version:w.expected_version});
+                 member_reviews:reviews, market:w.market, expected_version:w.expected_version},key);
     }
     async function books(label,baskets=[],protect=false,refresh=false) {
       // Each receipt is an independent write. Never prefetch a protection
@@ -1501,8 +1668,8 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, pricing, copy,
-      offers, sale, checks, receiver, attempt, sample, measured, assess, preview,
+      open, get, put, fields, guide, spec, sheet, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
+      offers, sale, checks, receiver, attempt, readback, sample, measured, assess, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish

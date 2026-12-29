@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -294,11 +295,11 @@ def native_entry(config):
             'next': 'enter --run-id ' + run_id + ' --briefing',
             'read': '已核本轮原生登记。直接按 next 进入，项目路径和同版方法均由入口返回，勿按启动目录推断。'
                     '首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
-                    '内层 yield_time_ms 30000、max_output_tokens 60000。会话未完成只取原会话完整输出。'
+                    '内层 yield_time_ms 30000、max_output_tokens 38000。会话未完成只取原会话完整输出。'
                     '只解析一次 JSON，核 e.run_id。已结束读 receipt_links。开始或恢复时只存 '
                     'store("pin",e.pin);store("adapter",e.adapter)。'
                     'text(Object.values(e.guidance).join("\\n\\n")) 一次读取六份方法，正文不入 store。'
-                    '后续沿用上述首行，短调用完成即返回。'}
+                    '后续沿用上述首行并用 const h=await eval(load("adapter"))({tools,load,store}).client(load("pin"))。'}
 
 
 def trading_guide(release, names):
@@ -326,6 +327,22 @@ def trading_guide(release, names):
     return selected
 
 
+def native_adapter(result):
+    """Pin the lazy reader to exactly the bytes inspected at entry."""
+    scripts = Path(result['release']) / 'scripts'
+    source = scripts / 'native_exec.js'
+    data = source.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    read = ('import hashlib,pathlib,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); '
+            'sys.exit("adapter changed") if hashlib.sha256(data).hexdigest()!=sys.argv[2] '
+            'else sys.stdout.buffer.write(data)')
+    meta = {k: result[k] for k in ('release', 'commit', 'run_id')}
+    meta.update(sha256=digest, length=len(data.decode('utf-8').encode('utf-16-le')) // 2,
+                read=shlex.join([result['python'], '-I', '-B', '-c', read, str(source), digest]))
+    loader = (scripts / 'native_entry.js').read_text(encoding='utf-8')
+    return loader.rstrip() + '(' + json.dumps(meta) + ')'
+
+
 def briefing(result):
     """Hand over the actual pinned methods; never interpret their Markdown."""
     if result['entry_action'] == 'RETURN_FINISHED_RUN':
@@ -342,7 +359,7 @@ def briefing(result):
             'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
                                            'project_dir', 'python', 'entry_action')},
             'guidance': {str(p.relative_to(release)): p.read_text(encoding='utf-8') for p in paths},
-            'adapter': (release / 'scripts/native_exec.js').read_text(encoding='utf-8')}
+            'adapter': native_adapter(result)}
 
 
 def status(config):

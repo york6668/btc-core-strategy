@@ -5,11 +5,58 @@ import base64
 import csv
 from datetime import datetime
 from io import BytesIO, StringIO
+import json
+import math
 import re
 from zipfile import BadZipFile, ZipFile
 import zlib
+from zoneinfo import ZoneInfo
 
-from .codec import utc
+from .codec import millis, utc
+
+
+RATE_ORIGINALS = {
+    'EFFR': 'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/10.json',
+    'CME_FED_FUNDS': 'https://www.cmegroup.com/daily_bulletin/current/Section10_Interest_Rate_Futures_Continued.pdf',
+}
+
+
+def check_rate_quote(db, terms):
+    """Do not turn a later settlement, release or receipt into an earlier known price."""
+    future = terms.get('fed_funds') if isinstance(terms, dict) else None
+    if not isinstance(future, dict):
+        return
+    for field, cutoff in (('price_source', future.get('known_at')), ('effr_source', terms.get('as_of'))):
+        ref = future.get(field)
+        if (not isinstance(ref, dict) or ref.get('type') != 'BLOB' or not isinstance(ref.get('digest'), str)
+                or ref not in (terms.get('evidence') or ()) or not cutoff):
+            raise ValueError('bind fed_funds.' + field + ' to its cited public BLOB or omit fed_funds '
+                             'and explain the unavailable historical price in baseline')
+        data = db.metadata('trading.public.' + ref['digest'].removeprefix('sha256:')) or {}
+        seen = data.get('known_at')
+        if not seen or millis(seen) > millis(cutoff):
+            raise ValueError(field + ' has no receipt by the stated time. Use later evidence only '
+                             'as an explicitly dated sensitivity in baseline, without fed_funds')
+
+
+def rate_clocks(db, prior):
+    """Show the author the times of the cited originals, never a synthetic publication time."""
+    cutoff = millis(prior['as_of'])
+    quote_time = (prior.get('fed_funds') or {}).get('known_at')
+    rows = []
+    for ref in prior['evidence']:
+        if ref['type'] != 'BLOB':
+            rows.append({'source': ref, 'status': 'CHECK_ORIGINAL'})
+            continue
+        meta = db.metadata('trading.public.' + ref['digest'].removeprefix('sha256:')) or {}
+        seen, observed = meta.get('known_at'), meta.get('observed_at')
+        rows.append({'source': ref, 'observed_at': observed, 'received_at': seen,
+                     'status': ('CHECK_ORIGINAL' if not seen else
+                                'RECEIVED_BY_CUTOFF' if millis(seen) <= cutoff else 'LATER_RECEIPT'),
+                     'observed_after_quote': millis(observed) > millis(quote_time) if observed and quote_time else None})
+    return {'as_of': prior['as_of'], 'quote_known_at': quote_time, 'sources': rows,
+            'review': 'An effective date, trade date or later receipt alone does not prove a price was known '
+                      'at the asset cutoff. Verify the original publication or limit it to a later sensitivity.'}
 
 
 def _day(value):
@@ -21,6 +68,8 @@ def _day(value):
 def endpoint(query):
     if not isinstance(query, dict):
         raise ValueError('select the original release or dated series')
+    if set(query) == {'source'} and isinstance(query['source'], str) and query['source'] in RATE_ORIGINALS:
+        return RATE_ORIGINALS[query['source']]
     if query.get('source') == 'FOMC' and set(query) == {'source', 'date'}:
         day = _day(query['date']).strftime('%Y%m%d')
         return 'https://www.federalreserve.gov/mediacenter/files/FOMCpresconf' + day + '.pdf'
@@ -32,7 +81,7 @@ def endpoint(query):
             raise ValueError('use distinct FRED series IDs and an ordered date range')
         return ('https://fred.stlouisfed.org/graph/fredgraph.csv?id=' + ','.join(codes)
                 + '&cosd=' + query['start'] + '&coed=' + query['end'])
-    raise ValueError('use FOMC with date or FRED with series, start and end')
+    raise ValueError('use EFFR, CME_FED_FUNDS, FOMC with date, or FRED with series, start and end')
 
 
 def _exports(data):
@@ -49,7 +98,6 @@ def _exports(data):
 
 
 def _series(data, query, known):
-    from zoneinfo import ZoneInfo
     latest = utc(known).astimezone(ZoneInfo('America/New_York')).date()
     rows = {code: {} for code in query['series']}
     found = set()
@@ -100,11 +148,59 @@ def _transcript(data, day):
     return {'status': 'OBSERVED', 'event_date': day.isoformat(), 'pages': pages}
 
 
+def _effr(data, known):
+    source = json.loads(data)
+    rows = source.get('refRates') if isinstance(source, dict) else None
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 10:
+        raise ValueError('missing the New York Fed rate table')
+    latest = utc(known).astimezone(ZoneInfo('America/New_York')).date()
+    dates = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get('type') != 'EFFR':
+            raise ValueError('require an EFFR row')
+        day = _day(row.get('effectiveDate'))
+        value = row.get('percentRate')
+        if day in dates or day > latest or type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError('check EFFR date, duplicates and rate')
+        dates.add(day)
+    return {'status': 'OBSERVED', 'rows': sorted(rows, key=lambda r: r['effectiveDate'], reverse=True),
+            'clock': 'Effective date only. The table does not establish a historical publication time.'}
+
+
+def _bulletin(data, known):
+    from pypdf import PdfReader
+    from pypdf.errors import PyPdfError
+    if not data.startswith(b'%PDF-'):
+        raise ValueError('expected the CME interest rate bulletin PDF')
+    try:
+        reader = PdfReader(BytesIO(data))
+        if reader.is_encrypted or not 1 <= len(reader.pages) <= 30:
+            raise ValueError('unreadable bulletin')
+        first = reader.pages[0].extract_text() or ''
+    except (PyPdfError, TypeError, IndexError, KeyError, RecursionError) as exc:
+        raise ValueError('unreadable bulletin') from exc
+    text = ' '.join(first.upper().split())
+    date = re.search(r'\b([A-Z]{3},? \d{1,2}, \d{4})\b', text)
+    if not date or 'DAILY INFORMATION BULLETIN' not in text or '30D FED FD FUT' not in text:
+        raise ValueError('unverified Federal Funds futures table')
+    day = datetime.strptime(date[1].replace(',', ''), '%b %d %Y').date()
+    if day > utc(known).astimezone(ZoneInfo('America/Chicago')).date():
+        raise ValueError('future bulletin')
+    # Hand over the original page and headers. Do not guess a contract,
+    # settlement column, or a publication time from a trade date.
+    return {'status': 'OBSERVED', 'trade_date': day.isoformat(), 'page': first,
+            'clock': 'Trade date only. Verify publication at the valuation cutoff separately.'}
+
+
 def project(original, query):
     if endpoint(query) != original.get('url') or not original.get('content', '').startswith('base64:'):
         raise ValueError('select the exact direct macro receipt')
     try:
         data = base64.b64decode(original['content'][7:], validate=True)
+        if query['source'] == 'EFFR':
+            return _effr(data, original['known_at'])
+        if query['source'] == 'CME_FED_FUNDS':
+            return _bulletin(data, original['known_at'])
         if query['source'] == 'FOMC':
             day = _day(query['date'])
             if day > utc(original['known_at']).date():

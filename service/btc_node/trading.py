@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import deep_gate, fact_views, trading_decisions, trading_policy, trading_portfolio, trading_public_report, trading_report, trading_theses
-from . import binance_ledger, trading_accounts, trading_forecasts, trading_fund_flows
+from . import binance_ledger, trading_accounts, trading_forecasts, trading_fund_flows, trading_macro
 from .codec import Conflict, encode, fingerprint, identity, millis, stamp, utc
 from .entities import Entities
 
@@ -399,16 +399,16 @@ def public_context(db, run):
                 'measure different observations. Correct any inferred entry cost in assessment and price_implication. '
                 'Set nav_comparison to {market_at,nav_at}, or null when no comparable marks are used.'}
         equity = sorted({a for name, value in valuations.items() for a in value.get('assets', [name]) if a in {'VOO', 'QQQ'}})
-        if equity and not current['payload']['result'].get('rate_expectation'):
+        prior_rate = current['payload']['result'].get('rate_expectation') or {}
+        if equity and not prior_rate:
             review['rate_expectation_to_check'] = {
                 'assets': equity,
                 'question': 'At the dated US equity buy price, how much of the next Fed move was already priced? '
                             'Reconstruct the relevant outcome price as_of the cash close. Use the last available '
                             '30-Day Fed Funds futures price, EFFR and effective date, distinguish later confirmation, '
                             'and freeze one rate_expectation for both equity valuations. State any actual source limitation.',
-                'sources': ['https://www.cmegroup.com/daily_bulletin/current/Section10_Interest_Rate_Futures_Continued.pdf',
-                            'https://markets.newyorkfed.org/api/rates/unsecured/effr/last/10.json',
-                            'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm']}
+                'macro': [{'source': name} for name in trading_macro.RATE_ORIGINALS],
+                'sources': list(trading_macro.RATE_ORIGINALS.values())}
         targets.extend({'subject': current['payload']['subject'], **condition}
                        for condition in review['conditions'] if _pending_check(condition))
     # Resolve existing editions inside the original public binding before any
@@ -431,6 +431,10 @@ def public_context(db, run):
         drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
     from .trading_work import live_premises
     current, renew = live_premises(db, run, snapshot, decisions.analysis_view(current, run['known_at']))
+    if review and current and originals.get('source_index', {}).get('market') == decisions.binding(current):
+        rate = current['payload']['result'].get('rate_expectation')
+        if rate:
+            review['rate_evidence_clocks'] = trading_macro.rate_clocks(db, rate)
     if renew:
         review = {**(review or {}), 'replace_inputs': renew, 'status': 'NEEDS_REVIEW'}
     if not binding:
@@ -472,7 +476,8 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     metadata = {'digest': digest, 'observed_at': evidence['observed_at'],
                 'known_at': evidence['known_at'], 'provider': 'PUBLIC_SOURCE_RETRIEVAL',
                 'run': identity(run['ref'])}
-    if content.startswith('base64:') and parsed.hostname in ('fred.stlouisfed.org', 'www.federalreserve.gov'):
+    if content.startswith('base64:') and (parsed.hostname in ('fred.stlouisfed.org', 'www.federalreserve.gov')
+                                         or url in trading_macro.RATE_ORIGINALS.values()):
         metadata['clock'] = 'RETRIEVAL_ONLY'
     db.metadata('trading.public.' + digest, metadata, write=True)
     return {'type': 'BLOB', 'digest': digest}
@@ -611,6 +616,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         raise Conflict('known market defect limits new market conclusions')
     current = decisions.current_market(db, MARKET)
     original = trading_theses.bindings(current)
+    if isinstance(result, dict):
+        trading_macro.check_rate_quote(db, result.get('rate_expectation'))
     if isinstance(result, dict) and result.get('valuations'):
         from .economic_inputs import attach
         result, refs = attach(db, run, snapshot, current, result, refs)
@@ -3626,10 +3633,12 @@ def feedback(db, run, release, action, params):
         open_notices = {}
         changed_notices = []
         daily_update = False
-        if purpose == 'UPDATE' or (displayed_correction and obligations):
-            status = delivery.context(db, destination=target, at=run['known_at'])
-            daily_update = purpose == 'UPDATE' and complete and status['daily_due']
-            open_notices = {item['obligation_id']: item for item in status['obligations']}
+        if purpose in ('DAILY', 'UPDATE') or (displayed_correction and obligations):
+            context = delivery.context(db, destination=target, at=run['known_at'])
+            daily_update = purpose == 'UPDATE' and complete and context['daily_due']
+            if purpose == 'DAILY' and not context['daily_due']:
+                raise Conflict('the daily feedback has a confirmed receipt already')
+            open_notices = {item['obligation_id']: item for item in context['obligations']}
             if obligations - open_notices.keys():
                 raise Conflict('use the outstanding feedback for this destination')
             if purpose == 'UPDATE' and not obligations and event:
@@ -3721,8 +3730,17 @@ def feedback(db, run, release, action, params):
         if support is None:
             from .trading_report_inputs import consolidate_allocation, consolidate_observations
             coverage = params.get('decision_coverage') or {}
-            reduced = consolidate_allocation(document, records, changed_notices, coverage)
-            if consolidate_observations(document, changed_notices, coverage) or reduced:
+            protected = changed_notices
+            if purpose == 'DAILY':
+                # Retain outstanding changes even if an otherwise identical
+                # sentence is removed elsewhere. A spot action already shown
+                # verbatim in its own portfolio lead need only appear once.
+                protected = [n for n in changed_notices if not (
+                    n['subject'] == 'spot' and n['change']['path'] == 'allocation.spot'
+                    and n.get('decision') in refs
+                    and delivery.spot_in_lead(document, n['decision'], n['change']['after'], body))]
+            reduced = consolidate_allocation(document, records, protected, coverage)
+            if consolidate_observations(document, protected, coverage) or reduced:
                 body = trading_report.render(document)
         bound_directions = {}
         if not support and purpose == 'UPDATE' and position_line:
@@ -3734,13 +3752,21 @@ def feedback(db, run, release, action, params):
                 refs, document, body, position_line)
             if bound_directions:
                 params['decision_coverage'] = {**manual, **bound_directions}
-        if purpose == 'UPDATE' or displayed_correction:
+        if purpose in ('DAILY', 'UPDATE'):
+            obligations.update(item['obligation_id'] for item in delivery.covered_updates(
+                context['obligations'], target, refs, document, body))
+        if purpose == 'DAILY':
+            for key in sorted(obligations):
+                coverage = (params.get('decision_coverage') or {}).get(key)
+                delivery._check_decision_coverage(db, open_notices[key], refs, body, coverage, position_line, document)
+        elif purpose == 'UPDATE' or displayed_correction:
             for notice in changed_notices:
                 if notice['change']['impact'] == 'PLAN_READY':
                     continue
                 coverage = (params.get('decision_coverage') or {}).get(notice['obligation_id'])
                 delivery._check_decision_coverage(db, notice, refs, body, coverage, position_line, document)
         if not support:
+            delivery.check_receiver_edition(delivery.receiver(db, target), document, complete)
             trading_fund_flows.check_report(db, document['public_market'], body)
         if action == 'preview_report':
             if support:
@@ -3752,13 +3778,7 @@ def feedback(db, run, release, action, params):
                     **({'position_line': position_line} if position_line else {}),
                     **({'covered_position_obligations': sorted(bound_directions)} if bound_directions else {}),
                     **trading_public_report.shared_sentence_context(trading_report.displayed_modules(document))}
-        if purpose in ('DAILY', 'UPDATE'):
-            context = delivery.context(db, destination=target, at=run['known_at'])
-            obligations.update(item['obligation_id'] for item in delivery.covered_updates(
-                context['obligations'], target, refs, document, body))
         if purpose == 'DAILY' or daily_update:
-            if not context['daily_due']:
-                raise Conflict('the daily feedback has a confirmed receipt already')
             day_ref = context['day']
             if context['first_report_due']:
                 day_ref += '/' + str(context['receiver_generation'])
@@ -4149,8 +4169,10 @@ def _source_index(db, market, snapshot=None, *, reader, flow_tables=None):
         if not site:
             continue
         hosts[site] = hosts.get(site, 0) + 1
-        if (site in ('www.federalreserve.gov', 'fred.stlouisfed.org') and doc['content'].startswith('base64:')
-                and (uri.path == '/graph/fredgraph.csv' or uri.path.startswith('/mediacenter/files/FOMCpresconf'))):
+        if (doc['content'].startswith('base64:') and
+                (url in trading_macro.RATE_ORIGINALS.values()
+                 or site in ('www.federalreserve.gov', 'fred.stlouisfed.org')
+                 and (uri.path == '/graph/fredgraph.csv' or uri.path.startswith('/mediacenter/files/FOMCpresconf')))):
             macro.append({**ref, 'url': url})
         if snapshot and trading_fund_flows.is_flow_source(url):
             funds.append((url, ref, doc))

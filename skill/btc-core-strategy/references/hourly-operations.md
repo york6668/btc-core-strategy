@@ -40,7 +40,7 @@ BTC/USD 的 Bitstamp 小时线和五分钟线先读 `holding_inputs.BTC.bitstamp
 
 使用 `{"method":"trading.<操作>","params":{...},"operation_id":"<原身份>"}` 提交写操作。`trading.book_quote` 会保存盘口原件，每个独立取价动作也要带 operation_id。读操作只需 method 及必要 params。服务端从原运行解析发布与权限绑定。角色提示、报告和业务方法采用实际职责描述。
 
-形成或沿用公开结果前，从 trading.public 的 review.valuations_to_compare 找出缺少买价判断的产品，优先补与本轮取舍有关的估值。上一轮只列历史倍数、收益率或待确认事项时，先沿公开研究入口补齐当时可得的分母和基准路径，再冻结估值。在 valuations 的 price_implication 写出同口径的买价、兑现要求、与竞争情景相比尚有的余量。临近政策会议时，把公开胜率与利率期货的基准一次写入市场 result.rate_expectation={assets,as_of,baseline,evidence,fed_funds?}。收到 rate_expectation_to_check 时按资产买价的已知截止形成这项公开判断。Polymarket 可 event_search 搜 Fed decision in 对应英文月份，再对同一结果取 expectation_quote:{market_slug,outcome,as_of}。从美国现金收盘前最后实际记录取赔率。CME 的 30D FED FD FUT 行给开盘、结算及变动，前结算或已交易的开盘价可核现金收盘前路径。晚公布的初步结算独立佐证。用纽约联储有效利率与美联储生效日限定 fed_funds={contract_month,effective_on,known_at,price,effr_pct}。期限仅有一次预期变动、此前日利率平稳时按月内天数反推会后基点。资料确实不足时说明影响范围。股票已按这条基准估值，再检验维持时间更长或盈利低于预期的增量损失。股票分开核宽基和成长的同期盈利，股息和黄金按自身分配、净值时点及分散作用核算。方法及公开来源见[买价与资产价值](decision-design.md#标的估值来源)。
+形成或沿用公开结果前，从 trading.public 的 review.valuations_to_compare 找出缺少买价判断的产品，优先补与本轮取舍有关的估值。上一轮只列历史倍数、收益率或待确认事项时，先沿公开研究入口补齐当时可得的分母和基准路径，再冻结估值。在 valuations 的 price_implication 写出同口径的买价、兑现要求、与竞争情景相比尚有的余量。临近政策会议时，把公开胜率与利率期货的基准一次写入市场 result.rate_expectation={assets,as_of,baseline,evidence,fed_funds?}。收到 rate_expectation_to_check 时按资产买价的已知截止形成这项公开判断。Polymarket 可 event_search 搜 Fed decision in 对应英文月份，再对同一结果取 expectation_quote:{market_slug,outcome,as_of}。从美国现金收盘前最后实际记录取赔率。CME 的 30D FED FD FUT 行给开盘、结算及变动，前结算或已交易的开盘价可核现金收盘前路径。晚公布的初步结算独立佐证。用纽约联储有效利率与美联储生效日限定 fed_funds={contract_month,effective_on,known_at,price,effr_pct,price_source,effr_source}。期限仅有一次预期变动、此前日利率平稳时按月内天数反推会后基点。资料确实不足时说明影响范围。股票已按这条基准估值，再检验维持时间更长或盈利低于预期的增量损失。股票分开核宽基和成长的同期盈利，股息和黄金按自身分配、净值时点及分散作用核算。方法及公开来源见[买价与资产价值](decision-design.md#标的估值来源)。
 
 从 `pending_forecasts` 复核仍相关的原预测，出现正式结果时按原条款登记，保留原期限。指定来源与平台先后公布时，先结束已知事件的预测，待另一方到齐再核结果，其他传导和价格判断继续复核。与当下资产估值相关的政策、监管、经济、地缘或价格事件，可直接以 `trading.public {expectation_quote:{market_slug,outcome}}` 读市场双边报价并记录来源。检验系统预测能力时，从无赔率的题面先独立登记，再取同题报价。新证据出现时沿原 forecast 引用更新，说明哪一段预期变了、剩余影响和期限；在沿用公开市场或金额时也保存实质复核。详见[事前预测与市场定价](decision-design.md#事前预测与市场定价)。
 
@@ -418,7 +418,7 @@ conclusion 写唯一首选和动作，choice.reason 写使它胜过备选的事�
 3. 取实际新会话 ID，调用 `await h.receiver(check.f,job,threadId)`。适配器核原账户、私人列表、首轮标记与已完成回复。仅 BOUND 后按实际代数把新聊天命名为「资产配置与交易系统｜正式日报（序号）」，重读反馈。首次新地址核不到时查原创建，保留义务，明确拒绝停止对应动作，不跨账户、不另建任务。
 4. first_report_due 时把最近一次实收作为内部底稿，提交当下独立可读的完整六模块，不缩写，不重放过期稿。按最新决定覆盖仍有效的义务，真实风险单独及时处理。投递前用当前 feedback.receiver 读取锚点，并与本次 begin_delivery 返回的 destination 逐项一致后才发。跨轮证据使用每个 attempt.destination。以实际请求和完成正文核销，旧会话保留原实收与原结果。
 
-同轮核收用 `const r=await h.attempt(report_id,attempt_id)`。传本次 begin_delivery 的两个原值。先核 r.status，DELIVERED 仅核时间和回执。发送中或待核时，r.body 是原冻结正文，r.attempt.anchor_ref 是原游标，r.attempt.request?.request_ref 是已核请求。只查同一目标的原请求和实际回复，原生请求体取实际 userMessage。不得由冻结正文推造请求、替代实收或重发。跨轮采用后从 f.reconcile 双键定位原尝试。
+同轮优先用 `await h.readback(标签,report_id,attempt_id,agent_id)` 核收，实收链接按原生回复复核。需要查原尝试才用 `const r=await h.attempt(report_id,attempt_id)`。传本次 begin_delivery 的两个原值。先核 r.status，DELIVERED 仅核时间和回执。发送中或待核时，r.body 是原冻结正文，r.attempt.anchor_ref 是原游标，r.attempt.request?.request_ref 是已核请求。只查同一目标的原请求和实际回复，原生请求体取实际 userMessage。不得由冻结正文推造请求、替代实收或重发。跨轮采用后从 f.reconcile 双键定位原尝试。
 
 核收的 `review` 必须带 `reviewer_role="MAIN"`、实际 `agent_id`、`source_hash` 取冻结的 body_hash、使用固定客户端可省略 `display_hash`，客户端按实际 assistant.body 全文的 UTF-8 字节生成 SHA-256，服务对原展示独立核对。已传摘要不会被覆盖。`bindings=[]`、`checks={}`，`unresolved_issues` 是如实列出的未决问题。URL 被平台改写时也不能把两份哈希相互套用。核收时 `assistant.tool_calls` 给同一原生回合的实际调用列表，已核无调用给 `[]`。类型错误只修回读材料，核实原请求和完成回合再按原身份 CONFIRM。不能凭计数认定无调用，也不能因此换稿重发。
 
@@ -446,6 +446,12 @@ conclusion 写唯一首选和动作，choice.reason 写使它胜过备选的事�
 
 ## 公开提交
 
+有新结构化原件用 `const {view,evidence}=await h.sources('facts1',原件数组)`。每项为 `{source,url,observed_at,retrieved_at,content}`，保留实际 HTTPS 原地址、观察时点、取得时点与原文。登记后核 view.changes.key 和新事实，再构成判断。正文或 URL 不能当作 evidence。缺件只限制相关结论。既有原件直接按有效引用取，不重复登记。
+
+先看 `v.work.previous.rate_expectation`、`review.rate_evidence_clocks` 和 `review.replace_inputs`。按需用 `await h.get('public',{macro:{source:'EFFR'}})` 核纽约联储有效利率，`CME_FED_FUNDS` 取 CME 公报第一页。只用本轮正式接口或已有结构化原件，缺件不改用网页搜索、摘要或 HTML，不循环重取。新登记后刷新公开键。有效日、交易日和资料到手时间分别记录。只有实际期价原件在 known_at 前已取得、有效利率原件在资产估价截止前已取得时才交 fed_funds，两项 BLOB 均列入 rate_expectation.evidence。时点缺证时省略 fed_funds，在 baseline 写明限制，后取数字只作明确注明时间的敏感性分析，不代入原估值。
+
+收到明确业务退回且返回了本轮原稿时，用 `const {view,key,body}=await h.draft('market','原标签')` 核输入与错误，按正确值修订后交 `h.market('新标签',key,body)`。键或采用条件变化时重评，原标签和未知操作均不重发。
+
 `await h.market('public1',v.changes.key,{result,thesis_reviews,condition_reviews,evidence})` 交独立判断。无原条件要评价时省略 condition_reviews 或交空数组，均不会核销任何条件。服务核新来源、版本、市场证据和原周期 target。市场、条件复评、组合和独立保护的成功回执都用 `text(h.adopted(回执))` 核精确身份、正式动作、期限和主要限制，完整原始回包留在同一单元按需读取。不要打印整份证据树。先读 `await h.guide('市场字段')`，按需读产品估值、周期核对或市场采用。
 
 - `conclusion,primary,alternatives,cross_market,findings,valid_until,conditions,assessments,valuations`。当前有周期论点时主情景和备选各给 `{source,quote,implication}`。按本轮核准的 `work.previous.scenario_sources` 选原论点和原句，明确当前价格含义。`cross_market` 为数组，逐组给 markets、primary、与备选等长的 alternatives、participation。`findings` 含 markets 的 BTC、SPX、NDX 各自 conclusion、reason，opportunities 的 conclusion、tradeoff，crosscheck 的 conclusion、reason，risks 数组各 source、condition、consequence、report。相同后继窗口的数字只在定价处展开，情景和交叉验证分别写含义和反证。findings 不嵌入 assessment 或 price_implication 的整段原句。
@@ -458,6 +464,8 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 `research` 仅登记有具体决定用途和有效验证机会的问题，随 `scope,subject,question,evidence,expected_version` 提交 `window={review_at,observation_end,close_at,valid_until,impact}`。事件预测 `forecast` 先冻结原假设、cutoff、review_at、close_at、impact 和当时是否看过赔率。相同问题合并，缺资料不妨碍独立项。周期新观察用同一论点及有界事件。不得为补旧账开启研究。
 
 ## 个人提交
+
+按 `p.work.spot.assessment_scope` 匹配每项。by_valuation 用单一对应 source 和原 assessment 作为 quote，省略 basis。by_account_mark 只对单一符合条件的 HOLD 选 ACCOUNT_MARK，核原 quote、现价与指数代理。只有 observed_size 内的资产按数量维持 HOLD 才填 OBSERVED_SIZE，并省略 source 和 quote。无依据的单列 UNRESOLVED 并交 report_impact。明确业务退回有原稿时，`const {view,key,body}=await h.draft('portfolio_decision','原标签')`，核原错和未变的依据后修订，交 `h.portfolio('新标签',key,body)`。
 
 核实 market_binding 后用 `const p=await h.get('personal',{view:'work'})`。客户端核主账户、签名范围及政策。`text(h.concise(p))` 读成员、政策、资金、持仓、未结和 linked_conditions，结合 positions、funds、prices、scenarios 分别核原仓位、结算覆盖、完整估值与周期原句。按需要选取 `h.concise(p,'funds')` 等或 p.work 对应项。保护、报价或复评改变后重取个人 work 和 key。组合与保护没有相互依赖时，先完成组合，再按临近送达的最新保护报价完成独立保护。保护优先或实际改变组合取舍时先处理保护，随后核对其余决定。`p.work.previous_available` 列出仍能查看正文的成员、保护与组合。只有引用时按新事实重新判断。可用原成员简表看 `p.work.members[组].previous`，原组合持有判断路径是 `portfolio.payload.spot_discipline`。
 
@@ -493,6 +501,8 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 h.closeIfSilent 只在已核实可以结束时选用，必要时同样交 same_spot_reason 和 history_review。它按原身份交评估，核读实际采纳、当前依赖、实收与到期项。finished 为 true 看 receipt，区分当轮实收后静默与全轮静默。false 时按 assessment 与 recheck 在同轮补齐，服务改判 REPORT_REQUIRED 就进入成稿。null 时只核原结束操作，禁止重做。其余流程用 `const done=await h.finish()` 结束。核验 `done.state` 并从 `JSON.parse(done.output)` 读取原运行的结束回执，按返回的 `receipt_links[].markdown` 区分本轮实收、早前补核、静默和未知。运行成功、正式采纳及送达分别核验。结束回执的 host_cache 仅用于本机维护。PREVIEW_FAILED 单列主机清理识别未完成，原业务已结束，不重发。不要以本轮关闭认定未解决的真实投递已成功。
 
 ## 交付提交
+
+已按原生投递回执登记受理后，`const result=await h.readback('verify1',report_id,attempt_id,agent_id);text(result)`。用本轮实际主核验身份。该方法仅回读原地址，核锚点、唯一请求、完成正文与时点，匹配时按需绑定原请求并确认。遇到 pending、缺少身份、多个候选、正文差异或读取异常，按原尝试核实际状态、登记 UNKNOWN 或更正。不得重发，不用 wait_threads 等待私人 ChatGPT。
 
 收到 `dispatch_blocked.code=conversation_too_large` 时，只有原生确切未派发回执才启动自动续接。出现新满载先核原尝试并登记 BLOCKED。按 `await h.guide("成稿与实收","原生投递回执")` 读取同版续接步骤。用 `let job=await h.receiver(check.f)` 按 PREPARE 准备空白私人页，只有 CREATE 授权提交一次标记，RECONCILE 只核原创建，成功后重新取 `await h.checks()`，依据最新决定完成新会话首报与真实回读。不得要求用户手动创建，禁止向已满会话重试、向未核实的新地址发送正文或补发失效稿。UNKNOWN 只沿原尝试查证，不触发换会话。
 
