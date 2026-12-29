@@ -818,10 +818,12 @@ def reserved_funds(db, scope, baskets, payload, at):
     # Earlier immutable agreements used two dates.
     periods = next(iter(horizons), 2)
     schedule, editions = {}, {}
+    complete = bool(at and baskets)
     if at:
         for subject in baskets:
             policy = scope[subject]
             if not policy.get('day_of_month'):
+                complete = False
                 continue
             previous = trading_decisions.current_decision(db, subject, as_of=at)
             target = trading_decisions.planned_date(policy, at, previous)
@@ -831,9 +833,13 @@ def reserved_funds(db, scope, baskets, payload, at):
                 if index and policy.get('dated_changes'):
                     key = day.isoformat()
                     if key not in editions:
-                        editions[key] = trading_policy.inputs(db, None, at=at, plan_date=key)[0]
-                    terms = editions[key].get(subject)
+                        editions[key] = trading_policy.inputs(db, None, at=at, plan_date=key)
+                    edition, status = editions[key]
+                    terms = edition.get(subject)
                     if not terms:
+                        # Only an effective retirement can shorten this subject's calendar.
+                        if subject not in status['ended']:
+                            complete = False
                         break
                     day = day.replace(day=min(terms['day_of_month'], monthrange(day.year, day.month)[1]))
                 by_day = schedule.setdefault(terms['currency'], {})
@@ -841,7 +847,14 @@ def reserved_funds(db, scope, baskets, payload, at):
                 by_day[key] = trading_accounts.number(Decimal(by_day.get(key, '0')) + Decimal(terms['budget']))
                 following = trading_decisions._next_month(day)
                 day = following.replace(day=min(terms['day_of_month'], monthrange(following.year, following.month)[1]))
-    return trading_accounts.planning_funds(payload, baskets, schedule)
+    funds = trading_accounts.planning_funds(payload, baskets, schedule)
+    if horizons:
+        # Dates can coincide across groups, move or end. A count of distinct days
+        # is not the number of periods authorized in the investment agreement.
+        funds['pool']['reserve_periods'] = periods
+        funds['pool']['reserve_calendar'] = ({unit: len(days) for unit, days in schedule.items()}
+                                             if complete else None)
+    return funds
 
 
 def run_policies(db, run, release, *, account_ref=None, snapshots=None, include_guide=False):
@@ -3517,6 +3530,29 @@ def feedback(db, run, release, action, params):
             if purpose == 'UPDATE' and not obligations and event:
                 obligations.update(key for key, item in open_notices.items() if event == item['trigger_ref'])
             changed_notices = [open_notices[key] for key in sorted(obligations) if open_notices[key].get('change')]
+        manual = params.get('decision_coverage') or {}
+        if not isinstance(manual, dict) or any(isinstance(v, dict) and 'replaces_draft' in v for v in manual.values()):
+            raise ValueError('use original obligation ids and displayed excerpts. The service binds draft replacements.')
+        replacement = params.get('supersedes') or {}
+        renewed = {}
+        if advice and replacement and changed_notices and purpose in ('UPDATE', 'DAILY'):
+            draft_id = replacement.get('report_id')
+            prior_base = delivery.report_base(db, target)
+            for index, item in enumerate(changed_notices):
+                if not prior_base or item.get('report_id') != draft_id:
+                    continue
+                revised = delivery.revised_position_risk(db, item, draft_id, advice, prior_base['report_id'])
+                if revised:
+                    revised = checked_change(db, target, prior_base, advice, revised)
+                    if change is not None and change != revised:
+                        raise Conflict('use the adopted replacement risk against the same received edition')
+                    key = item['obligation_id']
+                    if key in manual and manual[key] != {'excerpt': revised['after']}:
+                        raise Conflict('omit coverage of the replaced risk. The exact adopted risk will be verified.')
+                    changed_notices[index] = {**item, 'change': revised}
+                    renewed[key] = {'replaces_draft': draft_id, 'excerpt': revised['after']}
+            if renewed:
+                params['decision_coverage'] = {**manual, **renewed}
         changes_to_show = [item['change'] for item in changed_notices]
         if change:
             changes_to_show.append(change)
@@ -3656,7 +3692,8 @@ def feedback(db, run, release, action, params):
                 if notice['change']['impact'] == 'PLAN_READY':
                     continue
                 coverage = (params.get('decision_coverage') or {}).get(notice['obligation_id'])
-                delivery._check_decision_coverage(db, notice, refs, body, coverage, position_line, document)
+                original = open_notices.get(notice['obligation_id'], notice)
+                delivery._check_decision_coverage(db, original, refs, body, coverage, position_line, document)
         if not support:
             delivery.check_receiver_edition(delivery.receiver(db, target), document, complete)
             trading_fund_flows.check_report(db, document['public_market'], body)
@@ -3669,6 +3706,7 @@ def feedback(db, run, release, action, params):
                     'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],
                     **({'position_line': position_line} if position_line else {}),
                     **({'covered_position_obligations': sorted(bound_directions)} if bound_directions else {}),
+                    **({'reassessed_risks': sorted(renewed)} if renewed else {}),
                     **trading_public_report.shared_sentence_context(trading_report.displayed_modules(document))}
         if purpose == 'DAILY' or daily_update:
             day_ref = context['day']

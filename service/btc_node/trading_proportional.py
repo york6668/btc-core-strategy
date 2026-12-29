@@ -6,7 +6,7 @@ from . import trading_comparison, trading_decisions as decisions, trading_entry,
 from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .trading_policy import require_current_topup
 from .binance_ledger import current_spot_fee, received_fee_known
-from .trading_accounts import COMMON_EXPOSURES, STABLECOINS, STABLE_POOL, marginal_cash_yield
+from .trading_accounts import COMMON_EXPOSURES, STABLECOINS, STABLE_POOL, marginal_cash_yield, reserve_coverage
 
 BASKET_NAMES = {'basket-557f70cff0106ce45574': 'BTC／BNB 组', 'basket-bbb31e53212abf64dfd4': '美股与黄金组',
                 'basket-bstocks': '科技股票代币组'}
@@ -155,7 +155,7 @@ def capital(funds, prior, at, *, selected=None):
         if eligible is None:
             return None, None
         dates = topup.cash_forecast(funds, committed, Decimal(0), at, planning=planning)
-        if not dates or len(dates) < 2:
+        if not reserve_coverage(funds, dates):
             return None, dates
         now = Decimal(eligible) - committed
         return max(Decimal(0), min(now, *(Decimal(row['balance']) for row in dates))), dates
@@ -166,6 +166,8 @@ def capital(funds, prior, at, *, selected=None):
               'complete': pool.get('complete', False), 'planning_complete': pool.get('planning_complete', False),
               'balance_as_of': pool.get('balance_as_of'), 'after_contributions': dates,
               'holds_by_currency': pool.get('holds_by_currency', {}), 'ledger_holds': amount_text(committed)}
+    if 'reserve_periods' in pool:
+        result['reserve_periods'] = pool['reserve_periods']
     if pool.get('observation_basis') == 'AVAILABLE_WALLETS_V2' and funds.get('cash_sources'):
         # Part of eligible, never a second credit. Keep old decisions reproducible.
         earn = [Decimal(s['redeemable']) for s in funds['cash_sources'].values() if s.get('redeemable') is not None]
@@ -2157,7 +2159,9 @@ def required_clauses(plan):
             raise Conflict('verify the retained budget before recommending a purchase')
         retained = Decimal(plan['retained']).quantize(Decimal('0.01'), rounding=ROUND_DOWN)
         floor = '' if cash.get('complete') else '至少'
-        clauses.append(f'扣除本批和两期定投预留后{floor}留存 {retained:,.2f} U。')
+        periods = cash.get('reserve_periods')
+        window = ('两期' if periods == 2 else f'{periods}期') if periods else '各期'
+        clauses.append(f'扣除本批和{window}定投预留后{floor}留存 {retained:,.2f} U。')
     elif cash.get('base') is None:
         clauses.append('可按期支付的补仓金额待核，未核资金不计入可用额。')
     coverage, projected = payment_coverage(cash)

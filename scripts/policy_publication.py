@@ -17,7 +17,7 @@ from urllib.parse import quote
 PUBLIC_TERMS = {
     'effective_from', 'purpose', 'constraints', 'weights', 'budget', 'currency',
     'calendar', 'day_of_month', 'asset', 'product', 'minimum', 'limit',
-    'reserves', 'first_basket', 'first_amount', 'first_currency', 'sizing', 'opportunity_basis',
+    'reserves', 'first_basket', 'first_amount', 'first_currency', 'sizing', 'opportunity_basis', 'reserve_periods',
 }
 
 
@@ -110,9 +110,19 @@ def read_node(config_path, at=None, plan_date=None, *, private=False):
             **snapshot}
 
 
-def public_markdown(snapshot, *, show_amounts=False):
+def _reserve_terms(snapshot):
+    return {scope: (item['terms']['budget'], item['terms']['currency'],
+                    item['terms']['day_of_month'], item['first_plan_date'])
+            for scope, item in snapshot['scopes'].items() if item['kind'] == 'MONTHLY'}
+
+
+def public_markdown(snapshot, *, show_amounts=False, _changing_schedule=False):
     if snapshot['state'] != 'CURRENT' or snapshot['unavailable']:
         raise ValueError('cannot publish incomplete terms: ' + ', '.join(sorted(snapshot['unavailable'])))
+    # A confirmed change can fall inside the displayed reserve horizon. An
+    # edition's current budget alone cannot price the later instalments.
+    changing = _changing_schedule or any(_reserve_terms(x['policy']) != _reserve_terms(snapshot)
+                                         for x in snapshot.get('dated_versions', []))
     scopes = snapshot['scopes']
     groups = {s: p['terms'] for s, p in scopes.items() if p['kind'] == 'MONTHLY'}
     labels = {'basket-bbb31e53212abf64dfd4': '美股与黄金',
@@ -149,10 +159,10 @@ def public_markdown(snapshot, *, show_amounts=False):
             if not proportional:
                 reserve = '、'.join(f'{value} {unit}' for unit, value in t['reserves'].items())
                 lines.extend(['', f"初始补仓预算 {reserve}，已含首笔 {t['first_amount']} {t['first_currency']}，先评{name(t['first_basket'])}。"])
-            periods = re.search(r'后续(两|一|二|三|\d+)期定投', t['constraints'])
-            if periods and (proportional or set(t['reserves']) == {'USDC+USDT'}) and all(g['currency'] in ('USDC', 'USDT') for g in groups.values()):
-                n = {'一': 1, '两': 2, '二': 2, '三': 3}.get(periods[1])
-                n = int(periods[1]) if n is None else n
+            n = t.get('reserve_periods')
+            if n and groups and (changing or any(g['currency'] not in ('USDC', 'USDT') for g in groups.values())):
+                lines.extend(['', f'后续 {n} 期按各计划日生效的预算和币种逐期预留。已终止用途不再扣减。'])
+            elif n and groups:
                 total = sum(Decimal(g['budget']) for g in groups.values()) * n
                 lines.extend(['', f'按上表每期预算，后续 {n} 期合计优先预留 {total:,f} U。'])
         elif p['kind'] == 'POSITION':
@@ -173,7 +183,7 @@ def public_markdown(snapshot, *, show_amounts=False):
         if policy['version'] == snapshot['version']:
             lines.extend(['', heading, '', '适用上列版本 ' + policy['version'][:12] + '。'])
         else:
-            body = public_markdown(policy, show_amounts=show_amounts).split('\n', 2)[-1]
+            body = public_markdown(policy, show_amounts=show_amounts, _changing_schedule=changing).split('\n', 2)[-1]
             lines.extend(['', heading, '', body.replace('\n## ', '\n### ')])
     return '\n'.join(lines)
 

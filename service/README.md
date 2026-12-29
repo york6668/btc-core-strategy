@@ -42,7 +42,7 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 
 ### 原生投递回执
 
-按原生回包登记受理后，可直接用 `await h.readback(标签,report_id,attempt_id,agent_id)`。本轮主核验人提供真实 agent_id。程序仅在原锚点后唯一对应的请求与完整回复核实后才登记 BIND_REQUEST、CONFIRM。逐字相同、仅一个终末换行差异和平台链接标记转换分别记录，未确认时按下述原尝试核实。私聊不使用任务等待接口。
+普通报告以 `await h.cursor(f)` 取得当前接收会话上一完整回复的游标。旧尝试若以先前请求为游标，须核实该请求和回复是发送前已完成的同一对，按原编号核收。按原生回包登记受理后，可直接用 `await h.readback(标签,report_id,attempt_id,agent_id)`。本轮主核验人提供真实 agent_id。程序仅在原锚点后唯一对应的请求与完整回复核实后才登记 BIND_REQUEST、CONFIRM。逐字相同、仅一个终末换行差异和平台链接标记转换分别记录，未确认时按下述原尝试核实。私聊不使用任务等待接口。
 
 已经发起投递时，单独请求 `trading.feedback {"attempt":{"report_id":"…","attempt_id":"…"}}`。只读当前运行、同一目的地和原尝试。SENDING、UNKNOWN 和待更正的在用尝试返回 `body,body_hash,destination,attempt` 及已登记的运输或待核信息。已绑定的请求按 `attempt.request.request_ref` 查同一回合。`body` 是冻结原文，核对用的 `request_body` 只能来自实际原生请求。已送达只给身份、状态和时点。这个查询始终返回 `ready_to_send=false`，不开始投递或续期。跨轮待核在当前组合采用后查看 `trading.feedback {}` 的 `reconcile`，归档另走原绑定。
 

@@ -134,7 +134,7 @@ MiniMax 和智谱先读 `driver_requests[名称].operating_test.statement`。当
 
 逐币、逐日核 `included` 可支付下限。USDC 和 USDT 按 1:1 联合规划，实际支付按结算币、到账日和换汇成本核实。只计可及时到账的可赎本金及可转资金，排除冻结、在途、抵押和不可用保证金。LD 与活期权益去重，`planning_extra` 已含 `unpaired_earn`，均不能再次增加已核额。预留协议所列各期预算，去重实际成交、冻结与在途，不按旧建议占用。`verified_floor` 说明保留下限的理由，不证明账户全部核齐。
 
-`earn_backing` 保留签名现货、活期、赎回与钱包分项的来源、上限和时间。可赎资格、份额和过期预览均不能证明今天可赎或按期到账。按币种保留已证下限，待核增量去重后只进条件路径。两条路径分别扣同一未结占用，逐日加入提前到账款再扣尚需预留的定投。新增预算取当下和各预留期末余额的最小值，负值按零，缺起点或两期不全则未知。条件预算不得给正式买入金额、占款或释放预留。
+`earn_backing` 保留签名现货、活期、赎回与钱包分项的来源、上限和时间。可赎资格、份额和过期预览均不能证明今天可赎或按期到账。按币种保留已证下限，待核增量去重后只进条件路径。两条路径分别扣同一未结占用，逐日加入提前到账款再扣尚需预留的定投。新增预算取当下和各预留期末余额的最小值，负值按零，缺起点或适用预留期未核全则未知。条件预算不得给正式买入金额、占款或释放预留。
 
 `total.<币种>` 的 `USE_LOWER_BOUND` 仅表明签名数据所证的下限足以支持当前取舍。保留总量不确定和分项时间差，不把较晚的理财增量计入可付款。锁定、扣减、覆盖不足、实际付款边界变化仍分别复核。
 
@@ -314,7 +314,7 @@ conclusion 写唯一首选和动作，choice.reason 写使它胜过备选的事�
 
 samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价。现货与同量空单的组合按相同时间网格核最大回撤。这里不含费用、滑点和资金费，区间内的峰谷可能漏掉。实际资金费按原窗口独立核，条件不足时不计完整净结果。MEASURED 只确认这次观察已登记，不表示执行条件已经改变。
 
-现价判断先行。读取 `trading.personal` 的 protection_due，由 `await h.sample(标签,item)` 按原实收和截止逐版取样。当前同一运行已取的原件直接在 items[].sample，复核时使用原件。只有仍待测且没有原件时才将原 comparison 交给 `trading.book_quote` 的 BTCUSDT-PERP。遇 sample_gap 核原操作，不重复取。核对费用、实际限制及改判依据后用 `await h.measured(标签,item,解释)` 绑定原件提交 MEASURED，查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
+现价判断先行。读取 `trading.personal` 的 protection_due，由 `await h.sample(item)` 按原实收和截止逐版取样。当前同一运行已取的原件直接在 items[].sample，复核时使用原件。只有仍待测且没有原件时才将原 comparison 交给 `trading.book_quote` 的 BTCUSDT-PERP。遇 sample_gap 核原操作，不重复取。核对费用、实际限制及改判依据后用 `await h.measured(标签,item,解释)` 绑定原件提交 MEASURED，查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
 
 日报另用同一 performance 指定 kind=SPOT，逐项核实收中存量续持与减持的原期限，按原组合 target 和 condition_id 登记已到期的每单位对照。缺独立估值、只有相关产品、未到期或费用不全的分开说。价格代理和未核实可卖数量不作已实现净回报。
 
@@ -370,7 +370,7 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 组合采纳后用 `trading.feedback {writing_inputs:true}` 取配置各组、整组补仓和现金的正式来源。常规 `trading.preview_report` 的 `changes` 只传 `allocation` 修改，无配置改动时给空对象。月度组与独立机会直接用配置作者已采纳的 decision_paragraph。组合总述只交代成员联动后的风险取舍。额外补仓段逐组给出已采纳的动作、建议金额或待核原因，影响取舍或建议投入时说明预留定投后的余力。只有逐档差额能解释所选金额时才列出对照数字。新决定取 reason 的成段判断。需要复算时按成员 source 读原决定的估值引用和情景算式，旧决定沿其原格式读取。调整这项判断或精简其文字回到配置作者，报告端沿用；其他成员沿最近实收逐项更新。现金小结按月份、币种分别汇总所有月度组的预算和预计留存。偏离定投基准时用两笔金额写明选定金额为何优于次选，把等待代价、哪项变化会反转排序放在动作旁。月内暂缓写明复核时机，本月跳过写明本月额度的安排。依据本月终态清理仍暗示月内重开分批的旧句。若一个成分的价格已经足以改变整组排序，用原配比核算其作用。即使金额未变，也要从本组上次实收中删去已经退出选择理由的引用、常规费用、盘口与例行待核事项。若费用或可成交深度确实改变了可投金额，写明改变后的安排。判断静默或报告时，先核前次实收的本组段落是否交代了正式决定赖以区分两笔金额的价格依据。按原实收绑定核当时应见的金额、本月安排和定额理由。原稿漏了足以影响理解的决定时沿原身份更正。后来出现的新事实如实质改变取舍，走本轮更新；理由与安排实质沿用可静默。早已展示的等义表述可以沿用。例如价格隐含的盈利要求超过成分企业可兑现的增长，应解释这使当前预算如何安排。内部校验的资料缺口由系统接续。沿用时可直接取 writing_inputs 中已采纳的 input_review。现金列各计划月份完成建议投入后的预算余量。原底稿曾经摘短而漏掉决定性理由时，可用源绑定的 correction 补到实际显示过的原句上。如果真实联动改变了某组的选择，只解释对该组取舍的影响。对冲段直接展示独立建议的方向、现价剩余保护的胜出理由、经济期限及下一次复评依据。写稿端可省略该项修改。继续与更改只比较上次实际显示的建议。实际已有配置行时，以一个 `{from,to}` 或多个 `{edits:[{from,to},…]}` 定位原稿中的变更处，保留仍有效的金额、单位、选择和理由原句。各组预算、计划额、月份和币种都沿用时，保留仍有效的现金安排，删去已无关或会误作现量的余额。在正式金额和依据都沿用时，仍可定位原句删去无关细节。说明删改与本组决定的关系，和纠错、更新到期原句一样，对该项局部补丁附 `correction:{source,reason}`，`source` 使用准确的成员绑定，现金使用组合绑定。该项原判断整体失效时提交 `{replace_all,reason,source}`；只改一条理由时继续使用局部补丁。
 
-常规成稿用 `const {view:w,summary}=await h.writing();text(summary)`。先核上次实收和本次会采用的原句。普通反馈 f 负责列出逐项核实的 f.obligations，w 只负责写稿，不从义务推断目的地。用 `const {draft,params}=await h.preview(w,{purpose,complete,reason,assessed_at,obligation_ids,...本次实际变更})`。无手工配置补丁时 changes 默认为空对象。按实际情况另给 event_ref、change、decision_coverage 等。更正实收用 event_ref 引用原错误报告 ID。需要替换时另给 supersedes {report_id,reason}。若已存在该更正的待发稿，替换目标用该稿的实际 ID，原事件仍指向首次错误实收。核 draft.body、assessed_at、position_line 和已覆盖的义务，确认事实仍有效再用 `h.put('report',标签,params)`。若决定或底稿变化，重新取数并预览。受限风险按下文独立处理。
+常规成稿用 `const {view:w,summary}=await h.writing();text(summary)`。先核上次实收和本次会采用的原句。普通反馈 f 负责列出逐项核实的 f.obligations，w 只负责写稿，不从义务推断目的地。用 `const {draft,params}=await h.preview(w,{purpose,complete,reason,assessed_at,obligation_ids,...本次实际变更})`。无手工配置补丁时 changes 默认为空对象。按 summary.preview 核成稿字段，首屏原文摘录嵌入 presentation，公开复核留在冻结阶段。按实际情况另给 event_ref、change、decision_coverage 等。更正实收用 event_ref 引用原错误报告 ID。需要替换时另给 supersedes {report_id,reason}。若已存在该更正的待发稿，替换目标用该稿的实际 ID，原事件仍指向首次错误实收。核 draft.body、assessed_at、position_line 和已覆盖的义务，确认事实仍有效再用 `h.put('report',标签,params)`。若决定或底稿变化，重新取数并预览。受限风险按下文独立处理。
 
 预览和终稿都给 `purpose,base_report_id,assessed_at,changes,decisions,reason,obligation_ids`。原样传回底稿身份，`assessed_at` 取本轮实际形成判断的时刻。重评合约或组合后更新时点。常规预览会把评估时间对齐至所用决定及其复评均已可知的最早时刻，已给出更晚的真实评估时间则保留。核对预览返回的 `assessed_at`，沿用原期限。`decisions` 引用冻结市场、已采纳组合 `PLAN` 和全部适用配置成员；服务另绑定已采纳的独立对冲建议。用常规 `trading.feedback` 的 `daily_due` 和实际交付义务选版：当日完整日报已核收且本次是盘中变化，`purpose=UPDATE` 传 `complete=false`，仅在实际要履行完整日报义务时给 `complete=true`。盘中稿同样审读全部成员与六模块。非日报另给真实 `event_ref`。预览返回实际将显示的 `body` 和 `public_copy_id`；审读通过后用相同参数和该 `public_copy_id` 提交 `trading.report`。公开稿或实收底稿有变化时，读回并在最新稿上重核。成稿的各子项如下。
 
@@ -403,6 +403,8 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 组合风险变化用 `portfolio_risk_update` 与最近真实展示比较。前后都已明确给出是否应对的判断并发生改变时，`assess_feedback` 登记 `portfolio-risk` 义务，不能用现货未变申请静默。核正文首屏的判断和理由，跨组合版本使用本稿对应的完整风险判断原句作 excerpt。按原目标回读核销。人工确认的重要风险和限制变化仍独立反馈。
 
+未尝试过投递的草稿在复价时失效，须按新事实复评。原义务摘自整条合约风险且同一政策下已有新风险时，选原义务和 supersedes，在预览核 reassessed_risks、当前行动和新条件。服务核对原稿、未发送证据、最新判断及实际正文。不得为了通过旧校验把未发送的草稿、旧观察位或接口操作写进新建议。曾投递、结果未知、另有警示或局部摘录须按对应原件逐项核实。
+
 同一对象的新决定要履行较早决定的待反馈义务时，在 `decision_coverage[原义务ID].excerpt` 放入本稿说明怎样承接或纠正旧决定的原句。已确认结束的个人配置另附 `policy`，取该对象反馈查询的 `recorded_scope_end.policy`。同轮保护复价时，若显式选中的是自动方向义务，前后同一市场、账户快照、政策与方向且各路径未实质翻转，完整 UPDATE 预览会按实际展示的整段 `position_line` 返回 `covered_position_obligations`。核对这些 ID 已覆盖，其余仍须逐条说明。预览和冻结都不核销义务。需手工说明保护接续时，从同一次 `trading.preview_report` 直接取 `position_line` 作为原空单义务的完整 excerpt。即使正文把开头摘到导语，也保留原整段。计价重新变化后重做预览并更换引用。当时的执行依据仍绑定在原成员版本。其他对象的义务各依自身决定处理。更换未送达稿时用 `supersedes {report_id,reason}`，承接该稿仍待履行的义务。已确认送达的正文如有实质错误（例如风险栏给出个人回补批次），在原定时轮核实受影响的段落，按更正反馈。普通更新可以已经改正本期正文；此前实收仍缺更正说明时，更正绑定此前确有错句的报告，最近实收继续作为编辑底稿。trading.feedback（含 writing_inputs）返回 allocation_correction_due 时，先核列出的原实收、受影响配置和本轮决定，再用 trading.assess_feedback 登记。若返回 correction_of，以该实收身份沿原入口更正。提交 `purpose=CORRECTION`，将 reason 写成给读者的更正说明，指出上次哪里错、本次采用哪项安排。这段话随新正文显示在首屏。`event_ref` 指向实际出错的报告 ID，`base_report_id` 指向最新实收底稿，用 `supersedes` 说明更正哪份报告及原因。已核收的义务保留原回执。若更正草稿在发送前需要重组，`supersedes` 改指该草稿，`event_ref` 仍指实收原稿。目标不可用时保留待反馈事项，照常形成和保存独立结论。
 
 主账户已直接核空时，盘中变化和发前复价只用新开保护的损益判断是否翻转。有仓时兼顾续持相对现在回补的损益与增加保护的代价。仓位未核或只有上次观测时保留两种情景。已采纳的改判价、复测位、回补区间和截止始终单独检查。派发前及核收后分别重算续跌、反弹和复测。同一条路径下可行选择的差额变号须重判。不能把互斥情景的差额相加作为复评条件。仅复测单项波动不自动设方向通知。对照最近实收复评，实质变化仍要用 notification 明示风险、限制或行动的改变。旧义务不受此规则豁免。
@@ -411,7 +413,7 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 日报用本轮真实评估时刻，按日本时间 JST 标注。盘中更新、更正与风险提示也按 JST 跨日，定投日期沿用政策约定的北京时间。日报首屏取正式组合 conclusion；盘中先写相对上次实收的实质变化，交代是否改变原安排及原因。完整日报、盘中和已实收更正均将共同限制写一次。各组分别保留金额、等待代价和独有的改判条件。共同资金风险须在同一账户、同一计划日期下由每组独立确认。现货动作和逐项影响在首屏已完整展示时只计一次，后续变化与此前真实展示比较。每项须核销的原句、更正事实和依据保留在对应位置。盘中导语说明新证据与原决定的关系，避免重复本轮安排中的整段预算。仅时间或报价刷新时仍按[历史复评和本轮反馈](../../../tasks/hourly.md#历史复评和本轮反馈)核实静默条件。含整组补仓的组合把决定性经济理由直接写入 conclusion，primary 中用于跟踪入场的内部情景只供复评。默认省略 presentation。若本次已核关键变化尚需独立原句才能读懂，可用 presentation.lead 的 {path,quote} 选该项最短且自足的一段；原空单的摘句须保留实际适用前提。初次、每日及盘中都从同一目的地最近实收的可见原句更新六个模块，只改受影响的判断。预览时从首屏回查正式组合为何接受这项整体风险，再从对冲段回查独立采纳的剩余保护、适用期限和复评依据。若整体理由在上游缺失，回原作者按当期证据重评后再成稿。受限公开风险和实收更正各自沿用原入口。
 
-投递沿原已授权目的地和实际可用原生入口。先核目标真实游标，再用 `trading.begin_delivery {report_id,anchor_ref}`。仅首次明确返回 ready_to_send=true 时，使用返回的原目的地及确切 request_body 发起实际调用。
+投递沿原已授权目的地和实际可用原生入口。常规稿先用 `const anchor_ref=await h.cursor(f)` 从普通反馈所指的原会话读取末条完成回复编号。已取的原生末条回复可直接复用，不能选该轮的请求编号。再用 `trading.begin_delivery {report_id,anchor_ref}`。仅首次明确返回 ready_to_send=true 时，使用返回的原目的地及确切 request_body 发起实际调用。
 
 发往 ChatGPT 时，按当前宿主的 `send_message_to_thread` 参数定义，从本次返回值只取 `{threadId: destination.thread_id, prompt: request_body}`。原目的地对象留给回执核对，勿透传项目、来源或尝试字段，勿将正文改传到 `message`。发送前核对字段、目标和全文，避免消耗原请求的恢复机会。
 
@@ -491,7 +493,7 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 
 - 存量交 `spot_discipline={reason,assessments:{名称:{assets,decision,…}}}`。assessments 是按名称索引的对象，每项 assets 是实际资产数组。减持先核 `sale_capacity`，可行时用 `await h.sale(标签,当前个人key,{asset,quantity,currency})`。交 `reductions[asset]` 原币数量和 `cases[asset]={source,tradeoff,currency,book,minimum_net}`，book 用返回的原引用，最低净回款不得超 net_at_limit。每项写 decision，汇总动作由服务生成，省略顶层 decision。逐项覆盖 `p.work.spot.assessment_scope.required` 各一次。按 by_valuation 选择能覆盖本项全部资产的 source，h.portfolio 绑定原句。公开参考价缺失或美股常规时段已收盘时，按 by_account_mark[source][asset] 单项复评。公开 work.regular_closes 仅供估值，confirmed_source 表示用本轮同笔交易复核了早先的完整日线，复权回报只到 periods_through。无须再查闭市盘口。单项有 index_proxy 才按原值明填，说明同指数变动率套用本品种市值的局限。核对两档变化未扣卖出成本，说明为何缺可成交价仍不改选择。明确维持才给 `basis:'ACCOUNT_MARK',decision:'HOLD',source`。若缺价会改变取舍，仍给 UNRESOLVED 和 report_impact。禁止据此减持或买入。其他无对应估值的项单独判断。仅 observed_size 中的持仓可在确认金额不影响决定时用 `basis:'OBSERVED_SIZE',decision:'HOLD'`，省略 source、quote，仍写经济取舍和改判条件。不得用网页显示为零排除持仓。
 - 逐组核 policies[subject].funding_check 与 risk_sources。COVERED 或 PROJECTED 时按经济依据正常规划。payment 只描述支付条件。真实本金不足才缩额或等待，本金来源待核且影响金额才用 FUNDING_GAP。组内产品风险未决用 OPEN_RISK、IMPAIRED 或 UNESTABLISHED，给 material_risk 和 case_basis。改了行动、依据或分组用 REVISE，仍未决可用 UNRESOLVED。单纯改价且条款不变才用 REPRICE。
-- 定投逐组按生效日期与预算比较零、小额、足额和等待。低点补仓另算。用同一账本比较现在、第一期后、第二期后的金额。已有本金按去重后金额规划，额外流入须有用款日前的确定凭据。按[定投与存量](hourly-operations.md#定投与存量)及[补仓与资金](hourly-operations.md#补仓与资金)重算候选。
+- 定投逐组按生效日期与预算比较零、小额、足额和等待。低点补仓另算。使用整份协议的 reserve_periods 和各期生效条款，用同一账本比较现在及各次预留后的金额。已有本金按去重后金额规划，额外流入须有用款日前的确定凭据。按[定投与存量](hourly-operations.md#定投与存量)及[补仓与资金](hourly-operations.md#补仓与资金)重算候选。
 - 补仓按 `q.groups[组].value_support.allowed` 核新增价值。每档对照价格时点、各腿本金与缺项、费用、各期定投后余力、较小档到本档的增量及等待缺口。`q.detail(组).cases` 保有同次完整计算。研究项只解释敏感性。缺档或报价失败查 q.gaps，不靠重复询价补看明细。没有档位或只有费前参考时 `economics.value` 只能为 UNKNOWN，持有逻辑、个人方向和执行限制分别判断。`work.equity_references` 给同一冻结市场、同期限的美元卖一费前收益率，不能据此宣称已比较含费金额。
 - 用 `work.displayed_topup` 核上次实收中的判断差异，只用于说明变化。原有效比较另见 `work.prior_topup`，未决占用以本轮核实为准。改变持有逻辑、增配方向或执行限制时，在受影响组的理由或缺口中交代新依据及实际影响。独立判断经营、估值与资金。每组给 `economics={thesis,value,direction,tradeoff}`。依据仍在且决定暂停新增用 PAUSE，方向本身无法判断才用 UNKNOWN。缺净价只影响相关比较。
 - 每组另给 `access={RIGHTS,CREDIT,EXIT}`。未知项只交 `{status:'UNKNOWN',gaps:[本项代码]}`，可加 assets 指明受影响成员。`q.product_evidence` 和 `work.product_evidence` 给各自的可选缺口。RIGHTS 选 TITLE、SEGREGATION、RETURN，CREDIT 选 OBLIGOR、SOLVENCY、PERFORMANCE，EXIT 选 TRADING、REDEMPTION、CONVERSION。对手方信用只核谁负有义务、偿付能力及实际履约。支付币可赎和到账由资金单独核。VERIFIED、BLOCKED 逐项交 status、reason、recheck、source、quote、valid_until。`q.displayed_topup` 只对照上次实收，不能代证。一次登记所有限制。允许首批承受浮亏。比较整组小档、大档、分批、等价格和等证据。BUY 只用可执行预算，WAIT 须有充分排除依据，UNRESOLVED 金额未知。条件档不占用资金。DISCOUNT_RECOVERY 的 recovery.condition_ids 绑定本组在 result.conditions 的实际核验条件。仅对无已知核验日、无 watch 的 UNRESOLVED 组可以交 recovery.condition_ids=[] 和 recovery.reconsider_when，写明什么事实会改变本组决定。
@@ -502,7 +504,7 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 
 先读 `check.summary.review_scope`。condition_due 是当前经济条件到期未核总数，hedge.pending 是其中仍待观察的独立保护条件及原时点。protection.due 只计实收效果。只按当前明确列出的任务和它们承接的原条件复评。旧建议的时间已到不单独生成任务，不按旧编号或旧轮聊天另找待办。交付与纠错义务另核。
 
-对 `p.protection_due.items` 中核验窗口仍有效的到期项，用 `const item=await h.sample(标签,原项);text(item.sample)`。有同轮原样本直接读，无样本才取。后续用 h.checks 查同一项的 sample，按原目标、条件、实收、起止核对。作者评估后用 `await h.measured(标签,item,解释)` 提交，再核原窗口。sample_gap 表示已取样但凭据待核，不能另取同一份。
+对 `p.protection_due.items` 中核验窗口仍有效的到期项，用 `const item=await h.sample(原项);text(item.sample)`。标签取原项的 sample_label，与原条件、时间和实收绑定。有同轮原样本直接读，无样本才取。后续用 h.checks 查同一项的 sample，按原目标、条件、实收、起止核对。作者评估后用 `await h.measured(标签,item,解释)` 提交，再核原窗口。sample_gap 表示已取样但凭据待核，不能另取同一份。
 
 事前确定同预算、同期限、最强备选、成本口径、应观察事实及关闭时间。只核有效窗口内仍能影响决定的事项。`history_scope` 有有效分组时才提交对应比较，关窗且缺证直接退出。缺真实费率或滑点不能宣称完整收益，不以用户是否成交评价建议。按[有效复评](hourly-operations.md#有效复评)归因并修正实际受影响的方法和建议。静默只引用本轮已核的 silent_hedge。
 

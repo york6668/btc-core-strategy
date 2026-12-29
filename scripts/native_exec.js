@@ -662,16 +662,19 @@
       const selected = [...new Set(names.map(n=>n.split('.')[0]))];
       if (selected.length > 6) throw Error('choose up to six methods from h.spec()');
       const missing = selected.filter(k=>!definitions.has(k));
+      const out = {};
       if (missing.length || !selected.length) {
-        const data = await readSpecs(missing);
+        const data = await readSpecs(missing,selected.length > 1,selected.length > missing.length);
         if (!selected.length) return data;
+        if (data.unsupported) out.unsupported = data.unsupported;
         for (const k of missing) {
+          if (data.unsupported && Object.hasOwn(data.unsupported.unknown,k)) continue;
           if (!data[k]?.fields) throw Error('incomplete pinned definition for '+k);
           definitions.set(k,data[k]);
         }
       }
-      const out = {};
       for (const name of selected) {
+        if (!definitions.has(name)) continue;
         const original = definitions.get(name);
         if (names.includes(name)) {
           out[name] = copy(original);
@@ -699,13 +702,23 @@
       }
       return out;
     }
-    async function readSpecs(selected) {
+    async function readSpecs(selected, allowPartial=false, hasKnown=false) {
       const r = await tools.exec_command({cmd:[...argv,'trading-fields',...selected].map(quote).join(' '),
         workdir:pin.project_dir, login:false, yield_time_ms:30000, max_output_tokens:60000});
       if (r.exit_code === 2 && r.output?.startsWith('{"unknown":')) {
         const {unknown,methods} = JSON.parse(r.output);
+        const valid = selected.filter(k=>methods.includes(k));
+        const help = Object.keys(unknown).some(name=>/protection|hedge/.test(name)) ?
+          '保护取样用 book_quote.comparison，到期评估用 review.benchmark_comparison，当前保护判断用 hedge_advice.result。' :
+          '用 h.spec() 取当前可用方法。';
+        if (allowPartial && (valid.length || hasKnown)) {
+          // A misspelled read-only lookup cannot discard valid fields from the
+          // same lookup. Do not interpret it as a method or submit a write.
+          const accepted = valid.length ? await readSpecs(valid) : {};
+          return {...accepted,unsupported:{unknown,methods,help}};
+        }
         throw Error('h.spec takes method names. Unknown methods and their matching fields by method: ' +
-          JSON.stringify(unknown) + '. Available: ' + methods.join(', '));
+          JSON.stringify(unknown) + '. Available: ' + methods.join(', ') + '. ' + help);
       }
       if (r.output?.startsWith('Warning: truncated output'))
         throw Error('the field definitions were truncated. Select fewer methods at a time');
@@ -1079,7 +1092,10 @@
           .map(([k,v]) => [k,omit(v,['thesis_refs'])]))};
       if (part === 'scenarios') return {...binding,market:w.market,cycle_evidence:w.cycle_evidence,
         market_inputs:Object.fromEntries(Object.entries(w.market_inputs || {}).filter(([k]) => !k.startsWith('valuation/')))};
-      const funding_rule = funds.pool && '规划按可调配 USDC 与 USDT 1:1、真实占用及后续两期预算。COVERED 和 PROJECTED 均可规划金额。payment 仅说明支付，原币到账不限制未来定投。不追踪建议是否执行。';
+      const horizon = funds.pool?.reserve_periods;
+      const funding_rule = funds.pool && '按协议和实际占用核定规划本金。' +
+        (horizon ? '核后续 ' + horizon + ' 期逐日生效的预算。' : '核各期已登记预算。') +
+        'COVERED 和 PROJECTED 均可规划金额。payment 仅说明支付，原币到账不限制未来定投。不追踪建议是否执行。';
       if (part === 'funds') return {...binding,funding_rule,planning_funds:funds,prior_topup:w.prior_topup};
       if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
         market_keys:w.market_keys,cycle_evidence:w.cycle_evidence,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
@@ -1177,11 +1193,47 @@
       return {...shared,coverage,linked_conditions,hold_change_usd,agreement:view.agreement,
         open_questions:view.work.spot?.open_questions,
         case_basis:'在 market_refs 内独立选择本组 valuation/名称作 case_basis 和 ranking_basis，自动取本轮原文。资金缺口单独判断。',
-        account_effect:'仅写 assessment。按提交时复核的个人工作键绑定账户，变动时重看受影响组与保护。',
-        methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback'},
+        account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
+        methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
+          ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',
+            measured:'h.measured(标签,item,解释) → review.benchmark_comparison'} : {})},
         conditional_pct:'先读每个金额的 conditional_requirements。blocked_by 非空时保留比较，不能作为条件金额。',
         open_orders:'work.planning_funds.spot_settlement.open',
         review_required_for_reuse:'CONTINUE / READY / UNRESOLVED. Changed terms require a new decision.'};
+    }
+    async function brief(view) {
+      const work = sheet(view);
+      // Only retrieve the definitions for the current phase. No writes and no
+      // personal material in the public view. Keep full views available by key.
+      if (view.work.previous) {
+        // Keep changed products, operating drivers and risks in full. Unchanged
+        // cases can be expanded in place from this read, without another RPC.
+        const prices = work.prices, scope = work.valuation_review;
+        if (scope?.mode === 'REVIEW' && prices?.valuations) {
+          const revisit = new Set([...Object.keys(scope.required || {}),...Object.keys(scope.driver_inputs || {}),
+            ...Object.keys(prices.review?.holding_values_to_assess || {}),
+            ...Object.keys(prices.review?.holding_risk_values_to_assess || {})]);
+          const folded = [];
+          prices.valuations = Object.fromEntries(Object.entries(prices.valuations).map(([name,row])=>{
+            if (!scope.reviewable?.includes(name) || revisit.has(name) || row.assets?.some(k=>revisit.has(k)))
+              return [name,row];
+            const details = ['holding_case','holding_estimate'].filter(k=>row[k] != null);
+            if (!details.length) return [name,row];
+            folded.push(name);
+            return [name,{...omit(row,details),expand:details}];
+          }));
+          if (folded.length) prices.expand = '原持有假设和测算取 v.work.previous.valuations[名称]。涉及该判断时先读原文。';
+        }
+        const method = await guide('公开提交','行情核对');
+        const fields = await spec('public.macro','public.btc_window','market.result',
+          'market.thesis_reviews','market.condition_reviews');
+        return {sheet:work,method,fields};
+      }
+      const due = view.protection_due?.items?.length;
+      const method = due ? await guide('个人提交','复评提交') : await guide('个人提交');
+      const fields = await spec('portfolio_decision.choice','portfolio_decision.decisions',
+        'portfolio_decision.reuse','hedge_advice.result',...(due ? ['review','book_quote.comparison'] : []));
+      return {sheet:work,method,fields};
     }
     function closed(view, periods) {
       // Unscheduled comparisons end at an already closed interval. Never
@@ -1327,7 +1379,9 @@
         members:p.review_targets?.length,monthly_rechecks:p.monthly_rechecks?.length,
         hedge:{version:hedge.expected_version,...pick(review,['status','new_policy_assessment',
             'policy_changed','holdings_hedge_reassessment_required','account_scope_changed','market_changed']),
-          pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at']))},
+          pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at'])),
+          checks:pending.length ? '只按 pending 里的 target 和 id 核条件及旧项。' :
+            '没有待核条件。current 保留原版身份用于替换，不能据此沿用旧条件。仍须独立判断当前保护。'},
         protection:pick(p.protection_due || {},['due','truncated','history_gap','unverified_receipts'])};
     }
     // Combine only the two reads needed after a decision. All material
@@ -1354,6 +1408,33 @@
         return put('receiver','create_'+suffix,{...input,creation_marker:job.marker});
       const proof = await verifyReceiver(job,threadId);
       return put('receiver','bind_'+suffix,{...input,proof});
+    }
+    // Bind a new attempt to the final item of the latest completed turn.
+    // The cursor proves ordering only. No report, request or send is created.
+    async function originalTurns(id) {
+      const answer = await tools.mcp__codex_app__read_thread({
+        threadId:id,includeTurns:true,turnLimit:6,maxOutputCharsPerItem:20000
+      });
+      if (answer?.isError || answer?.content?.length !== 1 || answer.content[0].type !== 'text')
+        return {reason:'READBACK_UNAVAILABLE'};
+      let page;
+      try { page = JSON.parse(answer.content[0].text); }
+      catch (_) { return {reason:'READBACK_UNAVAILABLE'}; }
+      if (page?.thread?.id !== id || page.thread.kind !== 'chatgpt' || page.thread.isWork !== false ||
+          page.thread.projectId != null || page.page?.order !== 'newest_first' || !Array.isArray(page.turns))
+        return {reason:'CHECK_ORIGINAL_THREAD'};
+      return {turns:page.turns};
+    }
+    async function cursor(f) {
+      if (!f?.receiver?.thread_id || f.dispatch_blocked || f.reconcile?.length || f.reconcile_report_ids?.length)
+        throw error('NOT_SUBMITTED','begin_delivery','先核当前私人接收关系及原有未确认尝试');
+      const {turns,reason} = await originalTurns(f.receiver.thread_id);
+      const latest = turns?.[0], last = latest?.items?.at(-1);
+      if (reason || latest?.status !== 'completed' || latest.error || !last?.id ||
+          last.type !== 'agentMessage' || last.truncated || !last.text ||
+          !Number.isFinite(latest.completedAt) || latest.completedAt*1000 > Date.now())
+        throw error('NOT_SUBMITTED','begin_delivery',reason || 'CHECK_ORIGINAL_ANCHOR');
+      return last.id;
     }
     async function attempt(report_id, attempt_id) {
       if (![report_id,attempt_id].every(k => typeof k === 'string' && k.trim()))
@@ -1384,20 +1465,20 @@
         const left = Date.parse(a.started_at) + delay - Date.now();
         if (delay && left <= 0) continue;
         if (left > 0) await new Promise(resolve=>setTimeout(resolve,Math.min(left,delay)));
-        const answer = await tools.mcp__codex_app__read_thread({
-          threadId:id,includeTurns:true,turnLimit:6,maxOutputCharsPerItem:20000
-        });
-        if (answer?.isError || answer?.content?.length !== 1 || answer.content[0].type !== 'text')
-          return stop('READBACK_UNAVAILABLE');
-        let page;
-        try { page = JSON.parse(answer.content[0].text); }
-        catch (_) { return stop('READBACK_UNAVAILABLE'); }
-        if (page?.thread?.id !== id || page.thread.kind !== 'chatgpt' || page.thread.isWork !== false ||
-            page.thread.projectId != null || page.page?.order !== 'newest_first' || !Array.isArray(page.turns))
-          return stop('CHECK_ORIGINAL_THREAD');
-        const turns = page.turns;
-        const before = turns.findIndex(t=>t.items?.at(-1)?.id === a.anchor_ref);
-        if (before < 0) return stop('CHECK_ORIGINAL_ANCHOR');
+        const {turns,reason} = await originalTurns(id);
+        if (reason) return stop(reason);
+        const anchored = turns.filter(t=>t.items?.some(i=>i.id === a.anchor_ref));
+        if (anchored.length !== 1) return stop('CHECK_ORIGINAL_ANCHOR');
+        const prior = anchored[0], before = turns.indexOf(prior);
+        if (prior.items.at(-1)?.id !== a.anchor_ref) {
+          // A previous client could select the request of the preceding
+          // turn. It must form one complete pair, finished before dispatch.
+          const [q,reply] = prior.items;
+          if (prior.items.length !== 2 || q.type !== 'userMessage' || q.id !== a.anchor_ref ||
+              reply?.type !== 'agentMessage' || !reply.id || reply.id === q.id || reply.truncated ||
+              !reply.text || prior.status !== 'completed' || prior.error || !Number.isFinite(prior.completedAt) ||
+              prior.completedAt*1000 > Date.parse(a.started_at)) return stop('CHECK_ORIGINAL_ANCHOR');
+        }
         if (!before) continue;
         const t = turns[before-1], q = t.items?.[0], reply = t.items?.[1];
         if (q?.type !== 'userMessage' || !q.id || q.truncated || !Array.isArray(q.content) || q.content.length !== 1 ||
@@ -1441,10 +1522,15 @@
       return stop(pending);
     }
     async function sample(label, item) {
+      if (item === undefined && label && typeof label === 'object') {
+        item = label;
+        label = item.sample_label;
+      }
       if (!item?.comparison?.target || !item.comparison.condition_id || !item.due_at || !item.eligible_at)
-        throw Error('select the original item from protection_due.items');
+        throw error('NOT_SUBMITTED','book_quote','用 h.sample(p.protection_due.items 中的原项) 核到期保护');
       if (item.sample_gap) throw Error('reconcile the original protection sample before proceeding');
       if (item.sample) return item;
+      if (!label) throw error('NOT_SUBMITTED','book_quote','原到期项没有 sample_label。核原操作后用 h.sample(标签,原项)');
       const sample = await put('book_quote',label,{symbol:'BTCUSDT-PERP',comparison:item.comparison});
       return {...item,sample};
     }
@@ -1490,7 +1576,14 @@
       const view = await get('feedback',{writing_inputs:true});
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
-      return {view,summary:{...feedbackView(view,'draft'),changes:{
+      return {view,summary:{...feedbackView(view,'draft'),
+        preview:{required:['purpose','complete','reason','assessed_at','obligation_ids'],
+          choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
+          change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
+          supersedes:'替换未发送稿用 {report_id,reason} 并保留原义务。保护风险已复评时核 draft.reassessed_risks 和新原文，旧草稿条件不入正文。',
+          presentation:'可省略。突出原文用 presentation:{lead:{path,quote},additional_lead:[{path,quote}]}，附加至多两项。',
+          public:'公开稿已冻结。市场原句、market_sources 和对应的 reviewed_unchanged 均在市场阶段处理。'},
+        changes:{
         allocation:fields.filter(key=>!(key in generated)),
         generated:Object.keys(generated),
         instruction:'changes.allocation 仅写可编辑项目。自动正文有误时回到原决定，未改用 changes:{}。'}}};
@@ -1509,9 +1602,21 @@
           ['decisions','base_report_id','public_copy_id','destination'].some(k=>Object.hasOwn(input,k)))
         throw Error('supply purpose, complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
           'The writing view binds the base and decisions. Use the separate public procedure for limited risk.');
+      const issues = [];
+      if (Object.hasOwn(input,'additional_lead') || Object.hasOwn(input,'lead'))
+        issues.push('首屏摘录放在 presentation 内，lead 与至多两项 additional_lead 都取 {path,quote}');
+      if (Object.hasOwn(input,'change') &&
+          (!input.change || typeof input.change !== 'object' || Array.isArray(input.change)))
+        issues.push('change 取 {base_report_id,path,before,after,impact}，没有对应变更对照时省略');
+      if (Object.keys(input.changes || {}).some(k=>k!=='allocation') ||
+          Object.keys(input.market_sources || {}).length ||
+          (Array.isArray(input.reviewed_unchanged) &&
+            input.reviewed_unchanged.some(path=>/^(market|outlook|opportunities|crosschecks|risks)\./.test(path))))
+        issues.push('市场原句和引用已在公开阶段冻结，常规稿只编辑配置部分');
       const overridden = Object.keys(input.changes?.allocation || {}).filter(k=>Object.hasOwn(a.generated || {},k));
       if (overridden.length)
-        throw error('NOT_SUBMITTED','preview_report','请先修正原决定。以下项目由正式资料生成，不能手改 ' + overridden.join(', '));
+        issues.push('请先修正原决定。以下项目由正式资料生成，不能手改 ' + overridden.join(', '));
+      if (issues.length) throw error('NOT_SUBMITTED','preview_report',issues.join('。'));
       if (input.purpose === 'CORRECTION' && !input.event_ref)
         throw Error('identify the original correction event in event_ref');
       if (input.supersedes !== undefined &&
@@ -1589,7 +1694,9 @@
       }
       const account = member.account_basis ?? member.account?.basis;
       const effect = item.result.account_effect;
-      if (account && effect) {
+      if (account) {
+        if (typeof effect?.assessment !== 'string' || !effect.assessment.trim())
+          throw error('NOT_SUBMITTED','decision',member.subject+' 需根据本轮账户说明该选择，提供 result.account_effect={assessment:说明}。原账户版本由工作键绑定。');
         if (effect.basis !== undefined && effect.basis !== account)
           throw error('NOT_SUBMITTED','decision','changed account view for ' + member.subject +
             '. Recheck this member and account effect using the current key. Do not carry a prior account basis.');
@@ -1999,8 +2106,8 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
-      offers, sale, checks, notices, receiver, attempt, readback, sample, measured, assess, writing, preview,
+      open, get, put, fields, guide, spec, sheet, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
+      offers, sale, checks, notices, receiver, cursor, attempt, readback, sample, measured, assess, writing, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish

@@ -1808,6 +1808,55 @@ def _automatic_direction(item):
             and item.get('obligation_id') == _obligation_id(item))
 
 
+def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
+    """Re-evaluate the complete risk clause of an explicitly replaced, never-sent edition."""
+    subject = trading_policy.POSITION_SUBJECT
+    origin = item.get('decision') or {}
+    change = item.get('change') or {}
+    if (not draft_id or not base_id or not current or item.get('status') != 'OPEN'
+            or item.get('kind') != 'UPDATE' or item.get('scope') != 'DIRECTION'
+            or item.get('subject') != subject or change.get('impact') != 'RISK'
+            or change.get('path') != 'allocation.' + subject or change.get('base_report_id') != base_id
+            or origin.get('object_id') != trading_decisions.PERSONAL_PREFIX + subject
+            or origin.get('kind') != 'PLAN' or origin.get('digest') != item.get('trigger_ref')
+            or current['object_id'] != origin['object_id'] or current['version'] <= origin['version']
+            or item['obligation_id'] != _obligation_id(item)):
+        return None
+    new = trading_decisions.position_choice(current['payload']['result'])
+    if not new.get('risk') or new['risk'] == change['after']:
+        return None
+    if frozen is not None:
+        # The sealed replacement carries the original obligation and the
+        # verified substitution. An inactive unsent draft may have expired
+        # from a recovery set. Never restore its text or infer a dispatch.
+        if (item.get('report_id') != frozen['report_id'] or frozen['destination'] != item['destination']
+                or (frozen.get('supersedes') or {}).get('report_id') != draft_id
+                or item['obligation_id'] not in frozen['obligation_ids'] or not _intact_edition(db, frozen)):
+            return None
+        return {**change, 'after': new['risk']}
+    draft = _by_id(db, draft_id, REPORT)['payload']
+    if (draft['status'] != 'PENDING' or draft.get('superseded_by') or item.get('report_id') != draft_id
+            or draft['attempt_count'] != 0 or draft['attempt'] is not None
+            or draft.get('transport') or draft.get('unconfirmed') or draft.get('partial_readback')
+            or draft['report_id'] != draft_id or draft['destination'] != item['destination']
+            or item['obligation_id'] not in draft['obligation_ids'] or draft['document'].get('limited')
+            or draft['document'].get('base_report_id') != base_id or not _intact_edition(db, draft)):
+        return None
+    position = (draft['document'].get('position_explanation') or {}).get('decision')
+    if (not position or position not in draft['decisions'] or position['object_id'] != current['object_id']
+            or not origin['version'] <= position['version'] < current['version']):
+        return None
+    prior = trading_decisions._bound_record(Entities(db), origin)
+    old = trading_decisions.position_choice(prior['payload']['result'])
+    # A fragment, a price comparison or a separate warning cannot be
+    # substituted by inference. Both decisions must identify the whole risk.
+    if (old.get('risk') != change['after']
+            or not prior['payload']['policy'].get('basis')
+            or prior['payload']['policy']['basis'] != current['payload']['policy']['basis']):
+        return None
+    return {**change, 'after': new['risk']}
+
+
 def repriced_coverage(db, run_ref, notices, decisions, document, body, line):
     """Link explicitly selected same-round price updates to the freshly composed line.
 
@@ -2234,7 +2283,7 @@ def spot_in_lead(document, decision, passage, body):
                 and trading_report.portfolio_lead(joint) in body)
 
 
-def _check_decision_coverage(db, obligation, decisions, body, coverage, position_line=None, document=None):
+def _check_decision_coverage(db, obligation, decisions, body, coverage, position_line=None, document=None, *, frozen=None):
     # Event and daily notifications also have trigger references. Only an actual
     # decision version under the original subject establishes a decision binding.
     event = obligation.get('public_risk')
@@ -2287,6 +2336,20 @@ def _check_decision_coverage(db, obligation, decisions, body, coverage, position
         visible = [trading_report.displayed_modules(document)[section].get(item, '')]
         visible.extend(lead['quote'] for lead in trading_report.lead_excerpts(document.get('presentation', {}))
                        if lead['path'] == change['path'])
+        if coverage and 'replaces_draft' in coverage:
+            _exact(coverage, 'replaces_draft excerpt', 'reassessed position risk')
+            record = trading_decisions._bound_record(Entities(db), ref, current=True)
+            revised = revised_position_risk(db, obligation, coverage['replaces_draft'], record,
+                                            document.get('base_report_id'), frozen=frozen)
+            explanation = document.get('position_explanation') or {}
+            if (not revised or document.get('limited') or document.get('purpose') not in {'DAILY', 'UPDATE'}
+                    or explanation.get('decision') != ref or explanation.get('market') != record['payload']['market']
+                    or coverage['excerpt'] != revised['after'] or not position_line
+                    or explained_position(record, explanation) != position_line
+                    or revised['after'] not in position_line or change['after'] in position_line.replace(revised['after'], '')
+                    or not _visible_allocation(document, subject, position_line, body)):
+                raise Conflict('the current position must display its reassessed risk in place of the unsent clause')
+            return
         excerpt = change['after']
         if coverage is not None:
             _exact(coverage, 'excerpt', 'displayed investment change')
@@ -2549,7 +2612,7 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
             coverage = value['decision_coverage'].get(identifier)
             _check_decision_coverage(db, obligation['payload'], value['decisions'],
                                      _body(db, value) if coverage or obligation['payload'].get('public_risk') else '',
-                                     coverage, value.get('position_line'), value.get('document'))
+                                     coverage, value.get('position_line'), value.get('document'), frozen=value)
     _text(anchor_ref, 'actual target readback cursor')
     _text(run_ref, 'actual sending run')
     # Recheck after all dependent reads. Pricing another leg or resolving

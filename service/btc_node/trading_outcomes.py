@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import binance_prices, trading_decisions as dec, trading_delivery as delivery, trading_hedge, trading_portfolio
-from .codec import Conflict, encode, millis, stamp, utc
+from .codec import Conflict, encode, fingerprint, millis, stamp, utc
 from .entities import Entities, key as entity_key
 
 
@@ -1282,6 +1282,10 @@ def due_protection(db, run):
     items = [{'comparison': {k: item[k] for k in ('target', 'condition_id', 'report_id', 'clock')},
               'eligible_at': timestamp(item['eligible_ms']), 'due_at': timestamp(item['due_ms'])}
              for item in pending[:12]]
+    # Derive the operation label from the delivered comparison, not the
+    # position of the row in a changing due list. The client scopes it to this run.
+    for row in items:
+        row['sample_label'] = 'sample-' + fingerprint(encode(row))[:40]
     _collected_samples(db, run, items)
     return {'as_of': at, 'from_at': since, 'due': due, 'items': items, 'truncated': len(items) < due,
             'unverified_receipts': history['excluded'].get('unverified_receipts', 0)}

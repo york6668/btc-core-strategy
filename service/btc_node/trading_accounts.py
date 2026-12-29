@@ -633,10 +633,33 @@ def _cash_floor(db, run, material, scope, market, web):
     return verified_floor(funds, cash, schedule, open_baskets)
 
 
+def reserve_coverage(funds, dates):
+    """Only a full policy schedule can release capacity for supplemental buys."""
+    pool = funds['pool']
+    if not dates:
+        return False
+    if 'reserve_periods' not in pool:
+        # Reproduce the original requirement only for pre-agreement evidence.
+        return len(dates) >= 2
+    schedule = funds.get('scheduled_dates') or {}
+    coverage = pool.get('reserve_calendar')
+    if not coverage or coverage != {unit: len(days) for unit, days in schedule.items()}:
+        return False
+    totals = {}
+    for unit, days in schedule.items():
+        if unit not in STABLECOINS:
+            return False
+        for day, value in days.items():
+            totals[day] = totals.get(day, Decimal(0)) + Decimal(value)
+    return (len(dates) == len(totals)
+            and totals == {r['date']: Decimal(r['contribution']) for r in dates})
+
+
 def verified_floor(funds, cash, schedule, open_baskets):
     """No cent threshold. A lower bound needs a proof for all affected dates and currencies."""
     sources = funds['cash_sources']
-    if (cash.get('base') is None or not schedule or not cash.get('after_contributions')
+    if (cash.get('base') is None or not schedule or schedule != funds.get('scheduled_dates', schedule)
+            or not reserve_coverage(funds, cash.get('after_contributions'))
             or any(Decimal(row['balance']) < 0 for row in cash['after_contributions'])
             or any(src.get('funding_recheck') or src.get('spot_recheck') or src.get('gap') == 'PENDING_CREDIT'
                    for src in sources.values())):
@@ -646,7 +669,7 @@ def verified_floor(funds, cash, schedule, open_baskets):
     for unit in schedule.keys() | outstanding.keys():
         included = sources.get(unit, {}).get('included')
         dates = schedule.get(unit, {})
-        if included is None or (dates and len(dates) < 2):
+        if included is None or ('reserve_periods' not in funds['pool'] and dates and len(dates) < 2):
             return None
         # Deliberately ignore unconfirmed conversions, future income and disputed releases.
         required = (sum(map(Decimal, dates.values()), Decimal(0))
@@ -1965,7 +1988,14 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
             stable['planning_funds']['spot_fees'] = funds['spot_fees']
         if funds.get('pool'):
             pool = funds['pool']
-            stable['planning_funds']['pool'] = {k: v for k, v in pool.items() if k not in ('eligible_as_of', 'quality')}
+            # The mandate owns the horizon. Its monetary effect already binds
+            # each currency, amount and date below. Do not classify a derived
+            # count as a changed account, but retain incomplete coverage.
+            derived = {'eligible_as_of', 'quality', 'reserve_periods'}
+            calendar = {unit: len(days) for unit, days in (funds.get('scheduled_dates') or {}).items()}
+            if calendar and pool.get('reserve_calendar') == calendar:
+                derived.add('reserve_calendar')
+            stable['planning_funds']['pool'] = {k: v for k, v in pool.items() if k not in derived}
             stable['planning_funds']['pool']['quality'] = {k: v for k, v in pool.get('quality', {}).items() if k != 'as_of'}
         if funds.get('cost_account'):
             cost=funds['cost_account']

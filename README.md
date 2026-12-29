@@ -4,6 +4,8 @@
 
 模型负责市场研判和组合取舍。服务负责保存各项正式决定、复核和交付证据，并从原记录恢复。领域职责及交接见[交易系统闭环](skill/btc-core-strategy/references/closed-loop.md)。
 
+[公开投资条款](https://github.com/york6668/btc-core-strategy/blob/york-worktree/统一投资策略发布/published/investment-policy.md)由节点的完整协议生成，沿原发布分支读取。源码分支不维护个人策略副本。
+
 本仓库为源码仓库，默认分支 `main`。账户事实、市场数据库、策略状态、研究记录、报告正文、游标、投递记录和凭据留在执行节点。
 
 - `skill/btc-core-strategy/`：完整 Skill、模型方法、策略脚本及节点配置适配。
