@@ -20,7 +20,7 @@
 
 公开冻结后，先看 `main_account_refresh` 和 `spot_totals_refresh.cash_sources`。核对签名程序、同一主账户、适用查询清单、时间、覆盖交易对和回执版本。同轮 `spot_ref` 直接复用。已绑定沿原账本，晚到事实留给下轮。每项按自己的 as_of 核，漏页与超时只影响对应项。先恢复原未决操作，禁止因为未取得回执改用另一程序重读。
 
-逐币、逐日核 `included` 可支付下限。USDC 和 USDT 按 1:1 联合规划，实际支付按结算币、到账日和换汇成本核实。只计可及时到账的可赎本金及可转资金，排除冻结、在途、抵押和不可用保证金。LD 与活期权益去重，`planning_extra` 已含 `unpaired_earn`，均不能再次增加已核额。预留后续两期预算，去重实际成交、冻结与在途，不按旧建议占用。`verified_floor` 说明保留下限的理由，不证明账户全部核齐。
+逐币、逐日核 `included` 可支付下限。USDC 和 USDT 按 1:1 联合规划，实际支付按结算币、到账日和换汇成本核实。只计可及时到账的可赎本金及可转资金，排除冻结、在途、抵押和不可用保证金。LD 与活期权益去重，`planning_extra` 已含 `unpaired_earn`，均不能再次增加已核额。预留协议所列各期预算，去重实际成交、冻结与在途，不按旧建议占用。`verified_floor` 说明保留下限的理由，不证明账户全部核齐。
 
 按[活期赎回历史](https://developers.binance.com/en/docs/catalog/investment-and-services-simple-earn/api/rest-api/flexible-locked)的 `redeemId` 识别赎回，逐笔核币种、金额、时间、状态与目标钱包。签名回执可能没有 `projectId`。此时保留可核对的赎回和额度扣减，具体产品未知，不按币种猜测产品。跨轮读到同一笔不能再计入资金，`PAID` 也不能替代到账钱包的可用额。定期持仓另核。
 

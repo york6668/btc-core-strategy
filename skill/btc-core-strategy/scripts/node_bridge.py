@@ -39,7 +39,7 @@ def decode_node_response(process, operation_id=None):
     """Require both a successful client exit and an explicit node success."""
     try:
         response = json.loads(process.stdout)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError):
         raise NodeTransportError('INVALID_JSON', operation_id=operation_id, process=process) from None
     if not isinstance(response, dict) or type(response.get('ok')) is not bool:
         raise NodeTransportError('INVALID_ENVELOPE', operation_id=operation_id, process=process)
@@ -55,7 +55,9 @@ def decode_node_response(process, operation_id=None):
 
 def sync_facts(project, directory, *, allow_missing=False, policy_only=False):
     """Atomically expose a frozen generation; original files remain authority."""
-    names = ('资产配置.md', '纠正记录.md') if policy_only else ('资产配置.md', '操作记录.md', '纠正记录.md')
+    names = ('投资方式与执行偏好.json', '资产配置.md', '纠正记录.md')
+    if not policy_only:
+        names += ('操作记录.md',)
     def current_file(name):
         try:
             return (project / name).read_bytes()

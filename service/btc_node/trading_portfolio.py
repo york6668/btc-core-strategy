@@ -64,7 +64,9 @@ def spot_expiry(record, market_end):
 
 
 def _review_identity(source):
-    if set(source) == {'channel', 'partial', 'run_id', 'completed_at'}:
+    base = {'channel', 'partial', 'run_id', 'completed_at'}
+    identified = base | {'task_id', 'conversation_id'}
+    if set(source) in (base, identified, identified | {'message_id'}):
         return ('run', decisions._text(source['run_id'], 'original cloud result'))
     if (source.get('channel') in ('HOURLY', 'DAILY')
             and set(source) == {'channel', 'partial', 'report_id', 'record_ref', 'activity_minute'}):
@@ -111,6 +113,16 @@ def cloud_reviews(previous, updates, run, *, db=None):
         if key[0] == 'activity':
             _check_activity(db, source, run, old)
         else:
+            import json
+            from pathlib import Path
+            expected = ('task_id', 'conversation_id')
+            config = json.loads(Path(db.settings['host_node_config']).read_bytes())
+            registered = config.get('policy_publication', {}).get('sources', {}).get(source['channel'], {})
+            if (not all(source.get(k) and source[k] == registered.get(k) for k in expected)
+                    or (old and any(k in old and old[k] != source[k] for k in expected))):
+                raise Conflict('review the registered native task and original conversation together')
+            if old and old.get('message_id') and source.get('message_id') != old['message_id']:
+                raise Conflict('the original message for a pending assessment changed')
             completed = utc(source['completed_at'])
             if completed > utc(at):
                 raise Conflict('the cited review was not available at this decision time')
@@ -367,6 +379,31 @@ def holding_scope(view, selected, *, at):
         result['by_account_mark'] = by_account_mark
     if observations and total < Decimal('0.005'):
         result.update(observed_size=observations, combined_usd=trading_accounts.number(total))
+    return result
+
+
+def holding_questions(discipline, view, inputs, market_end):
+    """Tie unresolved exposures to actual available evidence and the end of the relevant view."""
+    result = {}
+    for review in discipline.get('assessments', {}).values():
+        if review.get('decision') != 'UNRESOLVED':
+            continue
+        for asset in review.get('assets', ()):
+            holding = view.get('holdings', {}).get(asset)
+            if not holding or not held_exposure(holding):
+                continue
+            sources = [key for key, value in inputs.items() if key.startswith('valuation/')
+                       and asset in value.get('assets', ())]
+            deadlines = [market_end]
+            for anchor in sources:
+                for field in ('holding_estimate', 'holding_bounds'):
+                    end = (inputs[anchor].get(field) or {}).get('valid_until')
+                    if end:
+                        deadlines.append(end)
+            result[asset] = {'gap': review['limitations'], 'reassess_when': review['reconsider_when'],
+                             'by': min(deadlines, key=millis), 'valuation': sources,
+                             'evidence': ['spot.holdings', 'spot.sale_capacity', 'spot_sale'] +
+                             (['equity_references'] if any(inputs[k].get('nav_comparison') for k in sources) else [])}
     return result
 
 

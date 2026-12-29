@@ -1562,6 +1562,73 @@ def _displayed_member(db, report, decision_id):
     return shown
 
 
+def report_reviews(db, destination, run):
+    """Latest actual reply and the prior Japan day's last comparable edition."""
+    from datetime import timedelta
+    now = utc(run['known_at'])
+    today = now.astimezone(DAY).date()
+    start = datetime.combine(today - timedelta(days=1), datetime.min.time(), tzinfo=DAY)
+    end = start + timedelta(days=1)
+    source = report_base(db, destination, identity_only=True)
+    result = {'day': today.isoformat(), 'latest': None, 'yesterday': None, 'changes': {}}
+    if not source:
+        return result
+
+    def edition(report):
+        link = receipt_link(report, run['ref'], destination)
+        if not link or utc(link['checked_at']) > now:
+            return None
+        document = report.get('document') or {}
+        terms = {}
+        for subject, term in document.get('allocation_terms', {}).items():
+            if not isinstance(term, dict) or not term.get('kind'):
+                continue
+            fields = ('kind', 'planned_date', 'decision', 'amount', 'budget', 'currency', 'direction')
+            terms[subject] = {k: term[k] for k in fields if k in term}
+            if term.get('groups'):
+                terms[subject]['groups'] = {k: {f: v[f] for f in ('decision', 'amount', 'currency') if f in v}
+                                            for k, v in term['groups'].items() if isinstance(v, dict)}
+        assistant = report['receipt']['assistant']
+        if utc(assistant['completed_at']) > now:
+            return None
+        return {'report_id': report['report_id'], 'record_ref': link['record_ref'],
+                'completed_at': assistant['completed_at'], 'terms': terms,
+                'conclusion': document.get('portfolio_conclusion'), 'policy': document.get('policy_version'),
+                'body': assistant['body']}
+
+    row = _by_id(db, source['report_id'], REPORT)
+    if row['recorded_ms'] > millis(now):
+        return result
+    latest = edition(row['payload'])
+    if latest is None:
+        return result
+    result['latest'] = latest
+    if start <= utc(latest['completed_at']) < end:
+        result['yesterday'] = {k: v for k, v in latest.items() if k != 'body'}
+    else:
+        best = None
+        for row in _closed_reports(db, destination):
+            if row['last_checked_ms'] < millis(best or start):
+                break
+            if row['last_checked_ms'] > millis(now):
+                continue
+            report = db.value(row['digest'])['payload']
+            if report.get('status') != 'DELIVERED' or not report.get('document', {}).get('allocation_terms'):
+                continue
+            at = utc(report['receipt']['assistant']['completed_at'])
+            if not start <= at < end or best and at <= best:
+                continue
+            prior = edition(report)
+            if prior:
+                best, result['yesterday'] = at, prior
+    if result['yesterday']:
+        prior = result['yesterday']['terms']
+        current = latest['terms']
+        result['changes'] = {k: {'before': prior.get(k), 'after': current.get(k)}
+                             for k in sorted(prior.keys() | current.keys()) if prior.get(k) != current.get(k)}
+    return result
+
+
 def previous_display(db, *, destination, decision_id, at, before_report_id=None):
     """Find a confirmed display of this decision, using display time rather than acknowledgement order."""
     _text(decision_id, 'decision object identity')

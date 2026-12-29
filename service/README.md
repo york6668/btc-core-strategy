@@ -106,6 +106,6 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 
 ### 币安账户的个人配置输入
 
-在 `trading.personal_ready` 按[小时任务绑定](../skill/btc-core-strategy/references/binance-web.md#小时任务绑定)读取分项 `evidence_checks`。预览和正式导入复用同轮原件。服务按同一政策、原币、日期、两期预留和未结占用在导入时重算。绑定后同一入口回读 `account_snapshot`、`spot_totals_refresh.bound_checks`，原快照不可重绑。新轮不接收浏览器处置字段。网页资料只按[重大风险后置复查](../skill/btc-core-strategy/references/binance-web.md#重大风险后置复查)后续核收。
+在 `trading.personal_ready` 按[小时任务绑定](../skill/btc-core-strategy/references/binance-web.md#小时任务绑定)读取分项 `evidence_checks`。预览和正式导入复用同轮原件。服务按同一政策、原币、日期、协议期数内的各期预留和未结占用在导入时重算。绑定后同一入口回读 `account_snapshot`、`spot_totals_refresh.bound_checks`，原快照不可重绑。新轮不接收浏览器处置字段。网页资料只按[重大风险后置复查](../skill/btc-core-strategy/references/binance-web.md#重大风险后置复查)后续核收。
 
 在节点配置的 `binance_account.codex_cli` 指定已连接 Binance Account 的原生 Codex 可执行文件。原小时任务冻结独立市场判断后，个人入口经子账户授权调用 `sub_account.getMainAccountAsset`，取得主账户现货的只读回执。存量多钱包快照按原引用保留，当前配置判断只投影可归属主账户的部分。宿主在已有私有事实目录保存按原运行编号标识的回执，服务将其登记为这一轮的个人事实版本。复用同轮版本或追溯旧报告时按原引用读取。未配置此输入的节点继续使用既有个人事实来源。

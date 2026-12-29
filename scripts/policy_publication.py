@@ -9,6 +9,9 @@ import subprocess
 import sys
 from decimal import Decimal
 import re
+import tempfile
+from datetime import datetime, timezone
+from urllib.parse import quote
 
 
 PUBLIC_TERMS = {
@@ -22,7 +25,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def policy_snapshot(at=None, plan_date=None):
+def policy_snapshot(at=None, plan_date=None, *, private=False):
     from btc_node import trading, trading_policy
     from btc_node.database import Database
 
@@ -30,8 +33,14 @@ def policy_snapshot(at=None, plan_date=None):
     db = Database(settings)
     try:
         db.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
-        name = trading_policy.NAMES[0]
-        files = trading_policy._files(db)
+        if at:
+            objects = trading_policy.Entities(db)
+            owners = [view for row in trading_policy._owners(db)
+                      if (view := objects.get('PROFILE', row['object_id'], as_of=at))]
+            files = trading_policy._known_files(db, objects, owners, at)
+            name = trading_policy.AGREEMENT if trading_policy.AGREEMENT in files else trading_policy.NAMES[0]
+        else:
+            name, files = trading_policy.AGREEMENT, trading_policy._files(db)
         release = (Path(settings['release_root']).parent / 'current').resolve(strict=True)
         def edition(target, effective=None):
             policies, state = trading_policy.inputs(db, release, at=at, plan_date=target, effective_date=effective)
@@ -50,25 +59,27 @@ def policy_snapshot(at=None, plan_date=None):
 
         result = edition(plan_date)
         if at is None and plan_date is None:
-            from datetime import datetime
             from zoneinfo import ZoneInfo
             today = datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
             # The immutable file must carry already-confirmed changes even if nobody
             # confirms another policy on the day they become applicable.
-            dates = {m[1] for m in trading_policy.DECLARATION.finditer(files[name].decode()) if m[1] > today}
-            objects = trading_policy.Entities(db)
-            for row in trading_policy._owners(db):
-                owner = objects.get('PROFILE', row['object_id'])
-                view = owner['payload']
-                day = ((view.get('policy') or {}).get('inputs', {}).get('effective_from')
-                       if view['applicable'] else trading_policy._end_date(owner))
-                if day and day > today:
-                    dates.add(day)
+            doc = trading_policy.read_agreement(files)
+            dates = {day for row in doc['mandates']
+                     if (day := row.get('ended_on') or row['terms']['effective_from']) > today}
+            if private:
+                from btc_node import trading_delivery
+                route = trading_delivery.receiver(db, trading.destination(db))
+                thread = route['receiver']['thread_id']
+                if not re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', thread):
+                    raise ValueError('missing verified private recipient')
+                result['private'] = {'principles': {k: doc['principles'][k] for k in trading_policy.SECTIONS},
+                                     'mandates': doc['mandates'], 'receiver': thread,
+                                     'generation': route['receiver_generation']}
             if dates:
                 current = edition(today, today)
                 periods = [(today, current)] + [(day, edition(day, day)) for day in sorted(dates)]
                 result['dated_versions'] = [{'from': day, 'policy': policy} for day, policy in periods]
-        if trading_policy._files(db).get(name) != files[name]:
+        if not at and trading_policy._files(db).get(name) != files[name]:
             raise ValueError('policy source changed during the read')
         return result
     finally:
@@ -76,7 +87,7 @@ def policy_snapshot(at=None, plan_date=None):
         db.close()
 
 
-def read_node(config_path, at=None, plan_date=None):
+def read_node(config_path, at=None, plan_date=None, *, private=False):
     config = json.loads(config_path.read_bytes())
     service = config['docker_service']
     compose = [service['binary'], 'compose', '-p', service['project'], '--env-file',
@@ -84,20 +95,22 @@ def read_node(config_path, at=None, plan_date=None):
     for override in service.get('override_files', []):
         compose.extend(['-f', override])
     args = ['--at', at] if at else []
+    if private:
+        args += ['--mirror']
     if plan_date:
         args += ['--plan-date', plan_date]
     result = subprocess.run(compose + ['exec', '-T', 'core', 'python', '-', '--inside', *args],
                             input=Path(__file__).read_bytes(), stdout=subprocess.PIPE, check=True)
     snapshot = json.loads(result.stdout)
     original = Path(config['project_dir']) / snapshot['source_file']
-    if digest(original.read_bytes()) != snapshot['source_sha256']:
+    if not at and digest(original.read_bytes()) != snapshot['source_sha256']:
         raise ValueError('the confirmed source and the running service differ; refresh the policy bridge')
     destination = config['policy_publication']
     return {**{key: destination[key] for key in ('page_url', 'repository', 'branch', 'path') if key in destination},
             **snapshot}
 
 
-def public_markdown(snapshot):
+def public_markdown(snapshot, *, show_amounts=False):
     if snapshot['state'] != 'CURRENT' or snapshot['unavailable']:
         raise ValueError('cannot publish incomplete terms: ' + ', '.join(sorted(snapshot['unavailable'])))
     scopes = snapshot['scopes']
@@ -115,6 +128,11 @@ def public_markdown(snapshot):
         t = groups[s]
         weights = '、'.join(f'{asset} {weight}%' for asset, weight in sorted(t['weights'].items(),
                                                                           key=lambda item: -Decimal(item[1])))
+        if show_amounts:
+            lines[6] = '| 组别 | 每期预算 | 组内比例与对应金额 | 定投日 | 条款生效日 |'
+            lines[7] = '| --- | --- | --- | --- | --- |'
+            weights = '、'.join(f"{asset} {weight}%（{Decimal(t['budget']) * Decimal(weight) / 100:f} {t['currency']}）"
+                                for asset, weight in sorted(t['weights'].items(), key=lambda item: -Decimal(item[1])))
         day = f"每月 {t['day_of_month']} 日（{t['calendar']}）"
         if scopes[s]['first_plan_date']:
             day += '，首期 ' + scopes[s]['first_plan_date']
@@ -155,9 +173,80 @@ def public_markdown(snapshot):
         if policy['version'] == snapshot['version']:
             lines.extend(['', heading, '', '适用上列版本 ' + policy['version'][:12] + '。'])
         else:
-            body = public_markdown(policy).split('\n', 2)[-1]
+            body = public_markdown(policy, show_amounts=show_amounts).split('\n', 2)[-1]
             lines.extend(['', heading, '', body.replace('\n## ', '\n### ')])
     return '\n'.join(lines)
+
+
+def mirror_blocks(snapshot):
+    """Render a complete personal copy. This value must never enter public_markdown."""
+    extra = snapshot['private']
+    public = public_markdown(snapshot, show_amounts=True).split('\n\n')
+    link = 'https://github.com/' + snapshot['repository'] + '/blob/' + quote(snapshot['branch']) + '/' + quote(snapshot['path'])
+    sections = {}
+    for part in public[2:]:
+        if part.startswith('## '):
+            section = sections.setdefault(part[3:], [])
+        else:
+            section.append(part)
+    labels = {'定投取舍': '常规定投', '额外投入': '整组低点补仓', '保护取舍': '合约保护'}
+    blocks = [public[1] + '。本页与研究条款、个人决定均由交易系统的完整投资协议生成。']
+    for row in extra['mandates']:
+        terms = row.get('terms') or {}
+        if 'ended_on' in row:
+            label = '已终止条款' if snapshot['ended_dates'].get(row['subject']) == row['ended_on'] else '已确认的变更'
+            sections.setdefault(label, []).append('终止依据（' + row['ended_on'] + '）' + row['reason'])
+        elif row['kind'] == 'POSITION':
+            position = terms['position']
+            sections.setdefault('合约保护', []).insert(0, '自 ' + terms['effective_from'] + ' 起适用的保护对象为 ' +
+                ' · '.join(position[k] for k in ('instrument', 'product', 'direction', 'currency')) + '。')
+        elif row['kind'] == 'TOPUP':
+            bucket = sections.setdefault('整组低点补仓', [])
+            bucket.insert(0, '补仓条款自 ' + terms['effective_from'] + ' 起生效。')
+            for asset, limit in terms.get('hard_limits', {}).items():
+                bucket.append(asset + ' 的补仓价格上限为 ' + str(limit['max']) + ' ' + limit['currency'] + '。')
+    for heading, text in extra['principles'].items():
+        if heading == '协议维护':
+            for label, extra_blocks in sections.items():
+                blocks.extend(['## ' + label, *extra_blocks])
+        label = labels.get(heading, heading)
+        blocks.extend(['## ' + label, text, *sections.pop(label, [])])
+    blocks.append('研究使用[正式公开条款](' + link + ')，按当时版本与生效日复核。'
+                  '[当前正式日报接收会话](https://chatgpt.com/c/' + extra['receiver'] +
+                  ')沿用同一账户已核实的接收关系。历史报告保留原出处。')
+    return blocks
+
+
+def mirror_payload(path, snapshot, ack=None):
+    config = json.loads(path.read_bytes())['policy_publication']
+    expected = config['private_page']
+    blocks = mirror_blocks(snapshot)
+    signature = digest(json.dumps([expected['page_id'], expected['owner'], blocks],
+                                  ensure_ascii=False, separators=(',', ':')).encode())
+    receipt = path.with_name('policy-page-receipt.json')
+    saved = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
+    if saved.get('page_id') != expected['page_id']:
+        saved = {}
+    version = saved.get('sequence', expected['sequence'])
+    now = datetime.now(timezone.utc)
+    if ack:
+        previous, actual, wanted = ack
+        if wanted != signature or int(previous) != version or int(actual) < version:
+            raise ValueError('policy or private page changed during readback')
+        data = {'page_id': expected['page_id'], 'signature': signature, 'sequence': int(actual),
+                'verified': now.isoformat(), 'policy': snapshot['version'], 'generation': snapshot['private']['generation']}
+        with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as fh:
+            json.dump(data, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(fh.name, receipt)
+        return {'sequence': int(actual), 'signature': signature}
+    checked = datetime.fromisoformat(saved['verified']) if saved.get('verified') else None
+    expired = not checked or now.date() != checked.date()
+    return {'target': {**expected, 'page_url': config['page_url'], 'sequence': version},
+            'changed': signature != saved.get('signature'), 'check': expired,
+            'signature': signature, 'blocks': blocks, 'version': snapshot['version'],
+            'sources': config.get('sources', {}), 'confirmed_replies': config.get('confirmed_replies', {})}
 
 
 def main():
@@ -167,10 +256,20 @@ def main():
     group.add_argument('--inside', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--at', help='research cutoff including UTC offset')
     parser.add_argument('--plan-date', help='target contribution date in the planning calendar')
-    parser.add_argument('--markdown', action='store_true', help='render the publishable mandate only')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--markdown', action='store_true', help='only the approved public projection')
+    mode.add_argument('--mirror', action='store_true', help='private, same-account Pages projection')
+    mode.add_argument('--verified', nargs=3, metavar=('PREVIOUS', 'SEQUENCE', 'SIGNATURE'),
+                      help='record complete private readback under the original revision')
     args = parser.parse_args()
-    result = policy_snapshot(args.at, args.plan_date) if args.inside else read_node(args.node, args.at, args.plan_date)
-    print(public_markdown(result) if args.markdown else json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
+    private = bool(args.mirror or args.verified)
+    if private and (args.at or args.plan_date or (args.inside and args.verified)):
+        parser.error('the private copy uses the current effective edition only')
+    result = (policy_snapshot(args.at, args.plan_date, private=private) if args.inside else
+              read_node(args.node, args.at, args.plan_date, private=private))
+    if private and not args.inside:
+        result = mirror_payload(args.node, result, args.verified)
+    print(public_markdown(result) if args.markdown else json.dumps(result, ensure_ascii=False, sort_keys=not private, indent=2))
 
 
 if __name__ == '__main__':

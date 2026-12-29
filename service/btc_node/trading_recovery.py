@@ -902,6 +902,27 @@ def holding_value_review(valuations, at):
     return review
 
 
+def conditional_requirements(candidate, loss):
+    """The economic author still chooses the basis, next size and loss budget."""
+    capacity = candidate['capacity']
+    outcomes = candidate.get('outcomes') or {}
+    reasons = []
+    if not outcomes or Decimal(outcomes['BASE']) <= 0:
+        reasons.append('BASE_NOT_POSITIVE' if outcomes else 'MISSING_VALUE_RANGE')
+    if candidate.get('supported_edge_pct') is not None and Decimal(candidate['supported_edge_pct']) <= 0:
+        reasons.append('INSUFFICIENT_EDGE')
+    if any(v['kind'] != 'IDEAL' for v in price_gaps(candidate).values()):
+        reasons.append('PRICE_LIMIT')
+    choices = [c['pct'] for c in capacity['next_choices'] if c.get('risk_status') != 'EXCEEDS_CAPACITY']
+    if not choices:
+        reasons.append('NO_NEXT_TRANCHE')
+    if not (candidate['execution_gaps'] or candidate.get('risk_value_gaps') or not loss
+            or capacity['combined_change_usd'] is None
+            or any(n.get('risk_status') == 'CONDITIONAL' for n in capacity['next_choices'])):
+        reasons.append('NO_REMAINING_EXECUTION_OR_RISK_GAP')
+    return {'blocked_by': reasons, 'next_pct': choices, 'requires': ['UNRESOLVED', 'value_basis', 'size_reason']}
+
+
 def validate_sizes(db, row, result, terms, cases, pct, base, at, *, access, cash):
     action = result['decision']
     raw = row['recovery']
@@ -934,19 +955,14 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at, *, access, cash
     if 'conditional_pct' in raw:
         trial = decisions._decimal(raw['conditional_pct'], 'economically preferred size awaiting execution evidence')
         candidate = next((c for c in cases if Decimal(c['pct']) == trial), None)
-        if (action != 'UNRESOLVED' or not candidate or not candidate['outcomes']
-                or not (candidate['execution_gaps'] or candidate.get('risk_value_gaps') or not loss
-                        or candidate['capacity']['combined_change_usd'] is None
-                        or any(n.get('risk_status') == 'CONDITIONAL' for n in candidate['capacity']['next_choices']))
-                or not result['recovery'].get('basis') or not candidate['capacity']['next_choices']
-                or Decimal(candidate['outcomes']['BASE']) <= 0):
-            raise Conflict('conditional sizing needs value support, next-tranche room and a risk, exposure or execution gap')
+        if not candidate or action != 'UNRESOLVED' or not result['recovery'].get('basis'):
+            raise Conflict('conditional_pct requires a measured UNRESOLVED amount and an independent recovery basis')
+        requirements = conditional_requirements(candidate, loss)
+        if requirements['blocked_by']:
+            raise Conflict('conditional sizing unavailable: ' + ', '.join(requirements['blocked_by']))
         _sizing(result['recovery'], raw, candidate)
-        next_row = result['recovery']['sizing']['next']
-        if (any(v['kind'] != 'IDEAL' for v in price_gaps(candidate).values())
-                or next_row.get('risk_status') == 'EXCEEDS_CAPACITY'
-                or candidate.get('supported_edge_pct') is not None and Decimal(candidate['supported_edge_pct']) <= 0):
-            raise Conflict('a conditional amount still respects an established limit or loss ceiling')
+        if result['recovery']['sizing']['next'].get('risk_status') == 'EXCEEDS_CAPACITY':
+            raise Conflict('the selected next tranche exceeds the stated loss capacity')
         result['recovery']['conditional'] = {'pct': candidate['pct'], 'amount': candidate['amount'],
                                               'risk_value_gaps': candidate.get('risk_value_gaps', []),
                                               'execution_gaps': candidate['execution_gaps'],

@@ -270,6 +270,7 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
     if personal:
         out.update(current={k: _record(r) for k, r in context['current'].items()},
                    portfolio=_record(context.get('portfolio')), policy_status=context['policy_status'],
+                   agreement={'principles': context.get('principles', {})},
                    policies={k: _take(v, ('kind', 'basis', 'source', 'planned_date', 'deferred_until',
                                           'amount', 'weights', 'currency')) for k, v in context['policies'].items()},
                    account_snapshot=_take(context.get('account_snapshot') or {},

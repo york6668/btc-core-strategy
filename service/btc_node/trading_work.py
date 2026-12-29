@@ -108,7 +108,21 @@ def valuation_review(context, changes):
         ('NO_PRIOR', not prior), ('METHOD_CHANGED', review.get('method_reassessment')),
         ('EXPIRED', changes['expired_inputs'])) if applies]
     reviewable = [] if reasons else sorted(k for k, row in prior.items() if row)
+    replace = review.get('replace_inputs') or {}
+    scope = {}
+    for key, request in context.get('driver_requests', {}).items():
+        names = [name for name, item in prior.items() if key in (item.get('assets') or [name])] or [key]
+        for name in names:
+            earlier = (prior.get(name, {}).get('value_drivers') or {}).get('entry')
+            scope.setdefault(name, {})[key] = {'entry': request['entry'],
+                                                'changed': earlier != request['entry'],
+                                                'missing': request.get('missing', [])}
     return {'mode': 'REBUILD' if reasons else 'REVIEW', 'reasons': reasons, 'reviewable': reviewable,
+            'required': {name: sorted(parts.keys() & {'reference', 'holding_case', 'basis', 'price_implication', 'assessment'})
+                         for name, parts in replace.items() if name in reviewable and isinstance(parts, dict)},
+            'driver_inputs': scope,
+            'directions': '逐项重估 driver_inputs。value_drivers 写判断与证据，省略自动绑定的 entry。'
+                          '产品估值放 valuations，其他独立判断只用 assessments[名称]=正文。',
             **({'reviewed': 'Nonempty string per product explaining why its prior premise still holds. '
                             'Put changed fields next to reviewed, never inside it.'} if reviewable else {})}
 
@@ -259,6 +273,9 @@ def market(db, run, params):
         db, run, snapshot, context, k, value, prior[k] if k in reviewable else None)
         for name, item in values.items()})
     body['valuations'] = expanded
+    if isinstance(body.get('assessments'), dict):
+        body['assessments'] = {name: part['assessment'] if isinstance(part, dict) and set(part) == {'assessment'}
+                               else part for name, part in body['assessments'].items()}
     if set(body.get('assessments', {})).intersection(expanded):
         raise ValueError('put the price judgement only in valuations for ' +
                          ', '.join(sorted(set(body['assessments']).intersection(expanded))))
@@ -318,7 +335,7 @@ def personal(context, snapshot):
     selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
-    holding = {**select(holdings, 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),
+    holding = {**select(holdings, 'open_questions', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),
                'holdings': {asset: omit(row, 'acquisition_cost') for asset, row in holdings.get('holdings', {}).items()}}
     costs = account.get('cost_account') or {}
     return {'members': members, 'expected_version': (portfolio or {}).get('version', 0),

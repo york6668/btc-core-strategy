@@ -1029,6 +1029,8 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
                         group=group, basis=policy.get('basis'), previous=previous)
         _compare_relative_history(db, result, cases, market, run_ref)
         result['loss_comparison'] = trading_recovery.loss_comparison(cases, request)
+        for case in cases:
+            case['conditional_requirements'] = trading_recovery.conditional_requirements(case, result['loss_comparison'])
     if offered_pct and not any(Decimal(c['pct']) == offered_pct for c in cases):
         raise ValueError('include the quoted percentage in the size comparison')
     from .trading_valuation import compare_offer
@@ -2168,9 +2170,9 @@ def _subset_stress_text(trial, unvalued=None):
     again = stress['same_size_twice']
     left = Decimal(again['after_reserves']).quantize(Decimal('0.01'), rounding=ROUND_FLOOR)
     if stress.get('conditional_funding'):
-        room = '待核资金如期可用时，' + (f"两期预留后预计余 {left} U" if left >= 0 else f"预计仍差 {-left} U")
+        room = '待核资金如期可用时，' + (f"定投预留后预计余 {left} U" if left >= 0 else f"预计仍差 {-left} U")
     else:
-        room = f"两期预留后至少余 {left} U" if left >= 0 else f"已核余款差 {-left} U"
+        room = f"定投预留后至少余 {left} U" if left >= 0 else f"已核余款差 {-left} U"
     if again['settlement_room'] is None:
         room += '，原币余力待核'
     elif Decimal(again['settlement_room']) < 0:

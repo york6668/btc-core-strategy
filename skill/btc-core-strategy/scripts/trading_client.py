@@ -775,13 +775,13 @@ def request(config, run_id, arguments, stdin):
             raise ValueError('the native collecting entry takes its inputs from the original sources')
         return _public_read(config, release, params, send, key, initialize=True)
 
-    if method == 'trading.personal' and params.keys() & {'condition', 'followup', 'performance', 'source_history'}:
+    if method == 'trading.personal' and params.keys() & {'condition', 'followup', 'performance', 'source_history', 'review_reports'}:
         # Exact historical reads use the service's phase check and need no policy import.
         return call(method, params)
     public_risk = method == 'trading.report' and params.get('purpose') == 'RISK' and params.get('decisions') == []
     silent_review = method == 'trading.assess_feedback' and params.get('outcome') == 'SILENT'
     if (silent_review or method in {'trading.personal', 'trading.portfolio_decision', 'trading.hedge_advice',
-                                    'trading.policy', 'trading.bind_policy', 'trading.report',
+                                    'trading.bind_policy', 'trading.report',
                                     'trading.begin_delivery'}) and not public_risk:
         ordinary_personal = method == 'trading.personal' and not params.get('operation_records')
         capture_account = ordinary_personal or method in {'trading.portfolio_decision', 'trading.hedge_advice'} or silent_review

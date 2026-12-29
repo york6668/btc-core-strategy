@@ -32,7 +32,7 @@ WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.mar
           'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle',
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
           'trading.record_delivery', 'trading.receiver', 'trading.assess_feedback',
-          'trading.policy', 'trading.bind_policy', 'trading.import_accounts', 'trading.hedge_advice',
+          'trading.bind_policy', 'trading.import_accounts', 'trading.hedge_advice',
           'trading.import_web_accounts', 'trading.import_portfolio_accounts', 'trading.import_local_futures'}
 
 
@@ -810,36 +810,54 @@ def confirmed_files(db):
 
 
 def reserved_funds(db, scope, baskets, payload, at):
-    """Reserve two policy dates once, independently of acceptance or execution of past advice."""
-    schedule = {}
+    """Apply each confirmed dated budget once, including later amendments and retirements."""
+    horizons = {p['inputs']['reserve_periods'] for p in scope.values()
+                if p.get('kind') == 'TOPUP' and 'reserve_periods' in p['inputs']}
+    if len(horizons) > 1:
+        raise Conflict('the shared contribution reserve has competing horizons')
+    # Earlier immutable agreements used two dates.
+    periods = next(iter(horizons), 2)
+    schedule, editions = {}, {}
     if at:
-        for subject, basket in baskets.items():
+        for subject in baskets:
             policy = scope[subject]
             if not policy.get('day_of_month'):
                 continue
             previous = trading_decisions.current_decision(db, subject, as_of=at)
             target = trading_decisions.planned_date(policy, at, previous)
-            following = trading_decisions._next_month(date.fromisoformat(target))
-            next_date = following.replace(day=min(policy['day_of_month'], monthrange(following.year, following.month)[1]))
-            for day in (target, next_date.isoformat()):
-                by_day = schedule.setdefault(basket['currency'], {})
-                by_day[day] = trading_accounts.number(Decimal(by_day.get(day, '0')) + Decimal(basket['budget']))
+            day = date.fromisoformat(target)
+            for index in range(periods):
+                terms = policy
+                if index and policy.get('dated_changes'):
+                    key = day.isoformat()
+                    if key not in editions:
+                        editions[key] = trading_policy.inputs(db, None, at=at, plan_date=key)[0]
+                    terms = editions[key].get(subject)
+                    if not terms:
+                        break
+                    day = day.replace(day=min(terms['day_of_month'], monthrange(day.year, day.month)[1]))
+                by_day = schedule.setdefault(terms['currency'], {})
+                key = day.isoformat()
+                by_day[key] = trading_accounts.number(Decimal(by_day.get(key, '0')) + Decimal(terms['budget']))
+                following = trading_decisions._next_month(day)
+                day = following.replace(day=min(terms['day_of_month'], monthrange(following.year, following.month)[1]))
     return trading_accounts.planning_funds(payload, baskets, schedule)
 
 
-def run_policies(db, run, release, *, account_ref=None, snapshots=None):
+def run_policies(db, run, release, *, account_ref=None, snapshots=None, include_guide=False):
     research_cutoff = material(db, run)['public_known_at']
     scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref,
-                             opened_at=research_cutoff, snapshots=snapshots)
+                             opened_at=research_cutoff, snapshots=snapshots, include_guide=include_guide)
     # The mandate is applied after independent research; capture can occur in that personal phase.
     status['policy_version'].update(research_cutoff=research_cutoff, policy_cutoff=run['known_at'])
     return scope, status
 
 
 def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None, effective_date=None,
-             opened_at=None, snapshots=None):
+             opened_at=None, snapshots=None, include_guide=False):
     cutoff = policy_cutoff or at
-    scope, status = trading_policy.inputs(db, release, at=cutoff, plan_date=plan_date, effective_date=effective_date)
+    scope, status = trading_policy.inputs(db, release, at=cutoff, plan_date=plan_date,
+                                          effective_date=effective_date, include_guide=include_guide)
     status['policy_version'] = trading_policy.version(scope, status)
     status['policy_version']['research_cutoff'] = cutoff
     for subject, policy in scope.items():
@@ -852,7 +870,8 @@ def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_c
         inputs['position'] = position
         scope[subject] = {'kind': 'POSITION', 'inputs': inputs, 'entry_reference': None,
                           **({'source': policy['source']} if 'source' in policy else {}),
-                          'basis': fingerprint(encode({'kind': 'POSITION', 'inputs': inputs}))}
+                          'basis': policy['basis'] if 'agreement' in status else
+                          fingerprint(encode({'kind': 'POSITION', 'inputs': inputs}))}
         status['policy_version']['report_bases'][subject] = scope[subject]['basis']
         if subject == trading_policy.POSITION_SUBJECT:
             scope[subject]['review_focus'] = trading_decisions.SHORT_REVIEW
@@ -1127,7 +1146,8 @@ def personal_context(db, run, release):
     market, inputs = frozen_market(db, run, with_inputs=True)
     account_ref = trading_accounts.run_reference(db, run)
     snapshots = {}
-    scope, status = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots)
+    scope, status = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots, include_guide=True)
+    principles = status.pop('principles', {})
     hedge = hedge_context(db, run, scope, status, market, inputs)
     scope, status = allocation_scope(scope, status)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
@@ -1191,6 +1211,12 @@ def personal_context(db, run, release):
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'])
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
+    if discipline.get('open_questions'):
+        holding_view['open_questions'] = discipline['open_questions']
+    elif portfolio:
+        original = portfolio['payload'].get('spot_discipline', {})
+        holding_view['open_questions'] = trading_portfolio.holding_questions(
+            original, holding_view, inputs, market['payload']['result']['valid_until'])
     if (active and (not trading_portfolio.sale_current(db, active, run)
                     or discipline.get('basis') != holding_view.get('basis') or
                     discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs, run['known_at'])) or
@@ -1217,31 +1243,15 @@ def personal_context(db, run, release):
                 targets.append({'subject': subject, **c})
     reviews = portfolio['payload'].get('cloud_reviews', []) if portfolio else []
     receipt = assistant_receipt(db, run) if account_ref else None
-    if (receipt and portfolio and portfolio['recorded_ms'] >= millis(receipt['checked_at'])
-            and not any(r['disposition'] == 'PENDING' for r in reviews)):
-        # A previous assessment can expire while a real buy is still open.
-        # Use this account's orders and lock coverage before retiring the warning.
-        for subject, policy in scope.items():
-            if policy['kind'] != 'TOPUP':
-                continue
-            prior = ((records[subject] or {}).get('payload', {}).get('result') or {}).get('topup', {})
-            active_groups = (policy.get('prior_topup') or {}).get('groups', {})
-            if (active_groups.keys() == policy['baskets'].keys()
-                    and all(g['decision'] != 'UNRESOLVED' for g in active_groups.values())):
-                continue
-            orders, _ = trading_proportional.open_purchase_risk(
-                policy.get('planning_funds', {}), inputs, run['known_at'], prior)
-            if orders:
-                break
-        else:
-            receipt = None
+    # An unchanged order book does not close an independent report review.
     return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
             'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
             'equity_references': trading_proportional.equity_references(
                 db, scope.get('basket-topup'), inputs, run['known_at'], run['ref']),
             'cycle_evidence': decisions.cycle_evidence(db, inputs, run['known_at']),
-            'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
+            'principles': principles, 'policy_status': status, 'policies': scope, 'current': visible,
+            'hedge_advice': hedge, 'spot_holdings': holding_view,
             'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref, snapshots=snapshots))
                                  if account_ref else None),
             'portfolio': (decisions.analysis_view(usable_plan, run['known_at']) if usable_plan else
@@ -1582,7 +1592,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     frozen, market_inputs = frozen_market(db, run, with_inputs=True)
     if reference(frozen) != market:
         raise Conflict('the portfolio must use the exact frozen market that was assessed')
-    trading_policy.persist_monthly_terms(db, run)
+    trading_policy.persist_agreement(db, run)
     account_ref = trading_accounts.run_reference(db, run)
     snapshots = {}
     scope, policy_status = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots)
@@ -1625,6 +1635,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope,
                                                      at=run['known_at'], db=db, run=run)
+    discipline['open_questions'] = trading_portfolio.holding_questions(
+        discipline, holdings, market_inputs, frozen['payload']['result']['valid_until'])
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
                                   'risk_basis': holding_risk_basis(holdings, market_inputs, run['known_at'])}
     for subject, ref in reuse.items():
@@ -2335,7 +2347,11 @@ def _compare_personal(db, run, release, params):
             policy = scope.get(request['subject'])
             if not policy or policy['kind'] != 'MONTHLY':
                 raise Conflict('use an active monthly contribution policy')
-            return monthly_preview(db, run, reference(market), policy, inputs, request)
+            result = monthly_preview(db, run, reference(market), policy, inputs, request)
+            anchors = {name: {'source': name, 'quote': value['assessment']}
+                       for name, value in trading_decisions.basket_valuations(inputs, policy).items()
+                       if value.get('assessment')}
+            return {**result, 'ranking_sources': anchors}
         if 'basket-topup' not in scope:
             raise Conflict('the whole-basket policy must be active for a size comparison')
         return trading_proportional.preview(db, scope['basket-topup'], inputs, reference(market),
@@ -2600,6 +2616,12 @@ def invoke(db, method, params):
             raise ValueError('the independent research has no confirmed result yet')
         return {**outcome, 'body': db.blobs.get(outcome['artifact_digest']).decode()}
     if action == 'personal':
+        if 'review_reports' in params:
+            from .trading_delivery import report_reviews
+            frozen_market(db, run)
+            if len(params) != 1 or not trading_accounts.run_reference(db, run):
+                raise Conflict('review private reports separately after binding the current account')
+            return report_reviews(db, destination(db), run)
         if 'performance' in params:
             if len(params) != 1:
                 raise ValueError('read the outcome summary on its own')
@@ -2651,12 +2673,9 @@ def invoke(db, method, params):
         return trading_accounts.import_snapshot(db, run, material(db, run), checks=ready['evidence_checks'])
     if action == 'bind_policy':
         frozen_market(db, run)
-        trading_policy.persist_monthly_terms(db, run)
+        trading_policy.persist_agreement(db, run)
         policies, state = trading_policy.inputs(db, release, at=run['known_at'])
         return {'policy_version': trading_policy.version(policies, state), 'status': state}
-    if action == 'policy':
-        frozen_market(db, run)
-        return trading_policy.record(db, run=run, **params)
     if action == 'hedge_advice':
         return save_hedge_advice(db, run, release, **params)
     if action == 'portfolio_decision':

@@ -167,6 +167,7 @@
       const s = line.trimEnd().replace(/\\([+._*\-])/g, '$1')
         .replace(/\[([^\]\n]+)\]\((https?:\/\/[^()\s]+)\)/g, '\uE200url\uE202$1\uE202$2\uE201')
         .replace(/<Link ref="([A-Za-z0-9_-]+)" title="([^"]*)"\s*\/>/g, '\uE200url\uE202$2\uE202$1\uE201')
+        .replace(/<Link ref="([A-Za-z0-9_-]+)">([^<>\n]+)<\/Link>/g, '\uE200url\uE202$2\uE202$1\uE201')
         .replace(/<[Cc]ite ref="([A-Za-z0-9_-]+)"\s*\/>/g, '\uE200cite\uE202$1\uE201')
         .replace(/<[Cc]ite refs=\{(\["[A-Za-z0-9_-]+"(?:,\s*"[A-Za-z0-9_-]+")*\])\}\s*\/>/g,
           (_, refs) => '\uE200cite\uE202' + JSON.parse(refs).join('\uE202') + '\uE201');
@@ -245,6 +246,45 @@
       if (!cursor) return;
     }
   }
+  // A grouped ChatGPT turn timestamps only its last reply. For an older,
+  // still-open review, require the exact native message previously matched
+  // to that completed run. Never match older replies by position or topic.
+  async function pendingReview(task, original) {
+    const {message_id,run_id,task_id,conversation_id,completed_at,channel} = original;
+    const history = task.run_details?.run_history?.runs || [];
+    const matches = history.filter(r=>r.id === run_id);
+    const record = matches[0];
+    if (!message_id || task.id !== task_id || task.conversation_id !== conversation_id ||
+        matches.length !== 1 || record.recorded_status !== 'completed' ||
+        record.completed_at !== completed_at || !(Date.parse(record.started_at) <= Date.parse(completed_at)) ||
+        Date.parse(completed_at) > Date.now() || (record.chat_ref &&
+        (record.chat_ref.type !== 'chatgpt' || record.chat_ref.id !== conversation_id))) return;
+    const seen = new Set();
+    let cursor;
+    for (let count=0; count<history.length; count++) {
+      if (seen.has(cursor)) return;
+      seen.add(cursor);
+      const response = await tools.mcp__codex_app__read_thread({threadId:conversation_id,
+        turnLimit:1,itemLimit:100,maxOutputCharsPerItem:20000,...(cursor ? {cursor} : {})});
+      if (response.isError || response.content?.length !== 1) return;
+      const page = JSON.parse(response.content[0].text);
+      const turn = page.turns?.[0];
+      if (page.thread?.kind !== 'chatgpt' || page.thread.id !== conversation_id ||
+          page.page?.order !== 'newest_first' || page.turns.length !== 1 || turn.status !== 'completed' ||
+          turn.error || !Array.isArray(turn.items) || turn.completedAt*1000 < Date.parse(record.started_at)) return;
+      const items = turn.items.filter(i=>i.id === message_id);
+      if (items.length) {
+        const item = items[0];
+        if (items.length !== 1 || item.type !== 'agentMessage' || !item.text?.trim()) return;
+        const partial = Boolean(item.truncated) || item.text.length >= 20000;
+        return {source:{channel,task_id,conversation_id,run_id,completed_at,message_id,partial},
+                text:item.text,message_id};
+      }
+      cursor = page.page.nextCursor;
+      if (!cursor) return;
+    }
+  }
+
   // Read only after the caller has obtained this run's private context. Neither
   // account references nor policy contents go to the connector or the receipt store.
   async function cloudReviews(personal, publication, channels) {
@@ -253,11 +293,10 @@
     if (!bound(personal?.market, 'DECISION', 'trading/market/allocation')
         || !bound(personal?.account_snapshot?.reference, 'FACT_PROJECTION', 'trading/accounts/binance'))
       throw Error('use the frozen market and bound account from trading.personal');
-    const roles = {RISK:/跨资产.*风险预警/, WEEKLY:/风险资产.*周度研究/, ASIA:/亚洲股市.*收盘/,
-                   HOURLY:/交易报告.*小时复盘/, DAILY:/整体项目.*主线日报/};
-    const requested = [...new Set(channels ?? Object.keys(roles))];
-    if (!requested.every(k => Object.hasOwn(roles, k))) throw Error('unknown review source');
-    const policy = ['repository', 'branch', 'path'].map(k => publication?.[k]);
+    const roles = ['RISK','WEEKLY','ASIA','HOURLY','DAILY'];
+    const requested = [...new Set(channels ?? roles)];
+    if (!requested.every(k => roles.includes(k))) throw Error('unknown review source');
+    const registered = publication?.sources || {};
     const items = [], gaps = {};
     const peek = async args => {
       const result = await tools.mcp__codex_apps__automations_peek(args);
@@ -268,13 +307,18 @@
       return data.automations;
     };
     let list;
-    if (policy.every(x => typeof x === 'string' && x.trim())) {
+    if (requested.some(k => registered[k]?.task_id && registered[k]?.conversation_id)) {
       try { list = await peek({}); } catch { /* keep other personal inputs available */ }
     }
     for (const channel of requested) {
+      const origin = registered[channel];
+      if (!origin?.task_id || !origin.conversation_id) {
+        gaps[channel] = ['HOURLY','DAILY'].includes(channel) ? 'CHECK_ORIGINAL_ACTIVITY' : 'SOURCE_UNBOUND';
+        continue;
+      }
       if (!list) { gaps[channel] = 'LOOKUP_UNAVAILABLE'; continue; }
-      const relevant = t => t?.is_enabled && t.schedule_status === 'active' && roles[channel].test(t.title)
-        && policy.every(x => t.prompt?.includes(x));
+      const relevant = t => t?.id === origin.task_id && t.conversation_id === origin.conversation_id
+        && t.is_enabled && t.schedule_status === 'active' && t.thread_mode === 'existing_chat';
       const matches = list.filter(relevant);
       if (matches.length !== 1 || !matches[0].id || !matches[0].conversation_id) {
         gaps[channel] = matches.length > 1 ? 'AMBIGUOUS' : 'SOURCE_UNAVAILABLE';
@@ -287,6 +331,17 @@
         if (detail.length !== 1 || !relevant(current) || current.id !== task.id
             || current.conversation_id !== task.conversation_id) throw Error('source changed');
         const runs = current.run_details, r = runs?.latest_result;
+        for (const prior of personal.work?.cloud_reviews || []) {
+          const old = prior.source;
+          if (prior.disposition !== 'PENDING' || old.channel !== channel || !old.run_id || old.run_id === r?.run_id) continue;
+          const exact = old.message_id ? old : publication.confirmed_replies?.[old.run_id];
+          let previous;
+          if (exact?.channel === channel && exact.run_id === old.run_id && exact.completed_at === old.completed_at) {
+            try { previous = await pendingReview(current,exact); } catch { /* Keep the unresolved item. */ }
+          }
+          if (previous) items.push(previous);
+          else gaps[old.run_id] = 'ORIGINAL_UNAVAILABLE';
+        }
         const empty = r && (r.content_text == null || (typeof r.content_text === 'string' && !r.content_text.trim()));
         if (r === null || ((empty || r?.content_truncated === true) && r?.is_failure_message === false
             && r.chat_ref?.type === 'chatgpt' && r.chat_ref.id === task.conversation_id
@@ -297,7 +352,7 @@
           const slot = prefix + 'cloud-source:' + channel;
           const reusable = r && !empty && runs.last_run?.id === r.run_id
             && typeof load === 'function' && typeof store === 'function';
-          const version = reusable && JSON.stringify([current.id, current.conversation_id, policy,
+          const version = reusable && JSON.stringify([current.id, current.conversation_id,
             current.thread_mode, runs.last_run, runs.run_history?.runs, r]);
           const saved = reusable && load(slot);
           let recovered = saved && saved.version === version ? copy(saved.item) : null;
@@ -309,7 +364,8 @@
           }
           if (recovered) {
             if (runs.last_run?.id !== recovered.source.run_id) gaps[channel] = 'OLDER_RESULT';
-            items.push(recovered);
+            if (!items.some(i=>i.source.run_id === recovered.source.run_id))
+              items.push({...recovered,source:{...recovered.source,...origin,message_id:recovered.message_id}});
             continue;
           }
         }
@@ -326,13 +382,72 @@
           gaps[channel] = 'RESULT_UNVERIFIED';
           continue;
         }
-        const source = {channel, run_id:r.run_id, completed_at:r.completed_at, partial:r.content_truncated};
+        const source = {channel, ...origin, run_id:r.run_id, completed_at:r.completed_at, partial:r.content_truncated};
         if (runs.last_run?.id !== r.run_id) gaps[channel] = 'OLDER_RESULT';
         items.push({source, text:r.content_text});
       } catch { gaps[channel] = 'DETAIL_UNAVAILABLE'; }
     }
     return {items, gaps};
   }
+  // Read identity, audience and content together. Never broaden access or overwrite a concurrent edit.
+  async function reconcilePage(snapshot) {
+    const {target,blocks} = snapshot;
+    const read = async page_id => {
+      const doc = await tools.mcp__codex_apps__chatgpt_space_read_page({page_id,view:'full'});
+      const p = doc.structuredContent, c = p?.content, m = p?.metadata;
+      if (doc.isError || !c?.page_id || c.page_id !== page_id || m?.page_id !== page_id ||
+          m.url !== target.page_url || c.title !== '投资方式与执行偏好' || !target.owner ||
+          m.creator_account_user_id !== target.owner || m.drive_scope !== 'personal' || m.parent ||
+          m.drive_space_id || m.owner_workspace_id || !m.access?.can_write || !m.access.can_share ||
+          m.deleted_at || !Number.isSafeInteger(m.current_sequence) || !Array.isArray(c.blocks) ||
+          !c.blocks.length || !c.blocks.every(b=>b.kind === 'markdown' && b.id && b.hash))
+        throw Error('PAGE_IDENTITY');
+      const acl = await tools.mcp__codex_apps__chatgpt_space_get_page_sharing({page_id:c.page_id});
+      const s = acl.structuredContent;
+      if (acl.isError || !s?.sharing_available || s.page_id !== page_id ||
+          s.scope !== 'page_and_backing_library_folder' || s.workspace_id || s.space_id || s.next_cursor ||
+          s.owner?.principal_type !== 'user' || s.owner?.principal_id !== target.owner ||
+          s.page_owner?.principal_id !== target.owner || s.shares?.length !== 0 ||
+          ![s.inherited_access, s.inherited_access_summary,s.inherited_workspace_link_access]
+            .every(a=>a?.complete === true && a.sources?.length === 0))
+        throw Error('PAGE_AUDIENCE');
+      return p;
+    };
+    const agrees = p => p.content.blocks.length === blocks.length &&
+      p.content.blocks.every((b,i)=>b.markdown === blocks[i]);
+    let p = await read(target.page_id);
+    const {content:c,metadata:m} = p;
+    if (!agrees(p)) {
+      if (!snapshot.changed || m.current_sequence !== target.sequence ||
+          m.projection_through_sequence !== m.current_sequence) throw Error('PAGE_REVISION');
+      const operations = [];
+      c.blocks.forEach((b,i)=>{
+        const op = {block_id:b.id,expected_hash:b.hash};
+        if (i >= blocks.length) operations.push({...op,op:'delete_block'});
+        else if (b.markdown !== blocks[i])
+          operations.push({...op,op:'replace_block_markdown',block_units:[blocks[i]]});
+      });
+      if (blocks.length > c.blocks.length) operations.push({op:'insert_markdown',
+        block_units:blocks.slice(c.blocks.length),at:{kind:'between_blocks',
+          preceding_block_id:c.blocks.at(-1).id,following_block_id:null}});
+      const args = {page_id:c.page_id,operations};
+      if (m.stream_kind) args.stream_kind = m.stream_kind;
+      if (c.through_sequence != null) args.base_sequence = c.through_sequence;
+      // Reconcile a lost response by reading the original page. Never resubmit a write.
+      let edit;
+      try { edit = await tools.mcp__codex_apps__chatgpt_space_edit_page(args); }
+      catch { /* Verify the original target below. */ }
+      p = await read(c.page_id);
+      if (!agrees(p) || p.metadata.current_sequence <= m.current_sequence ||
+          (edit?.structuredContent?.new_sequence && edit.structuredContent.new_sequence !== p.metadata.current_sequence))
+        throw Error('PAGE_READBACK');
+    }
+    if (p.metadata.projection_through_sequence !== p.metadata.current_sequence) p = await read(c.page_id);
+    if (!agrees(p) || p.metadata.projection_through_sequence !== p.metadata.current_sequence)
+      throw Error('PAGE_PROJECTION');
+    return p.metadata.current_sequence;
+  }
+
   // Browser creation is performed by the pinned hourly role in a fresh
   // non-project chat. Only native same-account readback can complete pairing.
   async function verifyReceiver(job, threadId) {
@@ -628,6 +743,63 @@
     function open() {
       return opening ??= request('open',{view:'work'},'open').then(worksheet);
     }
+    async function projection(...args) {
+      const cmd = [pin.python, '-B', pin.release + '/scripts/policy_publication.py',
+        '--node',pin.node_config,...args].map(quote).join(' ');
+      let result = await tools.exec_command({cmd,workdir:pin.project_dir,login:false,
+          yield_time_ms:30000,max_output_tokens:30000});
+      let raw = result.output;
+      while (result.session_id && result.exit_code == null) {
+        result = await tools.write_stdin({session_id:result.session_id,chars:'',
+          yield_time_ms:30000,max_output_tokens:30000});
+        raw += result.output;
+      }
+      if (result.exit_code !== 0) throw Error('EDITION_UNAVAILABLE');
+      return JSON.parse(raw);
+    }
+    async function syncPolicy(version,rotated=false) {
+      const slot = id('agreement');
+      const saved = load(slot);
+      if (!rotated && version && saved?.version === version && !saved.pending) return saved;
+      let view;
+      try {
+        const snapshot = await projection('--mirror');
+        if (version && version !== snapshot.version) throw Error('EDITION_CHANGED');
+        view = {version:snapshot.version,sources:snapshot.sources,confirmed_replies:snapshot.confirmed_replies || {},
+                verified_sequence:snapshot.target.sequence};
+        if (snapshot.changed || snapshot.check || rotated) {
+          const revision = await reconcilePage(snapshot);
+          const ack = await projection('--verified',String(snapshot.target.sequence),String(revision),snapshot.signature);
+          if (ack.sequence !== revision || ack.signature !== snapshot.signature) throw Error('PAGE_RECEIPT');
+          view.verified_sequence = revision;
+        }
+      } catch (e) {
+        view = {...view,pending:/^(PAGE_[A-Z_]+|EDITION_[A-Z_]+)$/.test(e?.message) ? e.message : 'CHECK_ORIGINAL'};
+        delete view.verified_sequence;
+      }
+      store(slot,view);
+      return view;
+    }
+    async function reviews(personal,channels) {
+      const edition = personal?.policy_status?.policy_version?.version;
+      if (!edition || !personal?.market || !personal.account_snapshot?.reference)
+        throw Error('read the bound personal phase before external review');
+      const policy = await syncPolicy(edition);
+      const [result, history] = await Promise.all([cloudReviews(personal,policy,channels),
+        get('personal',{review_reports:true}).catch(()=>null)]);
+      const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
+      const {items,gaps} = result;
+      const report = history?.latest, yesterday = history?.yesterday;
+      if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
+      if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
+      const summary = {day:history?.day, receipt:personal.assistant_review_receipt,gaps,pending,
+        latest:report && omit(report,['body','policy']),yesterday:yesterday && omit(yesterday,['body','policy']),
+        changes:history?.changes, reports:items.map(r=>({
+          source:r.source,message_id:r.message_id,characters:r.text.length,
+          already_reviewed:personal.work?.cloud_reviews?.some(c=>c.source.run_id === r.source.run_id &&
+            !c.source.partial && c.disposition !== 'PENDING') || false}))};
+      return {summary,items,gaps,pending,history};
+    }
     async function get(name, params={}) {
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
         "Read an existing public source with h.get('source',{digest})");
@@ -641,12 +813,23 @@
       if (['public','personal'].includes(name) && params && typeof params === 'object' &&
           !Array.isArray(params) && !Object.keys(params).length) params = {view:'work'};
       const result = await request(name,params);
+      if (name === 'personal' && params?.view === 'work' && result.market && result.policy_status?.agreement) {
+        const policy = await syncPolicy(result.policy_status.policy_version.version);
+        result.agreement = {...result.agreement,...policy};
+        delete result.agreement.sources;
+        delete result.agreement.confirmed_replies;
+      }
       return ['public','personal'].includes(name) && params?.view === 'work' ? worksheet(result) : result;
     }
     async function put(name, label, params, worksheetKey) {
       if (readable.includes(name) || name === 'open') throw Error('use get or open');
       if (opening) await opening;
-      return request(name, params, label, worksheetKey);
+      const result = await request(name, params, label, worksheetKey);
+      if (name === 'receiver' && result?.action === 'BOUND') {
+        const status = await syncPolicy(null,true);
+        result.page = {verified_sequence:status.verified_sequence,pending:status.pending};
+      }
+      return result;
     }
     // Only an explicit business rejection has an editable input. Validate
     // the original key again. This read never starts or retries a write.
@@ -981,8 +1164,11 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
-      return {...shared,coverage,linked_conditions,hold_change_usd,
-        case_basis:'在 market_refs 中选本组 risk_sources 的 valuation/名称作 case_basis，自动核原句。资金缺口单独判断。',
+      return {...shared,coverage,linked_conditions,hold_change_usd,agreement:view.agreement,
+        open_questions:view.work.spot?.open_questions,
+        case_basis:'在 market_refs 内独立选择本组 valuation/名称作 case_basis 和 ranking_basis，自动取本轮原文。资金缺口单独判断。',
+        account_effect:'仅写 assessment。按提交时复核的个人工作键绑定账户，变动时重看受影响组与保护。',
+        conditional_pct:'先读每个金额的 conditional_requirements。blocked_by 非空时保留比较，不能作为条件金额。',
         open_orders:'work.planning_funds.spot_settlement.open',
         review_required_for_reuse:'CONTINUE / READY / UNRESOLVED. Changed terms require a new decision.'};
     }
@@ -1291,7 +1477,12 @@
     }
     async function writing() {
       const view = await get('feedback',{writing_inputs:true});
-      return {view,summary:feedbackView(view,'draft')};
+      const generated = view.writing_inputs?.allocation?.generated || {};
+      const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
+      return {view,summary:{...feedbackView(view,'draft'),changes:{
+        allocation:fields.filter(key=>!(key in generated)),
+        generated:Object.keys(generated),
+        instruction:'changes.allocation 仅写可编辑项目。自动正文有误时回到原决定，未改用 changes:{}。'}}};
     }
     // The report author chooses purpose, recipients' outstanding items and
     // what has changed. Take the source identities from one writing view.
@@ -1307,6 +1498,9 @@
           ['decisions','base_report_id','public_copy_id','destination'].some(k=>Object.hasOwn(input,k)))
         throw Error('supply purpose, complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
           'The writing view binds the base and decisions. Use the separate public procedure for limited risk.');
+      const overridden = Object.keys(input.changes?.allocation || {}).filter(k=>Object.hasOwn(a.generated || {},k));
+      if (overridden.length)
+        throw error('NOT_SUBMITTED','preview_report','请先修正原决定。以下项目由正式资料生成，不能手改 ' + overridden.join(', '));
       if (input.purpose === 'CORRECTION' && !input.event_ref)
         throw Error('identify the original correction event in event_ref');
       if (input.supersedes !== undefined &&
@@ -1385,7 +1579,9 @@
       const account = member.account_basis ?? member.account?.basis;
       const effect = item.result.account_effect;
       if (account && effect) {
-        if ('basis' in effect && effect.basis !== account) throw Error('changed account view for ' + member.subject);
+        if (effect.basis !== undefined && effect.basis !== account)
+          throw error('NOT_SUBMITTED','decision','changed account view for ' + member.subject +
+            '. Recheck this member and account effect using the current key. Do not carry a prior account basis.');
         item = {...item,result:{...item.result,account_effect:{...effect,basis:account}}};
       }
       const constraint = item.result.account_constraint;
@@ -1401,6 +1597,16 @@
             typeof quote !== 'string' || !quote.trim())
           throw error('NOT_SUBMITTED','portfolio_decision',member.subject+' 的 case_basis 需选 market_refs 中本轮有效的完整估值键');
         item = {...item,result:{...item.result,case_basis:{source:anchor,quote}}};
+      }
+      const comparison = item.result.comparison_at_price;
+      const ranking = comparison?.ranking_basis;
+      if (typeof ranking === 'string' || (ranking && ranking.quote === undefined &&
+          Object.keys(ranking).length === 1 && typeof ranking.source === 'string')) {
+        const source = typeof ranking === 'string' ? ranking : ranking.source;
+        const quote = work.market_inputs?.[source]?.assessment;
+        if (!source.startsWith('valuation/') || !item.market_refs.includes(source) || !quote?.trim())
+          throw error('NOT_SUBMITTED','portfolio_decision',member.subject+' 的 ranking_basis 请在本组 ranking_sources 和 market_refs 中选同一估值键');
+        item = {...item,result:{...item.result,comparison_at_price:{...comparison,ranking_basis:{source,quote}}}};
       }
       const evidence = [...work.evidence];
       for (const ref of item.evidence || [])
@@ -1655,6 +1861,7 @@
         const cases = v.cases.map(c => ({
           ...pick(c,['pct','amount','horizon','horizon_days','price_basis','price_as_of','depth_covers_size','price_gaps',
             'execution_gaps','fee_basis','cash_order','after_contributions','net_after_exit','valuation_gaps',
+            'conditional_requirements','outcomes',
             'range_assessment','risk_value_gaps','adverse_change_usd','supported_edge_pct','capacity','value_comparison',
             'charges','increment_over_smaller','delay_value_gaps','return_ranges_after_exit_pct']),
           ...(c.attribution ? {attribution:pick(c.attribution,['principal','missing','entry_cost','same_exit_fee',
@@ -1777,12 +1984,12 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
+      open, get, put, fields, guide, spec, sheet, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
       offers, sale, checks, notices, receiver, attempt, readback, sample, measured, assess, writing, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish
     };
   }
-  return {client, submit, poll, run, reads, changes, cloudReviews, verifyReceiver, read:key => copy(load(prefix + key) ?? null)};
+  return {client, submit, poll, run, reads, changes, cloudReviews, reconcilePage, verifyReceiver, read:key => copy(load(prefix + key) ?? null)};
 })

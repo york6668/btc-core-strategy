@@ -4,7 +4,46 @@ from __future__ import annotations
 from .codec import Conflict, encode, fingerprint
 
 
-def _split(value, put):
+def _positions(value, put):
+    # One quote refresh must not rewrite the acquisition basis for every lot.
+    # Keep sparse rows and explicit nulls intact. Reconcile the complete payload
+    # digest on read, just as for earlier unsplit account revisions.
+    columns = {'cost': {}, 'quantity': {}, 'valuation': {}, 'verification': {}, 'coverage': {}}
+    for asset, row in value.items():
+        columns['cost'][asset] = {}
+        for key, field in row.items():
+            if key in ('balance_reconciliation', 'quantity_as_of', 'quality', 'reconciliation'):
+                group = 'verification'
+            elif key in ('history_coverage', 'gap', 'missing_history', 'last_observed_purchase'):
+                group = 'coverage'
+            elif key in ('price_usd', 'mark_source', 'mark_as_of', 'market_value_usd', 'unrealized_usd'):
+                group = 'valuation'
+            elif key in ('quantity', 'known_quantity', 'unknown_quantity', 'quantity_quantum'):
+                group = 'quantity'
+            else:
+                group = 'cost'
+            columns[group].setdefault(asset, {})[key] = field
+    return {'columns': {name: put(rows) for name, rows in columns.items() if rows}}
+
+
+def _split(value, put, path=()):
+    if isinstance(value, dict) and path == ('cost_account', 'positions') and value and all(
+            isinstance(row, dict) for row in value.values()):
+        return _positions(value, put)
+    if isinstance(value, dict) and path in (('web',), ('scopes',), ('scopes', 'main_spot'),
+                                            ('web', 'main_api'), ('main_api',), ('cost_account',)):
+        # Use the same content keys in the ledger and the bound account. Keep
+        # small metadata together so a handful of timestamps cost one blob.
+        separate, metadata = {}, {}
+        for name, field in value.items():
+            if isinstance(field, (list, dict)) and (len(encode(field)) >= 400 or
+                    name in ('positions', 'flexible', 'locked', 'orders', 'flexible_available', 'balances')):
+                separate[name] = _split(field, put, (*path, name))
+            else:
+                metadata[name] = field
+        if separate:
+            return {'fields': separate, **({'metadata': put(metadata)} if metadata else {})}
+
     # Persistent, identity-keyed histories have stable buckets when a fill is appended.
     # Independent wallet subtrees below a small map can change at different rates.
     if isinstance(value, dict) and len(value) >= 512:
@@ -32,7 +71,7 @@ def store(db, state, prior):
         return digest
 
     payload = state['payload']
-    index = {name: _split(value, put) for name, value in payload.items()}
+    index = {name: _split(value, put, (name,)) for name, value in payload.items()}
     envelope = {k: v for k, v in state.items() if k != 'payload'}
     envelope.update(account_parts=index, payload_digest=fingerprint(encode(payload)))
     digest = db.put_blob(encode(envelope))
@@ -47,7 +86,14 @@ def component(db, entry):
     if 'part' in entry:
         return db.value(entry['part'])
     if 'fields' in entry:
-        return {k: component(db, v) for k, v in entry['fields'].items()}
+        metadata = db.value(entry['metadata']) if 'metadata' in entry else {}
+        return {**metadata, **{k: component(db, v) for k, v in entry['fields'].items()}}
+    if 'columns' in entry:
+        result = {}
+        for part in entry['columns'].values():
+            for asset, fields in db.value(part).items():
+                result.setdefault(asset, {}).update(fields)
+        return result
     result = {}
     for part in entry['buckets'].values():
         result.update(db.value(part))

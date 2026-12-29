@@ -314,9 +314,10 @@ ALLOCATION_PROPOSAL = obj({
 }, PERSONAL_REQUIRED)
 CLOUD_REVIEW = obj({
     'source': {**obj({'channel': {'type': 'string', 'enum': ['RISK', 'WEEKLY', 'ASIA', 'HOURLY', 'DAILY']},
+                      'task_id': TEXT, 'conversation_id': TEXT, 'message_id': TEXT,
                       'run_id': TEXT, 'completed_at': TIME, 'partial': {'type': 'boolean'},
                       'report_id': TEXT, 'record_ref': TEXT, 'activity_minute': TEXT}, ['channel', 'partial']),
-               'oneOf': [{'required': ['run_id', 'completed_at']},
+               'oneOf': [{'required': ['task_id', 'conversation_id', 'run_id', 'completed_at']},
                          {'required': ['report_id', 'record_ref', 'activity_minute'],
                           'properties': {'channel': {'enum': ['HOURLY', 'DAILY']}}}],
                'description': 'Use the native run and completion time, or the actual linked receipt and displayed '
@@ -361,6 +362,8 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({**BRIEF, 'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'review_reports': {'const': True, 'type': 'boolean',
+                                     'description': 'Compare original private receipts after market and account binding.'},
                   'source_history': obj({'subject': {**TEXT, 'description': 'Current plan only. Supply host or match. '
                                                'There is no historical pagination.'},
                                           'host': TEXT, 'match': {**TEXT, 'minLength': 2,
@@ -388,8 +391,6 @@ TRADING_FIELDS = {
                                            'comparison_amount': TEXT, 'basket_comparison': OBJECT}), 'hedge_only': {'type': 'boolean'},
                   'operation_records': {'type': 'boolean', 'description': 'Read original records for explicit execution or policy reconciliation.'}}, []),
     'bind_policy': ({}, []),
-    'policy': ({'subject':TEXT, 'kind':TEXT, 'fields':OBJECT, 'refs':OBJECTS, 'expected_version':BUSINESS_VERSION,
-                'active':{'type':'boolean'}}, ['subject','kind','fields','refs','expected_version']),
     'feedback': ({'decision_id': TEXT, 'before_report_id': TEXT, 'writing_inputs': {'type': 'boolean'},
                   'attempt': {**obj({'report_id': TEXT, 'attempt_id': TEXT}, ['report_id', 'attempt_id']),
                               'description': 'Separately read this run’s exact {report_id,attempt_id} after market freeze. Active readback includes frozen body and body_hash. Completed returns status and timestamps. Never authorizes a send.'},

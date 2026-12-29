@@ -29,11 +29,11 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 普通轮按下列依赖组织调用，核模型往返中位不超过 14 次。每行可在一次 functions.exec 内按顺序 await。仅执行适用项，实际有变更时补足取证和研判。
 
 1. 主入口顺序核 status 和 enter，读全同版方法。一次取 e.pin、e.adapter 和 Object.values(e.guidance)，核原生身份与既有终态。
-2. `const v=await h.open();text(h.sheet(v));text(await h.guide('公开提交'))`。行情、估值、缺项及经营证据一次读取。series 列当轮序列及来源数，按键用 `const {readings,evidence}=h.inputs(v,"BTC.bitstamp_1h","BNB.dailyFees")` 取实际用到的值和原件，单来源和多来源统一去重。按需同单元选行情核对或市场字段。后续单元取 `v=await h.get('public')`，不重复 open。跨整点先刷新未冻结输入。
+2. `const v=await h.open();text(h.sheet(v));text(await h.guide('公开提交'))`。行情、估值、缺项及经营证据一次读取。series 列当轮序列及来源数，按键用 `const {readings,evidence}=h.inputs(v,"BTC.bitstamp_1h","BNB.dailyFees")` 取实际用到的值和原件，单来源和多来源统一去重。按需同单元选行情核对或市场字段。后续单元取 `v=await h.get('public')`，不重复 open。跨整点先刷新未冻结输入。 先核 valuation_review.required、driver_inputs 及已到期条件，普通变价只重估改变的输入。
 3. 仅补实际影响决定的缺口。需要报价时用 `const {observations,books,gaps,view:v}=await h.offers(标签,报价请求,窗口数组);text({observations,gaps,base:h.concise(v,'base')})`。股票代币可按本次 `bstocks.spot_pairs` 传登记代码或完整交易对，两者只选一个。原股另传 symbol 和 currency=USD。无报价只用 `h.observe(窗口数组)` 取 observations 和 view。核新证据、反证和变化后的键，原件的来源、成交时点和盘口直接取 v.work 对应值。
-4. 核实际使用的原件、周期条件和估值后，`const m=h.adopted(await h.market(标签,公开键,已核判断));text(m)`。核本轮 market_binding 后同单元 `const p=await h.get('personal');text(h.sheet(p));text(await h.guide('个人提交'))`。coverage 按组并列原决定、政策、复评和交易对，完整输入在 p.work。另核独立保护。采用前核要展示的原句。定投 case_basis 可用 market_refs 内本组 risk_sources 的估值键。产品 access 各项 UNKNOWN 只给 status、gaps 和可选 assets。定投用本组 reason，补仓按各组正式决定，保留资金按预算与金额，存量按 spot_discipline.reason 和逐项 report_impact。共同条件只写一次，不让读者自行归纳行动。
-5. `const {p,q,monthly}=await h.pricing(标签,个人键,{baskets,amounts,protect});text({q,monthly})`。核每币支付、敞口、未结与条件委托、费用、各档增量和等待代价。需要完整计算时从 `q.detail(组键)` 选字段。已取得 p 时直接核 p.work 和对应条款，完整计算、全部成员和整章方法分开按需显示。对确已到期且需要核实的保护样本，同一单元从 p.protection_due.items 选原项交 h.sample。
-6. 按依赖提交组合和独立保护，用 h.adopted 各核一次。可以在同一单元依次提交，前一项改变依赖时用新的个人键。跨单元重新取当前有效资料，不缓存业务正文。
+4. 核实际使用的原件、周期条件和估值后，`const m=h.adopted(await h.market(标签,公开键,已核判断));text(m)`。核本轮 market_binding 后同单元 `const p=await h.get('personal');text(h.sheet(p));text(await h.guide('个人提交'))`。核 agreement 全文和版本，副本 pending 单独处理。coverage 按组并列原决定、政策、复评和交易对，完整输入在 p.work。另核独立保护。采用前核要展示的原句。定投 case_basis 可用 market_refs 内本组 risk_sources 的估值键。产品 access 各项 UNKNOWN 只给 status、gaps 和可选 assets。定投用本组 reason，补仓按各组正式决定，保留资金按预算与金额，存量按 spot_discipline.reason 和逐项 report_impact。共同条件只写一次，不让读者自行归纳行动。
+5. `const {p,q,monthly}=await h.pricing(标签,个人键,{baskets,amounts,protect});const r=await h.reviews(p);text({q,monthly,sources:r.summary})`。核每币支付、敞口、未结与条件委托、费用、各档增量和等待代价。需要完整计算时从 `q.detail(组键)` 选字段。已取得 p 时直接核 p.work 和对应条款，完整计算、全部成员和整章方法分开按需显示。对确已到期且需要核实的保护样本，同一单元从 p.protection_due.items 选原项交 h.sample。 独立比较后核实际原件 r.items、r.history.latest.body 和昨天原稿，按需只显示改变选择的段落。没有新报价需求时沿当前 p 直接调用 h.reviews(p)。
+6. 按依赖提交组合和独立保护，用 h.adopted 各核一次。可以在同一单元依次提交，前一项改变依赖时用新的个人键。跨单元重新取当前有效资料，不缓存业务正文。 先核各组 ranking_sources，作者自行选择估值键。条件金额逐档核 conditional_requirements。account_effect 写 assessment，账户版本由当次工作键绑定。
 7. 采用后同单元 `const check=await h.checks();text(check.summary)`。核到期待办、实收和变动。check.notices 或 h.notices(f) 按义务给 path 与 impact，独立风险可能没有变更路径，优先处理 allocation_correction_due。更正以其 report_id 作 event_ref，保留最新已收底稿，写清撤回的旧依据与当前安排。只替代未派发稿才需要 supersedes。反馈中的 hedge_comparison 并列上次实收与本轮保护。滚动到下一小时、价格刷新或重述旧条件本身不构成应报变化。SAME 仍须核是否真有新风险、时机、限制或改判条件，具体改变何种行动。另核日报、更正和未结责任。到期样本逐项判断，交复评并核回执。
 8. 已核无未结工作，明确要静默结束时用 `const c=await h.checks();text(await h.closeIfSilent(标签,c,{outcome:'SILENT',reason,evidence}))`，前述 c 仍有效则直接用。其他情况用 h.assess。核返回的实际结果，要求报告就同单元 `const {view:w,summary}=await h.writing();text(summary)`，核上次实收、保护原句和正式决定。generated 中的段落直接按决定生成，不能用 changes.allocation 换掉。用原对象 w 预览，按实际差异定向补核。已经评估的同一意图不重复提交。
 
@@ -47,13 +47,15 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 ## 研判与个人决定
 
-只查询账户事实并做前瞻规划。按现行政策日和真实敞口评估，历史建议不占款、不追踪采纳或成交。定投 funding_check 的 COVERED、PROJECTED 均可给金额。付款前才需核准的原币到账、换汇和赎回，不得写成未来定投或组合改判的前置条件。独立评经营、权利、净价、风险、同资金同期限备选和执行条件。区分有依据等待、价值未决、资金待核和确定不足。分别核现有持仓、定投、额外补仓与保护，再核组合。按需选产品估值、账户与成本、定投与存量、补仓与资金、保护、组合采用。组合逐项明确评估或沿用，REVISE、NEW、REPRICE、ADDITIONAL 不得复用。保护按真实风险期限、成交深度、成本和到期效果核实。
+按同版个人视图内的完整协议和当期授权作决定。公开研究按证据独立形成，账户只证明真实敞口和占用。资金先核规划覆盖，再核即时支付和附条件支付。各组独立比较，统一核并行资金、相关损失、保护与减持。存量未决逐项核 open_questions 和新增原件，缺口未变时沿用原验证条件。方法、语义或政策变更按项目完整协议复核。正式规则不能靠向报告追加纠正句维护。
+
+小时复盘以最近实收为起点，反向比较被放弃的最佳选择。等待要查小额首批与错过反弹，参与要查永久损失、权益及退出。核重复占款、证据冲突和确定程度。每日主线对照上一日本自然日原件与本次新决定，区分价格、经营、政策和产品风险的变化。明确关键分歧、个人取舍、失效点及下一事实。合入本轮正式复评和已有应发稿。独立助手结果只有原作者和回执可核才能计入。
 
 ## 报告、投递和下一轮
 
 核原生发送回执并登记受理后，直接用 `text(await h.readback(标签,report_id,attempt_id,本人核验身份))` 在原地址核对并登记。仅以 DELIVERED 和实收链接结案。未确认按原生投递回执处理，不用 wait_threads 等待 ChatGPT，不重发。
 
-采用后依交付提交核反馈。仅证实原生满载且明确未派发，按成稿与实收和原生投递回执自动创建或绑定同账户私人会话。PREPARE 只准备普通空白页，CREATE 才提交一次标记，RECONCILE 只查原结果。新地址首份发送最新完整报告，承接有效未结。未知操作沿原地址核实。报告只按本人已授权目的地发出，原回读核正文后才算送达，禁止用网页发送报告。
+采用后依交付提交核反馈。仅证实原生满载且明确未派发，按成稿与实收和原生投递回执自动创建或绑定同账户私人会话。PREPARE 只准备普通空白页，CREATE 才提交一次标记，RECONCILE 只查原结果。核 BOUND.page 的私人页回执或未同步原因。新地址首份发送最新完整报告，承接有效未结。未知操作沿原地址核实。报告只按本人已授权目的地发出，原回读核正文后才算送达，禁止用网页发送报告。
 
 ### 历史复评和本轮反馈
 
