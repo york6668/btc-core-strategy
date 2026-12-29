@@ -23,7 +23,8 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business
                    'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
-                   'trading_public_report.py', 'trading_risk_seed.py', 'economic_inputs.py', 'trading_valuation.py', 'trading_brief.py', 'trading_work.py',
+                   'trading_public_report.py', 'trading_risk_seed.py', 'economic_inputs.py', 'hkex_statements.py',
+                   'trading_valuation.py', 'trading_brief.py', 'trading_work.py',
                    'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py', 'trading_macro.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_result', 'trading.preview_report'}
@@ -423,7 +424,8 @@ def public_context(db, run):
         originals['run_originals'] = {'sources': supplements, 'unreadable_source_digests': sorted(missing)}
     from . import trading_valuation, economic_inputs
     drivers = trading_valuation.requests(snapshot)
-    observations, tests = economic_inputs.observations(db, run, snapshot, current)
+    observations, tests = economic_inputs.observations(db, run, snapshot, current,
+                                                       requests=drivers if not binding else None)
     for name, observed in observations.items():
         if name in tests:
             drivers[name]['operating_test'] = tests[name]
@@ -458,7 +460,8 @@ def public_context(db, run):
 
 def register_evidence(db, run, *, source, url, observed_at, retrieved_at, content):
     """Preserve bytes obtained via the actual authorized public retrieval, with its clock."""
-    material(db, run)
+    from . import hkex_statements
+    snapshot = material(db, run)
     parsed = urlsplit(plain(url, 'public source URL'))
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
             or parsed.fragment or any(key.lower() in {'key', 'api_key', 'apikey', 'token', 'signature'}
@@ -466,9 +469,15 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
         raise ValueError('evidence URL must be a public HTTPS source without credentials')
     if not millis(observed_at) <= millis(retrieved_at) <= millis(run['known_at']):
         raise ValueError('evidence timing must preserve observation, retrieval and recording order')
+    source = plain(source, 'source name')
+    asset = None
+    if source.startswith(hkex_statements.SOURCE):
+        from .economic_inputs import statement_receipt
+        asset = source.removeprefix(hkex_statements.SOURCE)
+        content = statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at)
     if len(plain(content, 'observed source content').encode()) > 2_000_000:
         raise ValueError('split source evidence exceeding 2 MB')
-    evidence = {'source': plain(source, 'source name'), 'url': url, 'observed_at': stamp(observed_at),
+    evidence = {'source': source, 'url': url, 'observed_at': stamp(observed_at),
                 'known_at': stamp(retrieved_at), 'content': content}
     trading_fund_flows.validate_original(evidence)
     digest = db.put_blob(encode(evidence))
@@ -480,6 +489,11 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
                                          or url in trading_macro.RATE_ORIGINALS.values()):
         metadata['clock'] = 'RETRIEVAL_ONLY'
     db.metadata('trading.public.' + digest, metadata, write=True)
+    if asset:
+        # The operation authenticates the received bytes. Only the checked
+        # lines and their page/period references remain in the working set.
+        linked = {**snapshot.get('issuer_statements', {}), asset: {'type': 'BLOB', 'digest': digest}}
+        db.metadata(material_key(run['ref']), {**snapshot, 'issuer_statements': linked}, write=True)
     return {'type': 'BLOB', 'digest': digest}
 
 
@@ -625,6 +639,11 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
     checks = {} if thesis_reviews is None else thesis_reviews
     if not isinstance(checks, dict):
         raise ValueError('hourly reviews must be keyed by their stable cycle subjects')
+    if independent and result is None and snapshot.get('issuer_statements'):
+        # Only newly reconciled editions enter this run's material. Historic
+        # citations already in the market can still be carried on a review.
+        raise Conflict('review the newly reconciled issuer statements in driver_requests before adoption: '
+                       + ', '.join(sorted(snapshot['issuer_statements'])))
     if independent and result is None and current and current['payload'].get('market_method') != decisions.MARKET_METHOD:
         raise Conflict('reassess the market with current facts, bounded conditions and product-specific value drivers')
     if independent and result is None and current and any(
@@ -2632,8 +2651,10 @@ def invoke(db, method, params):
         if 'comparison' in params:
             if not perpetual or not bound or params.keys() != {'symbol', 'comparison'}:
                 raise Conflict('request the historical BTCUSDT-PERP comparison separately in the personal phase')
+            from .execution import load_methods
             from .trading_outcomes import hedge_history
             frozen_market(db, run)
+            load_methods(release)
             return hedge_history(db, run, params['comparison'])
         if perpetual and (not bound or params.keys() - {'symbol'}):
             raise Conflict('use BTCUSDT-PERP alone after freezing the BTC market')
@@ -3562,6 +3583,11 @@ def feedback(db, run, release, action, params):
             hedge = hedge_context(db, run, policies, policy_status, market)
             if hedge.get('policy'):
                 reviewed_states[trading_policy.POSITION_SUBJECT] = hedge['review']
+                if hedge['review'].get('status') in ('CURRENT', 'UNRESOLVED'):
+                    comparison = delivery.hedge_comparison(db, target, base, hedge.get('current'),
+                                                           reference(market), run['known_at'])
+                    if comparison:
+                        before['hedge_comparison'] = comparison
             history = _history_scope(db, run, market, joint, base, reviewed_states)
             if history:
                 before['history_scope'] = history

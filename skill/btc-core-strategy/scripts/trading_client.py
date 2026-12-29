@@ -510,6 +510,64 @@ def _collect_public(config, release):
     return evidence
 
 
+def _interim_originals(response, params, send, key):
+    """Fetch only absent, already cited HKEX originals when opening the public worksheet."""
+    if not response.get('ok') or params != {'view': 'work'}:
+        return response
+    drivers = response['result'].get('driver_requests', {})
+    selected = {a: d['issuer_document'] for a, d in drivers.items() if d.get('issuer_document')}
+    if not selected:
+        return response
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPException
+    from urllib.request import HTTPRedirectHandler, build_opener
+    from btc_node import hkex_statements as reports
+
+    class ExactAddress(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    def fetch(asset):
+        try:
+            url = reports.address(selected[asset]['url'])
+            with build_opener(ExactAddress()).open(url, timeout=10) as reply:
+                raw = reply.read(reports.MAX_BYTES + 1)
+                if reply.status != 200 or reply.geturl() != url or not raw.startswith(b'%PDF-') or len(raw) > reports.MAX_BYTES:
+                    return asset, None, 'UNEXPECTED_ORIGINAL'
+            seen = datetime.now(timezone.utc).isoformat()
+            return asset, {'source': reports.SOURCE + asset, 'url': url, 'observed_at': seen, 'retrieved_at': seen,
+                           'content': 'base64:' + base64.b64encode(raw).decode('ascii')}, None
+        except (OSError, HTTPException, ValueError) as exc:
+            code = getattr(exc, 'code', None)
+            return asset, None, 'HTTP_' + str(code) if code else type(exc).__name__
+
+    gaps, registered = {}, {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for asset, original, error in pool.map(fetch, sorted(selected)):
+            if error:
+                gaps[asset] = error
+                continue
+            saved = send('trading.evidence', original, 'issuer:' + key + ':' + asset)
+            if not saved['ok']:
+                if saved.get('effect') == 'UNKNOWN' or saved.get('error') not in ('ValueError', 'Conflict'):
+                    return saved
+                gaps[asset] = saved.get('message', 'unverified issuer original')[:180]
+                continue
+            registered[asset] = saved['result']
+    if registered:
+        response = send('trading.public', params)
+        if not response['ok'] or 'refresh_of' in response['result']:
+            return response
+        for asset, ref in registered.items():
+            view = response['result']['driver_requests'][asset]
+            if (view.get('operating_test') or {}).get('statement', {}).get('source') != ref:
+                gaps[asset] = 'CHECK_REGISTERED_EDITION'
+    if gaps:
+        response['result']['issuer_gaps'] = gaps
+    return response
+
+
 def _public_read(config, release, params, send, key, *, initialize=False):
     """Collect once per actual closed hour, only while the public phase is still open."""
     previous = send('trading.public', params)
@@ -519,6 +577,8 @@ def _public_read(config, release, params, send, key, *, initialize=False):
         if not prepared['ok']:
             return prepared
         previous = send('trading.public', params)
+        if previous['ok'] and 'refresh_of' not in previous['result']:
+            previous = _interim_originals(previous, params, send, key)
     if not previous['ok'] or 'refresh_of' not in previous['result']:
         return previous
     old = previous['result']['refresh_of']

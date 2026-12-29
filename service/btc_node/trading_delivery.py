@@ -1610,6 +1610,26 @@ def direction_change(previous, record):
     return 'CHANGED'
 
 
+def hedge_comparison(db, target, base, ref, market, at):
+    """Show the last verified passage and the present choice together. Risk remains a separate judgement."""
+    if not base or not ref:
+        return None
+    record = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
+    if not record or trading_decisions.binding(record) != ref or record['payload'].get('market') != market:
+        return None
+    report = _by_id(db, base['report_id'], REPORT)['payload']
+    prior = _confirmed_direction(db, report, target, at)
+    if not prior or prior['object_id'] != ref['object_id'] or prior['version'] >= ref['version']:
+        return None
+    result = record['payload']['result']
+    return {'base_report_id': base['report_id'], 'previous': trading_decisions.binding(prior),
+            'displayed': report['position_line'], 'displayed_until': prior['payload']['result'].get('valid_until'),
+            'current': ref, 'direction_change': direction_change(prior, record),
+            'terms': {k: result[k] for k in ('decision', 'reason', 'risk', 'valid_until', 'gap',
+                                              'cover_timing', 'value_zone', 'conditional_actions') if k in result},
+            'risk_review': 'check for a material change beyond the direction, rolling time and price refresh'}
+
+
 def position_update_basis(db, target, base, record, at):
     """Describe a fee-adjusted crossing only on comparable, actually displayed hedge scenarios."""
     previous = _by_id(db, base['report_id'], REPORT)['payload']

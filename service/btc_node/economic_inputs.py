@@ -9,7 +9,7 @@ import re
 from urllib.parse import urlsplit
 
 from .codec import Conflict, millis, stamp, encode
-from . import binance_prices
+from . import binance_prices, hkex_statements
 
 # Only parse supported, attributed issuer extracts. The accounting period is
 # part of the datum. A disclosure's retrieval date cannot advance its period.
@@ -203,7 +203,71 @@ def _fees_test(db, run, snapshot):
             'change_pct': amount(100 * (recent * 83 / (7 * earlier) - 1)) if earlier > 0 else None}
 
 
-def observations(db, run, snapshot, current, additions=None):
+def _matches(terms, parsed):
+    """The interim edition and its headline totals must tie out before adding detail."""
+    rows = parsed['amounts']
+    checks = [('revenue', 'revenue'), ('adjusted_net_loss', 'adjusted_net_loss'),
+              ('operating_outflow', 'operating_outflow'), ('equipment_purchases', 'ppe_purchases')]
+    return (all(Decimal(terms[key]) == rows.get(column) for key, column in checks if key in terms)
+            and abs(Decimal(terms['gross_margin_pct']) - Decimal(rows['gross_margin_pct'])) <= Decimal('.05')
+            and terms['period_start'] == parsed['period_start'] and terms['period_end'] == parsed['period_end']
+            and terms['unit'] == parsed['unit'])
+
+
+def _link_statement(asset, test, original, editions, requests):
+    url = original['url']
+    try:
+        hkex_statements.address(url)
+    except ValueError:
+        return
+    if not test['period_end'].endswith('-06-30') or not test['period_start'].endswith('-01-01'):
+        return
+    versions = []
+    for ref, row in editions:
+        if row['url'] != url:
+            continue
+        parsed = json.loads(row['content'])
+        if parsed['asset'] == asset and parsed['period_end'] == test['period_end']:
+            versions.append((ref, row, parsed))
+    if not versions:
+        if requests is not None:
+            requests[asset]['issuer_document'] = {'url': url, 'period_end': test['period_end']}
+        return
+    ref, row, parsed = max(versions, key=lambda x: millis(x[1]['known_at']))
+    if len({v['pdf_sha256'] for _, _, v in versions}) != 1 or not _matches(test, parsed):
+        test['statement_gap'] = 'CHECK_CONFLICTING_ISSUER_ORIGINALS'
+        return
+    amounts = parsed['amounts']
+    test['statement'] = {'source': ref, 'known_at': row['known_at'], 'basis': 'HKEX_INTERIM_RECONCILED',
+                         'pages': sorted({line['page'] for line in parsed['rows']}), **amounts}
+    if asset == 'ZHIPUB':
+        # The exact segment amounts supersede a rounded revenue mix. Do not
+        # count the API and cloud series as two separate sources of revenue.
+        days = (datetime.fromisoformat(test['period_end']) - datetime.fromisoformat(test['period_start'])).days + 1
+        test['platform_and_api_timing'] = {
+            'basis': 'UNIFORM_REPORTED_SALES_PACE', 'days': days,
+            'cash_tied_up_per_extra_collection_day': amounts['api_daily_sales_pace']}
+
+
+def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at):
+    from . import trading, trading_decisions, trading_valuation
+    if (snapshot.get('market_binding') or asset not in ISSUERS or observed_at != retrieved_at
+            or not isinstance(content, str) or len(content) > 7 + 4*((hkex_statements.MAX_BYTES+2)//3)):
+        raise ValueError('use the original issuer report in the open public phase')
+    requests = trading_valuation.requests(snapshot)
+    market = trading_decisions.current_market(db, trading.MARKET,
+                                              as_of=snapshot.get('thesis_recap_at') or snapshot['public_known_at'])
+    _, tests = observations(db, run, snapshot, market, requests=requests)
+    selected = requests[asset].get('issuer_document')
+    if not selected or selected['url'] != url:
+        raise Conflict('select the active issuer edition and check existing receipts')
+    parsed = hkex_statements.extract(asset, url, selected['period_end'], content, retrieved_at)
+    if not _matches(tests[asset], parsed):
+        raise Conflict('issuer totals disagree with the active disclosure. Resolve the difference before use')
+    return encode(parsed).decode()
+
+
+def observations(db, run, snapshot, current, additions=None, *, requests=None):
     series = {'BNB': _bnb(db, run, snapshot)}
     tests = {}
     fees = _fees_test(db, run, snapshot)
@@ -211,14 +275,20 @@ def observations(db, run, snapshot, current, additions=None):
         tests['BNB'] = fees
     previous = (current or {}).get('payload', {}).get('result', {}).get('valuations', {})
     for asset in ISSUERS:
-        versions, statements = {}, {}
+        versions, statements, originals_by_id, editions = {}, {}, {}, []
         sources = [term for name, term in [*previous.items(), *(additions or {}).items()]
                    if isinstance(term, dict) and asset in term.get('assets', [name])]
         originals = {encode(r): r for v in sources for r in v.get('evidence', ()) if isinstance(r, dict)}
+        if captured := snapshot.get('issuer_statements', {}).get(asset):
+            originals[encode(captured)] = captured
         for ref in originals.values():
             doc = _original(db, run, snapshot, ref)
+            if doc and doc.get('source') == hkex_statements.SOURCE + asset:
+                editions.append((ref, doc))
+                continue
             fields = _issuer(asset, ref, doc) if doc else None
             if fields and 'gross_margin' in fields:
+                originals_by_id[encode(ref)] = doc
                 statements.setdefault(fields['gross_margin']['period_end'], []).append(_issuer_test(asset, fields, doc))
             for field, datum in (fields or {}).items():
                 versions.setdefault(field, {}).setdefault(datum['period_end'], []).append(datum)
@@ -234,6 +304,7 @@ def observations(db, run, snapshot, current, additions=None):
             rows = statements[margin['period_end']]
             if rows[0] and all(row == rows[0] for row in rows):
                 tests[asset] = {**rows[0], 'source': margin['source'], 'known_at': margin['known_at']}
+                _link_statement(asset, tests[asset], originals_by_id[encode(margin['source'])], editions, requests)
     return series, tests
 
 
@@ -273,9 +344,11 @@ def attach(db, run, snapshot, current, result, refs):
         raw = {k: v for k, v in raw.items() if k != 'operating_test'}
         if test := tests.get(assets[0]):
             raw['operating_test'] = test
-            for pool in (local, evidence):
-                if test['source'] not in pool:
-                    pool.append(test['source'])
+            for document in (test, test.get('statement')):
+                if document:
+                    for pool in (local, evidence):
+                        if document['source'] not in pool:
+                            pool.append(document['source'])
         terms[key] = {**value, 'evidence': local,
                       'value_drivers': {**raw, 'facts': facts, 'gaps': gaps, 'limitations': limits}}
     return {**result, 'valuations': terms}, evidence

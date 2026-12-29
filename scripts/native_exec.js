@@ -540,8 +540,9 @@
     async function spec(...names) {
       // Read this pinned client's fields before the host binds receipts,
       // including public queries that are handled on the host itself.
-      if (names.some(k=>typeof k !== 'string' || !/^[a-z_]{1,64}(\.[a-z_][a-z_0-9]{0,63})?$/.test(k)))
+      if (names.some(k=>typeof k !== 'string' || !/^[a-z_]{1,64}(\.[a-z_][a-z_0-9]{0,63}){0,6}$/.test(k)))
         throw Error('use method names or method.field selections from h.spec()');
+      names = names.map(name => name.replace(/^trading\./,''));
       const selected = [...new Set(names.map(n=>n.split('.')[0]))];
       if (selected.length > 6) throw Error('choose up to six methods from h.spec()');
       const missing = selected.filter(k=>!definitions.has(k));
@@ -560,11 +561,22 @@
           out[name] = copy(original);
           continue;
         }
-        const keys = names.filter(x=>x.startsWith(name+'.')).map(x=>x.split('.')[1]);
+        const paths = names.filter(x=>x.startsWith(name+'.')).map(x=>x.split('.').slice(1));
+        const keys = [...new Set(paths.map(path=>path[0]))];
         const available = Object.keys(original.fields);
         const unknown = keys.filter(k=>!Object.hasOwn(original.fields,k));
         if (unknown.length) throw Error(name+' has no '+unknown.join(', ')+'. Fields: '+available.join(', '));
-        out[name] = copy({required:original.required,available,fields:pick(original.fields,keys)});
+        // A business result can be defined in the description of its
+        // enclosing field. Don't claim an unchecked subfield is supported.
+        const enclosing = {};
+        for (const path of paths.filter(p=>p.length > 1)) {
+          let schema = original.fields[path[0]], depth = 1;
+          while (depth < path.length && Object.hasOwn(schema.properties || {},path[depth]))
+            schema = schema.properties[path[depth++]];
+          enclosing[path.join('.')] = path.slice(0,depth).join('.');
+        }
+        out[name] = copy({required:original.required,available,fields:pick(original.fields,keys),
+          ...(Object.keys(enclosing).length && {defined_at:enclosing})});
       }
       return out;
     }
@@ -596,6 +608,11 @@
       if (w.previous) {
         for (const name of ['live_books','regular_closes','source_index','run_originals','fund_flow_basis','fund_histories'])
           link(view,name,w,name);
+        for (const name of ['fund_flow','fund_flow_window','rate_expectation']) {
+          link(w,'prior_'+name,w.previous,name);
+          link(view,'prior_'+name,w.previous,name);
+        }
+        link(w,'driver_requests',view,'driver_requests');
       } else {
         for (const [subject,member] of Object.entries(w.members || {})) {
           link(member,'policy',w.policies,subject);
@@ -714,11 +731,27 @@
           ...(base && base.report_id !== view.last_delivered?.report_id ? {other_base:base.modules} : {})};
       }
       const allocation = w.allocation || {}, hedge = w.hedge_advice;
+      if (part === 'draft') {
+        const members = Object.fromEntries(Object.entries(allocation.members || {}).map(([key,m]) =>
+          [key,pick(m,['kind','source','decision','amount','currency','planned_date','valid_until',
+            'decision_paragraph','gap','material_risk','retention_reason','pending_groups'])]));
+        const spot = allocation.spot_discipline;
+        const impacts = Object.fromEntries(Object.entries(spot?.assessments || {})
+          .filter(([,item])=>item.report_impact).map(([k,item])=>[k,item.report_impact]));
+        return {...pick(view,['base_report_id','feedback_assessment','previous_display','dispatch_blocked',
+            'allocation_correction_due','monthly_comparison_due','first_report_due']),
+          market:w.public?.decision,
+          allocation:{...pick(allocation,['portfolio','choice','conclusion','status','unavailable_members']),
+            members,spot:spot && {...pick(spot,['decision','reason','reductions','unresolved_assets']),impacts}},
+          hedge:hedge && pick(hedge,['source','decision','direction','reason','display_reason','previous_display',
+            'position_status','position_confirmation','gap','valid_until','conditional_actions','cover_timing','value_zone']),
+          generated:allocation.generated,check:'verify wording and coverage in the preview before freezing'};
+      }
       if (part === 'base') return {...pick(view,['base_report_id','previous_display']),
         public:w.public,module_sources:w.module_sources};
       if (part === 'positions') return {spot:allocation.spot_discipline,
         hedge:hedge && omit(hedge,['account']),account_snapshot:hedge?.account?.snapshot};
-      if (part !== 'main') throw Error('report parts: main, base, positions');
+      if (part !== 'main') throw Error('report parts: main, draft, base, positions');
       const members = Object.fromEntries(Object.entries(allocation.members || {}).map(([k,o]) => {
         if (!o.groups) return [k,o];
         const groups = Object.fromEntries(Object.entries(o.groups).map(([name,g]) => [name,{
@@ -745,7 +778,8 @@
         throw Error('use the original successful market, review, portfolio or independent hedge receipt');
       const identity = pick(record,['kind','object_id','version','digest','business_version']);
       const common = {identity, ...pick(reply,['version_labels','notification_status'])};
-      if (record.kind === 'REVIEW' && payload.subject && payload.condition_id && payload.outcome && payload.impact) {
+      if (record.kind === 'REVIEW' && payload.subject && payload.condition_id && payload.outcome &&
+          (payload.outcome === 'MEASURED' ? payload.benchmark_comparison?.kind : payload.impact)) {
         return {...common,...pick(payload,['subject','condition_id','outcome','impact','revision_required',
           'next_review_at','judgement_change','benchmark_comparison']),...pick(record,['also_reviewed'])};
       }
@@ -775,7 +809,7 @@
       const w = view.work;
       if (!w) throw Error('read the current work view');
       const common = pick(view,['changes','as_of','market_cutoff','refreshed_from','gaps','limitations','market_evidence',
-        'review_targets','monthly_rechecks','protection_due','assistant_review_receipt']);
+        'review_targets','monthly_rechecks','protection_due','assistant_review_receipt','issuer_gaps']);
       const binding = pick(view.changes || {},['key','expires_ms']);
       if (w.previous) {
         const {previous, cycle} = w, review = w.review || {};
@@ -878,6 +912,38 @@
     // Combine the two public projections without repeating the same inputs.
     // Personal displays include the actual checks that constrain reuse. The
     // untouched work object remains the only source for a submission.
+    // Primary observations carry a single source. Comparisons such as
+    // relative_history carry several. Stay within the selected worksheet
+    // and keep the original order and identity of each checked reference.
+    function inputs(view, ...series) {
+      if (!view?.work?.previous || !view.changes?.key)
+        throw Error('use the public work view for this collection');
+      const dictionary = {};
+      for (const [asset, group] of Object.entries(view.work.holding_inputs || {}))
+        for (const [name, row] of Object.entries(group))
+          dictionary[asset+'.'+name] = row;
+      const selected = series.length ? [...new Set(series)] : Object.keys(dictionary);
+      const readings = {}, references = {}, evidence = [], seen = new Map();
+      for (const key of selected) {
+        if (typeof key !== 'string' || !Object.hasOwn(dictionary,key))
+          throw Error('no verified '+key+' in this public view. Available: '+Object.keys(dictionary).join(', '));
+        const row = dictionary[key];
+        const refs = [...(row.source ? [row.source] : []), ...(row.sources || [])];
+        readings[key] = row;
+        references[key] = [];
+        for (const ref of refs) {
+          if (ref?.type !== 'BLOB' || !ref.digest)
+            throw Error('verify the original reference for '+key);
+          if (!seen.has(ref.digest)) {
+            seen.set(ref.digest,evidence.length);
+            evidence.push(ref);
+          }
+          references[key].push(seen.get(ref.digest));
+        }
+        if (series.length && !refs.length) throw Error('no public source for '+key);
+      }
+      return {readings,references,evidence};
+    }
     function sheet(view) {
       if (!view?.work || !view.changes?.key) throw Error('use the original work view');
       const main = concise(view);
@@ -885,7 +951,15 @@
         const pricing = concise(view,'prices');
         const prices = Object.fromEntries(Object.entries(pricing).filter(([k,v]) =>
           !Object.hasOwn(main,k) || JSON.stringify(main[k]) !== JSON.stringify(v)));
-        return {...main,prices};
+        const {readings,references} = inputs(view);
+        const series = Object.fromEntries(Object.entries(readings).map(([key,row])=>[key,{
+          ...pick(row,['as_of','observed_at','retrieved_at','day','end_date','date','last_session',
+            'chain_as_of','after_market_cutoff','pair','step_seconds','complete','missing_times','rows',
+            'balance_bnb','balance_change_bnb','value_usd','total_7d_usd','total_90d_usd',
+            'price_usd','implied_realized_price_usd','mvrv','supply_btc','close_usd','close_hkd','currency']),
+          references:references[key].length
+        }]));
+        return {...main,prices,series,select_sources:"h.inputs(view, ...selectedSeries).evidence"};
       }
       const {members,policies,review,spot_comparisons,linked_conditions,...shared} = main;
       const subjects = new Set([members,policies,review,spot_comparisons].flatMap(rows=>Object.keys(rows || {})));
@@ -1203,6 +1277,10 @@
       }
       return put('assess_feedback',label,body);
     }
+    async function writing() {
+      const view = await get('feedback',{writing_inputs:true});
+      return {view,summary:feedbackView(view,'draft')};
+    }
     // The report author chooses purpose, recipients' outstanding items and
     // what has changed. Take the source identities from one writing view.
     // Preview has no write, freeze, send or acknowledgement side effects.
@@ -1373,6 +1451,12 @@
         if (confirmed.includes(entry?.subject)) issues.push(entry.subject+' 不能同时复用并重评');
         if (Object.hasOwn(body.member_reviews?.[entry?.subject] || {},'review_basis'))
           issues.push(entry.subject+' 重评使用本轮市场依据，去掉旧 review_basis');
+      }
+      for (const edge of Array.isArray(body.interactions) ? body.interactions : []) {
+        const prior = body.member_reviews?.[edge?.depends_on]?.relation;
+        if (confirmed.includes(edge?.subject) && ['NEW','REVISE','REPRICE','ADDITIONAL'].includes(prior) &&
+            !['CONTINUE','READY'].includes(body.member_reviews?.[edge.subject]?.relation))
+          issues.push(edge.subject+' 依赖的 '+edge.depends_on+' 已变化。评估传导影响，确实维持时说明原选择为何仍适用，否则提交新判断');
       }
       if (issues.length) throw error('NOT_SUBMITTED','portfolio_decision',issues.join('。'));
       const assessed = body.spot_discipline?.assessments;
@@ -1668,8 +1752,8 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
-      offers, sale, checks, receiver, attempt, readback, sample, measured, assess, preview,
+      open, get, put, fields, guide, spec, sheet, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, books, compare, monthly, pricing, copy,
+      offers, sale, checks, receiver, attempt, readback, sample, measured, assess, writing, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish

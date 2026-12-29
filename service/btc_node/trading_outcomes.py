@@ -400,6 +400,69 @@ def _paired_spot(db, run, samples, refs, start, entry_end, end):
     return spot
 
 
+def _hedge_path(db, run, samples, refs):
+    """Compare gross price drawdown only, using the same complete five-minute closes on both legs."""
+    from btc_windows import collect
+    from . import trading
+    from .codec import fingerprint
+    from .trading_comparison import drawdown
+
+    spot = samples['spot']
+    if spot.get('gap'):
+        return {'gap': spot['gap']}
+    start = max(millis(row['entry']['at']) for row in (samples, spot))
+    end = min(millis(row['exit']['at']) for row in (samples, spot))
+    step = 300_000
+    # Do not include a bar spanning either execution proxy. Both legs
+    # retain their actual edge times separately in the original sample.
+    first, stop = (start + step - 1) // step * step, (end - 1) // step * step
+    count = (stop - first) // step
+    if not 1 <= count <= 240:
+        return {'gap': 'NO_BOUNDED_COMMON_GRID'}
+    query = {'start': timestamp(first), 'end': timestamp(stop), 'step_seconds': 300, 'venues': ['USDT', 'PERP']}
+    context = trading._btc_window_inputs(db, run, query)
+
+    def read(ref):
+        doc = db.value(ref['digest'])
+        if (fingerprint(encode(doc)) != ref['digest']
+                or any(doc.get(k) != ref[k] for k in ('url', 'known_at', 'observed_at'))):
+            raise ValueError('the original BTC window receipt changed')
+        return {'ok': True, 'result': doc}
+
+    def save(source):
+        ref = trading.register_evidence(db, {**run, 'known_at': stamp()}, **source)
+        return {'ok': True, 'result': ref}
+
+    venues = collect(query, context, first // 1000, stop // 1000, read, save)['result']
+    if any(v['status'] != 'OBSERVED' or len(v['rows']) != count for v in venues.values()):
+        return {'gap': 'INCOMPLETE_PAIRED_CLOSES', 'expected_closes': count,
+                'missing': {k: v['missing_times'] for k, v in venues.items() if v['missing_times']}}
+    plain, protected = [], []
+    entry = Decimal(samples['entry']['price'])
+
+    def add(at, cash, contract):
+        if not (cash.is_finite() and cash > 0 and contract.is_finite() and contract > 0):
+            raise ValueError('invalid paired BTC price')
+        plain.append({'at': timestamp(at), 'index': dec._amount_text(cash)})
+        protected.append({'at': timestamp(at), 'index': dec._amount_text(cash + entry - contract)})
+
+    add(start, Decimal(spot['entry']['price']), entry)
+    pairs = {name: {millis(r['end']): Decimal(str(r['close'])) for r in v['rows'].values()}
+             for name, v in venues.items()}
+    for at in range(first + step, stop + 1, step):
+        add(at, pairs['USDT'][at], pairs['PERP'][at])
+    add(end, Decimal(spot['exit']['price']), Decimal(samples['exit']['price']))
+    values = {name: drawdown(path, start, end) for name, path in
+              (('spot', plain), ('spot_with_equal_short', protected))}
+    for venue in venues.values():
+        for item in venue['sources']:
+            if item['source'] not in refs:
+                refs.append(item['source'])
+    return {'basis': 'PRICE_PROXY_BEFORE_FEES_FUNDING_AND_SLIPPAGE', 'step_seconds': 300,
+            'first_close': timestamp(first + step), 'last_close': timestamp(stop),
+            'paired_closes': count, 'drawdown_pct': values}
+
+
 def hedge_history(db, run, request):
     """Read-only public market observations, anchored locally after the independent market freeze."""
     from .trading import register_evidence
@@ -442,6 +505,14 @@ def hedge_history(db, run, request):
         # Funding unavailable is distinct from an observed empty interval.
         pass
     samples['spot'] = _paired_spot(db, run, samples, refs, start, entry_end, end)
+    report = (objects.get('DELIVERY', anchor['report_id'])['payload'] if anchor.get('report_id') else None)
+    samples['depth'] = trading_hedge.comparison_books(record, report, start, entry_end)
+    try:
+        samples['path'] = _hedge_path(db, run, samples, refs)
+    except (ValueError, ArithmeticError, HTTPException):
+        # Preserve valid edge samples and funding even if the interior
+        # path is unverified. Never substitute an endpoint-only drawdown.
+        samples['path'] = {'gap': 'PAIRED_CLOSES_UNVERIFIED'}
     proof = {'target': dec.binding(record), 'condition_id': condition['id'], 'anchor': anchor, 'end_ms': end,
              'samples': samples, 'funding': funding, 'evidence': refs}
     digest = db.put_blob(encode(proof))
@@ -827,6 +898,10 @@ def _hedge_observations(item, view, report):
         observed['exit_sample_at'] = samples['exit']['at']
     if 'spot_comparison' in view:
         observed['spot_comparison'] = view['spot_comparison']
+    if samples.get('path'):
+        observed['price_path'] = samples['path']
+    if samples.get('depth'):
+        observed['comparison_books'] = samples['depth']
     if view.get('gross_per_btc') is None:
         return
     gross, exit_price = Decimal(view['gross_per_btc']), Decimal(view['exit_price'])
@@ -1007,12 +1082,16 @@ def _indicator_metrics(summary, item, view):
                       'spot_change': spot.get('spot_change'), 'net_per_btc': view.get('net_per_btc'),
                       'hold_minus_cover': view.get('hold_minus_cover'),
                       'before_slippage_per_btc': (view.get('taker_fee_sensitivity') or {}).get('before_slippage_per_btc')}
+        path = (view.get('samples') or {}).get('path') or {}
+        for leg, rate in path.get('drawdown_pct', {}).items():
+            candidates['gross_price_drawdown_pct/' + leg] = rate
         if spot.get('spot_with_hedge') is not None and spot.get('spot_change') is not None:
             plain, protected = Decimal(spot['spot_change']), Decimal(spot['spot_with_hedge'])
             basis = spot['hedge_basis']
             candidates[basis + '/combined'] = protected
             candidates[basis + '/loss_reduction'] = min(Decimal(0), protected) - min(Decimal(0), plain)
             candidates[basis + '/effect'] = protected - plain
+            candidates[basis + '/missed_upside'] = max(Decimal(0), plain - max(Decimal(0), protected))
     else:
         candidates = {k: view.get(k) for k in ('selected_minus_alternative', 'waiting_missed_gain',
                                               'waiting_avoided_loss')}

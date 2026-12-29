@@ -21,10 +21,19 @@ def _cash_components(terms):
             for name, member in terms.items() if member.get('kind') == 'MONTHLY'}
 
 
+def _generated(paragraphs, *, spot):
+    """These slots are composed directly from adopted terms, never free text."""
+    fields = {key: 'members.' + key + '.decision_paragraph' for key in paragraphs}
+    fields['cash'] = 'monthly budgets, adopted amounts and coverage'
+    if spot:
+        fields['spot'] = 'spot_discipline.reason and assessments[].report_impact'
+    return fields
+
+
 def allocation_changes(base, edits, terms, basis, records, portfolio, *, correction, assessed_at):
     """Apply edits to confirmed allocation text only where its own sources or scope warrant them."""
     from .trading_report import cash_summary, edit_item
-    edits = dict(edits)
+    prior_edits, edits = edits, dict(edits)
     output = {}
     prior_copy = (base or {}).get('modules', {}).get('allocation', {})
     for subject, record in records.items():
@@ -34,12 +43,18 @@ def allocation_changes(base, edits, terms, basis, records, portfolio, *, correct
                 output[subject] = paragraph
             edits.pop(subject, None)
     if portfolio is not None:
+        generated = _generated(output, spot=bool(portfolio['payload'].get('spot_discipline')))
         cash = cash_summary(terms['cash'])
         partial = any(v.get('unavailable') and v.get('kind') in (None, 'MONTHLY') for k, v in terms.items() if k != 'cash')
         if partial:
             cash = cash + ' 上述金额仅涵盖已核月度组，全部预算余量待核。' if cash else '本期月度预算余量待核。'
         output['cash'] = cash or '本期没有适用的月度预算。'
         edits.pop('cash', None)
+        overridden = [key + ' from ' + field for key, field in generated.items()
+                      if key in prior_edits and (key not in output or prior_edits[key] != output[key])]
+        if overridden:
+            raise Conflict('these allocation changes would be discarded. Use the adopted text and omit edits for '
+                           + ', '.join(overridden))
     if not base or not base['seeded']:
         return {**edits, **output}
     old_terms = base.get('allocation_terms', {})
@@ -680,4 +695,6 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             allocation['cash_sources'].append(subject)
     allocation['unavailable_members'] = sorted(unavailable)
     allocation['status'] = 'PARTIAL' if unavailable else 'ADOPTED'
+    allocation['generated'] = _generated((k for k, m in allocation['members'].items() if 'decision_paragraph' in m
+                                          and k != POSITION_SUBJECT), spot=bool(plan.get('spot_discipline')))
     return inputs

@@ -199,8 +199,7 @@ def _short_limit(api, quote, exposure, sell):
             'basis': 'INITIAL_MARGIN_AND_ENTRY_FEE_ONLY'}
 
 
-def _taker_reference(refresh, quote, scenarios):
-    """Per BTC, price only missing cost legs. Leave the forecast and sale parity untouched."""
+def _verified_fee(refresh, quote):
     api = refresh.get('readonly_api') or {}
     fee = api.get('commission_quote') or {}
     state = refresh.get('confirmed_status')
@@ -213,7 +212,16 @@ def _taker_reference(refresh, quote, scenarios):
             or fee.get('symbol') != 'BTCUSDT' or 'gap' in fee or fee.get('taker_bps') is None
             or not fee.get('as_of') or not api.get('completed_at') or not quote.get('received_at')
             or not millis(fee['as_of']) <= millis(api['completed_at']) <= millis(quote['received_at'])):
+        return None
+    return fee
+
+
+def _taker_reference(refresh, quote, scenarios):
+    """Per BTC, price only missing cost legs. Leave the forecast and sale parity untouched."""
+    fee = _verified_fee(refresh, quote)
+    if fee is None:
         return {}
+    exposure, state = refresh['btc_exposure'], refresh['confirmed_status']
     rate = Decimal(fee['taker_bps']) / 10000
     bid, ask = Decimal(quote['bidPrice']), Decimal(quote['askPrice'])
     opening = Decimal(exposure.get('additional_ceiling_btc', '0')) > 0
@@ -262,6 +270,75 @@ def _taker_crossings(unit, policy, *, successor=None, dispatch_quote=None):
         a, b = left[side], right[side]
         crossed.update(k for k in a.keys() & b.keys() & compared if _sign(a[k]) != _sign(b[k]))
     return crossed
+
+
+def _size_quote(quote, quantity, fee):
+    """Immediate reversal benchmark at this time, never a fill or a forecast of exit cost."""
+    bid, ask = (dec._decimal(quote[side + 'Price'], 'contract price') for side in ('bid', 'ask'))
+    if not 0 < bid <= ask or quantity <= 0:
+        raise ValueError('use a positive quantity and uncrossed contract book')
+    view = {'observed_at': quote['observed_at'], 'quantity_btc': dec._amount_text(quantity)}
+    for side in ('bid', 'ask'):
+        depth = dec._decimal(quote[side + 'Qty'], 'visible quantity')
+        view[side + '_covers_size'] = depth >= quantity
+    if not (view['bid_covers_size'] and view['ask_covers_size']):
+        return {**view, 'gap': 'INSUFFICIENT_TOP_OF_BOOK'}
+    spread = quantity * (ask - bid)
+    view['spread_usdt'] = dec._amount_text(spread)
+    if fee is None:
+        return {**view, 'gap': 'NO_VERIFIED_TAKER_RATE'}
+    cost = quantity * (bid + ask) * Decimal(fee['taker_bps']) / 10000
+    return {**view, 'fee_as_of': fee['as_of'], 'taker_bps': fee['taker_bps'],
+            'two_taker_fees_usdt': dec._amount_text(cost),
+            'immediate_reversal_usdt': dec._amount_text(spread + cost)}
+
+
+def comparison_books(record, report, start, end):
+    """Recheck the original conditional size. Never shrink the amount to fit a later book."""
+    payload = record['payload']
+    unit = payload['result']['unit_assessment']
+    current = (unit.get('protection') or {}).get('btc_sensitivity') or {}
+    policy = payload['policy']
+    opening = policy.get('position_status') == 'ABSENT'
+    field = 'bid_limited_btc' if opening else (
+        'partial_cover_btc' if current.get('partial_cover_btc') else 'ask_limited_btc')
+    if policy.get('position_status') not in ('ABSENT', 'PRESENT') or not current.get(field):
+        return {'gap': 'NO_CONFIRMED_COMPARISON_SIZE'}
+    quantity = Decimal(current[field])
+    if quantity <= 0:
+        return {'gap': 'NO_POSITIVE_COMPARISON_SIZE'}
+    original = unit.get('decision_quote')
+    if not original:
+        return {'gap': 'NO_DECISION_QUOTE'}
+    refresh = policy.get('futures_refresh') or {}
+    fee = _verified_fee(refresh, original)
+    books = {'decision': _size_quote(original, quantity, fee)}
+    result = {'basis': 'CONDITIONAL_IMMEDIATE_REVERSAL', 'quantity_field': field,
+              'quantity_btc': dec._amount_text(quantity), 'books': books,
+              'exit_gap': 'NO_BOOK_AT_HORIZON'}
+    if opening:
+        result['opening_limit'] = current.get('opening_limit') or {'gaps': ['NO_OPENING_LIMIT']}
+    if not report:
+        return result
+    target = dec.binding(record)
+    for name, stage in (('dispatch', (report.get('attempt') or {}).get('hedge_check')),
+                        ('readback', report.get('hedge_readback'))):
+        if not stage or stage.get('decision') != target:
+            continue
+        book = stage.get('quote') or {}
+        try:
+            at, seen = millis(book['observed_at']), millis(book['received_at'])
+            if (book['instrument'] != 'BTCUSDT-PERP' or not at <= seen <= millis(stage['checked_at'])
+                    or (name == 'dispatch' and not record['known_ms'] <= seen <= start)
+                    or (name == 'readback' and (stage.get('status') not in ('IN_RANGE', 'REASSESS')
+                                                 or not start <= at <= seen < end))):
+                books[name] = {'gap': 'NO_VALID_BOOK_AT_STAGE'}
+                continue
+            books[name] = _size_quote(book, quantity, fee)
+            books[name]['from_eligibility_ms'] = at - start
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            books[name] = {'gap': 'NO_VALID_BOOK_AT_STAGE'}
+    return result
 
 
 def btc_sensitivity(refresh, quote, scenarios, partial_cover=None):

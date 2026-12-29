@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from http.client import HTTPException
 import hashlib
 import json
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -102,7 +103,7 @@ def _fetch(group):
                       'observed_at': stamp(datetime.fromtimestamp(end, timezone.utc)),
                       'retrieved_at': stamp(seen), 'content': raw}
             replies.append((venue, rows, source, None))
-        except (OSError, ValueError, TypeError, KeyError, ArithmeticError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError, HTTPException) as exc:
             status = getattr(exc, 'code', None)
             error = 'HTTP_' + str(status) if status else type(exc).__name__
             if status in (401, 403, 429):
@@ -121,11 +122,32 @@ def request(query, call, run_key):
         return {'ok': False, 'error': 'INVALID_BTC_WINDOW', 'effect': 'NOT_SUBMITTED',
                 'message': '本段取证尚未提交。核对时区、互异场所和已闭合的整点或五分钟边界，限 1 至 240 根。'
                            '普通对照使用 h.closed，指定观察期保留原起止。'}
-    step = query['step_seconds']
     ready = call('trading.public', {'btc_window': query})
     if not ready['ok']:
         return ready
     context = ready['result']
+
+    def save(source):
+        token = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+        return call('trading.evidence', source, 'btc-window:' + run_key + ':' + token)
+
+    batch = collect(query, context, first, stop, lambda ref: _original(ref, call), save)
+    if not batch['ok']:
+        return batch
+    data = batch['result']
+    if 'BITSTAMP' in query['venues']:
+        bitstamp = bitstamp_request({k: v for k, v in query.items() if k != 'venues'}, context, call, run_key)
+        if not bitstamp['ok']:
+            return bitstamp
+        data['BITSTAMP'] = bitstamp['result']
+    refs = {row['source']['digest']: row['source'] for view in data.values() for row in view['sources']}
+    return {'ok': True, 'result': {'requested': query, 'market_cutoff': context['market_cutoff'],
+                                   'venues': data, 'evidence': list(refs.values())}}
+
+
+def collect(query, context, first, stop, read, save):
+    """Use one bounded observation and gap-fill path for public analysis and later comparisons."""
+    step = query['step_seconds']
     cutoff = market.timestamp(context['market_cutoff'])
     by_host, data = {}, {}
     for venue in query['venues']:
@@ -140,7 +162,7 @@ def request(query, call, run_key):
         for ref in context['run_originals']['sources']:
             if not _same_product(ref, venue, step, endpoint, first, stop):
                 continue
-            original = _original(ref, call)
+            original = read(ref)
             if not original['ok']:
                 return original
             doc = original['result']
@@ -159,8 +181,7 @@ def request(query, call, run_key):
                 if error or not result['rows']:
                     view['failures'].append(error or 'NO_VALID_OBSERVATIONS')
                     continue
-                token = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
-                saved = call('trading.evidence', source, 'btc-window:' + run_key + ':' + token)
+                saved = save(source)
                 if not saved['ok']:
                     return saved
                 _merge(view, result['rows'], saved['result'], source['retrieved_at'], until=stop)
@@ -171,11 +192,4 @@ def request(query, call, run_key):
         view['after_market_cutoff'] = [row['time'] for _, row in sorted(view['rows'].items())
                                        if market.timestamp(row.get('end', row['time'])) > cutoff]
         view['rows'] = {row['time']: row for _, row in sorted(view['rows'].items())}
-    if 'BITSTAMP' in query['venues']:
-        bitstamp = bitstamp_request({k: v for k, v in query.items() if k != 'venues'}, context, call, run_key)
-        if not bitstamp['ok']:
-            return bitstamp
-        data['BITSTAMP'] = bitstamp['result']
-    refs = {row['source']['digest']: row['source'] for view in data.values() for row in view['sources']}
-    return {'ok': True, 'result': {'requested': query, 'market_cutoff': context['market_cutoff'],
-                                   'venues': data, 'evidence': list(refs.values())}}
+    return {'ok': True, 'result': data}
