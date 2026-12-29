@@ -333,6 +333,8 @@ LAST_VERIFIED 和 UNKNOWN 均在 result.conditional_actions.ABSENT 和 PRESENT �
 
 `spot_discipline.assessments` 按实际正持仓逐项或共同敞口登记，每项含 `assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations`。`HOLD` 与 `REDUCE` 均解释原投资理由、最强反证、可行减持及适用保护的比较，说明减少的风险、放弃的上涨、费用与资金用途。有估值依据的裁决以 `source,quote` 绑定冻结估值。缺公开参考价或已核闭市时，逐项核对 `by_account_mark[source][asset]` 的实际持仓、市值、风险情景及假设。仅对已标注 `index_proxy` 的同指数基金使用对应变动率，须明确给出该字段，单列实际持仓并解释跟踪差异。只有明确比较后缺价仍不改持有，才以 `basis=ACCOUNT_MARK` 绑定原资产及估值，限 HOLD。该金额不具备成交含义。无法解决且会改变选择的项给 `UNRESOLVED` 和 `report_impact`，其他项继续判断。重要核算或持仓限制也用 `report_impact` 写在对应动作旁。只提交逐项动作、总体理由和必要的减持明细。程序核完全部范围后汇总，有减持按实际数量列出，否则仅对已决定持有的部分给出持有。两种情形都列出仍待核资产。全部待核或没有可评估项时不推断持有。减持另以 `cases` 绑定实际数量和取舍。不以浮亏触发减持或补仓，也不要求先发生基本面恶化才能比较减持。
 
+待复核项目的 previous_reason 是前次未决原因。按本轮 assessment_scope 和 sale_capacity 分开复核持有依据及可卖净价。若 mark_limits 指出 BEFORE_ACCOUNT_WINDOW，查该产品在本轮账户采集窗口内的标价，接收时间不替代标价时点。若为 INDEX_MARK_TIMES_DIFFER，只在两只基金各自可核的盘中同刻标价、同日收盘，或该基金取得独立估值依据后重比。估值与下行情景仍可单列，不据此认定能按该价格同量退出，也不把报价时间差解释为投资逻辑变化。
+
 复用存量比较时，逐项核对 `reason,countercase,alternative,tradeoff,report_impact` 中的数量、风险金额和减持效果，均以本轮绑定账户及 `holding_scenarios` 的同一估值为依据。只更新 tradeoff 不足以完成复评。提交后回读正式 `spot_discipline.forward_scenarios`，再核这些文字及待发正文；写为“本轮”“当前”的金额必须属于该版计算。引用原实收数值作历史比较时明确原报告和时点。行情小变动未改变选择或重要限制时，可正常静默，保留原报告的原判断时间，不将旧金额重新声明为本轮结果。
 
 存量、政策定投、额外追加分别决定，再汇总共同下行、现金预留和保护效果。数量、资金、成本覆盖或持仓论据实质改变即复评受影响项，即使最后仍为 HOLD 或 WAIT。动作未变但风险或限制变更时，反馈引用本轮已采用且此前未实收的理由或 `report_impact`，不能把相同动作句当作新内容；解除限制也需说明实际变化。沿原报告更正入口撤回错误资金下限、遗漏持仓或重要核算结论；更正须进入实际正文，不能被盘中摘要裁去。历史复核固定原市场、原报告事件截止，以后来补获的当时账户事实单列取得时间，不能引用后来行情证明当时应当买卖。已确认定投用途、组内比例和两稳定币 1:1 口径保持。

@@ -1293,11 +1293,14 @@
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         hedge_options:hedgeOptions(view.work),
         open_questions:Object.fromEntries(Object.entries(view.work.spot?.open_questions || {}).map(([key,row])=>
-          [key,omit(row,['evidence','limitations'])])),
+          [key,{previous_reason:row.gap,...omit(row,['gap','evidence','limitations','mark_limits'])}])),
         holding_review:'每项含 assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations。' +
           'countercase 写最强反证，tradeoff 比较净退出、改用资金与放弃的收益，分别区别于改判条件和持有理由。' +
           '未决也要比较，另写 report_impact。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
-          'review_due 或原件变化时复核，来源见 work.spot.open_questions。',
+          'review_due 或原件变化时复核，来源见 work.spot.open_questions。' +
+          (view.work.spot?.assessment_scope?.mark_limits ?
+            'spot.assessment_scope.mark_limits 是本轮标价时点限制。复核相应资产窗口内标价或同指数同刻独立标价。' +
+            '区分持有依据、情景测算和可卖净价。' : ''),
         price_sources:'h.pricing 可按 selection 选 baskets、funds、amounts。美元基金只放 funds。用返回的 monthly[组].evidence 或 q.funds[组].evidence 原引用，勿抄摘要。每个 UNRESOLVED 均要本项 result.gap，含补仓总项。',
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),

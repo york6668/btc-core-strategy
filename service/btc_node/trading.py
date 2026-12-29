@@ -1238,7 +1238,8 @@ def personal_context(db, run, release):
             visible[subject] = decisions.analysis_view(record, run['known_at'])
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
-    holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'])
+    holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'],
+                                                                      explain=True)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
     if portfolio:

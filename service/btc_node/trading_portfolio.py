@@ -213,7 +213,7 @@ def _size_conversion(view, asset, position, source, at):
     return {'book_at': book['received_at'], 'fx_trade_at': fx['as_of'], 'fx_received_at': fx['received_at']}
 
 
-def _observed_position(view, asset, *, session=None, at=None, size_only=False):
+def _observed_position(view, asset, *, session=None, at=None, size_only=False, clock_gaps=None):
     row = view['holdings'][asset]
     pos = view.get('risk_account', {}).get('cost_account', {}).get('positions', {}).get(asset, {})
     start = view.get('account_window_start')
@@ -255,6 +255,9 @@ def _observed_position(view, asset, *, session=None, at=None, size_only=False):
                 return None
             result['conversion'] = conversion
     elif millis(pos['mark_as_of']) < millis(start):
+        if clock_gaps is not None:
+            clock_gaps[asset] = {'reason': 'BEFORE_ACCOUNT_WINDOW', 'asset': asset,
+                                 'as_of': pos['mark_as_of'], 'window_start': start}
         return None
     return result
 
@@ -281,7 +284,7 @@ def _intraday_equity_mark(view, asset, position, at):
         return None
 
 
-def _holding_mark(view, value, required, at):
+def _holding_mark(view, value, required, at, *, clock_gaps=None):
     """A private mark supports a holding comparison, never an executable price."""
     from .trading_entry import expired_value
     from .trading_topup import held_group_change
@@ -295,7 +298,7 @@ def _holding_mark(view, value, required, at):
             or observed['source'] not in value.get('evidence', ())):
         return None
     sessions = view.get('regular_closes', {})
-    pos = _observed_position(view, asset, session=sessions.get(asset), at=at)
+    pos = _observed_position(view, asset, session=sessions.get(asset), at=at, clock_gaps=clock_gaps)
     if not pos or any(expired_value(estimate, point) for point in (at, pos['mark_as_of'], pos['quantity_as_of'])):
         return None
     fx = view['risk_account'].get('valuation_fx', {})
@@ -320,7 +323,7 @@ def _holding_mark(view, value, required, at):
     for peer in peers:
         if peer == asset or peer not in required or (asset in sessions) != (peer in sessions):
             continue
-        other = _observed_position(view, peer, session=sessions.get(peer), at=at)
+        other = _observed_position(view, peer, session=sessions.get(peer), at=at, clock_gaps=clock_gaps)
         if not other:
             continue
         if asset in sessions:
@@ -330,7 +333,12 @@ def _holding_mark(view, value, required, at):
         else:
             anchor = _intraday_equity_mark(view, asset, pos, at)
             own = _intraday_equity_mark(view, peer, other, at)
-            if not anchor or not own or utc(own['as_of']) != utc(anchor['as_of']):
+            if not anchor or not own:
+                continue
+            if utc(own['as_of']) != utc(anchor['as_of']):
+                if clock_gaps is not None:
+                    clock_gaps[peer] = {'reason': 'INDEX_MARK_TIMES_DIFFER', 'asset': peer,
+                                        'as_of': own['as_of'], 'peer': asset, 'peer_as_of': anchor['as_of']}
                 continue
             clocks = {'intraday_marks': {asset: anchor, peer: own}}
         group = {asset: {**pos, 'quantity': '0'}, peer: other}
@@ -417,11 +425,11 @@ def sale_capacity(view, account, funds, at):
     return result
 
 
-def holding_scope(view, selected, *, at):
+def holding_scope(view, selected, *, at, explain=False):
     """The account determines coverage. A rounded web mark never removes an instrument."""
     holdings = view.get('holdings', {})
     required = {a for a, row in holdings.items() if a not in trading_accounts.STABLECOINS and held_exposure(row)}
-    by_valuation, by_account_mark = {}, {}
+    by_valuation, by_account_mark, limits = {}, {}, {}
     unmatched = set(required)
     for source_key, value in selected.items():
         if not source_key.startswith('valuation/'):
@@ -438,7 +446,17 @@ def holding_scope(view, selected, *, at):
         if quoted:
             by_valuation[source_key] = sorted(quoted)
         if covered - quoted:
-            marks = _holding_mark(view, value, required, at)
+            gaps = {} if explain else None
+            marks = _holding_mark(view, value, required, at, clock_gaps=gaps)
+            if gaps:
+                # A missing anchor can also prevent an otherwise unpriced peer
+                # from using the same-index return. Do not mix their prices.
+                anchor = (value.get('holding_estimate') or {}).get('asset')
+                peers = next((g for g in trading_accounts.COMMON_EXPOSURES.values() if anchor in g), ())
+                for asset in covered - quoted:
+                    gap = gaps.get(asset) or (gaps.get(anchor) if asset in peers else None)
+                    if gap:
+                        limits.setdefault(asset, []).append({'source': source_key, **gap})
             if marks:
                 marks = {k: v for k, v in marks.items() if k not in quoted}
                 if marks:
@@ -457,6 +475,11 @@ def holding_scope(view, selected, *, at):
     result = {'required': sorted(required), 'by_valuation': by_valuation}
     if by_account_mark:
         result['by_account_mark'] = by_account_mark
+    if limits:
+        supported = {a for group in (*by_valuation.values(), *by_account_mark.values()) for a in group}
+        unavailable = {asset: limits[asset] for asset in sorted(limits.keys() - supported)}
+        if unavailable:
+            result['mark_limits'] = unavailable
     if observations and total < Decimal('0.005'):
         result.update(observed_size=observations, combined_usd=trading_accounts.number(total))
     return result
@@ -490,6 +513,9 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
     from .trading_delivery import DAY
     tomorrow = utc(at).astimezone(DAY).date() + timedelta(days=1)
     daily = stamp(datetime.combine(tomorrow, datetime.min.time(), DAY))
+    # A review may refer to yesterday's decision. Use the current worksheet's
+    # clocks for availability, and retain the original date for its review.
+    coverage = view.get('assessment_scope')
     result = {}
     for review in discipline.get('assessments', {}).values():
         if review.get('decision') != 'UNRESOLVED':
@@ -498,6 +524,8 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
             holding = view.get('holdings', {}).get(asset)
             if not holding or not held_exposure(holding):
                 continue
+            if coverage is None:
+                coverage = holding_scope(view, inputs, at=at, explain=True)
             sources = sorted(k for k, v in inputs.items() if k.startswith('valuation/')
                              and asset in v.get('assets', ()))
             ends = [market_end]
@@ -540,6 +568,7 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
                 **({'current_tests': challenges} if challenges else {}),
                 'by': min(deadlines, key=millis), 'evidence_until': evidence_until,
                 'valuation': sources, 'value_gaps': sorted(missing),
+                **({'mark_limits': coverage['mark_limits'][asset]} if asset in coverage.get('mark_limits', {}) else {}),
                 'exit_gaps': view.get('sale_capacity', {}).get(asset, {}).get('gaps', []),
                 'evidence': ['spot.holdings.' + asset, 'spot.sale_capacity.' + asset,
                              *('market_inputs.' + source for source in sources)],
