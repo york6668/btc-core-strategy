@@ -43,18 +43,19 @@ def store(db, state, prior):
     return digest
 
 
-def read(db, state):
-    def decode(entry):
-        if 'part' in entry:
-            return db.value(entry['part'])
-        if 'fields' in entry:
-            return {k: decode(v) for k, v in entry['fields'].items()}
-        result = {}
-        for part in entry['buckets'].values():
-            result.update(db.value(part))
-        return result
+def component(db, entry):
+    if 'part' in entry:
+        return db.value(entry['part'])
+    if 'fields' in entry:
+        return {k: component(db, v) for k, v in entry['fields'].items()}
+    result = {}
+    for part in entry['buckets'].values():
+        result.update(db.value(part))
+    return result
 
-    payload = {k: decode(v) for k, v in state.pop('account_parts').items()}
+
+def read(db, state):
+    payload = {k: component(db, v) for k, v in state.pop('account_parts').items()}
     if fingerprint(encode(payload)) != state.pop('payload_digest'):
         raise Conflict('main-account components do not reconstruct the signed projection')
     return {**state, 'payload': payload}

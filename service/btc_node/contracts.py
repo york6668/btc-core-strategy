@@ -554,6 +554,9 @@ TRADING_FIELDS = {
                     'hedge use {excerpt: position_line} from this exact trading.preview_report response, '
                     'including the explanation even when the lead and allocation split the text.'}},
                ['purpose', 'base_report_id', 'assessed_at', 'changes', 'decisions', 'reason']),
+    'receiver': ({'report_id': TEXT, 'attempt_id': TEXT, 'expected_destination': OBJECT,
+                  'proof': OBJECT, 'creation_marker': TEXT},
+                 ['report_id', 'attempt_id', 'expected_destination']),
     'begin_delivery': ({'report_id': TEXT, 'anchor_ref': TEXT, 'expected_destination': OBJECT},
                        ['report_id', 'anchor_ref', 'expected_destination']),
     'record_delivery': ({'report_id': TEXT, 'action': TEXT, 'receipt': {**OBJECT, 'description':
@@ -564,6 +567,11 @@ TRADING_FIELDS = {
                         ['report_id', 'action', 'receipt']),
 }
 TRADING_FIELDS['preview_report'] = TRADING_FIELDS['report']
+TRADING_FIELDS['personal'][0]['comparisons'] = {
+    'type': 'array', 'minItems': 1, 'maxItems': 16,
+    'description': 'Read independent alternatives in order against one frozen market and account. '
+                   'One monthly_comparison or topup_comparison per item. Returns result or gap per item.',
+    'items': obj({k: TRADING_FIELDS['personal'][0][k] for k in ('monthly_comparison', 'topup_comparison')})}
 PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_ref', *required])
                    for action, (fields, required) in TRADING_FIELDS.items()})
 PARAMETERS['trading.web_sync_status'] = obj({'match_main': TEXT, 'portfolio_reads': {'type': 'boolean'}}, [])

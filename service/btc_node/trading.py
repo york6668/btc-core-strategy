@@ -30,7 +30,7 @@ READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'tradi
 WRITES = {'trading.open', 'trading.evidence', 'trading.book_quote', 'trading.market', 'trading.portfolio_decision',
           'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle',
           'trading.review', 'trading.thesis_recap', 'trading.review_public_baseline', 'trading.research', 'trading.report', 'trading.begin_delivery',
-          'trading.record_delivery', 'trading.assess_feedback',
+          'trading.record_delivery', 'trading.receiver', 'trading.assess_feedback',
           'trading.policy', 'trading.bind_policy', 'trading.import_accounts', 'trading.hedge_advice',
           'trading.import_web_accounts', 'trading.import_portfolio_accounts', 'trading.import_local_futures'}
 
@@ -758,7 +758,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
             **({'condition_reviews': reviewed} if reviewed else {})}
 
 
-def frozen_market(db, run):
+def frozen_market(db, run, *, with_inputs=False):
     from . import trading_decisions as decisions
     bound = _assessment_binding(material(db, run))
     current = decisions.current_market(db, MARKET)
@@ -767,12 +767,14 @@ def frozen_market(db, run):
                        'receipts and due historical reviews only. Use EVIDENCE_LIMITED for outstanding work')
     if not current or reference(current) != bound:
         raise Conflict('establish the independent current market result before personal work')
-    status = decisions.decision_state(db, current, at=run['known_at'])['status']
-    if status != 'CURRENT':
+    state = decisions.decision_state(db, current, at=run['known_at'])
+    if state['status'] != 'CURRENT':
         from .business_versions import display
         edition = display(db, current['kind'], current['object_id'], current['version'])
-        raise Conflict(f'frozen market {edition} is {status}. Preserve the public risk and reassess '
+        raise Conflict(f"frozen market {edition} is {state['status']}. Preserve the public risk and reassess "
                        'it in the next independent market phase before personal work')
+    if with_inputs:
+        return current, decisions.market_inputs(db, current, at=run['known_at'], state=state)
     return current
 
 
@@ -956,16 +958,17 @@ def reserved_funds(db, scope, baskets, payload, at):
     return funds, plans, remaining
 
 
-def run_policies(db, run, release, *, account_ref=None):
+def run_policies(db, run, release, *, account_ref=None, snapshots=None):
     research_cutoff = material(db, run)['public_known_at']
-    scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref, opened_at=research_cutoff)
+    scope, status = policies(db, release, at=run['known_at'], account_ref=account_ref,
+                             opened_at=research_cutoff, snapshots=snapshots)
     # The mandate is applied after independent research; capture can occur in that personal phase.
     status['policy_version'].update(research_cutoff=research_cutoff, policy_cutoff=run['known_at'])
     return scope, status
 
 
 def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_cutoff=None, effective_date=None,
-             opened_at=None):
+             opened_at=None, snapshots=None):
     cutoff = policy_cutoff or at
     scope, status = trading_policy.inputs(db, release, at=cutoff, plan_date=plan_date, effective_date=effective_date)
     status['policy_version'] = trading_policy.version(scope, status)
@@ -999,7 +1002,7 @@ def policies(db, release, *, account_ref=None, at=None, plan_date=None, policy_c
         if p['kind'] == 'TOPUP':
             p['baskets'] = baskets
     if account_ref:
-        payload = trading_accounts.snapshot(db, account_ref)
+        payload = trading_accounts.snapshot(db, account_ref, snapshots=snapshots)
         funds, _, _ = reserved_funds(db, scope, baskets, payload, at)
         for subject, policy in scope.items():
             if policy['kind'] in ('TOPUP', 'MONTHLY'):
@@ -1078,11 +1081,11 @@ def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal)
     return advice
 
 
-def portfolio_holdings(db, account_ref, *, run):
+def portfolio_holdings(db, account_ref, *, run, snapshots=None):
     from . import binance_prices
     if not account_ref:
         return {}
-    account = trading_accounts.snapshot(db, account_ref)
+    account = trading_accounts.snapshot(db, account_ref, snapshots=snapshots)
     view = trading_accounts.member_view(account, account_ref, 'portfolio', {'kind': 'PORTFOLIO', 'inputs': {}})
     risk = trading_accounts.planning_funds(account, {})
     view['account_window_start'] = account.get('account_window_start')
@@ -1252,10 +1255,10 @@ def account_readiness(db, run, release):
 
 def personal_context(db, run, release):
     from . import trading_decisions as decisions, trading_outcomes, trading_proportional
-    market = frozen_market(db, run)
+    market, inputs = frozen_market(db, run, with_inputs=True)
     account_ref = trading_accounts.run_reference(db, run)
-    scope, status = run_policies(db, run, release, account_ref=account_ref)
-    inputs = decisions.market_inputs(db, market, at=run['known_at'])
+    snapshots = {}
+    scope, status = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots)
     hedge = hedge_context(db, run, scope, status, market, inputs)
     scope, status = allocation_scope(scope, status)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
@@ -1315,7 +1318,7 @@ def personal_context(db, run, release):
         else:
             visible[subject] = decisions.analysis_view(record, run['known_at'])
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
-    holding_view = portfolio_holdings(db, account_ref, run=run)
+    holding_view = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'])
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
@@ -1370,7 +1373,7 @@ def personal_context(db, run, release):
                 db, scope.get('basket-topup'), inputs, run['known_at'], run['ref']),
             'cycle_evidence': decisions.cycle_evidence(db, inputs, run['known_at']),
             'policy_status': status, 'policies': scope, 'current': visible, 'hedge_advice': hedge, 'spot_holdings': holding_view,
-            'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref))
+            'account_snapshot': (dict(reference=account_ref, **trading_accounts.snapshot(db, account_ref, snapshots=snapshots))
                                  if account_ref else None),
             'portfolio': (decisions.analysis_view(usable_plan, run['known_at']) if usable_plan else
                           reference(portfolio) if portfolio else None),
@@ -1686,7 +1689,7 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
     return state
 
 
-def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_basis,
+def adopt_personal(db, run, market, scope, inputs=None, /, *, subject, expected_version, policy_basis,
                    market_refs, result, evidence, notification=None, entry_reference=None):
     from . import trading_decisions as decisions
     policy = scope.get(subject)
@@ -1700,8 +1703,8 @@ def adopt_personal(db, run, market, scope, *, subject, expected_version, policy_
         raise Conflict('Recheck the BTC USD spot low in the monthly risk. Date the older support separately '
                        'from the latest complete UTC day: ' + str(stale['latest']))
     refs = public_evidence(db, evidence, run=run, required=policy['kind'] == 'MONTHLY' or result.get('decision') != 'UNRESOLVED')
-    record = decisions.adopt_personal(db, subject=subject, expected_version=expected_version,
-                                      market=reference(market), policy=policy, result=result,
+    record = decisions.adopt_personal(db, market, inputs, subject=subject, expected_version=expected_version,
+                                      policy=policy, result=result,
                                       evidence=refs, run=run, market_refs=market_refs)
     if notification is not None:
         record = {**record, 'notification_status': register_notification(db, record, notification)}
@@ -1713,12 +1716,13 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     from . import trading_decisions
     from .trading_delivery import DEFAULT_TOPUP_REASON, reconcile_reverted_updates
 
-    frozen = frozen_market(db, run)
+    frozen, market_inputs = frozen_market(db, run, with_inputs=True)
     if reference(frozen) != market:
         raise Conflict('the portfolio must use the exact frozen market that was assessed')
     trading_policy.persist_monthly_terms(db, run)
     account_ref = trading_accounts.run_reference(db, run)
-    scope, policy_status = run_policies(db, run, release, account_ref=account_ref)
+    snapshots = {}
+    scope, policy_status = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots)
     scope, policy_status = allocation_scope(scope, policy_status)
     previous = trading_portfolio.current(db)
     if isinstance(expected_version, str):
@@ -1727,6 +1731,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
     assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
+    trading_portfolio.check_proposal(assessed, choice, scope)
     differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run, db=db)
     if differences:
         assessed['cloud_reviews'] = differences
@@ -1752,8 +1757,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     trading_decisions.require_economic_reason([conclusion, choice, primary, alternatives, interactions, compensation, reviews],
                                               measured=any(p.get('account_view') for p in scope.values()))
     input_reviews = {}
-    market_inputs = trading_decisions.market_inputs(db, frozen, at=run['known_at'])
-    holdings = portfolio_holdings(db, account_ref, run=run)
+    holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
     if holdings.get('risk_account'):
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope,
@@ -1782,7 +1786,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
             proposal = {'notification': {'reason': DEFAULT_TOPUP_REASON}, **proposal}
         if previous and subject not in prior_refs and scope[subject]['kind'] == 'MONTHLY':
             proposal = {'notification': {'reason': '本期新增一组已确认的月度配置。'}, **proposal}
-        records[subject] = adopt_personal(db, run, frozen, scope, **proposal)
+        records[subject] = adopt_personal(db, run, frozen, scope, market_inputs, **proposal)
     for subject, record in records.items():
         if record['payload']['policy']['kind'] == 'TOPUP':
             plan = record['payload']['result']['topup']
@@ -1830,17 +1834,15 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         carried = {k: v for k, v in carried.items() if k in live}
     assessed['monthly_commitments'] = monthly_commitments(carried, records, scope=scope)
     timeline = {}
-    if account_ref and any(scope[s]['kind'] == 'TOPUP' for s in submitted):
-        # On a concurrent update re-assess under a new snapshot, never silently mix two cuts.
-        account = trading_accounts.snapshot(db, account_ref)
+    if account_ref and any(scope[s]['kind'] == 'TOPUP' and records[s]['payload']['result']['decision'] == 'BUY'
+                           for s in submitted):
+        # Only a new purchase needs the latest ledger in addition to this run's bound account.
+        account = trading_accounts.snapshot(db, account_ref, snapshots=snapshots)
         pinned = account.get('web_snapshot')
         if pinned:
             current_web = Entities(db).get('FACT_PROJECTION', binance_ledger.OWNER)
             if not current_web or reference(current_web) != pinned:
-                new_buy = any(records[s]['payload']['result'].get('decision') == 'BUY'
-                              for s in submitted if scope[s]['kind'] == 'TOPUP')
-                if new_buy:
-                    raise Conflict('a new funding observation requires a fresh review before reserving cash')
+                raise Conflict('a new funding observation requires a fresh review before reserving cash')
     if stable_funds:
         from .trading_topup import cash_forecast
         outstanding += Decimal(stable_funds['pool'].get('monthly_pending','0'))
@@ -1918,8 +1920,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     baseline = {s: {**policy, **trading_decisions.contribution_schedule(
                     policy, run['known_at'], records[s], run_ref=run['ref'])}
                 if policy['kind'] == 'MONTHLY' else policy for s, policy in scope.items()}
-    trading_brief.save(db, material(db, run), personal=True, policies=baseline,
-                       market=trading_decisions.market_inputs(db, frozen, at=run['known_at']))
+    account = trading_accounts.snapshot(db, account_ref, snapshots=snapshots)
+    trading_brief.save(db, material(db, run), personal=True, policies=baseline, market=market_inputs,
+                       account={**account, 'reference': account_ref} if account_ref else None)
     notices = {s: r['notification_status'] for s, r in records.items() if 'notification_status' in r}
     return {**portfolio, 'notification_status': notices} if notices else portfolio
 
@@ -2459,6 +2462,49 @@ def _btc_window_inputs(db, run, query):
             'run_originals': {'sources': originals, 'unreadable_source_digests': sorted(missing)}}
 
 
+def _compare_personal(db, run, release, params):
+    """Price independent alternatives against one frozen market and policy view."""
+    from . import trading_decisions, trading_proportional
+    from .trading_comparison import monthly_preview
+
+    if len(params) != 1:
+        raise ValueError('request comparisons separately from other personal reads')
+    batch = 'comparisons' in params
+    requests = params['comparisons'] if batch else [params]
+    if not isinstance(requests, list) or not 1 <= len(requests) <= 16 or any(
+            not isinstance(r, dict) or len(r) != 1 or not r.keys() <= {'monthly_comparison', 'topup_comparison'}
+            for r in requests):
+        raise ValueError('select one to sixteen individual monthly or topup comparisons')
+    market, inputs = frozen_market(db, run, with_inputs=True)
+    scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
+    prior = (trading_decisions.current_decision(db, 'basket-topup')
+             if 'basket-topup' in scope and any('topup_comparison' in r for r in requests) else None)
+
+    def compare(item):
+        if 'monthly_comparison' in item:
+            request = item['monthly_comparison']
+            policy = scope.get(request['subject'])
+            if not policy or policy['kind'] != 'MONTHLY':
+                raise Conflict('use an active monthly contribution policy')
+            return monthly_preview(db, run, reference(market), policy, inputs, request)
+        if 'basket-topup' not in scope:
+            raise Conflict('the whole-basket policy must be active for a size comparison')
+        return trading_proportional.preview(db, scope['basket-topup'], inputs, reference(market),
+                                            prior, run['known_at'], item['topup_comparison'], run_ref=run['ref'])
+
+    if not batch:
+        return compare(requests[0])
+    results = []
+    for item in requests:
+        try:
+            results.append({'result': compare(item)})
+        except ValueError as exc:
+            # Domain rejections are local. Transport, account and snapshot
+            # failures must not turn into successful comparisons.
+            results.append({'gap': str(exc)})
+    return {'comparisons': results}
+
+
 def invoke(db, method, params):
     params = dict(params)
     if method == 'trading.web_sync_status':
@@ -2716,31 +2762,8 @@ def invoke(db, method, params):
             frozen_market(db, run)
             view = portfolio_holdings(db, trading_accounts.run_reference(db, run), run=run)
             return spot_sale(db, run, view, **params['spot_sale'])
-        if 'monthly_comparison' in params:
-            if len(params) != 1:
-                raise ValueError('request the monthly comparison on its own')
-            from .trading_comparison import monthly_preview
-            market = frozen_market(db, run)
-            scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
-            request = params['monthly_comparison']
-            policy = scope.get(request['subject'])
-            if not policy or policy['kind'] != 'MONTHLY':
-                raise Conflict('use an active monthly contribution policy')
-            return monthly_preview(db, run, reference(market), policy,
-                                   trading_decisions.market_inputs(db, market, at=run['known_at']), request)
-        if 'topup_comparison' in params:
-            if len(params) != 1:
-                raise ValueError('request the basket comparison on its own')
-            from . import trading_proportional
-            market = frozen_market(db, run)
-            scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
-            subject = 'basket-topup'
-            if subject not in scope:
-                raise Conflict('the whole-basket policy must be active for a size comparison')
-            return trading_proportional.preview(
-                db, scope[subject], trading_decisions.market_inputs(db, market, at=run['known_at']),
-                reference(market), trading_decisions.current_decision(db, subject), run['known_at'],
-                params['topup_comparison'], run_ref=run['ref'])
+        if params.keys() & {'monthly_comparison', 'topup_comparison', 'comparisons'}:
+            return _compare_personal(db, run, release, params)
         if params.get('operation_records'):
             if 'followup' in params:
                 raise ValueError('read the operation records or one specific arrangement')
@@ -2876,7 +2899,7 @@ def checked_change(db, target, base, record, change, condition_review=None):
     return {**change, 'before': before, 'after': after}
 
 
-def register_notification(db, record, notification, *, condition_review=None, trigger_ref=None):
+def register_notification(db, record, notification, *, condition_review=None, trigger_ref=None, assessed_change=False):
     from . import trading_delivery as delivery
     if (not isinstance(notification, dict) or 'reason' not in notification
             or set(notification) - {'reason', 'kind', 'due_at', 'scope', 'change'}):
@@ -2954,7 +2977,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
             if not change and target and delivery.position_already_displayed(db, target, record, stamp()):
                 return 'ALREADY_DISPLAYED'
     notice = delivery.require_report(db, subject=subject, trigger_ref=trigger_ref or record['digest'], decision=reference(record),
-                                     legacy_destination=target, change=change, **notification)
+                                     legacy_destination=target, change=change, assessed_change=assessed_change, **notification)
     return notice['status']
 
 
@@ -3378,6 +3401,12 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
 def feedback(db, run, release, action, params):
     from . import trading_delivery as delivery, trading_risk_seed
     target = destination(db)
+    if action == 'receiver':
+        if params.pop('expected_destination') != target or not material(db, run).get('market_binding'):
+            raise Conflict('bind the approved private channel after freezing the current market')
+        if params.keys() - {'attempt_id', 'report_id', 'proof', 'creation_marker'}:
+            raise ValueError('use the full-chat receipt and native readback only')
+        return delivery.rotate_receiver(db, target, run_ref=run['ref'], **params)
     if action == 'record_delivery':
         snapshot = material(db, run)
         if params['action'] == 'CONFIRM_ARCHIVED':
@@ -3487,7 +3516,8 @@ def feedback(db, run, release, action, params):
                             result['recorded_scope_end'] = {'policy': reference(owner), 'reason': owner['payload']['ended_reason']}
                 return result
         base = delivery.report_base(db, target)
-        edition = {'base_report_id': base['report_id'] if base else None, 'report_base': base,
+        edition = {**delivery.receiver(db, target),
+                   'base_report_id': base['report_id'] if base else None, 'report_base': base,
                    'feedback_assessment': material(db, run).get('feedback_assessment'),
                    'legacy_public_digests': trading_public_report.legacy_digests(base)}
         if params.pop('writing_inputs', False):
@@ -3728,7 +3758,10 @@ def feedback(db, run, release, action, params):
         if purpose == 'DAILY' or daily_update:
             if not context['daily_due']:
                 raise Conflict('the daily feedback has a confirmed receipt already')
-            obligation = delivery.require_report(db, subject='daily-feedback', trigger_ref=context['day'],
+            day_ref = context['day']
+            if context['first_report_due']:
+                day_ref += '/' + str(context['receiver_generation'])
+            obligation = delivery.require_report(db, subject='daily-feedback', trigger_ref=day_ref,
                                                  reason=params['reason'], kind='DAILY', legacy_destination=target)
             obligations.add(obligation['obligation_id'])
         if direct_notice is not None:
@@ -3756,6 +3789,7 @@ def feedback(db, run, release, action, params):
         if (saved and report['run_ref'] == run['ref'] and current != saved
                 and (not current or millis(current['decided_at']) <= millis(saved['decided_at']))):
             db.metadata(material_key(run['ref']), {**snapshot, 'feedback_assessment': saved}, write=True)
+        report = {**report, 'destination': delivery._receiver(report)}
         if support is not None:
             return {k: report[k] for k in ('report_id', 'destination', 'body_hash', 'status', 'obligation_ids')}
         return report
@@ -4583,7 +4617,6 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         raise Conflict('compare spot risk only for the current market and portfolio')
     if current_binding:
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
-        delivery.reconcile_reverted_updates(db, target, base=base, portfolio=joint)
         if unchanged_spot_risk is not None:
             if (not delivery.matches_spot_risk_review(unchanged_spot_risk, base, joint)
                     or joint['payload']['market'] != snapshot['market_binding']):
@@ -4608,8 +4641,10 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
             for item in outcomes:
                 ref = item['member']
                 member = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
-                register_notification(db, member, {'reason': reason, 'change': item['change']})
+                register_notification(db, member, {'reason': reason, 'change': item['change']}, assessed_change=True)
             outcome = 'REPORT_REQUIRED'
+        # Reconcile only after any replacement notice exists in this transaction.
+        delivery.reconcile_reverted_updates(db, target, base=base, portfolio=joint)
     comparison_ready = bool(current_binding and base and base.get('report_id') and joint
                             and joint['payload']['market'] == snapshot['market_binding']
                             and joint['payload'].get('allocation_method') == trading_decisions.ALLOCATION_METHOD)

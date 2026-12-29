@@ -333,6 +333,52 @@
     }
     return {items, gaps};
   }
+  // Browser creation is performed by the pinned hourly role in a fresh
+  // non-project chat. Only native same-account readback can complete pairing.
+  async function verifyReceiver(job, threadId) {
+    const read = async answer => {
+      const r = await answer;
+      if (r?.isError || r?.content?.length !== 1 || r.content[0].type !== 'text')
+        throw Error('native receiver verification unavailable');
+      return JSON.parse(r.content[0].text);
+    };
+    const id = job?.previous?.thread_id;
+    if (!['CREATE','RECONCILE'].includes(job?.action) || !id || !job.marker || id === threadId)
+      throw Error('use the original full-chat reservation and the new chat id');
+    const privateRow = t => t?.kind === 'chatgpt' && t.isWork === false && t.projectId == null;
+    const identity = t => ({id:t.id,kind:t.kind,isWork:t.isWork,projectId:t.projectId ?? null});
+    const origin = await read(tools.mcp__codex_app__read_thread({threadId:id,includeTurns:false}));
+    if (!privateRow(origin.thread) || origin.thread.id !== id) throw Error('unexpected originating chat');
+    if (!threadId && !Number.isFinite(Date.parse(job.reserved_at))) throw Error('missing creation time');
+    let cursor, match;
+    for (let page=0; page<4; page++) {
+      const list = await read(tools.mcp__codex_app__list_threads({
+        mode:'history',source:'chatgpt',limit:50,...(cursor ? {cursor} : {})}));
+      for (const entry of list.threads) {
+        if (!privateRow(entry) || entry.projectId !== null || entry.id === id ||
+            (threadId ? entry.id !== threadId : !Number.isFinite(entry.createdAt) ||
+             entry.createdAt*1000 < Date.parse(job.reserved_at) || entry.createdAt*1000 > Date.parse(job.reserved_at)+900000)) continue;
+        const v = await read(tools.mcp__codex_app__read_thread({
+          threadId:entry.id,includeTurns:true,turnLimit:2,maxOutputCharsPerItem:256}));
+        const t = v.turns?.[0], [q,a] = t?.items || [];
+        if (!privateRow(v.thread) || v.thread.id !== entry.id || v.page?.hasMore !== false ||
+            v.page.nextCursor || v.attachments?.length || v.turns?.length !== 1 || t?.status !== 'completed' ||
+            t.error || t.nextItemCursor || t.items?.length !== 2 || q?.type !== 'userMessage' ||
+            q.content?.length !== 1 || q.content[0]?.type !== 'text' || q.content[0].text !== job.marker ||
+            a?.type !== 'agentMessage' || a.text?.trim() !== '收到' || !q.id || !a.id || q.id === a.id ||
+            !Number.isFinite(v.thread.createdAt) || !Number.isFinite(t.completedAt)) continue;
+        if (match) throw Error('ambiguous private receiver, do not send');
+        match = {previous:identity(origin.thread),next:identity(entry),
+          created_ms:Math.floor(v.thread.createdAt*1000),completed_ms:Math.floor(t.completedAt*1000),
+          marker:q.content[0].text,reply:a.text.trim(),request_ref:q.id,reply_ref:a.id,checked_at:new Date().toISOString()};
+      }
+      if ((threadId && match) || !list.nextCursor || (!threadId && list.threads.at(-1)?.createdAt*1000 < Date.parse(job.reserved_at))) break;
+      cursor = list.nextCursor;
+    }
+    if (!match) throw Error('no verified private receiver; reconcile the existing marker before any new creation');
+    return match;
+  }
+
   // One native process per operation. The terminal is raw before the first
   // request byte. Only state and the native session ever enter the store.
   function client(pin) {
@@ -794,24 +840,25 @@
         const end = window?.end;
         if (typeof end !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(end) || !(Date.parse(end) > checked)) continue;
         const stop = Date.parse(end), start = Date.parse(window.start);
-        // A fixed, already started hourly observation can cross the hour
-        // while the request is in flight. Coalesce just this last interval,
-        // within one native command's wait budget. Never roll or shorten it.
-        if (window.step_seconds !== 3600 || stop - checked > 30000 || stop % 3600000 ||
+        // A five-minute bar and the hourly bar can close at the same
+        // instant. Wait once, without rolling or shortening either window.
+        const step = window.step_seconds * 1000;
+        if (![300,3600].includes(window.step_seconds) || stop - checked > 30000 || stop % step ||
             typeof window.start !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(window.start) ||
-            !(0 <= start && start <= checked) || start % 3600000 || stop-start > 240*3600000 ||
+            !(0 <= start && start <= checked) || start % step || stop-start > 240*step ||
             !Array.isArray(window.venues) || !window.venues.length || new Set(window.venues).size !== window.venues.length)
           throw error('NOT_SUBMITTED','public','第 ' + (i+1) + ' 段尚未闭合，本批窗口均未提交。' +
             '核验时点 ' + new Date(checked).toISOString() + '，指定终点 ' + end + '。' +
             '在此终点前不要重试。常规对照用 h.observe([{step_seconds,count,venues}])，保留指定区间。');
-        closeAt = stop;
+        closeAt = Math.max(closeAt,stop);
       }
       if (closeAt) {
         const live = await get('public');
         const left = closeAt - Date.now();
+        const hour = t => t - t % 3600000;
         if (!Array.isArray(live.work?.live_books) || left > 30000 ||
-            ![closeAt-3600000,closeAt].includes(Date.parse(live.market_cutoff)))
-          throw error('NOT_SUBMITTED','public','未核实本轮未冻结的对应整点，本批窗口均未提交。');
+            ![hour(checked),hour(closeAt)].includes(Date.parse(live.market_cutoff)))
+          throw error('NOT_SUBMITTED','public','未核实本轮未冻结的对应时段，本批窗口均未提交。');
         if (left > 0) await new Promise(resolve => setTimeout(resolve,left));
         if (Date.now() < closeAt)
           throw error('NOT_SUBMITTED','public','未到原观察时点，本批窗口均未提交。');
@@ -904,11 +951,23 @@
       const p = await get('personal');
       const f = await get('feedback');
       const summary = {review_scope:reviewScope(p),
-        ...pick(f,['dispatch_blocked','daily_due','due_obligation_ids']),
+        ...pick(f,['dispatch_blocked','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids']),
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:pick(p.work.hedge || {},['review','expected_version']),feedback:concise(f)};
       return {p,f,summary};
+    }
+    async function receiver(f, job, threadId) {
+      const block = f?.dispatch_blocked;
+      if (!f?.reconcile?.some(entry => blockedAttempt(entry,block)))
+        throw error('NOT_SUBMITTED','receiver','use verified feedback after the current portfolio adoption');
+      const input = pick(block,['report_id','attempt_id']);
+      const suffix = block.attempt_id.replace(/^sha256:/,'').slice(0,24);
+      if (!job) return put('receiver','reserve_'+suffix,input);
+      if (job.action === 'PREPARE' && !threadId)
+        return put('receiver','create_'+suffix,{...input,creation_marker:job.marker});
+      const proof = await verifyReceiver(job,threadId);
+      return put('receiver','bind_'+suffix,{...input,proof});
     }
     async function attempt(report_id, attempt_id) {
       if (![report_id,attempt_id].every(k => typeof k === 'string' && k.trim()))
@@ -1177,7 +1236,40 @@
       }
       return {rows,gaps};
     }
+    // Batch only calculations. Quotes and writes keep their original
+    // identities and dependencies. A malformed receipt invalidates the batch.
+    async function comparisons(requests) {
+      if (!requests.length) return [];
+      const {comparisons:values} = await get('personal',{comparisons:requests});
+      if (!Array.isArray(values) || values.length !== requests.length ||
+          values.some(x=>!x || Object.keys(x).length !== 1 ||
+            !(typeof x.gap === 'string' && x.gap || x.result && typeof x.result === 'object' && !Array.isArray(x.result))))
+        throw error('UNKNOWN','personal','incomplete comparison receipt; check the original inputs');
+      return values;
+    }
+    function monthlyRequests(work,groups,sizes) {
+      return Object.entries(sizes).map(([subject,amounts]) => {
+        const policy = work.policies?.[subject];
+        if (policy?.kind !== 'MONTHLY' || !Array.isArray(amounts) || !amounts.every(n => typeof n === 'string'))
+          throw Error('use current monthly subjects with amount strings');
+        const group = groups[subject] || {};
+        const pairs = work.spot_comparisons?.[subject]?.pairs || {};
+        const refs = group.request?.books || group.partial_books || {};
+        const evidence = Object.keys(policy.inputs.weights).filter(a =>
+          refs[a] && pairs[a] === a + policy.currency).map(a => refs[a]);
+        return {monthly_comparison:{subject,amounts,evidence}};
+      });
+    }
+    function monthlyResults(requests,values) {
+      return Object.fromEntries(requests.map(({monthly_comparison:{subject,evidence}},i) => {
+        const {gap,result} = values[i];
+        return [subject, gap ? {gap} : {evidence,...result}];
+      }));
+    }
     async function compare(label,baskets,protect=false,refresh=false) {
+      return (await compareSelected(label,baskets,protect,refresh)).q;
+    }
+    async function compareSelected(label,baskets,protect,refresh,work,sizes={}) {
       const {rows,gaps} = await books(label,baskets,protect,refresh);
       // A second quote can move the comparison. Keep the source calculation
       // only in this call so the author can inspect any selected component.
@@ -1191,6 +1283,7 @@
         result.contract = {contract,source};
         if (rows['BTCUSDT-PERP'].valid_until) result.contract.reused_until = rows['BTCUSDT-PERP'].valid_until;
       }
+      const active = [];
       for (const basket of baskets) {
         if (!rows[basket]) continue;
         const {topup_comparison:q,gaps:missing} = rows[basket];
@@ -1199,34 +1292,40 @@
           if (rows[basket].books) result.groups[basket] = {partial_books:rows[basket].books};
           continue;
         }
-        try {
-          const v = await get('personal',{topup_comparison:q});
-          originals.set(basket,copy(v));
-          if (!Array.isArray(v.cases)) {
-            gaps[basket] = v.gaps || v.reason || 'no comparison cases';
-            result.groups[basket] = {request:q,comparison:v};
-            continue;
-          }
-          const cases = v.cases.map(c => ({
-            ...pick(c,['pct','amount','horizon','horizon_days','price_basis','price_as_of','depth_covers_size','price_gaps',
-              'execution_gaps','fee_basis','cash_order','after_contributions','net_after_exit','valuation_gaps',
-              'range_assessment','risk_value_gaps','adverse_change_usd','supported_edge_pct','capacity','value_comparison',
-              'charges','increment_over_smaller','delay_value_gaps','return_ranges_after_exit_pct']),
-            ...(c.attribution ? {attribution:pick(c.attribution,['principal','missing','entry_cost','same_exit_fee',
-              'by_asset_after_same_fees','missing_vs_retention_pct'])} : {}),
-            ...(c.research_only ? {research_fields:Object.keys(c.research_only)} : {})
-          }));
-          result.groups[basket] = {request:q,reused_until:rows[basket].valid_until ?? null,
-            sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
-            trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,
-            value_support:v.value_support,cases};
-        } catch (err) {
-          if (err.state !== 'REJECTED') throw err;
-          gaps[basket] = err.message;
-          result.groups[basket] = {request:q};
-        }
+        result.groups[basket] = {request:q};
+        active.push(basket);
       }
-      return result;
+      const monthly = monthlyRequests(work,result.groups,sizes);
+      const requests = active.map(k=>({topup_comparison:result.groups[k].request}));
+      const values = await comparisons([...requests,...monthly]);
+      for (const [i,basket] of active.entries()) {
+        const {gap,result:v} = values[i];
+        if (gap) {
+          gaps[basket] = gap;
+          continue;
+        }
+        const q = result.groups[basket].request;
+        originals.set(basket,copy(v));
+        if (!Array.isArray(v.cases)) {
+          gaps[basket] = v.gaps || v.reason || 'no comparison cases';
+          result.groups[basket] = {request:q,comparison:v};
+          continue;
+        }
+        const cases = v.cases.map(c => ({
+          ...pick(c,['pct','amount','horizon','horizon_days','price_basis','price_as_of','depth_covers_size','price_gaps',
+            'execution_gaps','fee_basis','cash_order','after_contributions','net_after_exit','valuation_gaps',
+            'range_assessment','risk_value_gaps','adverse_change_usd','supported_edge_pct','capacity','value_comparison',
+            'charges','increment_over_smaller','delay_value_gaps','return_ranges_after_exit_pct']),
+          ...(c.attribution ? {attribution:pick(c.attribution,['principal','missing','entry_cost','same_exit_fee',
+            'by_asset_after_same_fees','missing_vs_retention_pct'])} : {}),
+          ...(c.research_only ? {research_fields:Object.keys(c.research_only)} : {})
+        }));
+        result.groups[basket] = {request:q,reused_until:rows[basket].valid_until ?? null,
+          sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
+          trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,
+          value_support:v.value_support,cases};
+      }
+      return {q:result,monthly:monthlyResults(monthly,values.slice(active.length))};
     }
     // Use the same verified personal inputs for the author's selected
     // baskets, contract and monthly alternatives. A gap in one quotation
@@ -1249,32 +1348,12 @@
         throw Error('check current work.spot_comparisons and each MONTHLY subject with its amount strings');
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
-      const q = {...pick(p.work,['displayed_topup','product_evidence']),
-                 ...await compare(label,baskets,protect,refresh)};
-      return {p,q,monthly:await monthly(p.work,q,amounts)};
+      const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts);
+      return {p,q:{...pick(p.work,['displayed_topup','product_evidence']),...q},monthly};
     }
     async function monthly(work,quotes,sizes) {
-      // No defaults for the analyst's proposed tranches. The service adds
-      // zero and the full budget and rechecks each matching book and fee.
-      const results = {};
-      for (const [subject,amounts] of Object.entries(sizes)) {
-        const policy = work.policies?.[subject];
-        if (policy?.kind !== 'MONTHLY' || !Array.isArray(amounts) || !amounts.every(n => typeof n === 'string'))
-          throw Error('use current monthly subjects with amount strings');
-        const group = quotes.groups?.[subject] || {};
-        const pairs = work.spot_comparisons?.[subject]?.pairs || {};
-        const refs = group.request?.books || group.partial_books || {};
-        const evidence = Object.keys(policy.inputs.weights).filter(a =>
-          refs[a] && pairs[a] === a + policy.currency).map(a => refs[a]);
-        try {
-          const view = await get('personal',{monthly_comparison:{subject,amounts,evidence}});
-          results[subject] = {evidence,...view};
-        } catch (err) {
-          if (err.state !== 'REJECTED') throw err;
-          results[subject] = {gap:err.message};
-        }
-      }
-      return results;
+      const requests = monthlyRequests(work,quotes.groups || {},sizes);
+      return monthlyResults(requests,await comparisons(requests));
     }
     const finish = () => run({key:'finish:' + pin.run_id, workdir:pin.project_dir,
       argv:[...argv,'finish','--run-id',pin.run_id],keepOutput:false});
@@ -1358,11 +1437,11 @@
     }
     return {
       open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, pricing, copy,
-      offers, sale, checks, attempt, sample, measured, assess, preview,
+      offers, sale, checks, receiver, attempt, sample, measured, assess, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
       closeIfSilent, closeIfBlocked, finish
     };
   }
-  return {client, submit, poll, run, reads, changes, cloudReviews, read:key => copy(load(prefix + key) ?? null)};
+  return {client, submit, poll, run, reads, changes, cloudReviews, verifyReceiver, read:key => copy(load(prefix + key) ?? null)};
 })

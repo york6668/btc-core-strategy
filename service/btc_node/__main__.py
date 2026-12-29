@@ -255,14 +255,14 @@ def main():
         finally:
             db.close()
     elif args.command.startswith('maintenance'):
-        from .lifecycle import loop_daily, retryable
+        from .lifecycle import loop_daily, next_check, retryable
         delay = 60
         while True:
             db = None
             try:
                 db = Database(settings)
                 result = loop_daily(db)
-                delay = 120 if result['state'] in ('WAITING_FOR_WRITER', 'FAULT_REVIEW') else 3600
+                delay = next_check(result)
                 print(json.dumps(result, ensure_ascii=False), flush=True)
             except Exception as error:
                 if args.command != 'maintenance-loop':

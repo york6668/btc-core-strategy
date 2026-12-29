@@ -1,7 +1,7 @@
 """Retention is independent of analytical validity and freshness."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import sqlite3
@@ -166,17 +166,45 @@ def _save(db, attempt, stage, **details):
         db.metadata('maintenance.attempt', attempt, write=True)
 
 
+DAILY_FORMAT = 'USE_WINDOWS_V1'
+JST = ZoneInfo('Asia/Tokyo')
+
+
+def _due(now):
+    return now.replace(hour=0, minute=35, second=0, microsecond=0)
+
+
+def next_check(result, now=None):
+    """Wake for the actual local boundary even after a long catch-up."""
+    now = now or datetime.now(JST)
+    if result['state'] == 'DISABLED':
+        return 3600
+    if result['state'] not in ('COMPLETE', 'SCHEDULED'):
+        return 120
+    due = _due(now)
+    if result['state'] == 'COMPLETE' and result['day'] == now.date().isoformat():
+        due += timedelta(days=1)
+    return max(1, min(3600, int((due - now).total_seconds() + 0.999)))
+
+
 def _selection(db, root, attempt):
     from . import backup, collection
     from .codec import fingerprint_file
     path = root / ('expiry-' + attempt['generation'] + '.jsonl.gz')
     preview = attempt.get('preview')
-    if preview and path.is_file() and fingerprint_file(path) == preview['manifest_sha256']:
+    if preview:
+        if (path.is_symlink() or not path.is_file() or preview['format'] != collection.FORMAT
+                or fingerprint_file(path) != preview['manifest_sha256']):
+            raise Conflict('the original maintenance selection is missing or changed')
         return path
-    # Only a fully flushed selection receives its final name. Partial work
-    # cannot be used to infer consent or resume a destructive step.
-    stage = path.with_suffix('.partial-' + uuid.uuid4().hex)
-    with backup.snapshot(db) as scope:
+    # A crash after rename but before recording the digest cannot have
+    # started deletion. Recompute only this generation's unsealed preview.
+    stage = path.with_suffix('.partial')
+    for candidate in (stage, path):
+        if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
+            raise Conflict('unexpected maintenance selection path')
+    stage.unlink(missing_ok=True)
+    with backup.content_lock(db), backup.snapshot(db) as scope:
         result = collection.preview(scope, stage)
     os.replace(stage, path)
     sync_directory(root)
@@ -197,15 +225,21 @@ def _recoverable(db, root, attempt):
 
 
 def daily(db):
-    """The regular worker owns one resumable selection, backup, removal and check."""
+    """Reclaim only our own expired inputs. Never adopt a manual or legacy preview."""
     from . import collection
     from .deep_gate import check_scope
     from .retention import active_runs
-    day = datetime.now(ZoneInfo('Asia/Tokyo')).date().isoformat()
+    now = datetime.now(JST)
+    day = now.date().isoformat()
     if not db.settings.get('maintenance_enabled'):
         return {'day': day, 'state': 'DISABLED'}
-    if (db.metadata('maintenance.daily') or {}).get('day') == day:
-        return {'day': day, 'state': 'COMPLETE'}
+    attempt = db.metadata('maintenance.attempt') or {}
+    resume = attempt.get('format') == DAILY_FORMAT and attempt.get('state') == 'RUNNING'
+    if not resume:
+        if (db.metadata('maintenance.daily') or {}).get('day') == day:
+            return {'day': day, 'state': 'COMPLETE'}
+        if now < _due(now):
+            return {'day': day, 'state': 'SCHEDULED'}
     if not check_scope(db, scope='btc/maintenance')['allowed']:
         return {'day': day, 'state': 'FAULT_REVIEW'}
     if next(active_runs(db), None) or db.one("SELECT 1 FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
@@ -214,36 +248,31 @@ def daily(db):
         raise ValueError('lifecycle requires the configured recovery directory')
     root = Path(db.settings['backup_directory'])
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    attempt = db.metadata('maintenance.attempt') or {}
-    approved = db.settings.get('approved_expiry_sha256')
-    preview = attempt.get('preview') or {}
-    # Never carry a consent over to a new selection. Recompute an unapproved
-    # preview after a rule or day change. Never rotate an interrupted purge.
-    obsolete = (attempt.get('format') != 'LIVE_V2' or not attempt.get('generation')
-                or (preview and preview.get('format') != collection.FORMAT))
-    next_day = (attempt.get('state') == 'AWAITING_CONFIRMATION' and attempt.get('day') != day
-                and approved != preview.get('manifest_sha256'))
-    if obsolete or next_day or attempt.get('state') == 'COMPLETE':
-        if db.one('SELECT 1 FROM expiry_progress WHERE singleton=1'):
-            raise Conflict('finish the original expiration before selecting another generation')
+    progress = db.one('SELECT selection FROM expiry_progress WHERE singleton=1')
+    if progress and (not resume or progress['selection'] != attempt.get('preview', {}).get('manifest_sha256')):
+        return {'day': day, 'state': 'WAITING_FOR_ORIGINAL_SELECTION'}
+    if not resume:
         identifier = uuid.uuid4().hex
-        attempt = {'day': day, 'format': 'LIVE_V2', 'attempt_id': identifier, 'started_ms': millis(),
+        attempt = {'day': day, 'format': DAILY_FORMAT, 'attempt_id': identifier, 'started_ms': millis(),
                    'generation': day + '-' + identifier}
-    if (attempt.get('state') == 'AWAITING_CONFIRMATION'
-            and approved != attempt['preview']['manifest_sha256']):
-        return {'day': attempt['day'], 'state': attempt['state'], 'preview': attempt['preview']}
-    _save(db, attempt, 'IDENTIFY', state='RUNNING')
-    path = _selection(db, root, attempt)
-    _save(db, attempt, 'RECOVERY')
-    recoverable = _recoverable(db, root, attempt)
-    if approved != attempt['preview']['manifest_sha256']:
-        _save(db, attempt, 'DELETE', state='AWAITING_CONFIRMATION')
-        record_capacity(db)
-        return {'day': attempt['day'], 'state': attempt['state'], 'preview': attempt['preview']}
-    _save(db, attempt, 'DELETE')
-    result = collection.apply(db, path, approved_digest=approved, recovery=recoverable)
-    _save(db, attempt, 'VERIFY', result=result)
-    record_capacity(db)
+        _save(db, attempt, 'IDENTIFY', state='RUNNING')
+    if (attempt['generation'] != attempt['day'] + '-' + uuid.UUID(hex=attempt['attempt_id']).hex
+            or datetime.fromisoformat(attempt['day']).date().isoformat() != attempt['day']):
+        raise Conflict('invalid recovery generation')
+    if 'result' not in attempt:
+        path = _selection(db, root, attempt)
+        if not attempt.get('recovery'):
+            _save(db, attempt, 'RECOVERY')
+            _recoverable(db, root, attempt)
+        recoverable = root / ('live-' + attempt['generation'])
+        _save(db, attempt, 'DELETE')
+        # The digest seals this worker's original plan. Current live usage
+        # and each batch's writer epoch still determine eligibility.
+        result = collection.apply(db, path, approved_digest=attempt['preview']['manifest_sha256'],
+                                  recovery=recoverable, recovery_digest=attempt['recovery'])
+        _save(db, attempt, 'VERIFY', result=result)
+    result = attempt['result']
+    measure_capacity(db)
     attempt.update(state='COMPLETE', stage='VERIFIED', finished_ms=millis())
     with db.writer(), db.transaction():
         db.metadata('maintenance', result, write=True)

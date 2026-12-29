@@ -8,6 +8,8 @@
 
 工具受理和完成正文分别核对。正文未完成、回读截断或缺少可确认的原生时间时，沿原尝试有界等待或保留未确认状态。确有原生未派发证据时按实际结果登记。明确拒绝保留原范围，未履行的反馈义务仍在。正文确需更正时，沿既定主链形成当期有效更正，明确承接原义务。
 
+满载且确实未派发时，按[私人日报自动续接](hourly-operations.md#成稿与实收)自动新建并绑定同账户私人会话。底稿及未结沿逻辑收件人承接。新报告与回执绑定实际会话。
+
 ### 跨轮核收
 
 盘中市场判断在派发前被同轮复评撤回时，核对风险稿标出的原栏目和下一版正式市场对同一条件的独立复评。只有两稿在同一目标依次实收、后一稿已展示该栏新判断，服务才把原变化记为已替代（`SUPERSEDED`），保留原判断和两份回执。旧判断没有送达。
@@ -16,7 +18,7 @@
 
 原任务结语逐份采用 `trading.record_delivery` 核收结果的 `receipt_link.markdown`。finish 自动读取 `trading.feedback {"receipt_links":true}`，在本机运行回执保留本轮新增核收的引用。按 `receipt_links[].scope` 区分本轮原稿 CURRENT、早前稿 EARLIER 和归档稿 ARCHIVED。只用核对过的整行，保留冻结和核收时间。同一回复只计一次。多份分别列出。`receipt_links_status=READ` 仅说明清单可读。清单为空不能推定静默，`unlinked_report_ids` 或清单不可读时按原核收结果核对。
 
-链接来自同一份 DELIVERED 回执的 `destination.thread_id` 和 `receipt.assistant.record_ref`。核对 `report_id`、`attempt_id`、`request_ref` 与回复父请求。更正稿的 `corrects` 指向出错的报告，发送锚点指向先前消息，两者都不能当作本次回执。原版本缺少清单或链接不符时，按原请求回读原会话，核对回复身份、评估时刻、首段及关键结论。仅核实旧稿时说清新稿待核，不借用旧稿链接，不重发。
+链接来自同一份 DELIVERED 回执的 `receipt.destination.thread_id` 和 `receipt.assistant.record_ref`。核对 `report_id`、`attempt_id`、`request_ref` 与回复父请求。更正稿的 `corrects` 指向出错的报告，发送锚点指向先前消息，两者都不能当作本次回执。原版本缺少清单或链接不符时，按原请求回读原会话，核对回复身份、评估时刻、首段及关键结论。仅核实旧稿时说清新稿待核，不借用旧稿链接，不重发。
 
 跨日时写明原稿的 `created_at` 和全文核实的 `receipt.checked_at`，统一标注日期与时区。不能凭回复完成时间推定所属运行。归档补核沿 `CONFIRM_ARCHIVED` 的原件、原尝试和 `receipt.destination` 核对，缺少原轮依据时保留缺项。中断、释放运行或后继任务完成都不能证明前轮发过稿或已经静默。原保护已失效时，标注仅供回顾，不借补核重发或延长有效期。
 

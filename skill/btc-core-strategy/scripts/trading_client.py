@@ -59,7 +59,7 @@ def native_fields():
     result['open'] = ({'view': {'enum': ['brief', 'work']}}, [])
     for name, supplied in [('forecast', {'terms'}), ('forecast_quote', {'receipt', 'failure'}),
                            ('forecast_settle', {'receipt', 'official_receipt'}),
-                           ('begin_delivery', {'expected_destination'})]:
+                           ('receiver', {'expected_destination'}), ('begin_delivery', {'expected_destination'})]:
         fields, required = result[name]
         caller = {k: v for k, v in fields.items() if k not in supplied}
         keys = [k for k in required if k not in supplied]
@@ -687,7 +687,7 @@ def request(config, run_id, arguments, stdin):
         policy = call('trading.bind_policy', {}, 'trading-policy:' + key)
         if not policy['ok']:
             return policy
-    if method == 'trading.begin_delivery':
+    if method in ('trading.begin_delivery', 'trading.receiver'):
         params = {**params, 'expected_destination': config['report_destination']}
     if method == 'trading.research' and params.get('outcome') is not None:
         params = {**params, 'outcome': read_native_result(config, root, params['outcome'], receiving_run=run)}

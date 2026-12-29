@@ -55,6 +55,7 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 | `NOT_SENT`、`BLOCKED` | `schema=BTC_CLOUD_READBACK_V5`，`destination,checked_at,attempt_id,request_ref,assistant,record_refs,absence_confirmed,review,dispatch_evidence`。`request_ref`、`assistant`、`review` 为 null，`absence_confirmed=true`。`dispatch_evidence` 包含 `outcome=NOT_DISPATCHED,record_ref,detail`，其中 `record_ref` 必须列入 `record_refs`。适用于原生记录明确表明本次未派发。 |
 
 - **接收会话已满。** 原生工具返回 `isError=true` 且 `detail.code=conversation_too_large` 时，核目标会话、同一尝试、原游标之后的真实请求与派发结果。确切未派发才登记 `BLOCKED`，在 `dispatch_evidence` 增加 `code="conversation_too_large"` 并列出原生记录引用。其他报错不得填此码。空白回读本身不足以证明未派发。原受理、请求已绑定、超时或相互矛盾的证据要沿原尝试查明。`dispatch_blocked` 保留应报义务并停止向已满地址继续发送。
+- `trading.receiver` 用同一 report_id、attempt_id 预留一次普通私人会话创建。PREPARE 可恢复，核实原账户及空白普通聊天后提交 creation_marker。仅 CREATE 授权一次标记发送。重入 RECONCILE 只查证。绑定时附同账户原生列表和新会话实际首轮 proof，服务核原满载证据及代数。BOUND 后 feedback.receiver 是实际物理地址，原节点配置识别逻辑收件人。首份完整回读后解除 first_report_due。
 - **运输受理。** 使用发送工具实际返回的记录引用。仅返回目标聊天 ID 时，该回执只支持受理。已经读到原请求时可直接登记 `BIND_REQUEST`。
 - **实际请求。** 在目标聊天回读中找到游标之后实际提交的 `userMessage`，使用其 `id` 和完整正文作为 `request_ref`、`request_body`，用所属回合的 `startedAt` 作 `request_started_at`。把实收请求身份列入 `record_refs`。
 - **实际正文。** 从同一完成回合取得 `agentMessage`。`assistant` 包含 `record_ref,parent_request_ref,role,body,completed,tool_calls,completed_at`。使用 `agentMessage.id`、原 `userMessage.id`、`role=assistant`、实收原文、实际完成状态、回合实际工具调用和该回合的 `completedAt`。请求与助手身份都列入 `record_refs`。传入 `tool_calls` 的实际列表，已核无调用时给 `[]`。数字、布尔值和空值均不能证明无调用。列表缺失或类型错误时回读原回合，沿原尝试、请求与助手记录重新提交核收，不能据此更正正文或重发。无法确认仍按原尝试处理。
@@ -73,7 +74,7 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 `model.defect.check` 的 `allowed` 仅判断已登记 OPEN 故障的范围交叠，不证明模型、执行环境或具体工具的能力。返回保留失败证据、影响/原因引用及能关联的原票据和阶段；旧记录的多项匹配全部列出，不猜唯一来源，也不重写历史。新失败结算保留原 `failure_ref` 与票据身份。`model.deep.claim` 的对应拒绝明确标为 `LOCAL_MODEL_GATE` 并附同一上下文，不能把它转述为平台安全拒绝、模型整体失效或用户授权缺失。诊断上下文不会清除故障、放宽前缀匹配或豁免 DIAGNOSTIC/消息审阅；后继仍须核真实依赖和适用准入。
 写入使用稳定 operation_id 与请求摘要。结果未知沿原请求及回执核查。结束用途后只保留防重身份，重放不得再次产生效果。当前用户结论、真实账户事实、程序运行及实际投递分别核验。
 `backup --directory <新目录>` 在空闲边界取得 MySQL 一致性读视图，保护复制期间仍被使用的原件。`restore-database --directory <恢复集>` 只写空数据库及空对象根。校验清单、完整内容、表、字段与外键，并按恢复时刻再次排除已失效的状态。
-`expiry-preview --manifest <新清单>` 只读取源库和文件，列出精确身份、逻辑字节与 SHA-256。获对应确认后 `expiry-apply --manifest <原清单> --approved-sha256 <确切摘要> --recovery <较新的同节点恢复集>` 按当前引用取交集。未获确认时不执行物理删除。
+`expiry-preview --manifest <新清单>` 只读取源库和文件，列出精确身份、逻辑字节与 SHA-256。获对应确认后 `expiry-apply --manifest <原清单> --approved-sha256 <确切摘要> --recovery <较新的同节点恢复集>` 按当前引用取交集。这是手动固定批次入口。启用日维护后每日 00:35 JST 起按 USE_WINDOWS_V1 自动选择、核验更新的恢复集、重查引用与物理删除。批间让出写锁，中断后沿原摘要和页号续作。常规清理不继承历史人工清单。
 `maintenance-loop` 同一工作进程记录识别、失效、恢复集、删除及核验结果。按[运行维护](../skill/btc-core-strategy/references/runtime-maintenance.md)分别核表行、文件、备份、实际分配与可用空间。勿为分析重启共享数据库。
 现有主机流程审计以 `node_pipeline.py` 只读核原生小时登记和对应的实际运行身份。`pipeline.status` 核最近已结束一轮的固定发布、正式市场、账户、组合、反馈和原渠道回执，以及正在运行的身份。权限失败、服务中断、逾期反馈和身份不一致独立报警。旧策略文件不再证明调度或当前决定。
 

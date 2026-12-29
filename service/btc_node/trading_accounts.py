@@ -867,16 +867,23 @@ def import_snapshot(db, run, material, *, checks):
     return ref
 
 
-def snapshot(db, ref):
+def snapshot(db, ref, *, snapshots=None):
     if ref:
+        # Callers share a read-only projection only inside one service transaction.
+        key = (ref['kind'], ref['object_id'], ref['version'], ref['digest'])
+        if snapshots is not None and key in snapshots:
+            return snapshots[key]
         record = Entities(db).get(ref['kind'], ref['object_id'], version=ref['version'])
         if not record or record['digest'] != ref['digest']:
             raise Conflict('the run account snapshot changed')
         original = record['payload']
         web = original.get('web', {})
-        return {**original, 'web':{**web,'overview':binance_ledger.decision_overview(web.get('overview',{}))},
-                'position_owner': 'MAIN',
-                'scopes': {k: v for k, v in original['scopes'].items() if k in READS}}
+        payload = {**original, 'web': {**web, 'overview': binance_ledger.decision_overview(web.get('overview', {}))},
+                   'position_owner': 'MAIN',
+                   'scopes': {k: v for k, v in original['scopes'].items() if k in READS}}
+        if snapshots is not None:
+            snapshots[key] = payload
+        return payload
 
 
 def spot_evidence(scopes, assets):

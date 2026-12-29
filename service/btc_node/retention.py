@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
 from zoneinfo import ZoneInfo
 
-from .codec import Conflict, identity, millis, stamp
+from .codec import Conflict, encode, identity, millis, stamp
 from .entities import key, links
 
 HOUR = 3600000
@@ -196,6 +197,7 @@ class Scope:
         self.current_facts = set()
         self.catalog_paths = set()
         self.manifests, self.attachments, self.unsettled = set(), set(), set()
+        self.unknown_series = set()
         self.supported = db.one('SELECT version FROM node_schema WHERE singleton=1')['version'] >= 2
         self.revision = db.one('SELECT revision FROM content_epoch WHERE singleton=1')['revision'] if self.supported else None
         self._roots()
@@ -332,8 +334,53 @@ class Scope:
                           (row['cause_key'], row['cause_version'])):
                     self._enqueue(row['cause_key'], row['cause_version'])
 
+    def _include(self, value):
+        self.refs.update(digests(value))
+        for target, version, kind, digest in links(value):
+            if kind == 'ENTITY':
+                self._enqueue(target, version)
+            elif kind == 'OBSERVATION':
+                self.observations.add(target)
+            self.refs.add(digest)
+
+    def _account_uses(self, state, histories):
+        """Verify the whole receipt while scanning large histories one at a time.
+
+        These independent ledger fields have no conditional expiry rules.
+        Their links enter this scope once, even when many receipts refer to
+        unchanged parts. No cached object or partial account leaves the scan.
+        """
+        from .account_storage import component
+        payload = {}
+        # Match codec.encode's sorted, compact JSON with one trailing newline.
+        checksum = hashlib.sha256(b'{')
+        for index, (name, entry) in enumerate(sorted(state['account_parts'].items())):
+            if index:
+                checksum.update(b',')
+            checksum.update(encode(name)[:-1] + b':')
+            prior = histories.get(name)
+            if prior and prior[0] == entry:
+                data = prior[1]
+            else:
+                value = component(self.db, entry)
+                data = encode(value)
+                if name in ('acquisition_fx', 'fills', 'finance'):
+                    self._include(value)
+                    histories.pop(name, None)
+                    if len(data) + sum(len(v) for _, v in histories.values()) <= BYTES:
+                        histories[name] = (entry, data)
+                else:
+                    payload[name] = value
+                del value
+            checksum.update(memoryview(data)[:-1])
+        checksum.update(b'}\n')
+        if checksum.hexdigest() != state['payload_digest']:
+            raise Conflict('main-account components do not reconstruct the signed projection')
+        return {'payload': payload, 'dependencies': state.get('dependencies', ())}
+
     def _resolve(self):
         db = self.db
+        histories, required = {}, set()
         while self.pending:
             owner, revision = self.pending.popleft()
             row = db.one('SELECT e.kind,e.object_id,e.current_version,v.digest,v.source_ref FROM entities e JOIN entity_versions v '
@@ -346,8 +393,8 @@ class Scope:
             self.blobs.add(row['digest'])
             state = db.value(row['digest'])
             if 'account_parts' in state:
-                from .account_storage import read
-                state = read(db, state)
+                required.update((row['digest'], part) for part in digests(state['account_parts']))
+                state = self._account_uses(state, histories)
             payload = state.get('payload') or {}
             if row['kind'] == 'FACT_PROJECTION' and row['object_id'].startswith('trading/accounts/'):
                 from .codec import fingerprint
@@ -407,32 +454,35 @@ class Scope:
                             self._enqueue(key(source['kind'], source['object_id']), source['version'])
                         origin = c.get('origin') or source or {**row, 'version': revision}
                         self._enqueue(key('REVIEW', _review_id(origin, cid)))
-            live = live_links(state, self.at)
-            self.refs.update(digests(live))
-            for target, version, kind, digest in links(live):
-                if kind == 'ENTITY':
-                    self._enqueue(target, version)
-                elif kind == 'OBSERVATION':
-                    self.observations.add(target)
-                self.refs.add(digest)
+            self._include(live_links(state, self.at))
             # Source blobs can be cited directly, outside a typed payload.
             for edge in db.rows("SELECT target_key FROM dependencies WHERE source_key=%s "
                                 "AND source_version=%s AND target_type='BLOB'", (owner, revision)):
                 self.refs.add(edge['target_key'])
-            del state, payload, live
+            del state, payload
+        histories.clear()
         self.blobs.update(r['digest'] for r in selected(db, 'SELECT digest FROM blobs WHERE digest IN ', self.refs))
         if self.supported:
-            self.manifests.update(r['manifest'] for r in selected(db,
-                'SELECT DISTINCT manifest FROM account_parts WHERE manifest IN ', self.blobs))
-            for row in selected(db, 'SELECT digest FROM account_parts WHERE manifest IN ', self.blobs.copy()):
+            for row in selected(db, 'SELECT manifest,digest FROM account_parts WHERE manifest IN ', self.blobs.copy()):
+                self.manifests.add(row['manifest'])
                 self.blobs.add(row['digest'])
+                required.discard((row['manifest'], row['digest']))
+            if required:
+                raise Conflict('missing live account component binding')
 
     def _series(self):
         db = self.db
         for pair in db.rows('SELECT DISTINCT product,series FROM observations'):
             start = since(pair['series'], self.at)
             if start is None:
-                raise Conflict('define the actual consumer window for ' + pair['series'])
+                # The reader cannot use unclassified series. Protect just
+                # their data and provenance until a window is known.
+                self.unknown_series.add(pair['series'])
+                for row in db.iter_rows('SELECT observation_key,source_digest FROM observations '
+                                        'WHERE product=%s AND series=%s', (pair['product'], pair['series'])):
+                    self.observations.add(row['observation_key'])
+                    self.refs.add(row['source_digest'])
+                continue
             # Repeated rolling packages may have revised the same point thousands
             # of times. Only the latest known revision serves the current curve.
             rows = db.iter_rows('SELECT observation_key,digest,source_digest FROM (SELECT observation_key,'

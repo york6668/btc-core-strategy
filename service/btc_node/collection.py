@@ -1,4 +1,4 @@
-"""Bounded, content-checked expiration. A preview cannot authorize its own execution."""
+"""Bounded, content-checked expiration. Only selected identities still outside all live uses may be removed."""
 from __future__ import annotations
 
 from collections import Counter
@@ -35,7 +35,7 @@ FIELDS = {
 }
 
 
-def candidates(scope, table):
+def candidates(scope, table, *, held=None):
     db = scope.db
     skip = {
         'observations': scope.observations, 'series_retrievals': scope.retrievals,
@@ -83,41 +83,49 @@ def candidates(scope, table):
             continue
         if table == 'collector_attachments' and (first, r['message_id'], r['revision']) not in scope.receipts:
             continue
-        if (table == 'documents' and r['kind'] == 'FILE' and r['namespace'] == 'strategy'
-                and r['path'].startswith('v4/runs/') and r['path'].endswith('.json') and authority):
-            # A retired run can have a rematerialized as-of clock. Pair the
-            # original catalog identity with the exact physical revision.
-            path = safe_path(authority['root'], r['path'])
-            if path.is_file() and path.stat().st_mtime_ns != r['source_mtime_ns']:
-                original = db.blobs.path(r['digest'])
-                if not original.is_file() or path.is_symlink():
-                    raise Conflict('unrecognized materialized strategy file')
-                if not original.samefile(path) and (checksum := fingerprint_file(path)) != r['digest']:
-                    if checksum in scope.refs or max(r['byte_length'], path.stat().st_size) > 32 * 1024 * 1024:
-                        raise Conflict('unresolved changed projection in retired strategy')
-                    left, right = db.value(r['digest']), json.loads(path.read_bytes())
-                    if not isinstance(left, dict) or not isinstance(right, dict):
-                        raise Conflict('projection type changed since registration')
-                    left.pop('as_of_ms', None)
-                    right.pop('as_of_ms', None)
-                    if left != right:
-                        raise Conflict('projection content changed since registration')
-                    yield [*(r[k] for k in fields), checksum], path.stat().st_size
+        if table == 'documents' and (r['kind'] == 'SQLITE' or
+                (r['kind'] == 'FILE' and r['namespace'] == 'strategy'
+                 and r['path'].startswith('v4/runs/') and r['path'].endswith('.json'))):
+            if held is None:
+                # Restoration only trims imported SQL rows in an isolated store.
+                yield [r[k] for k in fields], r['byte_length']
+                continue
+            try:
+                if not authority or r['namespace'] != 'strategy':
+                    raise Conflict('missing owner of retired projection')
+                path = safe_path(authority['root'], r['path'])
+                if path.is_symlink():
+                    raise Conflict('changed projection link')
+                if r['kind'] == 'SQLITE':
+                    if not scope.direct or any(path.parent.glob(path.name + '-*')):
+                        raise Conflict('unsettled SQLite projection')
+                    checksum = fingerprint_file(path) if path.exists() else None
+                    yield [*(r[k] for k in fields), checksum], r['byte_length']
                     continue
-        if table == 'documents' and r['kind'] == 'SQLITE':
-            if not authority or r['namespace'] != 'strategy' or not scope.direct:
-                raise Conflict('missing owner of retired SQLite projection')
-            path = safe_path(authority['root'], r['path'])
-            if path.is_symlink() or any(path.parent.glob(path.name + '-*')):
-                raise Conflict('reconcile open SQLite journal before retirement')
-            # The catalog digest covers the imported schema, not the SQLite file.
-            checksum = fingerprint_file(path) if path.exists() else None
-            yield [*(r[k] for k in fields), checksum], r['byte_length']
-            continue
+                if path.is_file() and path.stat().st_mtime_ns != r['source_mtime_ns']:
+                    original = db.blobs.path(r['digest'])
+                    if not original.is_file():
+                        raise Conflict('unrecognized materialized strategy file')
+                    if not original.samefile(path) and (checksum := fingerprint_file(path)) != r['digest']:
+                        if checksum in scope.refs or max(r['byte_length'], path.stat().st_size) > 32 * 1024 * 1024:
+                            raise Conflict('unresolved changed projection in retired strategy')
+                        # Re-materializing an as-of clock may not change any other fact.
+                        left, right = db.value(r['digest']), json.loads(path.read_bytes())
+                        if not isinstance(left, dict) or not isinstance(right, dict):
+                            raise Conflict('projection type changed since registration')
+                        left.pop('as_of_ms', None)
+                        right.pop('as_of_ms', None)
+                        if left != right:
+                            raise Conflict('projection content changed since registration')
+                        yield [*(r[k] for k in fields), checksum], path.stat().st_size
+                        continue
+            except (Conflict, ValueError, FileNotFoundError):
+                held['documents'] += 1
+                continue
         yield [r[k] for k in fields], r.get('byte_length') or r.get('declared_bytes') or 0
 
 
-def orphans(scope):
+def orphans(scope, *, held=None):
     """Use one digest prefix per scan. Never follow a link outside this CAS."""
     db = scope.db
     for directory in db.blobs.root.iterdir():
@@ -137,7 +145,7 @@ def preview(scope, destination=None, *, files=True):
     """No writer, DDL, pins, capacity markers or status updates on the source."""
     if scope.runs or scope.db.one("SELECT 1 FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
         raise Conflict('defer expiration while a run or operation is in flight')
-    counts, length = Counter(), Counter()
+    counts, length, held = Counter(), Counter(), Counter()
     header = {'format': FORMAT, 'at_ms': scope.at, 'database': identity_of(scope.db)}
     output = None
     if destination:
@@ -151,7 +159,7 @@ def preview(scope, destination=None, *, files=True):
         extras = {'bridge': expiry_files.bridge, 'orphans': orphans, 'replaced_backups': expiry_files.old_backups,
                   'replaced_selections': expiry_files.old_selections}
         for name in [*FIELDS, *(extras if files else ())]:
-            stream = extras[name](scope) if name in extras else candidates(scope, name)
+            stream = extras[name](scope, held=held) if name in extras else candidates(scope, name, held=held)
             for group in pages(stream, lambda row: row[1]):
                 counts[name] += len(group)
                 length[name] += sum(n for _, n in group)
@@ -163,6 +171,7 @@ def preview(scope, destination=None, *, files=True):
         if output:
             output.close()
     return {**header, 'counts': dict(counts), 'logical_bytes': dict(length),
+            'unclassified_series': sorted(scope.unknown_series), 'held': dict(held),
             'recovery_versions': len(scope.versions), 'recovery_objects': len(scope.blobs),
             'manifest_sha256': fingerprint_file(path) if output else None}
 
@@ -200,6 +209,29 @@ def _remove(db, table, column, values):
     return db.execute('DELETE FROM ' + table + ' WHERE ' + column + ' IN ' + placeholders(len(values)), tuple(values))
 
 
+def _version_groups(db, keys):
+    """Bound the writer hold by dependent rows, keeping each revision atomic."""
+    if not keys:
+        return
+    pairs = ','.join(['(%s,%s)'] * len(keys))
+    args = tuple(value for key in keys for value in key[:2])
+    sizes = Counter()
+    for table, columns in (('dependencies', 'source_key,source_version'), ('revision_links', 'entity_key,version')):
+        for row in db.rows('SELECT ' + columns + ',COUNT(*) AS n FROM ' + table
+                           + ' WHERE (' + columns + ') IN (' + pairs + ') GROUP BY ' + columns, args):
+            sizes[tuple(row[c] for c in columns.split(','))] += row['n']
+    batch, size = [], 0
+    for key in keys:
+        units = 1 + sizes[tuple(key[:2])]
+        if batch and size + units > BATCH:
+            yield batch
+            batch, size = [], 0
+        batch.append(key)
+        size += units
+    if batch:
+        yield batch
+
+
 def _drop_versions(db, rows):
     pairs = ','.join(['(%s,%s)'] * len(rows))
     args = tuple(n for row in rows for n in (row['entity_key'], row['version']))
@@ -226,12 +258,31 @@ def _drop_blobs(db, rows):
     keys = tuple(k for k in keys if k not in referenced)
     if not keys:
         return 0
-    # Other owners are guarded by database constraints. Release manifest links
-    # before parts; a live shared part remains referenced by its other owners.
-    db.execute('INSERT IGNORE INTO pending_unlinks(digest,byte_length,retired_ms) '
-               'SELECT digest,byte_length,%s FROM blobs WHERE digest IN ' + placeholders(len(keys)), (millis(), *keys))
-    _remove(db, 'account_parts', 'manifest', keys)
-    return _remove(db, 'blobs', 'digest', keys)
+    return _retire_unshared(db, keys)
+
+
+def _retire_unshared(db, keys):
+    # A retained catalog row or an owner outside the original manifest can
+    # still reference these bytes. Let indexed FKs detect the exceptional page,
+    # then isolate only the protected identities in this same transaction.
+    from pymysql.err import IntegrityError
+    db.execute('SAVEPOINT expiring_content')
+    try:
+        db.execute('INSERT IGNORE INTO pending_unlinks(digest,byte_length,retired_ms) '
+                   'SELECT digest,byte_length,%s FROM blobs WHERE digest IN ' + placeholders(len(keys)), (millis(), *keys))
+        _remove(db, 'account_parts', 'manifest', keys)
+        removed = _remove(db, 'blobs', 'digest', keys)
+    except IntegrityError as error:
+        if not error.args or error.args[0] != 1451:
+            raise
+        db.execute('ROLLBACK TO SAVEPOINT expiring_content')
+        db.execute('RELEASE SAVEPOINT expiring_content')
+        if len(keys) == 1:
+            return 0
+        middle = len(keys) // 2
+        return _retire_unshared(db, keys[:middle]) + _retire_unshared(db, keys[middle:])
+    db.execute('RELEASE SAVEPOINT expiring_content')
+    return removed
 
 
 def _drop(db, table, rows):
@@ -329,57 +380,68 @@ def _unlink(path, digest):
     return 1
 
 
-def _documents(db, keys, checksums):
+def _documents(db, keys, checksums, counts):
     from .catalog import safe_path
     roots, removed = {}, []
     for r in selected(db, 'SELECT d.* FROM documents d JOIN document_recycling x ON d.document_key=x.document_key '
                       'AND d.digest <=> x.digest WHERE d.document_key IN ', keys):
-        name = r['namespace']
-        if name not in roots:
-            authority = db.metadata('namespace:' + name)
-            if not authority or not Path(authority['root']).is_dir():
-                raise Conflict('catalog root unavailable, cannot verify physical absence')
-            roots[name] = authority['root']
-        path = safe_path(roots[name], r['path'])
-        if r['kind'] == 'FILE':
-            # A link count or timestamp change is not a content change.
-            # Every file must still match the approved bytes at unlink.
-            _unlink(path, checksums.get(r['document_key'], r['digest']))
-        elif r['kind'] == 'SQLITE':
-            if r['document_key'] not in checksums or any(path.parent.glob(path.name + '-*')):
-                raise Conflict('missing SQLite identity, or journal recovered')
-            _unlink(path, checksums[r['document_key']])
-        elif r['kind'] == 'LINK':
-            if path.is_symlink() and os.readlink(path) == r['link_target']:
-                path.unlink()
-            elif path.exists() or path.is_symlink():
-                raise Conflict('link target changed before expiration')
-        else:
-            raise Conflict('unsupported catalog file kind')
-        if path.exists() or path.is_symlink():
-            raise Conflict('file still present after unlink')
-        expiry_files.prune_empty(path, Path(roots[name]).resolve())
+        try:
+            name = r['namespace']
+            if name not in roots:
+                authority = db.metadata('namespace:' + name)
+                if not authority or not Path(authority['root']).is_dir():
+                    raise Conflict('catalog root unavailable, cannot verify physical absence')
+                roots[name] = authority['root']
+            path = safe_path(roots[name], r['path'])
+            if r['kind'] == 'FILE':
+                # A link count or timestamp change is not a content change.
+                # Every file must still match the approved bytes at unlink.
+                _unlink(path, checksums.get(r['document_key'], r['digest']))
+            elif r['kind'] == 'SQLITE':
+                if r['document_key'] not in checksums or any(path.parent.glob(path.name + '-*')):
+                    raise Conflict('missing SQLite identity, or journal recovered')
+                _unlink(path, checksums[r['document_key']])
+            elif r['kind'] == 'LINK':
+                if path.is_symlink() and os.readlink(path) == r['link_target']:
+                    path.unlink()
+                elif path.exists() or path.is_symlink():
+                    raise Conflict('link target changed before expiration')
+            else:
+                raise Conflict('unsupported catalog file kind')
+            if path.exists() or path.is_symlink():
+                raise Conflict('file still present after unlink')
+            expiry_files.prune_empty(path, Path(roots[name]).resolve())
+        except (Conflict, ValueError):
+            counts['held:documents'] += 1
+            continue
         removed.append(r['document_key'])
     _remove(db, 'document_recycling', 'document_key', keys)
     return _remove(db, 'documents', 'document_key', removed)
 
 
-def _unlinks(db, keys):
+def _unlinks(db, keys, counts):
     removed = 0
     for r in selected(db, 'SELECT p.digest FROM pending_unlinks p LEFT JOIN blobs b ON b.digest=p.digest '
                       'WHERE b.digest IS NULL AND p.digest IN ', keys):
-        removed += _unlink(db.blobs.path(r['digest']), r['digest'])
+        try:
+            removed += _unlink(db.blobs.path(r['digest']), r['digest'])
+        except Conflict:
+            # The registered object is gone. Never unlink unknown bytes in its place.
+            counts['held:unrecognized_files'] += 1
     _remove(db, 'pending_unlinks', 'digest', keys)
     return removed
 
 
-def _orphans(db, keys):
+def _orphans(db, keys, counts):
     registered = {r['digest'] for r in selected(db, 'SELECT digest FROM blobs WHERE digest IN ', [k[0] for k in keys])}
     count = 0
     for digest, modified in keys:
         path = db.blobs.path(digest)
         if digest not in registered and path.exists() and path.stat().st_mtime_ns == modified:
-            count += _unlink(path, digest)
+            try:
+                count += _unlink(path, digest)
+            except Conflict:
+                counts['held:orphans'] += 1
     return count
 
 
@@ -427,24 +489,36 @@ def _apply(db, scope, stream, recovery, selection):
             keys = [k for k, _ in page]
             with _batch(db, scope):
                 if table == 'bridge':
-                    counts[table] += expiry_files.remove_bridge(scope, keys)
+                    counts[table] += expiry_files.remove_bridge(scope, keys, counts)
                 elif table == 'replaced_selections':
-                    counts[table] += expiry_files.retire_selections(db, keys, selection)
+                    counts[table] += expiry_files.retire_selections(db, keys, selection, counts)
                 else:
-                    counts[table] += expiry_files.retire_backups(db, keys, recovery)
+                    counts[table] += expiry_files.retire_backups(db, keys, recovery, counts)
                 _progress(db, selection, number, counts)
             continue
         keys = [k for k, _ in page if _eligible(scope, table, k)]
+        if table == 'entity_versions' and keys:
+            # A page of just 256 old reviews may own hundreds of thousands
+            # of links. Yield to new writers and pins between small groups.
+            groups = list(_version_groups(db, keys))
+            for index, group in enumerate(groups, 1):
+                with _batch(db, scope):
+                    counts[table] += _drop(db, table, _matching(db, table, group))
+                    _progress(db, selection, number if index == len(groups) else number - 1, counts)
+            continue
         files = table in ('documents', 'blobs')
         with _batch(db, scope):
             if table == 'orphans':
-                counts[table] += _orphans(db, keys) if keys else 0
+                counts[table] += _orphans(db, keys, counts) if keys else 0
             elif keys:
                 rows = _matching(db, table, keys)
                 if table == 'review_requirements':
                     rows = [r for r in rows if r['resolved_ms'] is not None or
                             (r['entity_key'], r['cause_key'], r['cause_version']) not in scope.review_causes]
-                counts[table] += _drop(db, table, rows)
+                removed = _drop(db, table, rows)
+                counts[table] += removed
+                if table == 'blobs' and len(rows) > removed:
+                    counts['held:referenced'] += len(rows) - removed
             # A file retirement will be repeated after a crash. Its SQL intent
             # is already durable. Only mark the page complete after unlink.
             _progress(db, selection, number - int(files), counts)
@@ -454,15 +528,15 @@ def _apply(db, scope, stream, recovery, selection):
                 retained = [k[0] for k, _ in page if k[0] not in ids]
                 if table == 'documents':
                     _remove(db, 'document_recycling', 'document_key', retained)
-                    counts[table] += _documents(db, ids, {k[0]: k[3] for k in keys if len(k) == 4})
+                    counts[table] += _documents(db, ids, {k[0]: k[3] for k in keys if len(k) == 4}, counts)
                 else:
                     _remove(db, 'pending_unlinks', 'digest', retained)
-                    counts['unlinked'] += _unlinks(db, ids)
+                    counts['unlinked'] += _unlinks(db, ids, counts)
                 _progress(db, selection, number, counts)
     raise Conflict('expiration selection has no terminal record')
 
 
-def apply(db, path, *, approved_digest, recovery):
+def apply(db, path, *, approved_digest, recovery, recovery_digest=None):
     """Local administration only. Always intersect the approved set with fresh uses."""
     path = Path(path)
     if (not HASH.fullmatch(approved_digest or '') or path.is_symlink()
@@ -470,6 +544,8 @@ def apply(db, path, *, approved_digest, recovery):
         raise Conflict('exact approved expiration manifest required')
     with backup.content_lock(db):
         recovered = backup.verify(recovery)
+        if recovery_digest is not None and recovered['database_sha256'] != recovery_digest:
+            raise Conflict('verified recovery was replaced before collection')
         with gzip.open(path, 'rb') as stream:
             header = json.loads(next(stream))
             if (header.get('database') != identity_of(db) or header.get('format') != FORMAT
@@ -487,4 +563,6 @@ def apply(db, path, *, approved_digest, recovery):
             if pending:
                 raise Conflict('physical cleanup requires resumption')
             db.execute('DELETE FROM expiry_progress WHERE singleton=1 AND selection=%s', (approved_digest,))
-        return {'approved': approved_digest, 'removed': result, 'verification': 'REFERENCES_AND_FILES_CHECKED'}
+        held = {k[5:]: result.pop(k) for k in tuple(result) if k.startswith('held:')}
+        return {'approved': approved_digest, 'removed': result, 'held': held,
+                'verification': 'REFERENCES_AND_FILES_CHECKED'}

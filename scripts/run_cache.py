@@ -13,7 +13,7 @@ FIELDS = ('run_id', 'commit', 'resume_context', 'status', 'started_at', 'finishe
 
 JST = timezone(timedelta(hours=9))
 CURRENT = 'expiry-host-current.json'
-FORMAT = 'BTC_RUNTIME_WORK_V1'
+FORMAT = 'BTC_RUNTIME_USE_V2'
 MAX_ITEMS = 256
 MAX_BYTES = 32 * 1024 * 1024
 CHANGED = object()
@@ -72,7 +72,7 @@ def _folder(root):
     return folder
 
 
-def _reserved_releases(root):
+def _installation_releases(root):
     # An installation is code, not disposable data. Only regenerated
     # interpreter files outside its export manifest can be considered.
     releases = root / 'releases'
@@ -87,13 +87,29 @@ def _reserved_releases(root):
         if path.exists():
             record = json.loads(path.read_bytes())
             reserved.update((record['commit'], record.get('previous')))
-    for path in (root / 'runs').glob('*.json'):
-        if path.is_symlink():
-            raise ValueError('unverified run pin')
-        run = json.loads(path.read_bytes())
-        if not _closed(run):
-            reserved.add(run['commit'])
     return reserved
+
+
+def _scan_runs(root, *, excluded_terminals=None):
+    """Collect active release pins and terminal candidates in one locked scan."""
+    reserved, pins = _installation_releases(root), []
+    if reserved is None and excluded_terminals is None:
+        return reserved, pins
+    for path in sorted((root / 'runs').glob('*.json')):
+        if path.is_symlink() or not path.is_file():
+            if reserved is not None:
+                raise ValueError('unverified run pin')
+            continue
+        raw = path.read_bytes()
+        run = json.loads(raw)
+        if reserved is not None and not _closed(run):
+            reserved.add(run['commit'])
+        elif (excluded_terminals is not None and terminal(run) != run and
+              path.name == hashlib.sha256(run['run_id'].encode()).hexdigest() + '.json'):
+            entry = [run['run_id'], hashlib.sha256(raw).hexdigest()]
+            if tuple(entry) not in excluded_terminals:
+                pins.append(entry)
+    return reserved, pins
 
 
 def _bytecode_source(path, package, reserved, exports):
@@ -123,8 +139,7 @@ def _bytecode_source(path, package, reserved, exports):
         return source
 
 
-def _bytecode(root):
-    reserved = _reserved_releases(root)
+def _bytecode(root, reserved):
     if reserved is None:
         return
     for package in sorted((root / 'releases').iterdir()):
@@ -139,7 +154,7 @@ def _bytecode(root):
                        info.st_mtime_ns, _digest(source)], info.st_size
 
 
-def _selection(root, excluding=()):
+def _selection(root, excluding=(), *, only=None, skipped=None):
     folder = _folder(root)
     prior = {k: set() for k in ('files', 'terminal', 'bytecode')}
     for path in excluding:
@@ -150,64 +165,66 @@ def _selection(root, excluding=()):
             raise ValueError('different runtime')
         for k in prior:
             prior[k].update(map(tuple, sealed.get(k, [])))
-    files, pins, size = [], [], 0
-    for run in sorted(folder.iterdir()) if folder.is_dir() else []:
-        if run.is_symlink():
-            raise ValueError('unexpected linked runtime work owner')
-        if not run.is_dir() or not _owner(root, run.name):
-            continue
-        for path in _work(run):
-            info = path.stat()
-            entry = [run.name, str(path.relative_to(run)), _digest(path), info.st_mtime_ns]
-            if tuple(entry) not in prior['files']:
-                files.append(entry)
-                size += info.st_size
-    for path in sorted((root / 'runs').glob('*.json')):
-        if path.is_symlink() or not path.is_file():
-            continue
-        raw = path.read_bytes()
-        row = json.loads(raw)
-        if (terminal(row) != row and
-                path.name == hashlib.sha256(row['run_id'].encode()).hexdigest() + '.json'):
-            entry = [row['run_id'], hashlib.sha256(raw).hexdigest()]
-            if tuple(entry) not in prior['terminal']:
-                pins.append(entry)
-    compiled = []
-    for entry, length in _bytecode(root):
-        if tuple(entry) not in prior['bytecode']:
-            compiled.append(entry)
-            size += length
+    files, size = [], 0
+    if only is not None and (Path(only).name != only or only in ('', '.', '..')):
+        raise ValueError('invalid original work identity')
+    runs = [folder / only] if only is not None else sorted(folder.iterdir()) if folder.is_dir() else []
+    for run in runs:
+        try:
+            if run.is_symlink():
+                raise ValueError('unexpected linked runtime work owner')
+            if not run.is_dir() or not _owner(root, run.name):
+                continue
+            for path in _work(run):
+                info = path.stat()
+                entry = [run.name, str(path.relative_to(run)), _digest(path), info.st_mtime_ns]
+                if tuple(entry) not in prior['files']:
+                    files.append(entry)
+                    size += info.st_size
+        except (OSError, ValueError, KeyError, TypeError):
+            if skipped is None:
+                raise
+            skipped.add(run.name)
+    pins, compiled = [], []
+    if only is None:
+        reserved, pins = _scan_runs(root, excluded_terminals=prior['terminal'])
+        for entry, length in _bytecode(root, reserved):
+            if tuple(entry) not in prior['bytecode']:
+                compiled.append(entry)
+                size += length
     return {'root': str(root), 'files': files, 'terminal': pins, 'bytecode': compiled}, {
         'files': len(files), 'bytecode': len(compiled), 'logical_bytes': size, 'compact_terminal': len(pins)}
 
 
-def refresh(root, run, write):
-    """Discover residual work while holding the host lock, without granting approval."""
-    root = root.resolve()
-    folder = _folder(root)
-    path = root / 'maintenance' / CURRENT
-    if path.parent.is_symlink() or path.is_symlink():
-        raise ValueError('unexpected host maintenance link')
-    # A finished run can leave new working files. Also rescan once per
-    # business day to catch interrupted cleanup or late file creation.
-    if path.exists():
-        if not path.is_file():
-            raise ValueError('invalid host maintenance selection')
-        previous = path.stat()
-        checked = datetime.fromtimestamp(previous.st_mtime, JST).date()
-        last = json.loads(path.read_bytes())
-        if not isinstance(last, dict) or last.get('format') != FORMAT or last.get('root') != str(root):
-            raise ValueError('unrecognized host maintenance selection')
-        if run is not None and checked == datetime.now(JST).date():
-            own = folder / run['run_id']
-            if own.parent != folder or own.name != run['run_id']:
-                raise ValueError('invalid original work identity')
-            if not own.exists() and not own.is_symlink():
-                return None
-    selection, counts = _selection(root)
-    write(path, {'format': FORMAT, **selection})
-    state = 'AWAITING_CONFIRMATION' if any(selection[k] for k in ('files', 'terminal', 'bytecode')) else 'EMPTY'
-    return {**counts, 'state': state, 'manifest_sha256': _digest(path)}
+def release_completed(config, run, locked, write):
+    """Release the run after its terminal write and sweep residuals once per JST day.
+
+    The status file is never an input list for deletion. A lost result or
+    interrupted sweep is safe to retry from live owners on the next finish.
+    """
+    day = datetime.now(JST).date().isoformat()
+    with locked(config) as base:
+        root = base.resolve()
+        path = root / 'maintenance' / CURRENT
+        if path.parent.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError('unexpected host maintenance link')
+        last = json.loads(path.read_bytes()) if path.exists() else {}
+        full = not (last.get('format') == FORMAT and last.get('root') == str(root)
+                    and last.get('swept_day') == day and last.get('state') == 'COMPLETE')
+        skipped = set()
+        data, counts = _selection(root, only=None if full else run['run_id'], skipped=skipped)
+        # Mark a partial pass before releasing the lock. If interrupted, a
+        # different run's finish must discover the residual files as well.
+        status = {'format': FORMAT, 'root': str(root), 'day': day, 'full_scan': full}
+        write(path, {**status, 'state': 'RUNNING'})
+    totals = _release(config, root, data, locked, write)
+    state = 'DEFERRED' if skipped or totals['skipped_changed'] else 'COMPLETE'
+    result = {**counts, **totals, 'unverified_owners': len(skipped), 'state': state, 'full_scan': full}
+    with locked(config) as base:
+        if base.resolve() != root:
+            raise ValueError('runtime changed during cache release')
+        write(path, {**status, **result, 'swept_day': day if state == 'COMPLETE' else None})
+    return result
 
 
 def _file(root, folder, entry):
@@ -226,7 +243,8 @@ def _file(root, folder, entry):
 
 def _apply_batch(root, items, start, name, write, totals):
     folder = _folder(root)
-    reserved = _reserved_releases(root) if name == 'bytecode' else None
+    # Never reuse the preview's pins after releasing the host lock.
+    reserved = _scan_runs(root)[0] if name == 'bytecode' else None
     exports = {}
     size = 0
     index = start
@@ -313,6 +331,10 @@ def manage(config, manifest, locked, write, *, approved=None, excluding=()):
         data = json.loads(raw)
         if data['root'] != str(root):
             raise ValueError('different runtime')
+    return _release(config, root, data, locked, write)
+
+
+def _release(config, root, data, locked, write):
     # Release the enter/finish lock between batches. Never expand the
     # confirmed set. Missing files and compacted pins make restart safe.
     totals = {'removed': 0, 'compacted': 0, 'skipped_changed': 0}
@@ -323,12 +345,4 @@ def manage(config, manifest, locked, write, *, approved=None, excluding=()):
                 if base.resolve() != root:
                     raise ValueError('runtime changed during cache release')
                 index = _apply_batch(root, data[name], index, name, write, totals)
-    # Keep the operational preview current after a completed fixed batch,
-    # including when the process previously stopped after its last unlink.
-    current = root / 'maintenance' / CURRENT
-    if current.is_file() and manifest.resolve() != current:
-        with locked(config) as base:
-            if base.resolve() != root:
-                raise ValueError('runtime changed during cache release')
-            refresh(root, None, write)
     return totals

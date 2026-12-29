@@ -4,7 +4,7 @@
 
 ## 公开取证
 
-按当前实有变化核 BTC 跨市场数据。先核 `v.closed_hour`。各场所 dataset 指向原始快照，rows 给末个已闭合小时，missing_times 标示缺口，separate 需按需另取。没有专属观察期，只需补最近完整小时或五分钟线时，用 `await h.observe([{step_seconds:3600,count:2,venues},{step_seconds:300,count:2,venues}])`，按当前服务时点确定上下界。场所、根数、周期按问题选择，不额外等待未来样本。预先确定的观察起止仍按原时段取证，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段。先核整批终点。固定小时区间属于本轮未冻结市场、已开始且距指定整点不超过 30 秒，整批最多等待一次，闭合后按原时段取。其余未来终点提示段号，整批未提交。未到期的指定区间保留原时段，已闭合项独立核验。通过后按原次序登记，最后重读当前公开内容和 changes.key。主机对单段返回 NOT_SUBMITTED 只指该段，此前已登记内容按原身份核对。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
+按当前实有变化核 BTC 跨市场数据。先核 `v.closed_hour`。各场所 dataset 指向原始快照，rows 给末个已闭合小时，missing_times 标示缺口，separate 需按需另取。没有专属观察期，只需补最近完整小时或五分钟线时，用 `await h.observe([{step_seconds:3600,count:2,venues},{step_seconds:300,count:2,venues}])`，按当前服务时点确定上下界。场所、根数、周期按问题选择，不额外等待未来样本。预先确定的观察起止仍按原时段取证，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段。先核整批终点。固定小时或五分钟区间属于本轮未冻结市场、已开始且距指定闭合点不超过 30 秒，整批最多等待一次，闭合后按原时段取。其余未来终点提示段号，整批未提交。未到期的指定区间保留原时段，已闭合项独立核验。通过后按原次序登记，最后重读当前公开内容和 changes.key。主机对单段返回 NOT_SUBMITTED 只指该段，此前已登记内容按原身份核对。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
 
 公开研判先查 `holding_inputs` 和同轮 `holding_input_gaps`。`NO_RECEIPT` 仅表示未取得原件，先查原生采集是否已发起。`NATIVE_READ_FAILED` 与 `UNUSABLE_RECEIPT` 分别表示读取失败与原件不适用，只对可能改判的缺项继续查证。区块时点晚于行情截止的质押量仅作带时间的新观察，不能回填截止时点。
 
@@ -409,7 +409,14 @@ conclusion 写唯一首选和动作，choice.reason 写使它胜过备选的事�
 
 公开风险先行投递时，在同一获准工具编排内解析回执、把原请求字节直接交给已核目的地，回读正文在该编排内核对并登记。公开研判上下文只接收投递身份、状态和核对结果，不打印 request_body、个人段落或完整回读。按[正式服务的原生投递回执接口](../../../service/README.md#原生投递回执)登记工具受理、绑定实际原请求并核对其完成正文。投递回执和源稿保留原身份。效果无法确认时沿原尝试保留 UNKNOWN。明确拒绝时只停止对应发送，沿原证据保留义务。失败及未知范围、回读和更正按[当前交付方法](market-reporting.md#当前交付)处理。
 
-接收会话已满只限制该地址的后续投递。原生返回 `detail.code=conversation_too_large` 时先核原锚点后是否有本次请求。明确未派发且没有相反的受理或请求绑定证据时登记 BLOCKED 和原错误码。发出与否不确定时记 UNKNOWN。已有 `dispatch_blocked` 的后续轮继续核独立判断、反馈与保护，记录应报内容及限制，不向满额目标生成新的发送尝试。核完原尝试和全部独立事项后，可用 `h.closeIfBlocked` 明确提交应报判断并核读本轮结束回执。此操作不核销应发义务。只在用户另行指定接收会话后沿核实的新配置恢复，先按当前判断重评未结反馈。不得补发过期正文或跨目的地复用已送达凭证。
+接收会话已满只限制该物理地址。原生返回 `detail.code=conversation_too_large` 时核原锚点之后的实际请求。明确未派发，而且没有相反的受理或绑定证据时登记 BLOCKED 和原错误码。来源未明、发送超时或未读到回复均只查原尝试。不得删除旧聊天或挪用其他已有聊天。
+
+**私人日报自动续接**
+
+1. 取本轮采用后的 `const check=await h.checks()`。有满载证据时取 `let job=await h.receiver(check.f)`，PREPARE 可恢复，仅准备普通空白聊天，不提交。RECONCILE 只核上次创建，使用 `await h.receiver(check.f,job)` 恢复实际登记，或带上已知的新会话 ID。未核实原结果前不再新建。
+2. PREPARE 由本轮原生模型直接使用可用的 Computer Use 网页工具。先用当前原生 ChatGPT 接口核原会话，打开已登录 Chrome 的 https://chatgpt.com/ 新标签，核侧栏原链接与 job.previous.thread_id 一致，使用项目外的普通个人聊天，无共享、非临时、非工作模式。只在空白输入框填 job.marker。核对无误后取 job=await h.receiver(check.f,job)，仅新返回 CREATE 时在同一页发送一次。RECONCILE、超时和未知均只查证原操作。网页不得出现账户、政策或报告。核「收到」及正式 /c/ 地址。仍是 local-chatgpt 或结果未知时只核此页、同一标记与原生历史。网页会话操作遵循宿主调用规则。
+3. 取实际新会话 ID，调用 `await h.receiver(check.f,job,threadId)`。适配器核原账户、私人列表、首轮标记与已完成回复。仅 BOUND 后按实际代数把新聊天命名为「资产配置与交易系统｜正式日报（序号）」，重读反馈。首次新地址核不到时查原创建，保留义务，明确拒绝停止对应动作，不跨账户、不另建任务。
+4. first_report_due 时把最近一次实收作为内部底稿，提交当下独立可读的完整六模块，不缩写，不重放过期稿。按最新决定覆盖仍有效的义务，真实风险单独及时处理。投递前用当前 feedback.receiver 读取锚点，并与本次 begin_delivery 返回的 destination 逐项一致后才发。跨轮证据使用每个 attempt.destination。以实际请求和完成正文核销，旧会话保留原实收与原结果。
 
 同轮核收用 `const r=await h.attempt(report_id,attempt_id)`。传本次 begin_delivery 的两个原值。先核 r.status，DELIVERED 仅核时间和回执。发送中或待核时，r.body 是原冻结正文，r.attempt.anchor_ref 是原游标，r.attempt.request?.request_ref 是已核请求。只查同一目标的原请求和实际回复，原生请求体取实际 userMessage。不得由冻结正文推造请求、替代实收或重发。跨轮采用后从 f.reconcile 双键定位原尝试。
 

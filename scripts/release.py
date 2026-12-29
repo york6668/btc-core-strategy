@@ -392,22 +392,19 @@ def finish(config, run_id):
         run = read(path)
         if run.get('run_id') != run_id or run.get('status') not in ('ACTIVE', 'FINISHED'):
             raise ValueError('invalid original run identity or state')
-        cache = None
+        from run_cache import release_completed, terminal
         if run['status'] == 'ACTIVE':
             run.update(_completion_receipts(config, run))
             run.update(status='FINISHED', finished_at=datetime.now(timezone.utc).isoformat())
-            from run_cache import refresh, terminal
             write(path, terminal(run))
-            try:
-                cache = refresh(root, run, write)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
-                # The formal outcome has already been saved. A failed cache
-                # scan must not cause resubmission of an assessment or send.
-                cache = {'state': 'PREVIEW_FAILED', 'error': type(exc).__name__}
-        return {'run_id': run_id, 'status': 'FINISHED', 'commit': run['commit'],
-                **({'host_cache': cache} if cache else {}),
-                'finished_at': run.get('finished_at'),
-                **{k: run[k] for k in ('receipt_links_status', 'receipt_links', 'unlinked_report_ids') if k in run}}
+    try:
+        cache = release_completed(config, run, locked, write)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        # No repeated analysis or delivery on a host maintenance error.
+        cache = {'state': 'CLEANUP_FAILED', 'error': type(exc).__name__}
+    return {'run_id': run_id, 'status': 'FINISHED', 'commit': run['commit'],
+            'host_cache': cache, 'finished_at': run.get('finished_at'),
+            **{k: run[k] for k in ('receipt_links_status', 'receipt_links', 'unlinked_report_ids') if k in run}}
 
 
 def data_arguments(config, command):

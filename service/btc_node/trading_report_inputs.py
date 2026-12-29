@@ -414,6 +414,20 @@ def _shared_limit(document, records, protected=()):
     common_funding, common_funding_risk = [], []
     if all(results[s]['decision'] == 'UNRESOLVED' and
            (results[s].get('account_constraint') or {}).get('kind') == 'FUNDING_GAP' for s in scheduled):
+        # Rendering separates sentences with whitespace. Match the entire
+        # adopted funding risk, never just a common fragment of distinct risks.
+        risks = [results[s].get('material_risk') or '' for s in scheduled]
+        lines = sentences(risks[0])
+        if (lines and len(set(lines)) == len(lines)
+                and all(results[s]['account_constraint'].get('reason') == risks[0] == results[s].get('material_risk')
+                        for s in scheduled)
+                and all(line.endswith(('。', '！', '？', '.')) and line not in paired
+                        and line not in shared + criteria + common_cost and line not in source[topup]
+                        and all(sentences(source[s]).count(line) == 1 for s in scheduled)
+                        and not any(path in {'allocation.' + s for s in scheduled} and line in quote
+                                    for path, quote in protected)
+                        for line in lines)):
+            common_funding_risk = lines
         for field in ('amount_reason', 'gap'):
             for line in sentences(results[scheduled[0]].get(field) or ''):
                 if (not line.endswith(('。', '！', '？', '.')) or line in paired
@@ -429,7 +443,6 @@ def _shared_limit(document, records, protected=()):
                 # Clarity about the risk itself must survive consolidation.
                 # A shared funding gap is a joint risk only if every basket
                 # independently adopted it as its entire risk statement.
-                risks = [results[s].get('material_risk') or '' for s in scheduled]
                 if field == 'gap' and all(risk == line for risk in risks):
                     common_funding_risk.append(line)
                 elif not any(line in sentences(risk) for risk in risks):

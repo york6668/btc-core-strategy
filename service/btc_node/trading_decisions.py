@@ -2762,20 +2762,24 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         applied_policy['entry_reference'] = entry
 
 
-def adopt_personal(database, *, subject, expected_version, market, policy, result, evidence, run,
+def adopt_personal(database, public, inputs, /, *, subject, expected_version, policy, result, evidence, run,
                    market_refs=('conclusion',)):
     require_economic_reason(result, measured=bool(policy.get('account_view')), allow_position_scope=subject == POSITION_SUBJECT)
     objects = Entities(database)
-    public = _bound_record(objects, market, current=True)
-    if public['kind'] != 'DECISION' or public['scope'] != 'PUBLIC':
+    # Portfolio members share a single verified view inside the serialized writer.
+    # Standalone decisions must still resolve the original binding and all live checks.
+    if inputs is None:
+        public = _bound_record(objects, binding(public), current=True)
+    if public['kind'] != 'DECISION' or public['scope'] != 'PUBLIC' or not public['active']:
         raise ValueError('personal decisions require an independently frozen public judgement')
     as_of = _time(run.get('known_at'), 'frozen knowledge cutoff')
     if public['known_ms'] > as_of or _time(public['payload']['result']['valid_until'], 'market expiry') <= as_of:
         raise Conflict('the public judgement is outside the applicable decision window')
-    state = decision_state(database, public, at=run['known_at'])
-    if state['status'] != 'CURRENT':
-        raise Conflict('the public judgement requires reassessment before personal adoption')
-    inputs = market_inputs(database, public, at=run['known_at'], state=state)
+    if inputs is None:
+        state = decision_state(database, public, at=run['known_at'])
+        if state['status'] != 'CURRENT':
+            raise Conflict('the public judgement requires reassessment before personal adoption')
+        inputs = market_inputs(database, public, at=run['known_at'], state=state)
 
     def references():
         if (not isinstance(market_refs, (list, tuple)) or not market_refs

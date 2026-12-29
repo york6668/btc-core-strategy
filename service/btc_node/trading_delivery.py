@@ -45,6 +45,121 @@ def _channel(destination):
     return identity('trading-report-destination', validate_destination(destination)['thread_id'])
 
 
+def _receiver(report):
+    # The original channel owns the baseline and obligations. Each frozen
+    # edition and its native attempt own a separate, immutable physical target.
+    return report.get('receiver', report.get('destination'))
+
+
+def _route_key(destination):
+    return 'trading.receiver.' + _channel(destination)
+
+
+def receiver(db, destination):
+    route = db.metadata(_route_key(destination)) or {}
+    return {'receiver': route.get('receiver', destination), 'receiver_generation': route.get('generation', 1),
+            'first_report_due': bool(route.get('first_report_due'))}
+
+
+def _private_thread(row):
+    _exact(row, 'id kind isWork projectId', 'native personal chat metadata')
+    if (row['kind'] != 'chatgpt' or row['isWork'] is not False or row['projectId'] is not None
+            or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', _text(row['id'], 'native chat id'))):
+        raise Conflict('require a normal private ChatGPT chat outside projects in the original account')
+    return {'thread_id': row['id']}
+
+
+def rotate_receiver(db, destination, *, run_ref, report_id, attempt_id, proof=None, creation_marker=None, initial_marker=None):
+    """Reserve one creation per verified full receiver, or bind an actual native readback.
+
+    Called inside the original writer transaction. No prompt or account
+    contents are copied to a chat until its new identity has been verified.
+    """
+    from secrets import token_hex
+    key = _route_key(destination)
+    route = db.metadata(key) or {'generation': 1, 'receiver': destination, 'retired': []}
+    current = route['receiver']
+    if 'project_id' in current or 'project_id' in destination:
+        raise Conflict('cannot move a project-bound report to a personal chat')
+    block = capacity_block(db, destination)
+    if not block or (block['report_id'], block['attempt_id']) != (report_id, attempt_id):
+        raise Conflict('this full-conversation receipt is no longer the current one')
+    row = _by_id(db, report_id, REPORT)
+    report = row['payload']
+    if not row['active'] or _receiver(report) != current or report['destination'] != destination:
+        raise Conflict('full-chat receipt belongs to another physical or logical destination')
+    pending = route.get('pending')
+    if pending and (pending['attempt_id'] != attempt_id or pending['report_id'] != report_id):
+        raise Conflict('reconcile the original pending receiver creation')
+    if proof is not None and creation_marker is not None:
+        raise Conflict('a creation authorization is separate from a native readback')
+    if not pending:
+        if proof is not None or creation_marker is not None:
+            raise Conflict('reserve the new private receiver before binding')
+        if initial_marker is not None and route['generation'] != 1:
+            raise Conflict('initial receiver was already replaced')
+        marker = initial_marker or ('正式日报接收 ' + token_hex(8).upper() + '，请只回复收到')
+        pending = {'attempt_id': attempt_id, 'report_id': report_id, 'marker': marker,
+                   'run_ref': run_ref, 'reserved_at': stamp()}
+        db.metadata(key, {**route, 'pending': pending}, write=True)
+    job = {'marker': pending['marker'], 'previous': current, 'generation': route['generation'] + 1,
+           'reserved_at': pending['reserved_at']}
+    if 'after' not in pending:
+        if proof is not None:
+            raise Conflict('verify the original receiver and prepare the empty page first')
+        if initial_marker is None and creation_marker is None:
+            return {'action': 'PREPARE', **job}
+        if (initial_marker or creation_marker) != pending['marker']:
+            raise Conflict('use the original private receiver marker')
+        # Only this transition can authorize a submit. A browser that fails
+        # to open or sign in leaves PREPARE freely resumable.
+        pending = {**pending, 'after': block['checked_at'] if initial_marker else stamp()}
+        db.metadata(key, {**route, 'pending': pending}, write=True)
+        return {'action': 'CREATE' if not initial_marker else 'VERIFY', **job, 'reserved_at': pending['after']}
+    if proof is None:
+        return {'action': 'RECONCILE', **job, 'reserved_at': pending['after']}
+    _exact(proof, 'previous next created_ms completed_ms checked_at marker reply request_ref reply_ref',
+           'private receiver confirmation')
+    new = _private_thread(proof['next'])
+    refs = [proof['request_ref'], proof['reply_ref']]
+    if (_private_thread(proof['previous']) != current or new == current or new == destination
+            or _channel(new) in route['retired'] or proof['marker'] != pending['marker']
+            or proof['reply'] != '收到' or any(not isinstance(r, str) or not r.strip() for r in refs)
+            or refs[0] == refs[1] or type(proof['created_ms']) is not int or type(proof['completed_ms']) is not int
+            or not millis(pending['after']) <= proof['created_ms'] <= proof['completed_ms']
+            <= millis(proof['checked_at']) <= millis()):
+        raise Conflict('verify the original recipient and the one matching new private chat before binding')
+    for other in _records(db, destination):
+        if (other.get('report_id') != report_id and other.get('status') in ('SENDING', 'UNKNOWN')
+                and set(other.get('obligation_ids', ())) & set(report['obligation_ids'])):
+            raise Conflict('resolve the overlapping original send before changing receivers')
+    # Only a positive non-dispatch allows an existing notice to be released.
+    # A revised or delivered notice must never be reopened.
+    for identifier in report['obligation_ids']:
+        notice = _by_id(db, identifier, OBLIGATION)
+        value = notice['payload']
+        if notice['active'] and value['status'] == 'OPEN' and value['report_id'] == report_id:
+            released = {**value, 'report_id': None}
+            if (value.get('subject') == 'spot' and (value.get('change') or {}).get('impact') == 'PLAN'
+                    and (value.get('decision') or {}).get('object_id') == trading_portfolio.OBJECT_ID):
+                # Once this edition is retired it will no longer be in the active outbox.
+                # Preserve the exact verified comparison, never a guessed receipt.
+                try:
+                    plan = trading_portfolio.bound(Entities(db), value['decision'])
+                    if _unsent_spot(db, value, plan, [report]):
+                        released['unserved_comparison'] = _comparison_identity(value)
+                except (Conflict, FileNotFoundError, KeyError, ValueError, TypeError):
+                    pass  # Release the notice, but keep the original feedback due.
+            _put(db, identifier, notice, released, 'Reassess unserved feedback on the new chat')
+    _put(db, report_id, row, report, 'Retire the proven non-dispatch on a full receiver',
+         active=False, dependencies=_body_dependency(report))
+    db.metadata(key, {'generation': route['generation'] + 1, 'receiver': new, 'first_report_due': True,
+                      'retired': [*route['retired'], _channel(current)], 'bound_at': stamp(),
+                      'evidence': {'attempt_id': attempt_id, 'proof_digest': fingerprint(encode(proof)),
+                                   'request_ref': refs[0], 'reply_ref': refs[1]}}, write=True)
+    return {'action': 'BOUND', **receiver(db, destination)}
+
+
 def _identifier(value, prefix):
     value = _text(value, 'business record identity')
     if not value.startswith(prefix) or not HASH.fullmatch(value[len(prefix):]):
@@ -138,7 +253,8 @@ def receipt_link(report, run_ref, destination):
     attempt = report.get('attempt') or {}
     archived = 'artifact_digest' in report
     if (report.get('status') != 'DELIVERED' or report.get('text_match') not in {'EXACT', 'PLATFORM_URL_MARKUP'}
-            or not thread or thread != destination['thread_id'] or not message or not request or request == message
+            or not thread or (archived and thread != destination['thread_id'])
+            or not message or not request or request == message
             or receipt.get('schema') != 'BTC_CLOUD_READBACK_V5' or receipt.get('absence_confirmed') is not False
             or not receipt.get('attempt_id') or reply.get('parent_request_ref') != request
             or reply.get('role') != 'assistant' or reply.get('completed') is not True
@@ -150,7 +266,7 @@ def receipt_link(report, run_ref, destination):
     else:
         binding = attempt.get('request') or {}
         if (not report.get('run_ref') or message == attempt.get('anchor_ref')
-                or target != report.get('destination') or binding.get('request_ref') != request
+                or report.get('destination') != destination or target != _receiver(report) or binding.get('request_ref') != request
                 or any(obj.get('attempt_id') != receipt['attempt_id'] or obj.get('destination') != target
                        for obj in (attempt, binding))):
             return None
@@ -670,14 +786,7 @@ def basket_change(base, member):
             'before': before, 'after': after}
 
 
-def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None):
-    if (not base or not portfolio or portfolio['payload']['market'] != market
-            or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
-        return []
-    displayed = trading_report.displayed_modules(base)['allocation']
-    previously_shown = {r['object_id']: r for r in base.get('decisions', ())}
-    objects = Entities(db)
-    changes = []
+def _spot_change(base, portfolio, displayed, unchanged_spot_risk=None):
     spot = portfolio['payload'].get('spot_discipline')
     prior_spot = base.get('allocation_terms', {}).get('spot') or {}
 
@@ -709,10 +818,22 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
                       if not any(line in text for text in visible)), None)
         if not after:
             raise Conflict('explain the changed holding action or risk in the adopted holding assessment')
-        changes.append({'member': trading_decisions.binding(portfolio),
-                        'change': {'impact': 'PLAN' if plan_changed else 'RISK',
-                                   'base_report_id': base['report_id'], 'path': 'allocation.spot',
-                                   'before': displayed['spot'], 'after': after}})
+        return {'impact': 'PLAN' if plan_changed else 'RISK', 'base_report_id': base['report_id'],
+                'path': 'allocation.spot', 'before': displayed['spot'], 'after': after}
+    return None
+
+
+def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None):
+    if (not base or not portfolio or portfolio['payload']['market'] != market
+            or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
+        return []
+    displayed = trading_report.displayed_modules(base)['allocation']
+    previously_shown = {r['object_id']: r for r in base.get('decisions', ())}
+    objects = Entities(db)
+    changes = []
+    update = _spot_change(base, portfolio, displayed, unchanged_spot_risk)
+    if update:
+        changes.append({'member': trading_decisions.binding(portfolio), 'change': update})
     for subject, ref in portfolio['payload']['decisions'].items():
         prior = base.get('allocation_terms', {}).get(subject)
         before = displayed.get(subject)
@@ -1695,7 +1816,7 @@ def _capacity_block(record, at):
         code = 'conversation_too_large'
     if (code != 'conversation_too_large' or attempt.get('request_ref') or attempt.get('request')
             or (record.get('transport') or {}).get('status') in ('ACCEPTED', 'PROCESSING')
-            or attempt.get('destination') != record.get('destination')
+            or attempt.get('destination') != _receiver(record)
             or not receipt.get('checked_at') or millis(receipt['checked_at']) > millis(at)):
         return None
     _non_dispatch(record, receipt)
@@ -1748,9 +1869,10 @@ def context(db, *, destination, at=None, readback=False):
             if readback and record.get('status') in ('SENDING', 'UNKNOWN', 'CORRECTION_REQUIRED'):
                 record = {**record, 'body': _body(db, record)}
             reconcile.append(record)
-    delivered_today = bool(credited and millis(credited['completed_at']) <= millis(at))
+    route = receiver(db, destination)
+    delivered_today = bool(credited and millis(credited['completed_at']) <= millis(at) and not route['first_report_due'])
     blocked = _channel_block(reconcile, destination, at)
-    return {'day': day, 'daily_due': not delivered_today, 'last_delivered': last,
+    return {**route, 'day': day, 'daily_due': not delivered_today, 'last_delivered': last,
             **({'dispatch_blocked': blocked} if blocked else {}),
             'obligations': obligations, 'pending': pending, 'reconcile': reconcile,
             'due_obligation_ids': [item['obligation_id'] for item in obligations if item['status'] == 'OPEN'
@@ -1759,7 +1881,7 @@ def context(db, *, destination, at=None, readback=False):
 
 
 def require_report(db, *, subject, trigger_ref, reason, kind='UPDATE', due_at=None, legacy_destination=None,
-                   decision=None, scope=None, change=None):
+                   decision=None, scope=None, change=None, assessed_change=False):
     _text(subject, 'feedback subject')
     _text(trigger_ref, 'original feedback trigger')
     _text(reason, 'why feedback is needed')
@@ -1768,7 +1890,7 @@ def require_report(db, *, subject, trigger_ref, reason, kind='UPDATE', due_at=No
     due_at = stamp(due_at) if due_at is not None else None
     return _require_obligation(db, kind=kind, subject=subject, trigger_ref=trigger_ref,
                                reason=reason, due_at=due_at, legacy_destination=legacy_destination, decision=decision,
-                               scope=scope, change=change)
+                               scope=scope, change=change, assessed_change=assessed_change)
 
 
 def _obligation_id(value):
@@ -1861,6 +1983,23 @@ def _recurring_basket_change(db, prior, payload, identifier):
                 and basket_change(report_base(db, payload['destination']), member) == payload['change'])
 
 
+def _recurring_spot_change(db, prior, payload, identifier):
+    old = prior['payload']
+    resolution = old.get('resolution') or {}
+    if (payload.get('subject') != 'spot' or payload['decision'].get('object_id') != trading_portfolio.OBJECT_ID
+            or prior['active'] or prior['object_id'] != identifier
+            or old.get('status') != 'SUPERSEDED' or old.get('change') != payload['change']
+            or old.get('destination') != payload['destination']
+            or resolution.get('kind') not in ('SPOT_REPLACED_BEFORE_DISPATCH', 'SPOT_REVERTED_BEFORE_DISPATCH')
+            or payload['decision']['version'] <= resolution['portfolio']['version']):
+        return False
+    current = trading_portfolio.current(db)
+    base = report_base(db, payload['destination'])
+    return bool(base and trading_portfolio.effective(current, stamp()) and current['digest'] == payload['trigger_ref']
+                and trading_decisions.binding(current) == payload['decision']
+                and _spot_change(base, current, trading_report.displayed_modules(base)['allocation']) == payload['change'])
+
+
 def _notice_identity(db, payload, target):
     identifier = _obligation_id(payload)
     prior = _existing_obligation(db, payload, target)
@@ -1873,7 +2012,8 @@ def _notice_identity(db, payload, target):
         if item.get('recurrence_of') == identifier and item.get('destination') == target:
             current = _by_id(db, item['obligation_id'], OBLIGATION)
             return current['object_id'], current
-    if prior and _recurring_basket_change(db, prior, payload, identifier):
+    if prior and (_recurring_basket_change(db, prior, payload, identifier)
+                  or _recurring_spot_change(db, prior, payload, identifier)):
         payload['recurrence_of'] = identifier
         identifier = _obligation_id(payload)
         prior = Entities(db).get('DELIVERY', identifier)
@@ -1881,7 +2021,7 @@ def _notice_identity(db, payload, target):
 
 
 def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legacy=None, legacy_destination=None,
-                        decision=None, scope=None, change=None):
+                        decision=None, scope=None, change=None, assessed_change=False):
     payload = {'subject': subject, 'trigger_ref': trigger_ref, 'reason': reason, 'kind': kind, 'due_at': due_at,
                'created_at': stamp(), 'report_id': None, 'status': 'OPEN'}
     if decision is not None:
@@ -1896,6 +2036,8 @@ def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legac
     if prior:
         return prior['payload']
     payload['obligation_id'] = identifier
+    if assessed_change and subject == 'spot' and change and change['impact'] == 'PLAN':
+        payload['unserved_comparison'] = _comparison_identity(payload)
     if legacy is not None:
         payload['legacy'] = legacy
     _put(db, identifier, None, payload, 'Record required feedback')
@@ -1914,7 +2056,7 @@ def attempt_review(db, *, destination, run_ref, attempt):
     report = row['payload']
     sent = report.get('attempt') or {}
     if (report['report_id'] != attempt['report_id'] or _channel(report['destination']) != _channel(destination)
-            or sent.get('destination') != report['destination'] or sent.get('run_ref') != run_ref
+            or sent.get('destination') != _receiver(report) or sent.get('run_ref') != run_ref
             or sent.get('attempt_id') != _text(attempt['attempt_id'], 'original attempt id')):
         raise Conflict('match this run, destination, report and exact send attempt')
     state = report['status']
@@ -1930,7 +2072,7 @@ def attempt_review(db, *, destination, run_ref, attempt):
     binding = {k: sent[k] for k in ('attempt_id', 'anchor_ref', 'started_at')}
     if original:
         binding['request'] = {k: original[k] for k in ('request_ref', 'request_started_at')}
-    return {**result, 'destination': report['destination'], 'attempt': binding,
+    return {**result, 'destination': _receiver(report), 'attempt': binding,
             'body_hash': report['body_hash'], 'body': _body(db, report),
             'transport': report.get('transport'), 'unconfirmed': report.get('unconfirmed')}
 
@@ -2066,20 +2208,22 @@ def covered_updates(notices, destination, decisions, document, body):
 
 
 def _frozen_id(destination, body_hash, document, obligation_ids, decisions, complete, support,
-               supersedes, decision_coverage, position_line):
+               supersedes, decision_coverage, position_line, receiving=None):
     parts = [destination, body_hash, document, sorted(obligation_ids), decisions, complete, support,
              supersedes['report_id'] if supersedes else None]
     if decision_coverage:
         parts.append(decision_coverage)
     if position_line:
         parts.append(position_line)
+    if receiving is not None and receiving != destination:
+        parts.append({'receiver': receiving})
     return REPORT + identity(*parts)
 
 
 def _intact_edition(db, report):
     key = _frozen_id(report['destination'], report['body_hash'], report['document'], report['obligation_ids'],
                      report['decisions'], report['complete'], report.get('support'), report.get('supersedes'),
-                     report.get('decision_coverage'), report.get('position_line'))
+                     report.get('decision_coverage'), report.get('position_line'), _receiver(report))
     return key == report['report_id'] and trading_report.render(report['document']) == _body(db, report)
 
 
@@ -2122,8 +2266,11 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
     if (not isinstance(decision_coverage, dict) or not decision_coverage.keys() <= set(obligation_ids)
             or any(not isinstance(value, dict) for value in decision_coverage.values())):
         raise ValueError('decision coverage requires an original obligation and its exact displayed explanation')
+    route = receiver(db, destination)
+    if route['first_report_due'] and not support and (not complete or (document.get('presentation') or {}).get('shorten')):
+        raise Conflict('send the complete current edition to the new receiver before intraday excerpts')
     key = _frozen_id(destination, body_hash, document, obligation_ids, decisions, complete, support,
-                     supersedes, decision_coverage, position_line)
+                     supersedes, decision_coverage, position_line, route['receiver'])
     prior = Entities(db).get('DELIVERY', key)
     if prior:
         return {**prior['payload'], 'body': body}
@@ -2179,6 +2326,8 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
                'decisions': decisions, 'obligation_ids': obligation_ids, 'reason': reason,
                'run_ref': run_ref, 'complete': complete, 'status': 'PENDING', 'created_at': stamp(), 'attempt': None,
                'attempt_count': 0, 'supersedes': supersedes}
+    if route['receiver'] != destination:
+        payload['receiver'] = route['receiver']
     if feedback_assessment is not None:
         payload['feedback_assessment'] = {**feedback_assessment, 'report_id': key}
     if support is not None:
@@ -2228,6 +2377,8 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
         return {'report_id': report_id, 'ready_to_send': False, 'status': value['status'],
                 'attempt_id': (value.get('attempt') or {}).get('attempt_id')}
     _require_dispatchable(db, destination)
+    if _receiver(value) != receiver(db, destination)['receiver']:
+        raise Conflict('recompose the previous receiver draft using current decisions and verified obligations')
     if not value.get('document', {}).get('public_market'):
         raise Conflict('recompose this unsent draft with independently frozen public sections and its original obligations')
     _check_report_base(db, destination, value['document']['base_report_id'])
@@ -2264,7 +2415,7 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
     value = {key: item for key, item in value.items()
              if key not in {'transport', 'unconfirmed', 'partial_readback', 'receipt', 'text_match'}}
     attempt_id = 'sha256:' + identity(report_id, number)
-    attempt = {'attempt_id': attempt_id, 'destination': value['destination'], 'anchor_ref': anchor_ref,
+    attempt = {'attempt_id': attempt_id, 'destination': _receiver(value), 'anchor_ref': anchor_ref,
                'run_ref': run_ref, 'started_at': stamp()}
     if hedge_check:
         attempt['hedge_check'] = hedge_check
@@ -2273,7 +2424,7 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
     value = {**value, 'attempt': attempt, 'attempt_count': number, 'status': 'SENDING'}
     _put(db, report_id, row, value, 'Reserve one native send attempt', dependencies=_body_dependency(value))
     return {'report_id': report_id, 'attempt_id': attempt_id, 'ready_to_send': True, 'status': 'SENDING',
-            'destination': value['destination'], 'request_body': _request_body(_body(db, value)),
+            'destination': _receiver(value), 'request_body': _request_body(_body(db, value)),
             'started_at': attempt['started_at']}
 
 
@@ -2287,7 +2438,8 @@ def _attempt_receipt(receipt, value, *, checked):
     attempt = value['attempt']
     if attempt is None or receipt.get('attempt_id') != attempt['attempt_id']:
         raise Conflict('readback belongs to another send attempt')
-    if 'destination' in receipt and receipt['destination'] != value['destination']:
+    if (attempt.get('destination') != _receiver(value)
+            or ('destination' in receipt and receipt['destination'] != attempt['destination'])):
         raise Conflict('readback belongs to another destination')
     if not millis(attempt['started_at']) <= millis(receipt[checked]) <= millis():
         raise Conflict('readback time is outside its original attempt')
@@ -2306,7 +2458,7 @@ def _request_binding(db, value, receipt, *, body=None):
             or receipt['anchor_ref'] != attempt['anchor_ref'] or request_ref == attempt['anchor_ref']
             or _message_text(_text(receipt['request_body'], 'actual native request body')) != _message_text(_request_body(body))):
         raise Conflict('native request does not match the original frozen send')
-    owner_key = 'trading.request.' + identity(_channel(value['destination']), request_ref)
+    owner_key = 'trading.request.' + identity(_channel(_receiver(value)), request_ref)
     existing = db.metadata(owner_key)
     if existing and existing != attempt['attempt_id']:
         raise Conflict('native request is already bound to a different send attempt')
@@ -2390,6 +2542,9 @@ def _finalize_feedback(db, value, receipt):
     destination = value['destination']
     delivered = {'report_id': report_id, 'completed_at': assistant['completed_at'],
                  'receipt_ref': assistant['record_ref']}
+    route = db.metadata(_route_key(destination))
+    if (route and route.get('first_report_due') and value['complete'] and _receiver(value) == route['receiver']):
+        db.metadata(_route_key(destination), {**route, 'first_report_due': False}, write=True)
     previous = db.metadata(_last_key(destination))
     if _later_display(delivered, previous):
         db.metadata(_last_key(destination), delivered, write=True)
@@ -2754,19 +2909,93 @@ def _reverted_basket(objects, item, base, portfolio):
             'checked_at': stamp()}
 
 
+def _comparison_identity(item):
+    # Keep only the identity of an automatically assessed change for the
+    # lifetime of its notice. The underlying run material can expire earlier.
+    return identity('ASSESSED_SPOT', item['obligation_id'], item['decision'], item['change'],
+                    item['trigger_ref'], item['reason'], item['created_at'], item['destination'])
+
+
+def _unsent_spot(db, item, original, reports):
+    """A blocked attempt remains the channel's evidence, even after its action changes."""
+    from .trading import material_key
+    if not item['report_id']:
+        if item.get('unserved_comparison'):
+            return not reports and item['unserved_comparison'] == _comparison_identity(item)
+        assessment = (db.metadata(material_key(original['source_ref'])) or {}).get('feedback_assessment') or {}
+        return (not reports and assessment.get('recorded_by') == 'ASSESS_FEEDBACK'
+                and assessment.get('outcome') == 'REPORT_REQUIRED' and assessment.get('reason') == item['reason'])
+    if len(reports) != 1:
+        return False
+    report = reports[0]
+    doc = report['document']
+    assessment = report.get('feedback_assessment') or {}
+    if (report['report_id'] != item['report_id'] or report['destination'] != item['destination']
+            or report['obligation_ids'] != [item['obligation_id']] or report['run_ref'] != original['source_ref']
+            or item['decision'] not in report['decisions'] or report['complete'] or report.get('supersedes')
+            or report.get('superseded_by') or report.get('unconfirmed') or report.get('partial_readback')
+            or report['attempt_count'] != 1 or not _capacity_block(report, stamp())
+            or report['attempt']['run_ref'] != report['run_ref']
+            or doc['purpose'] != 'UPDATE' or doc['limited'] or doc['base_report_id'] != item['change']['base_report_id']
+            or assessment.get('report_id') != report['report_id'] or assessment.get('outcome') != 'REPORT_REQUIRED'
+            or assessment.get('obligation_ids') != report['obligation_ids'] or assessment.get('reason') != item['reason']
+            or not _intact_edition(db, report)):
+        return False
+    _check_decision_coverage(db, item, report['decisions'], _body(db, report),
+                             report.get('decision_coverage', {}).get(item['obligation_id']), document=doc)
+    return True
+
+
+def _superseded_spot(db, objects, item, base, portfolio, candidates, reports):
+    # Only the automatically compared action is replaceable. Separate risk
+    # judgements, manual excerpts and uncertain attempts remain outstanding.
+    if (item['change']['impact'] != 'PLAN' or item['decision']['version'] >= portfolio['version']
+            or item['change']['base_report_id'] != base['report_id']
+            or item['trigger_ref'] != item['decision']['digest'] or item['obligation_id'] != _obligation_id(item)
+            or not portfolio['payload'].get('spot_discipline') or not trading_portfolio.effective(portfolio, stamp())):
+        return None
+    displayed = trading_report.displayed_modules(base)['allocation']
+    change = _spot_change(base, portfolio, displayed)
+    if change == item['change']:
+        return None
+    proof = {'kind': 'SPOT_REVERTED_BEFORE_DISPATCH', 'base_report_id': base['report_id'],
+             'original': item['decision'], 'portfolio': trading_decisions.binding(portfolio), 'checked_at': stamp()}
+    if change:
+        # Adoption alone is insufficient. Keep the original obligation until
+        # registration of the replacement in the same writer transaction.
+        new = next((v for v in candidates if v['subject'] == 'spot' and v['change'] == change
+                    and not v['report_id'] and v['obligation_id'] not in reports
+                    and v['obligation_id'] == _obligation_id(v) and v['trigger_ref'] == v['decision']['digest']
+                    and v['decision']['object_id'] == trading_portfolio.OBJECT_ID
+                    and item['decision']['version'] < v['decision']['version'] <= portfolio['version']), None)
+        if not new or (new['decision'] != proof['portfolio'] and
+                       _spot_change(base, trading_portfolio.bound(objects, new['decision']), displayed) != change):
+            return None
+        proof.update(kind='SPOT_REPLACED_BEFORE_DISPATCH', replacement=new['obligation_id'])
+    original = trading_portfolio.bound(objects, item['decision'])
+    if (_spot_change(base, original, displayed) != item['change']
+            or not _unsent_spot(db, item, original, reports.get(item['obligation_id'], []))):
+        return None
+    return proof
+
+
 def reconcile_reverted_updates(db, destination, *, base=None, portfolio=None):
-    """Withdraw only automatic, unattached basket changes fully reversed against the same actual display."""
+    """Withdraw obsolete, provably unsent changes against the same actual display."""
     from .trading import MARKET
     entries = list(_records(db, destination))
-    attached = {key for report in entries for key in report.get('obligation_ids', ())}
+    reports = {}
+    for report in entries:
+        for key in report.get('obligation_ids', ()):
+            reports.setdefault(key, []).append(report)
     candidates = [item for item in entries if item.get('kind') == 'UPDATE' and item.get('status') == 'OPEN'
-                  and item.get('destination') == destination and item.get('report_id') is None
+                  and item.get('destination') == destination
                   and item.get('due_at') is None and not {'scope', 'legacy', 'public_risk', 'original_obligation'} & item.keys()
                   and (item.get('decision') or {}).get('kind') == 'PLAN'
-                  and item.get('obligation_id') not in attached and item.get('change')
+                  and item.get('change')
                   and item['change'].get('path') == 'allocation.' + item.get('subject', '')
                   and item['change'].get('impact') in ('PLAN', 'RISK', 'VALUE')
-                  and item['reason'] == item['change'].get('after')]
+                  and (item.get('subject') == 'spot' or (item.get('report_id') is None
+                       and item.get('obligation_id') not in reports and item['reason'] == item['change'].get('after')))]
     if not candidates:
         return
     objects = Entities(db)
@@ -2780,14 +3009,17 @@ def reconcile_reverted_updates(db, destination, *, base=None, portfolio=None):
         return
     for item in candidates:
         try:
-            proof = _reverted_basket(objects, item, base, portfolio)
+            if item['subject'] == 'spot':
+                proof = _superseded_spot(db, objects, item, base, portfolio, candidates, reports)
+            else:
+                proof = _reverted_basket(objects, item, base, portfolio)
         except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
             continue  # Missing bindings and incomplete terms cannot prove a reversion.
         if proof:
             key = item['obligation_id']
             notice = _by_id(db, key, OBLIGATION)
             _put(db, key, notice, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
-                 'Unsent basket change reverted to the last confirmed terms', active=False)
+                 'Unsent allocation change superseded against the last confirmed display', active=False)
 
 
 def reconcile_revised_updates(db, destination, at):

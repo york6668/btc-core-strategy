@@ -30,7 +30,7 @@ def _take(row, keys):
     return {k: row[k] for k in keys if k in row}
 
 
-def factors(db, snapshot, *, personal=False, policies=None, market=None):
+def factors(db, snapshot, *, personal=False, policies=None, market=None, account=None):
     """One set of numeric/semantic hashes per adopted phase, no snapshot history."""
     rows = {}
 
@@ -56,7 +56,10 @@ def factors(db, snapshot, *, personal=False, policies=None, market=None):
         add('input_gaps', snapshot.get('holding_input_gaps', {}), ['EVIDENCE'])
         return rows
     from . import trading_accounts
-    account = trading_accounts.snapshot(db, snapshot.get('account_snapshot')) or {}
+    if account is None:
+        account = trading_accounts.snapshot(db, snapshot.get('account_snapshot')) or {}
+    elif not snapshot.get('account_snapshot') or account.get('reference') != snapshot['account_snapshot']:
+        raise Conflict('personal changes require the account bound to this run')
     for name, policy in (policies or {}).items():
         add('policy/' + name, _take(policy, ('source', 'basis', 'kind', 'inputs', 'weights',
                                            'planned_date', 'deferred_until', 'amount')), [name, 'POLICY'])
@@ -79,12 +82,13 @@ def factors(db, snapshot, *, personal=False, policies=None, market=None):
     return rows
 
 
-def save(db, snapshot, *, personal=False, policies=None, market=None):
+def save(db, snapshot, *, personal=False, policies=None, market=None, account=None):
     phase = 'personal' if personal else 'public'
     method = decisions.ALLOCATION_METHOD if personal else decisions.MARKET_METHOD
     db.metadata('trading.baseline.' + phase,
                 {'method': method, 'release': snapshot['release'],
-                 'factors': factors(db, snapshot, personal=personal, policies=policies, market=market)}, write=True)
+                 'factors': factors(db, snapshot, personal=personal, policies=policies, market=market,
+                                    account=account)}, write=True)
 
 
 def refresh_required(snapshot, now):
@@ -127,7 +131,8 @@ def delta(db, run, snapshot, context, *, personal=False):
     from . import binance_prices
     now = millis()
     visible = binance_prices.current_histories(snapshot, now)
-    new = factors(db, visible, personal=personal, policies=policies, market=market)
+    new = factors(db, visible, personal=personal, policies=policies, market=market,
+                  account=context.get('account_snapshot') if personal else None)
     changes, refreshed, impacts = [], [], set()
     for k in sorted(old.keys() | new.keys()):
         if k not in old or k not in new or old[k]['value'] != new[k]['value']:

@@ -328,8 +328,8 @@ def holding_scope(view, selected, *, at):
     required = {a for a, row in holdings.items() if a not in trading_accounts.STABLECOINS and held_exposure(row)}
     by_valuation, by_account_mark = {}, {}
     unmatched = set(required)
-    for key, value in selected.items():
-        if not key.startswith('valuation/'):
+    for source_key, value in selected.items():
+        if not source_key.startswith('valuation/'):
             continue
         peers = set(value.get('assets', ()))
         for group in trading_accounts.COMMON_EXPOSURES.values():
@@ -339,13 +339,13 @@ def holding_scope(view, selected, *, at):
         covered = peers & required
         closed = covered.intersection(view.get('regular_closes', {}))
         if covered - closed and value.get('reference') and value.get('assessment'):
-            by_valuation[key] = sorted(covered - closed)
+            by_valuation[source_key] = sorted(covered - closed)
         if covered and (value.get('reference') is None or closed):
             marks = _holding_mark(view, value, required, at)
             if marks and value.get('reference') is not None:
                 marks = {k: v for k, v in marks.items() if k in closed}
             if marks:
-                by_account_mark[key] = marks
+                by_account_mark[source_key] = marks
     # Compare the combined carrying amount before rounding tiny balances.
     observations, total = {}, Decimal(0)
     for asset in sorted(unmatched):
@@ -766,9 +766,7 @@ def assessment(market, scopes, conclusion, primary, alternatives, interactions, 
 CHOICE_FIELDS = ('reason', 'alternative', 'opportunity_cost', 'risk', 'switch_when')
 
 
-def joint_choice(conclusion, arguments, records, assessed):
-    """One adopted recommendation. Commitments come only from the verified members."""
-    from .trading_proportional import BASKET_NAMES, aggregate
+def _choice_fields(conclusion, arguments):
     if not isinstance(arguments, dict) or set(arguments) != set(CHOICE_FIELDS) | {'response_needed'}:
         raise ValueError('choice needs reason, alternative, opportunity_cost, risk, response_needed and switch_when')
     response = arguments['response_needed']
@@ -781,6 +779,28 @@ def joint_choice(conclusion, arguments, records, assessed):
             raise ValueError(f'{fields[value]} 与 {name} 重复。conclusion 写首选动作，reason 写改变取舍的依据，'
                              'alternative 写真实备选，opportunity_cost 写放弃什么，risk 写风险，switch_when 写改判条件。')
         fields[value] = name
+    return choice
+
+
+def check_proposal(plan, choice, scopes):
+    """Report independent wording and funding issues before writing any members."""
+    def funding():
+        if not any(decisions.shared_funding(p, p.get('account_view')) for p in scopes.values()):
+            return
+        fields = {'conclusion': plan['conclusion'], **_scenario_fields(plan)}
+        if isinstance(choice, dict):
+            fields.update(('choice.' + key, choice.get(key)) for key in CHOICE_FIELDS)
+        invalid = [key for key, text in fields.items() if decisions.single_currency_funding(text)]
+        if invalid:
+            raise ValueError(', '.join(invalid) + ' ' + decisions.SHARED_FUNDING_REASON)
+
+    decisions.check_fields({'choice': lambda: _choice_fields(plan['conclusion'], choice), 'funding': funding})
+
+
+def joint_choice(conclusion, arguments, records, assessed):
+    """One adopted recommendation. Commitments come only from the verified members."""
+    from .trading_proportional import BASKET_NAMES, aggregate
+    choice = _choice_fields(conclusion, arguments)
     decisions.check_joint_reason(' '.join([conclusion, *choice.values()]), records)
     instructions = {}
     for subject, row in sorted(records.items()):
@@ -810,17 +830,24 @@ def joint_choice(conclusion, arguments, records, assessed):
         elif policy['kind'] == 'OPPORTUNITY':
             order['asset'] = policy['asset']
         instructions[subject] = order
-    return {'preferred': conclusion, **choice, 'response_needed': response, 'members': instructions,
+    return {'preferred': conclusion, **choice, 'response_needed': arguments['response_needed'], 'members': instructions,
             'spot': {k: v for k, v in assessed['spot_discipline'].items()
                      if k in ('decision', 'reductions', 'unresolved_assets', 'sale_terms')}}
 
 
-def scenario_effects(plan):
-    effects = [plan.get('primary', ''), *plan.get('alternatives', ())]
-    effects.extend(link['reason'] for link in plan.get('interactions', ()))
-    for overlay in plan.get('compensation', {}).values():
-        effects.extend((overlay['primary'], *overlay['alternatives']))
+def _scenario_fields(plan):
+    effects = {'primary': plan.get('primary', '')}
+    effects.update((f'alternatives[{i}]', value) for i, value in enumerate(plan.get('alternatives', ())))
+    effects.update((f'interactions[{i}].reason', link['reason']) for i, link in enumerate(plan.get('interactions', ())))
+    for subject, overlay in plan.get('compensation', {}).items():
+        effects[f'compensation.{subject}.primary'] = overlay['primary']
+        effects.update((f'compensation.{subject}.alternatives[{i}]', value)
+                       for i, value in enumerate(overlay['alternatives']))
     return effects
+
+
+def scenario_effects(plan):
+    return list(_scenario_fields(plan).values())
 
 
 def _selection(record):

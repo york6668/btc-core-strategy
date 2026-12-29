@@ -255,6 +255,8 @@ def _write_operation(database, request):
             # A lost admission response may have preceded a real launch.
             # An idempotent replay is never permission to launch again.
             return {**result, 'action': 'RECONCILE_EXISTING_NO_LAUNCH'}
+        if method == 'trading.receiver' and result.get('action') == 'CREATE':
+            return {**result, 'action': 'RECONCILE'}
         if method == 'trading.begin_delivery':
             return {**{k: v for k, v in result.items() if k != 'request_body'}, 'ready_to_send': False}
         return result
