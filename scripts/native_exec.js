@@ -1301,8 +1301,28 @@
           step_seconds, venues:[...venues]};
       });
     }
-    async function observe(windows=[]) {
+    function publicChecks(view,rates) {
+      const w = view.work, review = w.review || {}, prior = w.previous || {};
+      // Include the exact in-scope index. Never infer coverage from a
+      // previous conclusion, an unquoted series or a later receipt.
+      return {key:view.changes?.key,market_cutoff:view.market_cutoff,refreshed_from:view.refreshed_from,
+        valuation_review:w.valuation_review,replace_inputs:review.replace_inputs,
+        originals:w.run_originals ?? null,index:w.source_index ?? null,
+        fund_flow:{basis:w.fund_flow_basis ?? null,prior:prior.fund_flow ?? null,
+          window:prior.fund_flow_window ?? null,sources:w.source_index?.fund_flow_sources?.length ?? null},
+        rates:{question:review.rate_expectation_to_check ?? null,prior:prior.rate_expectation ?? null,
+          clocks:review.rate_evidence_clocks ?? null,originals:rates,
+          gaps:Object.fromEntries(Object.entries(rates).filter(([,r])=>r.status!=='OBSERVED')
+            .map(([key,r])=>[key,pick(r,['status','reason','next'])])),
+          timing:'按各自原件核取得及适用时点。有效利率不代替期货报价，后取资料不反填估价日。'},
+        writing:pick(view.writing || {},['previous_public','public_risk_updates','copy_ready'])};
+    }
+    async function observe(windows=[], rateRequests=[]) {
       if (!Array.isArray(windows)) throw Error('use an array of dated BTC windows');
+      if (!Array.isArray(rateRequests) || rateRequests.some(q=>!q || Object.keys(q).length!==1 ||
+            !Object.hasOwn(q,'source') || !['EFFR','CME_FED_FUNDS'].includes(q.source)) ||
+          new Set(rateRequests.map(q=>q.source)).size!==rateRequests.length)
+        throw error('NOT_SUBMITTED','public','利率按需选择 [{source:"EFFR"},{source:"CME_FED_FUNDS"}] 的不同原项。本批未取证。');
       // A later unclosed interval must not partially register an earlier
       // window in this call. The host validates each exact request as well.
       const checked = Date.now(), maxWait = 180000;
@@ -1353,10 +1373,21 @@
       for (const btc_window of windows) {
         observations.push(await get('public',{btc_window}));
       }
+      // Register only the requested originals, in order, before acquiring
+      // short-lived offers. A retrieval gap stays attached to its own series.
+      const rates = {};
+      for (const macro of rateRequests) {
+        const result = await get('public',{macro});
+        if (result?.requested?.source !== macro.source || !result.status ||
+            (result.status==='OBSERVED' && (result.evidence?.type!=='BLOB' ||
+              !/^[0-9a-f]{64}$/.test(result.evidence.digest) || !Number.isFinite(Date.parse(result.retrieved_at)))))
+          throw error('UNKNOWN','public','原件和查询身份不符，先核当轮 run_originals，勿重复取证。');
+        rates[macro.source] = result;
+      }
       const view = await get('public',{view:'work'});
-      return {observations, view};
+      return {observations,view,checks:publicChecks(view,rates)};
     }
-    async function offers(label, requests, windows=[]) {
+    async function offers(label, requests, windows=[], rateRequests=[]) {
       if (!Array.isArray(requests) || !requests.length || !/^[a-zA-Z0-9_-]{1,48}$/.test(label || '') ||
           requests.some(q=>!q || typeof q.symbol !== 'string'
             || !(q.currency === 'USD' ? /^[A-Z][A-Z0-9.-]{0,15}$/ : /^[A-Z0-9]{3,32}$/).test(q.symbol) || Object.keys(q).some(k=>!['symbol','currency','levels'].includes(k))
@@ -1364,7 +1395,7 @@
             || ('levels' in q && (q.currency || !Number.isInteger(q.levels) || q.levels<1 || q.levels>5000))) ||
           new Set(requests.map(q=>q.symbol)).size !== requests.length)
         throw Error('select distinct public symbols with optional USD or spot depth');
-      const {observations, view:before} = await observe(windows);
+      const {observations,view:before,checks} = await observe(windows,rateRequests);
       if (!Array.isArray(before.work.live_books)) throw Error('use public offers only before the market freeze');
       // Resolve only the exact public listing in this read. A token and
       // its underlying equity must never share a quote.
@@ -1408,7 +1439,7 @@
         if (book) books[q.symbol] = book;
         else gaps[q.symbol] ??= 'no current offer after collection';
       }
-      return {books,gaps,view,observations};
+      return {books,gaps,view,observations,checks:publicChecks(view,checks.rates.originals)};
     }
     // Economic checks and receipt-based samples run on separate clocks.
     // Only the service can decide which earlier tests still belong here.

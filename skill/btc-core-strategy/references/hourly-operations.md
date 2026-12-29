@@ -460,7 +460,7 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 有新结构化原件用 `const {view,evidence}=await h.sources('facts1',原件数组)`。每项为 `{source,url,observed_at,retrieved_at,content}`，保留实际 HTTPS 原地址、观察时点、取得时点与原文。登记后核 view.changes.key 和新事实，再构成判断。正文或 URL 不能当作 evidence。缺件只限制相关结论。既有原件直接按有效引用取，不重复登记。
 
-先看 `v.work.previous.rate_expectation`、`review.rate_evidence_clocks` 和 `review.replace_inputs`。按需用 `await h.get('public',{macro:{source:'EFFR'}})` 核纽约联储有效利率，`CME_FED_FUNDS` 取 CME 公报第一页。只用本轮正式接口或已有结构化原件，缺件不改用网页搜索、摘要或 HTML，不循环重取。新登记后刷新公开键。有效日、交易日和资料到手时间分别记录。只有实际期价原件在 known_at 前已取得、有效利率原件在资产估价截止前已取得时才交 fed_funds，两项 BLOB 均列入 rate_expectation.evidence。时点缺证时省略 fed_funds，在 baseline 写明限制，后取数字只作明确注明时间的敏感性分析，不代入原估值。
+先看 `v.work.previous.rate_expectation`、`review.rate_evidence_clocks` 和 `review.replace_inputs`。需补原件时选 `rate_expectation_to_check.macro` 原项数组，作为 h.observe 第二项或 h.offers 第四项。没有选择时不取。先逐一核 `checks.rates.originals`，逐项看缺失与时间，`checks.fund_flow` 同时给出有效的申赎原表范围，`checks.index` 给出原始引用。仅需单项时也可用 `await h.get('public',{macro:{source:'EFFR'}})` 核纽约联储有效利率，`CME_FED_FUNDS` 取 CME 公报第一页。只用本轮正式接口或已有结构化原件，缺件不改用网页搜索、摘要或 HTML，不循环重取。新登记后刷新公开键。有效日、交易日和资料到手时间分别记录。只有实际期价原件在 known_at 前已取得、有效利率原件在资产估价截止前已取得时才交 fed_funds，两项 BLOB 均列入 rate_expectation.evidence。时点缺证时省略 fed_funds，在 baseline 写明限制，后取数字只作明确注明时间的敏感性分析，不代入原估值。
 
 收到明确业务退回且返回了本轮原稿时，用 `const {view,key,body}=await h.draft('market','原标签')` 核输入与错误，按正确值修订后交 `h.market('新标签',key,body)`。键或采用条件变化时重评，原标签和未知操作均不重发。
 
