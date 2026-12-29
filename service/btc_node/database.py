@@ -85,7 +85,8 @@ class Database:
             yield self
             self.connection.commit()
         except BaseException:
-            self.connection.rollback()
+            if self.connection.open:
+                self.connection.rollback()
             raise
 
     @contextmanager
@@ -115,8 +116,9 @@ class Database:
         try:
             yield
         finally:
-            self.connection.rollback()
-            self.one('SELECT RELEASE_LOCK(%s) AS released', (lock,))
+            if self.connection.open:
+                self.connection.rollback()
+                self.one('SELECT RELEASE_LOCK(%s) AS released', (lock,))
 
     def reject_completed(self, operation_id):
         from .codec import fingerprint

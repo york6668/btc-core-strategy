@@ -12,7 +12,8 @@ import tempfile
 
 from .codec import Blobs, Conflict, encode, fingerprint_file, millis, sync_directory
 from .database import Database
-from .retention import Scope, pages
+from .retention import Scope, pages, BATCH
+from .lifecycle import checkpoint
 from . import schema
 
 FORMAT = 'BTC_LIVE_RECOVERY_V2'
@@ -33,7 +34,8 @@ def content_lock(db):
     try:
         yield
     finally:
-        db.one('SELECT RELEASE_LOCK(%s)', (lock,))
+        if db.connection.open:
+            db.one('SELECT RELEASE_LOCK(%s)', (lock,))
 
 
 def tables(db):
@@ -80,6 +82,53 @@ def _copy_page(pool, source, target, digests):
         pass
 
 
+def _discard_interrupted(scope, destination):
+    """A killed recovery writer cannot run TemporaryDirectory's cleanup."""
+    from .collection import identity_of
+    attempt = scope.db.metadata('maintenance.attempt') or {}
+    if (attempt.get('stage') != 'RECOVERY' or attempt.get('state') != 'RUNNING'
+            or destination.name != 'live-' + attempt.get('generation', '')
+            or destination.parent != Path(scope.db.settings['backup_directory'])):
+        return
+    for stage in destination.parent.glob('.building-*'):
+        marker = stage / 'building.json'
+        if (stage.is_symlink() or not stage.is_dir() or marker.is_symlink() or not marker.is_file()
+                or marker.stat().st_size > 4096):
+            continue
+        try:
+            header = json.loads(marker.read_bytes())
+        except ValueError:
+            continue
+        if (not isinstance(header, dict) or header.get('destination') != destination.name
+                or header.get('database') != identity_of(scope.db) or header.get('format') != FORMAT
+                or header.get('schema') != schema.VERSION or type(header.get('created_ms')) is not int
+                or not attempt['preview']['at_ms'] <= header['created_ms'] <= scope.at):
+            continue
+        # Only this interrupted generation, under the original content lock.
+        # Leave foreign names and links alone. The prior live set is elsewhere.
+        objects = stage / 'objects'
+        if objects.is_dir() and not objects.is_symlink():
+            for bucket in objects.iterdir():
+                if bucket.is_symlink() or not bucket.is_dir() or not re.fullmatch('[a-f0-9]{2}', bucket.name):
+                    continue
+                for index, path in enumerate(bucket.iterdir()):
+                    if index % BATCH == 0:
+                        checkpoint()
+                    if re.fullmatch('[a-f0-9]{62}', path.name) and not path.is_symlink() and path.is_file():
+                        path.unlink()
+                if not any(bucket.iterdir()):
+                    bucket.rmdir()
+            if not any(objects.iterdir()):
+                objects.rmdir()
+        for name in ('database.jsonl.gz', 'manifest.json'):
+            file = stage / name
+            if not file.is_symlink() and file.is_file():
+                file.unlink()
+        if all(path == marker for path in stage.iterdir()):
+            marker.unlink()
+            stage.rmdir()
+
+
 def write(scope, destination):
     """Copy immutable bytes after projection, never back up an expired store."""
     if scope.runs or scope.db.one("SELECT 1 FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
@@ -90,7 +139,13 @@ def write(scope, destination):
     if destination.exists():
         raise FileExistsError(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix='.building-', dir=destination.parent))
+    checkpoint(force=True)
+    _discard_interrupted(scope, destination)
+    with tempfile.TemporaryDirectory(prefix='.building-', dir=destination.parent) as temporary:
+        return _build(scope, Path(temporary), destination)
+
+
+def _build(scope, stage, destination):
     from .collection import identity_of
     header = {'format': FORMAT, 'created_ms': scope.at, 'schema': schema.VERSION,
               'database': identity_of(scope.db)}
@@ -102,6 +157,8 @@ def write(scope, destination):
         for table in sorted(tables(scope.db)):
             counts[table] = 0
             for row in scope.rows(table):
+                if counts[table] % BATCH == 0:
+                    checkpoint()
                 stream.write(encode({'table': table, 'row': row}))
                 counts[table] += 1
     if counts['blobs'] != len(scope.blobs) or counts['entity_versions'] != len(scope.versions):
@@ -109,6 +166,7 @@ def write(scope, destination):
     objects = Blobs(stage / 'objects')
     with ThreadPoolExecutor(max_workers=4) as pool:
         for group in pages(sorted(scope.blobs)):
+            checkpoint()
             _copy_page(pool, scope.db.blobs, objects, group)
     manifest = {**header, 'completed_ms': millis(), 'tables': counts,
                 'database_sha256': fingerprint_file(database)}
@@ -138,6 +196,8 @@ def verify(source, *, deep=True):
     if deep:
         counts = dict.fromkeys(manifest['tables'], 0)
         for table, row in rows(database, manifest):
+            if counts[table] % BATCH == 0:
+                checkpoint()
             counts[table] += 1
             if table == 'blobs':
                 digest = row['digest']

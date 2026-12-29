@@ -27,17 +27,41 @@ def start(db, *, release):
     if not release or (root.parent / 'current').resolve() != root / release:
         raise Conflict('acceptance requires the current installed release')
     prior = db.metadata('acceptance') or {}
-    if prior.get('method') == METHOD:
+    if prior.get('method') == METHOD and 'maintenance' in prior:
         return status(db)
     # Keep open duties and their original indices. Completed legacy checks
     # neither prove the new method nor keep their historical snapshots live.
-    defects = [item if not item.get('repair') else None for item in prior.get('defects', [])]
-    first = utc().astimezone(JST).date() + timedelta(days=1)
+    defects = [item if item and not item.get('repair') else None for item in prior.get('defects', [])]
+    transition = utc().astimezone(JST).date()
+    first = transition + timedelta(days=1)
+    # Preserve the interrupted day's receipt proofs, including activity on
+    # the previous destination. It can never fill one of the three full days.
+    prior_runs = prior.get('runs', {}).get(transition.isoformat(), {}) if prior.get('method') == METHOD else {}
     value = {'method': METHOD, 'cutover_ms': millis(), 'release': release,
              'first_full_day': first.isoformat(), 'required_days': 3,
-             'days': {}, 'runs': {}, 'defects': defects, 'criteria': list(CRITERIA)}
+             'days': {}, 'runs': {transition.isoformat(): prior_runs} if prior_runs else {},
+             'maintenance': {}, 'defects': defects, 'criteria': list(CRITERIA)}
     db.metadata('acceptance', value, write=True)
     return status(db)
+
+
+def observe_maintenance(db, attempt, capacity):
+    """Keep the measured result with the original acceptance day, even after midnight."""
+    state = db.metadata('acceptance') or {}
+    if state.get('method') != METHOD or 'maintenance' not in state:
+        return
+    day = attempt['day']
+    offset = (datetime.fromisoformat(day) - datetime.fromisoformat(state['first_full_day'])).days
+    if not 0 <= offset < state['required_days']:
+        return
+    result = attempt['result']
+    state['maintenance'][day] = {
+        'day': day, 'format': attempt['format'], 'state': attempt['state'],
+        'started_ms': attempt['started_ms'], 'finished_ms': attempt['finished_ms'],
+        'recovery': attempt['recovery'], 'selection': attempt['preview']['manifest_sha256'],
+        'verification': result['verification'], 'removed': result['removed'], 'held': result['held'],
+        'capacity': capacity, 'memory': result.get('memory')}
+    db.metadata('acceptance', state, write=True)
 
 
 def _trigger_ms(pin, ref, automation):
@@ -64,8 +88,6 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     if not state or state.get('method') != METHOD:
         return
     first = datetime.fromisoformat(state['first_full_day']).date()
-    if datetime.fromtimestamp(at / 1000, JST).date() < first:
-        return
     run = params['run_ref']
     from .trading import _registered_run
     pin = _registered_run(db, run)
@@ -74,7 +96,8 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     if trigger is None or trigger > at:
         return
     day = datetime.fromtimestamp(trigger / 1000, JST).date()
-    if not 0 <= (day - first).days < state['required_days']:
+    start_offset = -1 if 'maintenance' in state else 0
+    if not start_offset <= (day - first).days < state['required_days']:
         return
     stages = state['runs'].setdefault(day.isoformat(), {}).setdefault(run, {})
     # The binding authenticates the pair without retaining the raw operation
@@ -112,6 +135,11 @@ def observe(db, method, params, result, request_digest, result_digest, at):
                     confirmed = (db.metadata(material_key(run)) or {}).get('confirmed_reports', ())
                     if {'report_id': report_id, 'attempt_id': attempt} in confirmed:
                         entry['link'] = identity(result['receipt_link'])
+                        completed = receipt.get('assistant', {}).get('completed_at')
+                        if result.get('complete') and completed and result.get('created_at'):
+                            displayed = utc(completed).astimezone(JST).date()
+                            if displayed == utc(result['created_at']).astimezone(JST).date():
+                                entry['complete_day'] = displayed.isoformat()
                         # Preserve a small comparison proof only. Display of an
                         # older report must never certify this round's analysis.
                         document = result.get('document') or {}
@@ -210,8 +238,15 @@ def window(db, *, day):
         reasons.extend(_receipt_gaps(ref, pin, stages))
         runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural and complete,
                      'registered_ms': trigger, 'finished_at': pin.get('finished_at'), 'gaps': reasons, 'stages': stages})
+    maintenance = state.get('maintenance', {}).get(day)
+    measured = (maintenance or {}).get('capacity')
+    # Trigger date and actual receipt date can differ at midnight.
+    complete = sorted({entry['link'] for batch in state['runs'].values() for phases in batch.values()
+                       for entry in phases.get('record_delivery', {}).get('reports', {}).values()
+                       if entry.get('complete_day') == day and entry.get('link')})
     return {'day': day, 'timezone': 'Asia/Tokyo', 'start': stamp(begin), 'end_exclusive': stamp(end),
-            'runs': runs, 'capacity': next((r for r in (db.metadata('capacity.daily') or []) if r['day'] == day), None),
+            'runs': runs, 'maintenance': maintenance, 'complete_receipts': complete,
+            'capacity': measured or next((r for r in (db.metadata('capacity.daily') or []) if r['day'] == day), None),
             'pending_now': db.rows("SELECT operation_id,status FROM operations WHERE status<>'COMMITTED'"),
             'meaning': 'Verify actual decisions, delivery, gaps, and comparable usage independently of operation counts.'}
 
@@ -278,10 +313,16 @@ def record(db, *, day, checks):
     if reviewed['cli_mcp_runtime']['status'] != 'FAIL' and (not runs or any(
             set(row['gaps']) - {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED'} for row in runs)):
         raise Conflict('verify every observed run for this full natural day, including partial runs')
-    if reviewed['report_delivery']['status'] == 'PASS' and (not runs or any(
+    if reviewed['report_delivery']['status'] == 'PASS' and (not runs or not snapshot['complete_receipts'] or any(
             {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED', 'FEEDBACK_ASSESSMENT_MISSING'}.intersection(row['gaps'])
             for row in runs)):
         raise Conflict('an incomplete report or receipt cannot pass the delivery check')
+    if reviewed['retention_capacity']['status'] == 'PASS':
+        verified = snapshot.get('maintenance') or {}
+        if (verified.get('state') != 'COMPLETE' or verified.get('verification') != 'REFERENCES_AND_FILES_CHECKED'
+                or not verified.get('selection') or not verified.get('recovery')
+                or (verified.get('capacity') or {}).get('allocated_file_bytes_status') != 'MEASURED'):
+            raise Conflict('verify the original automatic collection, current references and measured file usage')
     state['days'][day] = {'reviewed_at': stamp(), 'checks': reviewed,
                           'snapshot_digest': db.put_blob(encode(snapshot)), 'valid': True}
     db.metadata('acceptance', state, write=True)
@@ -346,7 +387,7 @@ def repair(db, *, defect_index, release, reason, evidence_refs, preserve_window=
     if preserve_window:
         result['preserve_window'] = True
     else:
-        state.update(days={}, runs={}, cutover_ms=millis())
+        state.update(days={}, runs={}, maintenance={}, cutover_ms=millis())
         state['first_full_day']=(utc().astimezone(JST).date()+timedelta(days=1)).isoformat()
         state['release']=release
     if scoped:

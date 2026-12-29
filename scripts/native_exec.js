@@ -508,44 +508,62 @@
     // several operations together. Never re-submit a missing receipt.
     // Only release-owned instructions are read here. No directory walks,
     // dynamic paths, persistent cache, or request data in command arguments.
-    const reference = 'skill/btc-core-strategy/references/';
-    const guides = {'项目':'project-methods/AGENTS.md','闭环':reference+'closed-loop.md','决定':reference+'effective-decisions.md',
-                    '因子':'project-methods/价值因子.md'};
-    const topics = ['公开取证','市场采用','市场字段','产品估值','周期核对','账户与成本','定投与存量','补仓与资金',
-                    '保护','组合采用','有效复评','成稿与实收','原生投递回执'];
+    const topics = ['项目','闭环','决定','因子','行情核对','公开提交','个人提交','复评提交','交付提交',
+      '公开取证','市场采用','市场字段','产品估值','周期核对','账户与成本','定投与存量','补仓与资金',
+      '保护','组合采用','有效复评','成稿与实收','原生投递回执'];
     const manuals = new Map();
     async function guide(...names) {
-      if (!names.length) return [...Object.keys(guides),...topics];
-      const sections = [];
-      for (const name of new Set(names)) {
-        if (!Object.hasOwn(guides,name) && !topics.includes(name)) throw Error('choose an exact heading: ' + [...Object.keys(guides),...topics].join(', '));
-        const file = guides[name] || (name === '原生投递回执' ? 'service/README.md' : reference+'hourly-operations.md');
-        if (!manuals.has(file)) {
-          const r = await tools.exec_command({cmd:'/bin/cat '+quote(pin.release+'/'+file),
-            workdir:pin.project_dir,max_output_tokens:50000,yield_time_ms:30000});
-          if (r.exit_code !== 0 || !r.output?.startsWith('# ') || r.output.includes('tokens truncated'))
-            throw Error('read the original release instructions: '+file);
-          manuals.set(file,r.output);
+      if (!names.length) return [...topics];
+      const selected = [...new Set(names)];
+      if (selected.some(name=>!topics.includes(name)))
+        throw Error('choose an exact heading: '+topics.join(', '));
+      const missing = selected.filter(name=>!manuals.has(name));
+      if (missing.length) {
+        const r = await tools.exec_command({cmd:[...argv,'trading-guide',...missing].map(quote).join(' '),
+          workdir:pin.project_dir,login:false,max_output_tokens:50000,yield_time_ms:30000});
+        if (r.exit_code !== 0 || !r.output?.startsWith('{') || r.output.includes('tokens truncated'))
+          throw Error('select the relevant pinned chapters together; check the original command if incomplete');
+        const material = JSON.parse(r.output);
+        for (const name of missing) {
+          if (!/^#{1,3} /.test(material[name])) throw Error('missing original chapter: '+name);
+          manuals.set(name,material[name]);
         }
-        const document = manuals.get(file);
-        if (Object.hasOwn(guides,name)) {
-          sections.push(document.trim());
-          continue;
-        }
-        const level = ['市场字段','产品估值','周期核对','原生投递回执'].includes(name) ? '### ' : '## ';
-        const block = document.split(level === '### ' ? /(?=^#{2,3} )/m : /(?=^## )/m)
-          .find(t => t.startsWith(level+name+'\n'));
-        if (!block) throw Error('missing section '+name+' in '+file);
-        sections.push(block.trim());
       }
-      return sections.join('\n\n');
+      return selected.map(name=>manuals.get(name)).join('\n\n');
     }
+    const definitions = new Map();
     async function spec(...names) {
       // Read this pinned client's fields before the host binds receipts,
       // including public queries that are handled on the host itself.
-      const selected = [...new Set(names)];
-      if (selected.length > 6 || selected.some(k => typeof k !== 'string' || !/^[a-z_]{1,64}$/.test(k)))
-        throw Error('select up to six short method names from await h.spec()');
+      if (names.some(k=>typeof k !== 'string' || !/^[a-z_]{1,64}(\.[a-z_][a-z_0-9]{0,63})?$/.test(k)))
+        throw Error('use method names or method.field selections from h.spec()');
+      const selected = [...new Set(names.map(n=>n.split('.')[0]))];
+      if (selected.length > 6) throw Error('choose up to six methods from h.spec()');
+      const missing = selected.filter(k=>!definitions.has(k));
+      if (missing.length || !selected.length) {
+        const data = await readSpecs(missing);
+        if (!selected.length) return data;
+        for (const k of missing) {
+          if (!data[k]?.fields) throw Error('incomplete pinned definition for '+k);
+          definitions.set(k,data[k]);
+        }
+      }
+      const out = {};
+      for (const name of selected) {
+        const original = definitions.get(name);
+        if (names.includes(name)) {
+          out[name] = copy(original);
+          continue;
+        }
+        const keys = names.filter(x=>x.startsWith(name+'.')).map(x=>x.split('.')[1]);
+        const available = Object.keys(original.fields);
+        const unknown = keys.filter(k=>!Object.hasOwn(original.fields,k));
+        if (unknown.length) throw Error(name+' has no '+unknown.join(', ')+'. Fields: '+available.join(', '));
+        out[name] = copy({required:original.required,available,fields:pick(original.fields,keys)});
+      }
+      return out;
+    }
+    async function readSpecs(selected) {
       const r = await tools.exec_command({cmd:[...argv,'trading-fields',...selected].map(quote).join(' '),
         workdir:pin.project_dir, login:false, yield_time_ms:30000, max_output_tokens:60000});
       if (r.exit_code === 2 && r.output?.startsWith('{"unknown":')) {
@@ -676,9 +694,13 @@
       const record = reply?.market_binding ? reply.market : reply;
       const payload = record?.payload;
       if (!record?.digest || !payload || !record.kind || !Number.isInteger(record.version))
-        throw Error('use the successful market, portfolio or independent hedge receipt');
+        throw Error('use the original successful market, review, portfolio or independent hedge receipt');
       const identity = pick(record,['kind','object_id','version','digest','business_version']);
       const common = {identity, ...pick(reply,['version_labels','notification_status'])};
+      if (record.kind === 'REVIEW' && payload.subject && payload.condition_id && payload.outcome && payload.impact) {
+        return {...common,...pick(payload,['subject','condition_id','outcome','impact','revision_required',
+          'next_review_at','judgement_change','benchmark_comparison']),...pick(record,['also_reviewed'])};
+      }
       if (reply.market_binding) {
         if (!['kind','object_id','version','digest'].every(k => reply.market_binding[k] === identity[k]))
           throw Error('verify the original public decision and its binding before reading the account');
@@ -775,7 +797,7 @@
       if (part === 'funds') return {...binding,funding_rule,planning_funds:funds,prior_topup:w.prior_topup};
       if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
         market_keys:w.market_keys,cycle_evidence:w.cycle_evidence,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
-        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity','holdings']),
+        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity','holdings','forward_scenarios']),
         protection_due:view.protection_due};
       if (part !== 'main') throw Error('personal parts: main, positions, funds, prices, scenarios');
       const inputs = Object.entries(w.market_inputs || {});
@@ -804,15 +826,47 @@
           ...omit(hedge.account,['futures_refresh','native_spot','assets']),futures_refresh:current}},
         spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity']),sections:view.sections,parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
     }
+    // Combine the two public projections without repeating the same inputs.
+    // Personal displays include the actual checks that constrain reuse. The
+    // untouched work object remains the only source for a submission.
+    function sheet(view) {
+      if (!view?.work || !view.changes?.key) throw Error('use the original work view');
+      const main = concise(view);
+      if (view.work.previous) {
+        const pricing = concise(view,'prices');
+        const prices = Object.fromEntries(Object.entries(pricing).filter(([k,v]) =>
+          !Object.hasOwn(main,k) || JSON.stringify(main[k]) !== JSON.stringify(v)));
+        return {...main,prices};
+      }
+      const {members,policies,review,spot_comparisons,linked_conditions,...shared} = main;
+      const subjects = new Set([members,policies,review,spot_comparisons].flatMap(rows=>Object.keys(rows || {})));
+      const coverage = Object.fromEntries([...subjects].map(subject=>[subject,{
+        ...omit(members?.[subject] || {},['subject']),policy:policies?.[subject],
+        review:review?.[subject],comparison:spot_comparisons?.[subject]
+      }]));
+      const hold_change_usd = Object.fromEntries(Object.entries(view.work.spot?.forward_scenarios || {})
+        .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
+          [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
+            pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
+      return {...shared,coverage,linked_conditions,hold_change_usd,
+        review_required_for_reuse:'CONTINUE / READY / UNRESOLVED. Changed terms require a new decision.'};
+    }
     function closed(view, periods) {
       // Unscheduled comparisons end at an already closed interval. Never
       // turn the earlier report's follow-up timestamps into a new wait.
       const now = view?.changes?.checked_ms;
       const cutoff = Date.parse(view?.market_cutoff);
       if (!Number.isSafeInteger(now) || !Number.isSafeInteger(cutoff) || cutoff > now ||
-          cutoff % 3600000 || view.changes.expired || view.changes.refresh_required ||
-          !Array.isArray(periods) || !periods.length)
-        throw Error('use the current public work view and selected closed periods');
+          cutoff % 3600000 || view.changes.expired || view.changes.refresh_required)
+        throw Error('read the current public work view before selecting closed periods');
+      if (periods === undefined) {
+        // The clock alone proves no coverage. Return the actual observation
+        // alongside the two boundaries, without issuing a fresh request.
+        return {checked_ms:now,hour_end:view.market_cutoff,five_minute_end:new Date(now-now%300000).toISOString(),
+          ...pick(view,['closed_hour','gaps','limitations'])};
+      }
+      if (!Array.isArray(periods) || !periods.length)
+        throw Error('choose closed periods as [{step_seconds,count,venues}]');
       return periods.map(({step_seconds, count, venues}) => {
         if (![300,3600].includes(step_seconds) || !Number.isInteger(count) || count < 1 || count > 240 ||
             !Array.isArray(venues) || !venues.length || new Set(venues).size !== venues.length)
@@ -1132,17 +1186,28 @@
     async function portfolio(label,key,body) {
       if (!key || !Array.isArray(body?.decisions))
         throw Error('supply p.changes.key and the decisions array');
-      const phrasing = new Map();
+      const phrasing = new Map(), issues = [];
       for (const name of ['conclusion','reason','alternative','opportunity_cost','risk','switch_when']) {
         const value = name === 'conclusion' ? body.conclusion : body.choice?.[name];
         if (typeof value !== 'string' || !value.trim()) continue;
-        if (phrasing.has(value.trim())) throw error('NOT_SUBMITTED','portfolio_decision',
-          phrasing.get(value.trim())+' 与 '+name+' 重复。首选动作、依据、备选、代价、风险和改判条件要各自说清。');
+        if (phrasing.has(value.trim())) issues.push(phrasing.get(value.trim())+' 与 '+name+' 重复');
         phrasing.set(value.trim(), name);
       }
       const {reuse:confirmed=[]} = body;
       if (!Array.isArray(confirmed))
         throw Error('h.portfolio takes reuse as a list of confirmed subjects. Omit it when assessing every member');
+      for (const subject of confirmed) {
+        const review = body.member_reviews?.[subject];
+        if (!review?.reason?.trim?.()) issues.push(subject+' 缺独立复核理由');
+        if (!['CONTINUE','READY','UNRESOLVED'].includes(review?.relation))
+          issues.push(subject+' 复用须确认为 CONTINUE、READY 或 UNRESOLVED。实际改变安排时移出 reuse 并提交新决定');
+      }
+      for (const entry of body.decisions) {
+        if (confirmed.includes(entry?.subject)) issues.push(entry.subject+' 不能同时复用并重评');
+        if (Object.hasOwn(body.member_reviews?.[entry?.subject] || {},'review_basis'))
+          issues.push(entry.subject+' 重评使用本轮市场依据，去掉旧 review_basis');
+      }
+      if (issues.length) throw error('NOT_SUBMITTED','portfolio_decision',issues.join('。'));
       const assessed = body.spot_discipline?.assessments;
       if (Object.hasOwn(body.spot_discipline || {},'decision') || !assessed ||
           typeof assessed !== 'object' || Array.isArray(assessed))
@@ -1436,7 +1501,7 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, pricing, copy,
+      open, get, put, fields, guide, spec, sheet, concise, adopted, closed, observe, market, hedge, portfolio, books, compare, monthly, pricing, copy,
       offers, sale, checks, receiver, attempt, sample, measured, assess, preview,
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),

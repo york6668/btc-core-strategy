@@ -96,6 +96,46 @@ def _compare(low, high, target, rate):
     return 'ABOVE_THRESHOLD' if rate else 'COVERS_COST_ONLY'
 
 
+def _supply_test(facts, price, currency):
+    """Current supply is a sensitivity. It already includes historical burns."""
+    observation = facts.get('circulating') or {}
+    if observation.get('unit') != 'BNB':
+        return None
+    supply = Decimal(observation['value'])
+    if supply <= 0:
+        raise ValueError('circulating supply must be positive')
+    return {'required_balances': dec._amount_text(price * supply), 'currency': currency,
+            'per_additional_bnb': dec._amount_text(price)}
+
+
+def _offer_test(asset, drivers, levels, rate, target):
+    """Reprice the operating hurdle at the actual order size. Never infer a fair value."""
+    result = {'basis': 'REQUIRED_RETURN' if rate else 'COST_ONLY'}
+    currency = levels['currency']
+    if asset == 'BNB':
+        test = _supply_test(drivers.get('facts', {}), target, currency)
+        if test:
+            result['flat_supply_sensitivity'] = test
+    entry = drivers['entry']
+    if entry['unit'] == currency:
+        # This compares a reference with the actual fill and both fees.
+        # Spread and price movement are not interchangeable with commission.
+        result['break_even_vs_reference_pct'] = dec._amount_text(
+            (Decimal(levels['break_even_after_fees']) / Decimal(entry['value']) - 1) * 100)
+    if not drivers.get('cases') or entry['unit'] != currency:
+        return result
+    thresholds = ('required_sticky_balances',) if asset == 'BNB' else (
+        'required_free_cash_flow', 'required_collections')
+    hurdle = {}
+    for scenario, case in drivers['cases'].items():
+        hurdle[scenario] = {}
+        for end in ('low', 'high'):
+            computed = _required(asset, _numbers(case[end]['assumptions']), target)
+            hurdle[scenario][end] = {k: dec._amount_text(computed[k]) for k in thresholds}
+    result['required_by_scenario'] = hurdle
+    return result
+
+
 def compare_offer(terms, case):
     """The fee-free public reference can never stand in for the live leg's net cost."""
     from .trading_recovery import terminal_cost
@@ -111,12 +151,15 @@ def compare_offer(terms, case):
         rate = Decimal(drivers['return_pct'])
         levels = terminal_cost(case, asset, rate)
         outcome[asset] = {**levels, 'comparison': 'UNRESOLVED'}
-        if not drivers.get('cases') or levels.get('gap'):
+        if levels.get('gap'):
+            continue
+        target = Decimal(levels['minimum_terminal_value'] or levels['break_even_after_fees'])
+        outcome[asset]['operating_hurdle'] = _offer_test(asset, drivers, levels, rate, target)
+        if not drivers.get('cases'):
             continue
         if estimate.get('currency') != levels['currency']:
             outcome[asset]['gap'] = 'TERMINAL_CURRENCY_MISMATCH'
             continue
-        target = Decimal(levels['minimum_terminal_value'] or levels['break_even_after_fees'])
         ceiling = max(Decimal(c['high']['supported_value']) for c in drivers['cases'].values())
         floor = min(Decimal(c['low']['supported_value']) for c in drivers['cases'].values())
         outcome[asset]['comparison'] = _compare(floor, ceiling, target, rate)
@@ -225,29 +268,16 @@ def assess(db, asset, raw, sources, valuation, at):
                   minimum_terminal_value=dec._amount_text(target) if rate else None)
     if target <= 0:
         raise ValueError('the minimum terminal value must be positive')
-    if asset == 'BNB' and facts.get('circulating', {}).get('unit') == 'BNB':
-        # A sensitivity, not a forecast of unchanged supply. Supply already
-        # reflects past burns. Only forward flows enter the dated scenarios.
-        supply = Decimal(facts['circulating']['value'])
-        if supply <= 0:
-            raise ValueError('circulating supply must be positive')
-        output['flat_supply_sensitivity'] = {
-            'required_balances': dec._amount_text(target * supply), 'currency': price['unit'],
-            'per_additional_bnb': dec._amount_text(target)}
+    if asset == 'BNB' and (test := _supply_test(facts, target, price['unit'])):
+        output['flat_supply_sensitivity'] = test
     cases = raw.get('cases', {})
     if gaps:
         if not valuation.get('holding_value_gap'):
             raise Conflict('state the decision-changing economic gap for ' + asset)
         if cases or valuation.get('holding_estimate'):
             raise Conflict('incomplete drivers cannot support a point estimate')
-        # A known denominator can still expose the required demand.
-        if asset == 'BNB' and all(facts.get(k, {}).get('value') is not None
-                                  and facts[k].get('unit') == 'BNB' for k in ('circulating','burn','release')):
-            supply = sum(Decimal(facts[k]['value']) * sign for k, sign in (
-                ('circulating', 1), ('burn', -1), ('release', 1)))
-            if supply <= 0:
-                raise ValueError('invalid implied circulating supply')
-            output['required_sticky_balances'] = dec._amount_text(target * supply)
+        # Dated facts are not forward flows. Apply changes to supply only
+        # in independently supported scenarios with an explicit horizon.
         return output
     if not isinstance(cases, dict) or set(cases) != set(CASES):
         raise ValueError('give base, adverse and delayed ranges on the same economic horizon')

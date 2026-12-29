@@ -1,6 +1,8 @@
 """Retention is independent of analytical validity and freshness."""
 from __future__ import annotations
 
+from contextvars import ContextVar
+from time import monotonic
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
@@ -16,12 +18,89 @@ from .codec import Conflict, millis, sync_directory
 MAX_INODE_KEYS = 65536
 
 
+# Check only inside the existing maintenance loop. The trading service, reads
+# and manual recovery must not inherit a low-priority maintenance hold.
+_budget = ContextVar('maintenance_memory', default=None)
+
+
+class MemoryDeferred(Exception):
+    pass
+
+
+def _metrics(path):
+    try:
+        return {key.rstrip(':'): int(value) for key, value, *_ in
+                (line.split() for line in path.read_text().splitlines()) if value.isdecimal()}
+    except (OSError, ValueError):
+        return {}
+
+
+def memory_sample(proc=Path('/proc'), group=Path('/sys/fs/cgroup')):
+    """Keep global availability distinct from page cache charged to the worker."""
+    sample = {'at_ms': millis()}
+    host = _metrics(proc / 'meminfo')
+    for key, name in (('MemAvailable', 'available'), ('SwapFree', 'swap_free')):
+        if key in host:
+            sample[name] = 1024 * host[key]
+    try:
+        line = next(row for row in (proc / 'pressure/memory').read_text().splitlines() if row.startswith('full '))
+        sample['full_pct_10s'] = float(dict(pair.split('=') for pair in line.split()[1:])['avg10'])
+    except (OSError, StopIteration, ValueError, KeyError):
+        pass
+    stats = _metrics(group / 'memory.stat')
+    try:
+        cap = int((group / 'memory.max').read_text().strip())
+        working = stats['anon'] + stats['kernel']
+        sample.update(limit=cap, non_file_bytes=working)
+    except (OSError, ValueError, KeyError):
+        pass
+    return sample
+
+
+def memory_hold(sample):
+    from .retention import BYTES
+    # Leave room for the current and next batch even when file cache is
+    # reclaimable. A full cgroup counter alone is not a global OOM signal.
+    remaining = sample.get('limit', 0) - sample.get('non_file_bytes', 0)
+    if 'limit' in sample and remaining < 2 * BYTES:
+        return 'WORKER_HEADROOM'
+    available = sample.get('available')
+    if available is None:
+        return None
+    # Reserve one worker allowance for other VM consumers and new work. During
+    # system-wide stalls reserve the same margin for the interactive writer.
+    allowance = max(4 * BYTES, sample.get('limit', 0))
+    if available < allowance:
+        return 'VM_HEADROOM'
+    if sample.get('full_pct_10s', 0) > 0 and available < allowance * 2:
+        return 'VM_PRESSURE'
+
+
+def checkpoint(*, force=False):
+    """Sample at most once a second between units, never during a delete."""
+    watch = _budget.get()
+    if watch is None:
+        return
+    now = monotonic()
+    if not force and now < watch.get('next', 0):
+        return
+    watch['next'] = now + 1
+    sample = memory_sample()
+    if 'available' in sample:
+        watch['minimum_available'] = min(watch.get('minimum_available', sample['available']), sample['available'])
+    if 'non_file_bytes' in sample:
+        watch['peak_non_file_bytes'] = max(watch.get('peak_non_file_bytes', 0), sample['non_file_bytes'])
+    watch['samples'] = watch.get('samples', 0) + 1
+    if reason := memory_hold(sample):
+        raise MemoryDeferred(reason, sample)
+
+
 def status(db):
     content = db.one('SELECT COUNT(*) AS objects,COALESCE(SUM(byte_length),0) AS bytes FROM blobs')
     views = db.one('SELECT COUNT(*) AS paths,COALESCE(SUM(byte_length),0) AS bytes FROM documents')
     observation = db.one('SELECT COUNT(*) AS rows_count FROM observations')
     daily = db.metadata('capacity.daily') or []
-    return {'unique_content': {k: int(v) for k, v in content.items()},
+    return {'memory': memory_sample(), 'unique_content': {k: int(v) for k, v in content.items()},
             'logical_documents': {k: int(v) for k, v in views.items()},
             'observations': observation['rows_count'],
             'maintenance': db.metadata('maintenance'), 'daily': daily,
@@ -72,6 +151,7 @@ def allocated(paths):
     try:
         for root in roots:
             for directory, _, files in os.walk(root, followlinks=False, onerror=unreadable):
+                checkpoint()
                 for name in files:
                     try:
                         metadata = (Path(directory) / name).lstat()
@@ -251,6 +331,7 @@ def daily(db):
     progress = db.one('SELECT selection FROM expiry_progress WHERE singleton=1')
     if progress and (not resume or progress['selection'] != attempt.get('preview', {}).get('manifest_sha256')):
         return {'day': day, 'state': 'WAITING_FOR_ORIGINAL_SELECTION'}
+    checkpoint(force=True)
     if not resume:
         identifier = uuid.uuid4().hex
         attempt = {'day': day, 'format': DAILY_FORMAT, 'attempt_id': identifier, 'started_ms': millis(),
@@ -271,10 +352,15 @@ def daily(db):
         result = collection.apply(db, path, approved_digest=attempt['preview']['manifest_sha256'],
                                   recovery=recoverable, recovery_digest=attempt['recovery'])
         _save(db, attempt, 'VERIFY', result=result)
+    checkpoint(force=True)
     result = attempt['result']
-    measure_capacity(db)
+    capacity = measure_capacity(db)
+    if watch := _budget.get():
+        result['memory'] = {k: v for k, v in watch.items() if k != 'next'}
     attempt.update(state='COMPLETE', stage='VERIFIED', finished_ms=millis())
+    from .acceptance import observe_maintenance
     with db.writer(), db.transaction():
+        observe_maintenance(db, attempt, capacity)
         db.metadata('maintenance', result, write=True)
         db.metadata('maintenance.daily', {'day': attempt['day'], 'result': result}, write=True)
         db.metadata('maintenance.attempt', attempt, write=True)
@@ -285,16 +371,28 @@ def loop_daily(db):
     lock = 'btc-maintenance:' + db.settings['mysql']['database']
     if db.one('SELECT GET_LOCK(%s,0) AS ok', (lock,))['ok'] != 1:
         return {'state': 'ANOTHER_MAINTENANCE_ACTIVE'}
+    handle = _budget.set({})
     try:
         with db.wait_for_writer():
-            return daily(db)
+            try:
+                return daily(db)
+            except MemoryDeferred as pause:
+                reason, sample = pause.args
+                return {'state': 'WAITING_FOR_MEMORY', 'reason': reason, 'sample': sample}
     finally:
-        db.connection.rollback()
-        db.one('SELECT RELEASE_LOCK(%s)', (lock,))
+        _budget.reset(handle)
+        # Do not mask a lost connection with a second rollback error. MySQL
+        # already releases per-session locks when the connection goes away.
+        if db.connection.open:
+            db.connection.rollback()
+            db.one('SELECT RELEASE_LOCK(%s)', (lock,))
 
 
 def retryable(error):
     """Transient admission failures do not poison the existing defect gate."""
+    from pymysql.err import InterfaceError
+    if isinstance(error, InterfaceError) and error.args and error.args[0] == 0:
+        return True
     if isinstance(error, (TimeoutError, ConnectionError)):
         return True
     if error.args and error.args[0] in (1205, 1213, 2003, 2006, 2013):

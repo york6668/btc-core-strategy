@@ -193,6 +193,8 @@ def daily(config, day, baseline=None):
     window = query(config, 'acceptance.window', {'day': day})
     comparison = compare_day(day, registry, window)
     comparison['usage'] = daily_usage(config, registry, window, comparison, baseline)
+    comparison['maintenance'] = window.get('maintenance')
+    comparison['complete_receipts'] = len(window.get('complete_receipts', ()))
     return comparison
 
 

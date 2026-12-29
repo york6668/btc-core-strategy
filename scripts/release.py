@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -300,6 +301,31 @@ def native_entry(config):
                     '后续沿用上述首行，短调用完成即返回。'}
 
 
+def trading_guide(release, names):
+    """Return only the requested original sections from this fixed release."""
+    refs = release / 'skill/btc-core-strategy/references'
+    documents = {'项目': release / 'project-methods/AGENTS.md', '闭环': refs / 'closed-loop.md',
+                 '决定': refs / 'effective-decisions.md', '因子': release / 'project-methods/价值因子.md'}
+    files, selected = {}, {}
+    for name in dict.fromkeys(names):
+        path = documents.get(name, release / 'service/README.md' if name == '原生投递回执'
+                             else refs / 'hourly-operations.md')
+        if path not in files:
+            files[path] = path.read_text(encoding='utf-8')
+        text = files[path]
+        if name in documents:
+            selected[name] = text.strip()
+            continue
+        depth = 3 if name in ('市场字段', '产品估值', '周期核对', '原生投递回执') else 2
+        # Do not include a peer or the following parent when reading a subsection.
+        sections = re.split(r'(?m)(?=^#{1,' + str(depth) + r'} )', text)
+        matches = [s.strip() for s in sections if s.startswith('#' * depth + ' ' + name + '\n')]
+        if len(matches) != 1:
+            raise ValueError('select one exact pinned heading from h.guide(): ' + name)
+        selected[name] = matches[0]
+    return selected
+
+
 def briefing(result):
     """Hand over the actual pinned methods; never interpret their Markdown."""
     if result['entry_action'] == 'RETURN_FINISHED_RUN':
@@ -551,6 +577,7 @@ def main():
                            help='omit identical entries already listed in a fixed host preview')
     sub.add_parser('status')
     sub.add_parser('trading-fields', help='read the pinned native client request shapes').add_argument('names', nargs='*')
+    sub.add_parser('trading-guide', help='read named sections from the pinned release').add_argument('names', nargs='+')
     sub.add_parser('data', help='Read one service JSON request from stdin')
     sub.add_parser('mcp', help='Project data tools over stdio')
     portfolio = sub.add_parser('portfolio-sync', help='Configure local read-only Binance checks or receive a manual check')
@@ -579,6 +606,9 @@ def main():
     p.add_argument('--run-id', required=True)
     p.add_argument('--terminal', action='store_true', help='accept one request via native terminal without echo')
     args = parser.parse_args(); config = node(args.node_config)
+    if args.command == 'trading-guide':
+        print(json.dumps(trading_guide(Path(__file__).resolve().parents[1], args.names), ensure_ascii=False))
+        return 0
     if args.command == 'trading-fields':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'service'))
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))

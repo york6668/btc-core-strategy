@@ -156,8 +156,9 @@ def holding_scenarios(view, selected, at):
         # Peers supply price shocks, but only this asset contributes quantity.
         group = {a: r if a == asset else {**r, 'quantity': '0'} for a, r in group.items()}
         fx = view.get('risk_account', {}).get('valuation_fx', {})
+        scenarios = ['base', 'adverse', *(k for k in ('delayed', 'risk_value') if estimate.get(k) is not None)]
         result[asset] = {name: held_group_change(group, estimates, horizon, fx, estimate.get('horizon_days'), name)
-                         for name in ('base', 'adverse')}
+                         for name in scenarios}
     return result
 
 
@@ -480,9 +481,10 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         choice = next(r for r in normalized.values() if asset in r['assets'])
         if db is None or not run or run['known_at'] != at or basis.get('source') != choice.get('source'):
             raise Conflict('use the same holding assessment and a verified sell comparison for this run')
-        from .trading_comparison import spot_sale
+        from .trading_comparison import spot_sale, retention_alternative
         sale = spot_sale(db, run, view, asset=asset, quantity=quantity,
                          currency=basis.get('currency'), book=basis.get('book'))
+        sale['holding_comparison'] = retention_alternative(sale, selected, at)
         minimum = decisions._decimal(basis.get('minimum_net'), 'required proceeds after selling fees')
         if not 0 < minimum <= Decimal(sale['net_at_limit']):
             raise Conflict('the full quantity must meet the minimum proceeds even at the limit price after fees')

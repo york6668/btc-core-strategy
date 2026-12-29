@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .codec import Conflict, encode, identity, millis, stamp
 from .entities import key, links
+from .lifecycle import checkpoint
 
 HOUR = 3600000
 DAY = 24 * HOUR
@@ -202,9 +203,11 @@ class Scope:
         self.revision = db.one('SELECT revision FROM content_epoch WHERE singleton=1')['revision'] if self.supported else None
         self._roots()
         self._resolve()
+        checkpoint()
         self._series()
         self._reader()
         self._metadata()
+        checkpoint()
         self._catalog()
         self._remaining()
 
@@ -382,6 +385,7 @@ class Scope:
         db = self.db
         histories, required = {}, set()
         while self.pending:
+            checkpoint()
             owner, revision = self.pending.popleft()
             row = db.one('SELECT e.kind,e.object_id,e.current_version,v.digest,v.source_ref FROM entities e JOIN entity_versions v '
                          'USING(entity_key) WHERE e.entity_key=%s AND v.version=%s', (owner, revision))

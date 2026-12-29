@@ -2961,16 +2961,21 @@ def _superseded_spot(db, objects, item, base, portfolio, candidates, reports):
     proof = {'kind': 'SPOT_REVERTED_BEFORE_DISPATCH', 'base_report_id': base['report_id'],
              'original': item['decision'], 'portfolio': trading_decisions.binding(portfolio), 'checked_at': stamp()}
     if change:
-        # Adoption alone is insufficient. Keep the original obligation until
-        # registration of the replacement in the same writer transaction.
+        # The same open change has a stable identity across adoptions. When
+        # A -> B -> A was never sent, the current adoption can point back to
+        # the first A. Verify the still-open A and its original comparison.
         new = next((v for v in candidates if v['subject'] == 'spot' and v['change'] == change
                     and not v['report_id'] and v['obligation_id'] not in reports
                     and v['obligation_id'] == _obligation_id(v) and v['trigger_ref'] == v['decision']['digest']
                     and v['decision']['object_id'] == trading_portfolio.OBJECT_ID
-                    and item['decision']['version'] < v['decision']['version'] <= portfolio['version']), None)
-        if not new or (new['decision'] != proof['portfolio'] and
-                       _spot_change(base, trading_portfolio.bound(objects, new['decision']), displayed) != change):
+                    and v['decision']['version'] <= portfolio['version']), None)
+        if not new:
             return None
+        if new['decision'] != proof['portfolio']:
+            source = trading_portfolio.bound(objects, new['decision'])
+            if (_spot_change(base, source, displayed) != change
+                    or not _unsent_spot(db, new, source, reports.get(new['obligation_id'], []))):
+                return None
         proof.update(kind='SPOT_REPLACED_BEFORE_DISPATCH', replacement=new['obligation_id'])
     original = trading_portfolio.bound(objects, item['decision'])
     if (_spot_change(base, original, displayed) != item['change']

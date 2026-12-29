@@ -146,6 +146,8 @@ def _issuer_test(asset, fields, document):
             'period_start': margin['period_start'], 'period_end': margin['period_end'],
             'revenue': amount(revenue), 'adjusted_net_loss': amount(loss), 'gross_margin_pct': amount(gm),
             'balance_margin_at_same_revenue_pct': amount(gm + 100 * loss / revenue),
+            'adjusted_improvement_per_margin_point': amount(revenue / 100),
+            'uncovered_at_zero_cost_of_sales': amount(max(Decimal(0), loss - revenue * (1 - gm / 100))),
             'extra_revenue_at_same_margin': amount(100 * loss / gm) if gm > 0 else None}
     if asset == 'MINIMAXB':
         outflow = observed(r'(?:^|; )net operating cash outflow ', r';')
@@ -153,8 +155,10 @@ def _issuer_test(asset, fields, document):
         if outflow is not None and purchases and purchases['source'] == margin['source']:
             # This is the combined cash shortfall of two reported lines.
             # Do not add the adjusted loss or label it full free cash flow.
+            gap = outflow + Decimal(purchases['value'])
             test.update(operating_outflow=amount(outflow), equipment_purchases=purchases['value'],
-                        improvement_to_cover_operations_and_equipment=amount(outflow + Decimal(purchases['value'])))
+                        improvement_to_cover_operations_and_equipment=amount(gap),
+                        cash_improvement_as_pct_of_reported_revenue=amount(gap * 100 / revenue))
     elif asset == 'ZHIPUB':
         earlier = observed(r'\bversus ', r'% prior year\b')
         mix = observed(r'; ', r'% of revenue from Open platform and API\b')
@@ -163,6 +167,13 @@ def _issuer_test(asset, fields, document):
                         adjusted_result_at_prior_margin=amount(revenue * (earlier - gm) / 100 - loss))
         if mix is not None and 0 <= mix <= 100:
             test['platform_and_api_revenue_pct'] = amount(mix)
+            # A cash timing sensitivity at the disclosed period's average
+            # sales pace. Neither segment collections nor DSO are observed.
+            days = (datetime.fromisoformat(margin['period_end']) -
+                    datetime.fromisoformat(margin['period_start'])).days + 1
+            test['platform_and_api_timing'] = {
+                'basis': 'UNIFORM_REPORTED_SALES_PACE', 'days': days,
+                'cash_tied_up_per_extra_collection_day': amount(revenue * mix / (100 * days))}
     return test
 
 

@@ -144,6 +144,42 @@ def spot_sale(db, run, view, *, asset, quantity, currency, book):
                             capacity['order_count'][currency])}
 
 
+def retention_alternative(sale, selected, at):
+    """Value retaining exactly the offered units against parking today's net proceeds."""
+    from .trading_entry import expired_value
+    asset, unit = sale['asset'], sale['currency']
+    terms = [(source, v['holding_estimate']) for source, v in selected.items()
+             if source.startswith('valuation/') and (v.get('holding_estimate') or {}).get('asset') == asset
+             and not expired_value(v['holding_estimate'], at)]
+    # A correlated security, an accounting mark or a dollar-denominated
+    # estimate cannot establish the value of units sold for a stablecoin.
+    if len(terms) != 1:
+        return {'gap': 'NO_UNIQUE_CURRENT_ESTIMATE'}
+    source, estimate = terms[0]
+    if estimate.get('currency') != unit:
+        return {'source': source, 'gap': 'UNVERIFIED_EXIT_CONVERSION'}
+    amount = Decimal(sale['quantity'])
+    net_now = Decimal(sale['net'])
+    net_units = amount * (1 - Decimal(sale['commission']['taker_pct']) / 100)
+    if net_units <= 0 or net_now <= 0:
+        raise Conflict('compare the same positive net units and verified proceeds')
+    show = dec._amount_text
+    compare = {'source': source, 'currency': unit,
+               'basis': 'FLAT_CASH_SAME_EXIT_FEE_BEFORE_FUTURE_SLIPPAGE',
+               'break_even_exit': show(net_now / net_units),
+               **{k: estimate[k] for k in ('checkpoint', 'horizon_days', 'horizon', 'base_method', 'risk_method')
+                  if k in estimate}}
+    scenarios = {}
+    for name in ('base', 'adverse', 'delayed', 'risk_value'):
+        if estimate.get(name) is None:
+            continue
+        prices = {'selected': estimate[name], **estimate.get('ranges', {}).get(name, {})}
+        scenarios[name] = {side: show(Decimal(price) * net_units - net_now) for side, price in prices.items()}
+    if not scenarios:
+        return {'source': source, 'gap': 'NO_SUPPORTED_HOLDING_CASE'}
+    return {**compare, 'hold_minus_sale': scenarios}
+
+
 def sell_proceeds(observed, amount, fee, receipt, pair, open_count, *, limit=None):
     from . import trading_entry as entry
     if not observed.get('bids'):

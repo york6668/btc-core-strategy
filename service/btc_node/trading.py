@@ -2758,10 +2758,11 @@ def invoke(db, method, params):
         if 'spot_sale' in params:
             if len(params) != 1:
                 raise ValueError('request one existing spot sale comparison on its own')
-            from .trading_comparison import spot_sale
-            frozen_market(db, run)
+            from .trading_comparison import spot_sale, retention_alternative
+            _, inputs = frozen_market(db, run, with_inputs=True)
             view = portfolio_holdings(db, trading_accounts.run_reference(db, run), run=run)
-            return spot_sale(db, run, view, **params['spot_sale'])
+            sale = spot_sale(db, run, view, **params['spot_sale'])
+            return {**sale, 'holding_comparison': retention_alternative(sale, inputs, run['known_at'])}
         if params.keys() & {'monthly_comparison', 'topup_comparison', 'comparisons'}:
             return _compare_personal(db, run, release, params)
         if params.get('operation_records'):

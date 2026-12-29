@@ -11,6 +11,7 @@ import re
 import tempfile
 
 from . import backup, expiry_files, reader_retention
+from .lifecycle import checkpoint
 from .codec import Conflict, encode, fingerprint, fingerprint_file, millis
 from .retention import BATCH, HASH, OLD_STORE, pages, placeholders, selected
 
@@ -129,6 +130,7 @@ def orphans(scope, *, held=None):
     """Use one digest prefix per scan. Never follow a link outside this CAS."""
     db = scope.db
     for directory in db.blobs.root.iterdir():
+        checkpoint()
         if not re.fullmatch('[0-9a-f]{2}', directory.name) or directory.is_symlink() or not directory.is_dir():
             continue
         registered = {r['digest'] for r in db.iter_rows('SELECT digest FROM blobs WHERE digest LIKE %s',
@@ -161,6 +163,7 @@ def preview(scope, destination=None, *, files=True):
         for name in [*FIELDS, *(extras if files else ())]:
             stream = extras[name](scope, held=held) if name in extras else candidates(scope, name, held=held)
             for group in pages(stream, lambda row: row[1]):
+                checkpoint()
                 counts[name] += len(group)
                 length[name] += sum(n for _, n in group)
                 if output:
@@ -447,6 +450,7 @@ def _orphans(db, keys, counts):
 
 @contextmanager
 def _batch(db, scope):
+    checkpoint()
     with db.writer(), db.transaction():
         now = db.one('SELECT revision FROM content_epoch WHERE singleton=1 FOR UPDATE')
         if not now or now['revision'] != scope.revision:
