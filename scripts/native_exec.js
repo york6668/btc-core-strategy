@@ -971,6 +971,12 @@
                 last_check:entry.unconfirmed?.checked_at,
                 next:'本轮用 h.readback(标签,report_id,attempt.attempt_id,本人核验身份) 核原请求一次。' +
                   '仅原地址，未决保留，不重复查询、不再派发。'};
+            if (view.readback_required && entry.status === 'PENDING' && entry.attempt_count === 0 &&
+                entry.attempt === null && !entry.transport && !entry.unconfirmed && !entry.partial_readback &&
+                !entry.superseded_by)
+              return {...pick(entry,['report_id','status','run_ref','created_at','obligation_ids','attempt_count',
+                'body_hash','reason','supersedes','support']),...pick(entry.document || {},['purpose','base_report_id']),
+                next:'当前未派发稿，原件见 f.pending。核实在途请求后重读已收底稿、最新决定和本稿义务。'};
             const row = omit(entry,['document']);
             if (row.attempt?.request) row.attempt = {...row.attempt,request:omit(row.attempt.request,['request_body'])};
             return row;
@@ -1737,7 +1743,8 @@
         preview:{required:['purpose','complete','reason','assessed_at','obligation_ids'],
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
-          supersedes:'替换未发送稿用 {report_id,reason} 并保留原义务。保护风险已复评时核 draft.reassessed_risks 和新原文，旧草稿条件不入正文。',
+          supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。先前投递后来核全时，以实收新底稿重评未派发稿。' +
+            '选原保护风险义务时核 draft.reassessed_risks 和新条件，不沿用失效原句。',
           presentation:'可省略。突出原文用 presentation:{lead:{path,quote},additional_lead:[{path,quote}]}，附加至多两项。',
           public:'公开稿已冻结。原决定见 view.writing_inputs.public.findings，核 draft.display 和 draft.body。' +
             '盘中更新的 shortened 只对未改的市场段落保留结论。deduplicated 表示原文已在本稿其他位置呈现。' +

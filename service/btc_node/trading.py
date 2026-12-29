@@ -3414,8 +3414,7 @@ def feedback(db, run, release, action, params):
                           'pending_report_ids': [item['report_id'] for item in status.get('pending', ())],
                           'reconcile_report_ids': [item['report_id'] for item in status['reconcile']],
                           'writing_inputs': {'allocation': {'status': 'NEEDS_ADOPTION'}}}
-                if status.get('dispatch_blocked'):
-                    result['dispatch_blocked'] = status['dispatch_blocked']
+                result.update({k: status[k] for k in ('dispatch_blocked', 'readback_required') if k in status})
                 if not params and (notice := delivery.spot_display_review(db, status['reconcile'])):
                     result['spot_display_review'] = notice
                 if 'decision_id' in params:

@@ -1821,6 +1821,37 @@ def _automatic_direction(item):
             and item.get('obligation_id') == _obligation_id(item))
 
 
+def _late_position_base(db, item, draft, current, base_id):
+    """A full answer to an earlier request arrived after this unsent risk was recorded."""
+    destination = item['destination']
+    change = item['change']
+    if report_base(db, destination, identity_only=True) != {'report_id': base_id}:
+        return None
+    received = _by_id(db, base_id, REPORT)['payload']
+    if (received.get('status') != 'DELIVERED' or _receiver(received) != _receiver(draft)
+            or received['document'].get('base_report_id') != change['base_report_id']
+            or not _intact_edition(db, received)):
+        return None
+    prior = _confirmed_direction(db, received, destination, stamp())
+    if (not prior or prior['object_id'] != current['object_id'] or prior['version'] >= item['decision']['version']
+            or prior['payload']['policy'].get('basis') != current['payload']['policy'].get('basis')):
+        return None
+    # A different delivery, even to this user, cannot silently take the
+    # place of the original comparison. Verify the overlap on the request.
+    late = delayed_readback(received)
+    if not late or not (utc(received['attempt']['started_at']) <= utc(item['created_at'])
+                        < utc(late['full_readback_at'])):
+        return None
+    if (draft['document'].get('base_report_id') == change['base_report_id']
+            and not utc(item['created_at']) <= utc(draft['created_at']) < utc(late['full_readback_at'])):
+        return None
+    before = trading_decisions.position_choice(prior['payload']['result']).get('risk')
+    if (not before or before not in received['position_line']
+            or before in (change['after'], trading_decisions.position_choice(current['payload']['result']).get('risk'))):
+        return None
+    return {**change, 'before': before, 'base_report_id': base_id}
+
+
 def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
     """Re-evaluate the complete risk clause of an explicitly replaced, never-sent edition."""
     subject = trading_policy.POSITION_SUBJECT
@@ -1829,7 +1860,7 @@ def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
     if (not draft_id or not base_id or not current or item.get('status') != 'OPEN'
             or item.get('kind') != 'UPDATE' or item.get('scope') != 'DIRECTION'
             or item.get('subject') != subject or change.get('impact') != 'RISK'
-            or change.get('path') != 'allocation.' + subject or change.get('base_report_id') != base_id
+            or change.get('path') != 'allocation.' + subject or not change.get('base_report_id')
             or origin.get('object_id') != trading_decisions.PERSONAL_PREFIX + subject
             or origin.get('kind') != 'PLAN' or origin.get('digest') != item.get('trigger_ref')
             or current['object_id'] != origin['object_id'] or current['version'] <= origin['version']
@@ -1844,8 +1875,13 @@ def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
         # from a recovery set. Never restore its text or infer a dispatch.
         if (item.get('report_id') != frozen['report_id'] or frozen['destination'] != item['destination']
                 or (frozen.get('supersedes') or {}).get('report_id') != draft_id
+                or frozen['document'].get('base_report_id') != base_id
                 or item['obligation_id'] not in frozen['obligation_ids'] or not _intact_edition(db, frozen)):
             return None
+        if change['base_report_id'] != base_id:
+            change = _late_position_base(db, item, frozen, current, base_id)
+            if not change:
+                return None
         return {**change, 'after': new['risk']}
     draft = _by_id(db, draft_id, REPORT)['payload']
     if (draft['status'] != 'PENDING' or draft.get('superseded_by') or item.get('report_id') != draft_id
@@ -1853,8 +1889,16 @@ def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
             or draft.get('transport') or draft.get('unconfirmed') or draft.get('partial_readback')
             or draft['report_id'] != draft_id or draft['destination'] != item['destination']
             or item['obligation_id'] not in draft['obligation_ids'] or draft['document'].get('limited')
-            or draft['document'].get('base_report_id') != base_id or not _intact_edition(db, draft)):
+            or not _intact_edition(db, draft)):
         return None
+    previous_base = draft['document'].get('base_report_id')
+    if previous_base != change['base_report_id']:
+        # A later reprice may replace a draft already checked against the
+        # recovered base. Require the earlier server-bound substitution.
+        link = draft.get('decision_coverage', {}).get(item['obligation_id']) or {}
+        if (previous_base != base_id or not link.get('replaces_draft')
+                or link['replaces_draft'] != (draft.get('supersedes') or {}).get('report_id')):
+            return None
     position = (draft['document'].get('position_explanation') or {}).get('decision')
     if (not position or position not in draft['decisions'] or position['object_id'] != current['object_id']
             or not origin['version'] <= position['version'] < current['version']):
@@ -1867,6 +1911,10 @@ def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
             or not prior['payload']['policy'].get('basis')
             or prior['payload']['policy']['basis'] != current['payload']['policy']['basis']):
         return None
+    if change['base_report_id'] != base_id:
+        change = _late_position_base(db, item, draft, current, base_id)
+        if not change:
+            return None
     return {**change, 'after': new['risk']}
 
 
@@ -2544,6 +2592,8 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
         if (_channel(prior_report['destination']) != _channel(destination)
                 or (prior_report.get('superseded_by') and prior_report['status'] != 'DELIVERED')):
             raise Conflict('replacement requires the active original report and destination')
+        if prior_report['status'] in {'SENDING', 'UNKNOWN'}:
+            raise Conflict('verify the original delivery before replacing its report or moving its feedback')
         if prior_report['status'] == 'BLOCKED':
             raise Conflict('the rejected original delivery needs recovery in its original authorization scope')
         corrected_display = (prior_report['status'] == 'DELIVERED' and document['purpose'] == 'CORRECTION'
@@ -2586,12 +2636,11 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
         payload['position_line'] = position_line
     _put(db, key, None, payload, 'Freeze reviewed report', dependencies=_body_dependency(payload))
     if old and old['payload']['status'] != 'DELIVERED':
-        # Preserve the old request for readback if it may already have reached the target.
         prior_report = {**old['payload'], 'superseded_by': key}
         if prior_report['status'] in {'PENDING', 'NOT_SENT_CONFIRMED'}:
             prior_report['status'] = 'SUPERSEDED'
         _put(db, old['object_id'], old, prior_report, supersedes['reason'],
-             active=prior_report['status'] in {'SENDING', 'UNKNOWN'}, dependencies=_body_dependency(prior_report))
+             active=False, dependencies=_body_dependency(prior_report))
     for row in obligations:
         _put(db, row['object_id'], row, {**row['payload'], 'report_id': key}, 'Attach reviewed report')
     return {**payload, 'body': body}
