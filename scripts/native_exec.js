@@ -626,8 +626,10 @@
           (read && packet.effect === 'NOT_SUBMITTED' ? 'NOT_SUBMITTED' : 'REJECTED');
         const draft = state === 'REJECTED' && worksheetKey && packet.rejected_input;
         saveState(state,null,draft);
-        const help = draft ? " 原输入已临时保留。用 const {key,body,view}=await h.draft('"+method+"','"+label+
-          "')，核原错、直接改 body 并按新标签重新评定。禁止原样重发。" :
+        const help = draft ? " 原输入已临时保留。用 const {key,body,view"+(method==='hedge_advice'?',book':'')+
+          "}=await h.draft('"+method+"','"+label+"')，核原错，修订 body 后用新标签重新评定。" +
+          (method==='hedge_advice' ? '核 book。需重取时重新比较，修订后交 h.hedge(新标签,key,body)。' : '')+
+          '禁止原样重发。' :
           packet.draft_unavailable ? ' 原输入未留存，按当前工作视图重新评定。' : '';
         throw error(state, key, String(packet.message || packet.error || 'check receipt').slice(0,600)+help);
       }
@@ -888,7 +890,7 @@
     async function draft(method,label) {
       const operation_id = 'hourly:'+pin.run_id+':'+method+':'+label;
       const previous = load(id(operation_id));
-      if (!['market','portfolio_decision'].includes(method) || previous?.state !== 'REJECTED' ||
+      if (!['market','portfolio_decision','hedge_advice'].includes(method) || previous?.state !== 'REJECTED' ||
           !previous.rejected_input) throw Error('require a local decision rejection with its original digest');
       const {key,body} = await request('rejected_input',{operation_id,digest:previous.rejected_input});
       if (!key || !body || (method === 'market' && body.work !== key))
@@ -896,6 +898,27 @@
       const view = await get(method === 'market' ? 'public' : 'personal',{view:'work',key});
       if (view.changes?.key !== key || view.changes.expired || view.changes.refresh_required)
         throw Error('the original decision inputs changed. Reassess from the current work view');
+      if (method === 'hedge_advice') {
+        const member = view.work?.hedge;
+        if (!member || !member.policy_basis || ['subject','policy_basis','expected_version'].some(k=>body[k]!==member[k])
+            || body.result?.account_effect?.basis !== (member.account_basis ?? member.account?.basis)
+            || (body.entry_reference ?? null) !== (member.policy?.entry_reference?.revision ?? null)
+            || (body.public_review_basis ?? null) !== (member.review?.public_changes?.basis ?? null))
+          throw Error('保护依据已变，按本轮账户、政策和最新决定重新评估。');
+        // A recovered argument is never a refreshed execution quote. Check the
+        // same short-lived book used by compare(), without requesting a new one.
+        const original = body.result?.unit_assessment?.decision_quote;
+        let book;
+        if (original) {
+          const live = (await get('personal_ready',{protection_book:true})).protection_book;
+          const same = live?.source?.type === 'BLOB' && original.type === 'BLOB' &&
+            typeof original.digest === 'string' && /^[a-f0-9]{64}$/.test(live.source.digest) &&
+            live.source.digest === original.digest.replace(/^sha256:/,'') && Date.parse(live.valid_until) > Date.now();
+          book = same ? {status:'CURRENT',...live} :
+            {status:'REQUOTE',next:'原稿报价不在当前复用窗口。重取报价后复核双边价格、方向、触发条件与成本。'};
+        } else book = {status:'NO_ORIGINAL_BOOK'};
+        return {view,body,key,book};
+      }
       if (method === 'portfolio_decision') {
         for (const [name,ref] of Object.entries(body.reuse))
           if (view.current?.[name]?.digest !== ref.digest) throw Error('reused member changed');
@@ -1123,6 +1146,8 @@
           market_binding:w.market_binding,live_books:w.live_books,regular_closes:w.regular_closes,
           replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
+          ...(w.research_paragraphs?.length ? {findings_review:'上期多句观察在 '+w.research_paragraphs.join('、')+
+            '。本轮 findings、主备情景可引用决定性事实，独立写经济影响，不拼入整段观察或连续监测步骤。'} : {}),
           prior_fund_flow:previous.fund_flow && pick(previous.fund_flow,['source','known_at','funds']),
           prior_fund_flow_window:previous.fund_flow_window,fund_flow_basis:w.fund_flow_basis,
           prior_rate_expectation:previous.rate_expectation,
@@ -1902,7 +1927,11 @@
     function hedgeOptions(work) {
       const actions = work?.hedge?.directions;
       if (!actions?.length) return;
+      const flat = actions.length === 2 && actions.includes('KEEP') && actions.includes('INCREASE');
       return {actions,direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
+        ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
+          reassess_when:'从 result.risk 选完整的经济改判条件。逐价监测留在 unit_assessment。'},
+          omit_only_if:'result.reason 已是 KEEP 比较的整句摘录，且 result.risk 全文适合直接展示。'}} : {}),
         alternative:'unit_assessment.protection.alternative 从以上动作选最强备选的代码，与本次 decision 不同。'};
     }
     function hedgeJudgement(work, result) {
@@ -1952,7 +1981,7 @@
         if ('public_review_basis' in d && d.public_review_basis !== change.basis) throw Error('public review changed');
         d.public_review_basis = change.basis;
       }
-      return put('hedge_advice',label,d);
+      return put('hedge_advice',label,d,key);
     }
     async function sale(label,key,request) {
       const {asset,quantity,currency,levels} = request || {};

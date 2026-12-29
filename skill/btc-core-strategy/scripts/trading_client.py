@@ -611,7 +611,7 @@ def with_readback_hash(params):
     return {**params, 'receipt': {**receipt, 'review': {**review, 'display_hash': digest}}}
 
 
-_EDITABLE = {'trading.market', 'trading.portfolio_decision'}
+_EDITABLE = {'trading.market', 'trading.portfolio_decision', 'trading.hedge_advice'}
 
 
 def _draft_folder(root, run_id):

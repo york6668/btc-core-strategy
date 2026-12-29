@@ -17,7 +17,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 ## 同轮取证和等待
 
-同轮禁止网页搜索和 HTML 取证。按「公开提交」核利率，先读既有原件，需补取时随下方窗口一并选取。新取得的其他公开结构化原件用 `h.sources(标签,原件数组)`，先核返回的 view 和 evidence。只有收到明确业务校验退回并附恢复提示，才用 `h.draft('market' 或 'portfolio_decision',原标签)` 取原稿核错并按新标签交修订，绝不重发未知操作。
+同轮禁止网页搜索和 HTML 取证。按「公开提交」核利率，先读既有原件，需补取时随下方窗口一并选取。新取得的其他公开结构化原件用 `h.sources(标签,原件数组)`，先核返回的 view 和 evidence。只有收到明确业务校验退回并附恢复提示，才用 `h.draft('market'、'portfolio_decision' 或 'hedge_advice',原标签)` 取原稿核错并按新标签交修订，绝不重发未知操作。
 
 1. 公开阶段只用本机正式公开接口与结构化原件。`const v=await h.open()` 先登记，再一次取证并读公开底稿，不提前或并发读后续项。用 `text(await h.brief(v))` 一次读本阶段工作表、方法和提交字段。sheet 是展示，提交取原视图 v 和原键。windows 按 periods 和 sources 分组，按每个来源的 fields 逐列对应 measurements，保留独立时间、缺值与实际覆盖。
 2. 直接核 sheet 和 `sheet.prices` 中的逐项估值、经营缺口和反证，expand 标注的持有假设和测算从 `v.work.previous.valuations[名称]` 读。按需取 `h.concise(v,'base')`，可核已核公开底稿、风险、情景、原件、挂牌品种报价、底层股、基金历史与资金流依据。首读主视图按有效性给 `prior_fund_flow`、`prior_fund_flow_window`、`fund_flow_basis` 和 `source_index` 的原件引用。按实际经济日、版本及可用范围比较，宏观的前次读数不当成本轮新证。需补证时在补完的同一单元读 base。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。字段路径从原公开或个人对象根开始，也可按 `work` 和公开 `writing` 原路径取。h.fields 返回数组，各项为 {path,present,value}，按 present 核存在性。已有 v 时直接读 v.work，不要为猜字段反复取公开全文。`v.current_market` 只有引用，直接可读的判断在 `v.work.previous`。原估值只用于查证，用 h.fields 查 `['current_market','payload','result','valuations',名称]`。只取一项时不要将所有原件目录和全文同时打印。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。

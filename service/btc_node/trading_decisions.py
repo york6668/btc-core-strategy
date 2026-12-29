@@ -972,6 +972,16 @@ def monitoring_details(result, scenarios=None):
     return sorted(affected)
 
 
+def research_paragraphs(assessments, valuations):
+    """The authoring view and the final review use the same sentence boundaries."""
+    from .trading_report import sentences
+    notes = {'assessments.' + k: v for k, v in assessments.items()}
+    notes.update({'valuations.' + k + '.price_implication': v['price_implication']
+                  for k, v in valuations.items()
+                  if isinstance(v, dict) and isinstance(v.get('price_implication'), str)})
+    return {k: text for k, text in notes.items() if len(sentences(text)) > 1}
+
+
 def public_findings(result, assessments, scenarios, conditions):
     """Adopt the author's investment arguments separately from the observations used to test them."""
     from .trading_report import MARKET_LABELS, sentences
@@ -999,14 +1009,15 @@ def public_findings(result, assessments, scenarios, conditions):
                 raise ValueError('use a boolean to select a decisive risk for the reader')
             risk['report'] = raw['report']
         risks.append(risk)
+    issues = []
     if needs_risk_selection(risks) or not reader_risks(risks):
-        raise ValueError('select the decisive invalidations with report:true when choosing among several risks; keep the remaining conditions in research')
+        issues.append('select the decisive invalidations with report:true when choosing among several risks; keep the remaining conditions in research')
     subjects = {'conclusion', 'primary', 'value', *('alternative/' + str(i) for i in range(len(result['alternatives']))),
                 *('assessment/' + name for name in markets), *('valuation/' + name for name in result.get('valuations', {}))}
     invalid = [f'findings.risks[{i}].source' for i, risk in enumerate(risks) if risk['source'] not in subjects]
     if invalid:
-        raise ValueError(', '.join(invalid) + ' must identify the judgement that would change. '
-                         'The evidence belongs to the scenario. Select from this draft: ' + ', '.join(sorted(subjects)))
+        issues.append(', '.join(invalid) + ' must identify the judgement that would change. '
+                      'The evidence belongs to the scenario. Select from this draft: ' + ', '.join(sorted(subjects)))
     # A decisive observation may be quoted. Successive instructions copied from an internal
     # review route, or a whole observation paragraph embedded in other claims, remain research.
     def compact(text):
@@ -1017,11 +1028,8 @@ def public_findings(result, assessments, scenarios, conditions):
         lines = sentences(condition['criterion'])
         for a, b in zip(lines, lines[1:]):
             routes[compact(a + b)] = f'conditions[{index}].criterion'
-    notes = {'assessments.' + k: v for k, v in assessments.items()}
-    notes.update({'valuations.' + k + '.price_implication': v['price_implication']
-                  for k, v in result.get('valuations', {}).items()
-                  if isinstance(v, dict) and isinstance(v.get('price_implication'), str)})
-    observations = {compact(value): key for key, value in notes.items() if len(sentences(value)) > 1}
+    notes = research_paragraphs(assessments, result.get('valuations', {}))
+    observations = {compact(value): key for key, value in notes.items()}
     passages = {'findings.markets.' + k: finding_text(item) for k, item in markets.items()}
     passages['findings.crosscheck'] = finding_text(crosscheck)
     passages['findings.opportunities'] = investment_text({**result, 'findings': {'opportunities': opportunity}}, 'participation')
@@ -1037,12 +1045,14 @@ def public_findings(result, assessments, scenarios, conditions):
         if sources:
             copies.append(field + ' repeats ' + ', '.join(sorted(sources)))
     if copies:
-        raise ValueError('summarize the investment effect, keeping monitoring steps in research: ' + ' / '.join(copies))
+        issues.insert(0, 'summarize the investment effect, keeping monitoring steps in research: ' + ' / '.join(copies))
     findings = {'markets': markets, 'opportunities': opportunity, 'crosscheck': crosscheck, 'risks': risks}
     affected = monitoring_details({**result, 'findings': findings, 'assessments': assessments, 'conditions': conditions}, scenarios)
     if affected:
-        raise ValueError('adopt what the observed move or decisive threshold changes in ' + ', '.join(affected)
-                         + '; keep individual timed closes and next-price checks in assessments and conditions')
+        issues.insert(0, 'adopt what the observed move or decisive threshold changes in ' + ', '.join(affected)
+                      + '; keep individual timed closes and next-price checks in assessments and conditions')
+    if issues:
+        raise ValueError(' / '.join(issues))
     return findings
 
 

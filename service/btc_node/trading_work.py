@@ -164,7 +164,9 @@ def public(context, changes):
     review = context.get('review')
     if not active and review and 'rate_evidence_clocks' in review:
         review = omit(review, 'rate_evidence_clocks')
+    separate = list(dec.research_paragraphs(summary['assessments'], {}))
     return {'previous': summary, 'cycle': cycle, 'review': review,
+            **({'research_paragraphs': separate} if separate else {}),
             **({'source_index': select(index, 'market', 'macro_sources', 'fund_flow_sources',
                                        'unreadable_source_digests'),
                 **select(context, 'fund_flow_basis')} if active else {}),
