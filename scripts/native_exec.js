@@ -2115,6 +2115,8 @@
       if (!actions?.length) return;
       const flat = actions.length === 2 && actions.includes('KEEP') && actions.includes('INCREASE');
       return {actions,direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
+        scenario_costs:'fees_slippage 需双边手续费和滑点的估计。只有主账户吃单费率时填 null，由服务另算手续费参考。资金费未知也填 null。',
+        ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
         ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
           reassess_when:'从 result.risk 选完整的经济改判条件。逐价监测留在 unit_assessment。'},
           omit_only_if:'result.reason 已是 KEEP 比较的整句摘录，且 result.risk 全文适合直接展示。'}} : {}),

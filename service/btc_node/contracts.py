@@ -312,7 +312,7 @@ HEDGE_RESULT = {
                    'REBOUND strictly above ask, or explain missing estimates in gap. With quote_gap use the research price for both sides. Optional RETEST is exactly recent_low. Omit exit_price on RETEST or supply that exact price. Use role, spot_change and spot_sale_cost on these scenarios. '
                    'Leave unknown spot_change null. With verified BTC exposure, basis_sensitivity compares unchanged perpetual-minus-spot basis and the P&L shift per unit increase. Keep it conditional. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
-                   'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs. '
+                   'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs, including fees_slippage when only taker commission is known. '
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. NOW needs an observed short, both order scopes and a verified partial amount within current ask depth. If the position is unknown compare both branches without NOW or size.',
 }
 PERSONAL_BINDINGS = {'subject': TEXT, 'expected_version': BUSINESS_VERSION, 'policy_basis': TEXT,
@@ -472,7 +472,8 @@ TRADING_FIELDS = {
                      ['target', 'expected_version', 'direction', 'mechanism', 'timing', 'lesson', 'evidence']),
     'hedge_advice': ({**PERSONAL_BINDINGS, 'result': HEDGE_RESULT, 'public_review_basis': TEXT,
                       'notification': {**OBJECT, 'description': 'Use scope=DIRECTION only for an ordinary update of the '
-                                       'original short direction. Ordinary original-short updates default to that projection.'},
+                                       'original short direction. For a material risk change use reason and change with '
+                                       'base_report_id,path,before,after,impact=RISK against hedge.displayed.'},
                       'entry_reference': {**TEXT, 'type': ['string', 'null'],
                                           'description': 'Send the current hedge policy entry_reference.revision '
                                                          'when present. Otherwise omit this field or use null.'}},

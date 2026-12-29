@@ -805,9 +805,8 @@ def _monthly_premise(result):
             bool(priced.get('gap')), result.get('runner_up_amount'), mix)
 
 
-def displayed_basket_terms(db, target, subject):
+def displayed_basket_terms(base, subject):
     """The comparison side of a notice. Never an input for sizing, watch renewal or reuse."""
-    base = report_base(db, target)
     if not base or not base.get('seeded'):
         return None
     groups = ((base.get('allocation_terms') or {}).get(subject) or {}).get('groups')
@@ -1741,6 +1740,8 @@ def direction_change(previous, record):
     if (earlier.get('pending_short') and current.get('pending_short')
             and trading_hedge.same_before_funding(left, right)):
         return 'FUNDING_BASIS_ONLY'
+    if trading_hedge.same_taker_direction(left, right):
+        return 'TAKER_BASIS_ONLY'
     return 'CHANGED'
 
 
@@ -2714,8 +2715,66 @@ def _visible_prefix(db, destination, status, at):
     return old, link, head
 
 
+def _separate_direction(db, item, old, last_id, at):
+    """An ordinary direction notice has no textual change or physical receiver of its own.
+    Bind it to a new, still-current decision and the last real edition on the same channel.
+    """
+    identifier = item['obligation_id']
+    notice = _by_id(db, identifier, OBLIGATION)
+    ref = item['decision']
+    if (not notice['active'] or notice['payload'] != item or notice['product'] != PERSONAL_FEEDBACK
+            or identifier in old['obligation_ids'] or item.get('report_id') == old['report_id']
+            or notice['version'] != (2 if item.get('report_id') else 1)):
+        return False
+    prior = next((x for x in old['decisions'] if x['object_id'] == ref['object_id'] and x['kind'] == 'PLAN'), None)
+    end = old['document']['valid_until'].get('allocation.' + item['subject'])
+    if not prior or prior['version'] >= ref['version'] or not end:
+        return False
+    objects = Entities(db)
+    record = objects.get(ref['kind'], ref['object_id'])
+    if not record or not record['active'] or trading_decisions.binding(record) != ref:
+        return False
+    first = old['document']['public_market']
+    market = objects.get('DECISION', first['object_id'])
+    if not market or not market['active'] or trading_decisions.binding(market) != record['payload'].get('market'):
+        return False
+    if (market['kind'] != 'DECISION' or first['object_id'] != market['object_id']
+            or first['version'] >= market['version'] or not record['source_ref']
+            or market['source_ref'] != record['source_ref'] or record['source_ref'] == old['run_ref']
+            or not millis(old['partial_readback']['checked_at']) < market['known_ms'] <= record['known_ms']
+            or not millis(end) <= record['known_ms'] <= millis(item['created_at']) <= millis(at)
+            or utc(at) >= trading_hedge.advice_deadline(record['payload']['result'])):
+        return False
+    last = _by_id(db, last_id, REPORT)['payload']
+    previous = _confirmed_direction(db, last, old['destination'], at)
+    return bool(previous and previous['version'] < record['version'] and _receiver(last) == _receiver(old)
+                and millis(last['receipt']['checked_at']) <= record['known_ms']
+                and direction_change(previous, record) == 'CHANGED')
+
+
+def _separate_display(db, notice, report, before, after):
+    if _automatic_direction(notice):
+        doc = report['document']
+        ref = notice['decision']
+        explanation = doc.get('position_explanation') or {}
+        if (notice.get('report_id') != report['report_id'] or ref not in report['decisions']
+                or explanation.get('decision') != ref or explanation.get('market') != doc['public_market']):
+            return False
+        record = trading_decisions._bound_record(Entities(db), ref, current=True)
+        line = report.get('position_line')
+        return bool(line and line not in before and record['source_ref'] == report['run_ref']
+                    and record['payload']['market'] == doc['public_market']
+                    and explained_position(record, explanation) == line
+                    and _visible_allocation(doc, notice['subject'], line, after))
+    excerpt = ((report['decision_coverage'].get(notice['obligation_id']) or {}).get('excerpt')
+               or notice['change']['after'])
+    return bool(excerpt and excerpt in after and excerpt not in before)
+
+
 def _separate_change(db, item, old, last_id, at):
     """Require an existing, different notice supported by a newer decision, not a new price or run id."""
+    if _automatic_direction(item):
+        return _separate_direction(db, item, old, last_id, at)
     change = item.get('change') or {}
     ref = item.get('decision') or {}
     if (item.get('status') != 'OPEN' or item.get('kind') != 'UPDATE'
@@ -2816,8 +2875,7 @@ def _check_inflight_editions(db, destination, report, *, run_ref, anchor_ref, or
         # For an unsent draft with a repriced risk use the *new* bound
         # excerpt. Original text is never a reason to repeat that update.
         before, after = _body(db, old), _body(db, report)
-        if not any((excerpt := (report['decision_coverage'].get(v['obligation_id']) or {}).get('excerpt')
-                    or v['change']['after']) and excerpt in after and excerpt not in before
+        if not any(_separate_display(db, v, report, before, after)
                    for v in status['obligations'] if v['obligation_id'] in ids.intersection(candidate['changes'])):
             raise Conflict('require a new, independently reviewed material decision in the actual display')
     else:
@@ -3562,6 +3620,84 @@ def pending_position_risk(db, item, destination):
     return notice, row, original
 
 
+def _closed_position_windows(objects, original, at, *, reviewed_by):
+    refs = []
+    for condition in trading_decisions.position_choice(original['payload']['result']).get('conditions') or ():
+        check = trading_decisions._condition_check(objects, original, condition, at=at, versions={})
+        review = check.get('review') or {}
+        if (check['pending'] or check['due'] or check['prior_due_unchecked'] or not check['observation_closed']
+                or not check['review_ref'] or review.get('impact') != 'KEEP' or review.get('revision_required') is not False
+                or review.get('next_review_at') or not millis(condition['observation_end']) <= check['review_known_ms']
+                <= min(millis(condition['close_at']), reviewed_by)):
+            return
+        refs.append(check['review_ref'])
+    return refs
+
+
+def _taker_notice_proof(db, destination, base, notice, current, at):
+    # No textual risk change, draft, original attempt, third-party judgement
+    # or corrected recommendation can be withdrawn by this comparison.
+    item = notice['payload']
+    ref = item['decision']
+    if (not notice['active'] or notice['version'] != 1 or notice['product'] != PERSONAL_FEEDBACK
+            or not _unassigned_direction(item) or notice['object_id'] != item['obligation_id']
+            or current['object_id'] != ref['object_id'] or current['version'] <= ref['version']):
+        return
+    objects = Entities(db)
+    origin = trading_decisions._bound_record(objects, ref)
+    before = _by_id(db, base['report_id'], REPORT)['payload']
+    prior = _confirmed_direction(db, before, destination, at)
+    if (not prior or prior['version'] >= origin['version'] or not _intact_edition(db, before)
+            or before['receipt']['assistant']['record_ref'] != base['receipt_ref']
+            or _receiver(before) != receiver(db, destination)['receiver']
+            or not origin['source_ref'] or origin['source_ref'] == current['source_ref']
+            or not millis(before['receipt']['checked_at']) <= origin['known_ms'] <= millis(item['created_at'])
+            < millis(origin['payload']['result']['valid_until']) <= current['known_ms'] <= millis(at)
+            or utc(at) >= trading_hedge.advice_deadline(current['payload']['result'])
+            or direction_change(prior, origin) != 'TAKER_BASIS_ONLY'):
+        return
+    # A new book must agree on the actual actions and all three scenarios.
+    # Require a positive comparison to the opposite cost representation.
+    effects = {direction_change(original, current) for original in (prior, origin)}
+    if 'TAKER_BASIS_ONLY' not in effects or not effects <= {'SAME', 'TAKER_BASIS_ONLY'}:
+        return
+    reviews = _closed_position_windows(objects, origin, at, reviewed_by=current['known_ms'])
+    if not reviews:
+        return
+    return {'kind': 'TAKER_BASIS_ONLY', 'report_id': base['report_id'], 'receipt_ref': base['receipt_ref'],
+            'displayed': trading_decisions.binding(prior), 'original': ref, 'reviews': reviews,
+            'reviewed': trading_decisions.binding(current), 'checked_at': at}
+
+
+def reconcile_taker_notices(db, destination, base, market, at):
+    """Only a real successor and the original closed observations can clear this automatic notice."""
+    if not base or not base.get('receipt_ref') or not market:
+        return
+    rows = list(_records(db, destination))
+    pending = [item for item in rows if _unassigned_direction(item)]
+    if not pending:
+        return
+    current = trading_decisions.current_decision(db, trading_policy.POSITION_SUBJECT)
+    if (not current or not current['active'] or current['payload'].get('market') != market
+            or not current.get('source_ref')):
+        return
+    observed = trading_decisions._bound_record(Entities(db), market, current=True)
+    if observed['source_ref'] != current['source_ref'] or observed['known_ms'] > current['known_ms']:
+        return
+    for item in pending:
+        if any(item['obligation_id'] in row.get('obligation_ids', ()) or item['decision'] in row.get('decisions', ())
+               for row in rows):
+            continue
+        try:
+            notice = _by_id(db, item['obligation_id'], OBLIGATION)
+            proof = _taker_notice_proof(db, destination, base, notice, current, at)
+        except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+            continue
+        if proof and item == notice['payload']:
+            _put(db, notice['object_id'], notice, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
+                 'One signed commission estimate, closed review and unchanged direction. No delivery credit.', active=False)
+
+
 def _expired_position_draft(db, item, destination, at):
     """Retire a never-sent risk window, not a missed action or an uncertain delivery."""
     pending = pending_position_risk(db, item, destination)
@@ -3611,17 +3747,9 @@ def _expired_position_draft(db, item, destination, at):
             or not _visible_allocation(report['document'], subject, report['position_line'],
                                        _restore_links(report['receipt']['assistant']['body']))):
         return
-    reviews = []
-    objects = Entities(db)
-    for condition in old['conditions']:
-        check = trading_decisions._condition_check(objects, original, condition, at=assessed, versions={})
-        review = check.get('review') or {}
-        if (check['pending'] or check['due'] or check['prior_due_unchecked'] or not check['observation_closed']
-                or not check['review_ref'] or review.get('impact') != 'KEEP' or review.get('revision_required') is not False
-                or review.get('next_review_at') or not millis(condition['observation_end']) <= check['review_known_ms']
-                <= millis(condition['close_at']) <= current['known_ms']):
-            return
-        reviews.append(check['review_ref'])
+    reviews = _closed_position_windows(Entities(db), original, assessed, reviewed_by=current['known_ms'])
+    if not reviews or any(millis(c['close_at']) > current['known_ms'] for c in old['conditions']):
+        return
     proof = {'kind':'POSITION_WINDOW_REPLACED_BEFORE_DISPATCH','original':ref,'reviews':reviews,
              'expired_at':old['valid_until'],'replacement':trading_decisions.binding(current),
              'report_id':report['report_id'],'receipt_ref':report['receipt']['assistant']['record_ref'],

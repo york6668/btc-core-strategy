@@ -51,6 +51,8 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 小时复盘以最近实收为起点，反向比较被放弃的最佳选择。等待要查小额首批与错过反弹，参与要查永久损失、权益及退出。核重复占款、证据冲突和确定程度。每日主线对照上一日本自然日原件与本次新决定，区分价格、经营、政策和产品风险的变化。日报前核 r.summary.outcomes 上一日关窗结果，按原机会、价格效果和完整净结果分别复盘。明确关键分歧、个人取舍、失效点及下一事实。合入本轮正式复评和已有应发稿。独立助手结果只有原作者和回执可核才能计入。
 
+保护先对照 p.work.hedge.displayed 的最近实收。风险实质改变时按 hedge_options.risk_notice 随 h.hedge 交原句对比，方向相同也要独立判断。只滚动时间、价格或费用写法不构成风险变化。仅有吃单手续费参考时，scenarios 的 fees_slippage 填 null，滑点和资金费不按零补齐。
+
 ## 报告、投递和下一轮
 
 用最新实收底稿评估，不把未核稿当底稿。若列 separate_report，先核 original 正是本轮只见前段的原尝试。daily 为真时优先新到期的完整 DAILY。其他时间仅对 changes 所列仍有实质影响的独立变化用 UPDATE。不得重发、替换或引用旧尝试的义务。替换零尝试稿用 supersedes 和该稿原义务，按新判断复评，核对 reassessed_risks 和当前保护条件。仅滚动时间、刷新价格、换说法不发新稿。

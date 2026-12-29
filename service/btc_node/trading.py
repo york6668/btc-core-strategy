@@ -1185,14 +1185,22 @@ def personal_context(db, run, release):
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     current_baskets = {}
     displayed_topup = None
-    if account_ref and 'basket-topup' in scope:
+    if account_ref and ('basket-topup' in scope or hedge.get('policy')):
         from . import trading_delivery
         try:
             target = destination(db)
         except Conflict:
             target = None
         if target:
-            displayed_topup = trading_delivery.displayed_basket_terms(db, target, 'basket-topup')
+            base = trading_delivery.report_base(db, target)
+            if 'basket-topup' in scope:
+                displayed_topup = trading_delivery.displayed_basket_terms(base, 'basket-topup')
+            if base and base.get('seeded') and hedge.get('policy'):
+                subject = trading_policy.POSITION_SUBJECT
+                shown = trading_report.displayed_modules(base)['allocation'].get(subject)
+                if shown:
+                    hedge['displayed'] = {'base_report_id': base['report_id'], 'path': 'allocation.' + subject,
+                                          'text': shown}
     for subject, policy in scope.items():
         if policy['kind'] == 'TOPUP' and records[subject]:
             assessed, prior = trading_proportional.previous_assessment(records[subject], policy, run['known_at'])
@@ -2872,7 +2880,7 @@ def register_notification(db, record, notification, *, condition_review=None, tr
                         effect = delivery.direction_change(prior, record)
                         automatic = (notification == {'reason': delivery.DEFAULT_DIRECTION_REASON}
                                      and trigger_ref is None and condition_review is None)
-                        if automatic and effect in ('SAME', 'FUNDING_BASIS_ONLY'):
+                        if automatic and effect in ('SAME', 'FUNDING_BASIS_ONLY', 'TAKER_BASIS_ONLY'):
                             if effect == 'SAME':
                                 delivery.reconcile_direction_basis(db, target, previous, prior, record)
                             return 'ASSESSMENT_ONLY'
@@ -4699,6 +4707,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
     comparison_ready = bool(current_binding and base and base.get('report_id') and joint
                             and joint['payload']['market'] == snapshot['market_binding']
                             and joint['payload'].get('allocation_method') == trading_decisions.ALLOCATION_METHOD)
+    if comparison_ready and not correction:
+        delivery.reconcile_taker_notices(db, target, base, snapshot['market_binding'], run['known_at'])
     if outcome == 'SILENT' and not correction:
         market = frozen_market(db, run)
         status = delivery.context(db, destination=destination(db), at=run['known_at'])

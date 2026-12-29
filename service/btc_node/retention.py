@@ -432,13 +432,19 @@ class Scope:
         # original review to prove that a later displayed hedge replaced it.
         from . import trading_decisions as decisions
         from .entities import Entities
-        from .trading_delivery import pending_position_risk
-        pending = pending_position_risk(self.db, notice, notice.get('destination'))
-        if not pending:
-            return
-        _, _, original = pending
+        from .trading_delivery import _unassigned_direction, pending_position_risk
         objects, versions = Entities(self.db), {}
-        for condition in decisions.position_choice(original['payload']['result'])['conditions']:
+        if _unassigned_direction(notice):
+            ref = notice['decision']
+            original = objects.get('PLAN', ref['object_id'], version=ref['version'])
+            if not original or decisions.binding(original) != ref:
+                return
+        else:
+            pending = pending_position_risk(self.db, notice, notice.get('destination'))
+            if not pending:
+                return
+            _, _, original = pending
+        for condition in decisions.position_choice(original['payload']['result']).get('conditions') or ():
             origin, ids, prior = decisions._condition_review_sources(objects, original, condition, versions)
             self._enqueue(key(origin['kind'], origin['object_id']), origin['version'])
             for identifier in ids:
@@ -480,7 +486,7 @@ class Scope:
                         self._enqueue(key('REVIEW', row['object_id'] + suffix))
             if row['kind'] == 'DELIVERY':
                 if (revision == row['current_version'] and payload.get('status') == 'OPEN'
-                        and payload.get('scope') == 'DIRECTION' and payload.get('report_id')):
+                        and payload.get('scope') == 'DIRECTION'):
                     self._pending_position_reviews(payload)
                 self._comparisons(row['object_id'], payload)
                 attempt = payload.get('attempt') or {}

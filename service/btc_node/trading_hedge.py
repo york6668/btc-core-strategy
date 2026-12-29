@@ -1,6 +1,6 @@
 """Main BTC hedge. Independent market, marginal order, dispatch and outcome clocks."""
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from http.client import HTTPException
 from time import monotonic, sleep
 import json
@@ -474,6 +474,73 @@ def sensitivities(rows, *, dispatch=False, policy=None):
         fields = ('net_per_btc', 'open_before_funding_per_btc')
     paths = ('CONTINUATION', 'REBOUND', 'RETEST') if dispatch else ('CONTINUATION', 'REBOUND')
     return {role: tuple(_sign(roles.get(role, {}).get(field)) for field in fields) for role in paths}
+
+
+def same_taker_direction(left, right):
+    """Compare the direction of one signed-fee sensitivity on two flat-account assessments.
+
+    One may show the two commissions separately and the other may include
+    their cent amount in the scenario. Never substitute this comparison for
+    a net return or infer a realized fee, slippage, funding or a fill.
+    """
+    fields = ('basis', 'position_status', 'position_account', 'source')
+    lp, rp = left['policy'], right['policy']
+    if (lp.get('position_account') != 'MAIN' or lp.get('position_status') != 'ABSENT'
+            or not lp.get('basis') or any(lp.get(k) != rp.get(k) for k in fields)
+            or any(left['result'].get(k) != right['result'].get(k)
+                   for k in ('hedged_assets', 'plan_steps'))):
+        return False
+    curves = []
+    for payload in (left, right):
+        policy, result = payload['policy'], payload['result']
+        confirmation = policy.get('position_confirmation') or {}
+        unit = result.get('unit_assessment') or {}
+        quote = unit.get('decision_quote') or {}
+        refresh = policy.get('futures_refresh') or {}
+        fee = _verified_fee(refresh, quote)
+        rows = unit.get('scenarios') or []
+        view = (unit.get('protection') or {}).get('btc_sensitivity') or {}
+        if (result.get('decision') != 'KEEP' or confirmation.get('status') != 'ABSENT'
+                or confirmation.get('source') != 'BINANCE_API_READONLY' or not fee or not view
+                or refresh.get('confirmed_status') != 'ABSENT'
+                or unit.get('quote_gap') or not unit.get('horizon') or len(rows) != 3
+                or {s.get('role') for s in rows} != {'RETEST', 'CONTINUATION', 'REBOUND'}
+                or len({s.get('fees_slippage') is None for s in rows}) != 1):
+            return False
+        # Reprice on each original book. Compare estimates only where the
+        # existing verified-fee calculation supports opening on that account.
+        separate = rows[0].get('fees_slippage') is None
+        reference = _taker_reference(refresh, quote, [{**s, 'fees_slippage': None} for s in rows]).get('open', {})
+        shown = (view.get('taker_reference_per_btc') or {}).get('open', {})
+        if not reference or (reference if separate else {}) != shown:
+            return False
+        signs = {}
+        for row in rows:
+            if (not row.get('exit_price') or row.get('gross_per_btc') is None
+                    or any(row.get(k) is not None for k in ('net_per_btc', 'funding', 'spot_change', 'spot_sale_cost',
+                                                            'hold_minus_cover_per_btc',
+                                                            'hold_cost_difference', 'hold_before_funding_per_btc'))):
+                return False
+            role = row['role']
+            gross = Decimal(row['gross_per_btc'])
+            if gross != Decimal(quote['bidPrice']) - Decimal(row['exit_price']) or role not in reference:
+                return False
+            margin = Decimal(reference[role])
+            if separate:
+                if row.get('open_before_funding_per_btc') is not None:
+                    return False
+            else:
+                charge = Decimal(row['fees_slippage'])
+                commission = gross - margin
+                if (charge not in (commission, commission.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+                        or row.get('open_before_funding_per_btc') is None
+                        or Decimal(row['open_before_funding_per_btc']) != gross - charge
+                        or _sign(gross - charge) != _sign(margin)):
+                    return False
+            signs[role] = _sign(margin)
+        curves.append((separate, Decimal(fee['taker_bps']), signs))
+    a, b = curves
+    return a[0] != b[0] and a[1:] == b[1:]
 
 
 def same_before_funding(left, right):
