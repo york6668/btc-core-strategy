@@ -206,6 +206,10 @@ def _cursor_relation(cursor, newest):
     return 'AT_CHANNEL' if newest == cursor else 'AHEAD_OF_CHANNEL'
 
 
+def common_topic(text):
+    return 'COMMON' if (text or '').startswith(COMMON_HEADERS) else None
+
+
 def _latest_reports(db, chat):
     # Use the same newest-parent / newest-child selection and validation as
     # the analytical reader. No fallback to a previous complete attachment.
@@ -220,6 +224,8 @@ def _latest_reports(db, chat):
         status = validation.get('status')
         if parent is None:
             state = 'NO_REPORT'
+        elif transport.get('download_status') == 'report_withdrawn':
+            state = 'UNUSABLE'
         elif child is None:
             state = 'NO_ATTACHMENT'
         elif item['role'] == 'auxiliary_observation' and status in ('degraded_auxiliary', 'valid_auxiliary'):
@@ -237,10 +243,8 @@ def _latest_reports(db, chat):
                             'raw_available_at': transport.get('raw_available_at'),
                             'dataset_gaps': len(validation.get('dataset_reasons') or {}),
                             'download_attempts': transport.get('download_attempts')}
-    common = db.one('SELECT version_time FROM collector_messages WHERE chat_id=%s AND '
-                    '(text LIKE %s OR text LIKE %s) ORDER BY message_id DESC LIMIT 1',
-                    (chat, *(header + '%' for header in COMMON_HEADERS)))
-    summaries['COMMON'] = {'state': 'TEXT' if common else 'NO_REPORT',
+    common = reader.report_heads(('COMMON',), common_topic).get('COMMON')
+    summaries['COMMON'] = {'state': ('UNUSABLE' if common['withdrawn'] else 'TEXT') if common else 'NO_REPORT',
                            'text_at': common['version_time'] if common else None}
     return summaries
 
@@ -380,6 +384,7 @@ def poll(settings, token):
             observe_reader(db, prices)
         return {'backend': NATIVE, 'scanned_updates': result.scanned_updates, 'changed_messages': result.changed_messages,
                 'last_update_id': result.last_update_id, 'prices_processed': prices['processed'],
-                'identity_read_retries': api.identity_read_retries, 'update_read_retries': update_read_retries}
+                'identity_read_retries': api.identity_read_retries, 'update_read_retries': update_read_retries,
+                'document_read_retries': getattr(api, 'document_read_retries', None)}
     finally:
         db.close()

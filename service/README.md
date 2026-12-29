@@ -63,7 +63,7 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 - **实际正文。** 从同一完成回合取得 `agentMessage`。`assistant` 包含 `record_ref,parent_request_ref,role,body,completed,tool_calls,completed_at`。使用 `agentMessage.id`、原 `userMessage.id`、`role=assistant`、实收原文、实际完成状态、回合实际工具调用和该回合的 `completedAt`。请求与助手身份都列入 `record_refs`。传入 `tool_calls` 的实际列表，已核无调用时给 `[]`。数字、布尔值和空值均不能证明无调用。列表缺失或类型错误时回读原回合，沿原尝试、请求与助手记录重新提交核收，不能据此更正正文或重发。无法确认仍按原尝试处理。
 - **核对证据。** 原生回合时间若为 Unix 秒，保留小数并转换为 UTC ISO 8601。`checked_at` 是本次实际核对时刻，`recorded_at` 是运输回执登记时刻。`review` 包含 `reviewer_role=MAIN,agent_id,source_hash,display_hash,bindings=[],checks={},unresolved_issues`。摘要分别来自冻结正文和实收原文的 UTF-8 字节，`agent_id` 为实际核对者。确认送达要求实际完成、无工具调用、无未解问题和全文匹配。正文缺失、标为截断或缺少原生完成时间时，按现有证据保留原尝试。
 
-市场冻结后，当前轮可按原 report_id 和 attempt_id 在相同逻辑收件人下核对早前仍活跃的 SENDING 或 UNKNOWN。只沿原派发的实际会话回读，不得重开已结束运行。其他轮已完成的尝试不从此入口打开。
+市场冻结后，当前轮可按原 report_id 和 attempt_id 在相同逻辑收件人下核对早前仍活跃的 SENDING 或 UNKNOWN。只沿原派发的实际会话回读，不得重开已结束运行。其他轮已完成的尝试不从此入口打开。反馈、应报评估回执和成稿资料的 readback_required 标明待核原尝试。它仅反映本次读取时的投递状态，不能用作满载证据、送达回执或免报依据。原投递未核清期间保留未发稿，继续按实际变化评估，核清后重读最新义务和决定。
 
 原生回合可能先标记完成，正文还在增长。仅取得冻结正文的前段时，按原尝试登记 `UNKNOWN`。`h.readback` 用原请求和实际回复登记只显示前段的事实。服务核对后保留 `UNKNOWN`，原回读可在该版的 `partial_readback` 核对。相同前段不重复登记。全文出现后用同一请求与新回读的真实时间核收。若原生界面已明确显示生成中断、最终只展示前段，在实际回读的 `review.unresolved_issues` 中附 `{kind:"FINAL_TRUNCATION",record_ref:原助手消息身份,evidence:原生终止证据}`，沿原 `CONFIRM` 登记待更正。仅有 completed 标记、等待时长或多次相同的开头都不能证明中断。
 
@@ -72,7 +72,7 @@ core 计算解释器固定为 Python 3.12.14，与节点保留的冻结行情生
 ## 安装与切换
 用节点既有 Docker 配置、挂载、唯一写入者和原生任务。正式服务的 init 或 serve 负责初始化及版本 1 到 2 的一次转换。首次建立全空节点才可在初始化后使用 select-docker-writer，不把宿主旧归档回写为现行交易状态。恢复只用下述恢复集。
 同一提交使用 `scripts/release.py --node-config <节点> install --source <仓库> --ref <提交> --stage-only`。确认候选主机方法、读取器和核心镜像一致，现行执行已完成，服务切换期间保留原 MySQL。核对实际状态与组件摘要，再用同一脚本 activate 切换。
-原生 Reader 由原调用入口在 core 内执行 reader-poll。沿同一消费游标取最新正文和对应的当前附件，BTC、QQQ、VOO 独立核验。禁止旧附件代替新缺口。
+原生 Reader 由原调用入口在 core 内执行 reader-poll。沿同一消费游标取最新正文和对应的当前附件，BTC、QQQ、VOO 独立核验。禁止旧附件代替新缺口。reader-poll 回执将身份、游标和文档读取重试分列。document_read_retries 只返回阶段和传输错误分类，空数组表示未执行文档重试，未提供记录能力时返回 null。是否取得有效内容另核 reader.status 和原件。
 
 只读 `reader.status` 将同步成功时间、最后错误、全局消费位置与本频道最后入库更新分开返回。全局游标可包含其他频道的更新，大于本频道记录不证明缺失消息。落后时先核原批次事务。`latest_reports` 沿本机分析读取器复核每个资产的最新正文、直接回复、当前修订和原附件，返回正文时间、收件和可读时间、状态及降级项数。公共简报只按原正文识别。报告缺失、附件缺失、待下载、被拒、不可用和部分数据降级分别记录。可读附件只提供辅助证据，时效、交易时段、代理关系与原始数据验证由分析入口继续核实。
 

@@ -1,7 +1,7 @@
 """Retire receipt payloads without changing the current report or price history."""
 
 from .codec import identity
-from .reader_store import COMMON_HEADERS, native
+from .reader_store import common_topic, evidence_reader, native, reader_module
 
 
 PROJECTION_SUMMARY = 'reader.price_projection'
@@ -12,24 +12,36 @@ def projection_summary(result):
             'gap_count': len(result['gaps'])}
 
 
+def _topic_and_heads(db):
+    # Cleanup and analytical reads must agree even when the latest report
+    # was edited into a command, removed or moved to a different asset.
+    report_asset = reader_module(db.settings, 'market_reader').report_asset
+
+    def topic(text):
+        return common_topic(text) or report_asset(text)
+
+    latest = {}
+    for chat in db.rows('SELECT DISTINCT chat_id FROM collector_messages'):
+        reader = evidence_reader(db, chat['chat_id'])
+        for name, head in reader.report_heads(('BTC', 'QQQ', 'VOO', 'COMMON'), topic).items():
+            latest[chat['chat_id'], name] = head['message_id']
+    return topic, latest
+
+
 def expired(db):
     """A successfully extracted, superseded attachment no longer serves the reader."""
     if not native(db):
         return
-    from .reader_store import reader_module
-    report_asset = reader_module(db.settings, 'market_reader').report_asset
-    latest = {}
-    for r in db.iter_rows('SELECT chat_id,message_id,text FROM collector_messages '
-                          'WHERE text IS NOT NULL ORDER BY message_id DESC'):
-        asset = report_asset(r['text'])
-        if asset:
-            latest.setdefault((r['chat_id'], asset), r['message_id'])
+    topic, latest = _topic_and_heads(db)
     projected = {r['document_key']: r['digest'] for r in db.iter_rows(
         "SELECT document_key,digest FROM projection_sources WHERE outcome IN ('READER_PRICES_V1','READER_INVALID_V1')")}
-    newest = {(row['chat_id'], row['parent_id']): row['latest'] for row in db.iter_rows(
-        'SELECT a.chat_id,a.parent_id,MAX(a.message_id) latest FROM collector_attachments a '
-        'JOIN collector_messages m ON a.chat_id=m.chat_id AND a.message_id=m.message_id AND a.revision=m.revision '
-        'GROUP BY a.chat_id,a.parent_id')}
+    bounds = {(row['chat_id'], row['parent_id']): (row['first_id'], row['latest'])
+              for row in db.iter_rows(
+                  'SELECT chat_id,parent_id,MIN(message_id) first_id,MAX(message_id) latest '
+                  'FROM collector_attachments GROUP BY chat_id,parent_id')}
+    current = {(row['chat_id'], row['parent_id'], row['message_id']) for row in db.iter_rows(
+        'SELECT a.chat_id,a.parent_id,a.message_id FROM collector_attachments a '
+        'JOIN collector_messages m ON a.chat_id=m.chat_id AND a.message_id=m.message_id AND a.revision=m.revision')}
     for r in db.iter_rows(
         'SELECT a.chat_id,a.message_id,a.revision,a.parent_id,a.raw_digest,p.text,b.byte_length,'
         'm.revision AS current_revision FROM collector_attachments a LEFT JOIN blobs b ON b.digest=a.raw_digest '
@@ -38,13 +50,19 @@ def expired(db):
         key = (r['chat_id'], r['message_id'], r['revision'])
         if r['raw_digest'] and projected.get(identity('reader-prices', *key)) != r['raw_digest']:
             continue
+        first, newest = bounds[r['chat_id'], r['parent_id']]
+        asset = topic(r['text'])
         if r['revision'] == r['current_revision']:
-            if r['text'] is None:
-                continue  # Orphan can still determine the newest symbol.
-            asset = report_asset(r['text'])
-            if not asset or (r['parent_id'] >= latest.get((r['chat_id'], asset), r['parent_id'])
-                             and newest.get((r['chat_id'], r['parent_id'])) == r['message_id']):
+            if not asset or asset == 'COMMON':
+                continue  # No positive asset identity or still awaiting the parent.
+            if (r['parent_id'] >= latest.get((r['chat_id'], asset), r['parent_id'])
+                    and newest == r['message_id']):
                 continue
+        elif (first < newest == r['message_id']
+              and (r['chat_id'], r['parent_id'], newest) not in current):
+            # A retained sibling may have other references. Keep the newer
+            # withdrawal until no older file can surface after reclamation.
+            continue
         yield key, r['raw_digest'], r['byte_length'] or 0
 
 
@@ -66,23 +84,14 @@ def obsolete_messages(db, receipts):
     discard = {k: set() for k in DETAILS}
     if not native(db):
         return discard
-    from .reader_store import reader_module
-    report_asset = reader_module(db.settings, 'market_reader').report_asset
-    def topic(text):
-        if (text or '').startswith(COMMON_HEADERS):
-            return 'COMMON'
-        return report_asset(text)
-
-    latest, parents, children, retained = {}, set(), set(), set()
-    for row in db.iter_rows('SELECT chat_id,message_id,text FROM collector_messages WHERE text IS NOT NULL '
-                            'ORDER BY message_id DESC'):
+    topic, latest = _topic_and_heads(db)
+    parents, children = set(), set()
+    retained = {(chat, mid) for (chat, _), mid in latest.items()}
+    for row in db.iter_rows('SELECT chat_id,message_id,text FROM collector_messages WHERE text IS NOT NULL'):
         symbol = topic(row['text'])
-        if symbol:
-            marker = row['chat_id'], symbol
-            if marker in latest:
-                parents.add((row['chat_id'], row['message_id']))
-            else:
-                latest[marker] = row['message_id']
+        chat, msg = row['chat_id'], row['message_id']
+        if symbol and msg < latest.get((chat, symbol), msg):
+            parents.add((chat, msg))
     for r in db.iter_rows('SELECT chat_id,message_id,parent_id,revision,download_status FROM collector_attachments'):
         key = r['chat_id'], r['message_id'], r['revision']
         if key in receipts or r['download_status'] == 'expired':

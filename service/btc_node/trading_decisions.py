@@ -1003,8 +1003,10 @@ def public_findings(result, assessments, scenarios, conditions):
         raise ValueError('select the decisive invalidations with report:true when choosing among several risks; keep the remaining conditions in research')
     subjects = {'conclusion', 'primary', 'value', *('alternative/' + str(i) for i in range(len(result['alternatives']))),
                 *('assessment/' + name for name in markets), *('valuation/' + name for name in result.get('valuations', {}))}
-    if any(risk['source'] not in subjects for risk in risks):
-        raise ValueError('bind each invalidation to the actual scenario, market or valuation it would change')
+    invalid = [f'findings.risks[{i}].source' for i, risk in enumerate(risks) if risk['source'] not in subjects]
+    if invalid:
+        raise ValueError(', '.join(invalid) + ' must identify the judgement that would change. '
+                         'The evidence belongs to the scenario. Select from this draft: ' + ', '.join(sorted(subjects)))
     # A decisive observation may be quoted. Successive instructions copied from an internal
     # review route, or a whole observation paragraph embedded in other claims, remain research.
     def compact(text):

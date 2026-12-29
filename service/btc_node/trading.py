@@ -3438,7 +3438,7 @@ def feedback(db, run, release, action, params):
             # A correction, a position notice and the daily edition can all
             # be due. Bind the authoring view to one current set of obligations.
             status = delivery.context(db, destination=target, at=run['known_at'])
-            edition.update({k: status[k] for k in ('daily_due', 'obligations', 'due_obligation_ids', 'dispatch_blocked')
+            edition.update({k: status[k] for k in ('daily_due', 'obligations', 'due_obligation_ids', 'dispatch_blocked', 'readback_required')
                             if k in status})
             edition['pending_report_ids'] = [p['report_id'] for p in status['pending']]
             edition['reconcile_report_ids'] = [p['report_id'] for p in status['reconcile']]
@@ -4662,10 +4662,13 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         reviewed = _silent_hedge(db, run, snapshot, hedge)
         if reviewed:
             result['silent_hedge'] = reviewed
+    constraints = {}
     if snapshot.get('market_binding') and outcome == 'REPORT_REQUIRED':
         trading_fund_flows.check_report(db, snapshot['market_binding'], result['reason'])
-        if target and (block := delivery.capacity_block(db, target, at=run['known_at'])):
-            result['dispatch_blocked'] = block
+        if target:
+            constraints = delivery.dispatch_constraints(db, target, at=run['known_at'])
+            if 'dispatch_blocked' in constraints:
+                result['dispatch_blocked'] = constraints['dispatch_blocked']
     if unchanged_spot_risk is not None:
         result['unchanged_spot_risk'] = unchanged_spot_risk
     if correction:
@@ -4673,4 +4676,6 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
     elif derived_reason:
         result['reason_source'] = 'ALLOCATION_COMPARISON'
     db.metadata(material_key(run['ref']), {**snapshot, 'feedback_assessment': result}, write=True)
-    return result
+    # A live readback requirement belongs to the current attempts, not to
+    # the investment assessment reused when the report is eventually frozen.
+    return {**result, **constraints}

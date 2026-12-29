@@ -987,7 +987,7 @@
         const spot = allocation.spot_discipline;
         const impacts = Object.fromEntries(Object.entries(spot?.assessments || {})
           .filter(([,item])=>item.report_impact).map(([k,item])=>[k,item.report_impact]));
-        return {...pick(view,['base_report_id','feedback_assessment','previous_display','dispatch_blocked',
+        return {...pick(view,['base_report_id','feedback_assessment','previous_display','dispatch_blocked','readback_required',
             'allocation_correction_due','monthly_comparison_due','first_report_due','daily_due','pending_report_ids','reconcile_report_ids']),
           notices:notices(view), due_obligation_ids:view.due_obligation_ids,
           market:w.public?.decision,
@@ -1516,7 +1516,7 @@
       const p = await get('personal');
       const f = await get('feedback');
       const summary = {review_scope:reviewScope(p),
-        ...pick(f,['dispatch_blocked','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids']),
+        ...pick(f,['dispatch_blocked','readback_required','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids']),
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
@@ -1555,7 +1555,7 @@
       return {turns:page.turns};
     }
     async function cursor(f) {
-      if (!f?.receiver?.thread_id || f.dispatch_blocked || f.reconcile?.length || f.reconcile_report_ids?.length)
+      if (!f?.receiver?.thread_id || f.dispatch_blocked || f.readback_required || f.reconcile?.length || f.reconcile_report_ids?.length)
         throw error('NOT_SUBMITTED','begin_delivery','先核当前私人接收关系及原有未确认尝试');
       const {turns,reason} = await originalTurns(f.receiver.thread_id);
       const latest = turns?.[0], last = latest?.items?.at(-1);
@@ -1723,13 +1723,17 @@
           throw Error('compare the last actual spot display with this exact portfolio and risk update');
         body.unchanged_spot_risk = {base_report_id:change.base_report_id,portfolio:member,reason:same_spot_reason};
       }
-      return put('assess_feedback',label,body);
+      const assessment = await put('assess_feedback',label,body);
+      if (!assessment?.readback_required) return assessment;
+      return {...assessment,next:'仍应报告，先按原请求核收。本轮已核仍未决时保留原稿和反馈，处理独立工作后按实结束。' +
+        '不取新游标、不尝试新派发、不更换接收会话。确认原回复后重读反馈和决定再核稿。'};
     }
     async function writing() {
       const view = await get('feedback',{writing_inputs:true});
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
       return {view,summary:{...feedbackView(view,'draft'),
+        ...(view.readback_required ? {next:'既有回执未核实。此处只核资料。保留在途尝试和未派发稿，禁止启动新派发。'} : {}),
         preview:{required:['purpose','complete','reason','assessed_at','obligation_ids'],
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',

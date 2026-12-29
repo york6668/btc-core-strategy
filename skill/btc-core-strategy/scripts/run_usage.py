@@ -179,6 +179,26 @@ def exec_yielded(output):
     return isinstance(output, str) and bool(re.match(r'^Script running with cell ID \S+', output))
 
 
+def _activity(name, args):
+    """Tool activity describes work performed, never proof of actual receipt."""
+    return {
+        'research_tool_observed': ('spawn_agent' in name or 'research-independent' in args
+                                   or 'research-orchestrated-independent' in args),
+        'delivery_tool_observed': 'send_message_to_thread' in name or 'send_message_to_thread(' in args,
+        'reconciliation_tool_observed': (
+            name.split('.')[-1] == 'exec'
+            and bool(re.search(r'\bawait\s+[A-Za-z_$][\w$]*\.(?:readback|closeIfBlocked)\s*\(', args))),
+    }
+
+
+def _stratum(main, family):
+    if len(family) > 1 or any(v['research_tool_observed'] for v in family):
+        return 'research'
+    if main['delivery_tool_observed']:
+        return 'delivery'
+    return 'recovery' if main['reconciliation_tool_observed'] else 'ordinary'
+
+
 def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     usage = {}; calls = {}; started = set(); completed = set(); completed_at = None
     turn_errors = {}
@@ -194,7 +214,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             'started_at': None, 'completed_at': None, 'model': None, 'effort': None,
             'model_roundtrips': 0, 'tool_calls': 0, 'input_tokens': 0,
             'cached_input_tokens': 0, 'output_tokens': 0, 'failed_or_interrupted': False,
-            'research_tool_observed': False, 'delivery_tool_observed': False, 'wait_calls': 0, 'short_wait_calls': 0,
+            **_activity('', ''), 'wait_calls': 0, 'short_wait_calls': 0,
             'short_exec_calls': 0, 'short_exec_yields': 0})
     def record_errors(output, call_id, line_number, execution_id=None):
         for error in execution_errors(output, thread_id=thread_id):
@@ -213,7 +233,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 turn_errors.setdefault(owner, Counter())[error['signature']] += 1
             error_occurrences.append(dict(error, call_id=call_id, execution_id=execution_id, line=line_number))
     seen_responses = seen_responses if seen_responses is not None else set()
-    flags = {'research_tool_observed': False, 'delivery_tool_observed': False}
+    flags = _activity('', '')
     with rollout_stream(path) as (stream, compressed):
         for line_number, raw in enumerate(iter(lambda: stream.readline(16 * 1024 * 1024 + 1), b''), 1):
             if len(raw) > 16 * 1024 * 1024:
@@ -289,8 +309,9 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 active_call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
                 calls[active_call_id] = active_turn
                 name = p.get('name', ''); args = str(p.get('input', p.get('arguments', '')))
-                flags['research_tool_observed'] |= 'spawn_agent' in name or 'research-independent' in args or 'research-orchestrated-independent' in args
-                flags['delivery_tool_observed'] |= 'send_message_to_thread' in name or 'send_message_to_thread(' in args
+                activity = _activity(name, args)
+                for key, observed in activity.items():
+                    flags[key] |= observed
                 tool = name.split('.')[-1]
                 waiting = tool in ('wait_agent', 'wait_threads', 'list_agents', 'wait', 'sleep')
                 if short_exec_budget(tool, args) and active_call_id not in short_exec_calls:
@@ -312,9 +333,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                     native = turn(active_turn); native['tool_calls'] += 1
                     native['wait_calls'] += waiting
                     native['short_wait_calls'] += short_wait
-                    native['research_tool_observed'] |= ('spawn_agent' in name or 'research-independent' in args
-                                                         or 'research-orchestrated-independent' in args)
-                    native['delivery_tool_observed'] |= 'send_message_to_thread' in name or 'send_message_to_thread(' in args
+                    for key, observed in activity.items():
+                        native[key] |= observed
             elif kind == 'response_item' and p.get('type') in ('function_call_output','custom_tool_call_output'):
                 call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
                 if (call_id in short_exec_calls and call_id not in short_exec_yields
@@ -576,8 +596,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
         run['repeated_errors'] = sum(v['repeated_errors'] for v in family)
         for key in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields') + FIELDS:
             run[key] = sum(v[key] for v in family) if all(v[key] is not None for v in family) else None
-        run['stratum'] = ('research' if len(family)>1 or any(v['research_tool_observed'] for v in family)
-                          else 'delivery' if value['delivery_tool_observed'] else 'ordinary')
+        run['stratum'] = _stratum(value, family)
         rows.append(run)
     completed_turns = set(); observed_triggers = set(); attribution_gaps = []
     if explicit_scope:
@@ -606,8 +625,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
                        repeated_errors=sum(v['repeated_errors'] for v in family))
             for field in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields') + FIELDS:
                 row[field] = sum(v[field] for v in family) if all(v[field] is not None for v in family) else None
-            row['stratum'] = ('research' if len(family)>1 or any(v['research_tool_observed'] for v in family)
-                              else 'delivery' if main['delivery_tool_observed'] else 'ordinary')
+            row['stratum'] = _stratum(main, family)
             rows.append(row)
             completed_turns.update((v['thread_id'], v['turn_id']) for v in family)
     if unread or attribution_gaps:
@@ -639,7 +657,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
                            'identity_coverage':'INCOMPLETE' if unread or attribution_gaps else 'OBSERVED_NATIVE_TURNS'}
                           if explicit_scope else None),
         'measurement':'Distinct model response usage records and outer model tool calls. Cached input is included in input; no quota conversion.',
-        'stratification':'Native root-turn families for explicit or registered roots; legacy thread families otherwise. Descendants included. Conservative tool-trace flags, not a quality score.',
+        'stratification':'Native root-turn families for explicit or registered roots; legacy thread families otherwise. Descendants included. Separate research, send calls, original receipt checks without a send, and ordinary work. Tool activity only. Verify business results separately.',
         'summary':summarize(rows),'groups':{key:summarize(value) for key,value in groups.items()},'runs':rows,'excluded':excluded,
         'cost_scope':'Window-filtered main and descendant usage; failed/incomplete work retained, never called successful.',
         'thread_costs':costs,'cost_totals':{scope:{k:v for k,v in summarize(items).items() if k!='completed_runs'}

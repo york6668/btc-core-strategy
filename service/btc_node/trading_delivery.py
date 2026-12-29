@@ -2019,18 +2019,30 @@ def _capacity_block(record, at):
             'attempt_id': attempt['attempt_id'], 'checked_at': receipt['checked_at']}
 
 
-def _channel_block(records, destination, at):
+def _dispatch_constraints(records, destination, at):
+    """An uncertain display can only be read back. It is not a capacity refusal."""
     channel = _channel(destination)
+    out, waiting = {}, []
     for item in records:
-        if item.get('destination') and _channel(item['destination']) == channel:
-            block = _capacity_block(item, at)
-            if block:
-                return block
-    return None
+        if not item.get('destination') or _channel(item['destination']) != channel:
+            continue
+        if item.get('status') in ('SENDING', 'UNKNOWN') and item.get('report_id'):
+            attempt = item.get('attempt') or {}
+            waiting.append({'report_id': item['report_id'], 'attempt_id': attempt.get('attempt_id'),
+                            'status': item['status'], 'partial': bool(item.get('partial_readback'))})
+        elif block := _capacity_block(item, at):
+            out.setdefault('dispatch_blocked', block)
+    if waiting:
+        out['readback_required'] = {'ready_to_send': False, 'attempts': sorted(waiting, key=lambda x: x['report_id'])}
+    return out
+
+
+def dispatch_constraints(db, destination, *, at=None):
+    return _dispatch_constraints(_records(db, destination), destination, at)
 
 
 def capacity_block(db, destination, *, at=None):
-    return _channel_block(_records(db, destination), destination, at)
+    return dispatch_constraints(db, destination, at=at).get('dispatch_blocked')
 
 
 def _require_dispatchable(db, destination):
@@ -2066,9 +2078,9 @@ def context(db, *, destination, at=None, readback=False):
             reconcile.append(record)
     route = receiver(db, destination)
     delivered_today = bool(credited and millis(credited['completed_at']) <= millis(at) and not route['first_report_due'])
-    blocked = _channel_block(reconcile, destination, at)
+    constraints = _dispatch_constraints(reconcile, destination, at)
     return {**route, 'day': day, 'daily_due': not delivered_today, 'last_delivered': last,
-            **({'dispatch_blocked': blocked} if blocked else {}),
+            **constraints,
             'obligations': obligations, 'pending': pending, 'reconcile': reconcile,
             'due_obligation_ids': [item['obligation_id'] for item in obligations if item['status'] == 'OPEN'
                                    and (item['due_at'] is None or utc(item['due_at']) <= at)],
