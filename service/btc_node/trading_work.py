@@ -181,7 +181,8 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
             continue
         drivers = fields.get('value_drivers')
         if not isinstance(drivers, dict):
-            raise ValueError(name + ' needs the current driver assessment and compensation for waiting')
+            raise ValueError('Supply valuations.' + name + '.value_drivers even when reviewed. '
+                             'Use driver_requests.' + asset + ' to assess current economics and the return for waiting.')
         price = request['entry']
         if 'entry' in drivers and drivers['entry'] != price:
             raise Conflict('the price or evidence changed for ' + name)

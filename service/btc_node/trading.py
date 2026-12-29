@@ -161,6 +161,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
             source = register_evidence(db, run, source=symbol + ' market history and distributions',
                     url=binance_prices.fund_url(symbol), observed_at=receipt['retrieved_at'],
                     retrieved_at=receipt['retrieved_at'], content=receipt['content'])
+            facts = binance_prices.bind_regular_close(db, symbol, receipt, market['cutoff'], facts, source)
             funds[symbol] = {**facts, 'source': source}
         value['fund_histories'] = funds
         db.metadata(identity_key, value, write=True)
@@ -205,6 +206,8 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
             proof = register_evidence(db, run, source=spec['asset'] + ' ' + spec['series'], url=spec['url'],
                                       observed_at=facts.get('chain_as_of') or facts.get('observed_at') or receipt['retrieved_at'],
                                       retrieved_at=receipt['retrieved_at'], content=receipt['content'])
+            if spec['series'] == 'underlying' and spec['currency'] == 'USD':
+                facts = binance_prices.bind_regular_close(db, spec['symbol'], receipt, market['cutoff'], facts, proof)
             inputs.setdefault(spec['asset'], {})[spec['series']] = {**facts, 'source': proof}
             if facts.get('missing_times'):
                 gaps[key] = {'reason': 'PARTIAL_COVERAGE', 'url': spec['url'], 'source': proof,
@@ -300,7 +303,7 @@ def _distinct_valuation_tests(current, proposed, at):
 def public_context(db, run):
     from . import binance_prices, trading_decisions as decisions
     from .trading_recovery import holding_value_review
-    snapshot = material(db, run)
+    snapshot = binance_prices.current_histories(material(db, run), run['known_at'])
     market = db.value(snapshot['market'])
     days = _btc_days(db, snapshot, market)
     binding = snapshot.get('market_binding')
@@ -498,8 +501,10 @@ def source_available(db, run, digest, meta, *, snapshot=None, citations=None):
     if meta.get('run') == identity(run['ref']):
         return True
     if meta.get('provider') == 'PUBLIC_SOURCE_RETRIEVAL' and not meta.get('direct_book_receipt'):
+        from .binance_prices import current_histories
         from .retention import digests
-        if any(digest in digests(snapshot.get(field)) for field in
+        visible = current_histories(snapshot, run['known_at'])
+        if any(digest in digests(visible.get(field)) for field in
                ('holding_inputs', 'fund_histories', 'btc_usd_day_lows', 'bstocks')):
             return True
     # Dated research can outlive its collecting run only while actually

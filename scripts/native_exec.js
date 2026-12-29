@@ -336,8 +336,20 @@
   // One native process per operation. The terminal is raw before the first
   // request byte. Only state and the native session ever enter the store.
   function client(pin) {
+    // The native briefing may be kept as its header. Only unwrap that
+    // exact header, with the original run and all three paths agreeing.
+    if (pin && Object.hasOwn(pin, 'pin')) {
+      const p = pin.pin;
+      if (!p || typeof p !== 'object' || Object.hasOwn(p,'pin')
+          || Object.keys(pin).sort().join(',') !== 'entry_action,methods,pin,run_id,skill,task'
+          || p.run_id !== pin.run_id || p.entry_action !== pin.entry_action
+          || pin.task !== p.release + '/tasks/hourly.md'
+          || pin.skill !== p.release + '/skill/btc-core-strategy/SKILL.md'
+          || pin.methods !== p.release + '/project-methods') throw Error('inconsistent hourly briefing header');
+      pin = p;
+    }
     if (!pin || !['START_NEW_RUN','RESUME_ORIGINAL_RUN'].includes(pin.entry_action)
-        || !/^[a-f0-9]{40}$/.test(pin.commit) || !pin.release.endsWith('/' + pin.commit)
+        || !/^[a-f0-9]{40}$/.test(pin.commit) || typeof pin.release !== 'string' || !pin.release.endsWith('/' + pin.commit)
         || ![pin.python,pin.release,pin.node_config,pin.project_dir].every(
           s => typeof s === 'string' && s.startsWith('/') && !/[\r\n\0]/.test(s))
         || !/^[a-f0-9-]{36}$/i.test(pin.run_id)) throw Error('require the original hourly pin');
@@ -660,7 +672,9 @@
           // The service has withdrawn stale terms and unreviewable prices.
           // Read the surviving operating case and bounds before affirming it.
           return {...binding,valuation_review:w.valuation_review,valuation_facts:w.valuation_facts,
-            live_books:w.live_books,regular_closes:w.regular_closes,drivers:view.driver_requests,review:pick(review,pricing),
+            live_books:w.live_books,regular_closes:w.regular_closes,driver_requests:view.driver_requests,
+            required_even_if_reviewed:Object.keys(view.driver_requests || {}).map(k=>'valuations.'+k+'.value_drivers'),
+            review:pick(review,pricing),
             valuations:previous.valuations,scenario_sources:previous.scenario_sources,cross_market:previous.cross_market,
             holding_fields:view.holding_inputs,holding_input_gaps:view.holding_input_gaps,auxiliary:view.auxiliary,
             active_research:view.research};

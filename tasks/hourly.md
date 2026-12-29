@@ -4,9 +4,9 @@
 
 ## 使用统一入口
 
-项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，在本轮只存 pin 和 adapter。只展示 `Object.values(e.guidance).join("\n\n")`，取数前一次读全同版任务、Skill、项目方法、闭环、有效决定和价值因子。按该版本执行，已读不重读。
+项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，本轮保存 `store('pin',e.pin)` 和 `store('adapter',e.adapter)`。只展示 `Object.values(e.guidance).join("\n\n")`，取数前一次读全同版任务、Skill、项目方法、闭环、有效决定和价值因子。按该版本执行，已读不重读。
 
-固定使用以下单元开头。短操作一完成就返回，首行等待上限避免再花一次模型往返取同一结果。
+启动后每次调用工具都从以下两行开始，首行放在整个单元开头。短操作完成即返回。把上限改成一秒，会让正常操作反复多花一次往返。
 
 ```javascript
 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}
@@ -60,7 +60,7 @@ const h=eval(load('adapter'))({tools,load,store}).client(load('pin'))
 - valuations 逐项给 assets、assessment、basis、reference、price_implication、holding_case、evidence 及 holding_estimate 或 holding_value_gap。引用时 basis 必须含 reference.quote 精确原文。`work.valuation_review.mode` 为 REBUILD 时按 `work.valuation_facts` 中仍有来源的事实逐项重做。仅对 reviewable 列出的项目、原前提仍有效时写 `reviewed`。该字段是解释该产品原经济前提为何仍成立的非空字符串。改动写同级字段。`h.concise(v,"prices")` 已列本轮可复核的持有前提、测算、风险估值及情景来源。先判断持有风险。仅 OPEN_RISK 可以有 risk_value，风险解除或恶化时重建估计或说明缺口，不为沿用原数调整风险状态。逐项核当前价、condition_ids、证据和假设。先看 `replace_inputs`，已失效的字段不再传给 reviewed。报价失效时重写 reference、basis、assessment 和 price_implication。独立估值时用 `const {books,gaps,view,observations}=await h.offers(标签,[{symbol:'QQQ',currency:'USD'},{symbol:'BTCUSDC'}],窗口数组)`，只列实际所需品种。按 symbol 核首档、时钟和 source，只补本轮 live_books 缺项。全深度另按 digest 查原件，按最新 view 的 changes.key 提交。方法替代或过期则重建。整份不变且有效才用 h.market 交 reason 替代 result。
 - 核 v.writing 的 copy_ready、previous_public、shared_public_sentences、public_risk_updates。适用时同步交 public_copy 和 forecast_comparisons。风险变化优先。findings 和情景说明影响，不复制观察段落。
 
-BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../skill/btc-core-strategy/references/effective-decisions.md#经营证据与价格)给 `value_drivers`。核对 driver_requests 的 entry、observed、missing 与 operating_test。按本期实测差距判断能否靠毛利、回款或持续使用改变选择，不能把收入当回款、美元费当持币金额、打平当足够回报。h.market 自动绑定 entry，服务复核原件并补入 observed，不重复抄写。用 facts、gaps 覆盖 missing，交 test、return_pct、return_basis。情景有依据时给基准、受压、恢复延迟的上下端经营假设，服务计算单位价值。资料不够时写持有价值缺口及改判门槛，仍判断哪些选择已可排除。
+BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../skill/btc-core-strategy/references/effective-decisions.md#经营证据与价格)逐项交 `valuations[名称].value_drivers`，有 reviewed 也要交。核对 driver_requests 的 entry、observed、missing 与 operating_test。按本期实测差距判断能否靠毛利、回款或持续使用改变选择，不能把收入当回款、美元费当持币金额、打平当足够回报。h.market 自动绑定 entry，服务复核原件并补入 observed，不重复抄写。用 facts、gaps 覆盖 missing，交 test、return_pct、return_basis。情景有依据时给基准、受压、恢复延迟的上下端经营假设，服务计算单位价值。资料不够时写持有价值缺口及改判门槛，仍判断哪些选择已可排除。
 
 `research` 仅登记有具体决定用途和有效验证机会的问题，随 `scope,subject,question,evidence,expected_version` 提交 `window={review_at,observation_end,close_at,valid_until,impact}`。事件预测 `forecast` 先冻结原假设、cutoff、review_at、close_at、impact 和当时是否看过赔率。相同问题合并，缺资料不妨碍独立项。周期新观察用同一论点及有界事件。不得为补旧账开启研究。
 
@@ -80,7 +80,7 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](../s
 
 按 `await h.guide('定投与存量','补仓与资金','组合采用')` 核适用字段。仅查有差异的章节。方法更新逐项重评，原签名、未结占用和实收按原件核。
 
-- 存量交 `spot_discipline={reason,assessments:{名称:{assets,decision,…}}}`。assessments 是按名称索引的对象，每项 assets 是实际资产数组。减持另给 reductions、cases。每项写 decision，汇总动作由服务生成，省略顶层 decision。逐项覆盖 `p.work.spot.assessment_scope.required` 各一次。按 by_valuation 选择能覆盖本项全部资产的 source，h.portfolio 绑定原句。公开参考价缺失或美股常规时段已收盘时，按 by_account_mark[source][asset] 单项复评。公开 work.regular_closes 仅供估值，无须再查闭市盘口。单项有 index_proxy 才按原值明填，说明同指数变动率套用本品种市值的局限。核对两档变化未扣卖出成本，说明为何缺可成交价仍不改选择。明确维持才给 `basis:'ACCOUNT_MARK',decision:'HOLD',source`。若缺价会改变取舍，仍给 UNRESOLVED 和 report_impact。禁止据此减持或买入。其他无对应估值的项单独判断。仅 observed_size 中的持仓可在确认金额不影响决定时用 `basis:'OBSERVED_SIZE',decision:'HOLD'`，省略 source、quote，仍写经济取舍和改判条件。不得用网页显示为零排除持仓。
+- 存量交 `spot_discipline={reason,assessments:{名称:{assets,decision,…}}}`。assessments 是按名称索引的对象，每项 assets 是实际资产数组。减持另给 reductions、cases。每项写 decision，汇总动作由服务生成，省略顶层 decision。逐项覆盖 `p.work.spot.assessment_scope.required` 各一次。按 by_valuation 选择能覆盖本项全部资产的 source，h.portfolio 绑定原句。公开参考价缺失或美股常规时段已收盘时，按 by_account_mark[source][asset] 单项复评。公开 work.regular_closes 仅供估值，confirmed_source 表示用本轮同笔交易复核了早先的完整日线，复权回报只到 periods_through。无须再查闭市盘口。单项有 index_proxy 才按原值明填，说明同指数变动率套用本品种市值的局限。核对两档变化未扣卖出成本，说明为何缺可成交价仍不改选择。明确维持才给 `basis:'ACCOUNT_MARK',decision:'HOLD',source`。若缺价会改变取舍，仍给 UNRESOLVED 和 report_impact。禁止据此减持或买入。其他无对应估值的项单独判断。仅 observed_size 中的持仓可在确认金额不影响决定时用 `basis:'OBSERVED_SIZE',decision:'HOLD'`，省略 source、quote，仍写经济取舍和改判条件。不得用网页显示为零排除持仓。
 - 定投按组核 policies[subject].funding_check 与 risk_sources。同日资金只用一次。如果支付能力是关键缺口，UNVERIFIED 时用 `decision:'UNRESOLVED',account_constraint:{kind:'FUNDING_GAP',reason}`，给 gap、reason、risk、opportunity_cost 和 account_effect.assessment，金额留空。h.portfolio 绑定账户依据。产品风险未决按组内实际 OPEN_RISK、IMPAIRED 或 UNESTABLISHED 给 material_risk、case_basis。改了行动、付款条件或分组用 REVISE，仍未决可用 UNRESOLVED。单纯改价且条款不变才用 REPRICE。
 - 定投逐组按生效日期与预算比较零、小额、足额和等待。低点补仓另算。用同一账本比较现在、第一期后、第二期后的金额。只有到期前确定到账才可用。按[定投与存量](../skill/btc-core-strategy/references/hourly-operations.md#定投与存量)及[补仓与资金](../skill/btc-core-strategy/references/hourly-operations.md#补仓与资金)重算候选。
 - 补仓按 `q.groups[组].value_support.allowed` 核新增价值。每档对照价格时点、各腿本金与缺项、费用、两期定投后余力、较小档到本档的增量及等待缺口。`q.detail(组).cases` 保有同次完整计算。研究项只解释敏感性。缺档或报价失败查 q.gaps，不靠重复询价补看明细。没有档位或只有费前参考时 `economics.value` 只能为 UNKNOWN，持有逻辑、个人方向和执行限制分别判断。`work.equity_references` 给同一冻结市场、同期限的美元卖一费前收益率，不能据此宣称已比较含费金额。

@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from zoneinfo import ZoneInfo
 
-from .codec import millis, utc, stamp
+from .codec import identity, millis, utc, stamp
 
 SPOT = 'https://api.binance.com/api/v3/'
 BSC_RPC = 'https://bsc-dataseed.bnbchain.org'
@@ -96,13 +96,23 @@ def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ET
     result = {'last_session': str(latest[0]), 'close_' + currency.lower(): latest[2], 'periods': periods,
               'distributions': sorted(dividends, key=lambda v: v['ex_date'])}
     if currency == 'USD' and zone.key == 'America/New_York':
-        closed = _regular_close(row, latest, cutoff, receipt['retrieved_at'], zone)
+        # An adjusted history can end before the last regular session.
+        # Do not backdate a current price or impute a distribution return.
+        closed = _regular_close(row, cutoff, receipt['retrieved_at'], zone)
         if closed:
             result['regular_close'] = closed
+            if closed['session'] != result['last_session']:
+                result.update(periods_through=result['last_session'], last_session=closed['session'],
+                              close_usd=row['indicators']['quote'][0]['close'][-1])
+        elif row['timestamp'] and row['indicators']['quote'][0]['close'][-1] is None:
+            bar = datetime.fromtimestamp(row['timestamp'][-1], zone).date()
+            if latest[0] < bar and (bar < day or bar == day and close and close.date() == day and close <= end):
+                result.update(periods_through=result['last_session'], last_session=None,
+                              close_usd=None, missing_close=str(bar))
     return result
 
 
-def _regular_close(row, latest, cutoff, received_at, zone):
+def _regular_close(row, cutoff, received_at, zone, *, confirmed_price=None):
     """Use a completed regular session only for valuation, never as a live bid or ask."""
     try:
         meta = row['meta']
@@ -110,6 +120,7 @@ def _regular_close(row, latest, cutoff, received_at, zone):
         times = row['timestamp']
         prices = row['indicators']['quote'][0]['close']
         if (meta['dataGranularity'] != '1d' or not times or len(times) != len(prices)
+                or prices[-1] is None and confirmed_price is None
                 or not all(type(t) is int for t in (times[-1], period['start'], period['end'], meta['regularMarketTime']))
                 or type(meta['priceHint']) is not int or not 0 <= meta['priceHint'] <= 8
                 or any(a >= b for a, b in zip(times, times[1:]))):
@@ -117,7 +128,7 @@ def _regular_close(row, latest, cutoff, received_at, zone):
         bar, opened, closed, traded = (datetime.fromtimestamp(t, zone) for t in
                                        (times[-1], period['start'], period['end'], meta['regularMarketTime']))
         fetched, horizon = utc(received_at).astimezone(zone), utc(cutoff).astimezone(zone)
-        if (not bar.date() == latest[0] == traded.date() or latest[2] != prices[-1]
+        if (bar.date() != traded.date()
                 or not bar <= traded <= min(horizon, fetched) or not opened < closed
                 or opened.date() != closed.date() or opened.weekday() > 4 or bar.weekday() > 4
                 or (opened.hour, opened.minute, opened.second) != (9, 30, 0)
@@ -157,32 +168,140 @@ def _regular_close(row, latest, cutoff, received_at, zone):
         if fetched >= until:
             return None
         price = Decimal(str(meta['regularMarketPrice']))
-        last = Decimal(str(prices[-1]))
+        last = Decimal(str(confirmed_price if prices[-1] is None else prices[-1]))
         tick = Decimal(1).scaleb(-meta['priceHint'])
         if (not price.is_finite() or not last.is_finite() or price <= 0 or last <= 0
                 or price != last.quantize(tick)):
             return None
-        return {'session': str(latest[0]), 'price_usd': str(price), 'as_of': stamp(traded),
+        return {'session': str(bar.date()), 'price_usd': str(price), 'as_of': stamp(traded),
                 'received_at': stamp(fetched), 'valid_until': stamp(until),
                 **({'scheduled_close': stamp(closed)} if delayed else {})}
     except ERRORS:
         return None
 
 
+def _closing_print(row):
+    """Identity of the regular trade and the unadjusted bar, excluding the nullable close."""
+    meta, times = row['meta'], row['timestamp']
+    quote = row['indicators']['quote'][0]
+    fields = ('open', 'high', 'low', 'volume')
+    if any(len(quote[key]) != len(times) for key in fields):
+        return None
+    opened, high, low, volume = (quote[key][-1] for key in fields)
+    if (not all(type(v) in (float, int) and 0 < v < float('inf') for v in
+                (opened, high, low, meta['regularMarketPrice']))
+            or type(meta['priceHint']) is not int or not 0 <= meta['priceHint'] <= 8
+            or type(volume) is not int or volume <= 0 or type(meta.get('regularMarketVolume')) is not int
+            or volume != meta['regularMarketVolume']):
+        return None
+    # The feed can report the auction open at finer precision than
+    # its extrema. Match the full raw print across receipts below.
+    tick = Decimal(1).scaleb(-meta['priceHint'])
+    first, top, bottom, last = (Decimal(str(v)).quantize(tick)
+                                for v in (opened, high, low, meta['regularMarketPrice']))
+    if not bottom <= min(first, last) <= max(first, last) <= top:
+        return None
+    keys = ('symbol', 'instrumentType', 'currency', 'exchangeName', 'exchangeTimezoneName',
+            'dataGranularity', 'priceHint', 'regularMarketPrice', 'regularMarketTime', 'hasPrePostMarketData')
+    return identity(*(meta[k] for k in keys), times[-1], opened, high, low, volume)
+
+
+def bind_regular_close(db, symbol, receipt, cutoff, facts, source):
+    """Keep one verified public close until the next open. Only a missing field can use it."""
+    close = facts.get('regular_close')
+    if not close and not facts.get('missing_close'):
+        return facts
+    try:
+        row = json.loads(receipt['content'])['chart']['result'][0]
+        trade = _closing_print(row)
+    except ERRORS:
+        return facts
+    if not trade or row['meta']['symbol'] != symbol:
+        return facts
+    key = 'trading.regular-close.' + symbol
+    prior = db.metadata(key)
+    received = millis(receipt['retrieved_at'])
+    if close:
+        if (millis(close['valid_until']) > millis() and not close.get('confirmed_source')
+                and (not prior or millis(prior['received_at']) < received)):
+            db.metadata(key, {**close, 'source': source, 'trade': trade}, write=True)
+        return facts
+    # No use outside the original horizon, after a later bar, for a changed
+    # quote/volume, or without the original public price and retrieval proof.
+    if (not prior or prior.get('trade') != trade or prior['session'] != facts['missing_close']
+            or not millis(prior['received_at']) < received
+            or max(received, millis()) >= millis(prior['valid_until'])
+            or row['indicators']['quote'][0]['close'][-1] is not None):
+        return facts
+    digest = prior['source']['digest']
+    meta = db.metadata('trading.public.' + digest) or {}
+    if (meta.get('digest') != digest or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
+            or meta.get('known_at') != prior['received_at'] or not db.blobs.path(digest).is_file()):
+        return facts
+    # A cached summary alone cannot attest a missing closing price. Check
+    # the original bytes and reconstruct the original session before use.
+    zone = ZoneInfo('America/New_York')
+    try:
+        proof = db.value(digest)
+        if (proof['url'] != fund_url(symbol) or proof['known_at'] != prior['received_at']
+                or proof['observed_at'] != proof['known_at'] or meta.get('observed_at') != proof['observed_at']):
+            return facts
+        original = json.loads(proof['content'])['chart']['result'][0]
+        settled = _regular_close(original, proof['known_at'], proof['known_at'], zone)
+        if (not settled or _closing_print(original) != trade
+                or {**settled, 'source': prior['source'], 'trade': trade} != prior):
+            return facts
+    except ERRORS:
+        return facts
+    confirmed = _regular_close(row, cutoff, receipt['retrieved_at'], zone,
+                               confirmed_price=prior['price_usd'])
+    if not confirmed or any(confirmed[k] != prior[k] for k in ('session', 'as_of', 'price_usd')):
+        return facts
+    confirmed.update(confirmed_source=prior['source'], confirmed_at=prior['received_at'],
+                     valid_until=min(prior['valid_until'], confirmed['valid_until'], key=millis))
+    return {**facts, 'regular_close': confirmed, 'last_session': confirmed['session'],
+            'close_usd': float(confirmed['price_usd'])}
+
+
 def regular_closes(snapshot, at):
     """Require the latest US session seen in this same public collection."""
+    moment = at if type(at) is int else millis(at)
     series = list(snapshot.get('fund_histories', {}).items())
     for item in snapshot.get('holding_inputs', {}).values():
         stock = item.get('underlying') or {}
         if stock.get('currency') == 'USD' and stock.get('symbol'):
             series.append((stock['symbol'], stock))
-    latest = max((s.get('last_session') or '' for _, s in series), default='')
+    latest = max((s.get('missing_close') or s.get('last_session') or '' for _, s in series), default='')
     result = {}
     for symbol, facts in series:
         close = facts.get('regular_close')
         if (close and close['session'] == latest and facts.get('source')
-                and millis(close['received_at']) <= millis(at) < millis(close['valid_until'])):
+                and millis(close['received_at']) <= moment < millis(close['valid_until'])):
             result[symbol] = {**close, 'source': facts['source']}
+    return result
+
+
+def current_histories(snapshot, at):
+    """Project the current session without mutating the frozen historical observations."""
+    available = regular_closes(snapshot, at)
+
+    def current(name, series):
+        if 'regular_close' not in series or name in available:
+            return series
+        data = {k: v for k, v in series.items() if k != 'regular_close'}
+        if series.get('missing_close'):
+            data.update(last_session=None, close_usd=None)
+        return data
+
+    result = dict(snapshot)
+    if 'fund_histories' in result:
+        result['fund_histories'] = {name: current(name, v) for name, v in snapshot['fund_histories'].items()}
+    if 'holding_inputs' in result:
+        inputs = result['holding_inputs'] = dict(snapshot['holding_inputs'])
+        for name, item in snapshot['holding_inputs'].items():
+            stock = item.get('underlying')
+            if stock and 'regular_close' in stock:
+                inputs[name] = {**item, 'underlying': current(stock['symbol'], stock)}
     return result
 
 

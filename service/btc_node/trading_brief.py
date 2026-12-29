@@ -124,7 +124,10 @@ def delta(db, run, snapshot, context, *, personal=False):
     previous = db.metadata('trading.baseline.' + phase) or {}
     same_method = previous.get('method') == method
     old = previous.get('factors', {}) if same_method else {}
-    new = factors(db, snapshot, personal=personal, policies=policies, market=market)
+    from . import binance_prices
+    now = millis()
+    visible = binance_prices.current_histories(snapshot, now)
+    new = factors(db, visible, personal=personal, policies=policies, market=market)
     changes, refreshed, impacts = [], [], set()
     for k in sorted(old.keys() | new.keys()):
         if k not in old or k not in new or old[k]['value'] != new[k]['value']:
@@ -135,8 +138,11 @@ def delta(db, run, snapshot, context, *, personal=False):
     # A key covers the *current read* until the next clock boundary.
     # Public evidence itself must be refreshed before adoption. A frozen
     # decision has its own validity and never changes identity at midnight.
-    now = millis()
     expiry = (now // HOUR + 1) * HOUR
+    # The next regular open may be halfway through a nominal hourly read.
+    closes = binance_prices.regular_closes(visible, now)
+    for close in closes.values():
+        expiry = min(expiry, millis(close['valid_until']))
     stale = not personal and refresh_required(snapshot, now)
     if stale:
         expiry = millis(snapshot['public_cutoff']) + HOUR
@@ -155,7 +161,8 @@ def delta(db, run, snapshot, context, *, personal=False):
                     expiry = min(expiry, valid)
     due, reconsider, expiry = _review_work(context, personal, now, expiry)
     scope = {'phase': phase, 'run': run['ref'], 'method': method, 'release': run['method_version'],
-             'window': snapshot['public_cutoff'], 'expired_inputs': sorted(expired_inputs), 'sources': new, 'market': snapshot['market'],
+             'window': snapshot['public_cutoff'], 'regular_closes': closes, 'expired_inputs': sorted(expired_inputs),
+             'sources': new, 'market': snapshot['market'],
              'auxiliary': snapshot['auxiliary'], 'review': context.get('review'),
              'evidence': context.get('run_originals'), 'research': context.get('research'),
              'market_binding': snapshot.get('market_binding'), 'expires_ms': expiry}

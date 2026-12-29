@@ -493,6 +493,9 @@ class Scope:
             elif n.startswith(('trading.public.', 'trading.hedge_sample.')) and HASH.fullmatch(suffix):
                 if suffix not in self.blobs:
                     continue
+            elif n.startswith('trading.regular-close.'):
+                if millis(db.value(row['digest'])['valid_until']) <= self.at:
+                    continue
             elif n.startswith('trading.material.') and n not in self.materials:
                 continue
             elif n.startswith('trading.report.day.') and suffix != self.day:
