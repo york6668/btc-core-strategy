@@ -7,7 +7,9 @@ from .codec import Conflict, millis
 
 def monthly_paths(weights, budget, judgement, research=None):
     """Keep the policy amounts and an off-policy constituent mix in separate namespaces."""
-    amounts = {Decimal(0), Decimal(budget), Decimal(judgement['amount'])}
+    amounts = {Decimal(0), Decimal(budget)}
+    if judgement['amount'] is not None:
+        amounts.add(Decimal(judgement['amount']))
     amounts.update(Decimal(item['amount']) for item in judgement.get('comparisons', []))
     capital = {dec._amount_text(amount): {a: amount * Decimal(str(w)) / 100 for a, w in weights.items()}
                for amount in sorted(amounts)}

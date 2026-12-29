@@ -1460,6 +1460,12 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
             return {**state, 'status': 'NEEDS_REVIEW', 'unit_contract_assessment_required': True}
         if result['decision'] in decisions.SHORT_DIRECTIONS | {'EXIT'} and 'protection' not in result['unit_assessment']:
             return {**state, 'status': 'NEEDS_REVIEW', 'compare_remaining_protection': True}
+    # Reconcile the original edition against its own material. On a later
+    # run an incomplete comparison cannot stand in for a new assessment.
+    if (not frozen_display and record['source_ref'] != run['ref'] and policy['kind'] == 'MONTHLY'
+            and (not result.get('comparisons') or (result['decision'] == 'UNRESOLVED'
+                                                   and not result.get('unranked_comparison')))):
+        return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
     if (not frozen_display and (result.get('material_risk') or result.get('risk_acceptance'))
             and result['decision'] != 'UNRESOLVED'):
         required = {'runner_up_amount', 'comparison_at_price'}

@@ -1361,8 +1361,10 @@
         price_sources:'h.pricing 可按 selection 选 baskets、funds、amounts。美元基金只放 funds。用返回的 monthly[组].evidence 或 q.funds[组].evidence 原引用，勿抄摘要。每个 UNRESOLVED 均要本项 result.gap，含补仓总项。',
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),
-        case_basis:'因投资风险选择 UNRESOLVED 时同时交 material_risk、reason、gap、opportunity_cost。case_basis 必须是本组 monthly_risks 中实际致因的键，并列入 market_refs。' +
-          '没有对应风险时重审选择。账户约束需独立取证。ranking_basis 在本组 ranking_sources 内另选。',
+        case_basis:'因投资风险未决时给 material_risk、reason、gap，case_basis 从该组 monthly_risks 选实际致因并列入 market_refs。账户约束独立取证。',
+        monthly_choices:'每组 result.comparisons 列本期零额、有依据的部分和足额，逐档填 {amount,reason}。延期代价写 opportunity_cost，' +
+          '改判依据写 comparison_at_price={holding_period,switch_when}。UNRESOLVED 省略 amount、runner_up_amount、price_basis 和 ranking_basis。' +
+          '无合理部分档时给 comparison_at_price.partial_gap。已定金额才选次优金额和本组定价依据。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
         methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
           ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',
@@ -2216,8 +2218,27 @@
         issues.push('primary 填对个人组合的影响原文，alternatives 按公开情景顺序逐项填个人影响文字。不能直接填公开引文或 {source,quote}');
       for (const [i,member] of body.decisions.entries()) {
         const result = member?.result, comparison = result?.comparison_at_price;
-        if (result && Object.hasOwn(result,'comparison_at_price') && !text(comparison?.switch_when))
-          problem('缺 result.comparison_at_price.switch_when，说明哪项可观察事实会改变该组金额',member.subject || 'decisions['+i+']');
+        const group = member?.subject || 'decisions['+i+']';
+        if (result?.planned_date || (result && Object.hasOwn(result,'comparison_at_price'))) {
+          if (!text(comparison?.switch_when))
+            problem('缺 result.comparison_at_price.switch_when，说明哪项可观察事实会改变该组金额',group);
+        }
+        if (!result?.planned_date) continue;
+        if (!text(comparison?.holding_period)) problem('缺 comparison_at_price.holding_period',group);
+        if (!text(result.opportunity_cost)) problem('用 opportunity_cost 说明延期取得信息的价值和错过反弹的代价',group);
+        const rows = result.comparisons;
+        if (!Array.isArray(rows) || rows.length < 2)
+          problem('comparisons 用 {amount,reason} 逐档比较本期零额、部分和足额',group);
+        if (result.decision !== 'UNRESOLVED') continue;
+        if (result.amount != null || result.runner_up_amount != null)
+          problem('金额未决时不选 amount 或 runner_up_amount，试算只放 comparisons',group);
+        if (Array.isArray(rows)) {
+          if (rows.length === 2 && !text(comparison?.partial_gap))
+            problem('缺有依据的部分档，无法试算时写 comparison_at_price.partial_gap',group);
+          if (rows.some(row=>!text(row?.reason))) problem('未决时 comparisons 每档都要有自己的 reason',group);
+        }
+        if (Array.isArray(comparison?.cases) && comparison.cases.some(c=>c?.report_as != null))
+          problem('未定金额的情景只作对照，不标 report_as',group);
       }
       for (const [key,row] of Object.entries(body.spot_discipline?.assessments || {})) {
         if (!row || typeof row !== 'object') continue;

@@ -354,9 +354,9 @@ def policy_reason_gap(kind, result, subject, *, shared_funds=False):
     acceptance = result.get('risk_acceptance')
     if isinstance(acceptance, dict):
         claims.extend(acceptance.values())
-    comparison = result.get('comparison_at_price')
+    comparison = result.get('comparison_at_price') or result.get('unranked_comparison')
     if isinstance(comparison, dict):
-        claims.append(comparison.get('switch_when', ''))
+        claims.extend(comparison.get(k, '') for k in ('switch_when', 'gap', 'partial_gap', 'research_reason'))
     alternatives = result.get('comparisons')
     if isinstance(alternatives, list):
         claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
@@ -1176,14 +1176,15 @@ def _monthly(result, judgement, budget):
             alternatives[amount] = _text((judgement.get('risk_acceptance') or result).get('reason'),
                                          'reason for the selected contribution')
         else:
-            alternatives[amount] = _text(candidate.get('reason'), 'why this contribution is inferior for this capital')
+            alternatives[amount] = _text(candidate.get('reason'), 'trade-off at this contribution amount')
     if not {Decimal(0), budget} <= alternatives.keys():
         raise ValueError('a basket must compare its full contribution and skipping')
     judgement['comparisons'] = [{'amount': _amount_text(amount), 'reason': alternatives[amount]}
                                for amount in sorted(alternatives)]
     if choice == 'UNRESOLVED':
-        if result.get('amount') is not None:
-            raise ValueError('an unresolved basket has no selected amount')
+        if result.get('amount') is not None or result.get('runner_up_amount') is not None:
+            raise ValueError('an unresolved basket has no selected amount or runner_up_amount. '
+                             'Keep all proposed amounts and their reasons in comparisons')
         judgement['amount'] = None
         return
     if selected not in alternatives or ((selected == 0) != (choice in {'SKIP', 'DEFER'})):
@@ -1327,7 +1328,12 @@ def _basket_comparison(raw, policy, judgement):
     if not isinstance(cases, list):
         raise ValueError('cases must be a list of comparable scenarios')
     weights = policy['inputs']['weights']
-    selected, runner = (_amount_text(Decimal(judgement[k])) for k in ('amount', 'runner_up_amount'))
+    # An open question has no winning amount. Measure scenarios from the
+    # policy budget without turning that reference into an investment call.
+    unranked = judgement['decision'] == 'UNRESOLVED'
+    reference = _amount_text(Decimal(policy['budget'] if unranked else judgement['amount']))
+    if unranked and len(judgement['comparisons']) < 3:
+        comparison['partial_gap'] = _text(raw.get('partial_gap'), 'why no partial amount can be tested')
     paths = monthly_paths(weights, policy['budget'], judgement, raw.get('research_amounts'))
     comparison['paths'] = paths
     if 'research' in paths:
@@ -1341,15 +1347,22 @@ def _basket_comparison(raw, policy, judgement):
         if not isinstance(case, dict):
             raise ValueError('each measured scenario needs an assumption and comparable net returns')
         assumption = _text(case.get('assumption'), 'basis and assumptions of the scenario')
-        measured = monthly_outcomes(paths, selected, case)
+        measured = monthly_outcomes(paths, reference, case)
+        if unranked:
+            if 'report_as' in case:
+                raise ValueError('report_as requires a selected and a runner-up amount')
+            measured['full_minus'] = measured.pop('selected_minus')
+            comparison.setdefault('cases', []).append(dict(measured, assumption=assumption))
+            continue
         if 'report_as' in case:
             label = case['report_as']
             if label not in ('BASE', 'STRESS') or label in reported:
                 raise ValueError('identify one BASE and one STRESS case for the reported contribution difference')
             reported.add(label)
             measured['report_as'] = label
+        runner = judgement['runner_up_amount']
         difference = Decimal(measured['selected_minus'][runner]['net'])
-        advantage = difference if Decimal(selected) > Decimal(runner) else -difference
+        advantage = difference if Decimal(reference) > Decimal(runner) else -difference
         comparison.setdefault('cases', []).append(dict(measured, assumption=assumption,
                                                         more_invested_advantage=_amount_text(advantage)))
     return comparison
@@ -1668,15 +1681,26 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     if constraint:
         judgement['account_constraint'] = constraint
     if choice == 'UNRESOLVED':
-        if result.get('amount') is not None:
-            raise ValueError('an unresolved major risk has no selected contribution')
+        _monthly(result, judgement, Decimal(budget))
         risk = _text(result.get('material_risk') or (constraint or {}).get('reason'),
                      'which material risk could reverse the scheduled allocation')
         if not constraint:
             judgement['case_basis'] = _decision_case(selected, result.get('case_basis'), policy,
                                                     states=UNRESOLVED_HOLDING_STATES)
         reason = _text(result.get('reason'), 'why the outstanding risk could change the scheduled amount')
-        judgement.update(amount=None, material_risk=risk, amount_reason=reason, reason=unresolved_contribution(
+        raw = result.get('comparison_at_price')
+        if not isinstance(raw, dict):
+            raise ValueError('compare this unresolved group over its holding_period and state switch_when')
+        comparison = _basket_comparison({'gap': judgement['gap'], **raw}, policy, judgement)
+        if raw.get('ranking_basis') is not None:
+            # An exact risk anchor can support a comparison, never a ranking.
+            basis = _decision_case(selected, raw['ranking_basis'], policy)
+            if basis != judgement.get('case_basis'):
+                raise ValueError('an unranked comparison needs no ranking_basis. Cite the unresolved risk in case_basis')
+        if result.get('price_basis') is not None or result.get('supporting_price_bases'):
+            comparison['price_bases'] = monthly_price_bases(selected, result)
+        judgement['unranked_comparison'] = comparison
+        judgement.update(material_risk=risk, amount_reason=reason, reason=unresolved_contribution(
             target, group, budget, unit, risk, reason, judgement['gap'], judgement['opportunity_cost']))
         return
     amount = _decimal(result.get('amount'), 'recommended contribution')
@@ -1693,32 +1717,31 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         else:
             reason = _text(result.get('reason'), 'why the scheduled contribution remains appropriate')
         judgement['amount'] = budget
-        if risks or result.get('material_risk') or 'comparisons' in result or 'comparison_at_price' in result:
-            _monthly(result, judgement, Decimal(budget))
-            comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
-            if len(judgement['comparisons']) < 3 and not comparison.get('gap'):
-                raise ValueError('compare a defensible smaller tranche as well as waiting, or explain why it cannot be sized')
-            if result.get('price_basis') or not comparison.get('gap'):
-                primary, *supporting = monthly_price_bases(selected, result)
-                judgement['price_basis'] = primary
-                if supporting:
-                    judgement['supporting_price_bases'] = supporting
-            if result.get('material_risk'):
-                judgement['material_risk'] = _text(result['material_risk'], 'material holding risk accepted')
-            anchor = result['comparison_at_price'].get('ranking_basis')
-            if anchor:
-                comparison['ranking_basis'] = _ranking_basis(database, selected, anchor, run['known_at'])
-            elif judgement.get('case_basis'):
-                comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
-            elif judgement.get('price_basis'):
-                price = judgement['price_basis']
-                comparison['ranking_basis'] = {'source': price['valuation'], 'quote': price['quote']}
-            elif constraint:
-                comparison['ranking_basis'] = {'source': 'account', 'quote': constraint['reason']}
-            elif not comparison.get('gap'):
-                raise ValueError('identify the frozen premise used to accept the full policy amount')
-            judgement.update(comparison_at_price=comparison, report_selected_amount=True)
-            reason = _monthly_rationale(policy, judgement, reason)
+        _monthly(result, judgement, Decimal(budget))
+        comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
+        if len(judgement['comparisons']) < 3 and not comparison.get('gap'):
+            raise ValueError('compare a defensible smaller tranche as well as waiting, or explain why it cannot be sized')
+        if result.get('price_basis') or not comparison.get('gap'):
+            primary, *supporting = monthly_price_bases(selected, result)
+            judgement['price_basis'] = primary
+            if supporting:
+                judgement['supporting_price_bases'] = supporting
+        if result.get('material_risk'):
+            judgement['material_risk'] = _text(result['material_risk'], 'material holding risk accepted')
+        anchor = result['comparison_at_price'].get('ranking_basis')
+        if anchor:
+            comparison['ranking_basis'] = _ranking_basis(database, selected, anchor, run['known_at'])
+        elif judgement.get('case_basis'):
+            comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
+        elif judgement.get('price_basis'):
+            price = judgement['price_basis']
+            comparison['ranking_basis'] = {'source': price['valuation'], 'quote': price['quote']}
+        elif constraint:
+            comparison['ranking_basis'] = {'source': 'account', 'quote': constraint['reason']}
+        elif not comparison.get('gap'):
+            raise ValueError('identify the frozen premise used to accept the full policy amount')
+        judgement.update(comparison_at_price=comparison, report_selected_amount=True)
+        reason = _monthly_rationale(policy, judgement, reason)
         if risks:
             reason = ' '.join(dict.fromkeys((reason, judgement['risk_acceptance']['switch_when'])))
         judgement['reason'] = f"{target} {group} 组按定投基准安排 {budget} {unit}。" + reason
@@ -2967,7 +2990,7 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
         if kind == 'MONTHLY':
             applied_policy.update(calendar=policy['calendar'], day_of_month=policy['day_of_month'], weights=policy['inputs']['weights'])
             scheduled_contribution(database, result, judgement, policy, selected, run, previous)
-            comparison = judgement.get('comparison_at_price')
+            comparison = judgement.get('comparison_at_price') or judgement.get('unranked_comparison')
             if comparison and comparison.get('paths'):
                 from .trading_comparison import monthly_spot
                 view = monthly_spot(database, run, binding(public), policy, selected, comparison['paths'],

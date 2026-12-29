@@ -347,8 +347,14 @@ def _previous(record):
     result = payload.get('result') or {}
     if not result:
         return None
-    return select(result, 'decision', 'amount', 'reason', 'risk', 'opportunity_cost', 'valid_until',
-                  'conditions', 'planned_date', 'gap', 'invalidation')
+    previous = select(result, 'decision', 'amount', 'reason', 'risk', 'opportunity_cost', 'valid_until',
+                      'conditions', 'planned_date', 'gap', 'invalidation')
+    if result.get('unranked_comparison'):
+        # Expose the reasoning for reappraisal, not old executable quotes.
+        previous['comparisons'] = result['comparisons']
+        previous['unranked_comparison'] = select(result['unranked_comparison'], 'holding_period', 'horizon',
+                                                 'switch_when', 'gap', 'partial_gap')
+    return previous
 
 
 def personal(context, snapshot):

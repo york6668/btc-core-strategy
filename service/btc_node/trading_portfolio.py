@@ -1009,7 +1009,7 @@ def _followup(objects, original, at):
     saved = objects.get('REVIEW', key, as_of=at)
     result = original['payload']['result']
     fields = ('decision', 'reason', 'risk', 'opportunity_cost', 'comparisons', 'comparison_at_price',
-              'direction_comparison', 'conditional_actions')
+              'unranked_comparison', 'direction_comparison', 'conditional_actions')
     if original['payload']['policy'].get('review_focus') == decisions.SHORT_REVIEW:
         fields += ('unit_assessment', 'cover_timing', 'value_zone')
     return {'target': exact, 'object_id': key, 'record': decisions.binding(saved) if saved else None,
