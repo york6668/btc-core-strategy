@@ -527,6 +527,7 @@
     const argv = [pin.python, '-B', pin.release + '/scripts/release.py', '--node-config', pin.node_config];
     const command = [...argv, 'trading', '--run-id', pin.run_id, '--terminal'].map(quote).join(' ');
     const id = method => prefix + 'hourly:' + pin.run_id + ':' + method;
+    const menuKey = id('price-selection:' + pin.commit);
     const readable = ['public','personal','personal_ready','feedback','source','preview_report','research_result'];
     function error(state, key, detail) {
       const problem = Error(key + ' ' + state + (detail ? ' ' + detail : ''));
@@ -555,11 +556,17 @@
       };
       const prior = !read && load(id(key));
       if (prior) throw error(prior.state, key, 'reconcile the original receipt, never resubmit');
+      // Only a lookup index can cross calls. A new decision or sample
+      // invalidates it before submission, including an ambiguous write.
+      if ((!read && (method !== 'book_quote' || params.comparison)) ||
+          (method === 'personal' && params.view === 'work')) {
+        if (load(menuKey)) store(menuKey,null);
+      }
       saveState('STARTING');
       let raw;
       try {
         raw = await tools.exec_command({cmd:'exec ' + command, workdir:pin.project_dir,
-          login:false, tty:true, yield_time_ms:500, max_output_tokens:100});
+          login:false, tty:true, yield_time_ms:250, max_output_tokens:100});
         if (!raw?.output && raw?.session_id) {
           raw = await tools.write_stdin({session_id:raw.session_id, chars:'',
             yield_time_ms:5000, max_output_tokens:100});
@@ -881,6 +888,9 @@
         delete result.agreement.sources;
         delete result.agreement.confirmed_replies;
       }
+      if (name === 'personal' && params.view === 'work' && result.work?.policies &&
+          !result.work.previous && usableMenu(result.changes) && (!params.key || params.key === result.changes.key))
+        store(menuKey,{...pick(result.changes,['key','expires_ms']),...personalSelection(result)});
       return ['public','personal'].includes(name) && params?.view === 'work' ? worksheet(result) : result;
     }
     const pendingReports = new WeakMap();
@@ -1261,7 +1271,17 @@
     }
     // This is an index of the current public material, not a list of
     // eligible trades. A quote, a security and its token are different.
+    function usableMenu(m) {
+      return typeof m?.key === 'string' && /^[0-9a-f]{64}$/.test(m.key) && !m.expired && !m.refresh_required &&
+        Number.isSafeInteger(m.expires_ms) && m.expires_ms > Date.now();
+    }
     function selection(view) {
+      if (!arguments.length) {
+        const menu = load(menuKey);
+        if (!usableMenu(menu))
+          throw error('NOT_SUBMITTED','pricing',"先用 h.get('personal') 核本轮当前工作表和变化项。");
+        return copy(menu);
+      }
       const w = view?.work;
       if (!w?.previous) return personalSelection(view);
       if (!view.changes?.key || !Array.isArray(w.live_books) || !w.valuation_review)
@@ -1342,7 +1362,7 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
-      return {pricing:{...personalSelection(view),order:'先按所选键 h.pricing(标签,p,选项)，后按需 h.sample(原项)。取样后更新 p，勿并发。'},
+      return {pricing:{...personalSelection(view),order:'已核本表后跨单元用 const s=h.selection()，选组后直接 h.pricing(标签,s.key,选项) 取新 p。再按需取样，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         ...(exits.length ? {exit_comparisons:{requests:exits,
           use:'退出成本可能改变取舍时，用 h.sale(标签,p.changes.key,请求)。FREE 只取现货可用量并向下对齐步长。' +
@@ -1407,7 +1427,7 @@
       const reviewDue = sampleDue || work.review_scope?.hedge?.pending?.some(c=>c.due);
       const method = reviewDue ? await guide('个人提交','复评提交') : await guide('个人提交');
       const fields = await spec('portfolio_decision.choice','portfolio_decision.primary',
-        'portfolio_decision.alternatives','portfolio_decision.decisions',
+        'portfolio_decision.alternatives','portfolio_decision.interactions','portfolio_decision.decisions',
         'portfolio_decision.reuse','hedge_advice.result',...(reviewDue ? ['review'] : []),
         ...(sampleDue ? ['book_quote.comparison'] : []));
       return {sheet:work,method,fields,topics:[...topics]};
@@ -2273,8 +2293,19 @@
         if (Object.hasOwn(body.member_reviews?.[entry?.subject] || {},'review_basis'))
           issues.push(entry.subject+' 重评使用本轮市场依据，去掉旧 review_basis');
       }
-      for (const edge of Array.isArray(body.interactions) ? body.interactions : []) {
-        const prior = body.member_reviews?.[edge?.depends_on]?.relation;
+      const links = new Set();
+      if (!Array.isArray(body.interactions)) issues.push('interactions 用数组，每条实际依赖单列一项');
+      else for (const [i,edge] of body.interactions.entries()) {
+        if (!edge || Object.keys(edge).sort().join(',') !== 'depends_on,reason,subject' ||
+            ![edge.subject,edge.depends_on,edge.reason].every(v=>typeof v==='string' && v.trim())) {
+          issues.push('interactions['+i+'] 只填 subject、depends_on、reason 三段文字。depends_on 填一个组名，多个组分别说明影响');
+          continue;
+        }
+        const link = JSON.stringify([edge.subject,edge.depends_on]);
+        if (edge.subject === edge.depends_on || links.has(link))
+          issues.push('interactions['+i+'] 不能依赖自身或重复同一依赖');
+        links.add(link);
+        const prior = body.member_reviews?.[edge.depends_on]?.relation;
         if (confirmed.includes(edge?.subject) && ['NEW','REVISE','REPRICE','ADDITIONAL'].includes(prior) &&
             !['CONTINUE','READY'].includes(body.member_reviews?.[edge.subject]?.relation))
           issues.push(edge.subject+' 依赖的 '+edge.depends_on+' 已变化。评估传导影响，确实维持时说明原选择为何仍适用，否则提交新判断');
@@ -2544,10 +2575,9 @@
           !amounts || Array.isArray(amounts) || typeof amounts !== 'object' ||
           (!baskets.length && !funds.length && !Object.keys(amounts).length && !protect))
         throw Error('select spot baskets, monthly alternatives or a contract comparison');
-      const check = current => {
-        const allowed = personalSelection(current);
+      const check = (allowed,current) => {
         if (new Set(funds).size !== funds.length || funds.some(k=>!allowed.funds?.includes(k) ||
-            current.work.fund_quote_groups[k].some(a=>!/^[A-Z][A-Z0-9-]{0,15}$/.test(a) || label.length+5+a.length>64)))
+            current?.work.fund_quote_groups[k].some(a=>!/^[A-Z][A-Z0-9-]{0,15}$/.test(a) || label.length+5+a.length>64)))
           throw error('NOT_SUBMITTED','pricing','funds 只能用本轮 h.selection(p).funds 的不同组键，并给代码预留标签长度。');
         if (baskets.some(k=>!allowed.baskets.includes(k)) || new Set(baskets).size !== baskets.length)
           throw error('NOT_SUBMITTED','pricing','baskets 只能从 h.selection(p).baskets 选取，不能重复或用全部成员。当前可选 '+allowed.baskets.join('、'));
@@ -2560,11 +2590,15 @@
       };
       // Check the selection locally first. Still re-read the authoritative
       // worksheet before any quotes. Never price a changed set implicitly.
-      if (view) check(view);
+      if (view) check(personalSelection(view),view);
+      else {
+        const menu = load(menuKey);
+        if (menu?.key === key) check(selection());
+      }
       const p = await get('personal',{view:'work',key});
       if (p.changes?.key !== key || p.changes.expired)
         throw error('NOT_SUBMITTED','pricing','个人依据已变，先核当前保护取样、账户和工作视图');
-      check(p);
+      check(personalSelection(p),p);
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
