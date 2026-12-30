@@ -308,9 +308,14 @@ def _link_statement(asset, test, original, editions, requests, fx=None):
         parsed = json.loads(row['content'])
         if parsed['asset'] == asset and parsed['period_end'] == test['period_end']:
             versions.append((ref, row, parsed))
-    if not versions or all('financing' not in p and 'financing_gap' not in p for _, _, p in versions):
-        # Reopen the same cited PDF only once to extract the missing
-        # post-period note. A new parser is not a new issuer period.
+    if versions and (len({v['pdf_sha256'] for _, _, v in versions}) != 1
+                     or any(not _matches(test, v) for _, _, v in versions)):
+        test['statement_gap'] = 'CHECK_CONFLICTING_ISSUER_ORIGINALS'
+        return
+    # Retry the same cited PDF only for a missing extraction, never for
+    # a known coverage gap. A parser update is not a new issuer period.
+    if not versions or any(all(k not in p and k + '_gap' not in p for _, _, p in versions)
+                           for k in ('financing', 'working_capital')):
         if requests is not None:
             requests[asset]['issuer_document'] = {'url': url, 'period_end': test['period_end']}
             if versions:
@@ -318,13 +323,17 @@ def _link_statement(asset, test, original, editions, requests, fx=None):
         if not versions:
             return
     ref, row, parsed = max(versions, key=lambda x: millis(x[1]['known_at']))
-    if len({v['pdf_sha256'] for _, _, v in versions}) != 1 or not _matches(test, parsed):
-        test['statement_gap'] = 'CHECK_CONFLICTING_ISSUER_ORIGINALS'
-        return
     amounts = parsed['amounts']
     test['statement'] = {'source': ref, 'known_at': row['known_at'], 'basis': 'HKEX_INTERIM_RECONCILED',
                          'pages': sorted({line['page'] for line in parsed['rows']}), **amounts}
     test['balance_stress'] = balance_stress(amounts)
+    if parsed.get('working_capital'):
+        test['statement']['working_capital'] = parsed['working_capital']
+        if parsed.get('capital_additions'):
+            test['statement']['capital_additions'] = parsed['capital_additions']
+        test['working_capital_stress'] = working_capital_stress(asset, test['statement'])
+    elif parsed.get('working_capital_gap'):
+        test['working_capital_gap'] = parsed['working_capital_gap']
     if parsed.get('financing'):
         test['statement']['financing'] = parsed['financing']
         test['post_period'] = financing_stress(amounts, parsed['financing'], fx)
@@ -385,6 +394,44 @@ def financing_stress(amounts, funding, fx=None):
     if fx:
         result['translation'] = fx
     return result
+
+
+def working_capital_stress(asset, statement):
+    """Keep the signed cash-flow test separate from changes in selected balances."""
+    from .trading_decisions import _amount_text as number
+    bridge = statement['working_capital']
+    moves = bridge['movements']
+    sales = Decimal(statement['revenue'])
+    if asset == 'MINIMAXB' and bridge['basis'] == 'SIGNED_OPERATING_CASH_FLOWS':
+        before = Decimal(bridge['before_movements']) + Decimal(bridge['interest_received'])
+        actual = -Decimal(statement['operating_outflow'])
+        if actual != before + sum(Decimal(v) for v in moves.values()):
+            raise ValueError('reconcile the operating cash-flow bridge')
+        # Remove both uses while retaining all inflows, then reverse *all*
+        # movements. Both tests exclude equipment purchases and financing.
+        relieved = actual - moves['trade_receivables'] - moves['prepayments_and_other_assets']
+        return {'basis': 'OPERATIONS_BEFORE_EQUIPMENT_AND_FINANCING',
+                'net_operating_cash': number(actual),
+                'net_without_receivable_and_prepayment_drains': number(relieved),
+                'net_without_all_movements': number(before),
+                'improvement_to_cover_flat_balances_pct_sales': number(100 * max(0, -before) / sales)}
+    if asset == 'ZHIPUB' and bridge['basis'] == 'BALANCE_CHANGES_ONLY':
+        # Contract liabilities can offset a receivable build. The wider
+        # prepayment line includes other items, so do not infer net GPU costs,
+        # cash collection, cost of sales or the issuer's total cash movement.
+        customer = Decimal(statement['receivables_net_change']) + moves['contract_assets'] - moves['contract_liabilities']
+        prepaid = Decimal(moves['prepaid_computing_and_others'])
+        payable = Decimal(moves['computing_payable'])
+        result = {'basis': 'CUSTOMER_BALANCES_AND_PREPAYMENTS_ONLY',
+                  'customer_balance_increase': number(customer),
+                  'customer_balance_increase_pct_sales': number(100 * customer / sales),
+                  'prepayment_increase_less_computing_payable_increase': number(prepaid - payable)}
+        if prepaid > 0 and payable > 0:
+            result['prepayment_share_to_match_payable_pct'] = number(100 * payable / prepaid)
+        if capex := statement.get('capital_additions'):
+            result['capital_additions'] = capex
+        return result
+    raise ValueError('match issuer and statement method')
 
 
 def balance_stress(amounts):
@@ -470,6 +517,10 @@ def progress(asset, prior, gaps, test, supply=None):
     def financing(row):
         return ((row or {}).get('statement') or {}).get('financing')
     funding_change = financing(test) != financing(prior.get('operating_test'))
+    def movement(row):
+        row = row or {}
+        return (row.get('statement') or {}).get('working_capital'), row.get('working_capital_stress')
+    capital_change = movement(test) != movement(prior.get('operating_test'))
 
     # Reconsider newly measurable supply without promoting a rolling estimate
     # or a second read of a distribution into an independent operating period.
@@ -482,12 +533,15 @@ def progress(asset, prior, gaps, test, supply=None):
     return {'periods': periods, 'observation': status, 'change_method': change,
             **({'financing_changed': True} if funding_change else {}),
             **({'supply_changed': True} if supply_change else {}),
-            'next_test': ('核期后配售与可转债，按每股重算原压力。分开比较净融资、还本、转股稀释和经营回款。'
+            **({'working_capital_changed': True} if capital_change else {}),
+            'next_test': ('核营运资金试算覆盖变化，分开比较经营现金、融资和历史每份价值。'
+                          if capital_change else '核期后配售与可转债，按每股重算原压力。分开比较净融资、还本、转股稀释和经营回款。'
                           if funding_change else
                           '核新增净锁定扣奖励、可售释放与持续用币需求。手续费金额不能替代持币需求。'
                           if asset == 'BNB' else
                           '核新披露的回款、融资和稀释，分别测每份可归属现金、权益及退出折价。'),
-            'action': ('CHANGE_BASIS' if change else 'COMPARE' if status == 'NEW_PERIOD' or funding_change or supply_change else
+            'action': ('CHANGE_BASIS' if change else 'COMPARE'
+                       if status == 'NEW_PERIOD' or funding_change or supply_change or capital_change else
                        'CHECK_SOURCE' if not fresh else 'REUSE_UNCHANGED_FINDINGS')}
 
 

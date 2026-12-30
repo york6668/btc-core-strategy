@@ -336,6 +336,100 @@ def _tables(asset, year, pages):
     }
 
 
+def _working_capital(asset, year, pages, amounts):
+    """Reconcile a cash-flow bridge or changes in reported balances, never blend them."""
+    proof = []
+    joined = {n: " ".join(page.split()) for n, page in pages.items()}
+
+    def page(*anchors):
+        return _one([n for n, text in joined.items() if all(s in text for s in anchors)], anchors[-1])
+
+    def pair(n, label, field):
+        match = _one(list(re.finditer(re.escape(label) + " (" + MONEY + ") (" + MONEY +
+                                      r")(?= |$)", joined[n])), field)
+        proof.append({"page": n, "field": field, "line": match[0]})
+        return _money(match[1]), _money(match[2])
+
+    if asset == "MINIMAXB":
+        cash = page(f"Six months ended June 30, {year} {year - 1}", "USD’000 USD’000",
+                    "CASH FLOWS FROM OPERATING ACTIVITIES", "Net cash flows used in operating activities")
+        prior = _one(list(re.finditer(r" (" + MONEY + ") (" + MONEY + r") Increase in trade receivables ",
+                                      joined[cash])), "pre-movement cash flow")
+        proof.append({"page": cash, "field": "before_movements", "line": prior[0].strip()})
+        balances = {
+            "trade_receivables": "Increase in trade receivables",
+            "prepayments_and_other_assets": "Increase in prepayments, other receivables and other assets",
+            "trade_and_bills_payable": "Increase/(Decrease) in trade and bills payables",
+            "other_payables": "(Decrease)/Increase in other payables, accruals and other liabilities",
+            "contract_liabilities": "Increase in contract liabilities",
+            "restricted_cash": "Decrease/(Increase) in restricted cash",
+        }
+        moves = {k: pair(cash, label, k) for k, label in balances.items()}
+        subtotal = pair(cash, "Cash flows used in operating activities", "before_interest")
+        interest = pair(cash, "Interest received", "interest_received")
+        net = pair(cash, "Net cash flows used in operating activities", "net_operations")
+        for i in range(2):
+            if (_money(prior[i+1]) + sum(v[i] for v in moves.values()) != subtotal[i]
+                    or subtotal[i] + interest[i] != net[i]):
+                raise ValueError("operating cash-flow lines do not reconcile")
+        if net[0] != -amounts["operating_outflow"]:
+            raise ValueError("cash-flow sign or edition changed")
+        return {"basis": "SIGNED_OPERATING_CASH_FLOWS", "before_movements": _money(prior[1]),
+                "movements": {k: v[0] for k, v in moves.items()}, "interest_received": interest[0]}, proof
+
+    dates = f"30 June {year} 31 December {year-1}"
+    position = page("CONSOLIDATED STATEMENT OF FINANCIAL POSITION", dates, "RMB’000 RMB’000",
+                    "Trade and bills receivables 7", "Current liabilities")
+    pre = page("8 PREPAYMENTS AND OTHER RECEIVABLES", dates, "RMB’000 RMB’000", "Input VAT deductible")
+    pay = page("9 TRADE AND OTHER PAYABLES", dates, "RMB’000 RMB’000", "Payables for computing service fees")
+    balances = {
+        "contract_assets": pair(position, "Contract assets", "contract_assets"),
+        "contract_liabilities": pair(position, "Contract liabilities", "contract_liabilities"),
+        "prepaid_computing_and_others": pair(pre, "Prepayments for computing service fee and others", "prepaid"),
+        "computing_payable": pair(pay, "Payables for computing service fees", "computing_payable"),
+    }
+    # Neither combined category can stand in for cash paid for inference.
+    pre_total = pair(position, "Prepayments and other receivables 8", "current_prepayments_and_receivables")
+    pay_total = pair(position, "Trade and other payables 9", "current_payables")
+    deposits = pair(pre, "Deposits", "deposits")
+    disposal = pair(pre, "Receivables from disposal of investments in equity securities measured at FVPL", "disposal")
+    other = pair(pre, "Other receivables", "other_receivables")
+    allowance = pair(pre, "Less: loss allowance", "other_allowance")
+    vat = pair(pre, "Input VAT deductible", "vat")
+    financial = pair(pay, "Financial liabilities measured at amortised cost", "amortised")
+    others = [pair(pay, k, k) for k in (
+        "Trade payables", "Payables for marketing and promotion services", "Payables of staff costs",
+        "Consideration payable for business combination and assets acquisition (Note 6 and 11)",
+        "Other payables and accruals")]
+    taxes = pair(pay, "Other taxes payables", "other_taxes")
+    warranty = pair(pay, "Provisions for warranties", "warranties")
+    for i in range(2):
+        if (any(v[i] < 0 for v in balances.values()) or allowance[i] > 0
+                or pre_total[i] != sum(v[i] for v in (
+                    deposits, disposal, other, allowance, balances["prepaid_computing_and_others"], vat))
+                or financial[i] != balances["computing_payable"][i] + sum(v[i] for v in others)
+                or pay_total[i] != financial[i] + taxes[i] + warranty[i]):
+            raise ValueError("balance-sheet note does not reconcile")
+    return {"basis": "BALANCE_CHANGES_ONLY",
+            "movements": {k: v[0] - v[1] for k, v in balances.items()}}, proof
+
+
+def _reported_capex(year, pages):
+    """A disclosed addition including acquisitions is not a cash-flow line."""
+    pattern = (rf"Capital Expenditure The Group’s capital expenditure increased from RMB([\d,.]+) million "
+               rf"for the six months ended June 30, {year - 1} to RMB([\d,.]+) million "
+               rf"for the six months ended June 30, {year}, representing a period-on-period increase of "
+               r"([\d,.]+)%\. This increase was primarily due to the Company’s completion of the acquisition")
+    rows = [(n, m) for n, text in pages.items() for m in re.finditer(pattern, " ".join(text.split()))]
+    if len(rows) != 1:
+        return
+    n, m = rows[0]
+    prior, current, change = (Decimal(v.replace(",", "")) for v in m.groups())
+    if prior > 0 and current > prior and abs(change - (current / prior - 1) * 100) <= Decimal(".05"):
+        return {"basis": "INCLUDES_ACQUISITION", "reported_rmb_millions": str(current)}, {
+            "field": "reported_capex", "page": n, "line": m[0]}
+
+
 def extract(asset, url, period, content, received):
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
@@ -355,6 +449,21 @@ def extract(asset, url, period, content, received):
     except (PyPdfError, TypeError, IndexError, KeyError, RecursionError) as exc:
         raise ValueError("unreadable interim report") from exc
     result = _tables(asset, end.year, pages)
+    try:
+        bridge, evidence = _working_capital(asset, end.year, pages, result["amounts"])
+    except (ValueError, ArithmeticError):
+        result["working_capital_gap"] = "CHECK_MOVEMENT_LINES"
+    else:
+        result["working_capital"] = bridge
+        result["rows"].extend(evidence)
+    if asset == "ZHIPUB":
+        try:
+            capex = _reported_capex(end.year, pages)
+        except ArithmeticError:
+            capex = None
+        if capex:
+            result["capital_additions"], row = capex
+            result["rows"].append(row)
     proof = []
     try:
         funding = _financing(asset, end.year, {n: " ".join(p.split()) for n, p in pages.items()}, proof)

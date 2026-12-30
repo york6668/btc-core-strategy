@@ -1593,7 +1593,7 @@
       const funds=work.planning_funds || {},review={};
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
-          'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction']);
+          'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','working_capital_review']);
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
@@ -1891,8 +1891,10 @@
             ...(r.funding_hurdle ? {funding_hurdle:r.funding_hurdle} : {}),
             current:pick(r.operating_test || {},['basis','unit','period_end','change_pct','cash_improvement_as_pct_of_reported_revenue',
               'uncovered_at_zero_cost_of_sales','balance_margin_at_same_revenue_pct','balance_stress',
-              'post_period','statement_gap'])}])),
+              'working_capital_stress','working_capital_gap','post_period','statement_gap'])}])),
         ...pick(quotes,['gaps','without_cases','funds','hedge_options','product_evidence']),
+        ...(Object.values(due).some(r=>r.working_capital_review) ? {capital_scope:
+          'working_capital_stress 只重算同一披露期。MiniMax 看应收预付不再占款、所有余额不变两种假设下的经营现金，均不含设备和融资。智谱分看客户净占款与预付等增额、算力应付增额。余额变动不能当回款，收购相关资本增加不能当现金流。分别重评留存、减量和首批，仍相持时在 outcome 说明本项实际取舍。'} : {}),
         ...(Object.values(monthly).some(m=>m.increment_tests) ? {increment_scope:
           'increment_tests 按候选定投金额索引。同价情景下分别列未追加部分与现在首批的已估费前变化，不预测计划日价格。'+
           'required_change_pct 是同一未估组合净回款打平要求的相对变化范围，正数更难。仅一项缺估时另给每单位净回款。'+
@@ -3455,7 +3457,7 @@
               (last?.source!==src || last?.planned_date!==date ||
                last?.plan_amount!==test.plan_amount || last?.unselected!==test.unselected)) paired=test;
         }
-        if (old?.fee_change || old?.fee_scope_correction || paired) {
+        if (old?.fee_change || old?.fee_scope_correction || old?.working_capital_review || paired) {
           const used=[old.outcome,old.tested,old.next,old.flip,old.countercase,old.balance,
             ex.tested,ex.next,ex.flip,ex.countercase].map(normalize);
           const record=id=>{
@@ -3471,10 +3473,11 @@
                 '。有首选给方向，主动等待用 WAIT 和独立 risk_tradeoff。仍相持在 exception.outcome 或 size_tradeoff 中引两笔金额、规模或时点为何改变取舍和改判点',key);
             else record(id);
           }
-          if (old.fee_change || old.fee_scope_correction) {
+          if (old.fee_change || old.fee_scope_correction || old.working_capital_review) {
             const id=normalize(ex.outcome);
             if (!id || used.includes(id))
-              problem((old.fee_scope_correction || '复核 fee_change 各金额相对留现金的排序')+
+              problem((old.fee_scope_correction || (old.working_capital_review ?
+                '核原表 working_capital_stress，按持仓或补仓用途重比经营压力和回收价值' : '复核 fee_change 各金额相对留现金的排序'))+
                 '。仍不能排序时，给独立 exception.outcome 说明对本次取舍的影响和翻转点',key);
             else record(id);
           }
@@ -3483,7 +3486,7 @@
           problem('复核时点须晚于当前时间且不晚于本项有效期 '+(end || '，按工作表核实'),key);
         if (ex.issue==='EXPOSURE' && path.startsWith('holding/') && context.economic?.[ex.asset]?.quantity)
           problem('已有共同数量或已核实数量，先重评同量持有和退出，别用可售数量不足代替经济判断',key);
-        if (old && !old.fee_change && !old.fee_scope_correction && (ex.asset!==old.asset || ex.issue!==old.issue) &&
+        if (old && !old.fee_change && !old.fee_scope_correction && !old.working_capital_review && (ex.asset!==old.asset || ex.issue!==old.issue) &&
             (old.action==='DIAGNOSE' || Number(old.without_progress)>=2 || Date.parse(old.review_at)<=now) &&
             !text(ex.outcome))
           problem('原决定已到期或连续无进展。换标的或争议点也要用 outcome 说明原问题的处理结果和现在仍无法排序的原因',key);
@@ -3495,7 +3498,7 @@
               problem('已有新经济期间，先核最新原件并重新比较，不能重复旧 tested',key);
             if (old.action==='CHANGE_METHOD' && normalize(ex.next)===normalize(old.next))
               problem('两次独立核验后仍未决，改换实际来源或研究方法',key);
-          } else if (!old.fee_change && !old.fee_scope_correction && (old.required_if_unresolved==='exception.outcome' || Date.parse(old.review_at)<=now) &&
+          } else if (!old.fee_change && !old.fee_scope_correction && !old.working_capital_review && (old.required_if_unresolved==='exception.outcome' || Date.parse(old.review_at)<=now) &&
                      !(Date.parse(old.event_at)>now)) {
             if (!text(ex.outcome))
               problem('流程诊断或复核到期。先重选本项首选，仍未决时用 exception.outcome 说明本项实测对排序的影响和剩余冲突',key);

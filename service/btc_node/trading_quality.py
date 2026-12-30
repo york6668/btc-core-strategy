@@ -409,6 +409,62 @@ def _exception_rows(portfolio, members):
                 yield 'holding/' + asset, row, [asset]
 
 
+# Reported lines from the detailed issuer statement. Cash-flow signs
+# and changes of balance are not interchangeable, including receivables.
+_ISSUER_MOVEMENTS = {
+    'MINIMAXB': {'trade_receivables': 'receivables_cash_flow',
+                 'prepayments_and_other_assets': 'prepayments_and_assets_cash_flow',
+                 'trade_and_bills_payable': 'trade_payables_cash_flow',
+                 'contract_liabilities': 'contract_liabilities_cash_flow'},
+    'ZHIPUB': {'contract_assets': 'contract_assets_change',
+               'contract_liabilities': 'contract_liabilities_change',
+               'prepaid_computing_and_others': 'prepaid_computing_and_others_change',
+               'computing_payable': 'computing_payable_change'},
+}
+_ISSUER_FIELDS = ('cash', 'bank_debt', 'operating_outflow', 'receivables_net_change', 'revenue', 'adjusted_net_loss')
+
+
+def _capital_review(market, assets, at):
+    # A correction to an earlier statement is relevant immediately even
+    # though it cannot supply another independent reporting period.
+    review = {}
+    for asset in sorted(set(assets) & _ISSUER_MOVEMENTS.keys()):
+        drivers = _source(market, asset).get('value_drivers') or {}
+        op = drivers.get('operating_test') or {}
+        statement = op.get('statement') or {}
+        test = op.get('working_capital_stress') or {}
+        if ((drivers.get('progress') or {}).get('working_capital_changed') and test.get('basis')
+                and statement.get('known_at') and millis(statement['known_at']) <= millis(at)):
+            review[asset] = test['basis']
+    return review
+
+
+def issuer_evidence_issues(portfolio, valuations, at):
+    """Recompute cited issuer references from this portfolio's original market."""
+    chosen = {}
+    for key, check in portfolio.get('decision_review', {}).items():
+        observed = check.get('observations') or {}
+        for name in ('more', 'less'):
+            field = (check.get('conflict') or {}).get(name) or ''
+            asset, _, code = field.partition('.')
+            if asset in _ISSUER_MOVEMENTS and (code in _ISSUER_FIELDS or code in _ISSUER_MOVEMENTS[asset].values()):
+                chosen[key, field] = observed.get(field)
+    if not chosen:
+        return []
+    market = {'valuation/' + k: v for k, v in valuations.items() if
+              len(v.get('assets') or []) == 1 and v['assets'][0] in _ISSUER_MOVEMENTS}
+    actual = conflict_evidence(market, {}, at)
+    errors = []
+    for (key, field), proof in chosen.items():
+        asset, _, code = field.partition('.')
+        value = _source(market, asset)
+        op = (value.get('value_drivers') or {}).get('operating_test') or {}
+        source = (op if code in op else op.get('statement') or {}).get('source')
+        if not proof or actual.get(field, {}).get('proof') != proof or not source or source not in value.get('evidence', ()):
+            errors.append(key + ' ' + field + ' 复核采用的原件与出具该数值的经营摘要或财报原表不一致。按原期间与单位重新绑定')
+    return errors
+
+
 def conflict_evidence(market, view, at):
     """Available observations, before any judgement about their direction.
 
@@ -467,9 +523,16 @@ def conflict_evidence(market, view, at):
             add(asset, 'placement_net', issue['net_hkd'], 'HKD', statement['source'], issue['date'])
             add(asset, 'placement_dilution', issue['ownership_reduction_pct'], 'PERCENT',
                 statement['source'], issue['date'])
-        for field in ('cash', 'bank_debt', 'operating_outflow', 'receivables_net_change',
-                      'revenue', 'adjusted_net_loss'):
-            add(asset, field, op.get(field, statement.get(field)), op.get('unit'), op.get('source'), day)
+        original = statement.get('known_at') and millis(statement['known_at']) <= millis(at)
+        for field in _ISSUER_FIELDS:
+            if field in op:
+                add(asset, field, op[field], op.get('unit'), op.get('source'), day)
+            elif original:
+                add(asset, field, statement.get(field), op.get('unit'), statement.get('source'), day)
+        if original and statement.get('basis') == 'HKEX_INTERIM_RECONCILED':
+            moves = (statement.get('working_capital') or {}).get('movements') or {}
+            for field, code in _ISSUER_MOVEMENTS.get(asset, {}).items():
+                add(asset, code, moves.get(field), op.get('unit'), statement.get('source'), day)
     for asset, terms in view.get('economic_exits', {}).items():
         obs = terms.get('observation') or {}
         day = obs.get('day')
@@ -963,6 +1026,10 @@ def _observed_basis(asset, market, view, at):
     statement = op.get('statement') or {}
     if (statement.get('financing') and statement.get('known_at') and millis(statement['known_at']) <= millis(at)):
         data['issuer_financing'] = statement['financing']
+    if statement.get('known_at') and millis(statement['known_at']) <= millis(at):
+        if movement := statement.get('working_capital'):
+            data['issuer_movements'] = movement
+            data['working_capital_stress'] = op.get('working_capital_stress')
     if drivers.get('gas_sample'):
         data['measured_gas'] = True
     for name, row in (drivers.get('supply_tests') or {}).items():
@@ -1049,6 +1116,7 @@ def _used_comparisons(bound, asset):
               'placement_net': 'financing', 'placement_dilution': 'financing',
               'historical_exit_fee': 'settled_exit', 'closed_cash': 'net_receipts',
               'issuance_90d_net_over_stock_pct': 'net_issuance'}
+    groups.update({code: 'working_capital' for code in _ISSUER_MOVEMENTS.get(asset, {}).values()})
     return {label for field, label in groups.items() if asset + '.' + field in bound}
 
 
@@ -1385,6 +1453,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 fee_change = None
         evidence = _check_scope(market, view, at, assets)
         same_basis = bool(evidence and evidence == prior_review.get('observed_basis'))
+        capital = prior_review and not same_basis and _capital_review(market, assets, at)
         same_asset = prior_review.get('asset') == ex['asset']
         old = prior_review if same_asset and prior_review.get('issue') == ex['issue'] else {}
         past = dict(prior_review.get('past_focus', {}))
@@ -1491,6 +1560,9 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                           '为何能改变取舍及改判点。勿只复述首批、费用或执行限制')
         if sizing_due and sizing:
             outcomes.setdefault(_text(sizing), {})[key] = ex['asset']
+        if capital and (not outcome or outcome in repeated):
+            errors.append(key + ' ' + '、'.join(capital) + ' 已补到原表营运资金对照。按现有敞口和本次用途重排，'
+                          '仍冲突用独立 exception.outcome 说明对排序的影响及改判点。原期复算不增加经营期')
         if prior_review.get('fee_scope_correction') and (not outcome or outcome in repeated):
             errors.append(key + ' ' + prior_review['fee_scope_correction'] + '。仍相持时用独立 exception.outcome 写改判依据')
         elif fee_change and (not outcome or outcome in repeated):
@@ -1499,7 +1571,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         elif diagnosis and evaluated and outcome and outcome in repeated:
             errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
         advanced = bool(prior_review and evaluated and outcome and outcome not in repeated)
-        if outcome and (fee_change or prior_review.get('fee_scope_correction') or release_change or advanced
+        if outcome and (fee_change or capital or prior_review.get('fee_scope_correction') or release_change or advanced
                         or ((due or diagnosis) and not changed and not before_event)):
             outcomes.setdefault(outcome, {})[key] = ex['asset']
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
@@ -1610,6 +1682,8 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
         changes = [a for a in sorted(observed.keys() | prior.keys()) if observed.get(a) != prior.get(a)]
         if changes:
             result[key]['changed' if prior else 'check_basis'] = changes
+            if capital := _capital_review(market, changes, at):
+                result[key].update(working_capital_review=capital, required_if_unresolved='exception.outcome')
             result[key]['reassess'] = '有新增或需复核的比较依据。核原件实际变化，不把同期更新当独立样本'
             if action in ('REUSE_UNLESS_CHANGED', 'SCHEDULED'):
                 action = 'REASSESS'

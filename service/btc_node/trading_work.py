@@ -122,6 +122,8 @@ def valuation_review(context, changes):
             progress = request.get('progress') or {}
             if progress.get('financing_changed'):
                 scope[name][key].update(changed=True, financing_review=progress['next_test'])
+            if progress.get('working_capital_changed'):
+                scope[name][key].update(changed=True, working_capital_review=progress['next_test'])
             if progress.get('supply_changed'):
                 scope[name][key].update(changed=True, supply_review=progress['next_test'])
     uncovered = {}
