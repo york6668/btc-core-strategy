@@ -74,15 +74,44 @@ def native_fields():
 
 def _original(ref, call):
     """Read the registered bytes only. Do not silently substitute a network read for a rejected operation."""
-    from btc_node.codec import encode, fingerprint
     loaded = call('trading.source', {'digest': ref['digest']})
-    if not loaded['ok']:
-        return loaded
-    doc = loaded['result']
+    if loaded['ok']:
+        _verify_original(ref, loaded['result'])
+    return loaded
+
+
+def _verify_original(ref, doc):
+    from btc_node.codec import encode, fingerprint
     if (not isinstance(doc, dict) or fingerprint(encode(doc)) != ref['digest']
             or any(doc.get(k) != ref[k] for k in ('url', 'known_at', 'observed_at'))):
         raise ValueError('original public receipt no longer matches its registration')
-    return loaded
+
+
+def _originals(refs, call):
+    # The source endpoint limits one batch to 16 registered originals and
+    # 8 MiB. Read separately only when the service explicitly requires it.
+    for start in range(0, len(refs), 16):
+        group = refs[start:start+16]
+        if len(group) == 1:
+            yield _original(group[0], call)
+            continue
+        digests = list(dict.fromkeys(r['digest'] for r in group))
+        loaded = call('trading.source', {'digests': digests})
+        if not loaded['ok']:
+            yield loaded
+            return
+        items = loaded['result']['sources']
+        if not isinstance(items, dict) or items.keys() != set(digests):
+            raise ValueError('incomplete registered original batch')
+        for ref in group:
+            item = items[ref['digest']]
+            if item['status'] == 'READ_SEPARATELY':
+                yield _original(ref, call)
+            elif item['status'] == 'AVAILABLE':
+                _verify_original(ref, item['original'])
+                yield {'ok': True, 'result': item['original']}
+            else:
+                raise ValueError('public source unavailable for this assessment')
 
 
 def _filing_rows(raw, seen, scope, cik, form, acc, concept, unit, period):
@@ -897,9 +926,13 @@ def request(config, run_id, arguments, stdin):
                     restore_preview(run, Path(config['docker_service']['fact_bridge_dir']), imported)
                     return imported
     if method == 'trading.personal':
-        policy = call('trading.bind_policy', {}, 'trading-policy:' + key)
-        if not policy['ok']:
-            return policy
+        # Still sync and validate the live sources every time. Skip only a
+        # replay of the same committed receipt, never a new policy or run.
+        current = policy.get('投资方式与执行偏好.json')
+        if not current or current != binding['result'].get('bound_agreement_hash'):
+            bound = call('trading.bind_policy', {}, 'trading-policy:' + key)
+            if not bound['ok']:
+                return bound
     if method in ('trading.begin_delivery', 'trading.receiver'):
         params = {**params, 'expected_destination': config['report_destination']}
     if method == 'trading.research' and params.get('outcome') is not None:

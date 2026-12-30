@@ -81,7 +81,10 @@ def sync_facts(project, directory, *, allow_missing=False, policy_only=False):
                 handle.write(value); handle.flush(); os.fsync(handle.fileno())
     if any(current_file(name) != contents.get(name) for name in names):
         raise ValueError('confirmed files changed during native capture; retry')
+    link = directory / ('policy-current' if policy_only else 'current')
+    if policy_only and link.is_symlink() and os.readlink(link) == generation:
+        return hashes
     temporary = directory / ('.current-' + uuid.uuid4().hex)
     temporary.symlink_to(generation, target_is_directory=True)
-    os.replace(temporary, directory / ('policy-current' if policy_only else 'current'))
+    os.replace(temporary, link)
     return hashes

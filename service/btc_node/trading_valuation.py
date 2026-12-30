@@ -259,6 +259,84 @@ def _supply_test(facts, price, currency):
             'per_additional_bnb': dec._amount_text(price)}
 
 
+def funding_hurdle(asset, drivers, price, currency, *, at=None):
+    if asset not in ('MINIMAXB', 'ZHIPUB') or currency != 'USDT':
+        return
+    try:
+        return _cash_hurdle(asset, drivers, price, at)
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError):
+        # Incomplete historical inputs cannot establish a reverse hurdle.
+        # The original observations and sale comparison remain usable.
+        return
+
+
+def _cash_hurdle(asset, drivers, price, at):
+    """Reverse a quote into the value needed beyond a static cash sensitivity.
+
+    No terminal multiple, current conversion right, exit haircut, or future
+    receipt is inferred. The amounts use one reported six-month period.
+    """
+    unit = {'MINIMAXB': 'USD_THOUSANDS', 'ZHIPUB': 'RMB_THOUSANDS'}.get(asset)
+    if not price.is_finite() or price <= 0:
+        return
+    op = drivers.get('operating_test') or {}
+    statement = op.get('statement') or {}
+    post = op.get('post_period') or {}
+    translation = post.get('translation') or {}
+    fx = translation.get('token_fx') or {}
+    ratio = (drivers.get('facts') or {}).get('shares_per_token') or {}
+    if (ratio.get('basis') != 'HISTORICAL_CONVERSION_UNIT' or ratio.get('unit') != 'LISTED_SHARE_PER_TOKEN'
+            or not ratio.get('source') or op.get('unit') != unit
+            or statement.get('basis') != 'HKEX_INTERIM_RECONCILED'
+            or post.get('basis') != 'AFTER_PLACEMENT_STATIC_SENSITIVITY'
+            or not op.get('period_end') or not fx.get('minute_end') or not translation.get('minute_end')):
+        return
+    from .economic_inputs import financing_stress
+    basis = 'ISSUED_CLASS_A_AND_B' if asset == 'MINIMAXB' else 'APPROX_JUNE_CAPITAL_OVER_PAR_PLUS_PLACING'
+    if (post.get('share_basis') != basis or post != financing_stress(statement, statement['financing'], translation)
+            or any(not v.get('source') or not v.get('known_at') or (at and millis(v['known_at']) > millis(at))
+                   for v in (op, statement, translation, fx, ratio))
+            or millis(fx['minute_end']) > millis(fx['known_at'])
+            or not millis(fx['minute_end']) <= millis(translation['minute_end']) <= millis(translation['known_at'])):
+        return
+    factor = Decimal(ratio['value'])
+    sales = Decimal(statement['revenue'])
+    cash = Decimal(statement['cash_less_bank_debt_and_leases'])
+    shares = Decimal(post['post_shares'])
+    usd = list(map(Decimal, fx['usd_per_usdt']))
+    hkd = list(map(Decimal, fx['hkd_per_usd']))
+    if (len(usd) != 2 or len(hkd) != 2 or not all(n.is_finite() for n in (cash, sales, factor, shares, *usd, *hkd))
+            or min(factor, sales, shares, *usd, *hkd) <= 0
+            or usd[0] > usd[1] or hkd[0] > hkd[1]):
+        return
+    # Use the issuer's report ratio for the RMB scenario, never a live
+    # cross rate. Cash, debt and leases are taken only once.
+    if asset == 'MINIMAXB':
+        paths = {k: (shares + Decimal(post[k]['additional_shares']), Decimal(post[k]['incremental_net_hkd']))
+                 for k in ('reserve_principal', 'initial_full_conversion')}
+    else:
+        rmb = Decimal(post['reported_rmb_per_hkd'])
+        paths = {'placement': (shares, Decimal(post['placement_net_hkd']))}
+    show = dec._amount_text
+    cases = {}
+    for key, (count, proceeds) in paths.items():
+        gap = []
+        for u in usd:
+            for h in hkd:
+                equity = price * u * count / (1000 * factor)
+                if asset == 'MINIMAXB':
+                    residual = equity - cash - proceeds / (1000 * h)
+                else:
+                    residual = (equity * h - proceeds / 1000) * rmb - cash
+                gap.append(residual)
+        cases[key] = {'above_cash_thousands': [show(min(gap)), show(max(gap))],
+                      'over_half_year_sales': [show(min(gap) / sales), show(max(gap) / sales)]}
+    return {'basis': 'HISTORICAL_UNIT_STATIC_CASH', 'price_usdt': show(price),
+            'shares_per_token': show(factor), 'share_basis': post['share_basis'],
+            'unit': unit, 'sales': show(sales), 'period_end': op['period_end'],
+            'fx_minute_end': fx['minute_end'], 'cases': cases}
+
+
 def _offer_test(asset, drivers, levels, rate, target):
     """Reprice the operating hurdle at the actual order size. Never infer a fair value."""
     result = {'basis': 'RETURN_UNRESOLVED' if rate is None else 'REQUIRED_RETURN' if rate else 'COST_ONLY'}
@@ -267,6 +345,8 @@ def _offer_test(asset, drivers, levels, rate, target):
         test = _supply_test(drivers.get('facts', {}), target, currency)
         if test:
             result['flat_supply_sensitivity'] = test
+    if test := funding_hurdle(asset, drivers, target, currency):
+        result['funding_hurdle'] = test
     entry = drivers['entry']
     if entry['unit'] == currency:
         # This compares a reference with the actual fill and both fees.
@@ -454,6 +534,8 @@ def assess(db, asset, raw, sources, valuation, at):
         raise ValueError('the minimum terminal value must be positive')
     if asset == 'BNB' and (test := _supply_test(facts, target, price['unit'])):
         output['flat_supply_sensitivity'] = test
+    if test := funding_hurdle(asset, output, target, price['unit'], at=at):
+        output['funding_hurdle'] = test
     cases = raw.get('cases', {})
     if gaps:
         if not valuation.get('holding_value_gap'):

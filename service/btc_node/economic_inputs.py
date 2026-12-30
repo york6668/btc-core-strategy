@@ -241,8 +241,9 @@ def _fee_prices(doc, prices, price_ref, test, cutoff):
 
 
 def operating_sources(test):
+    fx = (test.get('post_period') or {}).get('translation') or {}
     return tuple(row for row in (test, test.get('fee_prices'), test.get('statement'),
-                                  (test.get('post_period') or {}).get('translation')) if row)
+                                  fx, fx.get('token_fx')) if row)
 
 
 def _fees_test(db, run, snapshot):
@@ -357,6 +358,8 @@ def financing_stress(amounts, funding, fx=None):
         result.update(estimated_thousand_rmb_at_report_ratio=num(net),
                       reported_rmb_per_hkd=num(rate),
                       additional_funding_over_half_year_sales=num(net / Decimal(amounts['revenue'])))
+        if fx and fx.get('token_fx'):
+            result['translation'] = fx
         return result
     principal, borrowed = Decimal(note['principal_hkd']), Decimal(note['net_hkd'])
     converted = principal / Decimal(note['initial_hkd'])

@@ -636,6 +636,7 @@ def persist_agreement(db, run):
                expected_version=owner['version'] if owner else 0, run=run, active=policy is not None,
                agreement_hash=digest, ended_reason=row.get('reason'), ended_on=row.get('ended_on'))
     _verify_unchanged(db, files, [{'file': AGREEMENT}])
+    return digest
 
 
 def _owners(db):

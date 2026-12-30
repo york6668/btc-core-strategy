@@ -17,7 +17,53 @@ FIELDS = ('input_tokens', 'cached_input_tokens', 'output_tokens')
 ORDINARY_MEDIAN_TARGET = 14
 
 
-def execution_errors(output, *, thread_id=None):
+def _client_rejection(item, methods, thread_id):
+    """Recognize the native client envelopes that can be returned after a caught error."""
+    if not methods or not thread_id:
+        return
+    if 'btc' in methods:
+        # A future fixed interval is a client refusal, never a public read.
+        # Some cells return the caught error in one field beside other work.
+        if isinstance(item, dict) and ('exit_code' in item or 'isError' in item):
+            return
+        parts = item.values() if isinstance(item, dict) else (item,)
+        for part in parts:
+            if isinstance(part, str) and re.fullmatch(
+                    r'Error: public NOT_SUBMITTED 指定时段未闭合，原终点 [0-9T:Z.+-]+，当前 [0-9T:Z.+-]+。'
+                    r'尚未取证。原终点前不要重试，先处理独立事项。非固定对照用 h\.btc\(\{step_seconds,count,venues\}\)。', part):
+                return 'trading.public NOT_SUBMITTED INVALID_BTC_WINDOW'
+    if isinstance(item, str) and 'portfolio' in methods:
+        match = re.fullmatch(
+            r"Error: portfolio_decision NOT_SUBMITTED 草稿已保留。取 const d=await h\.unsubmitted\("
+            r"'[A-Za-z0-9_-]{1,64}'\)，先读 d\.validation 和 d\.missing_fields。"
+            r"如 d\.action 为 REASSESS 按新证据重评，否则(?:核 d\.focus 成员下标、持仓名和观测键，)?修订 d\.body，再用新标签交 h\.portfolio。(.+)", item)
+        if match:
+            # The validation can contain personal data. Keep recognizable
+            # field names only, independent of the label and the retry.
+            detail = match[1]
+            hints = [name for name in ('returns_pct', 'release_case', 'price_basis', 'case_basis',
+                                       'tested', 'gap', '共用', '未说明待核的具体事件') if name in detail]
+            return ' '.join(['trading.portfolio_decision NOT_SUBMITTED', *hints,
+                             hashlib.sha256(detail.encode()).hexdigest()[:16]])
+    if not isinstance(item, dict) or 'deliver' not in methods:
+        return
+    receipt, notice = item.get('receipt_link'), item.get('notification')
+    if (item.get('status') != 'DELIVERED' or item.get('confirmed') is not True
+            or item.get('text_match') != 'EXACT' or item.get('ready_to_send') is not False
+            or not isinstance(receipt, dict) or receipt.get('channel') != 'PRIVATE_PAGE'
+            or receipt.get('run_ref') != thread_id or not item.get('report_id') or not item.get('attempt_id')
+            or receipt.get('report_id') != item['report_id'] or receipt.get('request_ref') != item['attempt_id']
+            or not isinstance(notice, dict) or notice.get('state') != 'CHECK_ORIGINAL_NOTICE'):
+        return
+    # A rejected operation while confirming the short notice is rework.
+    # Neither an outstanding receipt nor this diagnostic undoes publication.
+    error = re.fullmatch(r'(feedback|notification) (REJECTED|UNKNOWN|NOT_SUBMITTED) (.+)',
+                         str(notice.get('reason', '')))
+    if error:
+        return f'trading.{error[1]} {error[2]} ' + hashlib.sha256(error[3].encode()).hexdigest()[:16]
+
+
+def execution_errors(output, *, thread_id=None, native_methods=()):
     """Inspect execution envelopes, not arbitrary successful stdout or examples."""
     found = {}
 
@@ -61,8 +107,15 @@ def execution_errors(output, *, thread_id=None):
                 decoded = json.loads(value)
             except ValueError:
                 decoded = None
+            if native_methods and re.fullmatch(r'\$/\d+/text', location):
+                rejection = _client_rejection(decoded if isinstance(decoded, dict) else value,
+                                              native_methods, thread_id)
+                if rejection:
+                    observed |= remember(rejection, location)
+                    if not isinstance(decoded, dict):
+                        return observed
             if isinstance(decoded, (dict, list)):
-                return walk(decoded, location, failed)
+                return walk(decoded, location, failed) or observed
             terminal = re.search(r'(?:Process exited with code|Exit code:)\s*(-?\d+)', value)
             if terminal and int(terminal.group(1)) == 0:
                 return False
@@ -215,6 +268,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     control_occurrences = []; seen_controls = set()
     empty_searches = Counter()
     short_exec_calls = {}; short_exec_yields = set(); pricing_cells = set()
+    client_calls = {}
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
     unattributed = dict(model_roundtrips=0, **{key: 0 for key in FIELDS})
@@ -231,7 +285,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             control_occurrences.append(dict(control=kind, call_id=call_id, line=line_number))
 
     def record_errors(output, call_id, line_number, execution_id=None):
-        for error in execution_errors(output, thread_id=thread_id):
+        methods = () if execution_id else client_calls.get(call_id, ())
+        for error in execution_errors(output, thread_id=thread_id, native_methods=methods):
             if (not execution_id and empty_searches[call_id] and error['signature'] == 'ProcessExit: 1'
                     and error['exit_code'] == 1):
                 # Match only a forwarded empty execution envelope. An actual
@@ -364,8 +419,12 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 calls[active_call_id] = active_turn
                 name = p.get('name', ''); args = str(p.get('input', p.get('arguments', '')))
                 activity = _activity(name, args)
-                if name.split('.')[-1] == 'exec' and re.search(r'\bawait\s+[A-Za-z_$][\w$]*\.pricing\s*\(', args):
-                    pricing_cells.add(active_call_id)
+                if name.split('.')[-1] == 'exec':
+                    methods = set(re.findall(r'\bawait\s+[A-Za-z_$][\w$]*\.(portfolio|deliver|pricing|btc)\s*\(', args))
+                    if 'pricing' in methods:
+                        pricing_cells.add(active_call_id)
+                    if methods:
+                        client_calls[active_call_id] = methods
                 for key, observed in activity.items():
                     flags[key] |= observed
                 tool = name.split('.')[-1]
@@ -757,8 +816,11 @@ def _rework(costs):
             key = (cost.get('thread_id'), e['call_id'])
             failed.add(key)
             stage = re.search(r'(?:^|Error: )(?:trading\.)?(public|market|portfolio_decision|hedge_advice|'
-                              r'assess_feedback|report|personal|pricing|book_quote)\s+'
+                              r'assess_feedback|report|personal|pricing|book_quote|feedback|begin_delivery|'
+                              r'record_delivery|notification)\s+'
                               r'(NOT_SUBMITTED|REJECTED|UNKNOWN)\b', e['signature'])
+            if e['signature'].startswith('INVALID_BTC_WINDOW: '):
+                stages.setdefault('public/NOT_SUBMITTED', set()).add(key)
             if stage:
                 stages.setdefault(stage.group(1) + '/' + stage.group(2), set()).add(key)
     return {'failed_calls': len(failed), 'stage_calls': {k: len(v) for k, v in sorted(stages.items())},
@@ -782,12 +844,15 @@ def recent_execution(config, current):
     # Only emit known categories. Exception text can contain trade details.
     aspects = (
         (r'read window closed|dependencies changed|stale.*(work|view)', '工作表过期。先用当前视图复评，旧原件仅作对照'),
+        (r'INVALID_BTC_WINDOW', '按已闭合数据取证。指定终点未到先处理别项，到点前不再请求'),
+        (r'(?:feedback|notification) (?:REJECTED|NOT_SUBMITTED|UNKNOWN)', '已发布时只核原通知及其回执。不可重发或重写已实收正文'),
         (r'Unassessed holding evidence', '提交前看 valuation_review.unassessed，核新观察和传导或落实具体研究'),
         (r'NoneType.*(subscriptable|attribute|iterable)', '核可空的研究和原始回包，缺结果不应阻断工作表'),
         (r'fund_flow|dated fund', '资金流金额须核确切日期与原行。仅有缺口时给定性影响'),
         (r'per-asset total|returns_pct|costs for each compared', '情景收益逐资产、费用逐档。看各组 scenario_keys，净收益勿重复扣费'),
         (r'frozen spot assessment|quote 应为', '持仓依据按原估值全键绑定。quote 留给程序从原件取得'),
-        (r'共用(?:增持依据|减量依据|无法缩小|反证|复核结果)', '逐用途实测两边能胜出的条件。优先核能成立的本期金额、首批或保留用途'),
+        (r'release_case', '受限持仓按同量核解除占用后的持有和减少净额，逐项比较不同情景'),
+        (r'共用(?:增持依据|减量依据|无法缩小|反证|复核结果|\s)|portfolio_decision NOT_SUBMITTED .*tested', '逐用途实测两边能胜出的条件。优先核能成立的本期金额、首批或保留用途'),
         (r'未说明待核的具体事件', '给当下取舍及实际影响，临时状态在相应句中写清具体事件或核验时点'),
         (r'risk_cash', '核本组单项打平、历史费表和采用后的判断，不能把假设认作实收'),
         (r'same_spot_reason', '重新评估先读 h.checks 当前风险差异。变更已处理时勿沿用旧说明'),

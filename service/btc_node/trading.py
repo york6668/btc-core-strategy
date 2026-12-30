@@ -455,6 +455,10 @@ def public_context(db, run):
     for name, observed in observations.items():
         if name in tests:
             drivers[name]['operating_test'] = tests[name]
+        if drivers[name].get('entry') and (test := trading_valuation.funding_hurdle(
+                name, {'facts': observed, 'operating_test': tests.get(name)},
+                Decimal(drivers[name]['price']), drivers[name]['unit'], at=run['known_at'])):
+            drivers[name]['funding_hurdle'] = test
         drivers[name]['observed'] = observed
         drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
         prior = economic_inputs.prior_drivers(current, name)
@@ -2964,9 +2968,10 @@ def invoke(db, method, params):
         return trading_accounts.import_snapshot(db, run, material(db, run), checks=ready['evidence_checks'])
     if action == 'bind_policy':
         frozen_market(db, run)
-        trading_policy.persist_agreement(db, run)
+        source = trading_policy.persist_agreement(db, run)
         policies, state = trading_policy.inputs(db, release, at=run['known_at'])
-        return {'policy_version': trading_policy.version(policies, state), 'status': state}
+        return {'policy_version': trading_policy.version(policies, state), 'status': state,
+                'agreement_hash': source}
     if action == 'hedge_advice':
         return save_hedge_advice(db, run, release, **params)
     if action == 'portfolio_decision':

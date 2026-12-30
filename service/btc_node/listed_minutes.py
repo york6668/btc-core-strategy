@@ -59,11 +59,10 @@ def requests(products, receipts, cutoff):
         symbol = name + 'USDT'
         sources[name + '_token_1m'] = {'symbol': symbol,
             'url': prices.SPOT + 'klines?symbol=' + symbol + '&interval=1m&limit=180', 'kind': 'token'}
-    # HKD financing is compared to USD cash independently of a token
-    # trade. Reuse this read when checking a four-leg price interval.
-    if selected or products.get('MINIMAXB', {}).get('currency') == 'HKD':
+    # The financing comparison needs both quote units, including outside
+    # share trading hours. A four-leg comparison reuses these same reads.
+    if selected or any(products.get(k, {}).get('currency') == 'HKD' for k in ('MINIMAXB', 'ZHIPUB')):
         sources['HKD_1m'] = {'symbol': 'HKD=X', 'url': FX, 'kind': 'fx'}
-    if selected:
         sources['USDT_USD_1m'] = {'symbol': 'USDT-USD', 'url': USD, 'kind': 'dollar'}
     return selected, sources
 
@@ -153,11 +152,24 @@ def compare(products, receipts, cutoff, at, record, *, financing=None):
         refs[key] = record(source=spec['symbol'] + ' minute ' + spec['kind'], url=spec['url'],
                            observed_at=instant(max(rows) + 60), retrieved_at=rec['retrieved_at'],
                            content=rec['content'])
-    if financing is not None and 'HKD_1m' in series and 'MINIMAXB' in products:
+    if financing is not None and 'HKD_1m' in series:
         q = series['HKD_1m']
         last = max(q)
-        financing['MINIMAXB'] = {'source': refs['HKD_1m'], 'known_at': receipts['HKD_1m']['retrieved_at'],
-                                  'minute_end': instant(last + 60), 'hkd_per_usd': [str(v) for v in q[last]]}
+        fx = {'source': refs['HKD_1m'], 'known_at': receipts['HKD_1m']['retrieved_at'],
+              'minute_end': instant(last + 60), 'hkd_per_usd': [str(v) for v in q[last]]}
+        # Preserve the most recent HKD observation for USD cash runway.
+        # For a token sensitivity use only a common *complete* minute.
+        usd = series.get('USDT_USD_1m', {})
+        common = q.keys() & usd.keys()
+        if common:
+            t = max(common)
+            fx['token_fx'] = {
+                'source': refs['USDT_USD_1m'], 'known_at': receipts['USDT_USD_1m']['retrieved_at'],
+                'minute_end': instant(t + 60), 'hkd_per_usd': [str(v) for v in q[t]],
+                'usd_per_usdt': [str(v) for v in usd[t]]}
+        for asset in ('MINIMAXB', 'ZHIPUB'):
+            if products.get(asset, {}).get('currency') == 'HKD' and (asset == 'MINIMAXB' or common):
+                financing[asset] = dict(fx)
     for name, (start, end) in selected.items():
         keys = [name + '_listed_1m', name + '_token_1m', 'HKD_1m', 'USDT_USD_1m']
         if not all(k in series for k in keys):

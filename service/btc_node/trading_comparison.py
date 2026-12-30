@@ -261,6 +261,35 @@ def release_depth(db, run, snapshot, view, *, selected=None):
     return result
 
 
+def _supply_hurdle(drivers, comparison, at):
+    """Repeat a measured *net* supply change once. No second burn or reward adjustment."""
+    obs = (drivers.get('facts') or {}).get('circulating') or {}
+    supply = (drivers.get('supply_tests') or {}).get('circulation') or {}
+    if (obs.get('unit') != 'BNB' or not obs.get('source') or obs['source'] != supply.get('source')
+            or supply.get('basis') != 'CMC_CIRCULATING_ESTIMATE'
+            or not obs.get('observed_at') or not supply.get('end') or not supply.get('known_at')
+            or obs.get('known_at') != supply['known_at'] or 'rebuy_fall_pct' not in comparison
+            or obs.get('value') is None or supply.get('end_bnb') is None or not isinstance(supply.get('days'), dict)):
+        return
+    if not millis(obs['observed_at']) == millis(supply['end']) <= millis(supply['known_at']) <= millis(at):
+        return
+    units, fall = Decimal(obs['value']), Decimal(comparison['rebuy_fall_pct']) / 100
+    if not units.is_finite() or units <= 0 or units != Decimal(supply['end_bnb']) or not 0 <= fall < 1:
+        return
+    results = {}
+    for span, row in supply['days'].items():
+        if not isinstance(row, dict) or row.get('net_change_bnb') is None or not row.get('start_bnb'):
+            continue
+        delta = Decimal(row['net_change_bnb'])
+        if not delta.is_finite() or units + delta <= 0 or Decimal(row['start_bnb']) + delta != units:
+            continue
+        results[span] = {
+            'price_at_flat_demand_pct': dec._amount_text(-100 * delta / (units + delta)),
+            'demand_at_rebuy_pct': dec._amount_text(100 * ((1 - fall) * (units + delta) / units - 1))}
+    if results:
+        return {'basis': 'REPEAT_NET_SUPPLY_ONCE', 'through': supply['end'], 'days': results}
+
+
 def release_comparison(asset, unit, lot, fee, selected, at):
     '''Compare the *same* conditional slice before release costs, never the whole wallet.'''
     sale = {'asset': asset, 'currency': unit, 'quantity': lot['units'],
@@ -285,6 +314,19 @@ def release_comparison(asset, unit, lot, fee, selected, at):
             result['order'] = 'MIXED_OR_TIED'
     elif 'rebuy_fall_pct' in result:
         result['order'] = 'REBUY_ONLY'
+        # The same decision's frozen evidence can still test an unpriced
+        # position. Reprice at the actual conditional release size.
+        terms = [(k, item['value_drivers']) for k, item in selected.items() if k.startswith('valuation/')
+                 and item.get('assets') == [asset] and item.get('value_drivers')]
+        if len(terms) == 1:
+            from .trading_valuation import funding_hurdle
+            key, drivers = terms[0]
+            if asset == 'BNB':
+                hurdle = _supply_hurdle(drivers, result, at)
+            else:
+                hurdle = funding_hurdle(asset, drivers, Decimal(result['break_even_exit']), unit, at=at)
+            if hurdle:
+                result.update(sensitivity=hurdle, sensitivity_source=key)
     return result
 
 

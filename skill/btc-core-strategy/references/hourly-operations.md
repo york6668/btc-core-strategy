@@ -248,7 +248,9 @@ economic_exits 的 wallet_tests 以各钱包本身的数量核算。spot_free �
 
 用 `h.compare` 逐组收录当前市场的报价。`trading.personal_ready` 指定 baskets 时返回原轮原市场仍在有效期的完整现货组，沿用最先到期的那条时限。复价显式传第四个参数 true 并用新操作标签。定投用 `h.monthly(p.work,q,各组试算额)` 在同产品、同币种下使用这些回执。部分报价仅在已取得的腿生效。无报价时月度预览仍返回政策金额路径和执行缺口，实际采用须另核原件。
 
-定投减档后，先比较同风险下不追加的部分和现价首批。h.choices 的 monthly.increment_tests 按本次候选定投金额索引。两列 covered_before_costs 依次列未追加部分和缩至首批规模的已估损益。先核现价是否改变每单位补偿，再核总损失、资金用途和等待机会。net_hurdles 只在币种、盘口、费率、期限及未估资产一致时给出。required_change_pct 用同一组非负单位净回款比较首批打平门槛相对未追加部分的变化，双项给可能范围。正值表示更难打平。费前测算、实扣档位和到账可行性各自判断。手数、时间和新增敞口都可能使选择不同。已有选择给首选和翻转条件，不能用定投减档推定等候。反复未决遇到这项新对照，用已有 exception.outcome 说明具体影响与剩余冲突。同条件复价不重复要求。
+同量退出敏感性看 holding_comparison.sensitivity。BNB 按已测 7 日、28 日各自的流通净变化重施一次，price_at_flat_demand_pct 仅给需求金额不变时的价格变化，demand_at_rebuy_pct 只算同量买回打平需要的需求变化。不把销毁或奖励再加一次。两家模型企业用历史每枚换股单位、同一分钟汇率、融资后的静态股数及现金反推价格隐含的剩余价值。over_half_year_sales 为该差额相对原半年收入的倍数，不作年度倍数或预测。MiniMax 分预留本金与按初始条款转股，智谱股数为估算，人民币只用公告比例。融资不能当作新收入、当前余额或现行兑换保障。试算不能替代同量持有与退出的判断。
+
+定投减档后，先比较同风险下不追加的部分和现价首批。h.choices 的 monthly.increment_tests 按本次候选定投金额索引。两列 covered_before_costs 依次列未追加部分和缩至首批规模的已估损益。先核现价是否改变每单位补偿，再核总损失、资金用途和等待机会。net_hurdles 只在币种、盘口、费率、期限及未估资产一致时给出。required_change_pct 用同一组非负单位净回款比较首批打平门槛相对未追加部分的变化，双项给可能范围。正值表示更难打平。费前测算、实扣档位和到账可行性各自判断。手数、时间和新增敞口都可能使选择不同。已有选择给首选和翻转条件，不能用定投减档推定等候。连续未决首次遇到同风险定投减档，对照两边金额及条件。用本组 exception.outcome 同句写 first 和 unselected 两笔实际数值，说明总损失、单位补偿或提前参与为什么允许不同取舍、何时翻转。若 outcome 已用于其他复核，可单独用 exception.size_tradeoff。首批压力或费用复述不能充当两种用途的取舍。prior_size_reason 只回顾上次差异，同条件复价不重复要求。
 
 补仓的新增价值核 `value_support`。净比较仅计原配比、同档完整深度和可核双边成本下可用的整组估值。`net_pcts` 给已核比例，`positive_pcts` 给风险调整后有正净余量的比例，`upper_excludes` 核各档有依据的上限。`allowed` 限定可成立的结论，未指定取舍。仅有费前或部分测算时可省 value，服务按已估部分给 BEFORE_COSTS 或 COVERED_ONLY。部分成交条件未核时按实际 gaps 列明。将已核的费前盈亏、覆盖权重、代价和翻转门槛用于判断方向。对照 h.choices(p,q) 的 current_evidence 核各项持有依据，部分已证可用 economics.thesis=PARTIAL。若实测新增压力使等候优于首批，可在 recovery 用本组 drivers 中的 basis 给 risk_tradeoff={why,countercase,flip,residual?}。不能用费用缺口证明新增价值不足。支付和渠道限制影响执行，只有已证受损才可 PAUSED。
 
@@ -486,7 +488,7 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 本轮按已闭合数据决策。上一版曾取的整点后五分钟、十分钟行情只说明当时发生了什么，不产生本轮等待。无明确到期条件时不预定未来整点或后继柱，不用 setTimeout 或反复 wait 延后本轮。先核 `v.closed_hour` 的起止、各场所 rows、missing_times 和需另取的 separate。K 线不含终点，OI 核首尾。确需补最近完整区间时用 `const {observations,view}=await h.observe([{step_seconds:300,count:2,venues}])`，多段一并传入，按服务时间计算，不自行推算未来终点。
 
-已有明确观察起止的多市场取证用 `const {observations,view:v}=await h.observe([{start,end,step_seconds,venues}])`，有多段就按观察事项合并在同一数组。同一未冻结市场明确需要的小时或五分钟固定区间已开始、距其闭合不超过 3 分钟时，h.observe 在未冻结的公开阶段把这批请求合并等到原终点一次，随后才取闭合数据。其余未来终点在登记前整批退回。已闭合项可独立处理。指定区间不得截短、倒填或提前重试，普通对照按根数取。`observations[i].venues[name].rows` 是按时间排序的对象，最后一条用 `Object.values(rows).at(-1)`，先核实际时点与缺口。按顺序核各项 `venues` 和新 `v.changes`，只把本轮实际采用的 `evidence` 交给 `h.market`，用 `v.changes.key`。单取 `h.btc(start,end,step_seconds,venues)` 后须重读 work。start、end 为含时区的开盘起点和不含在内的终点，按 3600 秒或 300 秒对齐；venues 明列适用的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。先核已闭合小时和实际需要的后继窗口，不为凑反馈重读整包或自行写抓取代码。缺失看每项 missing_times、failures。after_market_cutoff 需单列，不计为原快照时已知，不能把研究价当派发可执行价。
+已有明确观察起止的多市场取证用 `const {observations,view:v}=await h.observe([{start,end,step_seconds,venues}])`，有多段就按观察事项合并在同一数组。同一未冻结市场明确需要的小时或五分钟固定区间已开始、距其闭合不超过 3 分钟时，h.observe 在未冻结的公开阶段把这批请求合并等到原终点一次，随后才取闭合数据。其余未来终点在登记前整批退回。已闭合项可独立处理。指定区间不得截短、倒填或提前重试，普通对照按根数取。`observations[i].venues[name].rows` 是按时间排序的对象，最后一条用 `Object.values(rows).at(-1)`，先核实际时点与缺口。按顺序核各项 `venues` 和新 `v.changes`，只把本轮实际采用的 `evidence` 交给 `h.market`，用 `v.changes.key`。单取 `h.btc(start,end,step_seconds,venues)` 后须重读对应阶段 work。冻结后普通保护对照用 `await h.btc({step_seconds:300,count,venues})`，按请求时已经闭合的整根取证，核返回的 requested、独立场所、缺口和截止时点。此调用不更换原市场。固定复评和取原引用仍用四参数原区间，终点前不请求，不换成滚动对照。start、end 为含时区的开盘起点和不含在内的终点，按 3600 秒或 300 秒对齐；venues 明列适用的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。先核已闭合小时和实际需要的后继窗口，不为凑反馈重读整包或自行写抓取代码。缺失看每项 missing_times、failures。after_market_cutoff 需单列，不计为原快照时已知，不能把研究价当派发可执行价。
 
 每项新问题给 `id,criterion,review_at,observation_end,close_at` 及会改变的决定。按最后一个实际观察、披露时差和取证机会定界。只评窗口内事实，确有机会才在关闭前给 next_review_at，关闭即退出。市场无额外定时验证时明确 `conditions:[]`，继续写可推翻结论的 risks 和有效期。不得专为每小时复查或为通过校验新造窗口。
 
@@ -523,7 +525,7 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 
 先独立比较每项追加敞口的得失。已测部分和存量用途能支持首选时给当下金额、次优方案、条件金额与改判点。是否值得持有、是否值得现在多投、能否付款或退出分开判断。压力回报、费用和保障用途是判断依据，不能由缺价、未披露、未知权益或一条负收益自动决定行动。
 
-首读 h.brief(p) 核协议、资金和到期项。按实际需要一次 h.pricing 获取跨组比较，给 amounts:s.monthly,sensitivity:true 比较半档，核 h.choices(p,q,monthly) 的 groups、holdings、exits、options、observations、previous、exposures 和 operating。before_costs 和 additional 看同期限边际，正反情景都比。已估回报和未估腿打平线分开。额外首批核实际示例的买入、退出成本与压力风险，休市每百单位仅作对照。月度改判点不能充当等额外首批的依据。完整证据、工作方式及提交要求按需取 h.sheet(p)、p.work 原字段，勿重复抓取同一证据。
+首读 h.brief(p) 核协议、资金和到期项。before_pricing 给 holdings、exits、observations、exposures、operating 和填报条件。按实际需要一次 x=await h.pricing(…) 取跨组比较，给 amounts:s.monthly,sensitivity:true 比较半档。同键核 x.updates 的 groups、previous、options 以及逐资产 after_release。工作键不同或未读首表，重核本批 x.before 和当前协议、资金与保护。h.choices(x.p,x.q,x.monthly) 可展开完整同批资料。before_costs 和 additional 看同期限边际，正反情景都比。已估回报和未估腿打平线分开。额外首批核实际示例的买入、退出成本与压力风险，休市每百单位仅作对照。月度改判点不能充当等额外首批的依据。完整证据、工作方式及提交要求按需取 h.sheet(p)、p.work 原字段，勿重复抓取同一证据。
 
 decision_reviews 中 RECHECK 需按新证据或到期事实复核，已到期且无新样本时用 exception.outcome 给原来源实际结果。有明确开盘或披露安排才写 event_at 和 event_basis，事件前沿用时钟，不能靠挪动时间避免复评。CHANGE_METHOD 要求用另一种方法核比较，DIAGNOSE 表示已连续错过解决机会，排查来源接入、旧数据使用和分析方法。未到事件不累计，流程停滞不计作独立经济证据。实际存在首选的使用有条件行动，不填未决。
 

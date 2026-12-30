@@ -30,6 +30,11 @@ def invoke(database, method, params):
     if method.startswith(('object.', 'trading.', 'context.')) or method in ('market.freeze', 'facts.project', 'conditions.due'):
         params = versions.resolve_references(database, params)
     result = _invoke(database, method, params)
+    if (method == 'trading.personal_ready' and params.keys() == {'run_ref'}
+            and result.get('account_snapshot')):
+        bound = _bound_policy(database, params['run_ref'])
+        if bound:
+            result = {**result, 'bound_agreement_hash': bound}
     return versions.present(database, method, params, result)
 
 
@@ -226,13 +231,8 @@ def dispatch(settings, request):
         database.close()
 
 
-def _write_operation(database, request):
-    """One writer/transaction owner calls this for the original stable ID."""
-    method, params, operation_id = request['method'], request.get('params', {}), request['operation_id']
-    # Preserve the bytes seen at admission, even if the command normalizes
-    # a nested field. An explicit validation rejection needs no disk copy.
-    original = encode({'method': method, 'params': params})
-    request_digest = fingerprint(original)
+def _prior_operation(database, operation_id, request_digest):
+    """Check this exact transaction before returning any replayable result."""
     if (database.metadata('writer') or {}).get('owner') != 'DOCKER':
         raise Conflict('comparison mode is read only; the Docker writer has not been activated')
     if database.one("SELECT operation_id FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
@@ -244,6 +244,36 @@ def _write_operation(database, request):
             raise Conflict('operation_id already used for another request')
         if prior['status'] != 'COMMITTED':
             raise Conflict('operation needs recovery before retry')
+    return prior
+
+
+def _bound_policy(database, run_ref):
+    # Only the original transaction may certify a binding. Comparison
+    # readers, interrupted operations and old receipts give no shortcut.
+    key = 'trading-policy:' + fingerprint(run_ref.encode())
+    request = {'method': 'trading.bind_policy', 'params': {'run_ref': run_ref}}
+    try:
+        prior = _prior_operation(database, key, fingerprint(encode(request)))
+    except Conflict:
+        return
+    if not prior:
+        return
+    result = database.value(prior['result_digest'])
+    state = result.get('status') or {}
+    if state.get('state') == 'CURRENT' and not state.get('unavailable') and (
+            result.get('policy_version') or {}).get('version'):
+        return result.get('agreement_hash')
+
+
+def _write_operation(database, request):
+    """One writer/transaction owner calls this for the original stable ID."""
+    method, params, operation_id = request['method'], request.get('params', {}), request['operation_id']
+    # Preserve the bytes seen at admission, even if the command normalizes
+    # a nested field. An explicit validation rejection needs no disk copy.
+    original = encode({'method': method, 'params': params})
+    request_digest = fingerprint(original)
+    prior = _prior_operation(database, operation_id, request_digest)
+    if prior:
         result = database.value(prior['result_digest'])
         if method in {'model.deep.claim', 'task.start', 'schedule.claim'}:
             # A lost admission response may have preceded a real launch.

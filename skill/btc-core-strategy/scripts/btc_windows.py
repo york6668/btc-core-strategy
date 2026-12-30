@@ -114,7 +114,7 @@ def _fetch(group):
 
 
 def request(query, call, run_key):
-    from trading_client import _original, bitstamp_request
+    from trading_client import _originals, bitstamp_request
     # Only this validation precedes all service, source and evidence calls.
     # Never classify failures after the first call as unsubmitted.
     try:
@@ -132,7 +132,7 @@ def request(query, call, run_key):
         token = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
         return call('trading.evidence', source, 'btc-window:' + run_key + ':' + token)
 
-    batch = collect(query, context, first, stop, lambda ref: _original(ref, call), save)
+    batch = collect(query, context, first, stop, None, save, read_many=lambda refs: _originals(refs, call))
     if not batch['ok']:
         return batch
     data = batch['result']
@@ -168,11 +168,11 @@ def _taker_flow(view, first, stop, step):
                 'net_taker_quote': values['net_taker_quote']}
 
 
-def collect(query, context, first, stop, read, save):
+def collect(query, context, first, stop, read, save, *, read_many=None):
     """Use one bounded observation and gap-fill path for public analysis and later comparisons."""
     step = query['step_seconds']
     cutoff = market.timestamp(context['market_cutoff'])
-    by_host, data = {}, {}
+    by_host, data, needed = {}, {}, []
     for venue in query['venues']:
         if venue == 'BITSTAMP':
             continue
@@ -183,15 +183,23 @@ def collect(query, context, first, stop, read, save):
         _merge(view, context['rows'].get(venue, ()), context['market_evidence'],
                context['market_known_at'], until=cutoff)
         for ref in context['run_originals']['sources']:
-            if not _same_product(ref, venue, step, endpoint, first, stop):
-                continue
-            original = read(ref)
-            if not original['ok']:
-                return original
-            doc = original['result']
-            raw = market.normalize(spec, json.loads(doc['content']), stop)
-            _merge(view, raw['rows'], {'type': 'BLOB', 'digest': ref['digest']}, doc['known_at'],
-                   until=min(market.timestamp(doc[k]) for k in ('observed_at','known_at')))
+            if _same_product(ref, venue, step, endpoint, first, stop):
+                needed.append((view, spec, ref))
+    # Inspect every matching original, including overlaps, in original order.
+    # A registered source conflict must stop processing before any gap fill.
+    refs = [ref for _, _, ref in needed]
+    packets = iter(read_many(refs) if read_many is not None else map(read, refs))
+    for view, spec, ref in needed:
+        original = next(packets, None)
+        if original is None:
+            raise ValueError('incomplete BTC original reads')
+        if not original['ok']:
+            return original
+        doc = original['result']
+        raw = market.normalize(spec, json.loads(doc['content']), stop)
+        _merge(view, raw['rows'], {'type': 'BLOB', 'digest': ref['digest']}, doc['known_at'],
+               until=min(market.timestamp(doc[k]) for k in ('observed_at','known_at')))
+    for venue, view in data.items():
         for lo, hi in _missing(view, step):
             item, endpoint, params = _plan(venue, lo, hi, step)
             by_host.setdefault(urlsplit(endpoint).hostname, []).append((venue, item, endpoint, params, hi))

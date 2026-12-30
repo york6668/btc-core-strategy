@@ -574,7 +574,19 @@ def holding_review_scope(discipline, required):
     live = set(required)
     common = [sorted(live.intersection(g)) for g in COMMON_EXPOSURES.values() if len(live.intersection(g)) > 1]
     review = sorted(live.intersection(a for group in shared_holding_tests(discipline) for a in group))
-    return {'same_index': common, 'reassess': review}
+    scope = {'same_index': common, 'reassess': review}
+    # A shared financial tradeoff across different unresolved holdings is a
+    # reason to compare the evidence, not proof that the result is invalid.
+    terms = {}
+    for row in discipline.get('assessments', {}).values():
+        if row.get('decision') == 'UNRESOLVED' and (text := _text(row.get('tradeoff'))):
+            terms.setdefault(text, []).append(live.intersection(row.get('assets', ())))
+    groups = [sorted(assets) for rows in terms.values() if sum(map(bool, rows)) > 1
+              and len(assets := set().union(*rows)) > 1
+              and not any(assets <= set(g) for g in COMMON_EXPOSURES.values())]
+    if groups:
+        scope['shared_tradeoff'] = groups
+    return scope
 
 
 def release_orders(studies, asset):
@@ -701,7 +713,9 @@ def issues(portfolio, members, *, at=None, observations=None):
                         shared_increment(members, key.split('/', 1)[1]) != saved['increment_test']) or (
                         saved.get('increment_reviewed') and (not saved.get('increment_test') or
                         saved.get('reviewed_increment') != _increment_basis(saved['increment_test']) or
-                        not _text(check.get('outcome')) or check['outcome'] != saved.get('outcome'))):
+                        not saved.get('reviewed_size_tradeoff') or
+                        _size_review(check, saved['increment_test']) != saved.get('reviewed_size_tradeoff') or
+                        _size_review(saved, saved['increment_test']) != saved['reviewed_size_tradeoff'])):
                     errors.append(key + ' 核同一风险下定投未追加金额与当下首批的对照及复核结果')
             if (key.startswith('holding/') and check.get('issue') == 'EXPOSURE'
                     and (row.get('exit_test') or {}).get('quantity')):
@@ -782,6 +796,10 @@ def exception(row, assets, at, end, *, path, entry_test=None):
                              if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
+    if 'size_tradeoff' in item:
+        if not entry_test or item['issue'] not in ('VALUE', 'CONFLICT') or not _text(item['size_tradeoff']):
+            raise Conflict(path + ' size_tradeoff 只用于核同风险下的首批与定投未追加部分')
+        check['size_tradeoff'] = item['size_tradeoff'].strip()
     if 'release_case' in item:
         case = item['release_case']
         if (entry_test or item['issue'] not in ('VALUE', 'CONFLICT') or not isinstance(case, str)
@@ -1220,6 +1238,22 @@ def _increment_basis(trial):
     return {k: trial[k] for k in ('planned_date', 'source', 'plan_amount', 'unselected')}
 
 
+def _size_review(check, trial):
+    """Bind one comparison to both amounts. A generic fee or data update cannot sign it."""
+    if not trial:
+        return
+    reason = check.get('size_tradeoff', check.get('outcome'))
+    if (not _text(reason) or _text(reason) in {_text(check.get(k)) for k in ('tested', 'countercase', 'next', 'flip')}
+            or _text(reason) == _text((check.get('conflict') or {}).get('balance'))):
+        return
+    # Both inputs are canonical decimal cash amounts. Ignore grouping marks,
+    # a larger number containing the amount and a percentage using the same digits.
+    tokens = re.findall(r'(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|\.\d|\s*[%％])', reason)
+    cash = {Decimal(token.replace(',', '')) for token in tokens}
+    if {Decimal(trial['first']), Decimal(trial['unselected'])} <= cash:
+        return reason
+
+
 def _fee_review(previous, entry):
     """Detect ranking changes, never turn sensitivity into an order or a new period."""
     study = (entry or {}).get('purchase_costs') or {}
@@ -1294,17 +1328,25 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if old and changed and _text(ex['tested']) == _text(old['tested']):
             errors.append(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
         diagnosis = prior_review.get('investigate_process') and not before_event
-        release_order, release_change = {}, {}
+        release_order, release_change, sensitivity = {}, {}, {}
         seen_orders = prior_review.get('last_release_orders') or {}
         release_case = ex.get('release_case')
         if release_case and not key.startswith('holding/'):
             raise Conflict(key + ' release_case 只用于持仓的逐档退出比较')
         if key.startswith('holding/'):
-            release_order = release_orders(portfolio['spot_discipline'].get('release_tests'), ex['asset'])
+            studies = portfolio['spot_discipline'].get('release_tests') or {}
+            release_order = release_orders(studies, ex['asset'])
+            for case in release_order:
+                wallet, unit = case.rsplit('/', 1)
+                comparison = studies[ex['asset']][wallet][unit]['holding_comparison']
+                if method := (comparison.get('sensitivity') or {}).get('basis'):
+                    sensitivity[case] = method
             if release_case and release_case not in release_order:
                 errors.append(key + ' release_case 已失效或不匹配。核本轮持仓和最新有效盘口，不能使用旧价格')
             if old and not before_event and ex['issue'] in ('VALUE', 'CONFLICT'):
-                release_change = {k: v for k, v in release_order.items() if seen_orders.get(k) != v}
+                previous_methods = prior_review.get('used_comparisons', ())
+                release_change = {k: v for k, v in release_order.items() if seen_orders.get(k) != v
+                                  or (k in sensitivity and sensitivity[k] not in previous_methods)}
         outcome = _text(ex.get('outcome'))
         if (due or diagnosis) and not (fee_change or release_change) and not changed and not before_event and not outcome:
             errors.append(key + ' 流程诊断或到期复核尚无结果。用 exception.outcome 写实测对排序的影响及剩余冲突')
@@ -1338,6 +1380,11 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 used.add('two_leg_exit')
             if ex.get('single_risk_ref'):
                 used.add('single_risk')
+        # Credit only the new test actually selected, with a distinct
+        # assessment. A refreshed quote or FX minute is not a new method.
+        if (release_case in sensitivity and outcome and outcome != _text(old.get('outcome'))
+                and _text(ex['tested']) != _text(old.get('tested'))):
+            used.add(sensitivity[release_case])
         # Solving a process gap and observing a second period are distinct.
         # An available but uncited comparison, a new quote or the same test on
         # a different rolling window must not erase a missed checkpoint.
@@ -1351,20 +1398,27 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                                or _text(ex['tested']) == _text(old.get('tested'))):
             errors.append(key + ' 已有新的同量逐档退出比较。先重评持有、部分减少与退出。仍无法排序时'
                           '从 ' + '、'.join(release_change) + ' 选实际比较的 exception.release_case，'
-                          '在 tested 比原钱包参考和实际可试算部分，另用 outcome 解释净额、买回代价和剩余分歧')
-        last_increment = prior_review.get('reviewed_increment')
+                          '在 tested 比原钱包参考和同量试算，另用 outcome 说明净额、买回代价以及已有供给或融资比较怎样影响取舍')
+        # Older records marked all outcomes as sizing reviews. Ask once
+        # unless the original comparison actually covered both amounts.
+        last_reason = prior_review.get('reviewed_size_tradeoff')
+        last_increment = prior_review.get('reviewed_increment') if last_reason else None
         sizing_due = bool(prior_review and matched and not before_event and _increment_basis(matched) != last_increment)
-        if sizing_due and not fee_change and (not outcome or outcome in repeated):
-            errors.append(key + ' 同一风险已使定投减档。重比首批规模、等更低价和等证据。若风险取舍也支持主动等待，'
-                          '用 WAIT 及独立 risk_tradeoff。仍相持时用 exception.outcome 说明规模或时点为何改变取舍、'
-                          '什么净回款能翻转，不能用缺少执行凭据代替价值比较')
+        sizing = _size_review(ex, matched) if matched and not before_event else None
+        if sizing_due and (not sizing or _text(sizing) in repeated or _text(sizing) == _text(last_reason)):
+            errors.append(key + ' 同一风险已使定投减档。比较定投未追加部分 ' + matched['unselected'] +
+                          ' 和首批 ' + matched['first'] + '。有首选就给方向，主动等候用 WAIT 和独立 risk_tradeoff。'
+                          '仍相持时在 exception.outcome 或 size_tradeoff 中引用两笔金额，说明规模、单位补偿或时点'
+                          '为何能改变取舍及改判点。勿只复述首批、费用或执行限制')
+        if sizing_due and sizing:
+            outcomes.setdefault(_text(sizing), {})[key] = ex['asset']
         if fee_change and (not outcome or outcome in repeated):
             errors.append(key + ' 额外投入有新的单项压力与费用对照。先重比各档与等待。'
                           '仍有冲突时用独立的 exception.outcome 说明变化对取舍的影响和改判点')
         elif diagnosis and evaluated and outcome and outcome in repeated:
             errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
         advanced = bool(prior_review and evaluated and outcome and outcome not in repeated)
-        if outcome and (sizing_due or fee_change or release_change or advanced or ((due or diagnosis) and not changed and not before_event)):
+        if outcome and (fee_change or release_change or advanced or ((due or diagnosis) and not changed and not before_event)):
             outcomes.setdefault(outcome, {})[key] = ex['asset']
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
         if due and not (changed or advanced or before_event):
@@ -1388,11 +1442,12 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             check['release_ref'] = _release_reference(portfolio['spot_discipline'], ex['asset'], release_case)
         if matched and not before_event:
             check['increment_test'] = matched
-            if outcome and outcome not in repeated and _increment_basis(matched) != last_increment:
+            if sizing and _text(sizing) not in repeated and _increment_basis(matched) != last_increment:
                 check['increment_reviewed'] = True
-                last_increment = _increment_basis(matched)
+                last_increment, last_reason = _increment_basis(matched), sizing
         if last_increment:
             check['reviewed_increment'] = last_increment
+            check['reviewed_size_tradeoff'] = last_reason
         if fee_order:
             check['fee_order'] = fee_order
         if fee_change:
@@ -1462,8 +1517,9 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                                              'risk_cash', 'single_risk_at_same_exit_fee', 'pair_cash', 'risk_source',
                                              'last_release_orders')
                        if k in check}
-        if check.get('reviewed_increment'):
+        if check.get('reviewed_increment') and check.get('reviewed_size_tradeoff'):
             result[key]['prior_increment'] = check['reviewed_increment']
+            result[key]['prior_size_reason'] = check['reviewed_size_tradeoff']
         if check.get('past_focus'):
             result[key].update(first_seen=check['first_seen'], focus_since=check['focus_since'],
                                earlier_issues=sorted(check['past_focus']))
