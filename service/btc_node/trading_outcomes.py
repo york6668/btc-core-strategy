@@ -400,8 +400,8 @@ def _paired_spot(db, run, samples, refs, start, entry_end, end):
     return spot
 
 
-def _hedge_path(db, run, samples, refs):
-    """Compare gross price drawdown only, using the same complete five-minute closes on both legs."""
+def _hedge_path(db, run, samples, refs, result):
+    """Compare paired closes and separately recheck the original levels with the same bars."""
     from btc_windows import collect
     from . import trading
     from .codec import fingerprint
@@ -458,7 +458,10 @@ def _hedge_path(db, run, samples, refs):
         for item in venue['sources']:
             if item['source'] not in refs:
                 refs.append(item['source'])
+    levels = trading_hedge.traded_levels(result['unit_assessment'], venues['PERP']['rows'].values(),
+                                        hedge_entry_end(result, stop))
     return {'basis': 'PRICE_PROXY_BEFORE_FEES_FUNDING_AND_SLIPPAGE', 'step_seconds': 300,
+            **({'perp_levels': levels} if levels else {}),
             'first_close': timestamp(first + step), 'last_close': timestamp(stop),
             'paired_closes': count, 'drawdown_pct': values}
 
@@ -508,7 +511,7 @@ def hedge_history(db, run, request):
     report = (objects.get('DELIVERY', anchor['report_id'])['payload'] if anchor.get('report_id') else None)
     samples['depth'] = trading_hedge.comparison_books(record, report, start, entry_end)
     try:
-        samples['path'] = _hedge_path(db, run, samples, refs)
+        samples['path'] = _hedge_path(db, run, samples, refs, result)
     except (ValueError, ArithmeticError, HTTPException):
         # Preserve valid edge samples and funding even if the interior
         # path is unverified. Never substitute an endpoint-only drawdown.

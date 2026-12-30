@@ -624,6 +624,63 @@ def switch_prices(levels, assessment):
     return result
 
 
+def traded_levels(unit, rows, until):
+    """Test only complete, traded bars during the life of the original decision.
+
+    A trade is neither a bid/ask observation nor proof of an executable
+    position change. Keep the paired drawdown and book checks independent.
+    """
+    quote = unit.get('decision_quote') or {}
+    if not isinstance(quote, dict) or quote.get('instrument') != 'BTCUSDT-PERP':
+        return
+    try:
+        observed = millis(quote['observed_at'])
+        bid, ask = Decimal(quote['bidPrice']), Decimal(quote['askPrice'])
+        if not (bid.is_finite() and ask.is_finite() and 0 < bid <= ask):
+            return
+        levels = {}
+        for price in unit.get('switch_prices') or ():
+            levels[Decimal(price)] = ['SWITCH']
+        for role, price in (unit.get('readback_limits') or {}).items():
+            if role in ('CONTINUATION', 'REBOUND'):
+                levels.setdefault(Decimal(price), []).append(role)
+        if not levels or any(not price.is_finite() or price <= 0 or bid <= price <= ask for price in levels):
+            return
+        bars = []
+        for row in rows:
+            end = millis(row['end'])
+            if end > until:
+                continue
+            first = millis(row['time'])
+            if end - first != 300_000 or first < observed:
+                return
+            low, close, high, volume = (Decimal(str(row[k])) for k in ('low', 'close', 'high', 'volume_btc'))
+            if not all(x.is_finite() for x in (low, close, high, volume)) or not 0 < low <= close <= high or volume < 0:
+                return
+            if volume:
+                bars.append((end, row['end'], low, close, high))
+        if not bars:
+            return
+        bars.sort()
+        tests = {}
+        for level, roles in sorted(levels.items()):
+            down = level < bid
+            touched = [at for _, at, low, _, high in bars if (low <= level if down else high >= level)]
+            closed = [at for _, at, _, close, _ in bars if (close <= level if down else close >= level)]
+            tests[dec._amount_text(level)] = {
+                'roles': roles, 'test': 'LE' if down else 'GE',
+                'touch_bars': len(touched), 'close_bars': len(closed),
+                **({'first_touch_bar_end': touched[0]} if touched else {}),
+                **({'first_close_at': closed[0]} if closed else {})}
+        return {'basis': 'BTCUSDT_PERP_TRADES_ONLY', 'bars': len(bars),
+                'first_close': bars[0][1], 'last_close': bars[-1][1],
+                'low': dec._amount_text(min(b[2] for b in bars)),
+                'high': dec._amount_text(max(b[4] for b in bars)), 'levels': tests}
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        # Missing OHLC does not invalidate an independently measured drawdown.
+        return
+
+
 def reached_scenario(limits, bid, ask):
     if 'CONTINUATION' in limits and Decimal(bid) <= Decimal(limits['CONTINUATION']):
         return {'reason': 'CONTINUATION', 'limit': limits['CONTINUATION'], 'side': 'bidPrice'}
