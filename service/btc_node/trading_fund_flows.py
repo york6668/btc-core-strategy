@@ -307,6 +307,14 @@ _READING = re.compile(
     rf'|{_MONEY}(?:的)?{_NET_FLOW}', re.I)
 
 
+# A taker-flow reading may be followed by a disclaimer about fund flows.
+# Exempt only a complete trading clause, never the rest of the sentence.
+_TRADED_NET = re.compile(
+    r'(?:USDT|USDC|USD)(?:[与和、及/](?:USDT|USDC|USD))?(?:现货|永续)(?:主动成交|主动)净额'
+    r'(?:分别)?(?:为|约)?[-+−]?\d+(?:\.\d+)?(?:万|亿)?(?:USDT|USDC|USD|美元)?'
+    r'(?:[、/][-+−]?\d+(?:\.\d+)?(?:万|亿)?(?:USDT|USDC|USD|美元)?)?', re.I)
+
+
 def check_amounts(text, proof):
     """Only an exact dated reading can carry a BTC fund amount into another conclusion."""
     if not text:
@@ -322,6 +330,8 @@ def check_amounts(text, proof):
         for clause in re.split('[，,]', sentence):
             if (not _READING.search(clause) or re.match(r'^(如果|若|假如|一旦)', clause)
                     or (_OTHER_FUND.search(clause) and not _BTC_FUND.search(clause))):
+                continue
+            if _TRADED_NET.fullmatch(clause):
                 continue
             if not (_BTC_FUND.search(clause) or _ETF.search(clause) or re.search(_NET_FLOW, clause)):
                 continue

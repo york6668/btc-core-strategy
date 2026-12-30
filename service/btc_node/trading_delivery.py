@@ -3221,15 +3221,15 @@ def _unassigned_reprice(item, destination):
             and item.get('trigger_ref') == ref['digest'] and item.get('obligation_id') == _obligation_id(item))
 
 
-def _repriced_notice(db, item, origin, adopted, report):
-    """A revised risk explanation before drafting was never itself delivered.
-    Require its immediate successor's own receipt on that very same change.
-    """
+def _reprice_pair(item, origin, adopted, row, base_id, line):
+    """Same authoring round, facts and action. Only the cited risk changed."""
     left, right = origin['payload'], adopted['payload']
     earlier = item['change']
     policy = left['policy']
+
     def basis(p):
         return {k: v for k, v in (p.get('account_basis') or {}).items() if k != 'assessment'}
+
     if (origin['source_ref'] != adopted['source_ref'] or origin['version'] + 1 != adopted['version']
             or origin['object_id'] != adopted['object_id'] or adopted['known_ms'] < millis(item['created_at'])
             or not basis(left).get('snapshot') or basis(left) != basis(right)
@@ -3239,23 +3239,57 @@ def _repriced_notice(db, item, origin, adopted, report):
             or (policy.get('position_confirmation') or {}).get('source') not in trading_decisions.MAIN_POSITION_SOURCES
             or left['result']['decision'] != 'KEEP' or right['result']['decision'] != 'KEEP'
             or any(left['result'].get(k) != right['result'].get(k) for k in ('hedged_assets', 'plan_steps', 'valid_until'))
-            or earlier['base_report_id'] != report['document'].get('base_report_id')
-            or earlier['after'] not in left['result']['reason']
-            or earlier['after'] in report['position_line']):
-        return
+            or earlier['base_report_id'] != base_id or earlier['after'] not in left['result']['reason']
+            or earlier['after'] in line):
+        return False
+    change = row.get('change') or {}
+    return (row.get('decision') == trading_decisions.binding(adopted)
+            and row.get('trigger_ref') == adopted['digest'] and row.get('obligation_id') == _obligation_id(row)
+            and all(row.get(k) == item.get(k) for k in ('scope', 'subject', 'kind', 'destination', 'due_at'))
+            and utc(item['created_at']) < utc(row['created_at']) and adopted['known_ms'] <= millis(row['created_at'])
+            and set(change) == set(earlier) and all(change[k] == earlier[k] for k in earlier if k != 'after')
+            and change['after'] and change['after'] in right['result']['reason'] and change['after'] in line)
+
+
+def draft_revisions(db, destination, run_ref, status, base_id, position, prior):
+    """Identify unassigned superseded clauses for drafting only. Keep both obligations open."""
+    if (not base_id or status.get('pending') or status.get('reconcile') or status.get('readback_required')
+            or not position or position.get('source_ref') != run_ref):
+        return {}
+    items = [o for o in status['obligations'] if _unassigned_reprice(o, destination)
+             and o['change']['base_report_id'] == base_id]
+    if len(items) < 2:
+        return {}
+    latest = [o for o in items if o['decision'] == trading_decisions.binding(position)]
+    if len(latest) != 1:
+        return {}
+    new = latest[0]
+    from .trading_report_inputs import position_explanation
+    explanation = position_explanation(position, prior, material_quotes=[new['change']['after']])
+    line = explained_position(position, explanation)
+    objects = Entities(db)
+    pairs = {}
+    for old in items:
+        ref = old['decision']
+        if ref['version'] + 1 != position['version']:
+            continue
+        record = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if (record and trading_decisions.binding(record) == ref and record['known_ms'] <= millis(old['created_at'])
+                and _reprice_pair(old, record, position, new, base_id, line)):
+            pairs[old['obligation_id']] = new['obligation_id']
+    return pairs if len(pairs) == 1 else {}
+
+
+def _repriced_notice(db, item, origin, adopted, report):
+    """Only the real successor receipt can discharge a prior unassigned risk."""
     matches = []
     for identifier in report['obligation_ids']:
         found = _by_id(db, identifier, OBLIGATION)
         row = found['payload']
-        change = row.get('change') or {}
         if (not found['active'] and row.get('status') == 'DELIVERED' and row.get('report_id') == report['report_id']
-                and row.get('decision') == trading_decisions.binding(adopted)
-                and row.get('trigger_ref') == adopted['digest'] and row.get('obligation_id') == _obligation_id(row)
-                and all(row.get(k) == item.get(k) for k in ('scope', 'subject', 'kind', 'destination', 'due_at'))
-                and utc(item['created_at']) < utc(row['created_at']) <= utc(report['created_at'])
-                and set(change) == set(earlier) and all(change[k] == earlier[k] for k in earlier if k != 'after')
-                and change['after'] and change['after'] in right['result']['reason']
-                and change['after'] in report['position_line']):
+                and utc(row['created_at']) <= utc(report['created_at'])
+                and _reprice_pair(item, origin, adopted, row, report['document'].get('base_report_id'),
+                                  report['position_line'])):
             matches.append(identifier)
     if len(matches) == 1:
         return matches[0]

@@ -3524,6 +3524,10 @@ def feedback(db, run, release, action, params):
             if position:
                 prior = prior_position(db, target, position, run['known_at'])
                 direction = delivery.position_line(position, transition=delivery.position_transition(position, prior))
+                revisions = delivery.draft_revisions(db, target, run['ref'], status, edition.get('base_report_id'),
+                                                      position, prior)
+                if revisions:
+                    edition['prior_revisions'] = revisions
             return {**edition, 'previous_display': previous_display(base), 'writing_inputs': writing_inputs(
                 market, portfolio, records, direction, prior, hedge=position, base=base)}
         # Only the adopted personal view exposes the original text for cross-run recovery.

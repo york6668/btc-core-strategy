@@ -245,10 +245,10 @@ def follow_up(portfolio, members, previous, market, view, at):
         # A missed resolution checkpoint is a process signal, never a new
         # piece of market evidence. Scheduled non-disclosure is not a miss.
         no_progress = 0 if changed else old.get('without_progress', 0)
-        if due and not changed and not before_event and _text(ex['next']) == _text(old['next']):
+        # A new plan of investigation is not a new observation. Rewording
+        # the next step must not erase missed checkpoints or count as evidence.
+        if due and not changed and not before_event:
             no_progress += 1
-        elif due and _text(ex['next']) != _text(old['next']):
-            no_progress = 0
         if len(periods) >= 2 and changed:
             if _text(ex['next']) == _text(old['next']):
                 raise Conflict(key + ' 两次独立有效核验仍未解决，改用新来源或不同分析方法')
