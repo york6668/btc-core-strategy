@@ -2423,7 +2423,20 @@
     // Combine only the two reads needed after a decision. All material
     // stays in this cell. Neither a count nor a previous report decides
     // whether the new risk calls for action or a message.
-    async function checks() {
+    async function checks(options={}) {
+      // Only an explicit request may add evidence or request a price. Do
+      // not shift a named review window, price unrelated baskets, or let
+      // a new observation stand in for the author's feedback assessment.
+      if (!options || typeof options!=='object' || Array.isArray(options) ||
+          Object.keys(options).some(k=>!['recent','quote'].includes(k)) ||
+          (Object.hasOwn(options,'quote') && (typeof options.quote!=='string' ||
+            !/^[a-zA-Z0-9_-]{1,51}$/.test(options.quote))) ||
+          (Object.hasOwn(options,'recent') && (!options.recent || typeof options.recent!=='object' ||
+            Object.keys(options.recent).sort().join(',')!=='count,step_seconds,venues')))
+        throw error('NOT_SUBMITTED','feedback','普通对照用 h.checks({recent:{step_seconds,count,venues},quote:标签})。' +
+          '两项均可省。指定复评用 h.btc(原起点,原终点,步长,场所)，不移动时间。');
+      const observation=Object.hasOwn(options,'recent') ? await btc(options.recent) : null;
+      const book=Object.hasOwn(options,'quote') ? await compare(options.quote,[],true) : null;
       const p = await get('personal');
       let f = await get('feedback');
       const started=(f.notifications || []).find(n=>['SENDING','ACCEPTED'].includes(n.state));
@@ -2452,7 +2465,14 @@
           '同轮同底稿与组合的现货风险已复核，重评其他项目时沿用。发现原判断错误用 reopen_spot_risk:true 并说明应报原因。' :
           '本次没有待核对的现货风险差异，省略 same_spot_reason。',
         feedback:concise(f)};
-      return {p,f,summary,notices:notices(f)};
+      if (observation || book) {
+        summary.protection_check={
+          ...(observation ? {closed:windowTables(observation)} : {}),
+          ...(book ? {contract:book.contract,gaps:book.gaps} : {}),
+          scope:'逐场核覆盖、原条件及应报变化。计价分开，缺行不能作零。' +
+            '核对后只选实际用过的原引用。原观察在 check.observation，盘口在 check.book。'};
+      }
+      return {p,f,summary,notices:notices(f),...(observation ? {observation} : {}),...(book ? {book} : {})};
     }
     async function receiver(f, job, threadId) {
       const block = f?.dispatch_blocked;

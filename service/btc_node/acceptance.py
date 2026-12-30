@@ -78,6 +78,7 @@ def _open_finding(state, code, day, run_ref, release, criteria, proof):
         state['days'][day]['valid'] = False
     if item.get('last_run') != run_ref:
         item.pop('adoption_review', None)
+        item.pop('review_checks', None)
         item.update(last_run=run_ref, latest_proof=proof, last_release=release,
                     occurrences=item.get('occurrences', 0) + 1)
     return index
@@ -87,6 +88,7 @@ def open_findings(db):
     state = db.metadata('acceptance') or {}
     return [{'index': index, 'issue': item['finding'], 'last_run': item['last_run'],
              'occurrences': item['occurrences'],
+             **({'review_checks': list(item['review_checks'])} if item.get('review_checks') else {}),
              **({'adoption_review': {phase: {k: v for k, v in scope.items() if not k.endswith('_proof')}
                                      for phase, scope in item['adoption_review'].items()}}
                 if item.get('adoption_review') else {}),
@@ -243,6 +245,13 @@ def inspect_run(db, *, run_ref):
         index = _open_finding(state, problem, day, run_ref, pin['commit'], area,
                               identity(run_ref, pin['commit'], facts, problem))
         opened.append(index)
+        # Keep the specific failed checks with the finding past routine
+        # operation expiry. These are rule diagnostics or path names, never
+        # a draft, a holding rationale or the underlying evidence body.
+        if problem in ('DECISION_REVIEW_FAILED', 'REPEATED_REVIEW_WITHOUT_PROGRESS'):
+            checks = result.get('decision_issues') if problem == 'DECISION_REVIEW_FAILED' else compared.get('stalled_checks')
+            if checks:
+                state['defects'][index]['review_checks'] = list(dict.fromkeys(checks))
         if problem == 'REPEATED_ADOPTION' and not state['defects'][index].get('adoption_review'):
             state['defects'][index]['adoption_review'] = _repeated_adoption(db, run_ref, stages)
     if opened:
