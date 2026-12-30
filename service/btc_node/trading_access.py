@@ -54,6 +54,7 @@ def _entry_sensitivity(sizes):
     need, never how likely it is. Never manufacture a fee for another size.
     """
     from .trading_decisions import _amount_text as amount
+    from .trading_comparison import _switch_level
     counts = Counter(item['cash'] for item in sizes)
     prior = None
     for current in sizes:
@@ -68,8 +69,22 @@ def _entry_sensitivity(sizes):
                                 for case in ('base', 'adverse'))
                 if other:
                     change[method] = {'base': amount(base), 'adverse': amount(stress)}
+                target = change if other else current
+                if method == 'same_exit_fee':
+                    # Cash already includes the entry charge. Freeze each
+                    # historical fee in settlement units. Only the terminal
+                    # proceeds scale with a common change of entry prices.
+                    cost = Decimal(current['cash']) + Decimal(current['paid_fee'])
+                    if other:
+                        cost -= Decimal(other['cash']) + Decimal(other['paid_fee'])
+                    levels = {}
+                    for case, delta in (('base', base), ('adverse', stress)):
+                        point = _switch_level(cost, delta)
+                        if point:
+                            levels[case] = {k: amount(round(Decimal(v), 4)) for k, v in point.items()}
+                    if levels:
+                        target['par_after_same_exit_fee'] = levels
                 if base > 0 > stress:
-                    target = change if other else current
                     target.setdefault('adverse_mix_at_par_pct', {})[method] = amount(
                         round(100 * base / (base - stress), 4))
             if other:

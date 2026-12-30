@@ -1678,7 +1678,8 @@
           'unpriced_stress 的 whole 含存量。increment 只算首批相对不加仓，已估腿承压、汇率和卖费固定。' +
           'change_at_par_pct 是其余腿从当前标记价同幅变动至增量打平的百分比，不能按存量亏损决定首批。' +
           'purchase_costs 按实际同配比扣款与买入费重算冻结情景。after_buy 对照持有现金，other_cost_limit 是剩余总成本空间，same_exit_fee 仅假设卖出再付同额。' +
-          'over_smaller 用同样总资金比较历史同权两档，余款按面值。adverse_mix_at_par_pct 是两种情景刚好打平时的压力权重，不能当概率。历史金额和费用不作当前报价。' +
+          'over_smaller 只比历史同权两档的增量，余款按面值。adverse_mix_at_par_pct 为压力打平权重，不是概率。' +
+          'par_after_same_exit_fee 固定汇率、买卖费和期限。各腿买价同幅变 price_move_pct 或到期价值同幅变 value_move_pct 时与现金打平。两者分开算。历史金额和费用不作当前报价。' +
           '按价格和风险独立选本期金额、额外首批或主动等待、存量保留或减量，列明强备选及改判点。' +
           '首次决定先核 wallet_review 的当前数量、用途和各钱包时刻。ZERO_IN_SCOPE 限本次覆盖，不代表成交。已核数量和未核赎回净值分开。' +
           'wallet_fact 全量在现货可用时，用 spot_sales 的同量净回款对比保留，不能沿用旧抵押或小额余额。试算不代表成交或兑付。' +
@@ -2553,6 +2554,7 @@
         ...(view.separate_report ? {next:separateInstructions} :
           view.readback_required ? {next:'既有回执未核实。此处只核资料。保留在途尝试和未派发稿，禁止启动新派发。'} : {}),
         preview:{required:['purpose','complete','reason','assessed_at','obligation_ids'],
+          purpose:'UPDATE 盘中更新，DAILY 完整日报，CORRECTION 更正。受限风险走单独流程。',
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
           supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。先前投递后来核全时，以实收新底稿重评未派发稿。' +
@@ -2578,7 +2580,7 @@
           typeof input.complete !== 'boolean' || !input.reason?.trim() ||
           !Number.isFinite(Date.parse(input.assessed_at)) || !Array.isArray(input.obligation_ids) ||
           ['decisions','base_report_id','public_copy_id','destination'].some(k=>Object.hasOwn(input,k)))
-        throw Error('supply purpose, complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
+        throw Error('supply purpose (UPDATE, DAILY or CORRECTION), complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
           'The writing view binds the base and decisions. Use the separate public procedure for limited risk.');
       const issues = [];
       const replaced = input.obligation_ids.filter(id=>Object.hasOwn(w.prior_revisions || {},id));
@@ -3161,7 +3163,8 @@
       if (view.changes?.key !== key || view.changes.expired || view.changes.refresh_required)
         return {view,previous_input:body,missing_fields,validation,original_key:key,action:'REASSESS',
           next:'工作表已变化。仅参考原输入，按当前证据重评并用新标签。'};
-      return {view,key,body,missing_fields,validation};
+      return {view,key,body,missing_fields,validation,
+        review:'只核原观察和经营依据时直接用 h.choices(d.view)，勿提交空报价。价量或资金变化时按涉及的组重估。'};
     }
     async function portfolio(label,key,body) {
       try {
@@ -3598,7 +3601,8 @@
           typeof protect !== 'boolean' || typeof refresh !== 'boolean' || (protect && (label+'-BTCUSDT-PERP').length > 64) ||
           !amounts || Array.isArray(amounts) || typeof amounts !== 'object' ||
           (!baskets.length && !funds.length && !Object.keys(amounts).length && !protect))
-        throw Error('select spot baskets, monthly alternatives or a contract comparison');
+        throw Error('select spot baskets, monthly alternatives or a contract comparison. ' +
+          'Use h.choices(p) to read current observations without requesting new quotes.');
       const check = (allowed,current) => {
         if (new Set(funds).size !== funds.length || funds.some(k=>!allowed.funds?.includes(k) ||
             current?.work.fund_quote_groups[k].some(a=>!/^[A-Z][A-Z0-9-]{0,15}$/.test(a) || label.length+5+a.length>64)))
