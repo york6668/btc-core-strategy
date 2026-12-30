@@ -59,8 +59,11 @@ def requests(products, receipts, cutoff):
         symbol = name + 'USDT'
         sources[name + '_token_1m'] = {'symbol': symbol,
             'url': prices.SPOT + 'klines?symbol=' + symbol + '&interval=1m&limit=180', 'kind': 'token'}
-    if selected:
+    # HKD financing is compared to USD cash independently of a token
+    # trade. Reuse this read when checking a four-leg price interval.
+    if selected or products.get('MINIMAXB', {}).get('currency') == 'HKD':
         sources['HKD_1m'] = {'symbol': 'HKD=X', 'url': FX, 'kind': 'fx'}
+    if selected:
         sources['USDT_USD_1m'] = {'symbol': 'USDT-USD', 'url': USD, 'kind': 'dollar'}
     return selected, sources
 
@@ -124,10 +127,10 @@ def _minutes(receipt, spec, stop, at):
     return rows
 
 
-def compare(products, receipts, cutoff, at, record):
+def compare(products, receipts, cutoff, at, record, *, financing=None):
     selected, sources = requests(products, receipts, cutoff)
     output, gaps = {}, {}
-    if not selected:
+    if not sources:
         return output, gaps
     stop = millis(cutoff) // 1000
     series, refs = {}, {}
@@ -150,6 +153,11 @@ def compare(products, receipts, cutoff, at, record):
         refs[key] = record(source=spec['symbol'] + ' minute ' + spec['kind'], url=spec['url'],
                            observed_at=instant(max(rows) + 60), retrieved_at=rec['retrieved_at'],
                            content=rec['content'])
+    if financing is not None and 'HKD_1m' in series and 'MINIMAXB' in products:
+        q = series['HKD_1m']
+        last = max(q)
+        financing['MINIMAXB'] = {'source': refs['HKD_1m'], 'known_at': receipts['HKD_1m']['retrieved_at'],
+                                  'minute_end': instant(last + 60), 'hkd_per_usd': [str(v) for v in q[last]]}
     for name, (start, end) in selected.items():
         keys = [name + '_listed_1m', name + '_token_1m', 'HKD_1m', 'USDT_USD_1m']
         if not all(k in series for k in keys):

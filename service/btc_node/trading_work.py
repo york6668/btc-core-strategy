@@ -119,6 +119,9 @@ def valuation_review(context, changes):
             scope.setdefault(name, {})[key] = {'entry': request['entry'],
                                                 'changed': earlier != request['entry'],
                                                 'missing': request.get('missing', [])}
+            progress = request.get('progress') or {}
+            if progress.get('financing_changed'):
+                scope[name][key].update(changed=True, financing_review=progress['next_test'])
     return {'mode': 'REBUILD' if reasons else 'REVIEW', 'reasons': reasons, 'reviewable': reviewable,
             'required': {name: sorted(parts.keys() & {'reference', 'holding_case', 'basis', 'price_implication', 'assessment'})
                          for name, parts in replace.items() if name in reviewable and isinstance(parts, dict)},

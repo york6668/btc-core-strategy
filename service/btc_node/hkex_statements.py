@@ -48,6 +48,94 @@ def _ratio(a, b):
     return format((Decimal(a) / b).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP), "f")
 
 
+def _financing(asset, year, pages, anchors):
+    """Read completed issues separately from operating cash flows and proposed mandates."""
+    money = r"([1-9]\d{0,2}(?:,\d{3})*(?:\.\d+)?)"
+
+    def find(field, pattern, *, pages_with=(), repeat=1):
+        found = [(i, m) for i, text in pages.items() if all(s in text for s in pages_with)
+                 for m in re.finditer(pattern, text)]
+        if len(found) != repeat or len({m.groups() for _, m in found}) != 1:
+            raise ValueError("check the financing note and duplicate disclosure: " + field)
+        anchors.extend({"field": field, "page": p, "line": m[0]} for p, m in found)
+        return found[-1][1]
+
+    def decimal(value):
+        return Decimal(value.replace(",", ""))
+
+    def units(value):
+        n = decimal(value)
+        if n != int(n):
+            raise ValueError("expected whole shares or currency units")
+        return int(n)
+
+    bond = None
+    if asset == "MINIMAXB":
+        sale = find("completed_placing", rf"On July (\d{{1,2}}), {year}, the Company completed the allotment "
+                    rf"and issuance of {money} Class A Ordinary Shares at the placing price of HK\${money} "
+                    r"per Class A Ordinary Share", repeat=2)
+        proceeds = find("placement_proceeds", rf"gross proceeds from the Placing were approximately HK\${money} "
+                        r"million, and the aggregate net proceeds from the Placing \(after deduction of the commissions "
+                        rf"and estimated expenses\) were approximately HK\${money} million\.", repeat=2)
+        equity = find("issued_equity", rf"issued Class A Ordinary Shares of the Company had increased from {money} "
+                      rf"Class A Ordinary Shares to {money} Class A Ordinary Shares upon completion of the Placing, "
+                      rf"and the number of Class B Ordinary Shares of the Company remained unchanged as {money} "
+                      r"Class B Ordinary Shares\.", repeat=2)
+        totals = find("issued_total", rf"total issued shares of the Company .{{0,32}}had therefore increased from "
+                      rf"{money} Shares to {money} Shares\.", repeat=2)
+        before, after = units(totals[1]), units(totals[2])
+        if units(equity[1]) + units(equity[3]) != before or units(equity[2]) + units(equity[3]) != after:
+            raise ValueError("Class A and B amounts do not reconcile")
+        gross = decimal(proceeds[1]) * 1000000
+        net = decimal(proceeds[2]) * 1000000
+        basis = "ISSUED_CLASS_A_AND_B"
+        note = find("convertible_issue", rf"On July (\d{{1,2}}), {year}, the Company .{{1,6}}wholly-owned subsidiary "
+                    r"MiniMax Innovations Limited completed the issuance of zero coupon guaranteed convertible bonds "
+                    rf"with an aggregate principal amount of HK\${money} million due (\d{{4}})", repeat=2)
+        conversion = find("initial_conversion_price", rf"at the initial conversion price of HK\${money} per Class A "
+                          r"Ordinary Share\.", pages_with=(note[0], "at the option of the holder"), repeat=2)
+        receipt = find("bond_net", r"The aggregate net proceeds \(after deduction of the commissions and estimated "
+                       rf"expenses\) were approximately HK\${money} million\.", pages_with=(note[0],), repeat=2)
+        par, cash = decimal(note[2]) * 1000000, decimal(receipt[1]) * 1000000
+        if not 0 < cash <= par or int(note[3]) <= year:
+            raise ValueError("check debt maturity or price")
+        bond = {"date": date(year, 7, int(note[1])).isoformat(), "due_year": int(note[3]),
+                "principal_hkd": str(par), "net_hkd": str(cash), "initial_hkd": str(decimal(conversion[1]))}
+    else:
+        sale = find("completed_placing", rf"On (\d{{1,2}}) July {year}, the Company completed a share placement "
+                    rf"and issued {money} ordinary shares at the price of HK\${money}\. The gross proceeds from the "
+                    rf"placing were approximately HK\${money} \(equivalent to approximately RMB{money}\)\.")
+        offer = find("mandate", rf"up to {money} new H Shares .{{0,38}}at the Placing Price of HK\${money} per Placing Share")
+        proceeds = find("placement_net", rf"The July {year} Placing was completed on July (\d{{1,2}}), {year}\. "
+                        rf"The aggregate net proceeds from the July {year} Placing, after deducting commission and "
+                        rf"estimated expenses, amounted to approximately HK\${money} million\.")
+        if (units(offer[1]) != units(sale[2]) or decimal(offer[2]) != decimal(sale[3])
+                or proceeds[1] != sale[1]):
+            raise ValueError("placing and completion differ")
+        gross = decimal(sale[4])
+        net = decimal(proceeds[2]) * 1000000
+        capital = find("share_capital_thousands", rf"CAPITAL AND RESERVES Share capital {money} {money} Reserves",
+                       pages_with=(f"30 June {year} 31 December {year-1} RMB’000 RMB’000",))
+        face = find("nominal_rmb", r"“Share\(s\)” ordinary share\(s\) of RMB(0\.\d+) each in the share capital "
+                    r"of the Company, including Unlisted Shares and H Shares")
+        # Capital in thousands is rounded. This is a sensitivity at the
+        # earlier share count, never exact or fully diluted capital.
+        before = int(decimal(capital[1]) * 1000 / decimal(face[1]))
+        after = before + units(sale[2])
+        basis = "APPROX_JUNE_CAPITAL_OVER_PAR_PLUS_PLACING"
+    issued, price = units(sale[2]), decimal(sale[3])
+    if issued + before != after or issued * price != gross or not 0 < net <= gross:
+        raise ValueError("placing shares, price and cash do not reconcile")
+    result = {"date": date(year, 7, int(sale[1])).isoformat(), "shares": issued, "issue_hkd": str(price),
+              "gross_hkd": str(gross), "net_hkd": str(net), "basis": basis, "before": before, "after": after,
+              "ownership_reduction_pct": _ratio(100 * issued, after)}
+    if bond:
+        result["convertible"] = bond
+    else:
+        result["gross_rmb_equivalent"] = str(decimal(sale[5]))
+    return result
+
+
 def _tables(asset, year, pages):
     """Check issuer, current/prior column order, units, line labels and independent totals."""
     mini = asset == "MINIMAXB"
@@ -266,4 +354,20 @@ def extract(asset, url, period, content, received):
         pages = {n: page.extract_text() or "" for n, page in enumerate(reader.pages, 1)}
     except (PyPdfError, TypeError, IndexError, KeyError, RecursionError) as exc:
         raise ValueError("unreadable interim report") from exc
-    return {**_tables(asset, end.year, pages), "pdf_sha256": fingerprint(raw)}
+    result = _tables(asset, end.year, pages)
+    proof = []
+    try:
+        funding = _financing(asset, end.year, {n: " ".join(p.split()) for n, p in pages.items()}, proof)
+        notice = ADDRESS.fullmatch(url)[3]
+        dated = date(int(notice[:4]), int(notice[4:6]), int(notice[6:]))
+        if (not end < dated <= utc(received).date() or any(
+                not end < date.fromisoformat(item["date"]) <= dated
+                for item in (funding, funding.get("convertible")) if item)):
+            raise ValueError("check financing date and original publication")
+    except (ValueError, ArithmeticError):
+        # A new layout cannot invalidate a separately reconciled statement.
+        result["financing_gap"] = "CHECK_POST_PERIOD_TERMS"
+    else:
+        result["financing"] = funding
+        result["rows"].extend(proof)
+    return {**result, "pdf_sha256": fingerprint(raw)}

@@ -451,6 +451,12 @@ def conflict_evidence(market, view, at):
             continue
         add(asset, 'change_pct', op.get('change_pct'), 'PERCENT', op.get('source'), day)
         statement = op.get('statement') or {}
+        issue = statement.get('financing') or {}
+        if (issue and statement.get('known_at') and millis(statement['known_at']) <= millis(at)
+                and day < issue['date'] <= utc(at).date().isoformat()):
+            add(asset, 'placement_net', issue['net_hkd'], 'HKD', statement['source'], issue['date'])
+            add(asset, 'placement_dilution', issue['ownership_reduction_pct'], 'PERCENT',
+                statement['source'], issue['date'])
         for field in ('cash', 'bank_debt', 'operating_outflow', 'receivables_net_change',
                       'revenue', 'adjusted_net_loss'):
             add(asset, field, op.get(field, statement.get(field)), op.get('unit'), op.get('source'), day)
@@ -706,6 +712,11 @@ def _observed_basis(asset, market, view, at):
     if op.get('known_at') and millis(op['known_at']) <= millis(at):
         data['operating'] = {k: op[k] for k in ('basis', 'period_end', 'change_pct', 'revenue', 'operating_outflow',
                                                   'equipment_purchases', 'cash', 'bank_debt') if k in op}
+    # The financing note can change the economics immediately. It is
+    # neither another operating period nor a source of operating cash.
+    statement = op.get('statement') or {}
+    if (statement.get('financing') and statement.get('known_at') and millis(statement['known_at']) <= millis(at)):
+        data['issuer_financing'] = statement['financing']
     if drivers.get('gas_sample'):
         data['measured_gas'] = True
     listed = drivers.get('listed_comparison') or {}
@@ -763,7 +774,7 @@ def _new_sample(current, periods):
 
 def follow_up(portfolio, members, previous, market, view, at, *, observations=None):
     prior = (previous or {}).get('decision_review', {})
-    pending, errors = {}, []
+    pending, errors, outcomes = {}, [], {}
     for key, row, assets in _exception_rows(portfolio, members):
         ex = row['exception']
         prior_review = prior.get(key) or {}
@@ -782,8 +793,12 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         switched = False
         if old and changed and _text(ex['tested']) == _text(old['tested']):
             errors.append(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
-        if due and not changed and (event_due or not before_event) and not _text(ex.get('outcome')):
-            errors.append(key + ' 已到复核时间，用 exception.outcome 写本次原来源核查结果，勿顺延旧结论')
+        if due and not changed and not before_event:
+            outcome = _text(ex.get('outcome'))
+            if not outcome:
+                errors.append(key + ' 已到复核时间，用 exception.outcome 写本次原来源核查结果，勿顺延旧结论')
+            else:
+                outcomes.setdefault(outcome, {})[key] = ex['asset']
         # A missed resolution checkpoint is a process signal, never a new
         # piece of market evidence. Scheduled non-disclosure is not a miss.
         no_progress = 0 if changed else (prior_review if same_basis else old).get('without_progress', 0)
@@ -812,6 +827,11 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         pending[key] = {**check, 'periods': periods, 'first_seen': old.get('first_seen', at),
                         'without_progress': no_progress, 'investigate_process': no_progress >= 2,
                         'second_observation': switched, 'method_changed': switched or bool(old.get('method_changed'))}
+    # A shared observation can answer two questions about the same security.
+    # An overdue review across unrelated instruments requires separate findings.
+    for group in outcomes.values():
+        if len(set(group.values())) > 1:
+            errors.append('、'.join(group) + ' 跨标的共用复核结果。outcome 按各自实测和剩余冲突填写')
     if errors:
         raise Conflict('。'.join(errors))
     return pending
@@ -859,8 +879,9 @@ def next_reviews(previous, market, view, at):
         result[key]['action'] = action
         if fresh:
             result[key]['new_observation'] = True
-        elif due and action != 'SCHEDULED':
+        elif due and not (check.get('event_at') and millis(check['event_at']) > millis(at)):
             result[key]['required_if_unresolved'] = 'exception.outcome'
+            result[key]['outcome_scope'] = '给本资产实际核验结果与剩余冲突，不能跨标的套用同一结果'
     return result
 
 

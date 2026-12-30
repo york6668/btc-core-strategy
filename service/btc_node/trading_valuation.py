@@ -375,7 +375,7 @@ def assess(db, asset, raw, sources, valuation, at):
         dec._text(term, 'what observation could close the economic gap')
     output = {'facts': facts, 'gaps': gaps, 'test': dec._text(raw.get('test'), 'independent countercase or threshold test')}
     if test := raw.get('operating_test'):
-        for report in (test, test.get('statement')):
+        for report in (test, test.get('statement'), (test.get('post_period') or {}).get('translation')):
             if report and (report['source'] not in sources or millis(report['known_at']) > millis(at)):
                 raise Conflict('the operating comparison needs its exact available original')
         output['operating_test'] = test

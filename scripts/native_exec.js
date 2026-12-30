@@ -1525,7 +1525,8 @@
             ...(r.listed_comparison ? {listed:pick(r.listed_comparison,['symbol','basis','from','until',
               'coverage_minutes','cutoff_lag_minutes','price_ratio'])} : {}),
             current:pick(r.operating_test || {},['basis','unit','period_end','change_pct','cash_improvement_as_pct_of_reported_revenue',
-              'uncovered_at_zero_cost_of_sales','balance_margin_at_same_revenue_pct','balance_stress'])}])),
+              'uncovered_at_zero_cost_of_sales','balance_margin_at_same_revenue_pct','balance_stress',
+              'post_period','statement_gap'])}])),
         ...pick(quotes,['gaps','without_cases','funds','hedge_options','product_evidence']),
         product_scope:'settled 为证券现金匹配，sales 分账户列同计价币卖出匹配。保留原币种、笔数和末次成交或结算时刻。bid 仅证明当时买盘和规则。都不能推定返还权、偿付或未来卖出。proceeds_test 在已估部分按到期总值反算费前可承受折损，不能当作实际损失概率。',
         binding:'price_basis 可省略，指定时仅选本组 price_keys 中的全键。case_basis、ranking_basis 和补仓 recovery.basis 用本组 valuation/ 全键或 {source}。fee_sensitivity 仅按上个周期估算。comparison_only 是两次签名读数的共同部分，仅比经济选择，执行先对账。',
@@ -1541,6 +1542,7 @@
           'wallet_tests 按钱包比较同量参考净值，planning_ceiling 已含在理财钱包内，未扣赎回成本。receipts 是历史入账。' +
           'RWUSD 按已核抵押用途和同量赎回比较。settled 为历史扣款和实际入账配对，at_previous_rates_usdc 只作情景，超出旧规模单列。钱包数量、抵押用途、可划转额和实收分别判断。' +
           'one_block 仅本区块执行费，不等于长期持有需求。TRX 的 network 比较非重叠日均，活跃地址不等于付费用户。' +
+          'post_period 是期后已完成融资。期末静态压力需重算，分别核净款、稀释、偿债及转股。融资不作经营回款或当前余额。' +
           '列名 listed 给同分钟一枚比一股的费前价格区间，历史换股单位不证明现行比例、权利或可兑换。' +
           '完整经营原件取 .operations，完整档取 q.detail(组)，约束和写法见 h.sheet(p)。'};
       return Object.defineProperty(summary,'operations',{value:operations});
@@ -2714,7 +2716,7 @@
         .map(e=>[e.subject,normalize(e.result.gap)]));
       const monthlySwitches=new Set(body.decisions.flatMap(e=>[e?.result?.comparison_at_price?.switch_when,
         e?.result?.risk_acceptance?.switch_when]).map(normalize).filter(Boolean));
-      const repeated=new Map();
+      const repeated=new Map(), outcomes=new Map();
       const checkException=(row,key,path,end)=>{
         if (row?.decision!=='UNRESOLVED') return;
         const ex=row.exception, fields=['asset','tested','countercase','flip','next','review_at'];
@@ -2735,8 +2737,15 @@
               problem('已有新经济期间，先核最新原件并重新比较，不能重复旧 tested',key);
             if (old.action==='CHANGE_METHOD' && normalize(ex.next)===normalize(old.next))
               problem('两次独立核验后仍未决，改换实际来源或研究方法',key);
-          } else if (Date.parse(old.review_at)<=now && !(Date.parse(old.event_at)>now) && !text(ex.outcome))
-            problem('上次复核已到期。按原件重新判断，仍未决时用 exception.outcome 说明这次核查结果',key);
+          } else if (Date.parse(old.review_at)<=now && !(Date.parse(old.event_at)>now)) {
+            if (!text(ex.outcome))
+              problem('上次复核已到期。按原件重新判断，仍未决时用 exception.outcome 说明这次核查结果',key);
+            else {
+              const id=normalize(ex.outcome);
+              if (!outcomes.has(id)) outcomes.set(id,new Map());
+              outcomes.get(id).set(path,ex.asset);
+            }
+          }
         }
         const proof=[ex.tested,ex.countercase,ex.flip,ex.next].map(normalize);
         if (new Set(proof).size!==4) problem('实测、反证、翻转边界和下一次核验分别写',key);
@@ -2874,6 +2883,8 @@
       }
       for (const names of riskCases.values()) if (names.length>1)
         issues.push(names.join('、')+' 完整复用了同一风险取舍。分别比较风险、放弃的上行与改判条件');
+      for (const group of outcomes.values()) if (new Set(group.values()).size>1)
+        issues.push([...group.keys()].join('、')+' 跨标的共用复核结果。outcome 按各自实测和剩余冲突填写');
       for (const {field,names} of repeated.values()) if (names.length>1)
         issues.push(names.join('、')+' 共用'+field+'。按标的和用途判断备选的实际得失');
       for (const [issue,names] of gaps) issues.push(issue+'（'+names.join('、')+'）');

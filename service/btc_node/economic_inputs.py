@@ -214,7 +214,7 @@ def _matches(terms, parsed):
             and terms['unit'] == parsed['unit'])
 
 
-def _link_statement(asset, test, original, editions, requests):
+def _link_statement(asset, test, original, editions, requests, fx=None):
     url = original['url']
     try:
         hkex_statements.address(url)
@@ -229,10 +229,15 @@ def _link_statement(asset, test, original, editions, requests):
         parsed = json.loads(row['content'])
         if parsed['asset'] == asset and parsed['period_end'] == test['period_end']:
             versions.append((ref, row, parsed))
-    if not versions:
+    if not versions or all('financing' not in p and 'financing_gap' not in p for _, _, p in versions):
+        # Reopen the same cited PDF only once to extract the missing
+        # post-period note. A new parser is not a new issuer period.
         if requests is not None:
             requests[asset]['issuer_document'] = {'url': url, 'period_end': test['period_end']}
-        return
+            if versions:
+                requests[asset]['issuer_document']['pdf_sha256'] = versions[0][2]['pdf_sha256']
+        if not versions:
+            return
     ref, row, parsed = max(versions, key=lambda x: millis(x[1]['known_at']))
     if len({v['pdf_sha256'] for _, _, v in versions}) != 1 or not _matches(test, parsed):
         test['statement_gap'] = 'CHECK_CONFLICTING_ISSUER_ORIGINALS'
@@ -241,6 +246,11 @@ def _link_statement(asset, test, original, editions, requests):
     test['statement'] = {'source': ref, 'known_at': row['known_at'], 'basis': 'HKEX_INTERIM_RECONCILED',
                          'pages': sorted({line['page'] for line in parsed['rows']}), **amounts}
     test['balance_stress'] = balance_stress(amounts)
+    if parsed.get('financing'):
+        test['statement']['financing'] = parsed['financing']
+        test['post_period'] = financing_stress(amounts, parsed['financing'], fx)
+    else:
+        test['statement_gap'] = parsed.get('financing_gap', 'RECHECK_FINANCING_NOTE')
     if asset == 'ZHIPUB':
         # The exact segment amounts supersede a rounded revenue mix. Do not
         # count the API and cloud series as two separate sources of revenue.
@@ -248,6 +258,52 @@ def _link_statement(asset, test, original, editions, requests):
         test['platform_and_api_timing'] = {
             'basis': 'UNIFORM_REPORTED_SALES_PACE', 'days': days,
             'cash_tied_up_per_extra_collection_day': amounts['api_daily_sales_pace']}
+
+
+def financing_stress(amounts, funding, fx=None):
+    """Use disclosed net cash once. Separate financing, operating recovery and the value of one share."""
+    from .trading_decisions import _amount_text as num
+    sale = Decimal(funding['net_hkd'])
+    count = Decimal(funding['after'])
+    cash = Decimal(amounts['cash_less_bank_debt_and_leases'])
+    result = {'basis': 'AFTER_PLACEMENT_STATIC_SENSITIVITY', 'issued_at': funding['date'],
+              'share_basis': funding['basis'], 'new_shares': funding['shares'],
+              'post_shares': funding['after'], 'ownership_reduction_pct': funding['ownership_reduction_pct'],
+              'placement_net_hkd': funding['net_hkd'], 'net_hkd_per_post_share': num(sale / count)}
+    note = funding.get('convertible')
+    if not note:
+        # The announcement gives an approximate RMB equivalent of gross
+        # proceeds, not a second funding source or a net RMB bank balance.
+        rate = Decimal(funding['gross_rmb_equivalent']) / Decimal(funding['gross_hkd'])
+        net = rate * sale / 1000
+        result.update(estimated_thousand_rmb_at_report_ratio=num(net),
+                      reported_rmb_per_hkd=num(rate),
+                      additional_funding_over_half_year_sales=num(net / Decimal(amounts['revenue'])))
+        return result
+    principal, borrowed = Decimal(note['principal_hkd']), Decimal(note['net_hkd'])
+    converted = principal / Decimal(note['initial_hkd'])
+    burn = Decimal(amounts['operating_and_ppe_shortfall'])
+    # Reference the original six-month use. Neither scenario establishes
+    # remaining cash, a maturity payoff amount or a future conversion.
+    result.update(due_year=note['due_year'], convertible_principal_hkd=note['principal_hkd'],
+                  convertible_net_hkd=note['net_hkd'], initial_conversion_hkd=note['initial_hkd'])
+    for name, net, total in (('reserve_principal', sale + borrowed - principal, count),
+                            ('initial_full_conversion', sale + borrowed, count + converted)):
+        test = {'incremental_net_hkd': num(net), 'net_hkd_per_share': num(net / total),
+                'additional_shares': num(total - count),
+                'additional_ownership_reduction_pct': num(100 * (total - count) / total)}
+        gap = 2 * burn - cash
+        if gap > 0 and net > 0:
+            test['twelve_month_break_even_hkd_per_usd'] = num(net / (1000 * gap))
+        if fx and burn > 0:
+            # Revalue only the financing increment, never the old cash.
+            amounts_usd = sorted(cash + net / (1000 * Decimal(v)) for v in fx['hkd_per_usd'])
+            test['months_from_period_end_at_same_use'] = [num(6 * v / burn) for v in amounts_usd]
+            test['surplus_thousand_usd_after_twelve_months'] = [num(v - 2 * burn) for v in amounts_usd]
+        result[name] = test
+    if fx:
+        result['translation'] = fx
+    return result
 
 
 def balance_stress(amounts):
@@ -283,6 +339,8 @@ def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retri
     if not selected or selected['url'] != url:
         raise Conflict('select the active issuer edition and check existing receipts')
     parsed = hkex_statements.extract(asset, url, selected['period_end'], content, retrieved_at)
+    if selected.get('pdf_sha256') and parsed['pdf_sha256'] != selected['pdf_sha256']:
+        raise Conflict('the cited issuer PDF changed, reconcile the two originals separately')
     if not _matches(tests[asset], parsed):
         raise Conflict('issuer totals disagree with the active disclosure. Resolve the difference before use')
     return encode(parsed).decode()
@@ -326,11 +384,19 @@ def progress(asset, prior, gaps, test):
         status = 'OVERLAPPING_OR_OLDER'
     # Even two independent fee tests do not establish durable coin demand.
     change = len(periods) == 2
+    # Corrected coverage of the same filing can reverse a cash stress test.
+    # Compare source terms, never a rolling FX mark or a repeat parsing date.
+    def financing(row):
+        return ((row or {}).get('statement') or {}).get('financing')
+    funding_change = financing(test) != financing(prior.get('operating_test'))
     return {'periods': periods, 'observation': status, 'change_method': change,
-            'next_test': ('核新增净锁定扣奖励、可售释放与持续用币需求。手续费金额不能替代持币需求。'
+            **({'financing_changed': True} if funding_change else {}),
+            'next_test': ('核期后配售与可转债，按每股重算原压力。分开比较净融资、还本、转股稀释和经营回款。'
+                          if funding_change else
+                          '核新增净锁定扣奖励、可售释放与持续用币需求。手续费金额不能替代持币需求。'
                           if asset == 'BNB' else
                           '核新披露的回款、融资和稀释，分别测每份可归属现金、权益及退出折价。'),
-            'action': ('CHANGE_BASIS' if change else 'COMPARE' if status == 'NEW_PERIOD' else
+            'action': ('CHANGE_BASIS' if change else 'COMPARE' if status == 'NEW_PERIOD' or funding_change else
                        'CHECK_SOURCE' if not fresh else 'REUSE_UNCHANGED_FINDINGS')}
 
 
@@ -425,7 +491,8 @@ def observations(db, run, snapshot, current, additions=None, *, requests=None):
             rows = statements[margin['period_end']]
             if rows[0] and all(row == rows[0] for row in rows):
                 tests[asset] = {**rows[0], 'source': margin['source'], 'known_at': margin['known_at']}
-                _link_statement(asset, tests[asset], originals_by_id[encode(margin['source'])], editions, requests)
+                fx = snapshot.get('holding_inputs', {}).get(asset, {}).get('financing_fx')
+                _link_statement(asset, tests[asset], originals_by_id[encode(margin['source'])], editions, requests, fx)
     return series, tests
 
 
@@ -483,7 +550,7 @@ def attach(db, run, snapshot, current, result, refs):
                         pool.append(ref)
         if test := tests.get(assets[0]):
             raw['operating_test'] = test
-            for document in (test, test.get('statement')):
+            for document in (test, test.get('statement'), (test.get('post_period') or {}).get('translation')):
                 if document:
                     for pool in (local, evidence):
                         if document['source'] not in pool:

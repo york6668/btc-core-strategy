@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import PurePosixPath
+import json
 import re
 from zoneinfo import ZoneInfo
 
@@ -577,6 +578,80 @@ def _wallet_correction(db, base, portfolio, original, visible):
                       '原报告所引账户快照显示全部余额在现货账户且可用。可用量不代表可按当时价格全部卖出或已成交。'}
 
 
+def _financing_correction(db, base, portfolio, original, visible):
+    """Only correct a displayed comparison whose own interim PDF already contained the issue."""
+    old, new = original['payload'], portfolio['payload']
+    if not old.get('market') or old['market'] != base.get('public_market') or old['market'] == new.get('market'):
+        return
+    objects = Entities(db)
+
+    def products(ref):
+        record = objects.get('DECISION', ref['object_id'], version=ref['version'])
+        if not record or trading_decisions.binding(record) != ref:
+            return {}
+        values = record['payload']['result'].get('valuations') or {}
+        result = {}
+        for item in values.values():
+            assets = item.get('assets') or []
+            if len(assets) != 1 or assets[0] not in ('MINIMAXB', 'ZHIPUB'):
+                continue
+            test = (item.get('value_drivers') or {}).get('operating_test') or {}
+            source = (test.get('statement') or {}).get('source')
+            if source and source in item.get('evidence', ()):
+                result[assets[0]] = test
+        return result
+
+    before, after = products(old['market']), products(new['market'])
+    changed = {}
+    for asset in before.keys() & after.keys():
+        a, b = before[asset], after[asset]
+        cash = b.get('post_period')
+        if (not cash or a.get('post_period') or a.get('period_end') != b.get('period_end')
+                or not a.get('balance_stress') or a.get('source') != b.get('source')):
+            continue
+        # A later disclosure or an amendment is new research. Only an
+        # omission from the identical original calls for a correction.
+        digests = [t['statement']['source'].get('digest', '').removeprefix('sha256:') for t in (a, b)]
+        if any(not HASH.fullmatch(d) or not db.one('SELECT digest FROM blobs WHERE digest=%s', (d,))
+               for d in digests):
+            continue
+        x, y = map(db.value, digests)
+        if (x['url'] != y['url'] or json.loads(x['content'])['pdf_sha256'] != json.loads(y['content'])['pdf_sha256']):
+            continue
+        changed[asset] = cash
+    if not changed:
+        return
+    affected, covered = [], set()
+    for subject, ref in old.get('decisions', {}).items():
+        displayed = visible.get(subject, '')
+        if (subject not in new.get('decisions', {}) or ref not in base.get('decisions', ())
+                or not re.search('融资|稀释|续航|资金缺口|现金缺口|现金消耗', displayed)
+                or re.search('配售|可转债|转股', displayed)):
+            continue
+        member = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if not member or trading_decisions.binding(member) != ref:
+            continue
+        policy = member['payload']['policy']
+        names = set(policy.get('weights') or {}) & changed.keys()
+        if policy.get('kind') == 'MONTHLY' and names:
+            covered.update(names)
+            affected.append(subject)
+    if not covered:
+        return
+    details = []
+    for asset in sorted(covered):
+        row = changed[asset]
+        label = 'MiniMax' if asset == 'MINIMAXB' else '智谱'
+        dilution = Decimal(row['ownership_reduction_pct'])
+        net = Decimal(row['placement_net_hkd']) / 100000000
+        details.append(f"{label}配售净募约 {net:.2f} 亿港元，原股东持股比例相对下降约 {dilution:.2f}%")
+    note = 'MiniMax 的可转债另按预留本金与转股分别比较。' if 'MINIMAXB' in covered else ''
+    return {'report_id': base['report_id'], 'subjects': sorted(affected), 'policy_scope': True,
+            'joint_conclusion': True, 'financing_correction': sorted(covered),
+            'reason': '上份对融资压力的比较漏计了同份披露内期后已完成的融资。' + '。'.join(details) + '。' + note +
+                      '期末静态缺口不能直接当作当前资金缺口，融资也不等于经营回款。'}
+
+
 def _edition_correction(db, base, portfolio, market):
     if not base or not portfolio or portfolio['payload']['market'] != market:
         return None
@@ -710,9 +785,13 @@ def _edition_correction(db, base, portfolio, market):
     if (not base.get('limited') and joint_ref and joint_ref in base.get('decisions', ())
             and trading_decisions.binding(portfolio) != joint_ref and joint_ref['object_id'] == portfolio['object_id']):
         original = objects.get('PLAN', joint_ref['object_id'], version=joint_ref['version'])
-        if (original and trading_decisions.binding(original) == joint_ref and original['version'] < portfolio['version']
-                and (correction := _wallet_correction(db, base, portfolio, original, visible))):
-            return correction
+        if original and trading_decisions.binding(original) == joint_ref and original['version'] < portfolio['version']:
+            wallet = _wallet_correction(db, base, portfolio, original, visible)
+            financing = _financing_correction(db, base, portfolio, original, visible)
+            if wallet and financing:
+                return {**wallet, **financing, 'reason': wallet['reason'] + financing['reason']}
+            if wallet or financing:
+                return wallet or financing
     if (not base.get('limited') and portfolio['payload'].get('cash_pool') and joint_ref
             and joint_ref in base.get('decisions', ()) and trading_decisions.binding(portfolio) != joint_ref
             and not trading_decisions.single_currency_funding(portfolio['payload']['conclusion'])):
@@ -790,7 +869,7 @@ def allocation_correction(db, base, portfolio, market):
     previous = {**document, 'report_id': prior_id, 'decisions': original['decisions']}
     missed = _edition_correction(db, previous, portfolio, market)
     if missed and (missed.get('accounting_correction') or missed.get('planning_correction')
-                   or missed.get('wallet_correction')):
+                   or missed.get('wallet_correction') or missed.get('financing_correction')):
         return missed
     if missed and missed.get('unconfirmed_spot'):
         return {**missed, 'reason': '此前实收将计划配置或产品单位表述为已有的 ' + '、'.join(missed['unconfirmed_spot']) +

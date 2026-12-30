@@ -221,9 +221,12 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
                 gaps[key] = {'reason': 'PARTIAL_COVERAGE', 'url': spec['url'], 'source': proof,
                              'missing_times': facts['missing_times'], 'checked_at': receipt['retrieved_at']}
         from . import listed_minutes
+        financing = {}
         pairs, pair_gaps = listed_minutes.compare(
             sources, holding_histories, market['cutoff'], run['known_at'],
-            lambda **doc: register_evidence(db, run, **doc))
+            lambda **doc: register_evidence(db, run, **doc), financing=financing)
+        for asset, fx in financing.items():
+            inputs.setdefault(asset, {})['financing_fx'] = fx
         gaps.update(pair_gaps)
         for asset, pair in pairs.items():
             stock = inputs.get(asset, {}).get('underlying', {})
@@ -3750,7 +3753,8 @@ def feedback(db, run, release, action, params):
             delivery.check_displayed_correction(db, target, params.get('supersedes'), event)
             document['corrects'] = event
             explanation = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
-            if support is None and base and due and (due.get('planning_correction') or due.get('wallet_correction')):
+            if support is None and base and due and (
+                    due.get('planning_correction') or due.get('wallet_correction') or due.get('financing_correction')):
                 explanation = due['reason']
             document['correction_reason'] = explanation
         if presentation is not None:
