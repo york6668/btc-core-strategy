@@ -6,6 +6,7 @@ business records. Explicit account imports use the original Docker writer.
 """
 from __future__ import annotations
 import argparse
+import ast
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -93,6 +94,20 @@ def check_sources(path):
                 or source.is_symlink() or root not in source.resolve().parents):
             raise ValueError('missing or unsafe release source: ' + name)
     return required
+
+
+def check_candidate_contract(path, contract):
+    """Check candidate declarations without executing a service on the host."""
+    for module, fields in (('trading_decisions', {'MARKET_METHOD': 'market_method',
+                                                   'ALLOCATION_METHOD': 'allocation_method'}),
+                           ('backup', {'FORMAT': 'recovery'}), ('schema', {'VERSION': 'node_schema'})):
+        source = path / 'service' / 'btc_node' / (module + '.py')
+        declared = {item.targets[0].id: item.value.value for item in ast.parse(source.read_bytes()).body
+                    if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name)
+                    and isinstance(item.value, ast.Constant)}
+        for key, field in fields.items():
+            if key not in declared or contract.get(field) != declared[key]:
+                raise ValueError('export-manifest content_contract.' + field + ' differs from ' + module + '.' + key)
 
 
 def check_release(path):
@@ -193,6 +208,7 @@ def install(config, source, ref='HEAD', *, activate_after=True):
                 package.extractall(stage)
             archive.unlink()
             required = check_sources(stage)
+            check_candidate_contract(stage, required['content_contract'])
             # Behavior regression belongs to the candidate's temporary validation,
             # not to the permanent package or the runtime admission contract.
             syntax_check = ('import ast,sys; from pathlib import Path; '

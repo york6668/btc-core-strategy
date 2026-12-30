@@ -24,7 +24,7 @@ PERSONAL_PREFIX = 'trading/personal/'
 REVIEW_PREFIX = 'trading/review/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V16'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V17'
 MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V4'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
@@ -3097,6 +3097,15 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
                 from .trading_comparison import monthly_spot, planning_scenarios, planning_summary
                 study = planning_scenarios(policy, selected, comparison['paths'], run['known_at'])
                 comparison['reference_scenarios'] = study
+                from .trading_comparison import marginal_test
+                amounts = sorted(Decimal(row['amount']) for row in judgement['comparisons'])
+                if choice == 'UNRESOLVED':
+                    # Compare the entire unresolved band including its cheapest
+                    # trial. The presented conditional branches are not orders.
+                    comparison['increments'] = [marginal_test(study, b, a) for a, b in zip(amounts, amounts[1:])]
+                elif judgement.get('runner_up_amount') is not None:
+                    lo, hi = sorted((Decimal(judgement['amount']), Decimal(judgement['runner_up_amount'])))
+                    comparison['increments'] = [marginal_test(study, hi, lo)]
                 view = monthly_spot(database, run, binding(public), policy, selected, comparison['paths'],
                                     _evidence(evidence, required=False))
                 _bind_monthly_spot(comparison, view)

@@ -505,6 +505,58 @@ def planning_scenarios(policy, inputs, paths, at):
     return result
 
 
+def marginal_test(study, larger, smaller='0'):
+    """Compare exactly the additional capital. All marks precede costs.
+
+    The two-state mix is a break-even sensitivity, not an estimated
+    probability. With incomplete coverage solve for the unidentified return
+    instead. A missing price never becomes a return of zero.
+    """
+    larger, smaller = Decimal(larger), Decimal(smaller)
+    delta = larger - smaller
+    if delta <= 0 or smaller < 0:
+        raise ValueError('compare increasing amounts')
+    out = {'currency': study.get('currency'), 'from': dec._amount_text(smaller),
+           'to': dec._amount_text(larger), 'increment': dec._amount_text(delta)}
+    if study.get('gap') or not study.get('by_amount'):
+        return {**out, 'gap': study.get('gap') or 'NO_COMMON_VALUE'}
+    big = study['by_amount'][out['to']]
+    small = study['by_amount'][out['from']] if smaller else None
+    missing = Decimal(big['unpriced_principal']) - (Decimal(small['unpriced_principal']) if small else 0)
+    covered = {k: Decimal(big[k]['covered_change']) - (Decimal(small[k]['covered_change']) if small else 0)
+               for k in ('base', 'adverse')}
+    def rounded(value):
+        return dec._amount_text(value.quantize(Decimal('0.0001')))
+    out.update(period=study['period'], basis=study['basis'], coverage_pct=study['covered_weight_pct'],
+               covered_change={k: rounded(v) for k, v in covered.items()})
+    if missing:
+        out.update(unpriced=study['unpriced'], unpriced_principal=dec._amount_text(missing))
+        if missing < delta:
+            out['unpriced_break_even_pct'] = {k: rounded(-100 * v / missing) for k, v in covered.items()}
+        return out
+    base, stress = covered['base'], covered['adverse']
+    out['base_break_even_drag_pct'] = rounded(100 * base / delta)
+    if base > 0 > stress:
+        out['adverse_mix_at_par_pct'] = rounded(100 * base / (base - stress))
+    return out
+
+
+def holding_evidence(weights, inputs):
+    """A group cannot discard observed constituents because one has no point estimate."""
+    observed, open_values = {}, []
+    for asset in weights:
+        matches = [(k, v) for k, v in inputs.items()
+                   if k.startswith('valuation/') and v.get('assets') == [asset]]
+        if len(matches) == 1:
+            name, value = matches[0]
+            case = value.get('holding_case') or {}
+            if case.get('state') in ('INTACT', 'OPEN_RISK', 'IMPAIRED') and case.get('observation'):
+                observed[asset] = {'source': name, 'state': case['state']}
+                continue
+        open_values.append(asset)
+    return {'observed': observed, 'unestablished': sorted(open_values)}
+
+
 def planning_screen(policy, inputs, at):
     """Small decision-facing projection. A midpoint is a sensitivity, not a suggested contribution."""
     budget = Decimal(policy['budget'])
@@ -513,6 +565,7 @@ def planning_screen(policy, inputs, at):
     study = planning_scenarios(policy, inputs, paths, at)
     screen = {k: v for k, v in study.items() if k not in {'legs', 'by_amount'}}
     screen['sources'] = {asset: [leg['valuation'], leg['mark']['kind']] for asset, leg in study.get('legs', {}).items()}
+    screen['holding_evidence'] = holding_evidence(policy['inputs']['weights'], inputs)
     if study.get('gap'):
         return screen
     key = dec._amount_text(budget)
@@ -523,13 +576,17 @@ def planning_screen(policy, inputs, at):
         screen['base_break_even_total_drag_pct'] = dec._amount_text(100 * base / budget)
     full = study['by_amount'][key]
     screen['reference_only'] = planning_summary(study, key)
+    # Illustrate the marginal cost of taking a larger step. The split is
+    # only the existing sensitivity, never a proposed amount.
+    screen['increment'] = marginal_test(study, budget, half)
     if study['unpriced'] and Decimal(full['unpriced_principal']):
         screen['unpriced_break_even_pct'] = {case: full[case]['unpriced_break_even_pct']
                                                for case in ('base', 'adverse')}
     screen['measured_risk_sources'] = sorted(leg['valuation'] for leg in study['legs'].values()
         if 'gross_pct' in leg and Decimal(leg['gross_pct']['adverse']) < 0
         and (inputs[leg['valuation']].get('holding_case') or {}).get('state') == 'OPEN_RISK'
-        and inputs[leg['valuation']].get('price_implication'))
+        and (inputs[leg['valuation']].get('holding_case') or {}).get('observation')
+        and Decimal(full['adverse']['covered_change']) < 0 and inputs[leg['valuation']].get('price_implication'))
     screen['sensitivity'] = {amount: [dec._amount_text(Decimal(row[c]['covered_change']).quantize(Decimal('0.01')))
                                       for c in ('base', 'adverse')] for amount, row in study['by_amount'].items()}
     screen['full_contribution'] = {

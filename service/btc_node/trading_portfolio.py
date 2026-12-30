@@ -573,7 +573,7 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
     coverage = view.get('assessment_scope')
     result = {}
     for review in discipline.get('assessments', {}).values():
-        if review.get('decision') != 'UNRESOLVED':
+        if review.get('decision') not in ('UNRESOLVED', 'PREFER_REDUCTION'):
             continue
         for asset in review.get('assets', ()):
             holding = view.get('holdings', {}).get(asset)
@@ -621,6 +621,8 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
             lookup, test = _holding_research(asset)
             result[asset] = {
                 'gap': review['reason'], 'limitations': review['limitations'],
+                **({'preference': review['release'], 'execution': 'RELEASE_REQUIRED'}
+                   if review.get('decision') == 'PREFER_REDUCTION' else {}),
                 'reassess_when': review['reconsider_when'], 'compare': test, 'research': lookup,
                 **({'current_tests': challenges} if challenges else {}),
                 'by': min(deadlines, key=millis), 'evidence_until': evidence_until,
@@ -644,7 +646,8 @@ def _holding_arguments(reviews):
         arguments[name] = fields
         missing = [k for k in required if k not in fields]
         impact = row.get('report_impact')
-        if row.get('decision') == 'UNRESOLVED' and (not isinstance(impact, str) or not impact.strip()):
+        if row.get('decision') in ('UNRESOLVED', 'PREFER_REDUCTION') and (
+                not isinstance(impact, str) or not impact.strip()):
             missing.append('report_impact')
         if missing:
             problems.setdefault('缺 ' + ', '.join(missing), []).append(name)
@@ -655,6 +658,43 @@ def _holding_arguments(reviews):
         raise ValueError('。'.join(issue + '（' + ', '.join(names) + '）' for issue, names in problems.items())
                          + '。逐项比较当前持有和净退出。countercase 写最强反证，tradeoff 写释放资金的去向、费用和放弃的收益。')
     return arguments
+
+
+def _release_preference(review, view, valuation, fields, at):
+    """Rank locked exposure without creating a sell instruction or free cash."""
+    offer = review.get('release')
+    if (len(review['assets']) != 1 or not isinstance(offer, dict)
+            or set(offer) != {'route', 'quantity', 'minimum_net_usd'} or not isinstance(offer['route'], str)):
+        raise Conflict('PREFER_REDUCTION 仅对单一受限持仓，提供 release={route,quantity,minimum_net_usd}')
+    asset = review['assets'][0]
+    holding = view['holdings'][asset]
+    economic = view.get('economic_exits', {}).get(asset) or {}
+    route = view['sale_capacity'].get(asset, {}).get('non_spot', {}).get(offer['route']) or {}
+    qty = decisions._decimal(offer['quantity'], 'economic quantity')
+    floor = decisions._decimal(offer['minimum_net_usd'], 'economic minimum net USD')
+    if (not economic or not route.get('requires') or not route.get('as_of') or millis(route['as_of']) > millis(at)
+            or holding.get('quantity_basis') != 'VERIFIED_WALLETS' or holding.get('newer_component_change')
+            or not 0 < qty <= min(Decimal(route['wallet_units']), Decimal(economic['quantity'])) or floor <= 0):
+        raise Conflict('只比较当前已核非现货钱包内的真实数量和正数净回款门槛，不能当作可售或已到账')
+    why = decisions._text(review.get('robustness'), 'why the economic threshold compensates lost future use')
+    if why in fields.values():
+        raise Conflict('说明该净额如何弥补放弃持有的价值、收益或抵押用途以及再配置的代价')
+    if review.get('basis') == 'WALLET_USE' and economic.get('observation') and not (
+            'source' in review or 'quote' in review):
+        source = {'basis': 'WALLET_USE'}
+    elif (not review.get('basis') and (review.get('source') or '').startswith('valuation/')
+          and valuation.get('assets') == [asset] and valuation.get('assessment')
+          and review.get('quote') == valuation['assessment']
+          and ((valuation.get('holding_case') or {}).get('observation') or
+               (valuation.get('value_drivers') or {}).get('facts'))):
+        source = {'source': review['source'], 'quote': review['quote']}
+    else:
+        raise Conflict('用本产品真实用途或独立经营事实判断存量价值。不能只因无赎回报价改变经济方向')
+    release = {'route': offer['route'], 'quantity': decisions._amount_text(qty),
+               'minimum_net_usd': decisions._amount_text(floor)}
+    return {**source, 'release': release, 'robustness': why, 'comparison': economic,
+            'reference_amount_usd': decisions._amount_text(qty * Decimal(economic['reference_usd'])),
+            'execution': 'RELEASE_REQUIRED'}
 
 
 def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None):
@@ -686,8 +726,10 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
                                  {a for a in assets if review['assets'].count(a) > 1})))
         reviewed.update(assets)
         action = review.get('decision')
-        if action not in ('HOLD', 'REDUCE', 'UNRESOLVED'):
+        if action not in ('HOLD', 'REDUCE', 'PREFER_REDUCTION', 'UNRESOLVED'):
             raise ValueError('each exposure needs its own holding decision')
+        if action != 'PREFER_REDUCTION' and 'release' in review:
+            raise Conflict('release is only a preference for an observed non-spot balance')
         fields = arguments[name]
         valuation = selected.get(review.get('source'), {})
         if impaired.intersection(assets):
@@ -698,7 +740,9 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         source = {}
         if 'index_proxy' in review and review.get('basis') != 'ACCOUNT_MARK':
             raise ValueError('index_proxy is only a same-session return shock in by_account_mark')
-        if review.get('basis') == 'WALLET_USE':
+        if action == 'PREFER_REDUCTION':
+            source = _release_preference(review, view, valuation, fields, at)
+        elif review.get('basis') == 'WALLET_USE':
             if len(assets) != 1 or action != 'HOLD' or 'source' in review or 'quote' in review:
                 raise Conflict('WALLET_USE only tests retaining one actual product against net release')
             economic = (view.get('economic_exits') or {}).get(review['assets'][0], {})
@@ -763,6 +807,18 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
                 raise Conflict('only leave the actual affected holding unresolved, each with its separate reversal test')
             from .trading_quality import exception
             source['exception'] = exception(review, assets, at, view['market_end'], path=name)
+            asset = review['assets'][0]
+            exposure = view.get('economic_exits', {}).get(asset)
+            if exposure:
+                source['exit_test'] = exposure
+            else:
+                # Keep the measured boundary without claiming a sale or a
+                # redemption. A zero balance is not inferred from a missing mark.
+                pos = _observed_position(view, asset, at=at, size_only=True)
+                source['exit_test'] = ({'quantity': pos['quantity'], 'reference_usd': pos['price_usd'],
+                                        'gross_usd': decisions._amount_text(Decimal(pos['quantity']) *
+                                                                           Decimal(pos['price_usd']))}
+                                       if pos else {'gap': 'NO_VERIFIED_POSITION_MARK'})
             unresolved.update(assets)
         routes = {a: view['sale_capacity'][a]['non_spot'] for a in sorted(assets)
                   if view.get('sale_capacity', {}).get(a, {}).get('non_spot')}
@@ -783,7 +839,13 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         raise ValueError('give one holding case for each reduced instrument and no other instrument')
     # Classify the resolved part once. No assessed action may be inferred
     # for an empty scope or extended to an unresolved instrument.
-    decision = 'REDUCE' if reduced else 'HOLD' if required - unresolved else 'UNRESOLVED'
+    preferences = {r['assets'][0]: r['release'] for r in normalized.values() if 'release' in r}
+    if preferences:
+        result['release_preferences'] = preferences
+        if required - unresolved - reduced - preferences.keys():
+            result['also_holding'] = True
+    decision = ('REDUCE' if reduced else 'RELEASE_REQUIRED' if preferences else
+                'HOLD' if required - unresolved else 'UNRESOLVED')
     result['decision'] = decision
     if decision != 'UNRESOLVED' and not (view.get('accounts', {}).get('web_overview') or
                                          view.get('accounts', {}).get('main_spot', {}).get('status') == 'CURRENT'):
@@ -895,6 +957,12 @@ def scenario_review(database, portfolio, market):
 
 def spot_action(discipline):
     action = discipline['decision']
+    preferences = discipline.get('release_preferences', {})
+    release = ''.join(f"{asset} 倾向在解除限制后减持 {item['quantity']} 枚，"
+                      f"门槛为净回款至少 {item['minimum_net_usd']} 美元。"
+                      for asset, item in sorted(preferences.items()))
+    if release:
+        release += '当前受限，须先核释放、到账和同量净价，未计入可用资金。'
     if action == 'REDUCE':
         from .trading_report import _display_time
         orders = []
@@ -908,7 +976,11 @@ def spot_action(discipline):
                           f"{_display_time(terms['valid_until'])} 前有效")
         quantities = '。减持 '.join(orders)
         pending = discipline.get('unresolved_assets') or []
-        return '已有现货减持 ' + quantities + '。' + (' ' + '、'.join(pending) + '的存量安排待核。' if pending else '')
+        return '已有现货减持 ' + quantities + '。' + release + (' ' + '、'.join(pending) + '的存量安排未决。' if pending else '')
+    if action == 'RELEASE_REQUIRED':
+        pending = discipline.get('unresolved_assets') or []
+        rest = '其余已决持仓继续持有。' if discipline.get('also_holding') else ''
+        return release + rest + ('、'.join(pending) + '的存量安排未决。' if pending else '')
     if action == 'HOLD':
         pending = discipline.get('unresolved_assets') or []
         return ('已完成评估的现货继续持有；' + '、'.join(pending) + '的持有或减持安排待核。') if pending else '已有现货继续持有。'
@@ -1247,7 +1319,7 @@ def joint_choice(conclusion, arguments, records, assessed):
         instructions[subject] = order
     return {'preferred': conclusion, **choice, 'response_needed': arguments['response_needed'], 'members': instructions,
             'spot': {k: v for k, v in assessed['spot_discipline'].items()
-                     if k in ('decision', 'reductions', 'unresolved_assets', 'sale_terms')}}
+                     if k in ('decision', 'reductions', 'unresolved_assets', 'sale_terms', 'release_preferences', 'also_holding')}}
 
 
 def _scenario_fields(plan):

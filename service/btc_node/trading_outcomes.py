@@ -565,7 +565,7 @@ def _spot_shown(report, record):
     spot = record['payload'].get('spot_discipline') or {}
     return (dec.binding(record) in report.get('decisions', ()) and bool(spot.get('assessments'))
             and 'allocation.spot' not in (doc.get('pending_review') or {}) and terms.get('kind') == 'SPOT'
-            and all(terms.get(k) == spot.get(k) for k in ('decision', 'assessments', 'reductions', 'unresolved_assets', 'sale_terms'))
+            and all(terms.get(k) == spot.get(k) for k in ('decision', 'assessments', 'reductions', 'unresolved_assets', 'sale_terms', 'release_preferences', 'also_holding'))
             and delivery.allocation_shown(report, 'spot'))
 
 
@@ -590,7 +590,11 @@ def _spot_questions(objects, record):
                     'condition_id': 'spot/' + asset, 'due_ms': None, 'scope': 'PER_UNIT',
                     'held_quantity': (holdings.get(asset) or {}).get('quantity'),
                     'reduction': spot.get('reductions', {}).get(asset)}
-            if choice['decision'] == 'UNRESOLVED':
+            if choice['decision'] == 'PREFER_REDUCTION':
+                # Review release through the live holding question. It is
+                # neither a quoted sale nor a realized per-unit return.
+                item['gap'] = 'RELEASE_REQUIRED'
+            elif choice['decision'] == 'UNRESOLVED':
                 item['gap'] = 'UNRESOLVED'
             elif not source.startswith('valuation/') or term.get('assessment') != choice.get('quote'):
                 item['gap'] = 'UNBOUND_VALUATION'

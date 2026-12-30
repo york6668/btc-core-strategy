@@ -413,7 +413,7 @@ def personal(context, snapshot):
                 k in ('assessment/BTC', 'assessment/SPX', 'assessment/NDX', 'assessment/BTCUSDT-PERP')}
     # Public condition ids alone cannot authorize a personal linkage. Expose
     # the exact valuation key, live clocks and review state used by adoption.
-    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark')}
+    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark', 'value_drivers')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
     holding = {**select(holdings, 'open_questions', 'repair_due', 'decision_reviews', 'economic_exits', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),

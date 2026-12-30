@@ -90,6 +90,12 @@ def _text(value):
     return ''.join(value.strip().split()).rstrip('。；，,.') if isinstance(value, str) else ''
 
 
+def conditional_preference(group):
+    # A tested size alone does not establish a preference.
+    return (group.get('recovery', {}).get('conditional') and
+            group.get('economics', {}).get('direction_basis') == 'CONDITIONAL_ENTRY')
+
+
 def _exception_rows(portfolio, members):
     for subject, payload in members.items():
         kind, result = payload['policy']['kind'], payload['result']
@@ -97,7 +103,7 @@ def _exception_rows(portfolio, members):
             yield 'monthly/' + subject, result, payload['policy']['weights']
         if kind == 'TOPUP':
             for name, group in result['topup']['groups'].items():
-                if group['decision'] == 'UNRESOLVED' and not group['recovery'].get('conditional'):
+                if group['decision'] == 'UNRESOLVED' and not conditional_preference(group):
                     yield 'topup/' + name, group, group['weights']
     for row in portfolio['spot_discipline']['assessments'].values():
         if row['decision'] == 'UNRESOLVED':
@@ -108,13 +114,45 @@ def _exception_rows(portfolio, members):
 def issues(portfolio, members, *, at=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
     errors = []
-    decisions = {}
+    decisions, risk_choices = {}, {}
     for subject, payload in members.items():
         data = payload['result']
         if payload['policy']['kind'] == 'MONTHLY':
             decisions[subject] = data
+            risk_choices['monthly/' + subject] = data.get('comparison_at_price') or {}
+        elif payload['policy']['kind'] == 'TOPUP':
+            for name, group in data.get('topup', {}).get('groups', {}).items():
+                risk_choices['topup/' + name] = group.get('recovery') or {}
+    reused = {}
+    for name, choice in risk_choices.items():
+        trade = choice.get('risk_tradeoff')
+        if isinstance(trade, dict):
+            reasons = tuple(_text(trade.get(k)) for k in ('why', 'countercase', 'flip'))
+            if all(reasons):
+                reused.setdefault(reasons, []).append(name)
+    for names in reused.values():
+        if len(names) > 1:
+            errors.append('、'.join(names) + ' 完整复用了同一风险取舍。按各自期限、增量敞口与最强备选重评')
+    challenges = {}
     for key, row, assets in _exception_rows(portfolio, members):
         check = row.get('exception') or {}
+        if check:
+            # Shared sources are allowed. Each choice needs its own economic
+            # reversal, including a comparison with usable access and funding.
+            sides = check.get('if_clear') or {}
+            more, less = (_text(sides.get(k)) for k in ('more', 'less'))
+            other = {_text(check.get(k)) for k in ('tested', 'countercase', 'flip', 'next')}
+            if not more or not less or more == less or other.intersection((more, less)):
+                errors.append(key + ' 假定执行已可行，分别说明多承担和少承担风险如何胜出。已有首选时只标执行限制')
+            for field, text in (('反证', check.get('countercase')), ('增持依据', more), ('减量依据', less)):
+                if _text(text):
+                    challenges.setdefault((field, _text(text)), []).append(key)
+            if key.startswith('monthly/') and not row.get('unranked_comparison', {}).get('increments'):
+                errors.append(key + ' 缺已比较档位之间的增量估值或实际覆盖缺口')
+            if key.startswith('topup/') and not row.get('entry_test'):
+                errors.append(key + ' 缺首批增量比较或实际覆盖缺口')
+            if key.startswith('holding/') and not row.get('exit_test'):
+                errors.append(key + ' 缺同量有利退出与持有的比较或实际覆盖缺口')
         if not check:
             errors.append(key + ' 缺针对未决的反向比较、取证和下一次复核')
         elif not valid_check(check, assets):
@@ -129,6 +167,9 @@ def issues(portfolio, members, *, at=None):
             comparison = row.get('unranked_comparison', {})
             if len({b['amount'] for b in comparison.get('branches', [])}) < 2:
                 errors.append(key + ' 缺能翻转排序的两个不同金额')
+    for (field, _), keys in challenges.items():
+        if len(keys) > 1:
+            errors.append('、'.join(keys) + ' 共用了' + field + '。按各自资产、金额和用途判断备选的得失')
     choice = portfolio.get('choice', {})
     if choice.get('response_needed') is None and not any(
             valid_check(row.get('exception'), assets) for _, row, assets in _exception_rows(portfolio, members)):
@@ -166,6 +207,9 @@ def exception(row, assets, at, end, *, path):
     if _text(item['tested']) in {_text(row.get(k)) for k in ('reason', 'gap', 'limitations')}:
         raise Conflict(path + ' tested 要说明实测过的边界或独立来源，不能重复缺口')
     check = {k: item[k].strip() for k in ('asset', 'issue', 'tested', 'countercase', 'flip', 'next', 'review_at')}
+    if isinstance(item.get('if_clear'), dict):
+        check['if_clear'] = {k: item['if_clear'][k].strip() for k in ('more', 'less')
+                             if _text(item['if_clear'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
     if item.get('event_at') is not None:
@@ -324,6 +368,17 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at):
     return {**answers, 'source': driver, 'amount': quantity, 'currency': currency,
             'basis': screen['basis'], 'period': screen['period'], 'covered_weight_pct': screen['covered_weight_pct'],
             'unpriced': screen['unpriced'], 'comparison': measured}
+
+
+def small_entry_test(result, terms, cases, at):
+    from .trading_comparison import monthly_paths, planning_scenarios, marginal_test
+    small = min(cases, key=lambda c: Decimal(c['amount'])) if cases else None
+    amount = small['amount'] if small else '100'
+    policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']}}
+    paths = monthly_paths(result['weights'], amount, {'amount': amount})
+    study = planning_scenarios(policy, terms, paths, at)
+    return {**marginal_test(study, amount), 'unit_only': not small,
+            **({'pct': small['pct']} if small else {})}
 
 
 def topup_tradeoff(row, result, terms, cases, at):

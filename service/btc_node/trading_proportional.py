@@ -1498,9 +1498,12 @@ def _addition_direction(result, factors, reasons, cases):
     if action == 'UNRESOLVED':
         if conditional:
             if (not review.get('basis') or value == 'INSUFFICIENT' or exceeds
-                    or factors['thesis'] == 'UNKNOWN' or conditional['pct'] not in positive):
+                    or factors['thesis'] in ('UNKNOWN','PARTIAL') or conditional['pct'] not in positive):
                 return 'UNKNOWN', 'CONDITIONAL_TEST'
             return 'ADD', 'CONDITIONAL_ENTRY'
+        if (support['upper_excludes'] or review.get('upper_bound_excludes_entry') or
+                (exceeds and len(cases) >= 2) or (value == 'INSUFFICIENT' and cases and len(net) == len(cases))):
+            raise Conflict('已有各档净比较、上界或损失承受力的排除依据，先处理实际反证，再决定是否等待')
         return 'UNKNOWN', 'OPEN_COMPARISON'
     if action == 'WAIT' and review.get('risk_tradeoff'):
         return 'HOLD', 'INCREMENTAL_RISK'
@@ -1523,11 +1526,18 @@ def _addition_direction(result, factors, reasons, cases):
 def decision_factors(row, result, cash, cases, access):
     """Preserve every independent restriction, including those left after funding is resolved."""
     raw = row.get('economics') or {}
-    codes = {'thesis': ('INTACT','WEAKENED','IMPAIRED','UNKNOWN'),
+    codes = {'thesis': ('INTACT','WEAKENED','IMPAIRED','PARTIAL','UNKNOWN'),
              'value': ('ATTRACTIVE','INSUFFICIENT','UNKNOWN')}
     if not isinstance(raw, dict) or any(raw.get(k) not in states for k, states in codes.items()):
         raise ValueError('assess economics.thesis and value independently of execution. Omit direction for the derived result')
     factors = {k: raw[k] for k in codes}
+    evidence = result['holding_evidence']
+    measured, gaps = evidence['observed'], evidence['unestablished']
+    if factors['thesis'] == 'UNKNOWN' and measured:
+        raise Conflict('已有独立持有依据 ' + '、'.join(sorted(measured)) + '。按当前事实判断持有逻辑，'
+                       '部分有依据且其余未建立可选 PARTIAL。费用、可付或赎回问题不决定持有逻辑')
+    if factors['thesis'] == 'PARTIAL' and not (measured and gaps):
+        raise Conflict('PARTIAL 仅用于已有部分持有依据且另有成员价值未建立的组合')
     support = value_support(cases)
     if factors['value'] not in support['allowed']:
         raise Conflict('economics.value requires a supported net comparison for the whole basket. '
@@ -1540,7 +1550,7 @@ def decision_factors(row, result, cash, cases, access):
     for kind, entry in access.items():
         if entry['status'] != 'VERIFIED':
             reasons[kind] = entry['status']
-    if factors['thesis'] in ('IMPAIRED','UNKNOWN'):
+    if factors['thesis'] in ('IMPAIRED','UNKNOWN','PARTIAL'):
         reasons['THESIS'] = factors['thesis']
     if result.get('valuation_gaps'):
         reasons['VALUATION'] = sorted(result['valuation_gaps'])
@@ -1819,11 +1829,21 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
         if pct:
             result.update(planned_pct=amount_text(pct), planned_amount=amount_text(amount))
         if recovery:
+            from .trading_comparison import holding_evidence
+            from .trading_quality import conditional_preference, exception, small_entry_test
+            result['holding_evidence'] = holding_evidence(basket['weights'], terms)
             result['economics'] = decision_factors(row, result, cash, cases, access)
-            if action == 'UNRESOLVED' and not result['recovery'].get('conditional'):
-                from .trading_quality import exception
-                check = exception(row, basket['weights'], at, judgement['valid_until'], path=group)
-                result['exception'] = check
+            if action != 'BUY':
+                result['entry_test'] = small_entry_test(result, terms, cases, at)
+                entry, factors = result['entry_test'], result['economics']
+                # Preserve the net-price verdict and the measured gross
+                # boundary separately. Neither permits investing the cash.
+                if (factors['value'] == 'UNKNOWN' and not factors['value_support']['net_pcts']
+                        and Decimal(entry.get('coverage_pct', '0')) > 0):
+                    factors['net_verdict'] = factors['value']
+                    factors['value'] = 'COVERED_ONLY' if entry.get('unpriced') else 'BEFORE_COSTS'
+            if action == 'UNRESOLVED' and not conditional_preference(result):
+                result['exception'] = exception(row, basket['weights'], at, judgement['valid_until'], path=group)
             if not cases:
                 indicative = equity_reference(db, basket, terms, at, run_ref)
                 if indicative:
@@ -1959,8 +1979,8 @@ def changed_groups(before, after):
 
 
 _TRANSITIONS = {
-    'thesis': ('持有依据', {'INTACT': '仍成立', 'WEAKENED': '减弱', 'IMPAIRED': '受损', 'UNKNOWN': '待核'}),
-    'value': ('新增价值', {'ATTRACTIVE': '有吸引力', 'INSUFFICIENT': '不足', 'UNKNOWN': '待核'}),
+    'thesis': ('持有依据', {'PARTIAL': '部分成员已建立', 'INTACT': '仍成立', 'WEAKENED': '减弱', 'IMPAIRED': '受损', 'UNKNOWN': '待核'}),
+    'value': ('新增价值', {'COVERED_ONLY': '仅覆盖部分权重', 'BEFORE_COSTS': '已算费前情景', 'ATTRACTIVE': '有吸引力', 'INSUFFICIENT': '不足', 'UNKNOWN': '待核'}),
     'direction': ('配置倾向', {'ADD': '增持', 'HOLD': '维持', 'REDUCE': '减持', 'PAUSE': '暂停', 'UNKNOWN': '待核'}),
     'execution': ('执行条件', {'VERIFIED': '已核实', 'BLOCKED': '受阻', 'UNKNOWN': '待核'}),
     'stance': ('补仓取舍', {'VALUE': '按价值买入', 'CONFIRMATION': '确认后买入', 'WAIT_PRICE': '等价格',

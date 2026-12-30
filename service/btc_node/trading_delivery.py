@@ -867,7 +867,7 @@ def _spot_change(base, portfolio, displayed, unchanged_spot_risk=None):
                 for asset, term in item.get('sale_terms', {}).items()}
 
     plan_changed = bool(spot and prior_spot and (
-        any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets'))
+        any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets', 'release_preferences', 'also_holding'))
         or sale_terms(spot) != sale_terms(prior_spot)))
     prior_impact, current_impact = _spot_impacts(prior_spot), _spot_impacts(spot or {})
     risk_changed = (current_impact != prior_impact

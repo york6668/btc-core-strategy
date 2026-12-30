@@ -569,7 +569,7 @@
     async function request(method, params, label, worksheetKey) {
       if (!/^[a-z_]+$/.test(method) || !params || Array.isArray(params) || typeof params !== 'object')
         throw Error('supply the short method name and a parameter object');
-      const read = readable.includes(method) || method === 'rejected_input';
+      const read = readable.includes(method) || ['rejected_input','portfolio_input'].includes(method);
       if (read ? label !== undefined : !/^[a-zA-Z0-9_-]{1,64}$/.test(label ?? ''))
         throw Error(read ? 'no write identity on reads' : 'stable operation label required');
       const operation = read ? null : 'hourly:' + pin.run_id + ':' + method + ':' + label;
@@ -952,7 +952,7 @@
       const operation_id = 'hourly:'+pin.run_id+':'+method+':'+label;
       const previous = load(id(operation_id));
       if (!['market','portfolio_decision','hedge_advice'].includes(method) || previous?.state !== 'REJECTED' ||
-          !previous.rejected_input) throw Error('只有明确 REJECTED 并有原稿凭据才用 h.draft。NOT_SUBMITTED 没有退稿，UNKNOWN 核原操作。');
+          !previous.rejected_input) throw Error('只有明确 REJECTED 并有原稿凭据才用 h.draft。预检失败有本地凭据时用 h.unsubmitted。UNKNOWN 核原操作。');
       const {key,body} = await request('rejected_input',{operation_id,digest:previous.rejected_input});
       if (!key || !body || (method === 'market' && body.work !== key))
         throw Error('unable to bind the original worksheet');
@@ -1375,12 +1375,47 @@
           options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD'});
         for (const [source,assets] of Object.entries(scope.by_thesis || {}))
           if (assets.includes(asset)) options.push({basis:'HOLDING_PURPOSE',source,only:'HOLD',requires:'robustness'});
-        if (personal.work.spot.economic_exits?.[asset]?.observation)
-          options.push({basis:'WALLET_USE',only:'HOLD',requires:'robustness'});
+        const exit=personal.work.spot.economic_exits?.[asset];
+        if (exit?.observation) options.push({basis:'WALLET_USE',only:'HOLD',requires:'robustness'});
+        const product=Object.entries(personal.work.market_inputs || {}).find(([k,v])=>k.startsWith('valuation/') &&
+          v.assets?.length===1 && v.assets[0]===asset && v.assessment &&
+          (v.holding_case?.observation || Object.keys(v.value_drivers?.facts || {}).length));
+        if (exit?.routes?.length && (product || exit.observation))
+          options.push({only:'PREFER_REDUCTION',routes:exit.routes,requires:'release,robustness,report_impact',
+            ...(product ? {source:product[0]} : {basis:'WALLET_USE'})});
         if (Object.hasOwn(scope.observed_size || {},asset))
           options.push({basis:'OBSERVED_SIZE',only:'HOLD'});
         return [asset,options.length ? options : [{only:'UNRESOLVED'}]];
       }));
+    }
+    // A decision-oriented view. Keep observations, judgement and ability
+    // to execute separate, and never choose an action in this projection.
+    function choices(personal,quotes={}) {
+      const w=personal?.work, terms=w?.market_inputs;
+      if (!w || w.previous || !terms) throw Error('核当前个人工作表');
+      const groups={}, operations={};
+      for (const [subject,p] of Object.entries(w.policies || {})) {
+        if (p.kind!=='MONTHLY') continue;
+        const screen=p.planning_screen || {}, priced=quotes.groups?.[subject] || {};
+        const evidence=screen.holding_evidence;
+        const partial=evidence?.unestablished?.length && Object.keys(evidence.observed).length;
+        const keys=Object.keys(p.inputs.weights);
+        for (const [key,value] of Object.entries(terms)) {
+          if (!key.startsWith('valuation/') || !value.value_drivers || !value.assets?.some(a=>keys.includes(a))) continue;
+          const d=value.value_drivers;
+          operations[key]=pick(d,['operating_test','facts','comparison','test','fee_exclusive_break_even',
+            'minimum_terminal_value','return_basis','return_status','progress']);
+        }
+        groups[subject]={weights:p.inputs.weights,date:p.planned_date,unit:p.currency,budget:p.budget,
+          planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
+          current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
+          ...(partial ? {mixed:'独立判断已核部分，未建立的部分保留原缺口。整组如只能分开判断可用 PARTIAL'} : {}),
+          ...(priced.cases?.length ? {first_lot:priced.cases.map(c=>pick(c,['amount','pct','supported_edge_pct'])),
+            net:priced.value_support} : {})};
+      }
+      return {groups,operations,previous:w.spot?.decision_reviews,repair_due:w.spot?.repair_due,
+        compare:'先假设可以支付和退出，分别比较计划日增量、现价首批、已有敞口，再核实际限制。additional 是部分到足额的费前增量，adverse_mix_at_par_pct 只是打平权重。' +
+          '预算部分档只作对照。实测新增风险可支持部分 CONTINUE 或主动 WAIT，所用 drivers、净价证据和改判条件独立决定。'};
     }
     function sheet(view) {
       if (!view?.work || !view.changes?.key) throw Error('use the original work view');
@@ -1417,16 +1452,17 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
-      return {pricing:{...personalSelection(view),order:'已核本表后跨单元用 const s=await h.pricingMenu()，选组后直接 h.pricing(标签,s.key,选项) 取新 p。再按需取样，勿并发。'},
+      return {pricing:{...personalSelection(view),order:'已核本表后用 const s=await h.pricingMenu()。s.monthly 和 s.baskets 为组键数组。h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true}) 可同批比较，另按需选 funds 和 protect。核 h.choices(p,q)，再按需取样，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
+        operating:choices(view).operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
           use:'退出成本可能改变取舍时，用 h.sale(标签,p.changes.key,请求)。FREE 只取现货可用量并向下对齐步长。' +
             '核实际数量和剩余量。depth_only 只测算买盘，不可据此减持。缺独立估值时不从卖价推断持有选择。'}} : {}),
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         economic_exits:view.work.spot?.economic_exits,
         decision_reviews:view.work.spot?.decision_reviews, repair_due:view.work.spot?.repair_due,
-        decision_exceptions:'首选、备选和变化条件优先。仅无法排序的月供 result、补仓组或单项持仓写 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at}。' +
-          '依次写本轮原件和替代算法实测、相反选择、翻转边界、下一实证与本判断有效期内的复核时间。旧原件不顺延。WALLET_USE 单项核用途和经济退出。spot_options 有 requires:robustness 时核对 economic_exits 的有利释放额、存量价值与损失，勿当作可赎回。',
+        decision_exceptions:'首选、备选和变化条件优先。仅经济上仍无法排序的月供 result、补仓组或单项持仓写 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at,if_clear:{more,less}}。' +
+          '依次写本轮原件和替代算法实测、相反选择、翻转边界、下一实证及复核时间。假定可付可退出，more/less 分别给增加或保留与减少或放弃敞口如何胜出的独立经济依据，不跨组复用。旧原件不顺延。WALLET_USE 单项核用途和经济退出。spot_options 有 requires:robustness 时核对 economic_exits 的有利释放额、存量价值与损失，勿当作可赎回。',
         non_spot:Object.fromEntries(Object.entries(view.work.spot?.sale_capacity || {})
           .filter(([,item])=>item.non_spot).map(([asset,item])=>[asset,item.non_spot])),
         hedge_options:hedgeOptions(view.work),
@@ -1434,7 +1470,7 @@
           [key,{previous_reason:row.gap,...omit(row,['gap','evidence','limitations','mark_limits'])}])),
         holding_review:'每项含 assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations。' +
           'countercase 写最强反证，tradeoff 比较净退出、改用资金与放弃的收益，分别区别于改判条件和持有理由。' +
-          '未决也要比较，另写 report_impact。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
+          '非现货倾向减少但执行受限时用 PREFER_REDUCTION，给 release={route,quantity,minimum_net_usd}、robustness 和 report_impact，核放弃用途和最低净额。未决也要比较并写 report_impact。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
           'review_due 或原件变化时复核，来源见 work.spot.open_questions。' +
           (view.work.spot?.assessment_scope?.mark_limits ?
             'spot.assessment_scope.mark_limits 是本轮标价时点限制。复核相应资产窗口内标价或同指数同刻独立标价。' +
@@ -1451,7 +1487,7 @@
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
         marginal_risk:'减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
           '仅用 measured_risk_sources 中的实测风险，比较少投部分的同周期得失，说明未估部分达到打平点是否足以改判。足额承受风险写 risk_acceptance 和条件金额。',
-        topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。' +
+        topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。部分成员已有持有依据时可选 PARTIAL，净价证据只约束 value。' +
           '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
           '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价按每百单位比较。未知不支持暂停。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
@@ -2424,18 +2460,42 @@
         if (!gaps.has(issue)) gaps.set(issue,[]);
         gaps.get(issue).push(key);
       };
+      const normalize=s=>text(s) ? s.replace(/\s+/g,'').replace(/[。；，,.]+$/g,'') : '';
+      const monthlyGaps=new Map(body.decisions.filter(e=>e?.result?.comparison_at_price)
+        .map(e=>[e.subject,normalize(e.result.gap)]));
+      const repeated=new Map();
       const checkException=(row,key)=>{
-        if (row.decision!=='UNRESOLVED') return;
+        if (row?.decision!=='UNRESOLVED') return;
         const ex=row.exception, fields=['asset','tested','countercase','flip','next','review_at'];
         if (!ex || !['VALUE','RIGHTS','PRINCIPAL','EXPOSURE','CONFLICT'].includes(ex.issue) ||
             fields.some(k=>!text(ex[k])) || !Number.isFinite(Date.parse(ex.review_at)))
           problem('先用已核估值、风险和改变金额的边界排序。仍无法排序才写本项 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at}',key);
-        else if (new Set([ex.tested,ex.countercase,ex.flip,ex.next].map(s=>s.trim())).size!==4)
-          problem('实测、反证、翻转边界和下一次核验分别写',key);
+        if (!ex) return;
+        const proof=[ex.tested,ex.countercase,ex.flip,ex.next].map(normalize);
+        if (new Set(proof).size!==4) problem('实测、反证、翻转边界和下一次核验分别写',key);
+        if (proof[0] && [row.reason,row.gap,row.limitations].map(normalize).includes(proof[0]))
+          problem('tested 说明实际取证或计算边界，不能复制缺口、理由或限制',key);
+        const {more,less}=ex.if_clear || {};
+        if (!text(more) || !text(less) || new Set([...proof,normalize(more),normalize(less)]).size!==6)
+          problem('先假定可支付和退出，能排序就给当前经济首选。仍确实两边都可能胜出，给 exception.if_clear={more,less}，分别说明两边的实测依据',key);
+        for (const [field,value] of [['反证',ex.countercase],['增持依据',more],['减量依据',less]]) {
+          if (!text(value)) continue;
+          const id=field+':'+normalize(value);
+          if (!repeated.has(id)) repeated.set(id,{field,names:[]});
+          repeated.get(id).names.push(key);
+        }
       };
+      const riskCases=new Map();
       const checkRisk=(study,key)=>{
-        if (study && ['why','countercase','flip'].some(k=>!text(study[k])))
-          problem('risk_tradeoff 含 why、countercase、flip，部分估值另比较 residual',key);
+        if (!study) return;
+        const fields=['why','countercase','flip'].map(k=>normalize(study[k]));
+        if (fields.some(k=>!k) || new Set(fields).size!==3)
+          problem('risk_tradeoff 含不同的 why、countercase、flip，部分估值另比较 residual',key);
+        else {
+          const signature=JSON.stringify(fields);
+          if (!riskCases.has(signature)) riskCases.set(signature,[]);
+          riskCases.get(signature).push(key);
+        }
       };
       if (!text(body.primary) || !Array.isArray(body.alternatives) || body.alternatives.some(s=>!text(s)))
         issues.push('primary 填对个人组合的影响原文，alternatives 按公开情景顺序逐项填个人影响文字。不能直接填公开引文或 {source,quote}');
@@ -2450,8 +2510,11 @@
         }
         for (const [name,group] of Object.entries(result?.topup?.groups || {})) {
           const economics=group?.economics || {}, recovery=group?.recovery || {};
-          if (!recovery.conditional_pct) checkException(group,name+' 补仓');
-          checkRisk(recovery.risk_tradeoff,name);
+          if (!recovery.conditional_pct || ['UNKNOWN','PARTIAL'].includes(economics.thesis) || economics.value==='INSUFFICIENT')
+            checkException(group,name+' 补仓');
+          if (group?.decision==='UNRESOLVED' && text(group.gap) && monthlyGaps.get(name)===normalize(group.gap))
+            problem('补仓重复定投缺口，比较小额首批、等价、等证据三者的边际得失',name);
+          checkRisk(recovery.risk_tradeoff,name+' 补仓');
           if (group?.decision==='WAIT' && group.sizes?.length && recovery.stance!=='PAUSED' &&
               (!Number(recovery.alternative_pct) || !text(recovery.tradeoff) || !text(recovery.staged)))
             problem('等待也要比较首批，给 recovery.alternative_pct、tradeoff、staged',name);
@@ -2501,18 +2564,63 @@
         if (!row || typeof row !== 'object') { problem('持仓评估用对象',key); continue; }
         const fields=['reason','countercase','alternative','tradeoff','reconsider_when','limitations'];
         checkException(row,key);
-        if (row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') fields.push('robustness');
-        if (row.decision==='UNRESOLVED') fields.push('report_impact');
+        const restricted=row.decision==='PREFER_REDUCTION';
+        if (restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') fields.push('robustness');
+        if (restricted || row.decision==='UNRESOLVED') fields.push('report_impact');
+        if (restricted && (row.assets?.length!==1 || !text(row.release?.route) ||
+            !(Number(row.release?.quantity)>0) || !(Number(row.release?.minimum_net_usd)>0)))
+          problem('仅非现货给 release={route,quantity,minimum_net_usd}，同量经济门槛不当作已到账',key);
+        if (!restricted && row.release) problem('release 仅用于 PREFER_REDUCTION',key);
         const missing=fields.filter(k=>!text(row[k]));
         if (missing.length) problem('持仓缺 '+missing.join('、'),key);
         for (const [a,b] of [['countercase','reconsider_when'],['tradeoff','reason']]) {
           if (text(row[a]) && text(row[a]) === text(row[b])) problem(a+' 重复使用 '+b,key);
         }
       }
+      for (const names of riskCases.values()) if (names.length>1)
+        issues.push(names.join('、')+' 完整复用了同一风险取舍。分别比较风险、放弃的上行与改判条件');
+      for (const {field,names} of repeated.values()) if (names.length>1)
+        issues.push(names.join('、')+' 共用'+field+'。按标的和用途判断备选的实际得失');
       for (const [issue,names] of gaps) issues.push(issue+'（'+names.join('、')+'）');
       return issues;
     }
+    // A local check can fail before any service command exists. Keep only
+    // the digest here. A started operation always owns its own outcome.
+    async function unsubmitted(label) {
+      const digest = load(id('preflight:'+label));
+      if (!digest || load(id('hourly:'+pin.run_id+':portfolio_decision:'+label)))
+        throw Error('仅恢复本轮尚未提交的组合输入。已发起操作先查原回执。');
+      const {key,body} = await request('portfolio_input',{label,digest});
+      const view = await get('personal');
+      if (view.changes?.key !== key || view.changes.expired || view.changes.refresh_required)
+        return {view,previous_input:body,original_key:key,action:'REASSESS',
+          next:'工作表已变化。仅参考原输入，按当前证据重评并用新标签。'};
+      return {view,key,body};
+    }
     async function portfolio(label,key,body) {
+      try {
+        return await submitPortfolio(label,key,body);
+      } catch (e) {
+        if (e.state!=='NOT_SUBMITTED' || e.key!=='portfolio_decision' ||
+            !/^[A-Za-z0-9_-]{1,64}$/.test(label ?? '') || !/^[a-f0-9]{64}$/.test(key ?? '') ||
+            !body?.choice || !body.spot_discipline || load(id('hourly:'+pin.run_id+':portfolio_decision:'+label)))
+          throw e;
+        store(id('preflight:'+label),null);
+        let digest;
+        try {
+          ({digest}=await request('portfolio_input',{label,key,body}));
+        } catch (_) { /* the original preflight failure remains authoritative */ }
+        if (!/^[a-f0-9]{64}$/.test(digest ?? '')) {
+          e.message+='。预检未保留输入，按本轮工作表核对。';
+          throw e;
+        }
+        store(id('preflight:'+label),digest);
+        e.message+="。仅本地预检，取 const d=await h.unsubmitted('"+label+
+          "')，如 d.action 为 REASSESS 按新证据重评，否则一并修订 d.body，再用新标签交 h.portfolio。";
+        throw e;
+      }
+    }
+    async function submitPortfolio(label,key,body) {
       if (!key || !Array.isArray(body?.decisions))
         throw Error('supply p.changes.key and the decisions array');
       const phrasing = new Map(), issues = portfolioProblems(body);
@@ -2553,9 +2661,11 @@
             !['CONTINUE','READY'].includes(body.member_reviews?.[edge.subject]?.relation))
           issues.push(edge.subject+' 依赖的 '+edge.depends_on+' 已变化。评估传导影响，确实维持时说明原选择为何仍适用，否则提交新判断');
       }
-      if (issues.length) throw error('NOT_SUBMITTED','portfolio_decision',
-        issues.join('。')+'。本次未提交，没有退稿。按原工作表一并修正，勿用 h.draft 取本次输入。');
       const assessed = body.spot_discipline?.assessments;
+      if (issues.length && (!Array.isArray(body.interactions) || body.interactions.some(e=>!e) ||
+          Object.values(assessed || {}).some(row=>!row || row.decision==='PREFER_REDUCTION' &&
+            (!row.assets?.length || !row.release))))
+        throw error('NOT_SUBMITTED','portfolio_decision',issues.join('。'));
       if (Object.hasOwn(body.spot_discipline || {},'decision') || !assessed ||
           typeof assessed !== 'object' || Array.isArray(assessed))
         throw error('NOT_SUBMITTED','portfolio_decision','spot_discipline 只交理由和逐项判断。' +
@@ -2573,7 +2683,29 @@
         throw Error('assess each work.members subject once or explicitly confirm reuse. Missing: ' + missing.join(', '));
       const monthly = new Set(Object.keys(w.members).filter(s=>w.policies?.[s]?.kind==='MONTHLY'));
       const overlays = Object.keys(w.members).filter(s=>!monthly.has(s));
-      const delta = body.compensation, problems = [];
+      const delta = body.compensation, problems = issues;
+      for (const entry of body.decisions) {
+        const r=entry.result || {}, k=entry.subject;
+        const testRisk=(key,source,trade)=>{
+          if (!trade) return;
+          const screen=w.policies?.[key]?.planning_screen;
+          if (!screen) return;
+          if (!screen.measured_risk_sources?.includes(source?.source))
+            problems.push(key+' 增量压力比较需用该组实测来源 '+(screen.measured_risk_sources || []).join('、'));
+          if (screen.unpriced?.length && !trade.residual?.trim?.())
+            problems.push(key+' 补充 risk_tradeoff.residual，核 '+screen.unpriced.join('、')+' 达到打平点能否改判');
+        };
+        testRisk(k,r.comparison_at_price?.ranking_basis,r.comparison_at_price?.risk_tradeoff);
+        for (const [name,g] of Object.entries(r.topup?.groups || {})) {
+          const s=w.policies?.[name]?.planning_screen?.holding_evidence;
+          if (s && g?.economics?.thesis==='UNKNOWN' && Object.keys(s.observed).length)
+            problems.push(name+' 已有 '+Object.keys(s.observed).join('、')+' 的持有依据，分别判断，不得整组 UNKNOWN。'+
+              (s.unestablished?.length ? '部分已建立时可选 PARTIAL。' : '本组各项均有经济原件。'));
+          if (s && g?.economics?.thesis==='PARTIAL' && (!s.unestablished?.length || !Object.keys(s.observed).length))
+            problems.push(name+' PARTIAL 只适用于部分持有依据尚未建立');
+          testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff);
+        }
+      }
       if (!delta || Array.isArray(delta) || Object.keys(delta).some(s=>!overlays.includes(s)))
         problems.push('compensation 仅按非定投项 '+overlays.join('、')+' 分列，没有时给空对象');
       for (const s of overlays) {
@@ -2587,9 +2719,15 @@
       }
       for (const [name,row] of Object.entries(assessed)) {
         const scope=w.spot.assessment_scope;
-        if (row.basis==='WALLET_USE' && (row.source || row.quote || row.decision!=='HOLD' ||
+        if (row.decision==='PREFER_REDUCTION') {
+          const route=w.spot.sale_capacity?.[row.assets[0]]?.non_spot?.[row.release.route];
+          if (!route?.requires?.length || Number(row.release.quantity)>Number(route.wallet_units) ||
+              (!row.source && row.basis!=='WALLET_USE'))
+            problems.push(name+' 先核指定非现货钱包实际数量和经济依据，不能扩大至其他余额');
+        }
+        if (row.basis==='WALLET_USE' && (row.source || row.quote || !['HOLD','PREFER_REDUCTION'].includes(row.decision) ||
             row.assets?.length!==1 || !w.spot.economic_exits?.[row.assets[0]]?.observation))
-          problems.push(name+' 的 WALLET_USE 仅适用于有实测用途的单项持有，不填 source 或 quote');
+          problems.push(name+' 的 WALLET_USE 仅适用于有实测用途的单项持仓，不填 source 或 quote');
         if (['REDUCE','HOLD'].includes(row.decision) && row.assets?.some(a=>scope.exit_test?.[row.source]?.includes(a)) &&
             !row.robustness?.trim?.())
           problems.push(name+' 用 robustness 说明较有利的净退出、已核持仓风险和保留价值如何改变选择');
@@ -2615,13 +2753,17 @@
       }
       const spot = copy(body.spot_discipline ?? {});
       for (const issue of Object.values(spot.assessments || {})) {
-        if (!issue.source || !['REDUCE','HOLD'].includes(issue.decision)) continue;
+        if (!issue.source || !['REDUCE','HOLD','PREFER_REDUCTION'].includes(issue.decision)) continue;
         const value = w.market_inputs[issue.source]?.assessment;
         if (!value || ('quote' in issue && value !== issue.quote)) throw Error('frozen spot assessment changed');
         const scope = w.spot.assessment_scope;
         const marks = scope.by_account_mark?.[issue.source];
         const asset = issue.assets?.[0];
         const mark = marks && Object.hasOwn(marks,asset) && marks[asset];
+        if (issue.decision==='PREFER_REDUCTION') {
+          issue.quote=value;
+          continue;
+        }
         if (issue.basis === 'HOLDING_PURPOSE') {
           if (issue.decision!=='HOLD' || issue.assets?.length!==1 || !scope.by_thesis?.[issue.source]?.includes(asset) ||
               !issue.robustness?.trim?.()) throw error('NOT_SUBMITTED','portfolio_decision',
@@ -2834,11 +2976,14 @@
       const view = typeof viewOrKey === 'object' ? viewOrKey : null;
       const key = view ? view.changes?.key : viewOrKey;
       if (typeof key !== 'string' || !key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
-          Object.keys(options).some(k=>!['baskets','funds','amounts','protect','refresh'].includes(k)))
-        throw Error('use a short pricing label, current personal key and {baskets,funds,amounts,protect,refresh}');
+          Object.keys(options).some(k=>!['baskets','funds','amounts','protect','refresh','sensitivity'].includes(k)))
+        throw Error('use a short pricing label, current personal key and {baskets,funds,amounts,protect,refresh,sensitivity}');
       const {baskets=[],funds=[],amounts:selected={},protect=false,refresh=false} = options;
-      // A selected group alone requests the two existing policy paths,
-      // zero and full budget. Never choose an intermediate amount here.
+      // Intermediate sensitivity is explicit and comes from the current
+      // worksheet. It is never a recommended amount or a default order.
+      if (options.sensitivity !== undefined && (typeof options.sensitivity!=='boolean' ||
+          options.sensitivity && (!Array.isArray(selected) || !selected.length)))
+        throw error('NOT_SUBMITTED','pricing','sensitivity:true 配合 amounts:s.monthly 组键数组。自定金额直接给组键到金额数组。');
       if (Array.isArray(selected) && (selected.some(k=>typeof k!=='string'||!k) ||
           new Set(selected).size!==selected.length))
         throw error('NOT_SUBMITTED','pricing','定投组不能重复。只选组键比较零额和预算，其他金额按组明确给出。');
@@ -2872,6 +3017,12 @@
       if (p.changes?.key !== key || p.changes.expired)
         throw error('NOT_SUBMITTED','pricing','个人依据已变，先核当前保护取样、账户和工作视图');
       check(personalSelection(p),p);
+      if (options.sensitivity) {
+        for (const name of selected) {
+          const from=p.work.policies[name].planning_screen?.increment?.from;
+          if (from && Number(from)>0) amounts[name]=[from];
+        }
+      }
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
@@ -2974,7 +3125,7 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
+      open, get, put, fields, guide, spec, sheet, choices, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, hedge, portfolio, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
       offers, sale, checks, notices, receiver, cursor, deliver, noticesForPage, readback, sample, measured, assess, writing, preview,
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),

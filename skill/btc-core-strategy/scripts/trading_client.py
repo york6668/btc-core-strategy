@@ -642,6 +642,12 @@ def _rejected_input(root, run, native, request, response):
     if not re.fullmatch('hourly:' + re.escape(owner) + ':' + method[8:] + ':[A-Za-z0-9_-]{1,64}',
                         request.get('operation_id') or ''):
         return response
+    digest = _save_work(root, run, native, 'rejected', request)
+    return {**response, 'rejected_input': digest}
+
+
+def _save_work(root, run, native, origin, request):
+    owner = run['run_id']
     content = json.dumps({'run': owner, 'thread': native, 'commit': run['commit'], 'input': request},
                          ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
     digest = hashlib.sha256(content).hexdigest()
@@ -649,26 +655,51 @@ def _rejected_input(root, run, native, request, response):
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
         f.write(content)
-    os.replace(f.name, folder / ('rejected-' + digest + '.json'))
-    return {**response, 'rejected_input': digest}
+    os.replace(f.name, folder / (origin + '-' + digest + '.json'))
+    return digest
 
 
 def _read_rejected(root, run, native, ref):
     if (not native or set(ref) != {'digest', 'operation_id'} or
             not re.fullmatch('[a-f0-9]{64}', ref.get('digest') or '')):
         raise ValueError('use the original local rejection receipt')
-    path = _draft_folder(root, run['run_id']) / ('rejected-' + ref['digest'] + '.json')
-    if path.is_symlink() or not path.is_file():
-        raise ValueError('missing original rejected decision')
-    data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != ref['digest']:
-        raise ValueError('rejected input changed')
-    item = json.loads(data)
-    raw = item['input']
-    if (item['run'] != run['run_id'] or item['thread'] != native or item['commit'] != run['commit']
-            or raw['operation_id'] != ref['operation_id'] or raw['method'] not in _EDITABLE):
-        raise ValueError('read only this native operation and release')
+    raw = _read_work(root, run, native, 'rejected', ref['digest'])
+    if raw['operation_id'] != ref['operation_id'] or raw['method'] not in _EDITABLE:
+        raise ValueError('read only the original rejected operation')
     return {'ok': True, 'result': {'key': raw['worksheet_key'], 'body': raw['params']}}
+
+
+def _read_work(root, run, native, origin, digest):
+    path = _draft_folder(root, run['run_id']) / (origin + '-' + digest + '.json')
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('missing original decision input')
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError('decision input changed')
+    item = json.loads(data)
+    if item['run'] != run['run_id'] or item['thread'] != native or item['commit'] != run['commit']:
+        raise ValueError('read only this native run and release')
+    return item['input']
+
+
+def _portfolio_input(root, run, native, params):
+    """Private run-work only. No operation, service dispatch or adoption receipt."""
+    label = params.get('label')
+    if not native or not re.fullmatch('[A-Za-z0-9_-]{1,64}', label or ''):
+        raise ValueError('use the native preflight label')
+    if set(params) == {'label', 'digest'} and re.fullmatch('[0-9a-f]{64}', params['digest'] or ''):
+        saved = _read_work(root, run, native, 'preflight', params['digest'])
+        if saved['label'] != label:
+            raise ValueError('use the same preflight label')
+        return {'ok': True, 'result': {'key': saved['key'], 'body': saved['body']}}
+    body = params.get('body')
+    if (set(params) != {'label', 'key', 'body'} or not re.fullmatch('[0-9a-f]{64}', params['key'] or '')
+            or not isinstance(body, dict) or not isinstance(body.get('decisions'), list)
+            or not isinstance(body.get('spot_discipline'), dict) or not isinstance(body.get('choice'), dict)
+            or body.keys() & {'operation_id', 'run_ref', 'method'}):
+        raise ValueError('save only an unsubmitted portfolio on the same worksheet')
+    digest = _save_work(root, run, native, 'preflight', params)
+    return {'ok': True, 'result': {'digest': digest}}
 
 
 def request(config, run_id, arguments, stdin):
@@ -697,9 +728,11 @@ def request(config, run_id, arguments, stdin):
         extras.clear()
     if not isinstance(params, dict) or 'run_ref' in params or extras:
         raise ValueError('supply only the method, its parameters and the stable write identity')
-    if method == 'trading.rejected_input':
+    if method in ('trading.rejected_input', 'trading.portfolio_input'):
         if 'operation_id' in value:
-            raise ValueError('read the existing rejection without submitting an operation')
+            raise ValueError('local worksheet inputs have no service operation')
+        if method == 'trading.portfolio_input':
+            return _portfolio_input(root, run, native, params)
         return _read_rejected(root, run, native, params)
 
     if method == 'trading.record_delivery':

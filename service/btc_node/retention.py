@@ -321,10 +321,16 @@ class Scope:
         for claim in deep_gate.status(db).get('claims', {}).values():
             if claim.get('state') in ('CLAIMED', 'UNKNOWN') and (claim.get('issue_id') or '').startswith('trading/research/'):
                 self._enqueue(key('RESEARCH', claim['issue_id']))
+        # A newer page can replace the base before an earlier notification
+        # is verified. Only the pending index owns those older receipts.
         for r in db.rows("SELECT name,digest FROM node_metadata WHERE name LIKE 'trading.report.edition.%%' "
+                         "OR name LIKE 'trading.report.page.%%' OR name LIKE 'trading.publication.notifications.%%' "
                          "OR name LIKE 'trading.reported.%%' OR name LIKE %s", ('trading.report.day.%.'+self.day,)):
             value = db.value(r['digest'])
-            if isinstance(value, dict):
+            if r['name'].startswith('trading.publication.notifications.') and isinstance(value, list):
+                for identifier in value:
+                    self._report(identifier)
+            elif isinstance(value, dict):
                 self._report(value.get('report_id'))
                 for identifier in value.get('obligation_ids', ()):
                     self._report(identifier)
