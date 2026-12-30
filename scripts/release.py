@@ -361,7 +361,7 @@ def native_adapter(result):
             'sys.exit("adapter changed") if hashlib.sha256(data).hexdigest()!=sys.argv[2] '
             'else sys.stdout.buffer.write(data)')
     meta = {k: result[k] for k in ('release', 'commit', 'run_id')}
-    meta.update(sha256=digest, length=len(data.decode('utf-8').encode('utf-16-le')) // 2,
+    meta.update(sha256=digest, byte_length=len(data), length=len(data.decode('utf-8').encode('utf-16-le')) // 2,
                 read=shlex.join([result['python'], '-I', '-B', '-c', read, str(source), digest]))
     loader = (scripts / 'native_entry.js').read_text(encoding='utf-8')
     return loader.rstrip() + '(' + json.dumps(meta) + ')'
