@@ -239,6 +239,16 @@ def exec_yielded(output):
     return isinstance(output, str) and bool(re.match(r'^Script running with cell ID \S+', output))
 
 
+def output_cut(value):
+    """Recognize the native output-limit notice. Do not retain any output text."""
+    if isinstance(value, list):
+        return any(output_cut(item) for item in value)
+    if isinstance(value, dict):
+        return value.get('type') in ('text', 'output_text', 'input_text') and output_cut(value.get('text'))
+    return isinstance(value, str) and bool(re.match(
+        r'^Warning: truncated output \(original token count: [0-9]+\)(?:\s|$)', value))
+
+
 def _activity(name, args):
     """Tool activity describes work performed, never proof of actual receipt."""
     return {
@@ -269,6 +279,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     empty_searches = Counter()
     short_exec_calls = {}; short_exec_yields = set(); pricing_cells = set()
     client_calls = {}
+    cut_calls = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
     unattributed = dict(model_roundtrips=0, **{key: 0 for key in FIELDS})
@@ -278,7 +289,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             'model_roundtrips': 0, 'tool_calls': 0, 'input_tokens': 0,
             'cached_input_tokens': 0, 'output_tokens': 0, 'failed_or_interrupted': False,
             **_activity('', ''), 'wait_calls': 0, 'short_wait_calls': 0,
-            'short_exec_calls': 0, 'short_exec_yields': 0})
+            'short_exec_calls': 0, 'short_exec_yields': 0, 'cut_calls': 0})
     def control(kind, call_id, line_number):
         if (kind, call_id) not in seen_controls:
             seen_controls.add((kind, call_id))
@@ -452,6 +463,10 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                         native[key] |= observed
             elif kind == 'response_item' and p.get('type') in ('function_call_output','custom_tool_call_output'):
                 call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
+                if call_id in calls and call_id not in cut_calls and output_cut(p.get('output')):
+                    cut_calls.add(call_id)
+                    if calls[call_id]:
+                        turn(calls[call_id])['cut_calls'] += 1
                 if (call_id in short_exec_calls and call_id not in short_exec_yields
                         and exec_yielded(p.get('output'))):
                     short_exec_yields.add(call_id)
@@ -468,7 +483,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 pricing_cells=len(pricing_cells),
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
                 wait_calls=waits, short_wait_calls=short_waits, compactions=compactions,
-                short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields),
+                short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields), cut_calls=len(cut_calls),
                 unattributed_usage=unattributed if unattributed['model_roundtrips'] else None,
                 native_turns=[v for v in turns.values() if v['turn_id'] not in inherited_turns and (v['model_roundtrips'] or
                     (v['started_at'] and (until is None or timestamp(v['started_at']) < until)
@@ -489,7 +504,7 @@ def _uncached(rows, *, output):
 def summarize(rows):
     result = {'completed_runs': len(rows)}
     for key in ('model_roundtrips', 'tool_calls', 'elapsed_seconds', 'repeated_errors', 'wait_calls', 'short_wait_calls',
-                'short_exec_calls', 'short_exec_yields', 'total_tokens', 'uncached_input_tokens',
+                'short_exec_calls', 'short_exec_yields', 'cut_calls', 'total_tokens', 'uncached_input_tokens',
                 'uncached_input_and_output_tokens') + FIELDS:
         if key in ('uncached_input_tokens', 'uncached_input_and_output_tokens'):
             known = sorted(_uncached(rows, output=key == 'uncached_input_and_output_tokens'))
@@ -724,7 +739,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
         # Wall time is the family span, never the sum of overlapping agents.
         run['elapsed_seconds'] = max(timestamp(v['completed_at']) for v in family) - min(timestamp(v['started_at']) for v in family)
         run['repeated_errors'] = sum(v['repeated_errors'] for v in family)
-        for key in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields') + FIELDS:
+        for key in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields', 'cut_calls') + FIELDS:
             run[key] = sum(v[key] for v in family) if all(v[key] is not None for v in family) else None
         run['stratum'] = _stratum(value, family)
         rows.append(run)
@@ -753,7 +768,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
             row = dict(main, root_thread_id=root_thread, root_turn_id=root_turn, counted_thread_ids=sorted({v['thread_id'] for v in family}),
                        elapsed_seconds=max(timestamp(v['completed_at']) for v in family)-min(timestamp(v['started_at']) for v in family),
                        repeated_errors=sum(v['repeated_errors'] for v in family))
-            for field in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields') + FIELDS:
+            for field in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields', 'cut_calls') + FIELDS:
                 row[field] = sum(v[field] for v in family) if all(v[field] is not None for v in family) else None
             row['stratum'] = _stratum(main, family)
             rows.append(row)
@@ -799,6 +814,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
                               'short_wait_calls':sum(r['short_wait_calls'] for r in costs),
                               'short_exec_calls':sum(r['short_exec_calls'] for r in costs),
                               'short_exec_yields':sum(r['short_exec_yields'] for r in costs),
+                              'cut_calls':sum(r['cut_calls'] for r in costs),
                               'compactions':sum(r['compactions'] for r in costs)}}
 
 
@@ -874,6 +890,10 @@ def recent_execution(config, current):
         summary.append({'类型': row['stratum'], '往返': row['model_roundtrips'], '总量': total,
                         '秒': round(row['elapsed_seconds'], 1)})
     rework = signals['rework']
+    if signals.get('short_exec_yields'):
+        counts['首次等待太短，后续单元保留首行 90000。提前完成会立即返回'] += signals['short_exec_yields']
+    if signals.get('cut_calls'):
+        counts['存在原生输出截断。保留首行 32000，先读当前阶段合并视图，只补被截掉的必要字段'] += signals['cut_calls']
     if rework['pricing_cells'] > len(sample['runs']):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],
@@ -881,6 +901,8 @@ def recent_execution(config, current):
             '含比价请求的单元数': rework['pricing_cells'],
             '未完成': sample['trigger_counts']['incomplete_or_failed'],
             '重复错误': signals['repeated_errors'], '短等待': signals['short_wait_calls'],
+            '首次限一秒内': signals.get('short_exec_calls'), '其中提前返回': signals.get('short_exec_yields'),
+            '继续等待调用': signals.get('wait_calls'), '原生输出截断': signals.get('cut_calls'),
             '需复核': dict(counts)}
 
 
@@ -950,6 +972,7 @@ def record_defect_check(path, value, output):
         'usage_target_met':_all_known([target['met'], _all_known(results)]),
         'repeated_errors':signals['repeated_errors'],'wait_calls':signals['wait_calls'],
         'short_exec_calls':signals['short_exec_calls'], 'short_exec_yields':signals['short_exec_yields'],
+        'cut_calls':signals.get('cut_calls'),
         'incomplete_or_failed':value['cost_totals']['incomplete_or_failed'],
         'quality_and_delivery':'SEPARATE_EVIDENCE_REQUIRED'}
     current = checks[value['until']]

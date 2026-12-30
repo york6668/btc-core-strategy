@@ -189,8 +189,9 @@ def daily_usage(config, registry, window, comparison, baseline=None):
                                'measured_threads': len(omitted),
                                'subset_of_all': {k: v for k, v in usage.summarize(omitted).items()
                                                  if k != 'completed_runs'}},
-            'recurrence_signals': {name: signals[name] for name in
-                                   ('rework', 'repeated_errors', 'short_wait_calls', 'short_exec_yields', 'compactions')},
+            'recurrence_signals': {name: signals.get(name) for name in
+                                   ('rework', 'repeated_errors', 'wait_calls', 'short_wait_calls',
+                                    'short_exec_calls', 'short_exec_yields', 'cut_calls', 'compactions')},
             'scope': 'Trigger date in Japan. Registered threads and descendants through read time. '
                      'Excluded trigger costs are a subset of observed threads, independent of model completion. '
                      'No excluded work in business distributions. Cached input counted once.',

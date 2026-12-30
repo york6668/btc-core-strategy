@@ -521,4 +521,21 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
                    theses={k: list(v) for k, v in context.get('theses', {}).items()},
                    holding_inputs={k: list(v) for k, v in context.get('holding_inputs', {}).items()},
                    research=[_record(r) for r in context.get('research', [])])
+        if params['view'] == 'work':
+            out['reading_ids'] = _public_reading_ids(out, sections['work'], context['windows'])
     return {**out, **sections}
+
+
+def _public_reading_ids(result, work, windows):
+    """Identity for presentation only. Never use material deltas or substitute evidence."""
+    # Compare the exact public blocks, including original refs and timing.
+    # A different basis hour or a different prior decision invalidates all four.
+    scope = (result.get('market_cutoff'), work.get('market_binding'))
+    if not scope[0]:
+        return {}
+    fields = {'windows': windows,
+              'valuations': work['previous'].get('valuations'),
+              'valuation_questions': (work.get('review') or {}).get('valuation_questions'),
+              'driver_requests': result.get('driver_requests')}
+    return {key: fingerprint(encode((scope, key, value)))
+            for key, value in fields.items() if value is not None}

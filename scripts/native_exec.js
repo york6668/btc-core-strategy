@@ -911,6 +911,7 @@
           link(view,'prior_'+name,w.previous,name);
         }
         link(w,'driver_requests',view,'driver_requests');
+        if (view.reading_ids) markReadings(view);
       } else {
         for (const [subject,member] of Object.entries(w.members || {})) {
           link(member,'policy',w.policies,subject);
@@ -2108,6 +2109,64 @@
       return {...part,utc_day:day,utc_suffix:suffix,...(fold ? {end_seconds:step} : {}),
         fields:project(part.fields),rows:Object.fromEntries(rows.map(([at,r])=>[at.slice(11,19),project(r)]))};
     }
+    // Retain only service identities between cells. The weak map verifies
+    // that callers did not edit a field after receiving the original view.
+    const publicReads=new WeakMap(), readingKey=id('public-reading:'+pin.commit);
+    function publicParts(view) {
+      return {windows:view.windows,valuations:view.work.previous.valuations,
+        valuation_questions:view.work.review?.valuation_questions,driver_requests:view.driver_requests};
+    }
+    function markReadings(view) {
+      const parts={};
+      for (const [key,value] of Object.entries(publicParts(view))) {
+        const code=view.reading_ids?.[key];
+        if (value!=null && typeof code==='string' && /^[0-9a-f]{64}$/.test(code))
+          parts[key]={code,source:JSON.stringify(value)};
+      }
+      publicReads.set(view,{cutoff:view.market_cutoff,parts});
+    }
+    function readingIds(view) {
+      const original=publicReads.get(view), now=publicParts(view), ids={};
+      if (!original || !view.market_cutoff || view.market_cutoff!==original.cutoff ||
+          view.changes?.expired || view.changes?.refresh_required ||
+          !(view.changes?.expires_ms>Date.now())) return ids;
+      for (const [k,p] of Object.entries(original.parts))
+        if (view.reading_ids?.[k]===p.code && JSON.stringify(now[k])===p.source) ids[k]=p.code;
+      return ids;
+    }
+    async function startMarket(view,work) {
+      const menu=selection(view);
+      const method=await guide('行情核对','公开提交','市场字段');
+      const ids=readingIds(view);
+      // No claims about which items were read. The caller opts in only
+      // after verifying this first display, including its end.
+      store(readingKey,ids);
+      if (!menu.intervals) return {menu,method};
+      return {menu:omit(menu,['next']),method,market_binding:work.market_binding,
+        windows:work.windows,valuations:work.prices.valuations,
+        valuation_questions:work.prices.review?.valuation_questions,
+        driver_requests:work.prices.driver_requests,
+        next:'先核覆盖、有效期和原估值。按需选报价。已读全本段时，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。' +
+          '无需取价时用当前公开工作表 v 代替 o。上段有截断用 h.brief(o) 读全。不要另印整份原表。'};
+    }
+    function marketChanges(view,work) {
+      const previous=load(readingKey), current=readingIds(view);
+      const same=Object.keys(current).filter(k=>previous?.[k]===current[k]);
+      if (!same.length) return work;
+      const prices={...work.prices}, result={...work,prices};
+      // A rendering choice only. Never delete evidence from the worksheet.
+      if (same.includes('windows')) delete result.windows;
+      if (same.includes('valuations')) {
+        delete prices.valuations;
+        delete prices.expand;
+      }
+      if (same.includes('valuation_questions') && prices.review)
+        prices.review=omit(prices.review,['valuation_questions']);
+      if (same.includes('driver_requests')) delete prices.driver_requests;
+      result.already_read={unchanged:same,
+        read:'以上项目与本轮首读在同一时点、原件及内容相同。仍需逐项判断。现价、失效、复评和补充资料以本次为准。完整数据见 h.sheet(v)。'};
+      return result;
+    }
     function readingCopy(page) {
       // Compact exact BLOB references only on the public reading copy.
       // Keep a unique prefix per response. Never turn one into evidence.
@@ -2134,7 +2193,9 @@
         if (o?.venues && !Array.isArray(o.venues))
           o.venues=Object.fromEntries(Object.entries(o.venues).map(([k,r])=>[k,clockRows(r,o.requested?.step_seconds)]));
       }
-      copy.fields.read='经营试算见 sheet.prices.driver_requests。blob_prefix 只映射本页原件，提交用 h.inputs 和原始引用。'+
+      copy.fields.read=(w.already_read?.unchanged?.includes('driver_requests') ?
+        '经营试算见本轮首读 driver_requests。' : '经营试算见 sheet.prices.driver_requests。')+
+        'blob_prefix 只映射本页原件，提交用 h.inputs 和原始引用。'+
         '有 utc_day 时，按该 UTC 日期和行键时分秒读数，end_seconds 为每行结束距起点的秒数。完整行和引用见 h.sheet(v) 与 o.observations、o.checks。';
       return copy;
     }
@@ -2152,13 +2213,16 @@
       }
       return view;
     }
-    async function brief(input,{full=false}={}) {
+    async function brief(input,{full=false,stage}={}) {
       const addition = input?.checks && input.view && !input.work ? input : null;
       const view = addition?.view || input;
       if (addition && (!view.work?.previous || !addition.checks.key || addition.checks.key!==view.changes?.key ||
           addition.checks.market_cutoff!==view.market_cutoff || !Array.isArray(addition.observations)))
         throw error('NOT_SUBMITTED','public','补充资料和当前公开工作表不一致。按最新资料重新核对。');
       const work = sheet(view);
+      if (stage && (full || !view.work.previous || !['start','changes'].includes(stage) || (stage==='start' && addition)))
+        throw Error('公开取价前用 h.brief(v,{stage:"start"})。确认读全后用 h.brief(o,{stage:"changes"})，其他情形直接用 h.brief。');
+      if (stage==='start') return startMarket(view,work);
       // Only retrieve the definitions for the current phase. No writes and no
       // personal material in the public view. Keep full views available by key.
       if (view.work.previous) {
@@ -2185,7 +2249,7 @@
         }
         // The quote menu precedes collection. Keep the two instructions
         // with that small read so the supplemental rows fit in one reply.
-        const method = full || !addition ? await guide('行情核对','公开提交') :
+        const method = full || (!addition && stage!=='changes') ? await guide('行情核对','公开提交') :
           "报价前已读的章节不再附上。尚未核对时用 text(await h.guide('行情核对','公开提交'))，不必重取本批行情。";
         const fields = full ? await spec('public.macro','public.btc_window','market.result',
           'market.thesis_reviews','market.condition_reviews') : {
@@ -2200,7 +2264,8 @@
           writing:addition.checks.writing,expand:'完整成交窗 flow 给 BTC 和原计价主动净额，非申赎。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
             '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
             '宏观原表和时点在 supplement.macro.originals。批量读取 digests 自动展开原表，勿重复打印压缩文件。'};
-        const page={sheet:work,...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
+        const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
+          ...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
         // Only the serialized briefing is compact. Code consulting
         // individual fields in the same cell must see the original refs.
         return full ? page : briefSections(page);
