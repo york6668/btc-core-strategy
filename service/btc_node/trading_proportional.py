@@ -1099,7 +1099,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     if recovery:
         from .trading_quality import small_entry_test
         result['value_support'] = value_support(cases)
-        result['entry_test'] = small_entry_test(basket, terms, cases, at)
+        result['entry_test'] = small_entry_test(basket, terms, cases, at, history=result.get('relative_history'))
         result['product_observations'] = trading_access.observations(policy, basket, at, books)
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
 

@@ -115,6 +115,7 @@ def requests(snapshot):
         out[asset] = {'entry': entry, 'drivers': list(fields), 'available': sorted(item), 'currency': 'USDT',
                       **({'listed_comparison': item['listed_minute']} if item.get('listed_minute') else {}),
                       **({'gas_sample': item['gas_sample']} if item.get('gas_sample') else {}),
+                      **{k: item[k] for k in ('supply_tests', 'pool_window', 'pool_gap', 'circulation_gap') if k in item},
                       'price': mark, 'observed': observed, 'source': source, 'basis': basis,
                       'fee_exclusive_break_even': mark,
                       'unit': 'USDT', 'per_unit': asset,
@@ -379,6 +380,11 @@ def assess(db, asset, raw, sources, valuation, at):
             if report and (report['source'] not in sources or millis(report['known_at']) > millis(at)):
                 raise Conflict('the operating comparison needs its exact available original')
         output['operating_test'] = test
+    if tests := raw.get('supply_tests'):
+        from .network_activity import check_supply
+        if asset != 'BNB':
+            raise Conflict('BNB supply observations are product-specific')
+        output['supply_tests'] = check_supply(db, tests, sources, at)
     if sample := raw.get('gas_sample'):
         from .economic_inputs import _stake
         from .network_activity import gas_sample

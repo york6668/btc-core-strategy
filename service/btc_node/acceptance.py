@@ -91,6 +91,28 @@ def open_findings(db):
             if item and item.get('finding') and not item.get('repair')]
 
 
+def _decision_follow_up(portfolio):
+    pending = portfolio.get('decision_review') or {}
+    return {'reassess_method': [k for k, row in pending.items() if row.get('second_observation')],
+            'stalled_checks': [k for k, row in pending.items() if row.get('investigate_process')]}
+
+
+def _completed_stages(db, run_ref):
+    """After the bounded acceptance window, read only this native run's committed decision operations."""
+    stages = {}
+    for phase in ('market', 'portfolio_decision', 'assess_feedback'):
+        prefix = 'hourly:' + run_ref + ':' + phase + ':'
+        rows = db.rows("SELECT operation_id,request_digest FROM operations WHERE operation_id LIKE %s "
+                       "AND status='COMMITTED'", (prefix + '%',))
+        for row in rows:
+            if not row['operation_id'].startswith(prefix):
+                continue
+            request = db.value(row['request_digest'])
+            if request.get('method') == 'trading.' + phase and request.get('params', {}).get('run_ref') == run_ref:
+                stages.setdefault(phase, {'count': 0})['count'] += 1
+    return stages
+
+
 def inspect_run(db, *, run_ref):
     """Post-finish check for this registered run. No dispatch or portfolio mutation."""
     from .trading import _registered_run
@@ -104,15 +126,22 @@ def inspect_run(db, *, run_ref):
         raise Conflict('missing natural observation method')
     day = datetime.fromtimestamp(registered / 1000, JST).date().isoformat()
     stages = state.get('runs', {}).get(day, {}).get(run_ref, {})
-    result = pipeline(db, run_ref=run_ref)
+    inspection = {}
+    result = pipeline(db, run_ref=run_ref, inspection=inspection)
+    if not stages:
+        # Continue diagnostics without extending the observation window, copying
+        # private material, or awarding this run retrospective acceptance credit.
+        stages = _completed_stages(db, run_ref)
+        if 'portfolio_decision' in stages:
+            stages['portfolio_decision'].update(inspection)
     issues = list(result.get('errors', []))
-    if stages and not {'market', 'portfolio_decision', 'assess_feedback'} <= stages.keys():
+    if not {'market', 'portfolio_decision', 'assess_feedback'} <= stages.keys():
         issues.append('INCOMPLETE_DECISION')
     if any(stages.get(phase, {}).get('count', 0) > 1 for phase in ('market', 'portfolio_decision')):
         issues.append('REPEATED_ADOPTION')
     # A repeated research failure warrants diagnosis. Market risk itself is
     # not a software failure. Recovery work remains scoped to that topic.
-    compared = stages.get('portfolio_decision') or {}
+    compared = inspection or stages.get('portfolio_decision') or {}
     escalated = compared.get('reassess_method', [])
     if compared.get('stalled_checks'):
         issues.append('REPEATED_REVIEW_WITHOUT_PROGRESS')
@@ -218,9 +247,7 @@ def observe(db, method, params, result, request_digest, result_digest, at):
         findings = check_decision(db, result.get('payload') or {}, at=stamp(datetime.fromtimestamp(at / 1000, JST)))
         if findings:
             step['decision_issues'] = findings
-        pending = (result.get('payload') or {}).get('decision_review', {})
-        step['reassess_method'] = [k for k, row in pending.items() if row.get('second_observation')]
-        step['stalled_checks'] = [k for k, row in pending.items() if row.get('investigate_process')]
+        step.update(_decision_follow_up(result.get('payload') or {}))
         if 'response_needed' in choice:
             step['response_needed'] = choice['response_needed']
             step['response_source'] = identity(binding(result), choice['response_needed'], choice['risk'])
@@ -584,7 +611,7 @@ def check_decision(db, portfolio, *, at):
     return trading_quality.issues(portfolio, members, at=at)
 
 
-def pipeline(db, *, run_ref, active_ref=None):
+def pipeline(db, *, run_ref, active_ref=None, inspection=None):
     """Read the last finished native run. Do not judge a new in-flight run as finished."""
     from . import trading, trading_delivery as delivery, trading_portfolio
     from .entities import key
@@ -625,6 +652,8 @@ def pipeline(db, *, run_ref, active_ref=None):
                 or not result.get('decisions') or not all(exact(ref) for ref in result['decisions'].values())):
             errors.append('PORTFOLIO_BINDING_MISMATCH')
         else:
+            if inspection is not None:
+                inspection.update(_decision_follow_up(result))
             decision_issues = check_decision(db, result, at=pin['finished_at'])
             if decision_issues:
                 errors.append('DECISION_REVIEW_FAILED')

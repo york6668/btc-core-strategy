@@ -1169,7 +1169,8 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
             if drivers.get('gaps'):
                 asset, = item['assets']
                 prior = economic_inputs.prior_drivers(previous, asset)
-                drivers['progress'] = economic_inputs.progress(asset, prior, drivers['gaps'], drivers.get('operating_test'))
+                drivers['progress'] = economic_inputs.progress(
+                    asset, prior, drivers['gaps'], drivers.get('operating_test'), drivers.get('supply_tests'))
         evidence = trading_valuation.bind_fund_history(verified['valuations'], fund_histories or {}, evidence)
         if verified['thesis_keys']:
             judgement['unlinked_theses'] = verified['thesis_keys']
@@ -1993,7 +1994,7 @@ def _quoted_observation(database, source, quote, *, valuation=False, with_time=F
 
 def check_fields(checks):
     """Collect independent validation failures only. Never catch transport or database faults."""
-    results, issues = {}, []
+    results, issues = {}, {}
     conflict = False
     for field, check in checks.items():
         try:
@@ -2002,9 +2003,10 @@ def check_fields(checks):
             if type(error) not in (ValueError, Conflict):
                 raise
             conflict |= isinstance(error, Conflict)
-            issues.append(field + ': ' + str(error))
+            issues.setdefault(str(error), []).append(field)
     if issues:
-        raise (Conflict if conflict else ValueError)(' / '.join(issues))
+        messages = [', '.join(fields) + ': ' + message for message, fields in issues.items()]
+        raise (Conflict if conflict else ValueError)(' / '.join(messages))
     return results
 
 

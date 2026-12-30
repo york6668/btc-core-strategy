@@ -443,6 +443,16 @@ def conflict_evidence(market, view, at):
                     continue  # A disclosed denomination alone supports neither side.
                 add(asset, name, fact.get('value'), fact.get('unit'), fact.get('source'),
                     fact.get('period_end') or fact.get('observed_at'))
+        tests = drivers.get('supply_tests') or {}
+        supply = tests.get('circulation') or {}
+        if supply and millis(supply['known_at']) <= millis(at):
+            for span, row in supply['days'].items():
+                add(asset, 'circulating_change_' + span + 'd', row['net_change_bnb'], 'BNB',
+                    supply['source'], supply['end'])
+        pools = tests.get('pools') or {}
+        if pools and millis(pools['known_at']) <= millis(at):
+            add(asset, 'pool_residual', pools['residual_bnb'], 'BNB', [pools['start']['source'],
+                pools['end']['source'], pools['source']], pools['end']['chain_as_of'])
         op = drivers.get('operating_test') or {}
         if not op.get('known_at') or millis(op['known_at']) > millis(at):
             continue
@@ -514,6 +524,9 @@ def _conflict(check, path, assets, evidence):
     if (not all(_text(r) and r in allowed for r in refs) or refs[0] == refs[1]
             or not set(refs).intersection(focus)):
         return None
+    if (all(ref.startswith('BNB.circulating') for ref in refs)
+            or set(refs) == {'BNB.staking_net', 'BNB.pool_residual'}):
+        return None  # overlapping supply observations alone cannot establish offsetting drivers
     return {k: allowed[k]['proof'] for k in refs}
 
 
@@ -719,6 +732,9 @@ def _observed_basis(asset, market, view, at):
         data['issuer_financing'] = statement['financing']
     if drivers.get('gas_sample'):
         data['measured_gas'] = True
+    for name, row in (drivers.get('supply_tests') or {}).items():
+        if millis(row['known_at']) <= millis(at):
+            data[name + '_history'] = row.get('days') or row.get('residual_bnb')
     listed = drivers.get('listed_comparison') or {}
     if listed.get('until'):
         data['listed'] = utc(listed['until']).date().isoformat()
@@ -772,15 +788,27 @@ def _new_sample(current, periods):
     return current[0] != 'RECONCILED_HOLDING' or current[3] != last[3]
 
 
+def _used_comparisons(bound, asset):
+    """Count actual uses of distinct economic tests, never a refresh or a list of available facts."""
+    if not bound or 'missing' in bound:
+        return set()
+    groups = {'circulating_change_7d': 'circulation', 'circulating_change_28d': 'circulation',
+              'pool_residual': 'pool_after_rewards',
+              'placement_net': 'financing', 'placement_dilution': 'financing',
+              'historical_exit_fee': 'settled_exit', 'issuance_90d_net_over_stock_pct': 'net_issuance'}
+    return {label for field, label in groups.items() if asset + '.' + field in bound}
+
+
 def follow_up(portfolio, members, previous, market, view, at, *, observations=None):
     prior = (previous or {}).get('decision_review', {})
     pending, errors, outcomes = {}, [], {}
     for key, row, assets in _exception_rows(portfolio, members):
         ex = row['exception']
         prior_review = prior.get(key) or {}
-        old = prior_review if prior_review.get('asset') == ex['asset'] and prior_review.get('issue') == ex['issue'] else {}
         evidence = _check_scope(market, view, at, assets)
         same_basis = bool(evidence and evidence == prior_review.get('observed_basis'))
+        same_asset = prior_review.get('asset') == ex['asset']
+        old = prior_review if same_asset and prior_review.get('issue') == ex['issue'] else {}
         current = _opportunity(ex, market, view, at)
         periods = list(old.get('periods', []))
         changed = _new_sample(current, periods)
@@ -799,12 +827,18 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 errors.append(key + ' 已到复核时间，用 exception.outcome 写本次原来源核查结果，勿顺延旧结论')
             else:
                 outcomes.setdefault(outcome, {})[key] = ex['asset']
-        # A missed resolution checkpoint is a process signal, never a new
-        # piece of market evidence. Scheduled non-disclosure is not a miss.
-        no_progress = 0 if changed else (prior_review if same_basis else old).get('without_progress', 0)
-        # A new plan of investigation is not a new observation. Rewording
-        # the next step must not erase missed checkpoints or count as evidence.
-        if due and not changed and not before_event:
+        bound = _conflict(ex, key, assets, observations) if observations is not None else None
+        history = prior_review if same_asset else {}
+        seen = set(history.get('used_comparisons', ())) | _used_comparisons(history.get('observations'), ex['asset'])
+        used = _used_comparisons(bound, ex['asset'])
+        # Solving a process gap and observing a second period are distinct.
+        # An available but uncited comparison, a new quote or the same test on
+        # a different rolling window must not erase a missed checkpoint.
+        advanced = bool(old and used - seen and _text(ex['tested']) != _text(old.get('tested'))
+                        and _text(ex.get('outcome')) and _text(ex['outcome']) != _text(old.get('outcome')))
+        new_observation = changed and (bool(old) or not same_basis)
+        no_progress = 0 if new_observation or advanced else (prior_review if same_basis else old).get('without_progress', 0)
+        if due and not (changed or advanced or before_event):
             no_progress += 1
         if len(periods) >= 2 and changed:
             if _text(ex['next']) == _text(old['next']):
@@ -817,7 +851,12 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if old and evidence and old.get('observed_basis') and not same_basis and _text(ex['tested']) == _text(old['tested']):
             errors.append(key + ' 已有新的实测比较。结合新增资料重算原矛盾，不可直接照搬上次未决')
         if observations is not None:
-            check['observations'] = _conflict(ex, key, assets, observations)
+            check['observations'] = bound
+        if used or seen:
+            check['used_comparisons'] = sorted(seen | used)
+        if advanced:
+            check['new_comparisons'] = sorted(used - seen)
+            check['prior_missed_checks'] = old.get('without_progress', 0)
         if old and not (due or changed):
             check['review_at'] = min(ex['review_at'], old['review_at'], key=millis)
         if before_event and not changed and (not ex.get('event_at') or millis(ex['event_at']) > millis(event)):
@@ -826,7 +865,8 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             check['review_at'] = min(check['event_at'], check['review_at'], key=millis)
         pending[key] = {**check, 'periods': periods, 'first_seen': old.get('first_seen', at),
                         'without_progress': no_progress, 'investigate_process': no_progress >= 2,
-                        'second_observation': switched, 'method_changed': switched or bool(old.get('method_changed'))}
+                        'second_observation': switched,
+                        'method_changed': switched or advanced or bool(old.get('method_changed'))}
     # A shared observation can answer two questions about the same security.
     # An overdue review across unrelated instruments requires separate findings.
     for group in outcomes.values():
@@ -849,7 +889,8 @@ def next_reviews(previous, market, view, at):
                   'SCHEDULED' if check.get('event_at') and millis(check['event_at']) > millis(at) else
                   'RECHECK' if due else 'REUSE_UNLESS_CHANGED')
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
-                                             'outcome', 'event_at', 'event_basis', 'without_progress') if k in check}
+                                             'outcome', 'event_at', 'event_basis', 'without_progress',
+                                             'used_comparisons', 'new_comparisons') if k in check}
         prior = check.get('observed_basis') or {}
         observed = _check_scope(market, view, at, check.get('affected_assets') or [check['asset']])
         changes = [a for a in sorted(observed.keys() | prior.keys()) if observed.get(a) != prior.get(a)]
@@ -970,7 +1011,62 @@ def _quoted_exit_test(case, weights, unit):
             'funding_conditions': gaps.get('funding', []), 'required_net_exit': required}
 
 
-def small_entry_test(result, terms, cases, at):
+def _relative_cash_test(case, history, scenarios):
+    """Value one missing leg at matched historical ratios, holding the other leg's scenario fixed.
+
+    Changing the window alignment is a sensitivity check, not more independent
+    observations. Fees use the same lot, conversion terms and settlement currency.
+    """
+    from .trading_recovery import exit_cost
+    if (not history or not case.get('horizon_days') or case['horizon_days'] != history.get('horizon_days')
+            or not history.get('sources') or not history.get('direction_checks')):
+        return
+    checks = history['direction_checks']
+    output, terms = {}, case.get('exit_terms') or {}
+    if set(terms) != {'BTC', 'BNB'}:
+        return
+    for name in ('BASE', 'ADVERSE', 'HOLDING_RISK'):
+        row = scenarios.get(name) or {}
+        pair = row.get('relative_exit') or {}
+        counts = pair.get('observations_at_or_above') or []
+        if (row.get('asset') != 'BNB' or pair.get('unit') != 'BTC/BNB' or not pair.get('required_ratio')
+                or len(counts) != len(checks) or pair.get('assumption') != case['exit_assumption']
+                or row['net_quantity'] != case['leg_values']['BNB']['net_quantity']):
+            continue
+        anchor = Decimal(pair['anchor_price']) * Decimal(row['net_quantity'])
+        # Compare with the entire budget. Unspent cash is identical on
+        # both sides and already removed from required_net_exit.
+        def net_change(ratio):
+            gross = anchor * Decimal(ratio)
+            return gross - exit_cost(terms, {'BNB': gross}) - Decimal(row['required_net_exit'])
+
+        if anchor <= 0 or abs(net_change(pair['required_ratio'])) > Decimal('0.00000001'):
+            continue
+        observed = []
+        for check, hits in zip(checks, counts):
+            shifted = check.get('start_sensitivity') or {}
+            if not 0 <= hits <= check['count'] or check['count'] != len(check.get('starts', [])):
+                return
+            prices = {'original_high': check.get('high_btc_per_bnb'), 'peak': shifted.get('highest_high'),
+                      'outside_peak': shifted.get('high_without_peak_overlap')}
+            observed.append({'at_or_above': hits,
+                             **{key: dec._amount_text(net_change(v)) for key, v in prices.items() if v}})
+        output[name] = {'required_ratio': pair['required_ratio'], 'net_minus_cash': observed}
+        if 'required_ratio_vs_wait' in pair and row.get('wait_route') and 'wait_gain' in row:
+            output[name].update(required_ratio_vs_wait=pair['required_ratio_vs_wait'], wait_gain=row['wait_gain'])
+    if 'BASE' not in output or 'ADVERSE' not in output:
+        return
+    groups = []
+    for check in checks:
+        shifted = check.get('start_sensitivity') or {}
+        groups.append({'match': check['same_direction'], 'count': check['count'],
+                       **({'original_high': check['high_btc_per_bnb']} if check.get('high_btc_per_bnb') else {}),
+                       **{k: shifted[k] for k in ('peak_from', 'peak_to', 'highest_high',
+                                                  'high_without_peak_overlap') if k in shifted}})
+    return {'unit': 'BTC/BNB', 'filters': groups, 'scenarios': output}
+
+
+def small_entry_test(result, terms, cases, at, *, history=None):
     from .trading_comparison import monthly_paths, planning_scenarios, marginal_test
     small = min(cases, key=lambda c: Decimal(c['amount'])) if cases else None
     amount = small['amount'] if small else '100'
@@ -978,6 +1074,11 @@ def small_entry_test(result, terms, cases, at):
     paths = monthly_paths(result['weights'], amount, {'amount': amount})
     study = planning_scenarios(policy, terms, paths, at)
     quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
+    if quoted and quoted['assets'] == ['BNB']:
+        comparison = _relative_cash_test(small, history or result.get('relative_history'),
+                                         small['attribution']['missing_exit_break_even'])
+        if comparison:
+            quoted['relative_cash'] = comparison
     return {**marginal_test(study, amount), 'unit_only': not small,
             **({'quoted_exit': quoted} if quoted else {}), **({'pct': small['pct']} if small else {})}
 

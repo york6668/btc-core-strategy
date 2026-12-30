@@ -122,7 +122,20 @@ def valuation_review(context, changes):
             progress = request.get('progress') or {}
             if progress.get('financing_changed'):
                 scope[name][key].update(changed=True, financing_review=progress['next_test'])
+            if progress.get('supply_changed'):
+                scope[name][key].update(changed=True, supply_review=progress['next_test'])
+    uncovered = {}
+    for name, question in (review.get('valuation_questions') or {}).items():
+        # The mandatory driver comparison already consumes and retests those
+        # observations. Only flag the additional work needed before freeze.
+        assets = [a for a in question.get('unresearched_assets', []) if a not in scope.get(name, {})]
+        if assets:
+            uncovered[name] = assets
     return {'mode': 'REBUILD' if reasons else 'REVIEW', 'reasons': reasons, 'reviewable': reviewable,
+            **({'unassessed': uncovered,
+                'before_freeze': 'unassessed 不能仅写 reviewed。比较新的 holding_case.observation 和 transmission，'
+                                 '按可核依据给估值、边界或经营检验。仍缺实证才对具体资产及原件登记 PUBLIC 研究。'
+                                 '未出结果只影响对应缺口。已登记无需重复。'} if uncovered else {}),
             'required': {name: sorted(parts.keys() & {'reference', 'holding_case', 'basis', 'price_implication', 'assessment'})
                          for name, parts in replace.items() if name in reviewable and isinstance(parts, dict)},
             'driver_inputs': scope,

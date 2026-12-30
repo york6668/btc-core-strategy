@@ -239,6 +239,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         if paired:
             inputs['BNB']['relative_history'] = paired
         staking = inputs.get('BNB', {}).get('staking')
+        before = {}
         if staking:
             prior = trading_decisions.current_market(db, MARKET, as_of=run['known_at'])
             before = (db.metadata(material_key(prior['source_ref'])) or {}) if prior else {}
@@ -247,6 +248,9 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
                     and millis(last['chain_as_of']) < millis(staking['chain_as_of'])):
                 staking['prior'] = {k: last[k] for k in ('balance_bnb', 'pools', 'chain_as_of', 'block', 'source')}
                 staking['balance_change_bnb'] = str(Decimal(staking['balance_bnb']) - Decimal(last['balance_bnb']))
+        if inputs.get('BNB'):
+            from .network_activity import prepare_supply
+            prepare_supply(db, run, inputs['BNB'], before.get('holding_inputs', {}).get('BNB', {}), market['cutoff'])
         value['holding_inputs'] = inputs
         value['holding_input_gaps'] = gaps
         db.metadata(identity_key, value, write=True)
@@ -454,7 +458,8 @@ def public_context(db, run):
         drivers[name]['observed'] = observed
         drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
         prior = economic_inputs.prior_drivers(current, name)
-        drivers[name]['progress'] = economic_inputs.progress(name, prior, drivers[name]['missing'], tests.get(name))
+        drivers[name]['progress'] = economic_inputs.progress(
+            name, prior, drivers[name]['missing'], tests.get(name), drivers[name].get('supply_tests'))
     from .trading_work import live_premises
     current, renew = live_premises(db, run, snapshot, decisions.analysis_view(current, run['known_at']))
     if review and current and originals.get('source_index', {}).get('market') == decisions.binding(current):
@@ -487,7 +492,7 @@ def public_context(db, run):
 
 def register_evidence(db, run, *, source, url, observed_at, retrieved_at, content):
     """Preserve bytes obtained via the actual authorized public retrieval, with its clock."""
-    from . import hkex_statements
+    from . import hkex_statements, network_activity
     snapshot = material(db, run)
     parsed = urlsplit(plain(url, 'public source URL'))
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
@@ -507,6 +512,12 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     evidence = {'source': source, 'url': url, 'observed_at': stamp(observed_at),
                 'known_at': stamp(retrieved_at), 'content': content}
     trading_fund_flows.validate_original(evidence)
+    distribution = None
+    if source == network_activity.REWARDS:
+        bnb = snapshot.get('holding_inputs', {}).get('BNB', {})
+        if (not bnb.get('pool_window') or snapshot.get('market_review') or snapshot.get('account_snapshot')):
+            raise Conflict('no unfilled public BSC distribution request for this snapshot')
+        distribution = network_activity.pool_change(db, bnb['pool_window'], evidence, None, run['known_at'])
     digest = db.put_blob(encode(evidence))
     trading_forecasts.note_exposure(db, url, content, evidence['known_at'])
     metadata = {'digest': digest, 'observed_at': evidence['observed_at'],
@@ -516,6 +527,11 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
                                          or url in trading_macro.RATE_ORIGINALS.values()):
         metadata['clock'] = 'RETRIEVAL_ONLY'
     db.metadata('trading.public.' + digest, metadata, write=True)
+    if distribution:
+        distribution['source'] = {'type': 'BLOB', 'digest': digest}
+        bnb.setdefault('supply_tests', {})['pools'] = distribution
+        bnb.pop('pool_window')
+        db.metadata(material_key(run['ref']), snapshot, write=True)
     if asset:
         # The operation authenticates the received bytes. Only the checked
         # lines and their page/period references remain in the working set.

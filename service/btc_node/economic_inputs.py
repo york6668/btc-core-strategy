@@ -346,7 +346,7 @@ def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retri
     return encode(parsed).decode()
 
 
-def progress(asset, prior, gaps, test):
+def progress(asset, prior, gaps, test, supply=None):
     """Count independent operating comparisons, never attempts or valuations.
 
     A new quote, a new block, a corrected edition and a rolling window that
@@ -389,14 +389,24 @@ def progress(asset, prior, gaps, test):
     def financing(row):
         return ((row or {}).get('statement') or {}).get('financing')
     funding_change = financing(test) != financing(prior.get('operating_test'))
+
+    # Reconsider newly measurable supply without promoting a rolling estimate
+    # or a second read of a distribution into an independent operating period.
+    def comparisons(row):
+        row = row or {}
+        circle = row.get('circulation') or {}
+        pools = row.get('pools') or {}
+        return (circle.get('end'), circle.get('days'), (pools.get('distribution') or {}).get('block_hash'))
+    supply_change = asset == 'BNB' and comparisons(supply) != comparisons(prior.get('supply_tests'))
     return {'periods': periods, 'observation': status, 'change_method': change,
             **({'financing_changed': True} if funding_change else {}),
+            **({'supply_changed': True} if supply_change else {}),
             'next_test': ('核期后配售与可转债，按每股重算原压力。分开比较净融资、还本、转股稀释和经营回款。'
                           if funding_change else
                           '核新增净锁定扣奖励、可售释放与持续用币需求。手续费金额不能替代持币需求。'
                           if asset == 'BNB' else
                           '核新披露的回款、融资和稀释，分别测每份可归属现金、权益及退出折价。'),
-            'action': ('CHANGE_BASIS' if change else 'COMPARE' if status == 'NEW_PERIOD' or funding_change else
+            'action': ('CHANGE_BASIS' if change else 'COMPARE' if status == 'NEW_PERIOD' or funding_change or supply_change else
                        'CHECK_SOURCE' if not fresh else 'REUSE_UNCHANGED_FINDINGS')}
 
 
@@ -533,8 +543,15 @@ def attach(db, run, snapshot, current, result, refs):
                         evidence.append(ref)
         # Always recompute the service-owned comparison. A submitted copy
         # cannot supply or replace the identified issuer or network history.
-        raw = {k: v for k, v in raw.items() if k not in ('operating_test', 'progress', 'listed_comparison', 'gas_sample')}
+        raw = {k: v for k, v in raw.items() if k not in ('operating_test', 'progress', 'listed_comparison', 'gas_sample', 'supply_tests')}
         inputs = snapshot.get('holding_inputs', {}).get(assets[0], {})
+        if tests_bnb := inputs.get('supply_tests'):
+            from .network_activity import test_sources
+            raw['supply_tests'] = tests_bnb
+            for ref in test_sources(tests_bnb):
+                for pool in (local, evidence):
+                    if ref not in pool:
+                        pool.append(ref)
         if sample := inputs.get('gas_sample'):
             raw['gas_sample'] = sample
             for ref in (sample['source'], sample['finality']):

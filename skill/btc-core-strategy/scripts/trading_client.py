@@ -515,12 +515,13 @@ def _collect_public(config, release):
 
 
 def _interim_originals(response, params, send, key):
-    """Fetch only absent, already cited HKEX originals when opening the public worksheet."""
+    """Fetch only missing public filings or one bounded BSC distribution requested for the original worksheet."""
     if not response.get('ok') or params != {'view': 'work'}:
         return response
     drivers = response['result'].get('driver_requests', {})
     selected = {a: d['issuer_document'] for a, d in drivers.items() if d.get('issuer_document')}
-    if not selected:
+    window = drivers.get('BNB', {}).get('pool_window')
+    if not selected and not window:
         return response
     import base64
     from concurrent.futures import ThreadPoolExecutor
@@ -546,17 +547,27 @@ def _interim_originals(response, params, send, key):
             code = getattr(exc, 'code', None)
             return asset, None, 'HTTP_' + str(code) if code else type(exc).__name__
 
+    def fetch_needed(asset):
+        if asset != 'BNB':
+            return fetch(asset)
+        from btc_node import binance_prices, network_activity
+        try:
+            return asset, network_activity.reward_receipt(window), None
+        except (HTTPException, *binance_prices.ERRORS) as exc:
+            return asset, None, type(exc).__name__
+
     gaps, registered = {}, {}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for asset, original, error in pool.map(fetch, sorted(selected)):
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for asset, original, error in pool.map(fetch_needed, [*sorted(selected), *(['BNB'] if window else [])]):
             if error:
                 gaps[asset] = error
                 continue
-            saved = send('trading.evidence', original, 'issuer:' + key + ':' + asset)
+            prefix = 'bsc:' if asset == 'BNB' else 'issuer:'
+            saved = send('trading.evidence', original, prefix + key + ':' + asset)
             if not saved['ok']:
                 if saved.get('effect') == 'UNKNOWN' or saved.get('error') not in ('ValueError', 'Conflict'):
                     return saved
-                gaps[asset] = saved.get('message', 'unverified issuer original')[:180]
+                gaps[asset] = saved.get('message', 'unverified public original')[:180]
                 continue
             registered[asset] = saved['result']
     if registered:
@@ -565,8 +576,13 @@ def _interim_originals(response, params, send, key):
             return response
         for asset, ref in registered.items():
             view = response['result']['driver_requests'][asset]
-            if (view.get('operating_test') or {}).get('statement', {}).get('source') != ref:
+            if asset == 'BNB':
+                if view.get('supply_tests', {}).get('pools', {}).get('source') != ref:
+                    gaps[asset] = 'CHECK_DISTRIBUTION'
+            elif (view.get('operating_test') or {}).get('statement', {}).get('source') != ref:
                 gaps[asset] = 'CHECK_REGISTERED_EDITION'
+    if 'BNB' in gaps:
+        response['result']['driver_requests']['BNB']['pool_gap'] = gaps.pop('BNB')
     if gaps:
         response['result']['issuer_gaps'] = gaps
     return response
@@ -595,6 +611,9 @@ def _public_read(config, release, params, send, key, *, initialize=False):
     if refreshed['ok']:
         if 'refresh_of' in refreshed['result']:
             return {'ok': False, 'message': 'another hour closed. Re-read the same public work before assessment'}
+        refreshed = _interim_originals(refreshed, params, send, key + ':' + old['digest'])
+        if not refreshed['ok'] or 'refresh_of' in refreshed['result']:
+            return refreshed
         refreshed['result']['refreshed_from'] = previous['result']['previous_cutoff']
     return refreshed
 

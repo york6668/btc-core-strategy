@@ -768,6 +768,8 @@ def recent_execution(config, current):
     # Only emit known categories. Exception text can contain trade details.
     aspects = (
         (r'read window closed|dependencies changed|stale.*(work|view)', '工作表过期。先用当前视图复评，旧原件仅作对照'),
+        (r'Unassessed holding evidence', '提交前看 valuation_review.unassessed，核新观察和传导或落实具体研究'),
+        (r'NoneType.*(subscriptable|attribute|iterable)', '核可空的研究和原始回包，缺结果不应阻断工作表'),
         (r'fund_flow|dated fund', '资金流金额须核确切日期与原行。仅有缺口时给定性影响'),
         (r'portfolio overlay|compensation|by_account_mark|robustness', '按组核增量情景和逐项持仓依据'),
         (r'price_basis|case_basis', '估值用全键，price_basis 不填说明。先核同组引用'),
@@ -789,7 +791,7 @@ def recent_execution(config, current):
     rework = signals['rework']
     if rework['pricing_cells'] > len(sample['runs']):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
-    return {'近期已完成': summary, '覆盖': sample['coverage']['status'],
+    return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],
             '有错误的调用数': rework['failed_calls'], '分环节调用数': rework['stage_calls'],
             '含比价请求的单元数': rework['pricing_cells'],
             '未完成': sample['trigger_counts']['incomplete_or_failed'],
