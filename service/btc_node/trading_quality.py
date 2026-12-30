@@ -391,7 +391,7 @@ def holding_impact(asset, row, check):
 def conditional_preference(group):
     # A tested size alone does not establish a preference.
     return (group.get('recovery', {}).get('conditional') and
-            group.get('economics', {}).get('direction_basis') == 'CONDITIONAL_ENTRY')
+            group.get('economics', {}).get('direction_basis') in ('CONDITIONAL_ENTRY','REFERENCE_ENTRY'))
 
 
 def _exception_rows(portfolio, members):
@@ -691,6 +691,88 @@ _TOTAL_FEE = re.compile(
     r'约?(\d+\.\d{2,})(?![\d.%％]|个?基点|bps?)', re.I)
 
 
+def _joint_cases(entry):
+    """Compare like-for-like at par. A historical fee is a sensitivity, not a current spread."""
+    if not entry or not entry.get('unit_only') or entry.get('unpriced') or entry.get('coverage_pct') != '100':
+        return {}
+    costs = entry.get('purchase_costs') or {}
+    if (costs.get('basis') != 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY'
+            or costs.get('currency') != entry.get('currency') or costs.get('period') != entry.get('period')
+            or not costs.get('cost_basis_id') or not costs.get('paired_net')):
+        return {}
+    samples = {s['cash']: s for s in costs['sizes']}
+    if len(samples) != len(costs['sizes']):
+        return {}
+    rows = {}
+    for asset, amounts in costs['paired_net'].items():
+        for cash, others in amounts.items():
+            single = (costs.get('isolated_net', {}).get(asset, {}).get(cash) or {}).get('change_vs_cash')
+            item = samples.get(cash)
+            if not item or single is None or not item.get('single_risk_at_same_exit_fee', {}).get(asset):
+                continue
+            base, adverse = (item['scenarios'][k]['same_exit_fee'] for k in ('base','adverse'))
+            if not Decimal(base) > 0 > Decimal(adverse):
+                continue
+            for other, net in others.items():
+                if other == asset or Decimal(net) >= 0:
+                    continue
+                rows.setdefault(asset, {}).setdefault(cash, {})[other] = {
+                    'asset': asset, 'other': other, 'amount': cash, 'currency': entry['currency'],
+                    'period': entry['period'], 'paid_fee': item['paid_fee'], 'base': base,
+                    'alone': single, 'joint': net, 'adverse': adverse, 'cost_basis': costs['cost_basis_id']}
+    return rows
+
+
+def _method_pending(check):
+    # In earlier decisions the second period alone set method_changed.
+    # Only actual new comparisons with an assessed result can settle it.
+    if 'method_review_due' in check:
+        return bool(check['method_review_due'])
+    return len(check.get('periods') or ()) >= 2 and not check.get('new_comparisons')
+
+
+def joint_review(check, entry, second=False):
+    """Reopen an available but unassessed check, or a reversal at unchanged fees."""
+    if check.get('issue') not in ('VALUE','CONFLICT'):
+        return
+    rows = _joint_cases(entry).get(check.get('asset'))
+    if not rows:
+        return
+    previous = check.get('reviewed_joint') or {}
+    if previous:
+        current = rows.get(previous['amount'], {}).get(previous['other'])
+        if current and current['cost_basis'] == previous['cost_basis'] and all(
+                (Decimal(current[k]) > 0, Decimal(current[k]) < 0) ==
+                (Decimal(previous[k]) > 0, Decimal(previous[k]) < 0) for k in ('base','alone','joint','adverse')):
+            return
+    elif not (second or _method_pending(check) or check.get('investigate_process')):
+        return
+    return {k: sorted(v) for k, v in rows.items()}
+
+
+def _only_gap(text):
+    """A bare execution gap cannot justify an economic risk preference."""
+    return bool(re.fullmatch(
+        r'(?:仅因|只因|由于|因为|因|目前|当前|本轮|暂时|仍|尚|暂|还|实际|同量|真实|[，,、和与])*(?:'
+        r'(?:费用|成交|报价|费率|手续费|成本|到账|返还|入账|账户|资金|余额|证据|信息|数据|执行条件|条件|权限|付款|赎回|披露|市场|状态|价格|开盘|通道|净额|估值|资料|[及和与、])*(?:仍|尚|暂|还)?'
+        r'(?:未知|不足|待核|不明|不清楚|不确定|无法核实|未核实|未确认|未取得|缺失|未披露|不全|未齐|未开盘|休市|UNKNOWN)|'
+        r'(?:没有|缺少|无法核实|尚无|未取得)(?:实际|当前|确切|真实)?(?:报价|费用|证据|数据|费率|到账|披露|估值|信息))'
+        r'(?:[，,。]|因此|所以|先|暂|建议|本期|本轮|当前|决定|只能|选择|等待|等候|暂停|观望|保留现金|不补仓|不投|不加仓|减档|不追加|待核)*',
+        _text(text), re.I))
+
+
+def _unmeasured_cost_interval(group):
+    """A single historical sensitivity cannot establish a present all-in price range."""
+    entry, ex = group.get('entry_test') or {}, group.get('exception') or {}
+    if (not entry.get('unit_only') or not entry.get('purchase_costs') or group.get('cases')
+            or (group.get('economics') or {}).get('direction_basis') != 'OPEN_COMPARISON'):
+        return
+    balance = (ex.get('conflict') or {}).get('balance') or ''
+    if (re.search(r'(?:落在|横跨|跨越|跨|位于)(?:同量|当前|本次)*(?:真实|实际|实测)(?:净|双向|全部|全)*成本区间', balance)
+            and not re.search(r'未能|未取得|未实测|不(?:能|足以)|无法|假设', balance)):
+        return '当前没有同量实付成本区间。历史实扣只是敏感性。在同样正常返还和固定成本下，先比较经济得失，再单列执行限制'
+
+
 def fee_scope_issue(group):
     """Catch a historical net residual used verbatim as the all-in hurdle.
 
@@ -750,9 +832,23 @@ def issues(portfolio, members, *, at=None, observations=None):
             for name, group in data.get('topup', {}).get('groups', {}).items():
                 if missed := missed_exit_evidence(group):
                     errors.append('、'.join(missed) + ' 已有场内交易资料，按本组原件重核退出。兑换和赎回分别判断')
-                if correction := fee_scope_issue(group):
+                if correction := fee_scope_issue(group) or _unmeasured_cost_interval(group):
                     errors.append(name + ' ' + correction)
-                risk_choices['topup/' + name] = group.get('recovery') or {}
+                recovery = group.get('recovery') or {}
+                conditional = recovery.get('conditional') or {}
+                if (group.get('economics') or {}).get('direction_basis') == 'REFERENCE_ENTRY' or conditional.get('reference'):
+                    item = conditional.get('reference') or {}
+                    verified = _joint_cases(group.get('entry_test')).get(item.get('asset'), {}).get(
+                        conditional.get('amount'), {}).get(item.get('other'))
+                    if (not verified or item != verified or Decimal(item['alone']) <= 0
+                            or group.get('decision') != 'UNRESOLVED' or group.get('amount') is not None
+                            or not _text(conditional.get('size_reason')) or not conditional_preference(group)
+                            or (group.get('economics') or {}).get('direction_basis') != 'REFERENCE_ENTRY'
+                            or (group.get('economics') or {}).get('direction') != 'ADD'
+                            or data['topup'].get('conditional_amounts', {}).get(name) != item.get('amount')
+                            or name in data['topup'].get('approved_groups', {})):
+                        errors.append(name + ' 历史实扣敏感性的条件首选与报价、费用、金额或占款不一致')
+                risk_choices['topup/' + name] = recovery
     # A common trigger may matter to both activities, but a condition for
     # changing the next contribution cannot explain today's marginal lot.
     switches = {_text((monthly.get(field) or {}).get('switch_when')) for monthly in decisions.values()
@@ -767,6 +863,8 @@ def issues(portfolio, members, *, at=None, observations=None):
         trade = choice.get('risk_tradeoff')
         if isinstance(trade, dict):
             reasons = tuple(_text(trade.get(k)) for k in ('why', 'countercase', 'flip'))
+            if _only_gap(trade.get('why')):
+                errors.append(name + ' 未核实的条件本身不能决定风险取舍。按已核增量损失和错过的收益重比')
             if all(reasons):
                 reused.setdefault(reasons, []).append(name)
     for names in reused.values():
@@ -820,7 +918,16 @@ def issues(portfolio, members, *, at=None, observations=None):
                 errors.append(key + ' 缺首批增量比较或实际覆盖缺口')
             if key.startswith('topup/') and 'decision_review' in portfolio:
                 saved = (portfolio.get('decision_review') or {}).get(key) or {}
-                order, _ = _fee_review({}, row.get('entry_test'))
+                entry = row.get('entry_test')
+                selected = check.get('joint_test')
+                if selected or saved.get('joint_test'):
+                    target = _joint_cases(entry).get(check['asset'], {}).get(check.get('risk_cash'), {}).get(check.get('paired_with'))
+                    if not selected or selected != target or saved.get('joint_test') != selected or (
+                            not _text(check.get('outcome')) or check['outcome'] != saved.get('outcome')):
+                        errors.append(key + ' 核同额联动压力下首批与留存的比较、原始费用和采用结果')
+                if joint_review(saved, entry) and not selected:
+                    errors.append(key + ' 两次观察后仍未按同一成本和正常返还比较联动承压，须重排首批和留现')
+                order, _ = _fee_review({}, entry)
                 if saved.get('fee_order') != order or (saved.get('fee_change') and (
                         not _text(check.get('outcome')) or check['outcome'] != saved.get('outcome'))):
                     errors.append(key + ' 核同配比扣款下的排序、复核结果及组合采用')
@@ -951,12 +1058,18 @@ def exception(row, assets, at, end, *, path, entry_test=None):
         cash = dec._decimal(item['risk_cash'], path + ' exception.risk_cash')
         trials = [(r.get('single_risk_at_same_exit_fee') or {}).get(check['asset'])
                   for r in sizes if Decimal(r['cash']) == cash]
-        if (item['issue'] != 'VALUE' or len(trials) != 1 or not trials[0]
+        if (item['issue'] not in ('VALUE','CONFLICT') or len(trials) != 1 or not trials[0]
                 or not check.get('outcome') or _text(check['outcome']) in {
                     _text(check.get(k)) for k in ('tested', 'flip', 'countercase', 'next')}):
             raise Conflict(path + ' risk_cash 只选本组有唯一同额费表和单项风险测算的历史金额。'
                            '用独立 outcome 对照其余腿两种情景，解释当前风险是否跨过打平点')
         check.update(risk_cash=dec._amount_text(cash), single_risk_at_same_exit_fee=trials[0])
+    if 'paired_with' in item:
+        peer = item['paired_with']
+        rows = _joint_cases(entry_test).get(check['asset'], {}).get(check.get('risk_cash'), {})
+        if not isinstance(peer, str) or peer not in rows or peer not in assets:
+            raise Conflict(path + ' paired_with 与 risk_cash 须引用同组同档、基础为正且联动转负的另一项')
+        check.update(paired_with=peer, joint_test=rows[peer])
     if item.get('event_at') is not None:
         if not _text(item.get('event_basis')) or millis(item['event_at']) <= millis(at):
             raise Conflict(path + ' 仅有确切开放或披露依据才登记未来事件，已到期直接复核')
@@ -1186,7 +1299,7 @@ def _fee_corrections(db, current, reviews):
         key = 'topup/' + name
         if key not in reviews or group.get('decision') != 'UNRESOLVED':
             continue
-        if correction := fee_scope_issue(group):
+        if correction := fee_scope_issue(group) or _unmeasured_cost_interval(group):
             row = {**reviews[key], 'fee_scope_correction': correction}
             # Reopen the sizing comparison without losing the original
             # question, test history, review dates or period count.
@@ -1472,7 +1585,15 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         event_due = bool(event and millis(event) <= millis(at))
         due = bool(prior_review and (millis(prior_review['review_at']) <= millis(at) or event_due))
         before_event = bool(event and not event_due)
-        switched = False
+        second = bool(changed and len(periods) >= 2)
+        joint_due = None
+        joint = ex.get('joint_test')
+        if key.startswith('topup/') and not before_event and prior_review:
+            joint_due = joint_review(prior_review, row.get('entry_test'), second=second)
+        if joint:
+            trial = _joint_cases(row.get('entry_test')).get(ex['asset'], {}).get(ex.get('risk_cash'), {}).get(ex.get('paired_with'))
+            if not trial or trial != joint:
+                raise Conflict(key + ' 联动压力对照与本轮首批、费用或估值不符')
         if old and changed and _text(ex['tested']) == _text(old['tested']):
             errors.append(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
         diagnosis = prior_review.get('investigate_process') and not before_event
@@ -1524,6 +1645,8 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 and _text(ex.get('outcome')) != _text(old.get('outcome'))):
             if ex.get('single_risk_at_same_exit_fee'):
                 used.add('single_risk_at_same_exit_fee')
+            if joint:
+                used.add('paired_net')
             if ex.get('two_leg_exit_ref'):
                 used.add('two_leg_exit')
             if ex.get('single_risk_ref'):
@@ -1577,15 +1700,32 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
         if due and not (changed or advanced or before_event):
             no_progress += 1
-        if len(periods) >= 2 and changed:
-            if _text(ex['next']) == _text(prior_review['next']):
-                errors.append(key + ' 两次独立有效核验仍未解决，改用新来源或不同分析方法')
-            switched = True
+        if (joint_due and ex['asset'] != prior_review['asset'] and (not outcome or outcome in repeated)):
+            errors.append(key + ' 换关注项前先用 outcome 核原风险项的单项与联动压力怎样影响了首批排序')
+        if joint_due and ex['asset'] == prior_review['asset'] and ex['issue'] in ('VALUE','CONFLICT'):
+            if not joint or not outcome or outcome in repeated:
+                errors.append(key + ' 在正常返还和同档固定费用下重排首批与等待。按实测风险主动等待可用 WAIT 和 '
+                              'risk_tradeoff，倾向有条件首批可核 reference_cash。仍相持才填 exception.risk_cash、'
+                              'paired_with 和独立 outcome，说明单项与联动压力如何改变取舍')
+        # A new session or an edited "next" is not an analytical method.
+        method_due = bool(second or (prior_review and _method_pending(prior_review)))
+        method_changed = advanced
+        joint_assessed = bool(joint and outcome and outcome not in repeated)
+        method_due = method_due and not (method_changed or joint_assessed or
+                                         (old.get('reviewed_joint') and not joint_due and not second))
         # Reusing the same evidence may bring a review forward, never push it out.
         check = {**ex, 'affected_assets': sorted(assets),
                  'focus_since': old.get('focus_since', old.get('first_seen', at))}
+        if (second and method_due and not before_event
+                and _text(ex['next']) == _text(prior_review.get('next'))):
+            errors.append(key + ' 已有两次独立观察，尚无不同方法的有效结果。先核替代来源或重做对照，'
+                          '仍需新材料时明确改查什么。仅更新下一步不会记作完成')
         # Keep historical coverage apart from this run's matched depth.
         # A missing quote cannot restore an old price or reset a missed check.
+        if joint_assessed:
+            check['reviewed_joint'] = joint
+        elif old.get('reviewed_joint'):
+            check['reviewed_joint'] = old['reviewed_joint']
         if release_order:
             check['release_order'] = release_order
         if release_order or seen_orders:
@@ -1631,8 +1771,8 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             check['review_at'] = min(check['event_at'], check['review_at'], key=millis)
         pending[key] = {**check, 'periods': periods, 'first_seen': prior_review.get('first_seen', at),
                         'without_progress': no_progress, 'investigate_process': no_progress >= 2,
-                        'second_observation': switched,
-                        'method_changed': switched or advanced or bool(prior_review.get('method_changed'))}
+                        'second_observation': second, 'method_review_due': method_due,
+                        'method_changed': method_changed}
     # A shared observation can answer two questions about the same security.
     # An overdue review across unrelated instruments requires separate findings.
     for group in outcomes.values():
@@ -1703,6 +1843,15 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                                        '确属持仓权利或本金争议才用 conflict.ground，复核实质损失及改判边界')
             if action == 'REUSE_UNLESS_CHANGED':
                 action = 'REASSESS'
+        if key.startswith('topup/') and action != 'SCHEDULED':
+            screen = (entry_screens or {}).get(key.split('/',1)[1])
+            joint = joint_review(check, screen, second=bool(fresh and periods))
+            if joint:
+                result[key].update(joint_review=joint, required_if_unresolved='exception.outcome')
+                action = 'CHANGE_METHOD'
+        if _method_pending(check) and action not in ('SCHEDULED', 'CHANGE_METHOD'):
+            result[key]['method_review_due'] = True
+            action = 'DIAGNOSE'
         if movement := fee_changes.get(key):
             if action in ('SCHEDULED', 'REUSE_UNLESS_CHANGED'):
                 action = 'REASSESS'
@@ -1756,6 +1905,8 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
     # automatic trigger based on a ratio or an invented probability.
     answers = {k: dec._text(raw.get(k), 'risk_tradeoff.' + k) for k in
                ('why', 'countercase', 'flip')}
+    if _only_gap(answers['why']):
+        raise Conflict('未核实的条件本身不能决定风险取舍。按已核增量损失、替代用途和错过的收益重比')
     if len({_text(x) for x in (*answers.values(), anchor['quote'])}) != 4:
         raise Conflict('distinguish the cost of risk, the strongest upside for a small entry and when that wins')
     if screen['unpriced']:

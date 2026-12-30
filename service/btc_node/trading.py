@@ -1364,7 +1364,7 @@ def personal_context(db, run, release):
                                   entry_screens=screens)
         holding_view['decision_reviews'] = checks_due
         if affected := [key.split('/', 1)[1] for key, row in checks_due.items()
-                        if row.get('fee_change') or row.get('fee_scope_correction')]:
+                        if row.get('fee_change') or row.get('fee_scope_correction') or row.get('joint_review')]:
             usable_plan = None
             state = review['basket-topup']
             state['fee_review'] = affected
@@ -1819,10 +1819,16 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if studies:
         assessed['spot_discipline']['release_tests'] = studies
     if 'basket-topup' in reuse and last_plan.get('decision_review'):
-        from .trading_quality import changed_fee_orders
+        from .trading_quality import changed_fee_orders, joint_review
         screens = trading_proportional.entry_screens(scope['basket-topup'], market_inputs, run['known_at'])
-        if changes := changed_fee_orders(last_plan, screens):
-            raise Conflict('单项承压下已有新的费用或现金排序对照。重比受影响的额外投入与等待，勿直接沿用：'
+        changes = changed_fee_orders(last_plan, screens)
+        for key, check in last_plan['decision_review'].items():
+            if key.startswith('topup/') and (check.get('fee_scope_correction') or
+                    (not (check.get('event_at') and millis(check['event_at']) > millis(run['known_at'])) and
+                     joint_review(check, screens.get(key.split('/', 1)[1])))):
+                changes[key] = True
+        if changes:
+            raise Conflict('已有新的费用、联动承压或现金排序对照。重比受影响的额外投入与等待，勿直接沿用：'
                            + '、'.join(key.split('/', 1)[1] for key in changes))
     for subject, ref in reuse.items():
         record = trading_decisions.current_decision(db, subject)

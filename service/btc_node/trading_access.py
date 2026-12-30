@@ -133,7 +133,7 @@ def _isolated_costs(samples, study, weights):
     if (not samples or len({key[0] for key in samples}) != len(samples)
             or not any(v.get('single_risk_at_same_exit_fee') for v in samples.values())):
         return {}
-    rows, terms = {}, []
+    rows, paired, terms = {}, {}, []
     for (cash, charges), item in sorted(samples.items()):
         fees = dict(charges)
         principal = {a: cash * Decimal(str(w)) / 100 - fees[a] for a, w in weights.items()}
@@ -149,7 +149,20 @@ def _isolated_costs(samples, study, weights):
                 smaller = next(reversed(cuts))
                 change.update(smaller=smaller, over_smaller=amount(net - Decimal(cuts[smaller]['change_vs_cash'])))
             cuts[item['cash']] = change
-    return {'isolated_net': rows, 'cost_basis_id': identity(
+            # Replace one more leg's base return by its own downside. This
+            # measures joint exposure, not likelihood or actual correlation.
+            # Keep the same principals, charges and horizon as the isolated test.
+            shifts = {}
+            for other, paid in sorted(principal.items()):
+                if asset == other:
+                    continue
+                gross = study['legs'][other]['gross_pct']
+                move = paid * (Decimal(gross['adverse']) - Decimal(gross['base'])) / 100
+                if move:
+                    shifts[other] = amount(net + move)
+            if shifts:
+                paired.setdefault(asset, {})[item['cash']] = shifts
+    return {'isolated_net': rows, **({'paired_net': paired} if paired else {}), 'cost_basis_id': identity(
         study.get('basis'), study['currency'], study['period'], terms,
         {a: [amount(Decimal(str(w))), study['legs'][a].get('valuation')] for a, w in weights.items()})}
 
