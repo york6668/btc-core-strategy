@@ -598,9 +598,12 @@ def terminal_receipt(result):
 
 
 def trading_request(config, run_id, *, terminal=False):
-    from trading_client import request
+    from trading_client import FinishedRun, request
     stream = read_frame() if terminal else sys.stdin.buffer
-    return request(config, run_id, data_arguments(config, 'data'), stream)
+    try:
+        return request(config, run_id, data_arguments(config, 'data'), stream)
+    except FinishedRun as closed:
+        return {'ok': False, 'error': 'FINISHED_RUN', 'effect': 'NOT_SUBMITTED', 'message': str(closed)}
 
 
 def active_trading_caller(config, thread):

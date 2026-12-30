@@ -560,6 +560,8 @@
     const id = method => prefix + 'hourly:' + pin.run_id + ':' + method;
     const menuKey = id('price-selection:' + pin.commit);
     const noticeKey = id('check-notice:' + pin.commit);
+    const finishedKey = id('finished:' + pin.commit);
+    const finished = () => load(finishedKey) || null;
     // In-memory for this one client call chain. Never store private reasons.
     let currentReviews;
     const readable = ['public','personal','personal_ready','feedback','source','preview_report','research_result'];
@@ -576,6 +578,8 @@
       if (read ? label !== undefined : !/^[a-zA-Z0-9_-]{1,64}$/.test(label ?? ''))
         throw Error(read ? 'no write identity on reads' : 'stable operation label required');
       const operation = read ? null : 'hourly:' + pin.run_id + ':' + method + ':' + label;
+      if (finished()) throw error('NOT_SUBMITTED',method,
+        '本轮已结束。用 h.finished() 核结束摘要，通知可见性由下一次原调度查原消息。');
       const value = {method:'trading.' + method, params};
       if (!read && method !== 'open') value.operation_id = operation;
       if (worksheetKey) value.worksheet_key = worksheetKey;
@@ -664,7 +668,7 @@
       }
       if (!packet.ok) {
         const state = packet.effect === 'UNKNOWN' ? 'UNKNOWN' :
-          (read && packet.effect === 'NOT_SUBMITTED' ? 'NOT_SUBMITTED' : 'REJECTED');
+          ((read || packet.error==='FINISHED_RUN') && packet.effect === 'NOT_SUBMITTED' ? 'NOT_SUBMITTED' : 'REJECTED');
         const draft = state === 'REJECTED' && worksheetKey && packet.rejected_input;
         saveState(state,null,draft);
         const help = draft ? " 原输入已临时保留。用 const {key,body,view"+(method==='hedge_advice'?',book':'')+
@@ -3401,6 +3405,18 @@
       }
       const result=await run({key:'finish:' + pin.run_id,workdir:pin.project_dir,
         argv:[...argv,'finish','--run-id',pin.run_id],keepOutput:false});
+      if (result.state==='COMPLETED' && result.output) {
+        let receipt;
+        try { receipt=JSON.parse(result.output); } catch { /* preserve the original receipt for reconciliation */ }
+        if (receipt?.status==='FINISHED' && receipt.run_id===pin.run_id && receipt.commit===pin.commit &&
+            Number.isFinite(Date.parse(receipt.finished_at))) {
+          const inspection=receipt.inspection || {};
+          // Only the terminal metadata and receipt counts. Do not cache
+          // report links, review notes, operation bodies or thread content.
+          store(finishedKey,{status:'FINISHED',finished_at:receipt.finished_at,
+            ...pick(inspection,['published','confirmed','visible_notices','notice_states','action'])});
+        }
+      }
       return notification ? {...result,notification} : result;
     }
 
@@ -3487,7 +3503,7 @@
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
-      closeIfSilent, closeIfBlocked, finish
+      closeIfSilent, closeIfBlocked, finish, finished
     };
   }
   return {client, submit, poll, run, reads, changes, cloudReviews, reconcilePage, verifyReceiver, read:key => copy(load(prefix + key) ?? null)};

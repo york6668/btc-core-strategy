@@ -39,7 +39,14 @@ def execution_errors(output, *, thread_id=None):
             bad_exit = isinstance(code, int) and code != 0
             failed = failed or bad_exit or value.get('isError') is True
             if value.get('error'):
-                observed |= remember(str(value['error']) + ': ' + str(value.get('message', ''))[:180], location, code)
+                detail = str(value['error'])
+                state = value.get('state')
+                if (thread_id and state in ('REJECTED', 'UNKNOWN', 'NOT_SUBMITTED')
+                        and detail.startswith(f'hourly:{thread_id}:')
+                        and re.fullmatch(r'hourly:[0-9a-f-]{36}:[a-z_]+:[A-Za-z0-9_-]{1,64} ' + state + r' .+', detail)):
+                    observed |= walk('Error: ' + detail, location, True)
+                else:
+                    observed |= remember(detail + ': ' + str(value.get('message', ''))[:180], location, code)
             for key in ('output', 'content', 'text', 'result', 'results', 'value', 'structuredContent'):
                 if key in value:
                     observed |= bool(walk(value[key], location + '/' + key, failed))
@@ -205,7 +212,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     turn_errors = {}
     errors = Counter(); aborted = set(); waits = 0; short_waits = 0; compactions = 0
     error_occurrences = []; seen_errors = set()
-    control_occurrences = []
+    control_occurrences = []; seen_controls = set()
+    empty_searches = Counter()
     short_exec_calls = {}; short_exec_yields = set(); pricing_cells = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
@@ -217,8 +225,28 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             'cached_input_tokens': 0, 'output_tokens': 0, 'failed_or_interrupted': False,
             **_activity('', ''), 'wait_calls': 0, 'short_wait_calls': 0,
             'short_exec_calls': 0, 'short_exec_yields': 0})
+    def control(kind, call_id, line_number):
+        if (kind, call_id) not in seen_controls:
+            seen_controls.add((kind, call_id))
+            control_occurrences.append(dict(control=kind, call_id=call_id, line=line_number))
+
     def record_errors(output, call_id, line_number, execution_id=None):
         for error in execution_errors(output, thread_id=thread_id):
+            if (not execution_id and empty_searches[call_id] and error['signature'] == 'ProcessExit: 1'
+                    and error['exit_code'] == 1):
+                # Match only a forwarded empty execution envelope. An actual
+                # non-search failure in this cell still has its own native item.
+                match = re.fullmatch(r'\$/(\d+)/text', error['output_path'])
+                if match and isinstance(output, list):
+                    try:
+                        envelope = json.loads(output[int(match[1])]['text'])
+                    except (ValueError, IndexError, KeyError, TypeError):
+                        envelope = None
+                    if (isinstance(envelope, dict) and envelope.get('exit_code') == 1
+                            and envelope.get('output') == '' and envelope.get('original_token_count') == 0
+                            and envelope.get('chunk_id')):
+                        empty_searches[call_id] -= 1
+                        continue
             key = (call_id, error['signature'])
             native_key = (execution_id, error['signature']) if execution_id else None
             if key in seen_errors or (native_key and native_key in seen_errors):
@@ -226,7 +254,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             seen_errors.add(key)
             if native_key:seen_errors.add(native_key)
             if error.get('control'):
-                control_occurrences.append(dict(control=error['control'], call_id=call_id, line=line_number))
+                control(error['control'], call_id, line_number)
                 continue
             errors[error['signature']] += 1
             owner = calls.get(call_id) or active_turn
@@ -300,11 +328,36 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 if p.get('type') == 'item_completed' and item.get('type') == 'CommandExecution':
                     # Native completion carries the actual exit code even when an
                     # orchestration tool forwards only bare stdout/stderr text.
+                    call_id = active_call_id or item.get('id') or 'line:' + str(line_number)
+                    output = item.get('aggregated_output') or item.get('stderr') or item.get('stdout', '')
+                    parsed = item.get('parsed_cmd') or []
+                    command = (item.get('command') or [''])[-1]
+                    # A bare search for an absent string has status 1.
+                    # Keep pipelines, stderr and every other exit as evidence.
+                    if (item.get('exit_code') == 1 and not output and not item.get('stderr')
+                            and len(parsed) == 1 and parsed[0].get('type') == 'search'
+                            and parsed[0].get('cmd') == command and command.startswith('rg ')
+                            and not re.search(r'[;&|<>$\x60\n]', command)):
+                        empty_searches[call_id] += 1
+                        continue
+                    # One dispatch check can appear both as a failed child
+                    # process and a forwarded trading.begin_delivery refusal.
+                    if (thread_id and item.get('exit_code') == 1 and isinstance(output, str)
+                            and command.endswith(f"'trading' '--run-id' '{thread_id}' '--terminal'")
+                            and output.startswith('BTC_INPUT_READY\n') and len(output.splitlines()) == 2):
+                        try:
+                            packet = json.loads(output.splitlines()[1])
+                        except ValueError:
+                            packet = None
+                        if (isinstance(packet, dict) and packet.get('ok') is False
+                                and packet.get('error') == 'Conflict'
+                                and str(packet.get('message')).startswith('dispatch stopped before sending: ')
+                                and ', BTCUSDT-PERP ' in packet['message']):
+                            control('REPRICE_BEFORE_SEND', call_id, line_number)
+                            continue
                     record_errors({'exit_code': item.get('exit_code'),
-                                   'isError': item.get('status') == 'failed',
-                                   'output': item.get('aggregated_output') or item.get('stderr') or item.get('stdout', '')},
-                                  active_call_id or item.get('id') or 'line:' + str(line_number),
-                                  line_number, item.get('id'))
+                                   'isError': item.get('status') == 'failed', 'output': output},
+                                  call_id, line_number, item.get('id'))
             elif kind == 'compacted': compactions += 1
             elif kind == 'response_item' and p.get('type') in ('function_call', 'custom_tool_call'):
                 active_call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
@@ -718,6 +771,7 @@ def recent_execution(config, current):
         (r'fund_flow|dated fund', '资金流金额须核确切日期与原行。仅有缺口时给定性影响'),
         (r'portfolio overlay|compensation|by_account_mark|robustness', '按组核增量情景和逐项持仓依据'),
         (r'price_basis|case_basis', '估值用全键，price_basis 不填说明。先核同组引用'),
+        (r'FINISHED_RUN|use the active run|本轮已结束', '结束后用 h.finished() 核回执，后续通知核验留给原调度'),
         (r'NOT_SUBMITTED|REJECTED', '未提交草稿用 h.unsubmitted，明确退回用 h.draft，未知先对原操作'),
         (r'undefined|is not a function|TypeError|ReferenceError', '按同版入口用已提供的方法和字段'))
     counts = Counter()

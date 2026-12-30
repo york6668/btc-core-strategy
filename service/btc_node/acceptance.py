@@ -145,6 +145,9 @@ def inspect_run(db, *, run_ref):
         db.metadata('acceptance', state, write=True)
     pending = open_findings(db)
     return {**result, 'errors': sorted(set(issues)), 'reassess_method': escalated, 'open_findings': pending,
+            'handoff': ('本轮已结束。原通知由下一次原调度核对，保留本次页面回执，不重发。'
+                        if 'NOTIFICATION_UNCONFIRMED' in issues else
+                        '本轮已结束。复评和未结项由下一次原调度承接。'),
             'action': 'REPAIR' if opened or pending else 'REVIEW_METHOD' if escalated else
                       'RECONCILE' if issues else 'OBSERVED'}
 
@@ -666,5 +669,6 @@ def pipeline(db, *, run_ref, active_ref=None):
         errors.append('MAINTENANCE_FAILED')
     return {'errors': errors, 'outcome': outcome, 'confirmed': len(receipt['receipt_links']),
             'published': len(page_notices), 'visible_notices': sum(1 for row in page_notices if (row or {}).get('state') == 'VISIBLE'),
+            'notice_states': [(row or {}).get('state', 'NO_RECEIPT') for row in page_notices],
             **({'decision_issues': decision_issues} if decision_issues else {}),
             'run_ref': run_ref, 'release': pin['commit']}

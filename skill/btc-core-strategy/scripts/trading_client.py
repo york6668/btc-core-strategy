@@ -709,17 +709,24 @@ def _portfolio_input(root, run, native, params):
     return {'ok': True, 'result': {'digest': digest}}
 
 
+class FinishedRun(ValueError):
+    """This exact authenticated run has ended. No service request was made."""
+
+
 def request(config, run_id, arguments, stdin):
     key = hashlib.sha256(run_id.encode()).hexdigest()
     root = Path(config['release_root']).resolve()
     run = json.loads((root / 'runs' / (key + '.json')).read_bytes())
     release = Path(__file__).resolve().parents[3]
-    if run.get('status') != 'ACTIVE' or run.get('run_id') != run_id or run.get('commit') != release.name:
+    if (run.get('status') not in ('ACTIVE', 'FINISHED') or run.get('run_id') != run_id
+            or run.get('commit') != release.name):
         raise ValueError('use the installed release selected for the original active native run')
     native = os.environ.get('CODEX_THREAD_ID')
     if config.get('codex_automations_db') and not any(
             item['thread_id'] == native for item in run.get('native_contexts', [])):
         raise ValueError('enter this run using the real native execution identity first')
+    if run['status'] == 'FINISHED':
+        raise FinishedRun('本轮已结束，未调用业务服务。使用 finish 的原始回执，后续补核由下一次原调度承接。')
 
     value = json.load(stdin)
     method = value['method']
