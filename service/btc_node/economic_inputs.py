@@ -340,6 +340,53 @@ def prior_drivers(current, asset):
                  and v.get('value_drivers')), {})
 
 
+def _listed_units(db, run, snapshot, previous):
+    """Read the instrument names in an already bound multi-product notice.
+
+    One product may carry the original for several others. A disclosed
+    conversion unit has historical scope. It does not establish beneficial
+    ownership, segregation, fees, account eligibility or redemption today.
+    """
+    listings = (snapshot.get('bstocks') or {}).get('underlyings', {})
+    output = {}
+    for valuation in previous.values():
+        terms = (valuation.get('holding_estimate') or {}).get('share_terms') or {}
+        rights = terms.get('rights') or {}
+        ref = rights.get('source')
+        if (terms.get('currency') != 'HKD' or not ref or ref not in valuation.get('evidence', ())
+                or rights.get('inverse') or rights.get('value') != '1'):
+            continue
+        doc = _original(db, run, snapshot, ref)
+        if not doc:
+            continue
+        url = urlsplit(doc['url'])
+        if (url.scheme != 'https' or url.hostname != 'www.binance.com'
+                or not re.fullmatch(r'/en/(?:square/post/\d+|support/announcement/detail/[0-9a-f]{32})', url.path)
+                or 'bstocks' not in doc.get('source', '').lower()):
+            continue
+        # Require the whole attributed clause, not a numeric match in a
+        # sentence about another product, ratio, fee or hypothetical event.
+        parsed = re.fullmatch(
+            r'([A-Za-z0-9 .(),&/-]+)\. (Conversion is 1:1 between each underlying stock and its bStocks'
+            r'(?:, with zero conversion fees)?\.)', doc['content'])
+        if not parsed or parsed[2] != rights.get('quote'):
+            continue
+        tickers = re.findall(r'\(([A-Z0-9]{2,28})\)', parsed[1])
+        if len(tickers) != len(set(tickers)) or not set(valuation.get('assets', ())).intersection(tickers):
+            continue
+        for asset in ISSUERS.keys() & set(tickers):
+            listing = listings.get(asset) or {}
+            stock = snapshot.get('holding_inputs', {}).get(asset, {}).get('underlying') or {}
+            if (listing.get('market') != 'HK' or not re.fullmatch('[0-9]{1,5}', listing.get('symbol', ''))
+                    or stock.get('symbol') != f"{int(listing['symbol']):04d}.HK" or stock.get('currency') != 'HKD'):
+                continue
+            if asset not in output or millis(doc['known_at']) > millis(output[asset]['known_at']):
+                output[asset] = {'source': ref, 'value': '1', 'unit': 'LISTED_SHARE_PER_TOKEN',
+                                 'basis': 'HISTORICAL_CONVERSION_UNIT', 'quote': doc['content'],
+                                 'observed_at': doc['observed_at'], 'known_at': doc['known_at']}
+    return output
+
+
 def observations(db, run, snapshot, current, additions=None, *, requests=None):
     series = {'BNB': _bnb(db, run, snapshot)}
     tests = {}
@@ -347,6 +394,7 @@ def observations(db, run, snapshot, current, additions=None, *, requests=None):
     if fees:
         tests['BNB'] = fees
     previous = (current or {}).get('payload', {}).get('result', {}).get('valuations', {})
+    units = _listed_units(db, run, snapshot, previous)
     for asset in ISSUERS:
         versions, statements, originals_by_id, editions = {}, {}, {}, []
         sources = [term for name, term in [*previous.items(), *(additions or {}).items()]
@@ -365,7 +413,7 @@ def observations(db, run, snapshot, current, additions=None, *, requests=None):
                 statements.setdefault(fields['gross_margin']['period_end'], []).append(_issuer_test(asset, fields, doc))
             for field, datum in (fields or {}).items():
                 versions.setdefault(field, {}).setdefault(datum['period_end'], []).append(datum)
-        series[asset] = {}
+        series[asset] = {'shares_per_token': units[asset]} if asset in units else {}
         for field, periods in versions.items():
             rows = periods[max(periods)]
             # Disagreement about the same reporting period needs resolution,
@@ -418,7 +466,14 @@ def attach(db, run, snapshot, current, result, refs):
                         evidence.append(ref)
         # Always recompute the service-owned comparison. A submitted copy
         # cannot supply or replace the identified issuer or network history.
-        raw = {k: v for k, v in raw.items() if k not in ('operating_test', 'progress')}
+        raw = {k: v for k, v in raw.items() if k not in ('operating_test', 'progress', 'listed_comparison')}
+        pair = snapshot.get('holding_inputs', {}).get(assets[0], {}).get('listed_minute')
+        if pair:
+            raw['listed_comparison'] = pair
+            for ref in [*pair['sources'], pair['session_source']]:
+                for pool in (local, evidence):
+                    if ref not in pool:
+                        pool.append(ref)
         if test := tests.get(assets[0]):
             raw['operating_test'] = test
             for document in (test, test.get('statement')):

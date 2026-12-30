@@ -141,6 +141,8 @@ def conflict_evidence(market, view, at):
         drivers = value.get('value_drivers') or {}
         for name, fact in (drivers.get('facts') or {}).items():
             if fact.get('known_at') and millis(fact['known_at']) <= millis(at):
+                if fact.get('basis') == 'HISTORICAL_CONVERSION_UNIT':
+                    continue  # A disclosed denomination alone supports neither side.
                 add(asset, name, fact.get('value'), fact.get('unit'), fact.get('source'),
                     fact.get('period_end') or fact.get('observed_at'))
         op = drivers.get('operating_test') or {}

@@ -1296,7 +1296,8 @@
         if (typeof key !== 'string' || !Object.hasOwn(dictionary,key))
           throw Error('no verified '+key+' in this public view. Available: '+Object.keys(dictionary).join(', '));
         const row = dictionary[key];
-        const refs = [...(row.source ? [row.source] : []), ...(row.sources || [])];
+        const refs = [...(row.source ? [row.source] : []), ...(row.sources || []),
+          ...(row.session_source ? [row.session_source] : [])];
         readings[key] = row;
         references[key] = [];
         for (const ref of refs) {
@@ -1425,7 +1426,7 @@
       const current=monthly.current_spot || {}, tested={};
       for (const [amount,row] of Object.entries(scenario.by_amount || {})) {
         const pair=Object.fromEntries(['base','adverse'].filter(k=>row[k]).map(k=>[k,
-          pick(row[k],['covered_change','unpriced_break_even_pct','range','vs_par'])]));
+          pick(row[k],['covered_change','unpriced_break_even_pct','range','vs_par','contribution'])]));
         tested[amount]={...pair,...pick(row,['unpriced_principal'])};
       }
       const full_minus=Object.fromEntries(Object.entries(current.full_minus || {}).map(([amount,d])=>[amount,
@@ -1463,7 +1464,7 @@
           if (!key.startsWith('valuation/') || !value.value_drivers || !value.assets?.some(a=>keys.includes(a))) continue;
           const d=value.value_drivers;
           operations[key]=pick(d,['operating_test','facts','comparison','test','fee_exclusive_break_even',
-            'minimum_terminal_value','return_basis','return_status','progress']);
+            'minimum_terminal_value','return_basis','return_status','progress','listed_comparison']);
         }
         groups[subject]={weights:p.inputs.weights,date:p.planned_date,unit:p.currency,budget:p.budget,
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
@@ -1483,12 +1484,15 @@
         exits:spot.economic_exits,observations:spot.conflict_evidence,exposures:w.planning_funds?.exposures,
         previous:due,repair_due:spot.repair_due,operating:Object.fromEntries(Object.entries(operations).map(([key,r])=>
           [key,{...pick(r,['comparison','test','fee_exclusive_break_even','progress','return_status']),
+            ...(r.listed_comparison ? {listed:pick(r.listed_comparison,['symbol','basis','from','until',
+              'coverage_minutes','cutoff_lag_minutes','price_ratio'])} : {}),
             current:pick(r.operating_test || {},['basis','unit','period_end','change_pct','cash_improvement_as_pct_of_reported_revenue',
               'uncovered_at_zero_cost_of_sales','balance_margin_at_same_revenue_pct','balance_stress'])}])),
         ...pick(quotes,['gaps','without_cases','funds','hedge_options','product_evidence']),
         compare:'先假定可付和可退出，比较现有用途、增量收益和减少敞口的机会成本。monthly.before_costs 是已估腿费前变化，' +
           'current.full_minus 是现时同费率下足额减各档，缺项只算打平门槛。drivers 可核风险，但压力损失本身不能指定行动。' +
           '按价格和风险独立选本期金额、额外首批或主动等待、存量保留或减量，列明强备选及改判点。' +
+          '列名 listed 给同分钟一枚比一股的费前价格区间，历史换股单位不证明现行比例、权利或可兑换。' +
           '完整经营原件取 .operations，完整档取 q.detail(组)，约束和写法见 h.sheet(p)。'};
       return Object.defineProperty(summary,'operations',{value:operations});
     }
@@ -1507,6 +1511,8 @@
             'price_usd','implied_realized_price_usd','mvrv','supply_btc','cost_basis_changes','close_usd','close_hkd','currency',
             'close','close_range_90d','change_30d_pct','market_vs_par_bps','below_par_days','missing_complete_through',
             'issuance_7d','issuance_90d','circulating','staked']),
+          ...(row.basis==='TRADED_MINUTE_BEFORE_COSTS' ?
+            pick(row,['from','until','coverage_minutes','cutoff_lag_minutes','price_ratio','ranges','basis']) : {}),
           references:references[key].length
         }]));
         const quotes = Array.isArray(view.work.live_books) && view.work.valuation_review ? selection(view) : null;

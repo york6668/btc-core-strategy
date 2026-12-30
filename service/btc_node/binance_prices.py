@@ -428,7 +428,7 @@ def holding_histories(underlyings, *, cutoff=None):
     def read(item):
         key, spec = item
         try:
-            if spec['series'] == 'staking':
+            if spec.get('series') == 'staking':
                 return key, staking_receipt()
             content, receipt = get(spec['url'], dated_history=True)
             return key, {'content': content, 'url': receipt['url'], 'retrieved_at': receipt['received_at']}
@@ -436,8 +436,15 @@ def holding_histories(underlyings, *, cutoff=None):
             code = getattr(error, 'code', None)
             return key, {'gap': 'NATIVE_READ_FAILED', 'error': 'HTTP_' + str(code) if code else type(error).__name__,
                          'url': spec['url'], 'checked_at': stamp()}
+    from . import listed_minutes
+    products = holding_sources(underlyings, cutoff=cutoff)
     with ThreadPoolExecutor(max_workers=5) as pool:
-        return dict(pool.map(read, holding_sources(underlyings, cutoff=cutoff).items()))
+        receipts = dict(pool.map(read, products.items()))
+        # Price only products whose actual regular feed overlaps the
+        # comparison window. Both currency series are shared by all legs.
+        _, extra = listed_minutes.requests(products, receipts, cutoff)
+        receipts.update(pool.map(read, extra.items()))
+        return receipts
 
 
 def _spot_days(rows, end):

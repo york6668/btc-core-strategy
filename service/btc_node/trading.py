@@ -20,7 +20,7 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business
                    'database.py', 'codec.py', 'schema.py', 'retention.py', 'collection.py', 'expiry_files.py', 'lifecycle.py', 'backup.py', 'catalog.py',
                    'reader_retention.py', 'reader_store.py', 'reader_prices.py', 'series.py', '__main__.py',
                    'failures.py', 'acceptance.py', 'fact_views.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
-                   'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'trading_decisions.py',
+                   'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'listed_minutes.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
                    'trading_public_report.py', 'trading_risk_seed.py', 'economic_inputs.py', 'hkex_statements.py',
@@ -214,6 +214,15 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
             if facts.get('missing_times'):
                 gaps[key] = {'reason': 'PARTIAL_COVERAGE', 'url': spec['url'], 'source': proof,
                              'missing_times': facts['missing_times'], 'checked_at': receipt['retrieved_at']}
+        from . import listed_minutes
+        pairs, pair_gaps = listed_minutes.compare(
+            sources, holding_histories, market['cutoff'], run['known_at'],
+            lambda **doc: register_evidence(db, run, **doc))
+        gaps.update(pair_gaps)
+        for asset, pair in pairs.items():
+            stock = inputs.get(asset, {}).get('underlying', {})
+            if stock.get('symbol') == pair['symbol'] and stock.get('currency') == 'HKD':
+                inputs[asset]['listed_minute'] = {**pair, 'session_source': stock['source']}
         burn = binance_prices.bnb_burn_share(inputs.get('BNB', {}))
         if burn:
             inputs['BNB']['fee_burn'] = burn

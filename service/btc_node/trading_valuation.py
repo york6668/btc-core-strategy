@@ -113,6 +113,7 @@ def requests(snapshot):
         entry = {'value': mark, 'unit': 'USDT', 'source': source, 'basis': 'REFERENCE',
                  'quote': str(mark)} if mark is not None and source else None
         out[asset] = {'entry': entry, 'drivers': list(fields), 'available': sorted(item), 'currency': 'USDT',
+                      **({'listed_comparison': item['listed_minute']} if item.get('listed_minute') else {}),
                       'price': mark, 'observed': observed, 'source': source, 'basis': basis,
                       'fee_exclusive_break_even': mark,
                       'unit': 'USDT', 'per_unit': asset,
@@ -326,6 +327,12 @@ def assess(db, asset, raw, sources, valuation, at):
             if report and (report['source'] not in sources or millis(report['known_at']) > millis(at)):
                 raise Conflict('the operating comparison needs its exact available original')
         output['operating_test'] = test
+    if pair := raw.get('listed_comparison'):
+        if (pair.get('basis') != 'TRADED_MINUTE_BEFORE_COSTS' or millis(pair['until']) > millis(at)
+                or len(pair['sources']) != 4 or any(ref not in sources for ref in
+                                                   [*pair['sources'], pair['session_source']])):
+            raise Conflict('bind the minute, both products, both currency ranges and the actual session')
+        output['listed_comparison'] = pair
     if raw.get('limitations'):
         output['limitations'] = {k: dec._text(v, 'limitation of the available measurement')
                                  for k, v in raw['limitations'].items() if k in facts}

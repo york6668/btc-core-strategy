@@ -474,6 +474,8 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 ## 公开提交
 
+港股同窗比较取 h.inputs(v,'标的.listed_minute') 的原股、代币、港元兑美元、USDT 兑美元和常规时段原件。price_ratio 是同一分钟内一枚代币折港元价格除以一股港元价的外界，使用四条区间的相反端点。先看 from、until、cutoff_lag_minutes 与成交覆盖，缺成交不填前值。不把分钟范围当作同时可成交价差。HISTORICAL_CONVERSION_UNIT 只证明上市资料曾公布的换股单位。单独核发行人、权属、返还、当期转换限制、交易和退出成本。不得用它们直接判定产品溢价可兑现或消除个人风险。
+
 逐产品核估值、主要反证与前轮实测。driver_requests 绑定本轮经营事实，提交 value_drivers.test、return_basis、return_pct 及可补证的 gaps。已经自动绑定的事实无需抄写。仅在 progress.action 为 REUSE_UNCHANGED_FINDINGS 且核对过原缺口后，reviewed 可加 value_drivers.reuse_gaps=true 替代 gaps。CHANGE_BASIS 时更换未解决的估值方法。用 TRX 的历史发行与流通、BFUSD 实测折溢价分别评价用途与风险，只有成交数据不能推断产品偿付和赎回。
 
 有新结构化原件用 `const {view,evidence}=await h.sources('facts1',原件数组)`。每项为 `{source,url,observed_at,retrieved_at,content}`，保留实际 HTTPS 原地址、观察时点、取得时点与原文。登记后核 view.changes.key 和新事实，再构成判断。正文或 URL 不能当作 evidence。缺件只限制相关结论。既有原件直接按有效引用取，不重复登记。
