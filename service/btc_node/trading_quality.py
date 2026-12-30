@@ -866,6 +866,49 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at):
             'unpriced': screen['unpriced'], 'comparison': measured}
 
 
+def _quoted_exit_test(case, weights, unit):
+    """Keep the conditional break-even from actual lots, separately from the mark screen.
+
+    Payment may be unverified. Never let it erase a measured counterfactual
+    or let a counterfactual supply funds, imply a forecast or qualify an order.
+    """
+    gaps = case.get('execution_gaps')
+    charges = case.get('charges') or {}
+    study = case.get('attribution') or {}
+    missing = study.get('missing') or []
+    if (not isinstance(gaps, dict) or set(gaps) - {'funding'}
+            or ('funding' in gaps and (not gaps['funding'] or
+                set(gaps['funding']) - {'VERIFY_AVAILABLE_FUNDS', 'SETTLEMENT_CURRENCY'}))
+            or case.get('price_basis') != 'OFFER' or case.get('depth_covers_size') is not True
+            or any(g['kind'] != 'IDEAL' for g in (case.get('price_gaps') or {}).values())
+            or case.get('exit_assumption') != 'SAME_VERIFIED_RATE_AND_FX'
+            or study.get('fee_basis') != 'QUOTED_SIZE' or charges.get('funding_unit') != unit
+            or charges.get('conversion') or not missing or not set(missing) < set(weights)
+            or set(case.get('fee_basis') or {}) != set(weights)
+            or any(basis != 'MAIN' for basis in case['fee_basis'].values())
+            or set(study.get('principal', {})) != set(weights)):
+        return None
+    scenarios = study.get('missing_exit_break_even') or {}
+    base = scenarios.get('BASE')
+    if not base or 'ADVERSE' not in scenarios:
+        return None
+    # The scenarios share a single purchase. The unspent lot remainder
+    # cancels against cash retention and must not be credited a second time.
+    required = {}
+    for name in ('BASE', 'ADVERSE', 'HOLDING_RISK'):
+        item = scenarios.get(name)
+        if item is None:
+            continue
+        if (item['currency'] != unit or item['debit'] != base['debit'] or item['unspent'] != base['unspent']
+                or Decimal(item['debit']) + Decimal(item['unspent']) != Decimal(case['amount'])):
+            return None
+        required[name] = item['required_net_exit']
+    return {'amount': case['amount'], 'currency': unit, 'assets': missing,
+            'horizon_days': case.get('horizon_days'),
+            'basis': case['exit_assumption'], 'debit': base['debit'], 'unspent': base['unspent'],
+            'funding_conditions': gaps.get('funding', []), 'required_net_exit': required}
+
+
 def small_entry_test(result, terms, cases, at):
     from .trading_comparison import monthly_paths, planning_scenarios, marginal_test
     small = min(cases, key=lambda c: Decimal(c['amount'])) if cases else None
@@ -873,8 +916,9 @@ def small_entry_test(result, terms, cases, at):
     policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']}}
     paths = monthly_paths(result['weights'], amount, {'amount': amount})
     study = planning_scenarios(policy, terms, paths, at)
+    quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
     return {**marginal_test(study, amount), 'unit_only': not small,
-            **({'pct': small['pct']} if small else {})}
+            **({'quoted_exit': quoted} if quoted else {}), **({'pct': small['pct']} if small else {})}
 
 
 def topup_tradeoff(row, result, terms, cases, at):

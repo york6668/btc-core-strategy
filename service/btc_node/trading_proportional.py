@@ -2512,6 +2512,29 @@ def entry_text(group):
     return ''.join(line if line.endswith(('。', '！', '？')) else line + '。' for line in words)
 
 
+def _entry_boundary(group):
+    """Show the conditional residual only when it explains a real ranking gap."""
+    if (group.get('decision') != 'UNRESOLVED' or group['recovery'].get('conditional')
+            or group['recovery'].get('missing_exit') or (group.get('exception') or {}).get('issue') != 'VALUE'):
+        return ''
+    trial = (group.get('entry_test') or {}).get('quoted_exit')
+    if not trial:
+        return ''
+    required = trial['required_net_exit']
+    scenarios = {'BASE': '基准', 'ADVERSE': '压力', 'HOLDING_RISK': '风险延续'}
+    target = '、'.join(trial['assets']) + (' 合计' if len(trial['assets']) > 1 else '')
+    values = []
+    for name, label in scenarios.items():
+        if name in required:
+            needed = Decimal(required[name])
+            values.append(f'{label}约 {needed:.5g}' if needed > 0 else label + '情景下其余标的已覆盖支出')
+    condition = '假设原币足额到账，' if trial['funding_conditions'] else ''
+    period = f"{trial['horizon_days']} 天后" if trial['horizon_days'] else '期末'
+    return (f"{condition}按原配比 {trial['amount']} {trial['currency']} 档和当前费率测算，"
+            f"{period}整组打平所需的 {target} 净回款（{trial['currency']}）为"
+            + '、'.join(values) + '。仅作测算，不占款。')
+
+
 def required_details(plan):
     if plan.get('decision_version') != 3:
         return []
@@ -2520,7 +2543,7 @@ def required_details(plan):
         if not group.get('recovery'):
             continue
         review = group['recovery']
-        if (review.get('edge_pct') or review.get('conditional') or review.get('missing_exit')
+        if (review.get('edge_pct') or review.get('conditional') or review.get('missing_exit') or _entry_boundary(group)
                 or (group.get('research_only') or {}).get('rule_review') == 'RECONSIDER'
                 or 'IMPAIRED' in review.get('constraints', ()) or 'RANGE_CROSSES_COST' in review.get('constraints', ())):
             detail = scenario_text(group, decision_only=True)
@@ -2581,6 +2604,9 @@ def scenario_text(group, *, decision_only=False):
             lines.append(f"按 {measured['amount']} {group['currency']} 档试算，{fees}相对本金约 "
                          f"{Decimal(band['low']):+.3g} 至 {Decimal(band['high']):+.3g} {group['currency']}，"
                          f"{'、'.join(band['assets'])} 缺少可信中枢，尚难区分买入与等待。")
+        boundary = _entry_boundary(group)
+        if boundary:
+            lines.append(boundary)
         hurdle = group['recovery'].get('missing_exit')
         if hurdle:
             scenario = '风险持续' if hurdle['case'] == 'HOLDING_RISK' else '基准'
