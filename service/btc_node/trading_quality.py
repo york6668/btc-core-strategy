@@ -1238,6 +1238,12 @@ def _increment_basis(trial):
     return {k: trial[k] for k in ('planned_date', 'source', 'plan_amount', 'unselected')}
 
 
+def cash_tokens(reason):
+    # Ignore grouping marks and percentages using the same digits.
+    tokens = re.findall(r'(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|\.\d|\s*[%％])', reason)
+    return {Decimal(token.replace(',', '')) for token in tokens}
+
+
 def _size_review(check, trial):
     """Bind one comparison to both amounts. A generic fee or data update cannot sign it."""
     if not trial:
@@ -1246,10 +1252,7 @@ def _size_review(check, trial):
     if (not _text(reason) or _text(reason) in {_text(check.get(k)) for k in ('tested', 'countercase', 'next', 'flip')}
             or _text(reason) == _text((check.get('conflict') or {}).get('balance'))):
         return
-    # Both inputs are canonical decimal cash amounts. Ignore grouping marks,
-    # a larger number containing the amount and a percentage using the same digits.
-    tokens = re.findall(r'(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|\.\d|\s*[%％])', reason)
-    cash = {Decimal(token.replace(',', '')) for token in tokens}
+    cash = cash_tokens(reason)
     if {Decimal(trial['first']), Decimal(trial['unselected'])} <= cash:
         return reason
 

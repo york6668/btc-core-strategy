@@ -219,7 +219,7 @@ def inspect_run(db, *, run_ref):
     for problem in sorted(set(issues)):
         if problem in repeated:
             area = ['cli_mcp_runtime', 'research_corrections']
-        elif problem in {'DECISION_REVIEW_FAILED', 'PORTFOLIO_BINDING_MISMATCH',
+        elif problem in {'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'PORTFOLIO_BINDING_MISMATCH',
                        'REPEATED_ADOPTION', 'REPEATED_REVIEW_WITHOUT_PROGRESS'}:
             area = ['personal_allocation', 'research_corrections']
         elif problem in {'MARKET_BINDING_MISSING', 'PORTFOLIO_MISSING', 'INCOMPLETE_DECISION',
@@ -248,8 +248,10 @@ def inspect_run(db, *, run_ref):
         # Keep the specific failed checks with the finding past routine
         # operation expiry. These are rule diagnostics or path names, never
         # a draft, a holding rationale or the underlying evidence body.
-        if problem in ('DECISION_REVIEW_FAILED', 'REPEATED_REVIEW_WITHOUT_PROGRESS'):
-            checks = result.get('decision_issues') if problem == 'DECISION_REVIEW_FAILED' else compared.get('stalled_checks')
+        if problem in ('DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'REPEATED_REVIEW_WITHOUT_PROGRESS'):
+            checks = {'DECISION_REVIEW_FAILED': result.get('decision_issues'),
+                      'ALTERNATIVE_REVIEW_FAILED': result.get('alternative_issues'),
+                      'REPEATED_REVIEW_WITHOUT_PROGRESS': compared.get('stalled_checks')}[problem]
             if checks:
                 state['defects'][index]['review_checks'] = list(dict.fromkeys(checks))
         if problem == 'REPEATED_ADOPTION' and not state['defects'][index].get('adoption_review'):
@@ -734,7 +736,7 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
         errors.append('ACCOUNT_BINDING_MISSING')
     portfolio = db.one('SELECT version,method_version,digest FROM entity_versions WHERE entity_key=%s AND source_ref=%s '
                        'ORDER BY version DESC LIMIT 1', (key('PLAN', trading_portfolio.OBJECT_ID), run_ref))
-    decision_issues = []
+    decision_issues, alternative_issues = [], []
     if not portfolio:
         errors.append('PORTFOLIO_MISSING')
     else:
@@ -748,6 +750,9 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             decision_issues = check_decision(db, result, at=pin['finished_at'])
             if decision_issues:
                 errors.append('DECISION_REVIEW_FAILED')
+            alternative_issues = trading_portfolio.alternative_issues(result.get('member_reviews', {}), result['decisions'])
+            if alternative_issues:
+                errors.append('ALTERNATIVE_REVIEW_FAILED')
     target = trading.destination(db)
     feedback = snapshot.get('feedback_assessment') or {}
     outcome = feedback.get('outcome')
@@ -791,4 +796,5 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             'published': len(page_notices), 'visible_notices': sum(1 for row in page_notices if (row or {}).get('state') == 'VISIBLE'),
             'notice_states': [(row or {}).get('state', 'NO_RECEIPT') for row in page_notices],
             **({'decision_issues': decision_issues} if decision_issues else {}),
+            **({'alternative_issues': alternative_issues} if alternative_issues else {}),
             'run_ref': run_ref, 'release': pin['commit']}

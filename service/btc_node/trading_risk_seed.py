@@ -80,7 +80,7 @@ def _choice_text(subject, record, scope):
     if paragraph is not None:
         return paragraph
     name = _label(subject, policy, scope.get(subject))
-    decisions = {'CONTINUE': '继续', 'DEFER': '本轮暂缓，月内复核', 'SKIP': '本月跳过', 'PARTICIPATE': '参与', 'WAIT': '等待', 'AVOID': '回避',
+    decisions = {'CONTINUE': '继续', 'DEFER': '该期暂缓，按期复核', 'SKIP': '跳过该期定投', 'PARTICIPATE': '参与', 'WAIT': '等待', 'AVOID': '回避',
                  'UNRESOLVED': '待复评', 'KEEP': '维持', 'REDUCE': '减持', 'EXIT': '退出', 'HEDGE': '对冲',
                  'NO_POSITION': '未持有'}
     selection = decisions.get(choice['decision'], choice['decision'])

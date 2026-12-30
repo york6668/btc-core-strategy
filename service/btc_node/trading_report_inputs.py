@@ -182,7 +182,7 @@ def prior_position(db, destination, position, at):
 
 def position_explanation(record, previous, edit=None, *, material_quotes=()):
     """Report the selected price judgement; compare directions only against an actual display."""
-    from .trading_delivery import position_action, position_transition
+    from .trading_delivery import position_action, position_transition, states_flat_action
     ref = binding(record)
     previous_id = previous and previous['report_id']
     if edit is not None:
@@ -223,6 +223,8 @@ def position_explanation(record, previous, edit=None, *, material_quotes=()):
                     break
         reason = ' '.join(parts)
     summary = {'decision': ref, 'market': payload['market'], 'reason': reason}
+    if states_flat_action(record, reason):
+        summary['action_in_reason'] = True
     change = position_transition(record, previous)
     if change:
         summary.update(transition=change, previous_report_id=previous_id)

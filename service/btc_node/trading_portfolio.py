@@ -1109,6 +1109,53 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews):
         raise ValueError(' | '.join(issues))
 
 
+def ranking_reference(record, policy, portfolio, at):
+    """Recall the same plan's economic alternatives, never old funding or orders."""
+    payload = record['payload']
+    previous, result = payload['policy'], payload['result']
+    if (policy.get('kind') != 'MONTHLY' or previous.get('kind') != 'MONTHLY'
+            or not policy.get('planned_date') or policy['planned_date'] != result.get('planned_date')
+            or not policy.get('basis') or any(policy.get(k) != previous.get(k) for k in ('basis', 'budget', 'currency'))
+            or (policy.get('inputs') or {}).get('weights') != previous.get('weights')
+            or not result.get('valid_until') or millis(result['valid_until']) <= millis(at)
+            or result.get('amount') is None or result.get('runner_up_amount') is None
+            or not result.get('comparison_at_price') or decisions.assessment_gap(payload)
+            or not portfolio or portfolio['payload'].get('decisions', {}).get(payload['subject']) != decisions.binding(record)):
+        return
+    return {'review_only': True, 'version': record['version'], 'currency': policy['currency'],
+            'planned_date': result['planned_date'], 'decision': result['decision'], 'amount': result['amount'],
+            'runner_up_amount': result['runner_up_amount'], 'source': (result.get('case_basis') or {}).get('source'),
+            'branches': [{k: b[k] for k in ('amount', 'when')}
+                         for b in result['comparison_at_price'].get('branches', ())]}
+
+
+def alternative_issues(reviews, members):
+    """Verify changes to the next-best or conditional sizes, independently of a stable first choice."""
+    from .trading_quality import _text, cash_tokens
+    reasons, issues = {}, []
+    for subject, row in reviews.items():
+        change = row.get('alternative_changes')
+        if not change or subject not in members:
+            continue
+        reason = row.get('reason') or ''
+        branches = change.get('conditional_amounts') or {}
+        affected = set(branches.get('before', ())) ^ set(branches.get('after', ()))
+        if runner := change.get('runner_up_amount'):
+            affected.add(runner['after'])
+        cited = cash_tokens(reason)
+        if any(word in reason for word in ('零档', '零额', '本期不投', '本期零', '归零')):
+            cited.add(Decimal(0))
+        missing = [v for v in sorted(affected, key=Decimal) if Decimal(v) not in cited]
+        if row.get('relation') != 'REVISE' or not _text(reason) or missing:
+            issues.append(subject + ' 同期首选不变。用 REVISE 说明改变备选或条件档 '
+                          + '、'.join(missing or sorted(affected)) + ' 的新证据与经济取舍')
+        reasons.setdefault(_text(reason), []).append(subject)
+    for same in reasons.values():
+        if len(same) > 1:
+            issues.append('、'.join(same) + ' 共用换档说明。分别核对原条件和该组实际变化，不能以账户刷新代替')
+    return issues
+
+
 def compare_members(database, prior_refs, records, reuse, reviews):
     """Bind each author's economic comparison to the actual previous and adopted choices."""
     if not isinstance(reviews, dict) or not reviews.keys() <= records.keys():
@@ -1170,6 +1217,8 @@ def compare_members(database, prior_refs, records, reuse, reviews):
                 raise ValueError('reprice the independent monthly opportunity within its existing allowance')
             row.update(relation=relation, reason=reason.strip())
         compared[subject] = row
+    if issues := alternative_issues(compared, records):
+        raise Conflict('。'.join(issues))
     return compared
 
 
@@ -1374,7 +1423,11 @@ def joint_choice(conclusion, arguments, records, assessed):
         elif policy['kind'] == 'OPPORTUNITY':
             order['asset'] = policy['asset']
         instructions[subject] = order
-    return {'preferred': conclusion, **choice, 'response_needed': arguments['response_needed'], 'members': instructions,
+    # Keep the author's independent conclusion for validation and review.
+    # For a complete decision the public actions have one signed source.
+    display = {'action_source': 'MEMBERS'} if instructions and all(
+        r['kind'] in ('MONTHLY', 'TOPUP', 'OPPORTUNITY') for r in instructions.values()) else {}
+    return {'preferred': conclusion, **choice, **display, 'response_needed': arguments['response_needed'], 'members': instructions,
             'spot': {k: v for k, v in assessed['spot_discipline'].items()
                      if k in ('decision', 'reductions', 'unresolved_assets', 'sale_terms', 'release_preferences', 'also_holding')}}
 

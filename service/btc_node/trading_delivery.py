@@ -1373,6 +1373,22 @@ def silent_hedge_review(record, *, at, current):
     return _main_hedge_line(payload, position_action(record), None, brief=True)
 
 
+_NO_OPEN = '暂不开保护'
+
+
+def states_flat_action(record, reason):
+    # Only this exact standalone decision repeats the full current action.
+    # Retain qualified explanations, both branches and account uncertainty.
+    payload = record['payload']
+    policy, result = payload['policy'], payload['result']
+    return (reason.startswith(_NO_OPEN + '。') and reason.endswith(('。', '！', '？'))
+            and policy.get('position_account') == 'MAIN' and policy.get('position_status') == 'ABSENT'
+            and policy.get('review_focus') == trading_decisions.SHORT_REVIEW and bool(policy.get('futures_refresh'))
+            and (payload.get('account_basis') or {}).get('basis_revision', 0) >= 3
+            and not result.get('conditional_actions') and 'research_price' in (result.get('unit_assessment') or {})
+            and position_action(record) == 'KEEP')
+
+
 def _main_hedge_line(payload, choice, transition, *, brief=False):
     status = payload['policy']['position_status']
     unit = payload['result'].get('unit_assessment') or {}
@@ -1416,7 +1432,7 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
                 when = utc(confirmation['as_of']).astimezone(DAY).strftime('%m/%d %H:%M JST')
                 prefix = f"主账户 {when} 核为" + ('空仓。' if status == 'ABSENT' else '有空单。')
             if status == 'ABSENT':
-                action = '考虑新开保护' if choice == 'INCREASE' else '暂不开保护'
+                action = '考虑新开保护' if choice == 'INCREASE' else _NO_OPEN
             else:
                 premise = '若仍持有空单，' if prior == 'PRESENT' else '有空单时，'
                 action = (premise if branches else '') + {
@@ -1555,6 +1571,17 @@ def explained_position(record, explanation):
     if not explanation:
         return position_line(record)
     text = ' '.join(explanation[key] for key in ('reason', 'comparison') if key in explanation)
+    if explanation.get('action_in_reason'):
+        # Preserve the signed reason as one contiguous passage. A saved
+        # explanation without this layout keeps its historical rendering.
+        if not states_flat_action(record, explanation['reason']):
+            raise Conflict('verify the adopted direction before combining the position action and reason')
+        line = position_line(record, transition=explanation.get('transition'))
+        prefix = _futures_observation(record['payload']['policy'])
+        opening = prefix + _NO_OPEN + '。'
+        if not line.startswith(opening):
+            raise Conflict('the displayed account premise or action differs from the adopted reason')
+        return prefix + _text(text, 'reviewed position explanation').strip() + ' ' + line[len(opening):]
     return position_line(record, text, transition=explanation.get('transition'), legacy='market' not in explanation)
 
 

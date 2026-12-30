@@ -515,6 +515,7 @@ def choice_text(choice, *, document=None):
         text = text.strip()
         return text if text.endswith(('。', '！', '？', '.')) else text + '。'
 
+    structured = choice.get('action_source') == 'MEMBERS'
     actions, pending, schedule = [], [], {}
     for row in choice['members'].values():
         if row['kind'] == 'TOPUP':
@@ -555,14 +556,17 @@ def choice_text(choice, *, document=None):
             else:
                 actions.append(row['asset'] + {'WAIT': '等待', 'AVOID': '回避', 'UNRESOLVED': '金额未定'}[row['decision']] + '。')
     if pending:
-        actions.append('、'.join(pending) + '的额外补仓金额未定。')
+        actions.append('、'.join(pending) + '的额外补仓金额未定' + ('，本次不新增占款。' if structured else '。'))
     by_day = {}
     for (day, phrase), labels in schedule.items():
         unit = '各' if len(labels) > 1 and phrase[0].isdigit() else ' '
         by_day.setdefault(day, []).append('、'.join(labels) + unit + phrase)
     actions[:0] = [day + ' 定投建议为' + '，'.join(values) + '。' for day, values in by_day.items()]
     actions.append(spot_action(choice['spot']))
-    first = sentence(choice['preferred'])
+    # A reworded action or a second set of rounded totals can contradict
+    # the actual date, amount or restriction. Do not parse the author's
+    # prose to recover these terms. Earlier choices retain their own lead.
+    first = '' if structured else sentence(choice['preferred'])
     details = ''.join(line for line in actions if line not in first)
     return (first + details + '\n\n' + sentence(_lead_reason(choice, document)) + sentence(choice['switch_when'])
             + '\n\n' + sentence(response_text(choice))

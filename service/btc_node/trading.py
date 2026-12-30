@@ -1312,6 +1312,12 @@ def personal_context(db, run, release):
             # Keep the transaction identity for replacement and any open
             # reviews. Never expose an obsolete recommendation as a choice.
             visible[subject] = reference(record)
+            # New account facts withdraw the prior recommendation. Keep the
+            # independently adopted contingency amounts available for reappraisal.
+            if state.get('account_scope_changed'):
+                prior = trading_portfolio.ranking_reference(record, scope[subject], portfolio, run['known_at'])
+                if prior:
+                    state['prior_ranking'] = prior
             hidden = True
         elif subject in current_baskets:
             visible[subject] = current_baskets[subject]

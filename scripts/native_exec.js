@@ -1333,6 +1333,10 @@
           source_count:sources.length,details:'base.run_originals.sources'};
         return {...common,closed_hour:view.closed_hour,windows:comparison(view.windows),pending:view.pending_forecasts,prior,
           market_binding:w.market_binding,live_books:w.live_books,regular_closes:w.regular_closes,
+          // Completed fund history and an independently quoted regular
+          // close can have different dates. Never synthesize one from the other.
+          ...(w.fund_histories ? {fund_histories:Object.fromEntries(Object.entries(w.fund_histories)
+            .map(([symbol,row])=>[symbol,row && pick(row,['last_session','close_usd','source'])]))} : {}),
           replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           ...(w.research_paragraphs?.length ? {findings_review:'上期多句观察在 '+w.research_paragraphs.join('、')+
@@ -1345,6 +1349,7 @@
           valuation_keys:[...Object.keys(previous.valuations),...Object.keys(w.valuation_facts || {})],
           other_assessments:w.other_assessments,
           paths:{...(w.valuation_review?.reviewable.length ? {reviewable:'work.previous.valuations'} : {}),
+                 ...(w.fund_histories ? {fund_histories:'work.fund_histories[标的] 直接取 last_session、close_usd、source。与 regular_closes 逐日核对。'} : {}),
                  observations:'work.valuation_facts',original_fields:['current_market','payload','result','valuations'],
                  prior_assessments:'current_market.payload.result.assessments',writing:'writing',index:'source_index'},
           writing:pick(writing,['copy_ready','public_risk_updates','legacy_review_required','market_review','condition_reviews']),
@@ -1663,18 +1668,25 @@
       }
       return rows;
     }
+    function cashTokens(why) {
+      const amounts=typeof why==='string' && why.match(/(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|\.\d|\s*[%％])/gu);
+      return new Set((amounts || []).map(s=>Number(s.replaceAll(',',''))));
+    }
     function priorMonthly(w,subject) {
-      const old=w.members?.[subject]?.previous, policy=w.policies?.[subject];
+      const member=w.members?.[subject], old=member?.previous, policy=w.policies?.[subject];
+      const history=w.review?.[subject]?.prior_ranking;
+      if (!old && history?.review_only===true && history.version===member?.expected_version &&
+          history.planned_date && history.planned_date===policy?.planned_date && history.currency===policy.currency)
+        return history;
       if (!old?.planned_date || old.planned_date!==policy?.planned_date || old.currency!==policy.currency ||
           old.amount==null || old.runner_up_amount==null || !old.comparison_at_price) return;
       return {...pick(old,['decision','amount','runner_up_amount','opportunity_cost']),
         branches:old.comparison_at_price.branches || []};
     }
-    function monthlyChange(w,item,review,problems) {
+    function monthlyChange(w,item,review,problems,reasons) {
       const subject=item.subject, old=priorMonthly(w,subject), r=item.result;
       if (!old || old.decision!==r?.decision || r.planned_date!==w.policies[subject].planned_date ||
-          r.amount==null || Number(old.amount)!==Number(r.amount) || !r.comparison_at_price ||
-          review?.relation==='REVISE') return;
+          r.amount==null || Number(old.amount)!==Number(r.amount) || !r.comparison_at_price) return;
       const amounts=rows=>Array.isArray(rows) ? [...new Set(rows.map(x=>Number(x?.amount)))].sort((a,b)=>a-b) : [];
       const before=amounts(old.branches), after=amounts(r.comparison_at_price.branches);
       const alt=amounts(r.comparisons).filter(x=>x!==Number(r.amount));
@@ -1683,8 +1695,21 @@
       if (runner!=null && Number(old.runner_up_amount)!==Number(runner))
         diffs.push('最强备选 '+old.runner_up_amount+' → '+runner);
       if (before.join()!==after.join()) diffs.push('条件档 '+(before.join('、')||'无')+' → '+(after.join('、')||'无'));
-      if (diffs.length) problems.push(subject+' 同期首选未变，'+diffs.join('，')+
-        '。复核原条件、证据和等待代价。确有调整时在 member_reviews 用 REVISE 说明原因，不能只记重报价。');
+      if (!diffs.length) return;
+      if (review?.relation==='REVISE' && typeof review.reason==='string') {
+        const why=review.reason.replace(/\s+/gu,'').replace(/[。；，,.]+$/u,'');
+        if (why && reasons) {
+          if (reasons.has(why)) problems.push(reasons.get(why)+'、'+subject+' 共用换档说明。各组分别核原条件和实际变化。');
+          else reasons.set(why,subject);
+        }
+        const cited=cashTokens(review.reason);
+        if (/零档|零额|本期不投|本期零|归零/u.test(why)) cited.add(0);
+        const changed = [...before,...after].filter(a=>before.includes(a)!==after.includes(a));
+        if (runner!=null && Number(old.runner_up_amount)!==Number(runner)) changed.push(Number(runner));
+        if (why && changed.every(a=>cited.has(a))) return;
+      }
+      problems.push(subject+' 同期首选未变，'+diffs.join('，')+
+        '。核实原条件，仍成立的保留。确有调整时在 member_reviews 用 REVISE 写明改变的金额、新证据和取舍。');
     }
     const pricedReleases=new WeakMap();
     function releaseReview(spot,quotes) {
@@ -1868,7 +1893,7 @@
         binding:'有持仓来源时省略 quote 自动绑定当前完整 assessment，不能用标价代替。robustness 用一段文字对比较优退出与保留用途。' +
           '情景写 assumption、returns_pct、cash_pct、cost_basis。见 scenario_keys。returns_pct 逐资产，costs 按最终比较各金额档及研究路径。收益已扣费才用 net_returns=true 替代 costs。' +
           'price_basis 可省略，指定时仅选本组 price_keys 中的全键。case_basis、ranking_basis 和补仓 recovery.basis 用本组 valuation/ 全键或 {source}。fee_sensitivity 仅按上个周期估算。comparison_only 是两次签名读数的共同部分，仅比经济选择，执行先对账。',
-        compare:'prior_ranking 是同一计划日的已采纳比较。重评条件，不照抄旧价。首选不变但最强备选或条件金额变化时，核明经济依据并在 member_reviews 用 REVISE 说明。先答在正常交割可退出的情形下，当前用途、增量和风险哪一边更有利。历史 stress 按同一产品实际天数重施于现敞口，residual_test 为未估部分实测，期限不匹配不能外推。' +
+        compare:'prior_ranking 仅供复评同一期原条件。账户变化时仍核各档，保留有效条件，勿沿用旧报价和资金。首选未变而备选或条件金额变更时，在各组 member_reviews 用 REVISE 写明变动金额（含零档）、新证据和经济取舍。先答在正常交割可退出的情形下，当前用途、增量和风险哪一边更有利。历史 stress 按同一产品实际天数重施于现敞口，residual_test 为未估部分实测，期限不匹配不能外推。' +
           '缺净价不妨碍比较有事实支持的风险取舍。主动等待须有更好的当下用款方案或实际风险代价，报价缺口本身不能推出等。' +
           'monthly.before_costs 是已估腿费前变化，' +
           'current.full_minus 是现时同费率下足额减各档，缺项只算打平门槛。drivers 可核风险，但压力损失本身不能指定行动。' +
@@ -3212,7 +3237,7 @@
         ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。原样本 path.perp_levels 只核完整五分钟成交触价和收盘，不能证明盘口越界或持续可成交。滚动时点或换价本身不发通知。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
         ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
           reassess_when:'从 result.risk 选完整的经济改判条件。逐价监测留在 unit_assessment。'},
-          omit_only_if:'result.reason 已是 KEEP 比较的整句摘录，且 result.risk 全文适合直接展示。'}} : {}),
+          default_focus:'h.hedge 默认逐字采用本次 result.reason 和 result.risk。需要精简时显式选完整原句。'}} : {}),
         alternative:'unit_assessment.protection.alternative 从以上动作选最强备选的代码，与本次 decision 不同。'};
     }
     function hedgeJudgement(work, result) {
@@ -3233,7 +3258,12 @@
       if (!allowed.includes(result.unit_assessment?.protection?.alternative))
         issues.push(options.alternative+' 可选 '+allowed.join('、'));
       if (issues.length) throw error('NOT_SUBMITTED','hedge_advice',issues.join(' '));
-      return {...result,direction_comparison:reasons};
+      // When flat, the author's complete current reason and change
+      // condition are valid source passages. Never rewrite a selection.
+      const useOriginal = options.when_KEEP && result.decision === 'KEEP' && !result.conditional_actions &&
+        !Object.hasOwn(result,'report_focus') && ['reason','risk'].every(k=>typeof result[k]==='string' && result[k].trim());
+      return {...result,direction_comparison:reasons,
+        ...(useOriginal ? {report_focus:{reason:result.reason,reassess_when:result.risk}} : {})};
     }
     async function hedge(label, key, item) {
       if (!key) throw Error('bind the personal work key');
@@ -3419,8 +3449,7 @@
           };
           if (paired) {
             const why=ex.size_tradeoff ?? ex.outcome, id=normalize(why);
-            const amounts=typeof why==='string' && why.match(/(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|\.\d|\s*[%％])/gu);
-            const cash=new Set((amounts || []).map(s=>Number(s.replaceAll(',',''))));
+            const cash=cashTokens(why);
             if (!id || used.includes(id) || [ex.conflict?.balance,old.prior_size_reason].map(normalize).includes(id) ||
                 !cash.has(Number(paired.first)) || !cash.has(Number(paired.unselected)))
               problem('比较定投未追加部分 '+paired.unselected+' 和首批 '+paired.first+
@@ -3804,12 +3833,12 @@
           if (!issues.includes(issue)) issues.push(issue);
       }
       issues.push(...timingIssues(body,w.report_timing),...releaseProblems(w.spot || {},assessed));
-      const delta = body.compensation, problems = issues;
+      const delta = body.compensation, problems = issues, rankingReasons = new Map();
       for (const entry of body.decisions) {
         const r=entry.result || {}, k=entry.subject;
         if (monthly.has(k)) {
           monthlyReferences(w,entry,problems);
-          monthlyChange(w,entry,reviews[k],problems);
+          monthlyChange(w,entry,reviews[k],problems,rankingReasons);
         }
         const testRisk=(key,source,trade)=>{
           if (!trade) return;

@@ -1357,7 +1357,7 @@ def _ranking_basis(database, selected, anchor, at, *, field='comparison_at_price
 
 def _monthly_reason(policy, choice, rationale):
     group = '／'.join(policy['inputs']['weights'])
-    action = {'DEFER': '月内暂缓', 'SKIP': '结束本月计划', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
+    action = {'DEFER': '暂缓该期定投', 'SKIP': '跳过该期定投', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
     unit = policy['currency']
     deadline = '，复评期限 ' + choice['defer_until'] if choice.get('defer_until') else ''
     constraint = choice.get('account_constraint')
