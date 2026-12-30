@@ -131,7 +131,15 @@ def cloud_reviews(previous, updates, run, *, db=None):
             if old and (source['channel'] != old['channel'] or completed != utc(old['completed_at'])):
                 raise Conflict('the original review identity or completion time changed')
         fields = {k: decisions._text(row[k], 'cloud review ' + k) for k in CLOUD_REVIEW['required'] if k != 'source'}
-        retained[key] = {'source': source, **fields, 'reviewed_at': at}
+        # The native adapter can recover a missing original message id.
+        # Resolving the source alone is not a new economic review.
+        if (old and not old['partial'] and not old.get('message_id') and source.get('message_id')
+                and source == {**old, 'message_id': source['message_id']}
+                and prior[key]['disposition'] == 'PENDING'
+                and all(prior[key].get(k) == v for k, v in fields.items())):
+            retained[key] = {**prior[key], 'source': source}
+        else:
+            retained[key] = {'source': source, **fields, 'reviewed_at': at}
     return list(retained.values())
 
 

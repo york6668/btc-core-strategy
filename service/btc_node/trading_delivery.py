@@ -3334,8 +3334,8 @@ def _unassigned_reprice(item, destination):
             and item.get('trigger_ref') == ref['digest'] and item.get('obligation_id') == _obligation_id(item))
 
 
-def _reprice_pair(item, origin, adopted, row, base_id, line):
-    """Same authoring round, facts and action. Only the cited risk changed."""
+def _same_reprice(item, origin, adopted, base_id, line):
+    """Anchor a revision to adjacent decisions in one authoring round."""
     left, right = origin['payload'], adopted['payload']
     earlier = item['change']
     policy = left['policy']
@@ -3355,6 +3355,13 @@ def _reprice_pair(item, origin, adopted, row, base_id, line):
             or earlier['base_report_id'] != base_id or earlier['after'] not in left['result']['reason']
             or earlier['after'] in line):
         return False
+    return True
+
+
+def _reprice_pair(item, origin, adopted, row, base_id, line):
+    if not _same_reprice(item, origin, adopted, base_id, line):
+        return False
+    earlier, right = item['change'], adopted['payload']
     change = row.get('change') or {}
     return (row.get('decision') == trading_decisions.binding(adopted)
             and row.get('trigger_ref') == adopted['digest'] and row.get('obligation_id') == _obligation_id(row)
@@ -3362,6 +3369,50 @@ def _reprice_pair(item, origin, adopted, row, base_id, line):
             and utc(item['created_at']) < utc(row['created_at']) and adopted['known_ms'] <= millis(row['created_at'])
             and set(change) == set(earlier) and all(change[k] == earlier[k] for k in earlier if k != 'after')
             and change['after'] and change['after'] in right['result']['reason'] and change['after'] in line)
+
+
+def _revised_reason(db, item, origin, adopted, base_id):
+    # A whole replaced rationale is distinguishable from an independent warning
+    # or a cited fragment. Verify the exact previous display at the time it arose.
+    earlier = item['change']
+    left, right = origin['payload']['result'], adopted['payload']['result']
+    if (not base_id or earlier['base_report_id'] != base_id or earlier['after'] != left.get('reason')
+            or not all(r.get('reason') and r.get('risk') and (r.get('report_focus') or {}).get('reason') == r['reason']
+                       and r['report_focus'].get('reassess_when') == r['risk'] for r in (left, right))
+            or right['reason'] in earlier['before'] or direction_change(origin, adopted) != 'SAME'):
+        return None
+    from .trading_report_inputs import position_explanation
+    explanation = position_explanation(adopted, None)
+    line = explained_position(adopted, explanation)
+    if (not _same_reprice(item, origin, adopted, base_id, line)
+            or any(right[k] not in explanation['reason'] for k in ('reason', 'risk'))):
+        return None
+    base = _by_id(db, base_id, REPORT)['payload']
+    if (not base.get('publication') or base.get('position_line') != earlier['before']
+            or not _confirmed_edition(db, base, item['destination'], item['created_at'])
+            or not _intact_edition(db, base)
+            or trading_report.displayed_modules(base['document'])['allocation'].get(item['subject']) != earlier['before']):
+        return None
+    return base['publication'], explanation
+
+
+def renewed_direction_change(db, destination, base, adopted):
+    """Carry an existing report duty through a reprice, even if the action did not change."""
+    rows = list(_records(db, destination))
+    if any('obligation_id' not in o for o in rows):
+        return None
+    notices = [o for o in rows if o.get('subject') == trading_policy.POSITION_SUBJECT]
+    if len(notices) != 1 or not _unassigned_reprice(notices[0], destination):
+        return None
+    item = notices[0]
+    ref = item['decision']
+    if ref['version'] + 1 != adopted['version'] or item['change']['base_report_id'] != base['report_id']:
+        return None
+    origin = Entities(db).get('PLAN', ref['object_id'], version=ref['version'])
+    if (origin and origin['source_ref'] == adopted['source_ref'] and trading_decisions.binding(origin) == ref
+            and origin['known_ms'] <= millis(item['created_at'])
+            and _revised_reason(db, item, origin, adopted, base['report_id'])):
+        return {**item['change'], 'after': adopted['payload']['result']['reason']}
 
 
 def draft_revisions(db, destination, run_ref, status, base_id, position, prior):
@@ -3406,6 +3457,32 @@ def _repriced_notice(db, item, origin, adopted, report):
             matches.append(identifier)
     if len(matches) == 1:
         return matches[0]
+
+
+def _read_back_revision(db, item, origin, adopted, report, body, active):
+    """Recover a pre-draft revision that did not get its own notification."""
+    page = report.get('publication') or {}
+    doc = report['document']
+    base_id = doc.get('base_report_id')
+    feedback = report.get('feedback_assessment') or {}
+    if (not page or report.get('text_match') != 'EXACT' or report.get('supersedes')
+            or feedback.get('report_id') != report['report_id'] or feedback.get('base_report_id') != base_id
+            or feedback.get('outcome') != 'REPORT_REQUIRED'
+            or sorted(map(encode, feedback.get('decisions', ()))) != sorted(map(encode, report['decisions']))
+            or feedback.get('obligation_ids') != sorted(report['obligation_ids'])
+            or any(o.get('subject') == item['subject'] and o != item for o in active)
+            or any(_by_id(db, key, OBLIGATION)['payload'].get('subject') == item['subject']
+                   for key in report['obligation_ids'])
+            or item['change']['after'] in body or not _intact_edition(db, report)):
+        return False
+    revised = _revised_reason(db, item, origin, adopted, base_id)
+    if not revised:
+        return False
+    previous, explanation = revised
+    return (all(previous.get(k) and page.get(k) == previous[k] for k in ('page_id', 'owner'))
+            and page['sequence'] == previous['sequence'] + 1
+            and doc.get('position_explanation') == explanation
+            and _visible_allocation(doc, item['subject'], report['position_line'], body))
 
 
 def reconcile_direction_updates(db, destination, at, *, confirmed=None):
@@ -3458,11 +3535,19 @@ def reconcile_direction_updates(db, destination, at, *, confirmed=None):
                 if _unassigned_reprice(item, destination):
                     successor = _repriced_notice(db, item, origin, adopted, report)
                     if successor:
-                        proof = {'source': 'REPRICED_BEFORE_DRAFT', 'superseded_by': successor, 'report_id': key,
-                                 'decision': trading_decisions.binding(adopted), 'receipt_ref': assistant['record_ref'],
-                                 'checked_at': receipt['checked_at']}
-                        _put(db, identifier, notice, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
-                             'Same-run repricing replaced the unsent risk before drafting', active=False)
+                        proof = {'source': 'REPRICED_BEFORE_DRAFT', 'superseded_by': successor}
+                    else:
+                        try:
+                            if not _read_back_revision(db, item, origin, adopted, report,
+                                                       _restore_links(assistant['body']), active):
+                                continue
+                        except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+                            continue
+                        proof = {'source': 'REASSESSED_BEFORE_DRAFT'}
+                    proof.update(report_id=key, decision=trading_decisions.binding(adopted),
+                                 receipt_ref=assistant['record_ref'], checked_at=receipt['checked_at'])
+                    _put(db, identifier, notice, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
+                         'Same-run repricing replaced the unsent risk before drafting', active=False)
                     continue
                 if not _same_direction_basis(origin, adopted):
                     continue

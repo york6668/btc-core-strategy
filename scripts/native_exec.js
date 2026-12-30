@@ -147,6 +147,19 @@
       !has(before, key) || JSON.stringify(before[key]) !== JSON.stringify(value)));
     return {changed, removed};
   }
+  // peek stores Markdown soft breaks and alignment, read_thread may render
+  // the same table without them. Never normalize words, amounts or links.
+  const comparable = value => value.trim().split(/\r?\n/).map(line => {
+    const s = line.trimEnd().replace(/\\([+._*\-])/g, '$1')
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^()\s]+)\)/g, '\uE200url\uE202$1\uE202$2\uE201')
+      .replace(/<Link ref="([A-Za-z0-9_-]+)" title="([^"]*)"\s*\/>/g, '\uE200url\uE202$2\uE202$1\uE201')
+      .replace(/<Link ref="([A-Za-z0-9_-]+)">([^<>\n]+)<\/Link>/g, '\uE200url\uE202$2\uE202$1\uE201')
+      .replace(/<Link url="(https?:\/\/[^"\s<>()]+)">([^<>\n]+)<\/Link>/g, '\uE200url\uE202$2\uE202$1\uE201')
+      .replace(/<[Cc]ite ref="([A-Za-z0-9_-]+)"\s*\/>/g, '\uE200cite\uE202$1\uE201')
+      .replace(/<[Cc]ite refs=\{(\["[A-Za-z0-9_-]+"(?:,\s*"[A-Za-z0-9_-]+")*\])\}\s*\/>/g,
+        (_, refs) => '\uE200cite\uE202' + JSON.parse(refs).join('\uE202') + '\uE201');
+    return /^\s*\|(?:\s*:?-+:?\s*\|)+$/.test(s) ? s.replace(/:?-+:?/g, '---') : s;
+  }).join('\n');
   // A later run with no published text can hide an earlier alert in peek.
   // A ChatGPT turn may group many scheduled messages. Its time identifies
   // only the final reply, never the other items or a run's completion time.
@@ -161,19 +174,6 @@
     const time = v => /(?:Z|[+-]\d\d:\d\d)$/.test(v) ? Date.parse(v) : NaN;
     const original = runs.latest_result;
     const excerpt = original?.content_text?.trim();
-    // peek stores Markdown soft breaks and alignment, read_thread may render
-    // the same table without them. Never normalize words, amounts or links.
-    const comparable = value => value.trim().split(/\r?\n/).map(line => {
-      const s = line.trimEnd().replace(/\\([+._*\-])/g, '$1')
-        .replace(/\[([^\]\n]+)\]\((https?:\/\/[^()\s]+)\)/g, '\uE200url\uE202$1\uE202$2\uE201')
-        .replace(/<Link ref="([A-Za-z0-9_-]+)" title="([^"]*)"\s*\/>/g, '\uE200url\uE202$2\uE202$1\uE201')
-        .replace(/<Link ref="([A-Za-z0-9_-]+)">([^<>\n]+)<\/Link>/g, '\uE200url\uE202$2\uE202$1\uE201')
-        .replace(/<Link url="(https?:\/\/[^"\s<>()]+)">([^<>\n]+)<\/Link>/g, '\uE200url\uE202$2\uE202$1\uE201')
-        .replace(/<[Cc]ite ref="([A-Za-z0-9_-]+)"\s*\/>/g, '\uE200cite\uE202$1\uE201')
-        .replace(/<[Cc]ite refs=\{(\["[A-Za-z0-9_-]+"(?:,\s*"[A-Za-z0-9_-]+")*\])\}\s*\/>/g,
-          (_, refs) => '\uE200cite\uE202' + JSON.parse(refs).join('\uE202') + '\uE201');
-      return /^\s*\|(?:\s*:?-+:?\s*\|)+$/.test(s) ? s.replace(/:?-+:?/g, '---') : s;
-    }).join('\n');
     // The thread renderer can escape an ampersand in prose where peek has
     // the literal character. Compare only, preserving the original message.
     const extendsExcerpt = (text, fragment) => {
@@ -230,7 +230,11 @@
         }
         if (item?.type === 'agentMessage' && item.id?.trim() && item.text?.trim()) {
           const partial = Boolean(item.truncated) || item.text.length >= limit;
-          if (excerpt && !extendsExcerpt(item.text, excerpt)) return;
+          if (excerpt) {
+            if (original.content_truncated === true) {
+              if (!extendsExcerpt(item.text, excerpt)) return;
+            } else if (partial || comparable(item.text) !== comparable(excerpt)) return;
+          }
           return {source:{channel, run_id:row.id, completed_at:row.completed_at, partial},
                   text:item.text, message_id:item.id};
         }
@@ -284,6 +288,37 @@
       cursor = page.page.nextCursor;
       if (!cursor) return;
     }
+  }
+
+  function sameReview(original, source) {
+    return ['channel','run_id','completed_at'].every(k=>original[k] && original[k]===source[k]) &&
+      ['task_id','conversation_id','message_id'].every(k=>!original[k] || original[k]===source[k]);
+  }
+  // Enrich only the identity of an already complete open review. Never
+  // infer a new judgement or upgrade an excerpt without reading it.
+  function bindReviewReceipts(body, prior, receipts) {
+    if (!receipts?.length || (body.cloud_reviews!=null && !Array.isArray(body.cloud_reviews))) return body;
+    const updates = [...(body.cloud_reviews || [])];
+    let changed = false;
+    for (const row of prior || []) {
+      const old = row.source;
+      if (row.disposition!=='PENDING' || !old.run_id || old.message_id || old.partial!==false) continue;
+      const hits = receipts.filter(s=>sameReview(old,s) && s.message_id && s.partial===false &&
+        old.task_id===s.task_id && old.conversation_id===s.conversation_id);
+      if (hits.length!==1) continue;
+      const index = updates.findIndex(r=>r?.source?.run_id===old.run_id);
+      const current = index<0 ? row : updates[index];
+      if (!sameReview(current.source,hits[0]) || current.source.partial!==false ||
+          current.source.message_id || current.source.task_id!==old.task_id ||
+          current.source.conversation_id!==old.conversation_id) continue;
+      const updated = {...current,source:{...current.source,message_id:hits[0].message_id}};
+      if (index<0) {
+        delete updated.reviewed_at;
+        updates.push(updated);
+      } else updates[index]=updated;
+      changed=true;
+    }
+    return changed ? {...body,cloud_reviews:updates} : body;
   }
 
   // Read only after the caller has obtained this run's private context. Neither
@@ -388,7 +423,26 @@
         }
         const source = {channel, ...origin, run_id:r.run_id, completed_at:r.completed_at, partial:r.content_truncated};
         if (runs.last_run?.id !== r.run_id) gaps[channel] = 'OLDER_RESULT';
-        items.push({source, text:r.content_text});
+        // Peek can omit the native message id. Bind it while the run still
+        // owns the turn's timestamp, only on a full, equivalent original.
+        const prior = personal.work?.cloud_reviews?.find(row=>row.source.run_id===r.run_id);
+        const exact = prior?.source?.message_id ? prior.source : publication.confirmed_replies?.[r.run_id];
+        let verified;
+        if (!source.partial && (!prior || prior.disposition==='PENDING')) {
+          try {
+            if (exact?.message_id && sameReview(source,exact)) verified=await pendingReview(current,exact,read);
+            else verified=await reviewFromThread(current,channel,read);
+          } catch { /* A usable native result does not require a second read. */ }
+        }
+        if (verified?.source.partial===false && verified.source.run_id===source.run_id &&
+            verified.source.completed_at===source.completed_at) {
+          if (comparable(r.content_text)!==comparable(verified.text)) {
+            gaps[r.run_id]='ORIGINAL_CONTENT_CONFLICT';
+            continue;
+          }
+          source.message_id=verified.message_id;
+          items.push({source,text:verified.text,message_id:verified.message_id});
+        } else items.push({source,text:r.content_text});
       } catch { gaps[channel] = 'DETAIL_UNAVAILABLE'; }
     }
     // Only the verified end of this same, truncated native message can
@@ -409,11 +463,29 @@
       item.coverage={original_message_id:s.message_id,verified_at:c.at,visible_chars:c.visible_chars,
         native_prefix_chars:c.prefix_chars,overlap:anchor};
     }
+    // An empty newer publication can reveal the very original that the
+    // pending lookup could not find. Resolve that one gap after reading all
+    // pages, without erasing the channel's newer missing publication.
+    const candidates=items.splice(0);
+    for (const item of candidates) {
+      const s=item.source;
+      const prior=(personal.work?.cloud_reviews || []).filter(row=>row.disposition==='PENDING' &&
+        row.source.run_id===s.run_id);
+      const ref=publication.confirmed_replies?.[s.run_id];
+      if (prior.length>1 || prior.some(row=>!sameReview(row.source,s)) || (ref && !sameReview(ref,s)) ||
+          candidates.filter(other=>other.source.run_id===s.run_id).length>1) {
+        gaps[s.run_id]='ORIGINAL_IDENTITY_CONFLICT';
+        continue;
+      }
+      items.push(item);
+      if (prior.length===1 && s.message_id && !s.partial && gaps[s.run_id]==='ORIGINAL_UNAVAILABLE' &&
+          ['task_id','conversation_id'].every(k=>s[k] && s[k]===prior[0].source[k])) {
+        delete gaps[s.run_id];
+      }
+    }
     const recovered = items.filter(({source:s}) => !s.partial && (personal.work?.cloud_reviews || []).some(row => {
       const old = row.source;
-      return row.disposition === 'PENDING' && old.partial === true && old.channel === s.channel &&
-        old.run_id === s.run_id && old.completed_at === s.completed_at &&
-        ['task_id','conversation_id','message_id'].every(k=>!old[k] || old[k] === s[k]);
+      return row.disposition === 'PENDING' && old.partial === true && sameReview(old,s);
     }));
     return {items,gaps,recovered};
   }
@@ -865,10 +937,11 @@
       if (result.exit_code !== 0) throw Error('EDITION_UNAVAILABLE');
       return JSON.parse(raw);
     }
-    async function syncPolicy(version,rotated=false) {
+    async function syncPolicy(version,rotated=false,forReview=false) {
       const slot = id('agreement');
       const saved = load(slot);
-      if (!rotated && version && saved?.version === version && !saved.pending) return saved;
+      if (!rotated && version && saved?.version === version && !saved.pending &&
+          !(forReview && saved.reload_reply)) return saved;
       let view;
       try {
         const snapshot = await projection('--mirror');
@@ -885,6 +958,15 @@
         view = {...view,pending:/^(PAGE_[A-Z_]+|EDITION_[A-Z_]+)$/.test(e?.message) ? e.message : 'CHECK_ORIGINAL'};
         delete view.verified_sequence;
       }
+      // The continuation contains original text. It may only live in
+      // this call. Keep native identifiers in the run receipt.
+      const refs=Object.entries(view.confirmed_replies || {});
+      if (refs.some(([,r])=>r.continuation)) {
+        const safe={...view,reload_reply:true,confirmed_replies:Object.fromEntries(
+          refs.map(([k,{continuation,...ref}])=>[k,ref]))};
+        store(slot,safe);
+        return forReview ? view : safe;
+      }
       store(slot,view);
       return view;
     }
@@ -892,11 +974,19 @@
       const edition = personal?.policy_status?.policy_version?.version;
       if (!edition || !personal?.market || !personal.account_snapshot?.reference)
         throw Error('read the bound personal phase before external review');
-      const policy = await syncPolicy(edition);
+      const policy = await syncPolicy(edition,false,true);
       const [result, history] = await Promise.all([cloudReviews(personal,policy,channels),
         get('personal',{review_reports:true}).catch(()=>null)]);
       const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
       const {items,gaps,recovered} = result;
+      const receiptKey=id('review-receipts:'+pin.commit);
+      const checked=channels ?? Object.keys(policy.sources || {});
+      const receipts=(load(receiptKey) || []).filter(s=>!checked.includes(s.channel));
+      for (const {source} of items) {
+        if (source.message_id && !source.partial && pending.some(r=>!r.source.partial &&
+            !r.source.message_id && sameReview(r.source,source))) receipts.push(source);
+      }
+      store(receiptKey,receipts);
       const report = history?.latest, yesterday = history?.yesterday;
       if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
       if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
@@ -917,6 +1007,8 @@
       return {summary,items,recovered,gaps,pending,history};
     }
     async function get(name, params={}) {
+      if (name==='source' && Array.isArray(params?.digests) && !Object.hasOwn(params,'project_macro'))
+        params={...params,project_macro:true};
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
         "Read an existing public source with h.get('source',{digest})");
       if (name === 'feedback' && params && Object.hasOwn(params,'view'))
@@ -934,10 +1026,12 @@
         result.agreement = {...result.agreement,...policy};
         delete result.agreement.sources;
         delete result.agreement.confirmed_replies;
+        delete result.agreement.reload_reply;
       }
       if (name === 'personal' && params.view === 'work' && result.changes?.key)
         currentReviews = {key:result.changes.key, reviews:copy(result.work?.spot?.decision_reviews || {}),
           evidence:result.work?.spot?.conflict_evidence, policies:result.work?.policies,
+          sameIndex:result.work?.spot?.comparison_review?.same_index,
           economic:result.work?.spot?.economic_exits, marketEnd:result.work?.market_valid_until};
       if (name === 'personal' && params.view === 'work' && result.work?.policies &&
           !result.work.previous && usableMenu(result.changes) && (!params.key || params.key === result.changes.key))
@@ -1451,7 +1545,7 @@
           'required_if_unresolved','awaiting_outcome','reassess']);
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options',
-          'repair_due','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
+          'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
         coverage,decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','balances','eligible',
           'eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','spot_settlement']),
@@ -1537,6 +1631,7 @@
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
           current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
           entry_test:priced.entry_test || w.entry_screens?.[subject],first_comparison:priced.first_comparison,
+          ...(priced.sizing_basis ? {sizing_basis:priced.sizing_basis,comparison_base:priced.comparison_base} : {}),
           ...(!priced.entry_test?.purchase_costs && !w.entry_screens?.[subject]?.purchase_costs &&
               screen.purchase_costs ? {purchase_costs:screen.purchase_costs} : {}),
           product:accessView(priced.product_observations || w.product_observations?.[subject]),
@@ -1545,7 +1640,7 @@
           price_keys:priceKeys(terms,Object.keys(terms).filter(k=>terms[k]?.assets?.some?.(a=>keys.includes(a)))),
           ...(partial ? {mixed:'已有可用持有依据。未估腿单独处理，只能分开判断时可用 PARTIAL。'} : {}),
           ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,
-            sizing_basis:priced.sizing_basis,valid_until:priced.reused_until} :
+            valid_until:priced.reused_until} :
             {no_cases:quotes.gaps?.[subject] || priced.comparison?.gaps || '未取到整组档位，核单腿和资金。参考每百单位，不能当作报价'})};
       }
       const spot=w.spot || {};
@@ -1556,7 +1651,7 @@
       const summary={groups,holdings,wallet_review:walletReview(spot),options:spot.assessment_scope?.required && spotOptions(personal),
         exits:spot.economic_exits,spot_sales:quotes.spot_sales,observations:spot.conflict_evidence,
         exposures:w.planning_funds?.exposures,
-        previous:due,repair_due:spot.repair_due,operating:Object.fromEntries(Object.entries(operations).map(([key,r])=>
+        previous:due,repair_due:spot.repair_due,comparison_review:spot.comparison_review,operating:Object.fromEntries(Object.entries(operations).map(([key,r])=>
           [key,{...pick(r,['comparison','test','fee_exclusive_break_even','progress','return_status']),
             ...(r.supply_tests?.circulation ? {circulating:pick(r.supply_tests.circulation,['basis','end','end_bnb','days'])} : {}),
             ...(r.supply_tests?.pools ? {pool_changes:{...pick(r.supply_tests.pools,['change_bnb','residual_bnb']),
@@ -1580,6 +1675,8 @@
           '若有 quoted_exit，按该档实付和同费率看未估腿合计需净收回多少才整组打平。以此挑战等待和小额两边。不能用毛回报替代，未核到账只限支付。' +
           'relative_cash 固定 BTC 各情景，每个 filters 依次对应 net_minus_cash 同序的费后净增减。按原对齐最高、平移峰值与排除峰段比较，勿加总重叠样本、估概率或推断未来上限。' +
           'first_comparison 是同样资金等不到触发时的对照。covered_only 仍留未估腿现金，不能拆组下单。' +
+          'unpriced_stress 的 whole 含存量。increment 只算首批相对不加仓，已估腿承压、汇率和卖费固定。' +
+          'change_at_par_pct 是其余腿从当前标记价同幅变动至增量打平的百分比，不能按存量亏损决定首批。' +
           'purchase_costs 按实际同配比扣款与买入费重算冻结情景。after_buy 对照持有现金，other_cost_limit 是剩余总成本空间，same_exit_fee 仅假设卖出再付同额。' +
           'over_smaller 用同样总资金比较历史同权两档，余款按面值。adverse_mix_at_par_pct 是两种情景刚好打平时的压力权重，不能当概率。历史金额和费用不作当前报价。' +
           '按价格和风险独立选本期金额、额外首批或主动等待、存量保留或减量，列明强备选及改判点。' +
@@ -1654,6 +1751,7 @@
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         economic_exits:view.work.spot?.economic_exits,
         decision_reviews:view.work.spot?.decision_reviews, repair_due:view.work.spot?.repair_due,
+        comparison_review:view.work.spot?.comparison_review,
         decision_exceptions:'首选、备选和变化条件优先。仅经济上仍无法排序的月供 result、补仓组或单项持仓写 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at,if_clear:{more,less},conflict:{more,less,balance}}。' +
           '对照 decision_reviews。已到期或换方法仍未解决时，outcome 写本项实测结果和剩余冲突。新比较在 tested 和 conflict 内引用，不把重复观察计作第二期。' +
           'conflict 两项引用 observations 的不同本组键，至少一项属于争议标的。balance 说明为何按实测得失连小额或附条件都分不出首选。' +
@@ -1667,6 +1765,7 @@
           [key,{previous_reason:row.gap,...omit(row,['gap','evidence','limitations','mark_limits'])}])),
         holding_review:'每项含 assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations。' +
           'countercase 写最强反证，tradeoff 比较净退出、改用资金与放弃的收益，分别区别于改判条件和持有理由。' +
+          'comparison_review.reassess 中上次跨持仓共用整套判断的项，按各自底层经营、收益来源和退出净值重评。same_index 只共用指数冲击，各自核费用、数量及退出。' +
           '非现货倾向减少但执行受限时用 PREFER_REDUCTION，给 release={route,quantity,minimum_net_usd}、robustness 和 report_impact，核放弃用途和最低净额。未决可省略 report_impact，由实际冲突和改判点生成。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
           'review_due 或原件变化时复核，来源见 work.spot.open_questions。' +
           (view.work.spot?.assessment_scope?.mark_limits ?
@@ -1696,6 +1795,30 @@
         prior_topup_sources:Object.fromEntries(Object.entries(view.work.prior_topup?.groups || {})
           .map(([key,row])=>[key,row.decisive_source ?? null])),
         member_review:'用本次各组 recovery.basis.source 对照 prior_topup_sources，换关键产品或改变条款时在 member_reviews 说明。不能仅记 REPRICE。复用只用 CONTINUE、READY 或 UNRESOLVED。'};
+    }
+    // Only project the reading copy. Keep timestamps as keys and retain
+    // nulls, the exact source mapping and every venue-specific column.
+    function windowTables(window) {
+      if (!window?.venues || Array.isArray(window.venues) || typeof window.venues!=='object') return window;
+      const table=part=>{
+        if (!part?.rows || Array.isArray(part.rows) || typeof part.rows!=='object') return part;
+        const rows=Object.entries(part.rows);
+        if (rows.length<2 || rows.some(([,r])=>!r || Array.isArray(r) || typeof r!=='object')) return part;
+        const fields=Object.keys(rows[0][1]);
+        if (!fields.length || rows.some(([,r])=>Object.keys(r).length!==fields.length ||
+            fields.some(f=>!Object.hasOwn(r,f))) || Object.hasOwn(part,'fields') || Object.hasOwn(part,'row_key'))
+          return part;
+        const timed=rows.every(([at,r])=>r.time===at);
+        const columns=fields.filter(f=>!timed || f!=='time');
+        const sources=part.sources;
+        const times=rows.map(([at])=>at);
+        return {...part,...(timed ? {row_key:'time'} : {}),fields:columns,
+          rows:Object.fromEntries(rows.map(([at,r])=>[at,columns.map(k=>r[k])])),
+          ...(Array.isArray(sources) ? {sources:sources.map(s=>Array.isArray(s?.times) &&
+            s.times.length===times.length && s.times.every((at,i)=>at===times[i]) &&
+            !Object.hasOwn(s,'all_rows') ? {...omit(s,['times']),all_rows:true} : s)} : {})};
+      };
+      return {...window,venues:Object.fromEntries(Object.entries(window.venues).map(([k,v])=>[k,table(v)]))};
     }
     async function brief(input,{full=false}={}) {
       const addition = input?.checks && input.view && !input.work ? input : null;
@@ -1736,9 +1859,11 @@
         };
         // Preserve each original observation and its actual use window. The current
         // quote rows, valuation requirements and prior fund-flow table are on work.
-        const extra = addition && {observations:addition.observations,quote_gaps:addition.gaps,
-          matched_books:Object.keys(addition.books || {}),macro:addition.checks.macro,
-          writing:addition.checks.writing,expand:'原件索引与基金行见 o.checks。盘口见 sheet.live_books。'};
+        const extra = addition && {observations:full ? addition.observations : addition.observations.map(windowTables),
+          quote_gaps:addition.gaps,matched_books:Object.keys(addition.books || {}),macro:addition.checks.macro,
+          writing:addition.checks.writing,expand:'窗口按各场 fields 读 rows，时间为行键，all_rows 表示覆盖所有行，null 不能当零。原行在 o.observations。' +
+            '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
+            '宏观原表和时点在 supplement.macro.originals。批量读取 digests 自动展开原表，勿重复打印压缩文件。'};
         return {sheet:work,...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
       }
       const sampleDue = view.protection_due?.items?.length;
@@ -2416,7 +2541,12 @@
       '只用新到期的完整 DAILY 或 changes 中仍有实质变化的 UPDATE，重审当前有效依据。原尝试和原义务不动。' +
       '只替换确未发送的旧稿。核稿和授权后按主任务用 h.deliver 核原请求、前段和末条，首次明确许可后才实际派发一次并回读。';
     async function writing() {
-      const view = await get('feedback',{writing_inputs:true});
+      const raw = await get('feedback',{writing_inputs:true});
+      // The obligation ledger remains intact. A replaced clause cannot be
+      // selected alongside its replacement in either draft view.
+      const view = raw.prior_revisions && Array.isArray(raw.due_obligation_ids) ?
+        {...raw,due_obligation_ids:raw.due_obligation_ids.filter(id=>
+          !Object.hasOwn(raw.prior_revisions,id) || !raw.due_obligation_ids.includes(raw.prior_revisions[id]))} : raw;
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
       return {view,summary:{...feedbackView(view,'draft'),
@@ -2790,7 +2920,7 @@
         .map(e=>[e.subject,normalize(e.result.gap)]));
       const monthlySwitches=new Set(body.decisions.flatMap(e=>[e?.result?.comparison_at_price?.switch_when,
         e?.result?.risk_acceptance?.switch_when]).map(normalize).filter(Boolean));
-      const repeated=new Map(), outcomes=new Map();
+      const repeated=new Map(), outcomes=new Map(), holdTests=new Map();
       const checkException=(row,key,path,end)=>{
         if (row?.decision!=='UNRESOLVED') return;
         const ex=row.exception, fields=['asset','tested','countercase','flip','next','review_at'];
@@ -2960,6 +3090,14 @@
       for (const [key,row] of Object.entries(body.spot_discipline?.assessments || {})) {
         if (!row || typeof row !== 'object') { problem('持仓评估用对象',key); continue; }
         const fields=['reason','countercase','alternative','tradeoff','reconsider_when','limitations'];
+        if (context.sameIndex && row.decision==='HOLD' && row.basis!=='OBSERVED_SIZE' && Array.isArray(row.assets)) {
+          const terms=['countercase','tradeoff','reconsider_when'].map(k=>normalize(row[k]));
+          if (terms.every(Boolean)) {
+            const id=JSON.stringify(terms);
+            if (!holdTests.has(id)) holdTests.set(id,[]);
+            holdTests.get(id).push(row.assets);
+          }
+        }
         checkException(row,key,'holding/'+row.assets?.[0],context.marketEnd);
         if (row.decision==='UNRESOLVED' && text(row.report_impact) && !row.report_impact.includes('待核')) {
           const id='impact:'+normalize(row.report_impact);
@@ -2978,6 +3116,11 @@
         for (const [a,b] of [['countercase','reconsider_when'],['tradeoff','reason']]) {
           if (text(row[a]) && text(row[a]) === text(row[b])) problem(a+' 重复使用 '+b,key);
         }
+      }
+      for (const rows of holdTests.values()) {
+        const assets=[...new Set(rows.flat())].sort();
+        if (rows.length>1 && assets.length>1 && !context.sameIndex.some(g=>assets.every(a=>g.includes(a))))
+          issues.push(assets.join('、')+' 对不同持仓共用了整套反证、资金取舍和改判条件。按各自价值和同量净退出复核');
       }
       for (const names of riskCases.values()) if (names.length>1)
         issues.push(names.join('、')+' 完整复用了同一风险取舍。分别比较风险、放弃的上行与改判条件');
@@ -3240,6 +3383,7 @@
         }
         issue.quote = value;
       }
+      body=bindReviewReceipts(body,w.cloud_reviews,load(id('review-receipts:'+pin.commit)));
       return put('portfolio_decision',label,{...body,spot_discipline:spot,decisions:entries, reuse,
                  member_reviews:reviews, market:w.market, expected_version:w.expected_version},key);
     }
@@ -3376,7 +3520,9 @@
           result.groups[basket].first_comparison={
             amount:lot.amount,pct:lot.pct,break_even:trial.break_even,
             ...(partial ? {covered_only:pick(partial,['amount','assets','cash_held','after_same_exit_fee'])} : {}),
-            ...(trial.unvalued_stress ? {unpriced_stress:trial.unvalued_stress.first} : {})};
+            ...(trial.unvalued_stress ? {unpriced_stress:{...trial.unvalued_stress.first,
+                existing_per_pct_drop_usd:trial.unvalued_stress.existing_per_pct_drop_usd,
+                increment:trial.unvalued_stress.increment}} : {})};
         }
       }
       if (active.length) result.comparison_fields = {

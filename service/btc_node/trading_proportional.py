@@ -680,7 +680,7 @@ def _unvalued_stress(case, funds, at):
         return
     fees = case['charges']
     fx = risk['valuation_fx']
-    held = added = outlay = Decimal(0)
+    held = added = outlay = principal = Decimal(0)
     rows = {}
     try:
         cutoff = millis(at)
@@ -712,12 +712,26 @@ def _unvalued_stress(case, funds, at):
             # The entry fee already reduces net quantity. Only repeat the exit fee here.
             held += qty * price
             added += net * price
+            principal += debit * Decimal(fx['price_usd'])
             outlay += (debit + exit_fee) * Decimal(fx['price_usd'])
             rows[asset] = {'existing_usd': amount_text(qty * price), 'added_usd': amount_text(net * price),
                            'quantity_as_of': pos['quantity_as_of'], 'mark_as_of': pos['mark_as_of']}
     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
         return  # An older snapshot may lack dated, observed quantities or marks.
-    sensitivity = {'by_asset': rows, 'existing_per_pct_drop_usd': amount_text(-held / 100)}
+    if added <= 0 or not risk.get('added_change_usd'):
+        return
+    # The loss on the existing holding is borne under both choices.
+    # Keep it out of the marginal break-even for the new lot. Reuse the
+    # measured fee convention and the very same horizon, FX and fills.
+    change = Decimal(risk['added_change_usd']) + added - outlay
+    sensitivity = {'by_asset': rows, 'existing_per_pct_drop_usd': amount_text(-held / 100),
+                   'increment': {'assets': sorted(rows),
+                                 'if_marks_unchanged_usd': amount_text(change),
+                                 'per_pct_drop_usd': amount_text(-added / 100),
+                                 # No sale of the unpriced legs means no fee for selling them.
+                                 'no_residual_recovery_usd': amount_text(Decimal(risk['added_change_usd']) - principal),
+                                 'change_at_par_pct': amount_text(-change * 100 / added),
+                                 'basis': 'COVERED_ADVERSE_SAME_FX_AND_EXIT_FEE'}}
     for label, count in (('first', 1), ('same_size_twice', 2)):
         partial = Decimal(risk[label]['covered_change_usd'])
         sensitivity[label] = {
@@ -898,7 +912,8 @@ def _compare_relative_history(db, result, cases, market, run_ref):
 def _retain_partial_comparison(group, cases):
     """Expose an existing sensitivity to the reviewer, without declaring a discount or changing the action."""
     review = group['recovery']
-    if group['decision'] == 'UNRESOLVED' and 'VALUATION_UNKNOWN' in review.get('constraints', ()):
+    unpriced = {'VALUATION_UNKNOWN', 'VALUATION_PARTIAL'}.intersection(review.get('constraints', ()))
+    if group['decision'] == 'UNRESOLVED' and unpriced:
         for case in sorted(cases, key=lambda c: Decimal(c['amount'])):
             hurdle = case.get('attribution', {}).get('missing_exit_break_even', {})
             if not hurdle or case.get('execution_gaps') or any(
@@ -913,7 +928,7 @@ def _retain_partial_comparison(group, cases):
                 review['missing_exit'] = {'amount': case['amount'], 'case': scenario,
                                           'assets': case['attribution']['missing'], **hurdle[scenario]}
                 break
-    if (not cases or group['decision'] != 'UNRESOLVED' or 'VALUATION_UNKNOWN' not in review.get('constraints', ())
+    if (not cases or group['decision'] != 'UNRESOLVED' or not unpriced
             or review.get('conditional') or group.get('research_only')):
         return
     case = min(cases, key=lambda c: Decimal(c['amount']))
@@ -1917,6 +1932,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             result['holding_evidence'] = holding_evidence(basket['weights'], terms)
             if action != 'BUY':
                 result['entry_test'] = small_entry_test(result, terms, cases, at, account=policy.get('account_view'))
+            trading_recovery.comparison_coverage(result, cases)
             result['economics'] = decision_factors(row, result, cash, cases, access)
             if action == 'UNRESOLVED' and not conditional_preference(result):
                 result['exception'] = exception(row, basket['weights'], at, judgement['valid_until'], path=group)
@@ -2046,6 +2062,13 @@ def group_changes(before, after):
             left, right = prior.get(key), current.get(key)
             if key in ('risk_value_gaps', 'valuation_gaps', 'constraints'):
                 left, right = sorted(left or ()), sorted(right or ())
+                if key == 'constraints':
+                    # These remain the same open limitations. Compare
+                    # directions, valuation, actual gaps and restrictions
+                    # independently. More precise scope alone is no alert.
+                    def limitations(values):
+                        return sorted(trading_recovery.UNRESOLVED_LIMITS.get(v, v) for v in values)
+                    left, right = limitations(left), limitations(right)
             if left != right:
                 diff.add(key)
         if diff:
@@ -2071,6 +2094,12 @@ _LIMIT_NAMES = {'RIGHTS': '产品权利', 'CREDIT': '对手方履约', 'EXIT': '
 
 
 def _constraint_label(value):
+    if value == 'FUNDING_CONDITIONAL':
+        return '预留后有条件测算金额，实际支付另核'
+    if value == 'EXPOSURE_SENSITIVITY':
+        return '已测部分压力和其余敞口敏感度，整组压力仍不完整'
+    if value == 'COMPARISON_BEFORE_COSTS':
+        return '已有费前对照，缺完整含费比较'
     if value.endswith(('_UNKNOWN', '_BLOCKED', '_PARTIAL')):
         key, status = value.rsplit('_', 1)
         label = {'COMPARISON': '整组比较', 'ACCESS': '产品准入', **_LIMIT_NAMES}[key]

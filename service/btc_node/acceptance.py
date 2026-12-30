@@ -174,7 +174,8 @@ def inspect_run(db, *, run_ref):
                        n.get('run_ref') and n['run_ref'] != run_ref for n in notices):
                 continue
             area = ['report_delivery']
-        elif problem in {'REPORT_NOT_CONFIRMED', 'DELIVERY_RECEIPT_MISMATCH', 'DAILY_REPORT_OVERDUE'}:
+        elif problem in {'REPORT_NOT_CONFIRMED', 'DELIVERY_RECEIPT_MISMATCH', 'DAILY_REPORT_OVERDUE',
+                         'FEEDBACK_OVERDUE'}:
             area = ['report_delivery']
         else:
             # Temporary in-flight work stays on its actual reconciliation path.

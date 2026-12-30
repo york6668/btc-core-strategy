@@ -551,6 +551,32 @@ def _conflict(check, path, assets, evidence):
     return {k: allowed[k]['proof'] for k in refs}
 
 
+def shared_holding_tests(discipline):
+    """Detect an entire repeated decision test, never a shared premise alone."""
+    from .trading_accounts import COMMON_EXPOSURES
+    tests = {}
+    for row in discipline.get('assessments', {}).values():
+        if row.get('decision') != 'HOLD' or row.get('basis') == 'OBSERVED_SIZE':
+            continue
+        terms = tuple(_text(row.get(k)) for k in ('countercase', 'tradeoff', 'reconsider_when'))
+        if all(terms):
+            tests.setdefault(terms, []).append(set(row.get('assets', ())))
+    repeated = []
+    for rows in tests.values():
+        assets = set().union(*rows)
+        if len(rows) > 1 and len(assets) > 1 and not any(assets <= set(g) for g in COMMON_EXPOSURES.values()):
+            repeated.append(sorted(assets))
+    return repeated
+
+
+def holding_review_scope(discipline, required):
+    from .trading_accounts import COMMON_EXPOSURES
+    live = set(required)
+    common = [sorted(live.intersection(g)) for g in COMMON_EXPOSURES.values() if len(live.intersection(g)) > 1]
+    review = sorted(live.intersection(a for group in shared_holding_tests(discipline) for a in group))
+    return {'same_index': common, 'reassess': review}
+
+
 def issues(portfolio, members, *, at=None, observations=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
     errors = [asset + ' 同轮已核全量在现货且可用，不能仍按小额现货或解除抵押推导选择。重核同量退出成本及持有价值'
@@ -583,6 +609,9 @@ def issues(portfolio, members, *, at=None, observations=None):
     for names in reused.values():
         if len(names) > 1:
             errors.append('、'.join(names) + ' 完整复用了同一风险取舍。按各自期限、增量敞口与最强备选重评')
+    for assets in shared_holding_tests(portfolio.get('spot_discipline', {})):
+        errors.append('、'.join(assets) + ' 对不同持仓共用了整套反证、资金取舍和改判条件。'
+                      '按各自持有依据、同量退出净额和最强替代用途复核')
     challenges = {}
     for name, item in portfolio.get('spot_discipline', {}).get('assessments', {}).items():
         impact = _text(item.get('report_impact'))

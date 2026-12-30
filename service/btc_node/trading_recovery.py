@@ -386,6 +386,9 @@ def position_review(weights, funds, at):
             row['coverage'] = 'EMPTY'
             continue
         mark = Decimal(row.get('price_usd', '0'))
+        if mark > 0 and row.get('quantity') is not None:
+            row.update(marked_value_usd=decisions._amount_text(Decimal(row['quantity']) * mark),
+                       coverage='MARKED_ONLY')
         purchase = position.get('last_observed_purchase')
         if purchase and millis(purchase['at']) <= cutoff and mark > 0 and Decimal(purchase['unit_cost_usd']) > 0:
             row['last_purchase'] = {**purchase, 'mark_vs_purchase_pct': decisions._amount_text(
@@ -415,6 +418,7 @@ def position_review(weights, funds, at):
             else:
                 # Even an unchanged quantity cannot rule out trading in the gap.
                 row['historical_basis'] = unit
+                row['coverage'] = 'HISTORICAL_ONLY'
         if row['coverage'] != 'COMPLETE':
             gaps.append(asset)
             if position.get('gap'):
@@ -633,6 +637,33 @@ def _classify(row, result, terms, cases, base, access, cash):
     else:
         assessment = review['stance']
     return assessment
+
+
+# For change detection these are refinements of the same open
+# restriction. They cannot authorize a purchase or imply a return.
+UNRESOLVED_LIMITS = {'FUNDING_CONDITIONAL': 'FUNDING_UNKNOWN',
+                     'VALUATION_PARTIAL': 'VALUATION_UNKNOWN',
+                     'EXPOSURE_SENSITIVITY': 'EXPOSURE_UNKNOWN',
+                     'COMPARISON_BEFORE_COSTS': 'COMPARISON_UNKNOWN'}
+
+
+def comparison_coverage(result, cases):
+    """Preserve measurements at adoption even when settlement is unavailable."""
+    review = result.get('recovery') or {}
+    if not review.get('constraints'):
+        return
+    entry = result.get('entry_test') or {}
+    coverage = Decimal(entry.get('coverage_pct') or 0)
+    measured = {}
+    if result.get('sizing_basis') == 'CONDITIONAL' and Decimal(result.get('comparison_base') or 0) > 0:
+        measured['FUNDING_UNKNOWN'] = 'FUNDING_CONDITIONAL'
+    if 0 < coverage < 100 and entry.get('unpriced'):
+        measured['VALUATION_UNKNOWN'] = 'VALUATION_PARTIAL'
+    if not cases and coverage == 100 and entry.get('unit_only') and entry.get('covered_change'):
+        measured['COMPARISON_UNKNOWN'] = 'COMPARISON_BEFORE_COSTS'
+    if any((c.get('research_only', {}).get('unvalued_stress') or {}).get('increment') for c in cases):
+        measured['EXPOSURE_UNKNOWN'] = 'EXPOSURE_SENSITIVITY'
+    review['constraints'] = [measured.get(code, code) for code in review['constraints']]
 
 
 def _sizing(review, raw, candidate):

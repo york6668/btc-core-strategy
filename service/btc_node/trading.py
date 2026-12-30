@@ -1334,7 +1334,10 @@ def personal_context(db, run, release):
                                                                       explain=True)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
-    from .trading_quality import conflict_evidence, next_reviews, review_input
+    from .trading_quality import conflict_evidence, holding_review_scope, next_reviews, review_input
+    comparison = holding_review_scope((portfolio or {}).get('payload', {}).get('spot_discipline', {}),
+                                      holding_view['assessment_scope']['required'])
+    holding_view['comparison_review'] = comparison
     observations = conflict_evidence(inputs, holding_view, run['known_at'])
     holding_view['conflict_evidence'] = {key: {k: v for k, v in fact.items() if k != 'proof'}
                                          for key, fact in observations.items()}
@@ -1350,7 +1353,7 @@ def personal_context(db, run, release):
     if (active and (not trading_portfolio.sale_current(db, active, run)
                     or discipline.get('basis') != holding_view.get('basis') or
                     discipline.get('risk_basis') != holding_risk_basis(holding_view, inputs, run['known_at'])) or
-            hidden or (scenario_review or {}).get('missing_portfolio_effects') or
+            hidden or comparison['reassess'] or (scenario_review or {}).get('missing_portfolio_effects') or
             active and decisions.joint_reason_gap(active['payload']['conclusion'], {s: r for s, r in records.items() if r},
                                                  scenarios=trading_portfolio.scenario_effects(active['payload']))):
         usable_plan = None
@@ -2525,6 +2528,16 @@ def _compare_personal(db, run, release, params):
     return {'comparisons': results}
 
 
+def _macro_receipt(run, digest, meta, original, query):
+    if (meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest
+            or not isinstance(original, dict)
+            or any(meta.get(k) != original.get(k) for k in ('observed_at', 'known_at'))
+            or not millis(original['observed_at']) <= millis(original['known_at']) <= millis(run['known_at'])):
+        raise ValueError('select the public macro original available by this cutoff')
+    return {'evidence': {'type': 'BLOB', 'digest': digest}, 'retrieved_at': original['known_at'],
+            'requested': query, **trading_macro.project(original, query)}
+
+
 def invoke(db, method, params):
     params = dict(params)
     if method == 'trading.web_sync_status':
@@ -2719,7 +2732,9 @@ def invoke(db, method, params):
         snapshot = material(db, run)
         if 'digests' in params:
             items = params['digests']
-            if (set(params) != {'digests'} or not isinstance(items, list) or not 1 <= len(items) <= 16
+            project_macro = params.get('project_macro', False)
+            if (set(params) - {'digests', 'project_macro'} or type(project_macro) is not bool
+                    or not isinstance(items, list) or not 1 <= len(items) <= 16
                     or any(not isinstance(d, str) or not re.fullmatch('[a-f0-9]{64}', d) for d in items)):
                 raise ValueError('select 1 to 16 registered source digests')
             sources, size = {}, 0
@@ -2732,8 +2747,18 @@ def invoke(db, method, params):
                 if not length or size + length['byte_length'] > 8 * 1024 * 1024:
                     sources[digest] = {'status': 'READ_SEPARATELY' if length else 'UNAVAILABLE'}
                     continue
-                sources[digest] = {'status': 'AVAILABLE', 'original': db.value(digest)}
+                original = db.value(digest)
                 size += length['byte_length']
+                if project_macro:
+                    try:
+                        query = trading_macro.original_query(original)
+                        if query:
+                            sources[digest] = _macro_receipt(run, digest, meta, original, query)
+                            continue
+                    except (TypeError, ValueError, KeyError):
+                        sources[digest] = {'status': 'UNUSABLE_RECEIPT', 'next': 'CHECK_ORIGINAL'}
+                        continue
+                sources[digest] = {'status': 'AVAILABLE', 'original': original}
             return {'sources': sources}
         if not isinstance(params.get('digest'), str) or not re.fullmatch(r'(?:sha256:)?[a-f0-9]{64}', params['digest']):
             raise ValueError('select a registered public source digest')
@@ -2743,14 +2768,11 @@ def invoke(db, method, params):
             raise ValueError('public source unavailable for this assessment')
         original = db.value(digest)
         if 'macro' in params:
-            from . import trading_macro
-            if (set(params) != {'digest', 'macro'} or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
-                    or meta.get('digest') != digest or not isinstance(original, dict)
-                    or any(meta.get(k) != original.get(k) for k in ('observed_at', 'known_at'))
-                    or not millis(original['observed_at']) <= millis(original['known_at']) <= millis(run['known_at'])):
-                raise ValueError('select the public macro original available by this cutoff')
-            return {'evidence': {'type': 'BLOB', 'digest': digest}, 'retrieved_at': original['known_at'],
-                    'requested': params['macro'], **trading_macro.project(original, params['macro'])}
+            if set(params) != {'digest', 'macro'}:
+                raise ValueError('select the digest and exact macro query')
+            return _macro_receipt(run, digest, meta, original, params['macro'])
+        if 'project_macro' in params:
+            raise ValueError('project_macro is for a batch of source digests')
         if 'spot_utc_day' in params:
             from .binance_prices import spot_day_flow
             if (meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest
@@ -2958,6 +2980,12 @@ def register_notification(db, record, notification, *, condition_review=None, tr
             if change is not None:
                 raise
         base = delivery.report_base(db, target) if target else None
+        if (subject == trading_policy.POSITION_SUBJECT and base and base.get('seeded') and change is None
+                and notification == {'reason': delivery.DEFAULT_DIRECTION_REASON}
+                and trigger_ref is None and condition_review is None):
+            change = delivery.renewed_direction_change(db, target, base, record)
+            if change:
+                notification['reason'] = change['after']
         if record['payload'].get('policy', {}).get('kind') == 'TOPUP' and change is None:
             # Adoption and feedback review must identify the same changed groups
             # against the same confirmed edition, even if no draft is frozen yet.

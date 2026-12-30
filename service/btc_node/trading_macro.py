@@ -192,6 +192,31 @@ def _bulletin(data, known):
             'clock': 'Trade date only. Verify publication at the valuation cutoff separately.'}
 
 
+def original_query(original):
+    """Derive the exact request for an already recorded binary macro original."""
+    name = original.get('source') if isinstance(original, dict) else None
+    if name not in ('FRED direct original', 'FOMC direct original', 'CME_FED_FUNDS direct original',
+                    'EFFR direct original'):
+        return None
+    query = {'source': name.split()[0]}
+    url = original.get('url') or ''
+    if query['source'] == 'FRED':
+        parts = re.fullmatch(r'https://fred\.stlouisfed\.org/graph/fredgraph\.csv\?id=([A-Z0-9_,]+)'
+                             r'&cosd=([0-9-]+)&coed=([0-9-]+)', url)
+        if not parts:
+            raise ValueError('check the recorded FRED request')
+        query.update(series=parts[1].split(','), start=parts[2], end=parts[3])
+    elif query['source'] == 'FOMC':
+        event = re.fullmatch(r'https://www\.federalreserve\.gov/mediacenter/files/FOMCpresconf'
+                             r'(\d{4})(\d\d)(\d\d)\.pdf', url)
+        if not event:
+            raise ValueError('check the recorded FOMC request')
+        query['date'] = '-'.join(event.groups())
+    if endpoint(query) != url:
+        raise ValueError('select the exact released macro request')
+    return query
+
+
 def project(original, query):
     if endpoint(query) != original.get('url') or not original.get('content', '').startswith('base64:'):
         raise ValueError('select the exact direct macro receipt')
