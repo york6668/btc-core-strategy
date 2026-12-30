@@ -1571,7 +1571,9 @@
         ...omit(c,['operating','holdings','exposures','wallet_mark','exposure_scope','observations','exits',
           'options','wallet_review','reserve_review']),
         options,after_release,
-        read:'与同键 before_pricing 合读。after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
+        read:'与同键 before_pricing 合读。groups[组].monthly 给每档 allocation、每腿 reference.legs 的费前回报与计价、before_costs 和 increment_tests。'+
+          '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 unpriced。无需为展开同批结果重取报价。'+
+          'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
           '完整选项、原件与盘口取 h.choices(p,q,monthly)，该视图不能作提交引用。'};
     }
@@ -1600,7 +1602,7 @@
           'basket_values_usd','spot_settlement']),
         next:'选组取价后核同键 updates。完整资料见 h.choices(p,q,monthly)。' +
           '各组补仓单独核 access 的 RIGHTS、CREDIT、EXIT。存量逐资产核净退出，分别给实测、反证及未能缩小冲突的理由。' +
-          '按需从 h.sheet(p) 展开同一份原表，原决定见 coverage[组].previous，独立保护到期看 protection_due.items。'};
+          '按需从 h.sheet(p) 展开同一份原表，可复用的原决定见 coverage[组].previous。其为空时仍核 coverage[组].review.prior_ranking 的只读条件档。独立保护到期看 protection_due.items。'};
     }
 
     function comparisonView(study,screen) {
@@ -1614,7 +1616,18 @@
       const full_minus=Object.fromEntries(Object.entries(current.full_minus || {}).map(([amount,d])=>[amount,
         pick(d,['gaps','covered_net','unvalued','unvalued_proceeds_to_match','horizon','valuation_gap'])]));
       const sessionTrades=Object.entries(scenario.legs || {}).filter(([,v])=>v.mark?.kind==='FUND_SESSION_TRADE');
-      return {amounts:Object.keys(monthly.policy_paths || {}),period:scenario.period || screen.period,
+      // Show the allocation and individual marked returns next to the
+      // existing group outcomes. Never infer the omitted legs, prices,
+      // net proceeds or conditional decision from weights or cash totals.
+      const allocation=Object.fromEntries(Object.entries(monthly.policy_paths || {}).map(([amount,row])=>
+        [amount,row && pick(row,['assets','cash'])]));
+      const legs=Object.fromEntries(Object.entries(scenario.legs || {}).map(([name,row])=>[name,{
+        ...pick(row,['period','gross_pct','range_pct','value_unit']),
+        ...(row.mark ? {mark:pick(row.mark,['kind','currency','observed_ms','price'])} : {})
+      }]));
+      return {amounts:Object.keys(allocation),period:scenario.period || screen.period,
+        ...(Object.keys(allocation).length ? {allocation} : {}),
+        ...(Object.keys(legs).length ? {reference:{...pick(scenario,['basis','currency','cash','fx']),legs}} : {}),
         ...(scenario.fund_repricing ? {fund_repricing:scenario.fund_repricing,
           session_asks_usd:Object.fromEntries(Object.entries(scenario.legs).map(([a,v])=>
             [a,pick(v.mark,['price','observed_ms'])])),
@@ -1834,7 +1847,7 @@
           scenario_keys:{returns_pct:keys,costs:Object.keys(monthly[subject]?.policy_paths || {})},
           price_keys:priceKeys(terms,Object.keys(terms).filter(k=>terms[k]?.assets?.some?.(a=>keys.includes(a)))),
           ...(partial ? {mixed:'已有可用持有依据。未估腿单独处理，只能分开判断时可用 PARTIAL。'} : {}),
-          ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,
+          ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,trade_band:priced.trade_band,
             valid_until:priced.reused_until} :
             {no_cases:quotes.gaps?.[subject] || priced.comparison?.gaps || '未取到整组档位，核单腿和资金。参考每百单位，不能当作报价'})};
       }
@@ -2448,6 +2461,12 @@
     // Combine only the two reads needed after a decision. All material
     // stays in this cell. Neither a count nor a previous report decides
     // whether the new risk calls for action or a message.
+    function protectionComparison(observation, book, holder, quote) {
+      return {...(observation ? {closed:windowTables(observation)} : {}),
+        ...(book ? {contract:book.contract,gaps:book.gaps} : {}),
+        scope:'逐场核覆盖、原条件及应报变化。计价分开，缺行不能作零。核对后只选实际用过的原引用。' +
+          (observation ? '原观察在 '+holder+'.observation。' : '') + (book ? '盘口在 '+quote+'。' : '')};
+    }
     async function checks(options={}) {
       // Only an explicit request may add evidence or request a price. Do
       // not shift a named review window, price unrelated baskets, or let
@@ -2491,11 +2510,7 @@
           '本次没有待核对的现货风险差异，省略 same_spot_reason。',
         feedback:concise(f)};
       if (observation || book) {
-        summary.protection_check={
-          ...(observation ? {closed:windowTables(observation)} : {}),
-          ...(book ? {contract:book.contract,gaps:book.gaps} : {}),
-          scope:'逐场核覆盖、原条件及应报变化。计价分开，缺行不能作零。' +
-            '核对后只选实际用过的原引用。原观察在 check.observation，盘口在 check.book。'};
+        summary.protection_check=protectionComparison(observation,book,'check','check.book');
       }
       return {p,f,summary,notices:notices(f),...(observation ? {observation} : {}),...(book ? {book} : {})};
     }
@@ -4200,9 +4215,13 @@
       const view = typeof viewOrKey === 'object' ? viewOrKey : null;
       const key = view ? view.changes?.key : viewOrKey;
       if (typeof key !== 'string' || !key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
-          Object.keys(options).some(k=>!['baskets','funds','amounts','protect','refresh','sensitivity'].includes(k)))
-        throw Error('use a short pricing label, current personal key and {baskets,funds,amounts,protect,refresh,sensitivity}');
+          Object.keys(options).some(k=>!['baskets','funds','amounts','protect','refresh','sensitivity','recent'].includes(k)))
+        throw Error('use a short pricing label, current personal key and {baskets,funds,amounts,protect,refresh,sensitivity,recent}');
       const {baskets=[],funds=[],amounts:selected={},protect=false,refresh=false} = options;
+      const recent = Object.hasOwn(options,'recent');
+      if (recent && (protect!==true || !options.recent || typeof options.recent!=='object' ||
+          Object.keys(options.recent).sort().join(',')!=='count,step_seconds,venues'))
+        throw error('NOT_SUBMITTED','pricing','本次明确选择保护时，才可同时选 recent:{step_seconds,count,venues}。指定观察仍按 h.btc 的原起止核实。');
       // Intermediate sensitivity is explicit and comes from the current
       // worksheet. It is never a recommended amount or a default order.
       if (options.sensitivity !== undefined && (typeof options.sensitivity!=='boolean' ||
@@ -4250,6 +4269,12 @@
       }
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
+      // Only after every selection and current work key has passed.
+      // Read the closed interval before pricing. The author's distinct
+      // fixed review, judgement and evidence selection are still required.
+      const observation=recent ? await btc(options.recent) : undefined;
+      if (recent && Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms<=Date.now())
+        throw error('NOT_SUBMITTED','pricing','观察期间个人工作表已到期，尚未申请报价。核原观察和新工作表后再选比较组。');
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
       rememberPricing(key,q.groups);
       if (p.work.spot && q.release_tests)
@@ -4293,12 +4318,18 @@
       if (missing.size) q.without_cases = {baskets:[...missing],
         review:'本次未得到这些组的比较档位。先核整组报价或用 sizes 提供档位和成本。已有预算但价值未决且连参考档也无法测算时，说明具体 recovery.path_gap。'};
       if (protect) q.hedge_options=hedgeOptions(p.work);
-      const result={p,q:{...pick(p.work,['displayed_topup','product_evidence']),...q},monthly};
+      const result={p,q:{...pick(p.work,['displayed_topup','product_evidence']),...q},monthly,
+        ...(recent ? {observation} : {})};
       // Same call and same checked worksheet. Never persist the briefing,
       // price or decision body in the menu or the conversation store.
       return Object.defineProperties(result,{
         before:{get:()=>beforePricing(p,sheet(p))},
-        updates:{get:()=>priceUpdates(p,result.q,monthly)}
+        updates:{get:()=>{
+          const view=priceUpdates(p,result.q,monthly);
+          if (protect) view.protection_check=protectionComparison(observation,{
+            contract:result.q.contract,gaps:pick(result.q.gaps,['BTCUSDT-PERP'])},'x','x.q');
+          return view;
+        }}
       });
     }
     async function monthly(work,quotes,sizes) {
