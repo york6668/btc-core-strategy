@@ -577,6 +577,39 @@ def holding_review_scope(discipline, required):
     return {'same_index': common, 'reassess': review}
 
 
+def release_orders(studies, asset):
+    '''Economic comparisons, excluding a mere quote, spread or depth refresh.'''
+    return {route + '/' + unit: comparison['order']
+            for route, units in (studies or {}).get(asset, {}).items() for unit, lot in units.items()
+            if lot.get('basis') == 'AFTER_RELEASE_DEPTH_ONLY' and lot.get('requires')
+            and (comparison := lot.get('holding_comparison')) and comparison.get('order')}
+
+
+def _release_reference(spot, asset, case):
+    from .codec import identity
+    if not isinstance(case, str) or case not in release_orders(spot.get('release_tests'), asset):
+        return None
+    route, unit = case.rsplit('/', 1)
+    lot = spot['release_tests'][asset][route][unit]
+    return identity(spot['snapshot'], asset, case, lot)
+
+
+def _retention_issues(spot):
+    # A favorable hypothetical release challenges retaining a position. It
+    # neither establishes executable proceeds nor selects the alternative.
+    for row in spot.get('assessments', {}).values():
+        if row.get('decision') != 'HOLD':
+            continue
+        reasons = {_text(row.get(k)) for k in ('reason','alternative','tradeoff','countercase',
+                                              'reconsider_when','limitations')}
+        test = _text(row.get('robustness'))
+        for asset in row.get('assets', ()):
+            if ('CASH_AHEAD' in release_orders(spot.get('release_tests'), asset).values()
+                    and (not test or test in reasons)):
+                yield (asset + ' 同量释放后，所列估值情景均低于净回款。若仍 HOLD，在 robustness 单独比较'
+                       '持有用途、释放成本的打平点和改判条件。受限本身不构成持有理由')
+
+
 def issues(portfolio, members, *, at=None, observations=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
     errors = [asset + ' 同轮已核全量在现货且可用，不能仍按小额现货或解除抵押推导选择。重核同量退出成本及持有价值'
@@ -616,7 +649,9 @@ def issues(portfolio, members, *, at=None, observations=None):
         errors.append('、'.join(assets) + ' 对不同持仓共用了整套反证、资金取舍和改判条件。'
                       '按各自持有依据、同量退出净额和最强替代用途复核')
     challenges = {}
-    for name, item in portfolio.get('spot_discipline', {}).get('assessments', {}).items():
+    spot = portfolio.get('spot_discipline', {})
+    errors.extend(_retention_issues(spot))
+    for name, item in spot.get('assessments', {}).items():
         impact = _text(item.get('report_impact'))
         if impact and item.get('decision') == 'UNRESOLVED':
             challenges.setdefault(('持仓报告句，需给本项实际影响', impact), []).append('holding/' + name)
@@ -667,6 +702,17 @@ def issues(portfolio, members, *, at=None, observations=None):
                 errors.append(key + ' 已核数量或两份签名数量折算同一美分，重评共同数量。单列对账和执行限制')
             if key.startswith('holding/') and not row.get('exit_test'):
                 errors.append(key + ' 缺同量有利退出与持有的比较或实际覆盖缺口')
+            if key.startswith('holding/') and 'decision_review' in portfolio:
+                saved = (portfolio.get('decision_review') or {}).get(key) or {}
+                order = release_orders(spot.get('release_tests'), check.get('asset'))
+                case = check.get('release_case')
+                selected = _release_reference(spot, check.get('asset'), case)
+                if (order != saved.get('release_order', {}) or saved.get('release_ref') != selected
+                        or case != saved.get('release_case') or (case and not selected)
+                        or (saved.get('release_change') and
+                            (case not in saved['release_change'] or not _text(check.get('outcome'))
+                             or check['outcome'] != saved.get('outcome')))):
+                    errors.append(key + ' 核同量逐档退出、买回代价和本次复核结果')
         if not check:
             errors.append(key + ' 缺针对未决的反向比较、取证和下一次复核')
         elif not valid_check(check, assets):
@@ -730,6 +776,12 @@ def exception(row, assets, at, end, *, path, entry_test=None):
                              if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
+    if 'release_case' in item:
+        case = item['release_case']
+        if (entry_test or item['issue'] not in ('VALUE', 'CONFLICT') or not isinstance(case, str)
+                or not case.strip() or not check.get('outcome')):
+            raise Conflict(path + ' release_case 仅引本轮持仓的逐档退出比较，另给 outcome 说明实际影响')
+        check['release_case'] = case.strip()
     if 'risk_source' in item:
         trial = (entry_test or {}).get('single_risk') or {}
         driver = item['risk_source']
@@ -1092,8 +1144,19 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if old and changed and _text(ex['tested']) == _text(old['tested']):
             errors.append(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
         diagnosis = prior_review.get('investigate_process') and not before_event
+        release_order, release_change = {}, {}
+        seen_orders = prior_review.get('last_release_orders') or {}
+        release_case = ex.get('release_case')
+        if release_case and not key.startswith('holding/'):
+            raise Conflict(key + ' release_case 只用于持仓的逐档退出比较')
+        if key.startswith('holding/'):
+            release_order = release_orders(portfolio['spot_discipline'].get('release_tests'), ex['asset'])
+            if release_case and release_case not in release_order:
+                errors.append(key + ' release_case 已失效或不匹配。核本轮持仓和最新有效盘口，不能使用旧价格')
+            if old and not before_event and ex['issue'] in ('VALUE', 'CONFLICT'):
+                release_change = {k: v for k, v in release_order.items() if seen_orders.get(k) != v}
         outcome = _text(ex.get('outcome'))
-        if (due or diagnosis) and not fee_change and not changed and not before_event and not outcome:
+        if (due or diagnosis) and not (fee_change or release_change) and not changed and not before_event and not outcome:
             errors.append(key + ' 流程诊断或到期复核尚无结果。用 exception.outcome 写实测对排序的影响及剩余冲突')
         bound = _conflict(ex, key, assets, observations) if observations is not None else None
         history = prior_review if same_asset else {}
@@ -1134,13 +1197,18 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         repeated = {_text(ex.get(k)) for k in ('tested', 'next', 'flip', 'countercase')}
         repeated.update(_text(prior_review.get(k)) for k in ('outcome', 'tested', 'next', 'flip', 'countercase'))
         repeated.add(_text((prior_review.get('conflict') or {}).get('balance')))
+        if release_change and (release_case not in release_change or not outcome or outcome in repeated
+                               or _text(ex['tested']) == _text(old.get('tested'))):
+            errors.append(key + ' 已有新的同量逐档退出比较。先重评持有、部分减少与退出。仍无法排序时'
+                          '从 ' + '、'.join(release_change) + ' 选实际比较的 exception.release_case，'
+                          '在 tested 比原钱包参考和实际可试算部分，另用 outcome 解释净额、买回代价和剩余分歧')
         if fee_change and (not outcome or outcome in repeated):
             errors.append(key + ' 额外投入有新的单项压力与费用对照。先重比各档与等待。'
                           '仍有冲突时用独立的 exception.outcome 说明变化对取舍的影响和改判点')
         elif diagnosis and evaluated and outcome and outcome in repeated:
             errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
         advanced = bool(prior_review and evaluated and outcome and outcome not in repeated)
-        if outcome and (fee_change or advanced or ((due or diagnosis) and not changed and not before_event)):
+        if outcome and (fee_change or release_change or advanced or ((due or diagnosis) and not changed and not before_event)):
             outcomes.setdefault(outcome, {})[key] = ex['asset']
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
         if due and not (changed or advanced or before_event):
@@ -1152,6 +1220,16 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         # Reusing the same evidence may bring a review forward, never push it out.
         check = {**ex, 'affected_assets': sorted(assets),
                  'focus_since': old.get('focus_since', old.get('first_seen', at))}
+        # Keep historical coverage apart from this run's matched depth.
+        # A missing quote cannot restore an old price or reset a missed check.
+        if release_order:
+            check['release_order'] = release_order
+        if release_order or seen_orders:
+            check['last_release_orders'] = {**seen_orders, **release_order}
+        if release_change:
+            check['release_change'] = release_change
+        if release_case:
+            check['release_ref'] = _release_reference(portfolio['spot_discipline'], ex['asset'], release_case)
         if fee_order:
             check['fee_order'] = fee_order
         if fee_change:
@@ -1218,7 +1296,8 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
                                              'outcome', 'event_at', 'event_basis', 'without_progress',
                                              'used_comparisons', 'new_comparisons', 'awaiting_outcome',
-                                             'risk_cash', 'single_risk_at_same_exit_fee', 'pair_cash', 'risk_source')
+                                             'risk_cash', 'single_risk_at_same_exit_fee', 'pair_cash', 'risk_source',
+                                             'last_release_orders')
                        if k in check}
         if check.get('past_focus'):
             result[key].update(first_seen=check['first_seen'], focus_since=check['focus_since'],

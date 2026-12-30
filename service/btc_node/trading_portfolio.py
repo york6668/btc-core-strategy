@@ -717,7 +717,7 @@ def _release_preference(review, view, valuation, fields, at):
             'execution': 'RECONCILE_BEFORE_RELEASE' if sample else 'RELEASE_REQUIRED'}
 
 
-def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None):
+def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None, release_tests=None):
     if not isinstance(raw, dict) or 'decision' in raw:
         raise ValueError('supply spot_discipline.reason and assessments only for the action. '
                          'The service derives the joint decision from individual assessments')
@@ -727,6 +727,9 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         raise ValueError('spot_discipline.assessments must be an object keyed by assessment name. '
                          'Give assets and compare holding and reduction even for HOLD')
     arguments = _holding_arguments(reviews)
+    from .trading_quality import release_orders
+    challenged = {asset for asset in release_tests or {}
+                  if 'CASH_AHEAD' in release_orders(release_tests, asset).values()}
     coverage = holding_scope(view, selected, at=at)
     required = set(coverage['required'])
     reviewed, unresolved = set(), set()
@@ -842,6 +845,8 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             unresolved.update(assets)
         routes = {a: view['sale_capacity'][a]['non_spot'] for a in sorted(assets)
                   if view.get('sale_capacity', {}).get(a, {}).get('non_spot')}
+        if action == 'HOLD' and challenged.intersection(assets) and review.get('robustness'):
+            source['robustness'] = decisions._text(review['robustness'], 'compare releasing the same units')
         normalized[name] = {**fields, **source, 'assets': sorted(assets), 'decision': action,
                             **({'non_spot': routes} if routes else {})}
         if action == 'UNRESOLVED':

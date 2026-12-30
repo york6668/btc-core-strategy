@@ -1499,8 +1499,9 @@
         ...(Object.keys(w.fund_quote_groups || {}).length ? {funds:Object.keys(w.fund_quote_groups)} : {}),
         monthly:Object.keys(w.policies || {}).filter(k=>w.policies[k]?.kind === 'MONTHLY')};
     }
-    function spotOptions(personal) {
-      const scope = personal?.work?.spot?.assessment_scope;
+    function spotOptions(personal,tests) {
+      const spot=personal?.work?.spot, scope=spot?.assessment_scope;
+      tests ??= releaseReview(spot || {}).tests;
       if (!Array.isArray(scope?.required)) throw Error('read work.spot.assessment_scope for the current holdings');
       const valuations = Object.entries(scope.by_valuation || {});
       const marks = Object.entries(scope.by_account_mark || {});
@@ -1525,7 +1526,17 @@
             ...(product ? {source:product[0]} : {basis:'WALLET_USE'})});
         if (Object.hasOwn(scope.observed_size || {},asset))
           options.push({basis:'OBSERVED_SIZE',only:'HOLD'});
-        return [asset,options.length ? options : [{only:'UNRESOLVED'}]];
+        if (!options.length) options.push({only:'UNRESOLVED'});
+        const comparison=releaseScreen(tests[asset]);
+        if (comparison) {
+          options[0].after_release=comparison;
+          if (comparison.challenges_hold) {
+            for (const entry of options) {
+              if (!entry.only || entry.only==='HOLD') entry.requires='robustness';
+            }
+          }
+        }
+        return [asset,options];
       }));
     }
     function personalStart(work) {
@@ -1640,12 +1651,15 @@
       if (diffs.length) problems.push(subject+' 同期首选未变，'+diffs.join('，')+
         '。复核原条件、证据和等待代价。确有调整时在 member_reviews 用 REVISE 说明原因，不能只记重报价。');
     }
+    const pricedReleases=new WeakMap();
     function releaseReview(spot,quotes) {
-      const exits=spot.economic_exits && {...spot.economic_exits}, tests={};
+      const exits={...spot.economic_exits}, tests={};
       const now=Date.now();
+      if (!quotes || (!Object.hasOwn(quotes,'release_snapshot') && !Object.hasOwn(quotes,'release_tests')))
+        quotes=pricedReleases.get(spot) ?? {release_tests:spot.release_tests,release_snapshot:spot.snapshot?.digest};
       if (quotes.release_snapshot && quotes.release_snapshot===spot.snapshot?.digest) {
         for (const [asset,routes] of Object.entries(quotes.release_tests || {})) {
-          if (!exits?.[asset]) continue;
+          if (!exits[asset] && !spot.holdings?.[asset]) continue;
           for (const [route,units] of Object.entries(routes)) {
             for (const [unit,test] of Object.entries(units)) {
               if (test.basis!=='AFTER_RELEASE_DEPTH_ONLY' || !test.requires?.length ||
@@ -1658,7 +1672,60 @@
             scope:'仅假设解除占用。按所列币逐档扣费，replace 为买回同量净单位。未扣释放成本，不代表可售或到账。'};
         }
       }
-      return {exits,tests};
+      return {exits:spot.economic_exits || Object.keys(exits).length ? exits : undefined,tests};
+    }
+    function releaseScreen(routes) {
+      const rows={};
+      let challenge=false;
+      for (const [route,units] of Object.entries(routes || {})) {
+        for (const [unit,t] of Object.entries(units)) {
+          const c=t.holding_comparison;
+          if (!c?.order) continue;
+          const cash=c.hold_minus_sale;
+          rows[route+'/'+unit]={units:t.units,net:t.net_if_released,residual:t.left_in_wallet,
+            requires:t.requires,buyback_extra_cash:t.replace?.cash_shortfall,extra_units:t.replace?.extra_units,
+            ...pick(c,['order','break_even_exit','rebuy_fall_pct','release_cost_to_tie','horizon_days']),
+            ...(cash ? {hold_minus_cash:Object.fromEntries(Object.entries(cash).map(([n,v])=>[n,v.selected]))} : {})};
+          if (c.order==='CASH_AHEAD') challenge=true;
+        }
+      }
+      if (!Object.keys(rows).length) return;
+      return {rows,scope:'仅假设释放后，余量另留，未扣释放成本。rebuy_fall_pct 是同档买回总成本要下降的百分比。'+
+        (challenge ? '同量净额优于所列情景。仍 HOLD 用 robustness 独立核释放成本打平点、保留用途和反转。' :
+          'REBUY_ONLY 只核买回代价，不能替代持有价值。'),
+        ...(challenge ? {challenges_hold:true} : {})};
+    }
+    function newReleaseCases(prior,screen,now) {
+      if (!prior || !['VALUE','CONFLICT'].includes(prior.issue) || Date.parse(prior.event_at)>now) return [];
+      return Object.keys(screen?.rows || {}).filter(k=>screen.rows[k].order!==prior.last_release_orders?.[k]);
+    }
+    function releaseProblems(spot,assessed) {
+      const {tests}=releaseReview(spot), issues=[], now=Date.now();
+      const clean=v=>typeof v==='string' ? v.replace(/\s+/g,'').replace(/[。；，,.]+$/g,'') : '';
+      for (const row of Object.values(assessed)) {
+        for (const asset of Array.isArray(row?.assets) ? row.assets : []) {
+          const screen=releaseScreen(tests[asset]);
+          const ex=row.exception;
+          if (row.decision==='UNRESOLVED' && ex?.release_case!=null &&
+              (!Object.hasOwn(screen?.rows || {},ex.release_case) || !ex.outcome?.trim?.()))
+            issues.push(asset+' 的 exception.release_case 须从本轮有效的 after_release.rows 选择，另给 outcome');
+          if (!screen) continue;
+          if (row.decision==='HOLD' && screen.challenges_hold && (!clean(row.robustness) ||
+              ['reason','alternative','tradeoff','countercase','reconsider_when','limitations']
+                .some(k=>clean(row[k])===clean(row.robustness))))
+            issues.push(asset+' '+screen.scope);
+          const old=spot.decision_reviews?.['holding/'+asset], cases=newReleaseCases(old,screen,now);
+          if (row.decision==='UNRESOLVED' && ex && old?.asset===asset && old.issue===ex.issue && cases.length) {
+            const value=clean(ex.outcome);
+            if (!cases.includes(ex.release_case) || !value || clean(old.tested)===clean(ex.tested) ||
+                [old.outcome,old.tested,old.next,old.flip,old.countercase,old.balance,ex.tested,ex.next,ex.flip,ex.countercase]
+                  .map(clean).includes(value))
+              issues.push(asset+' 仍无法排序时，从 '+cases.join('、')+' 选实际比较的 exception.release_case。'+
+                '对照 spot_options 和 previous，更新 tested，另用 exception.outcome 核同量净额、买回成本和剩余冲突');
+          }
+        }
+      }
+      return issues;
     }
     function singleRiskReview(risk) {
       const scope=risk.basis==='QUOTED_NET_UNPRICED_FLAT'
@@ -1713,7 +1780,16 @@
       const due=Object.fromEntries(Object.entries(spot.decision_reviews || {}).map(([key,r])=>[key,
         r.action==='REUSE_UNLESS_CHANGED' ? pick(r,['asset','issue','action','review_at','flip','next']) : r]));
       const {exits,tests}=releaseReview(spot,quotes);
-      const summary={groups,holdings,wallet_review:walletReview(spot),options:spot.assessment_scope?.required && spotOptions(personal),
+      for (const [asset,routes] of Object.entries(tests)) {
+        const key='holding/'+asset, old=spot.decision_reviews?.[key], screen=releaseScreen(routes);
+        const cases=newReleaseCases(old,screen,Date.now());
+        if (cases.length) {
+          due[key]={...old,after_release:screen,release_cases:cases,required_if_unresolved:'exception.outcome',
+            action:old.action==='REUSE_UNLESS_CHANGED' ? 'REASSESS' : old.action,
+            release_review:'重比持有、部分减少与退出。仍有冲突时，exception.release_case 选 release_cases 的一个键，更新 tested，另用 outcome 说明同量净额和买回代价如何影响排序。'};
+        }
+      }
+      const summary={groups,holdings,wallet_review:walletReview(spot),options:spot.assessment_scope?.required && spotOptions(personal,tests),
         exits,spot_sales:quotes.spot_sales,observations:spot.conflict_evidence,
         exposures:w.planning_funds?.exposures,
         ...(w.planning_funds?.wallet_mark ? {wallet_mark:w.planning_funds.wallet_mark,
@@ -1844,6 +1920,7 @@
         comparison_review:view.work.spot?.comparison_review,
         decision_exceptions:'首选、备选和变化条件优先。仅经济上仍无法排序的月供 result、补仓组或单项持仓写 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at,if_clear:{more,less},conflict:{more,less,balance}}。' +
           '对照 decision_reviews。已到期或换方法仍未解决时，outcome 写本项实测结果和剩余冲突。新比较在 tested 和 conflict 内引用，不把重复观察计作第二期。' +
+          '若 previous 有 release_cases，原持仓仍有价值分歧时选实际比较的 exception.release_case，更新 tested 和独立 outcome。释放净额不计可用。' +
           'conflict 两项引用 observations 的不同本组键，至少一项属于争议标的。balance 说明为何按实测得失连小额或附条件都分不出首选。' +
           '关键标的取不到两项实证，或权属、本金、敞口本身有争议时才用 conflict={missing,alternative,balance}，给确切缺失和替代取证的实际结果。' +
           '仅持仓权属或本金争议补 conflict.ground。RIGHTS 取 TITLE、SEGREGATION、RETURN，PRINCIPAL 取 OBLIGOR、SOLVENCY、PERFORMANCE。额度、抵押、到账限制单列。' +
@@ -3591,7 +3668,7 @@
         for (const issue of portfolioProblems(body,currentReviews))
           if (!issues.includes(issue)) issues.push(issue);
       }
-      issues.push(...timingIssues(body,w.report_timing));
+      issues.push(...timingIssues(body,w.report_timing),...releaseProblems(w.spot || {},assessed));
       const delta = body.compensation, problems = issues;
       for (const entry of body.decisions) {
         const r=entry.result || {}, k=entry.subject;
@@ -3973,6 +4050,8 @@
       // or cash amounts into an executable request or a fresh valuation.
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
       rememberPricing(key,q.groups);
+      if (p.work.spot && q.release_tests)
+        pricedReleases.set(p.work.spot,copy(pick(q,['release_snapshot','release_tests'])));
       if (baskets.length || Object.keys(amounts).length) {
         for (const [asset,exit] of Object.entries(p.work.spot?.economic_exits || {})) {
           const capacity=p.work.spot.sale_capacity?.[asset];

@@ -1332,6 +1332,10 @@ def personal_context(db, run, release):
                     and meta.get('known_at') and millis(meta['known_at']) <= millis(run['known_at'])
                     and meta.get('valid_until') and millis(meta['valid_until']) > max(millis(), millis(run['known_at']))):
                 exit_view.setdefault('sale_books', {})[currency] = {'book': ref, 'valid_until': meta['valid_until']}
+    if account_ref and public_snapshot.get('latest_books'):
+        from .trading_comparison import release_depth
+        if studies := release_depth(db, run, public_snapshot, holding_view, selected=inputs):
+            holding_view['release_tests'] = studies
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'],
                                                                       explain=True)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
@@ -1790,14 +1794,15 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if holdings.get('risk_account'):
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     holdings['market_end'] = frozen['payload']['result']['valid_until']
+    from .trading_comparison import release_depth
+    studies = release_depth(db, run, material(db, run), holdings, selected=market_inputs) if account_ref else {}
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope,
-                                                     at=run['known_at'], db=db, run=run)
+                                                     at=run['known_at'], db=db, run=run, release_tests=studies)
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
                                   'risk_basis': holding_risk_basis(holdings, market_inputs, run['known_at'])}
     # Do not merge a conditional illustration into sale capacity, a user
     # action or the live holding basis used to trigger fresh decisions.
-    from .trading_comparison import release_depth
-    if account_ref and (studies := release_depth(db, run, material(db, run), holdings)):
+    if studies:
         assessed['spot_discipline']['release_tests'] = studies
     if 'basket-topup' in reuse and last_plan.get('decision_review'):
         from .trading_quality import changed_fee_orders
@@ -2556,7 +2561,7 @@ def _compare_personal(db, run, release, params):
     if account_ref and any('topup_comparison' in r for r in requests):
         from .trading_comparison import release_depth
         holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
-        if studies := release_depth(db, run, material(db, run), holdings):
+        if studies := release_depth(db, run, material(db, run), holdings, selected=inputs):
             reply['release_tests'] = studies
             reply['release_snapshot'] = holdings['snapshot']['digest']
     return reply

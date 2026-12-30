@@ -199,7 +199,7 @@ def _released_lot(offer, route, fee):
     return result
 
 
-def release_depth(db, run, snapshot, view):
+def release_depth(db, run, snapshot, view, *, selected=None):
     """Use already bound depth for non-spot exposure, separately from spot_sale.
 
     Never infer release, a sell limit or executable liquidity. A comparison
@@ -225,10 +225,10 @@ def release_depth(db, run, snapshot, view):
             if (unit in ('USDC', 'USDT') and book and fee.get('as_of') and fee.get('source') == 'MACOS_KEYCHAIN'):
                 requests.setdefault(unit, {})[asset] = book
     result = {}
-    for unit, selected in requests.items():
-        books, _ = spot_books(db, basis, run['known_at'], selected.values(), selected.keys(), unit)
+    for unit, refs in requests.items():
+        books, _ = spot_books(db, basis, run['known_at'], refs.values(), refs.keys(), unit)
         for asset, offer in books.items():
-            if (offer.get('source') != selected[asset] or not offer.get('bids') or not offer.get('asks')
+            if (offer.get('source') != refs[asset] or not offer.get('bids') or not offer.get('asks')
                     or not offer.get('filters') or offer.get('execution_basis') != basis):
                 continue
             capacity = view['sale_capacity'][asset]
@@ -252,10 +252,39 @@ def release_depth(db, run, snapshot, view):
                     continue
                 lot = _released_lot(offer, route, fee)
                 if lot:
+                    if selected is not None:
+                        lot['holding_comparison'] = release_comparison(asset, unit, lot, fee, selected, run['known_at'])
                     result.setdefault(asset, {}).setdefault(name, {})[unit] = {
                         'basis': 'AFTER_RELEASE_DEPTH_ONLY', 'requires': route['requires'],
-                        'observed_ms': stamp, 'valid_until_ms': until, 'book': selected[asset],
+                        'observed_ms': stamp, 'valid_until_ms': until, 'book': refs[asset],
                         'taker_pct': fee['taker_pct'], **lot}
+    return result
+
+
+def release_comparison(asset, unit, lot, fee, selected, at):
+    '''Compare the *same* conditional slice before release costs, never the whole wallet.'''
+    sale = {'asset': asset, 'currency': unit, 'quantity': lot['units'],
+            'net': lot['net_if_released'], 'commission': fee}
+    result = retention_alternative(sale, selected, at)
+    replacement = lot.get('replace')
+    if replacement and Decimal(replacement['cost']) > 0:
+        # Scale the cost of the same ask quantities (including step rounding)
+        # to today's conditional proceeds. This is not a future order price.
+        result['rebuy_fall_pct'] = dec._amount_text(
+            Decimal(replacement['cash_shortfall']) * 100 / Decimal(replacement['cost']))
+    values = result.get('hold_minus_sale') or {}
+    if all(values.get(k, {}).get('selected') is not None for k in ('base', 'adverse')):
+        gains = [Decimal(v) for sides in values.values() for v in sides.values()]
+        if max(gains) < 0:
+            # Even the best supplied scenario loses to cash before the cost
+            # or lost benefit of releasing the position is taken into account.
+            result.update(order='CASH_AHEAD', release_cost_to_tie=dec._amount_text(-max(gains)))
+        elif min(gains) > 0:
+            result['order'] = 'HOLD_AHEAD'
+        else:
+            result['order'] = 'MIXED_OR_TIED'
+    elif 'rebuy_fall_pct' in result:
+        result['order'] = 'REBUY_ONLY'
     return result
 
 
