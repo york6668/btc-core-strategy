@@ -1025,7 +1025,8 @@ def entry_screens(policy, selected, at):
     if not policy or policy.get('inputs', {}).get('opportunity_basis') != 'DISCOUNT_RECOVERY':
         return {}
     return {group: small_entry_test(basket, topup.basket_valuations(selected, basket,
-                                           policy.get('planning_funds') or {}), [], at, account=policy.get('account_view'))
+                                           policy.get('planning_funds') or {}), [], at, account=policy.get('account_view'),
+                                           fund_asks=policy.get('fund_asks', {}).get(group))
             for group, basket in policy.get('baskets', {}).items()}
 
 
@@ -1130,7 +1131,8 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
     if recovery:
         from .trading_quality import small_entry_test
         result['entry_test'] = small_entry_test(basket, terms, cases, at, history=result.get('relative_history'),
-                                                account=policy.get('account_view'))
+                                                account=policy.get('account_view'),
+                                                fund_asks=policy.get('fund_asks', {}).get(group))
         result['value_support'] = value_support(cases, result['entry_test'])
         result['product_observations'] = trading_access.observations(policy, basket, at, books)
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
@@ -1871,7 +1873,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             access = product_checks(db, row.get('access'), at, assets=basket['weights'],
                                     executable=action == 'BUY', observations=history)
             from .trading_quality import topup_tradeoff
-            topup_tradeoff(row, result, terms, cases, at)
+            topup_tradeoff(row, result, terms, cases, at, fund_asks=policy.get('fund_asks', {}).get(group))
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at,
                                             access=access, cash=cash)
             _retain_partial_comparison(result, cases)
@@ -1947,7 +1949,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             from .trading_quality import conditional_preference, exception, small_entry_test
             result['holding_evidence'] = holding_evidence(basket['weights'], terms)
             if action != 'BUY':
-                result['entry_test'] = small_entry_test(result, terms, cases, at, account=policy.get('account_view'))
+                result['entry_test'] = small_entry_test(result, terms, cases, at, account=policy.get('account_view'),
+                                                        fund_asks=policy.get('fund_asks', {}).get(group))
             trading_recovery.comparison_coverage(result, cases)
             result['economics'] = decision_factors(row, result, cash, cases, access)
             if action == 'UNRESOLVED' and not conditional_preference(result):

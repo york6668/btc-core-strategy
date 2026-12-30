@@ -250,7 +250,7 @@ economic_exits 的 wallet_tests 以各钱包本身的数量核算。spot_free �
 
 补仓的新增价值核 `value_support`。净比较仅计原配比、同档完整深度和可核双边成本下可用的整组估值。`net_pcts` 给已核比例，`positive_pcts` 给风险调整后有正净余量的比例，`upper_excludes` 核各档有依据的上限。`allowed` 限定可成立的结论，未指定取舍。仅有费前或部分测算时可省 value，服务按已估部分给 BEFORE_COSTS 或 COVERED_ONLY。部分成交条件未核时按实际 gaps 列明。将已核的费前盈亏、覆盖权重、代价和翻转门槛用于判断方向。对照 h.choices(p,q) 的 current_evidence 核各项持有依据，部分已证可用 economics.thesis=PARTIAL。若实测新增压力使等候优于首批，可在 recovery 用本组 drivers 中的 basis 给 risk_tradeoff={why,countercase,flip,residual?}。不能用费用缺口证明新增价值不足。支付和渠道限制影响执行，只有已证受损才可 PAUSED。
 
-`work.equity_references[组]` 只在组内原证券均有当轮有效常规盘美元卖一、同期限和独立估值时提供。`gross_pct.base` 与 `gross_pct.adverse` 以原权重计算，不含费用、换汇、手数、滑点、退出及后续持仓风险调整。`risk_value_gaps` 为所缺风险估值。未做含费试算的档位不写金额比较。新报价到期后按实际条件另核。
+`work.equity_references[组]` 只在组内原证券均有当轮有效常规盘美元卖一、同期限和独立估值时提供。`gross_pct.base` 与 `gross_pct.adverse` 以原权重计算，不含费用、换汇、手数、滑点、退出及后续持仓风险调整。`risk_value_gaps` 为所缺风险估值。当轮四项同盘报价齐全且仍在有效期内，定投和额外首批分别以该组新价复算。核 fund_repricing.reference_pct、session_pct 和 order_change，区分同价变费、同费变价和原估值变动。单项承压能改变排序时对照基础、共同承压、持有现金和等待门槛。只有历史实扣相同权重及金额的档位才作该项含费测算，等额卖费为假设。没有可执行渠道或深度时保留方向和条件，不把美元参考当作稳定币成交。缺一项、已过期或跨盘时不混用同盘新价，核原估值范围和时点。
 
 预览和正式判断使用同一份 books、fees、sizes 等原输入。不要把 previous_groups 的 recovery 计算结果当作新输入。预览 cases 为空时先看报价 gaps 和 trade_band.gap，补当轮报价或用有依据的 sizes（pct、cost_pct、cost_basis）试算参考档。连参考档也无法核算时，写明 recovery.path_gap 中的具体报价、数量、费率或资金缺口及影响，now 只陈述已核结果。没有实际档位不引用上次金额、打平值或档间差额。估值缺口、渠道风险和本轮没有金额试算分别说明。
 

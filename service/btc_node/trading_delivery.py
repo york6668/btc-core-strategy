@@ -318,6 +318,61 @@ def confirmed_links(db, refs, run_ref, destination):
     return {'receipt_links': links, 'unlinked_report_ids': missing}
 
 
+def displayed_spot_terms(document, report):
+    """Recover omitted comparison fields only from this exact, visible holding decision.
+
+    Feedback and later outcome reviews must see the same adopted choice,
+    even when its action is in the lead and the reason in the allocation.
+    Leave the stored receipt and every already present term unchanged.
+    """
+    spot = (document.get('allocation_terms') or {}).get('spot') or {}
+    joint = document.get('portfolio_conclusion') or {}
+    choice = (joint.get('choice') or {}).get('spot') or {}
+    if (not choice.get('release_preferences') or document.get('limited') or spot.get('kind') != 'SPOT'
+            or 'allocation.spot' in (document.get('pending_review') or {})
+            or spot.get('decision') != choice.get('decision')):
+        return spot
+    missing = {key: choice[key] for key in ('release_preferences', 'also_holding')
+               if key not in spot and key in choice}
+    if not missing:
+        return spot
+    refs = [ref for ref in report.get('decisions', ()) if ref.get('object_id') == trading_portfolio.OBJECT_ID]
+    if refs != [joint.get('source')] or any(key in spot and spot[key] != value for key, value in choice.items()):
+        return spot
+    assessments = spot.get('assessments') or {}
+    releases = {row['assets'][0]: row['release'] for row in assessments.values()
+                if row.get('release') and len(row.get('assets', ())) == 1}
+    if releases != choice['release_preferences']:
+        return spot
+    restored = {**spot, **missing}
+    action = trading_portfolio.spot_action(restored)
+    section = trading_report.displayed_modules(document).get('allocation', {}).get('spot', '')
+    lead = trading_report.portfolio_lead(joint) if joint.get('placement') == 'lead' else ''
+    if (not report.get('receipt') or not any(trading_report.exact_passage(s, action) for s in (section, lead))
+            or action not in _restore_links(publication.display(report['receipt'])['body'])):
+        return spot
+    return restored
+
+
+def publication_notices(db, refs, run_ref, destination, at):
+    """A verified page does not depend on authoring the next edition.
+
+    Return only its original notices. Keep unrelated attempts as constraints,
+    without exposing report text or granting permission to retry anything.
+    """
+    links = confirmed_links(db, refs, run_ref, destination)['receipt_links']
+    pages = {(link['report_id'], link['request_ref'], link['record_ref']) for link in links
+             if link.get('channel') == 'PRIVATE_PAGE'}
+    entries = publication.pending(db, destination)
+    notices = [item for item in entries if (item['report_id'], item['attempt_id'], item['page_ref']) in pages]
+    reconcile = [item for item in _records(db, destination)
+                 if 'obligation_id' not in item and item.get('status') not in ('PENDING', 'NOT_SENT_CONFIRMED')]
+    return {'receiver': receiver(db, destination)['receiver'], 'notifications': notices,
+            'notice_busy': any(item not in notices and item['state'] != 'PENDING' for item in entries),
+            'reconcile_report_ids': [item['report_id'] for item in reconcile],
+            **_dispatch_constraints(reconcile, destination, at)}
+
+
 def report_base(db, destination, *, identity_only=False, stored=False):
     """The last modular edition actually displayed at this destination."""
     displayed = db.metadata(_edition_key(destination))
@@ -334,23 +389,11 @@ def report_base(db, destination, *, identity_only=False, stored=False):
                                 if k not in ('shorten', 'deduplicated')}
     if 'feedback_assessment' in record:
         base['feedback_assessment'] = record['feedback_assessment']
-    if not stored and not base.get('limited'):
+    if not stored:
+        spot = displayed_spot_terms(base, record)
         terms = base.get('allocation_terms') or {}
-        spot = terms.get('spot') or {}
-        joint = base.get('portfolio_conclusion') or {}
-        shown_choice = (joint.get('choice') or {}).get('spot') or {}
-        if (spot.get('decision') == shown_choice.get('decision') and shown_choice.get('release_preferences')
-                and joint.get('source') in base['decisions']):
-            # Older editions showed the release terms but omitted them from the spot comparison fields.
-            missing = {key: shown_choice[key] for key in ('release_preferences', 'also_holding')
-                       if key not in spot and key in shown_choice}
-            if missing:
-                restored = {**spot, **missing}
-                action = trading_portfolio.spot_action(restored)
-                section = trading_report.displayed_modules(base).get('allocation', {}).get('spot', '')
-                lead = trading_report.portfolio_lead(joint) if joint.get('placement') == 'lead' else ''
-                if action in section or action in lead:
-                    base['allocation_terms'] = {**terms, 'spot': restored}
+        if spot and spot != terms.get('spot'):
+            base['allocation_terms'] = {**terms, 'spot': spot}
     # The receipt preceding a cutover may have shown the constraints
     # without storing their comparison keys. Recover those facts solely
     # from the exact adopted decision behind the actual display.

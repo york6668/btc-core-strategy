@@ -422,6 +422,7 @@ TRADING_FIELDS = {
                   'attempt': {**obj({'report_id': TEXT, 'attempt_id': TEXT}, ['report_id', 'attempt_id']),
                               'description': 'Separately read this run’s exact {report_id,attempt_id} after market freeze. Active readback includes frozen body and body_hash. Completed returns status and timestamps. Never authorizes a send.'},
                   'receipt_links': {'type': 'boolean', 'description': 'Read only this run’s confirmed displays, including earlier reports reconciled here. Request separately.'},
+                  'publication_notices': {'type': 'boolean', 'description': 'Verify notices of private pages confirmed in this run. Read separately. No new dispatch grant.'},
                   'risk_seed_inputs': {'type': 'boolean'}, 'public_writing_inputs': {'type': 'boolean'}}, []),
     'assess_feedback': ({'outcome': {**TEXT, 'description': 'For SILENT, keep the returned silent_hedge.summary in '
                                     'the private run conclusion with its original observation time, conditions and '

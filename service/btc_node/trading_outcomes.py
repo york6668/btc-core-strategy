@@ -564,7 +564,7 @@ def topup_end(record, case):
 
 def _spot_shown(report, record):
     doc = report.get('document') or {}
-    terms = (doc.get('allocation_terms') or {}).get('spot') or {}
+    terms = delivery.displayed_spot_terms(doc, report)
     spot = record['payload'].get('spot_discipline') or {}
     return (dec.binding(record) in report.get('decisions', ()) and bool(spot.get('assessments'))
             and 'allocation.spot' not in (doc.get('pending_review') or {}) and terms.get('kind') == 'SPOT'

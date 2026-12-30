@@ -1092,6 +1092,8 @@ def _fee_review(previous, entry):
         prior = (old.get('orders') or {}).get(asset) if same else None
         if prior and current != prior:
             changes[asset] = {'previous': prior, 'current': current}
+        elif not prior and asset in entry.get('fund_repricing', {}).get('order_change', {}):
+            changes[asset] = entry['fund_repricing']['order_change'][asset]
         elif not prior:
             # No comparable earlier calculation. A change attributable to
             # the assumed exit charge is a different, within-sample test.
@@ -1332,7 +1334,7 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
             result[key].update(fee_change=movement, required_if_unresolved='exception.outcome',
                 countercase=check.get('countercase'), balance=(check.get('conflict') or {}).get('balance'),
                 fee_scope='仅列出的一项承压，按历史同配比实扣试算。各档从优到劣，同列为相等，0 表示留现金。'
-                          'first_comparison 表示首次测算，previous/current 是同费用下前后两次排序。after_buy/same_exit_fee 只比较本次是否假设另付等额卖费。'
+                          'first_comparison 表示首次测算，previous/current 是同费用下前后两次排序。reference/session 分别为原参考价和本次常规盘美元卖一。after_buy/same_exit_fee 只比较本次是否假设另付等额卖费。'
                           '对照基础、共同承压和等待代价。重新确定选择和改判金额，仍冲突才写独立结果。')
         if action in ('DIAGNOSE', 'CHANGE_METHOD'):
             result[key]['compare_again'] = (
@@ -1349,16 +1351,16 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
     return result
 
 
-def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at):
+def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_asks=None):
     """A voluntary exposure comparison, never permission to purchase or proof of a net loss.
 
-    Test the marginal capital at frozen common-horizon marks. If a leg is
+    Test marginal capital using common-horizon estimates and matched marks. If a leg is
     missing, show the return *required* for that part, not an assumed zero.
     """
     from .trading_comparison import measured_risk_legs, monthly_paths, planning_scenarios
     if not isinstance(raw, dict) or not isinstance(anchor, dict):
         raise ValueError('risk_tradeoff requires a frozen valuation and a comparison of the marginal exposure')
-    policy = {'currency': currency, 'inputs': {'weights': weights}}
+    policy = {'currency': currency, 'inputs': {'weights': weights}, 'fund_asks': fund_asks}
     quantity = dec._amount_text(Decimal(amount))
     if Decimal(quantity) <= 0:
         raise ValueError('compare a positive amount of incremental risk')
@@ -1631,11 +1633,12 @@ def _single_risk(study, terms, amount, case, quoted):
     return {'basis': basis, 'base': result(base), 'others_at_base': alternatives}
 
 
-def small_entry_test(result, terms, cases, at, *, history=None, account=None):
+def small_entry_test(result, terms, cases, at, *, history=None, account=None, fund_asks=None):
     from .trading_comparison import monthly_paths, planning_scenarios, marginal_test
     small = min(cases, key=lambda c: Decimal(c['amount'])) if cases else None
     amount = small['amount'] if small else '100'
-    policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']}, 'account_view': account}
+    policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']},
+              'account_view': account, 'fund_asks': fund_asks}
     paths = monthly_paths(result['weights'], amount, {'amount': amount})
     study = planning_scenarios(policy, terms, paths, at)
     quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
@@ -1649,12 +1652,13 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None):
             quoted['relative_cash'] = comparison
     risks = _single_risk(study, terms, amount, small, quoted)
     return {**marginal_test(study, amount), 'unit_only': not small,
+            **({'fund_repricing': study['fund_repricing'], 'fund_asks': fund_asks} if 'fund_repricing' in study else {}),
             **({'single_risk': risks} if risks else {}),
             **({'purchase_costs': study['purchase_costs']} if study.get('purchase_costs') else {}),
             **({'quoted_exit': quoted} if quoted else {}), **({'pct': small['pct']} if small else {})}
 
 
-def topup_tradeoff(row, result, terms, cases, at):
+def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None):
     """Match the alternative to a tested small lot, or show unit economics only."""
     raw = row['recovery']
     if 'risk_tradeoff' not in raw:
@@ -1673,7 +1677,7 @@ def topup_tradeoff(row, result, terms, cases, at):
         # normalization, not a tradable or suggested size.
         amount = '100'
     comparison = risk_tradeoff(raw['risk_tradeoff'], terms, result['weights'], result['currency'],
-                               amount, review.get('basis'), at)
+                               amount, review.get('basis'), at, fund_asks=fund_asks)
     comparison['unit_only'] = not cases
     review['risk_tradeoff'] = comparison
 
@@ -1683,7 +1687,8 @@ def risk_text(study):
     amount, currency = study['amount'], study['currency']
     base, stress = r['base'], r['adverse']
     unit = '每 ' if study.get('unit_only') else '比较首批 '
-    result = (f"{unit}{amount} {currency}，按冻结参考价与固定汇率，"
+    prices = '同一常规盘的美元卖一' if study.get('basis') == 'FUND_SESSION_ASK_BEFORE_COSTS' else '冻结参考价'
+    result = (f"{unit}{amount} {currency}，按{prices}与固定汇率，"
               f"可估部分费前基础 {Decimal(base['covered_change']):+.2f}、"
               f"压力 {Decimal(stress['covered_change']):+.2f} {currency}。")
     if study['unpriced']:

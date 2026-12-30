@@ -585,6 +585,51 @@ def _planning_leg(source, value, asset, at):
 
 
 def planning_scenarios(policy, inputs, paths, at):
+    """Keep the public estimate and reprice the private choice as one basket."""
+    reference = _scenarios(policy, inputs, paths, at)
+    asks = policy.get('fund_asks')
+    weights = policy['inputs']['weights']
+    if not asks or asks.keys() != weights.keys() or policy.get('currency') not in ('USD', 'USDC', 'USDT'):
+        return reference
+    # These come only from the server's original account-bound receipts.
+    # Changing a single leg must not mix yesterday's close and this session.
+    terms = dict(inputs)
+    for asset, mark in asks.items():
+        matches = [(k, v) for k, v in inputs.items() if k.startswith('valuation/') and v.get('assets') == [asset]]
+        if len(matches) != 1:
+            return reference
+        key, value = matches[0]
+        old = value.get('planning_mark') or value.get('reference_mark') or {}
+        estimate = value.get('holding_estimate') or {}
+        if (estimate.get('asset') != asset or estimate.get('currency') != 'USD' or
+                mark['observed_ms'] < old.get('observed_ms', 0) or millis(at) >= millis(mark['valid_until'])):
+            return reference
+        terms[key] = {**value, 'planning_mark': mark}
+    live = _scenarios(policy, terms, paths, at, basis='FUND_SESSION_ASK_BEFORE_COSTS')
+    if live.get('gap') or live.get('unpriced') or live.get('covered_weight_pct') != '100':
+        return reference
+    # Separate the effect of changing the price from the effects of fees
+    # and a changed public valuation. Use the same weights and actual debits.
+    change = {'valid_until': min((m['valid_until'] for m in asks.values()), key=millis)}
+    def gross(study):
+        return {case: dec._amount_text(sum(Decimal(str(weights[a])) * Decimal(leg['gross_pct'][case]) / 100
+                                           for a, leg in study['legs'].items()))
+                for case in ('base', 'adverse')}
+
+    change['session_pct'] = gross(live)
+    if not reference.get('gap') and not reference.get('unpriced'):
+        from .trading_quality import _fee_review
+        change['reference_pct'] = gross(reference)
+        previous, _ = _fee_review({}, reference)
+        current, _ = _fee_review({}, live)
+        if previous and current and previous['orders'] != current['orders']:
+            change['order_change'] = {asset: {'reference': old, 'session': current['orders'][asset]}
+                                      for asset, old in previous['orders'].items()
+                                      if asset in current['orders'] and current['orders'][asset] != old}
+    return {**live, 'fund_repricing': change}
+
+
+def _scenarios(policy, inputs, paths, at, *, basis='FROZEN_REFERENCE_BEFORE_COSTS'):
     """Reference sensitivities before fees. No plan-date book, cash yield or probability is implied."""
     weights = policy['inputs']['weights']
     unit = policy['currency']
@@ -601,7 +646,7 @@ def planning_scenarios(policy, inputs, paths, at):
             gaps[asset] = leg
         else:
             known[asset] = leg
-    result = {'basis': 'FROZEN_REFERENCE_BEFORE_COSTS', 'currency': unit, 'cash': 'PAR',
+    result = {'basis': basis, 'currency': unit, 'cash': 'PAR',
               'fx': 'FIXED_USD_PARITY', 'legs': known, 'gaps': gaps}
     periods = {v['period'] for v in known.values()}
     if len(periods) != 1:
@@ -777,7 +822,8 @@ def planning_summary(study, amount, *, chosen=None, runner=None):
     period = study['period']
     when = str(period) + '天' if isinstance(period, int) else '至' + period[:10]
     unit = study['currency']
-    prices = '含前收的参考价' if any(v['mark']['kind'] == 'PRIOR_CLOSE' for v in study['legs'].values()) else '冻结参考价'
+    prices = ('同一常规盘的美元卖一' if study.get('fund_repricing') else '含前收的参考价'
+              if any(v['mark']['kind'] == 'PRIOR_CLOSE' for v in study['legs'].values()) else '冻结参考价')
     assumptions = f'按{prices}、固定汇率和现金面额试算，'
     prefix = assumptions + f'基准 {amount} {unit} 的{when}费前'
     base, adverse = size['base'], size['adverse']

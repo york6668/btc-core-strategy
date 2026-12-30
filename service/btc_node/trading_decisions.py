@@ -1794,7 +1794,7 @@ def _risk_departure(selected, policy, anchor, comparison, judgement, at):
         from .trading_quality import risk_tradeoff
         comparison['risk_tradeoff'] = risk_tradeoff(
             comparison['risk_tradeoff'], selected, policy['inputs']['weights'], policy['currency'],
-            Decimal(full) - Decimal(judgement['amount']), basis, at)
+            Decimal(full) - Decimal(judgement['amount']), basis, at, fund_asks=policy.get('fund_asks'))
         comparison['departure_basis'] = 'MARGINAL_RISK'
         return basis
     study = planning_scenarios(policy, selected, comparison['paths'], at)
@@ -3097,6 +3097,14 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         applied_policy['entry_reference'] = entry
 
 
+def _include_fund_sources(evidence, marks):
+    # The service has verified the book, market, run, session and account.
+    # Keep each consumed source in the same decision's retention graph.
+    present = {ref['digest'].removeprefix('sha256:') for ref in evidence if ref.get('type') == 'BLOB'}
+    return [*evidence, *(m['source'] for m in marks.values()
+                         if m['source']['digest'].removeprefix('sha256:') not in present)]
+
+
 def adopt_personal(database, public, inputs, /, *, subject, expected_version, policy, result, evidence, run,
                    market_refs=('conclusion',)):
     require_economic_reason(result, measured=bool(policy.get('account_view')), allow_position_scope=subject == POSITION_SUBJECT)
@@ -3216,6 +3224,8 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
                 from .trading_comparison import monthly_spot, planning_scenarios, planning_summary
                 study = planning_scenarios(policy, selected, comparison['paths'], run['known_at'])
                 comparison['reference_scenarios'] = study
+                if study.get('fund_repricing'):
+                    evidence = _include_fund_sources(evidence, policy['fund_asks'])
                 from .trading_comparison import marginal_test
                 amounts = sorted(Decimal(row['amount']) for row in judgement['comparisons'])
                 if choice == 'UNRESOLVED':
@@ -3259,6 +3269,8 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
         trading_proportional.assess(database, policy, result, judgement, selected, binding(public),
                                     current_decision(database, subject), run['known_at'], run_ref=run['ref'])
         for group in judgement['topup'].get('groups', {}).values():
+            if asks := (group.get('entry_test') or {}).get('fund_asks'):
+                evidence = _include_fund_sources(evidence, asks)
             for check in group.get('economics', {}).get('access', {}).values():
                 if check.get('source') and check['source'] not in evidence:
                     from .trading import public_evidence

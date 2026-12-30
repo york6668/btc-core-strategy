@@ -1246,6 +1246,7 @@ def personal_context(db, run, release):
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     from .trading_quality import residual_test
     public_snapshot = material(db, run)
+    _bind_fund_asks(db, run, public_snapshot, reference(market), account_ref, scope, inputs)
     current_baskets = {}
     displayed_topup = None
     if account_ref and ('basket-topup' in scope or hedge.get('policy')):
@@ -1795,7 +1796,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     holdings['market_end'] = frozen['payload']['result']['valid_until']
     from .trading_comparison import release_depth
-    studies = release_depth(db, run, material(db, run), holdings, selected=market_inputs) if account_ref else {}
+    snapshot = material(db, run) if account_ref else {}
+    _bind_fund_asks(db, run, snapshot, market, account_ref, scope, market_inputs)
+    studies = release_depth(db, run, snapshot, holdings, selected=market_inputs) if account_ref else {}
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope,
                                                      at=run['known_at'], db=db, run=run, release_tests=studies)
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
@@ -2528,6 +2531,8 @@ def _compare_personal(db, run, release, params):
     market, inputs = frozen_market(db, run, with_inputs=True)
     account_ref, snapshots = trading_accounts.run_reference(db, run), {}
     scope, _ = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots)
+    snapshot = material(db, run) if account_ref else {}
+    _bind_fund_asks(db, run, snapshot, reference(market), account_ref, scope, inputs)
     prior = (trading_decisions.current_decision(db, 'basket-topup')
              if 'basket-topup' in scope and any('topup_comparison' in r for r in requests) else None)
 
@@ -2558,12 +2563,27 @@ def _compare_personal(db, run, release, params):
             # failures must not turn into successful comparisons.
             results.append({'gap': str(exc)})
     reply = {'comparisons': results}
-    if account_ref and any('topup_comparison' in r for r in requests):
-        from .trading_comparison import release_depth
+    baskets = any('topup_comparison' in r for r in requests)
+    funds = {req['monthly_comparison']['subject'] for req, row in zip(requests, results)
+             if 'monthly_comparison' in req and row.get('result', {}).get('reference_scenarios', {}).get('fund_repricing')}
+    if account_ref and (baskets or funds):
+        from .trading_comparison import planning_screen, release_depth
         holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
-        if studies := release_depth(db, run, material(db, run), holdings, selected=inputs):
+        if baskets and (studies := release_depth(db, run, snapshot, holdings, selected=inputs)):
             reply['release_tests'] = studies
             reply['release_snapshot'] = holdings['snapshot']['digest']
+        if funds:
+            # Pricing may have added current USD quotes since the worksheet.
+            # Return both uses and any changed ordering in this same read.
+            from .trading_quality import next_reviews, review_input
+            topup = scope.get('basket-topup') or {}
+            focused = {name: b for name, b in topup.get('baskets', {}).items() if name in funds}
+            screens = trading_proportional.entry_screens({**topup, 'baskets': focused}, inputs, run['known_at'])
+            checks = next_reviews(review_input(db, trading_portfolio.current(db)), inputs, holdings,
+                                  run['known_at'], entry_screens=screens) if screens else {}
+            reply['fund_screens'] = {name: {'planning': planning_screen(scope[name], inputs, run['known_at']),
+                'entry': screens.get(name), 'review': checks.get('topup/' + name)}
+                for name in sorted(funds)}
     return reply
 
 
@@ -3560,6 +3580,13 @@ def feedback(db, run, release, action, params):
                 raise ValueError('request confirmed links separately with receipt_links=true')
             refs = material(db, run).get('confirmed_reports', [])
             return delivery.confirmed_links(db, refs, run['ref'], target)
+        if 'publication_notices' in params:
+            if set(params) != {'publication_notices'} or params['publication_notices'] is not True:
+                raise ValueError('read notices separately for pages confirmed by this run')
+            snapshot = material(db, run)
+            if not snapshot.get('market_binding'):
+                raise Conflict('freeze the independent market before checking a personal notice')
+            return delivery.publication_notices(db, snapshot.get('confirmed_reports', ()), run['ref'], target, run['known_at'])
         if params.get('public_writing_inputs'):
             if set(params) != {'public_writing_inputs'}:
                 raise ValueError('request public author inputs separately')
@@ -4238,6 +4265,42 @@ def _current_fund_books(db, run, snapshot, ready, wanted):
                              'receipt': {'received_at': receipt['received_at'], 'regular_session': session},
                              'valid_until': stamp(datetime.fromtimestamp(cutoff / 1000, timezone.utc))}
     return result
+
+
+def _bind_fund_asks(db, run, snapshot, market, account, scope, inputs):
+    """Price a complete fund group only after the public freeze and account binding.
+
+    The references are temporary inputs to the private calculation. Never
+    replace a public mark, extend an offer clock or imply access in USD.
+    """
+    if not account or not any(k.startswith('execution/equity/') for k in snapshot.get('latest_books', {})):
+        return
+    from .binance_prices import regular_closes
+    at = run['known_at']
+    groups = fund_quote_groups(scope, inputs, {'regular_closes': regular_closes(snapshot, at)}, at)
+    complete = {name: assets for name, assets in groups.items()
+                if set(assets) == scope[name]['inputs']['weights'].keys()}
+    if not complete:
+        return
+    books = _current_fund_books(db, run, snapshot, {'market': market, 'account_snapshot': account},
+                                {a for group in complete.values() for a in group})
+    for name, assets in complete.items():
+        if not books.keys() >= set(assets):
+            continue
+        marks = {}
+        for asset in assets:
+            book = books[asset]
+            frame = json.loads(book['quote'])['data']
+            receipt = book['receipt']
+            marks[asset] = {'kind': 'FUND_SESSION_ASK', 'currency': 'USD', 'price': frame['ap'],
+                            'observed_ms': frame['T'], 'received_at': receipt['received_at'],
+                            'valid_until': book['valid_until'], 'session': receipt['regular_session'],
+                            'source': book['source']}
+        if any(m['session'] != marks[assets[0]]['session'] for m in marks.values()):
+            continue
+        scope[name]['fund_asks'] = marks
+        if name in scope.get('basket-topup', {}).get('baskets', {}):
+            scope['basket-topup'].setdefault('fund_asks', {})[name] = marks
 
 
 def _current_basket_books(db, run, market, baskets):

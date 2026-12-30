@@ -1579,6 +1579,10 @@
         pick(d,['gaps','covered_net','unvalued','unvalued_proceeds_to_match','horizon','valuation_gap'])]));
       const sessionTrades=Object.entries(scenario.legs || {}).filter(([,v])=>v.mark?.kind==='FUND_SESSION_TRADE');
       return {amounts:Object.keys(monthly.policy_paths || {}),period:scenario.period || screen.period,
+        ...(scenario.fund_repricing ? {fund_repricing:scenario.fund_repricing,
+          session_asks_usd:Object.fromEntries(Object.entries(scenario.legs).map(([a,v])=>
+            [a,pick(v.mark,['price','observed_ms'])])),
+          mark_scope:'同一常规盘美元卖一，沿用独立终值、原权重及固定汇率。未核账户交易渠道、换汇、深度或计划日成交。'} : {}),
         ...(sessionTrades.length ? {session_trades_usd:Object.fromEntries(sessionTrades.map(([a,v])=>
           [a,pick(v.mark,['price','observed_ms'])])),mark_scope:'当期正常盘成交，仅供费前试算。非买卖盘、成交承诺或收盘收益。'} : {}),
         before_costs:Object.keys(tested).length ? tested : screen.sensitivity,
@@ -1744,7 +1748,7 @@
         const evidence=screen.holding_evidence;
         const partial=evidence?.unestablished?.length && Object.keys(evidence.observed).length;
         const keys=Object.keys(p.inputs.weights);
-        const entry=priced.entry_test || w.entry_screens?.[subject];
+        const entry=priced.entry_test || quotes.fund_screens?.[subject]?.entry || w.entry_screens?.[subject];
         const riskTest=(entry?.purchase_costs?.sizes || []).some(r=>r.single_risk_at_same_exit_fee);
         for (const [key,value] of Object.entries(terms)) {
           if (!key.startsWith('valuation/') || !value.value_drivers || !value.assets?.some(a=>keys.includes(a))) continue;
@@ -1756,7 +1760,8 @@
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
           current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
           ...pick(screen,['concentration','bounded_stress_sources']),
-          entry_test:entry,first_comparison:priced.first_comparison,
+          entry_test:entry?.fund_asks ? omit(entry,['fund_asks']) : entry,first_comparison:priced.first_comparison,
+          ...(entry?.fund_repricing ? {fund_scope:'reference_pct 是原估值价，session_pct 是同场美元卖一，均为整组费前百分比。order_change 比较相同历史扣款及卖费假设下，换价前后的单项承压排序。核本次选择、改判和可用渠道。'} : {}),
           ...(entry?.single_risk ? {single_risk_review:singleRiskReview(entry.single_risk)} : {}),
           ...(entry?.quoted_exit?.two_leg_exit ? {pair_review:'two_leg_exit 只看同批两项缺估值资产。change_if_both_flat 是二者原价退出后整批相对留现金的净差。return_at_par_pct 是另一项原价或无回收时，本项相对买价打平所需的涨跌幅。先检验小额与等待的取舍。仍无法排序且用过才给 exception.pair_cash=quoted_exit.amount 和独立 outcome，勿按概率或新经营期间计。'} : {}),
           ...(entry?.purchase_costs?.isolated_net ? {cost_scope:'isolated_net 按同配比历史扣款，假设卖出再付同额费用。只让该项承压，其他维持基础。change_vs_cash 对照留现金，over_smaller 对照次低档留余款。都不能直接当作当前报价或下单条件。'} : {}),
@@ -2517,7 +2522,8 @@
       const confirmed=await verifyPage(label,report_id,attempt_id,agent_id,draft,true);
       if (!confirmed.confirmed) return confirmed;
       try {
-        const notice=await noticesForPage(label+'_note',sendNative,report_id);
+        const verified=await get('feedback',{publication_notices:true});
+        const notice=await noticesForPage(label+'_note',sendNative,report_id,verified);
         return {...confirmed,notification:notice};
       } catch (cause) {
         return {...confirmed,notification:{state:'CHECK_ORIGINAL_NOTICE',reason:String(cause.message).slice(0,200)}};
@@ -2562,7 +2568,7 @@
         return {state:entry.state,report_id,reason:'VERIFY_AT_FINISH'};
       if (entry.state==='PENDING') {
         if (typeof sendNative!=='function' || typeof tools.mcp__codex_app__read_thread!=='function' ||
-            f.receiver?.thread_id!==id ||
+            f.receiver?.thread_id!==id || f.notice_busy ||
             pending.some(n=>n!==entry && n.state!=='PENDING')) return {state:'PENDING',report_id};
         const anchor_ref=await cursor(f);
         const grant=await save('BEGIN_NOTICE','_begin',{anchor_ref});
@@ -3844,12 +3850,13 @@
     // identities and dependencies. A malformed receipt invalidates the batch.
     async function comparisons(requests,pricing) {
       if (!requests.length) return [];
-      const {comparisons:values,release_tests,release_snapshot} = await get('personal',{comparisons:requests});
+      const {comparisons:values,release_tests,release_snapshot,fund_screens} = await get('personal',{comparisons:requests});
       if (!Array.isArray(values) || values.length !== requests.length ||
           values.some(x=>!x || Object.keys(x).length !== 1 ||
             !(typeof x.gap === 'string' && x.gap || x.result && typeof x.result === 'object' && !Array.isArray(x.result))))
         throw error('UNKNOWN','personal','incomplete comparison receipt; check the original inputs');
       if (pricing && release_tests) Object.assign(pricing,{release_tests,release_snapshot});
+      if (pricing && fund_screens) pricing.fund_screens = fund_screens;
       return values;
     }
     function monthlyRequests(work,groups,sizes) {
@@ -3994,6 +4001,43 @@
       }
       return result;
     }
+    // Offers may have changed after loading the worksheet. Keep this
+    // comparison, the personal review and the preflight on the same basis.
+    function applyFundScreens(p,q,monthly,key) {
+      const work=p.work, now=Date.now();
+      for (const [name,policy] of Object.entries(work.policies || {})) {
+        if (policy.kind!=='MONTHLY') continue;
+        const fund=q.fund_screens?.[name], study=monthly[name]?.reference_scenarios;
+        const old=policy.planning_screen?.fund_repricing, change=study?.fund_repricing;
+        if (!change && !fund && (!old || Date.parse(old.valid_until)>now)) continue;
+        const path='topup/'+name;
+        if (!change || !(Date.parse(change.valid_until)>now) ||
+            fund?.planning?.fund_repricing?.valid_until!==change.valid_until ||
+            (fund.entry && fund.entry.fund_repricing?.valid_until!==change.valid_until)) {
+          // A late receipt affects this group only. Do not present an
+          // expired price as a change in the economics of waiting.
+          const gap='本组美元卖一已失效或比较依据不同。只重核本组的估值范围和报价时限。';
+          (q.gaps ??= {})[name]=gap;
+          if (monthly[name]) monthly[name]={gap};
+          delete q.funds?.[name];
+          delete q.fund_screens?.[name];
+          if (q.groups?.[name]?.entry_test?.fund_repricing) delete q.groups[name].entry_test;
+          if (old) {
+            delete policy.planning_screen;
+            delete work.entry_screens?.[name];
+            delete work.spot?.decision_reviews?.[path];
+            if (currentReviews?.key===key) delete currentReviews.reviews[path];
+          }
+          continue;
+        }
+        policy.planning_screen=fund.planning;
+        if (fund.entry) (work.entry_screens ??= {})[name]=fund.entry;
+        if (fund.review && work.spot) {
+          (work.spot.decision_reviews ??= {})[path]=fund.review;
+          if (currentReviews?.key===key) currentReviews.reviews[path]=copy(fund.review);
+        }
+      }
+    }
     async function priceCurrent(label, viewOrKey, options) {
       const view = typeof viewOrKey === 'object' ? viewOrKey : null;
       const key = view ? view.changes?.key : viewOrKey;
@@ -4075,6 +4119,7 @@
           }
         }
       }
+      applyFundScreens(p,q,monthly,key);
       for (const [key,row] of Object.entries(q.funds || {})) {
         if (monthly[key]) monthly[key].evidence=[...(monthly[key].evidence || []),...row.evidence];
       }
@@ -4110,7 +4155,7 @@
       if (attempt && typeof tools.mcp__codex_app__read_thread==='function') {
         store(noticeKey,null);
         try {
-          const f=await get('feedback');
+          const f=await get('feedback',{publication_notices:true});
           const original=(f.notifications || []).find(n=>n.attempt_id===attempt && n.run_ref===pin.run_id &&
             ['ACCEPTED','SENDING'].includes(n.state));
           // No sender is supplied. A missed read remains recoverable by

@@ -425,7 +425,7 @@ def personal(context, snapshot, *, at=None):
         members[subject] = {'subject': subject, 'expected_version': row['version'] if row else 0,
                             'policy_basis': policy['basis'], 'account_basis': (policy.get('account_view') or {}).get('basis'),
                             'previous': _previous(row)}
-        plans[subject] = omit(policy, 'planning_funds', 'account_view', 'prior_topup')
+        plans[subject] = omit(policy, 'planning_funds', 'account_view', 'prior_topup', 'fund_asks')
         if policy.get('planning_funds'):
             view = omit(policy['planning_funds'], 'cost_account')
             # Project the dated reserve from the same account and policy before any
