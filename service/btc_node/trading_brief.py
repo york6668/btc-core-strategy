@@ -329,8 +329,16 @@ def _project(context, paths):
 def _record(row):
     if not row:
         return None
-    result = row.get('payload', {}).get('result', {})
-    return {**_take(row, ('kind', 'object_id', 'version', 'digest', 'valid_until', 'known_ms')),
+    payload = row.get('payload') or {}
+    result = payload.get('result', {})
+    summary = _take(row, ('kind', 'object_id', 'version', 'digest', 'valid_until', 'known_ms'))
+    if row.get('kind') == 'RESEARCH':
+        # Opening a question records an explicit null result. This is a
+        # real, reusable request, never a completed valuation or a new task.
+        summary.update(_take(payload, ('subject', 'assets', 'phase')), completed=bool(result))
+        if result is None:
+            return summary
+    return {**summary,
             **_take(result, ('primary', 'conclusion', 'decision', 'amount', 'reason', 'valid_until',
                              'planned_date', 'invalidation', 'findings', 'risk', 'value'))}
 
