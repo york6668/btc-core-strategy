@@ -1881,7 +1881,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             if opposed and action in ('WAIT', 'BUY'):
                 if not row.get('decision_case'):
                     raise ValueError('name the scenario behind the allocation when economically plausible outcomes disagree')
-                result['scenario_basis'] = decisions._ranking_basis(db, terms, row.get('scenario_basis'), at)
+                result['scenario_basis'] = decisions._ranking_basis(db, terms, row.get('scenario_basis'), at, field='scenario_basis')
             if pct and (len(cases) < 2 or amount_text(pct) not in [case['pct'] for case in cases]):
                 raise ValueError('compare the proposed percentage and a distinct alternative with retaining cash')
             unresolved_comparison = cases and all(c['cash_order'] == 'UNKNOWN' for c in cases)
@@ -1889,13 +1889,13 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                 exclusion = row.get('exclusion_basis')
                 if not exclusion:
                     raise Conflict('record an unresolved valuation or cite decisive frozen evidence for waiting despite the gaps')
-                result['exclusion_basis'] = decisions._ranking_basis(db, terms, exclusion, at)
+                result['exclusion_basis'] = decisions._ranking_basis(db, terms, exclusion, at, field='exclusion_basis')
             if action == 'WAIT' and not gaps and base and len(cases) < 2:
                 raise ValueError('compare a smaller and a larger percentage for a funded, valued basket before choosing to wait')
             if action == 'WAIT' and base is None:
                 raise Conflict('mark the available cash as unresolved when it has no confirmed lower bound')
             if action == 'WAIT' and entry_met and any(c['cash_order'] == 'AHEAD' and c['depth_covers_size'] for c in cases):
-                result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
+                result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at, field='exclusion_basis')
             if action == 'BUY' and not any(case['pct'] == amount_text(pct) and case['cash_order'] == 'AHEAD'
                                            and case.get('adverse_change_cash') is not None for case in cases):
                 raise Conflict('the chosen amount must have a positive measured advantage over available cash')

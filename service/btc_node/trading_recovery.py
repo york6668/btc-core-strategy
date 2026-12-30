@@ -153,7 +153,7 @@ def assessment(db, raw, terms, conditions, previous, at, action, record=None, *,
     result = {'stance': stance, **{key: decisions._text(raw.get(key), key) for key in
                                  ('now', 'wait_price', 'wait_evidence')}}
     if action != 'UNRESOLVED' or raw.get('basis'):
-        result['basis'] = decisions._ranking_basis(db, terms, raw.get('basis'), at)
+        result['basis'] = decisions._ranking_basis(db, terms, raw.get('basis'), at, field='recovery.basis')
     refs, trigger = recovery_trigger(raw, action, conditions, terms, watch=watch)
     result['condition_ids'] = refs
     if not refs:
@@ -260,14 +260,14 @@ def verify_buy(db, group, basket, terms, funds, market, run_ref, at, row, watch,
     if replaced and (replaced['basket'] != group or replaced.get('opportunity_id') != opportunity
                      or replaced['weights'] != basket['weights'] or replaced['currency'] != basket['currency']):
         raise Conflict('a revised quote must keep the basket and opportunity of the original tranche')
-    basis = decisions._ranking_basis(db, terms, row['recovery'].get('basis'), at)
+    basis = decisions._ranking_basis(db, terms, row['recovery'].get('basis'), at, field='recovery.basis')
     # Repricing the same plan replaces that plan. Only a distinct new
     # tranche needs evidence of incremental value over an earlier one.
     prior = [v for k, v in issued.items() if v['basket'] == group and k != tranche]
     increment = None
     if prior:
         latest = max(prior, key=lambda v: millis(v['issued_at']))
-        increment = decisions._ranking_basis(db, terms, row.get('increment_basis') or basis, at)
+        increment = decisions._ranking_basis(db, terms, row.get('increment_basis') or basis, at, field='increment_basis')
     execution = {'market': market, 'run': run_ref}
     observed = {}
     after = 0
@@ -999,7 +999,8 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at, *, access, cash
             raise Conflict('conditional_pct requires a measured UNRESOLVED amount and an independent recovery basis')
         requirements = conditional_requirements(candidate, loss)
         if requirements['blocked_by']:
-            raise Conflict('conditional sizing unavailable: ' + ', '.join(requirements['blocked_by']))
+            raise Conflict('recovery.conditional_pct ' + str(candidate['pct']) + '% conditional sizing unavailable: '
+                           + ', '.join(requirements['blocked_by']))
         _sizing(result['recovery'], raw, candidate)
         if result['recovery']['sizing']['next'].get('risk_status') == 'EXCEEDS_CAPACITY':
             raise Conflict('the selected next tranche exceeds the stated loss capacity')
@@ -1016,7 +1017,7 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at, *, access, cash
             raise Conflict('measure a small alternative before waiting, or identify the unresolved comparison')
         incomplete = result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases))
         if (incomplete or _open_interval(cases) or not cases) and not result['recovery'].get('upper_bound_excludes_entry'):
-            result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at)
+            result['exclusion_basis'] = decisions._ranking_basis(db, terms, row.get('exclusion_basis'), at, field='exclusion_basis')
             result['recovery']['gap_effect'] = decisions._text(
                 raw.get('gap_effect'), 'bound the missing contribution or show why it cannot change this choice')
     if action in ('BUY', 'WAIT') and cases and result['recovery']['assessment'] != 'IMPAIRED':

@@ -29,7 +29,8 @@ def entry_terms(db, raw, valuations, basket, at):
         {'currency', 'ceiling'} if is_price else {'condition_id', 'origin'} if is_condition else {'test'})
     if set(raw) != keys:
         raise ValueError('identify the decisive asset, frozen valuation and observable entry criterion')
-    anchor = decisions._ranking_basis(db, valuations, {k: raw[k] for k in ('source', 'quote')}, at)
+    anchor = decisions._ranking_basis(db, valuations, {k: raw[k] for k in ('source', 'quote')},
+                                      at, field='entry')
     valuation = valuations[anchor['source']]
     asset = raw['asset']
     if (asset not in basket['weights'] or asset not in valuation['assets'] or not valuation.get('reference')

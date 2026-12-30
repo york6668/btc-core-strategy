@@ -993,7 +993,9 @@ _INTERIM = re.compile(r'(?<!等)(?<!不)(?<!无须)(?<!无需)(?<!并非)(?<!不
 _CHECKPOINT = re.compile(
     r'(?:尚未|还未|未到|等待|等到|待(?!核)|下一?(?:个|次|份|期|场)|预计|将于|拟于|计划于|定于|直至|仍未)'
     r'[^，,。；]{0,22}?(?:开盘|收盘|开市|收市|复牌|披露|发布|公布|公告|到账|结算|回执|到期|更新|出炉|确认|报表|财报|拍卖|报送|赎回开放)'
-    r'|(?:开盘|收盘|开市|收市|披露|发布|公布|公告|到账|结算|回执|到期|复牌|出炉|开放)(?:前|后|时|尚未|未到)'
+    # 到账时间 and 开盘时点 name an unknown field, not an event at which to check it.
+    r'|(?:开盘|收盘|开市|收市|披露|发布|公布|公告|到账|结算|回执|到期|复牌|出炉|开放)'
+    r'(?:前(?!提|置)|后(?!续)|时(?!间|点|刻|限|效|长|段|差|机|区|序)|尚未|未到)'
     r'|(?:[未没]开盘|未披露|未公布|未发布|未到期|未开市|开盘前|盘前|尚未到账)'
     r'|(?:明日|明天|次日|下周|下月|今晚|明早|下个交易日|\d{1,2}[:：]\d{2}|\d{1,2}月\d{1,2}日)'
     r'[^。；]{0,18}(?:复评|复查|重评|重核|核对|核验|披露|开盘|公布|发布|可查|回查|再核|复核)')
@@ -1328,7 +1330,7 @@ def cycle_evidence(database, inputs, at):
     return evidence
 
 
-def _ranking_basis(database, selected, anchor, at):
+def _ranking_basis(database, selected, anchor, at, *, field='comparison_at_price.ranking_basis'):
     """Bind the reason for preferring an amount to a public input independent of the basket simulation."""
     if isinstance(anchor, dict) and 'state' in anchor and isinstance(anchor.get('source'), str):
         ref = selected.get(anchor['source'])
@@ -1337,7 +1339,7 @@ def _ranking_basis(database, selected, anchor, at):
                 and ref.get('assessment') == anchor.get('quote')):
             anchor = {k: v for k, v in anchor.items() if k != 'state'}
     if not isinstance(anchor, dict) or set(anchor) != {'source', 'quote'}:
-        raise ValueError('in comparison_at_price.ranking_basis cite {source,quote} from a selected public market input')
+        raise ValueError('in ' + field + ' cite {source,quote} from a selected public market input')
     name = _text(anchor['source'], 'bound market input used to rank the amounts')
     quote = _text(anchor['quote'], 'decisive passage in the frozen market input')
     value = selected.get(name)
@@ -1349,7 +1351,7 @@ def _ranking_basis(database, selected, anchor, at):
     else:
         passages = value if isinstance(value, list) else [value]
     if not any(isinstance(p, str) and quote in p for p in passages):
-        raise ValueError('the ranking passage must occur in the cited frozen market input from market_refs')
+        raise ValueError(field + ' quote must occur in the cited frozen market input from market_refs')
     return {'source': name, 'quote': quote}
 
 
@@ -2846,7 +2848,7 @@ def position_choice(result):
 
 
 def _contract_basis(database, selected, citation, at, instrument):
-    basis = _ranking_basis(database, selected, citation, at)
+    basis = _ranking_basis(database, selected, citation, at, field='value_zone.basis')
     source, quote = basis['source'], basis['quote']
     product = r'永续|合约|期货|perp|futures?|swap|derivative'
     if (source.startswith('valuation/') or not any(instrument.upper() in passage.upper()
@@ -2991,7 +2993,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             if proxies:
                 verified = {}
                 for asset, anchor in proxies.items():
-                    citation = _ranking_basis(database, market_inputs, anchor, at)
+                    citation = _ranking_basis(database, market_inputs, anchor, at, field='exposure_basis.' + asset)
                     marked = market_inputs[citation['source']]
                     if (asset not in citation['quote'].upper() and
                             not (isinstance(marked, dict) and asset in marked.get('assets', ()))):
@@ -3016,7 +3018,7 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
             raise Conflict('verified perpetual close unavailable. Review its gap and assess UNRESOLVED if material')
         basis = {'source': trading_hedge.PERPETUAL_MARK, 'quote': mark['assessment']}
         price = _decimal(mark['close'], 'verified perpetual close')
-        cycle = _ranking_basis(database, market_inputs, unit['cycle_basis'], at)
+        cycle = _ranking_basis(database, market_inputs, unit['cycle_basis'], at, field='cycle_basis')
         price_sentence = re.split(r'[。；;\n]', basis['quote'], maxsplit=1)[0]
         if (cycle == basis or cycle['quote'] in price_sentence
                 or cycle['source'] == 'alternatives'

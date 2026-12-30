@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from http.client import HTTPException
 import hashlib
 import json
+from math import fsum
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import market_observation as market
@@ -135,6 +136,10 @@ def request(query, call, run_key):
     if not batch['ok']:
         return batch
     data = batch['result']
+    for view in data.values():
+        flow = _taker_flow(view, first, stop, query['step_seconds'])
+        if flow:
+            view['flow'] = flow
     if 'BITSTAMP' in query['venues']:
         bitstamp = bitstamp_request({k: v for k, v in query.items() if k != 'venues'}, context, call, run_key)
         if not bitstamp['ok']:
@@ -143,6 +148,24 @@ def request(query, call, run_key):
     refs = {row['source']['digest']: row['source'] for view in data.values() for row in view['sources']}
     return {'ok': True, 'result': {'requested': query, 'market_cutoff': context['market_cutoff'],
                                    'venues': data, 'evidence': list(refs.values())}}
+
+
+def _taker_flow(view, first, stop, step):
+    # The quote asset differs across BTC books. Keep them separate and
+    # never use a partial window or missing aggressor side as zero.
+    venue = view['venue']
+    if venue not in ('USDT', 'USDC', 'PERP') or view['status'] != 'OBSERVED' or view['missing_times']:
+        return
+    info = market.SOURCE_INFO[BTC_VENUES[venue][0]]
+    bars = list(view['rows'].values())
+    keys = ('volume_btc', 'quote_volume', 'taker_buy_btc', 'taker_buy_quote')
+    if not bars or any(row.get(k) is None for row in bars for k in keys):
+        return
+    summary = market.summarize_candles(bars, first, stop, step, sum_values=fsum)
+    if summary['complete']:
+        values = summary['measurements']
+        return {'quote_unit': info['quote_unit'], 'net_taker_btc': values['net_taker_btc'],
+                'net_taker_quote': values['net_taker_quote']}
 
 
 def collect(query, context, first, stop, read, save):

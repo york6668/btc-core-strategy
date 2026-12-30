@@ -1021,6 +1021,7 @@
       if (['public','personal'].includes(name) && params && typeof params === 'object' &&
           !Array.isArray(params) && !Object.keys(params).length) params = {view:'work'};
       const result = await request(name,params);
+      if (name==='public' && params?.btc_window) return windowTables(result,'named');
       if (name === 'personal' && params?.view === 'work' && result.market && result.policy_status?.agreement) {
         const policy = await syncPolicy(result.policy_status.policy_version.version);
         result.agreement = {...result.agreement,...policy};
@@ -1888,18 +1889,26 @@
     }
     // Only project the reading copy. Keep timestamps as keys and retain
     // nulls, the exact source mapping and every venue-specific column.
-    function windowTables(window) {
+    function windowTables(window,layout='table') {
       if (!window?.venues || Array.isArray(window.venues) || typeof window.venues!=='object') return window;
       const table=part=>{
         if (!part?.rows || Array.isArray(part.rows) || typeof part.rows!=='object') return part;
         const rows=Object.entries(part.rows);
-        if (rows.length<2 || rows.some(([,r])=>!r || Array.isArray(r) || typeof r!=='object')) return part;
+        if (!rows.length || rows.some(([,r])=>!r || Array.isArray(r) || typeof r!=='object')) return part;
         const fields=Object.keys(rows[0][1]);
-        if (!fields.length || rows.some(([,r])=>Object.keys(r).length!==fields.length ||
-            fields.some(f=>!Object.hasOwn(r,f))) || Object.hasOwn(part,'fields') || Object.hasOwn(part,'row_key'))
+        if (!fields.length || fields.some(k=>/^\d+$/.test(k)) || rows.some(([,r])=>Object.keys(r).length!==fields.length ||
+            fields.some(f=>!Object.hasOwn(r,f))) || Object.keys(part).includes('fields') || Object.hasOwn(part,'row_key'))
           return part;
         const timed=rows.every(([at,r])=>r.time===at);
         const columns=fields.filter(f=>!timed || f!=='time');
+        if (layout==='named') {
+          // Keep named rows and unchanged serialized originals. Code using
+          // the briefing's column names can also index this exact window.
+          const slots=Object.fromEntries(columns.map((name,i)=>[i,{get(){return this[name]}}]));
+          const records=rows.map(([at,r])=>[at,Object.defineProperties({...r},slots)]);
+          return Object.defineProperty({...part,rows:Object.fromEntries(records)},'fields',{value:Object.freeze(columns)});
+        }
+        if (rows.length<2) return part;
         const sources=part.sources;
         const times=rows.map(([at])=>at);
         return {...part,...(timed ? {row_key:'time'} : {}),fields:columns,
@@ -2019,9 +2028,9 @@
         };
         // Preserve each original observation and its actual use window. The current
         // quote rows, valuation requirements and prior fund-flow table are on work.
-        const extra = addition && {observations:full ? addition.observations : addition.observations.map(windowTables),
+        const extra = addition && {observations:full ? addition.observations : addition.observations.map(w=>windowTables(w)),
           quote_gaps:addition.gaps,matched_books:Object.keys(addition.books || {}),macro:addition.checks.macro,
-          writing:addition.checks.writing,expand:'窗口按各场 fields 读 rows，时间为行键，all_rows 表示覆盖所有行，null 不能当零。原行在 o.observations。' +
+          writing:addition.checks.writing,expand:'完整成交窗 flow 给 BTC 和原计价主动净额，非申赎。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
             '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
             '宏观原表和时点在 supplement.macro.originals。批量读取 digests 自动展开原表，勿重复打印压缩文件。'};
         const page={sheet:work,...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
@@ -2469,6 +2478,11 @@
         receipt:{attempt_id,page_ref,receiver,...proof}});
       let original=entry;
       if (entry.state==='BLOCKED') return {state:'BLOCKED',report_id};
+      // Only coalesce an acknowledged request whose first read still
+      // showed exactly its original cursor. finish() does the final read.
+      const waiting=load(noticeKey);
+      if (waiting?.stale && waiting.attempt_id===attempt_id && noticeDelay(entry,Date.now())>0)
+        return {state:entry.state,report_id,reason:'VERIFY_AT_FINISH'};
       if (entry.state==='PENDING') {
         if (typeof sendNative!=='function' || typeof tools.mcp__codex_app__read_thread!=='function' ||
             f.receiver?.thread_id!==id ||
@@ -2953,6 +2967,16 @@
       if (!picked.length && !support.length)
         problems.push(k+' 的 price_basis 不能用空数组，需核本组有价判断');
     }
+    function recoveryBasis(work,subject,anchor,refs) {
+      const source=sourceName(anchor);
+      if (source===undefined) return anchor;
+      const value=work.market_inputs?.[source], policy=work.policies?.[subject];
+      if (!source.startsWith('valuation/') || (refs && !refs.includes(source)) ||
+          typeof value?.assessment!=='string' || !value.assessment.trim() || policy?.kind!=='MONTHLY' ||
+          !Array.isArray(value.assets) || !value.assets.some(a=>Object.hasOwn(policy.inputs?.weights || {},a)))
+        throw error('NOT_SUBMITTED','portfolio_decision',subject+' 的 recovery.basis 需选 market_refs 中本组本轮有效的完整估值键');
+      return {source,quote:value.assessment};
+    }
     function decision(work, member, item) {
       if (!member?.policy_basis || !Array.isArray(item?.market_refs) || !item?.result)
         throw Error('choose the member, actual market_refs and assessed result');
@@ -2991,6 +3015,20 @@
         if (!source.startsWith('valuation/') || !item.market_refs.includes(source) || !quote?.trim())
           throw error('NOT_SUBMITTED','portfolio_decision',member.subject+' 的 ranking_basis 请在本组 ranking_sources 和 market_refs 中选同一估值键');
         item = {...item,result:{...item.result,comparison_at_price:{...comparison,ranking_basis:{source,quote}}}};
+      }
+      const topup=item.result.topup;
+      if (topup?.groups && work.policies?.[member.subject]?.kind==='TOPUP') {
+        // Direct portfolio drafts and h.tactical accept the same explicit citation.
+        // Expand only the selected reference and leave the saved draft untouched.
+        let groups;
+        for (const [name,g] of Object.entries(topup.groups)) {
+          const prior=g?.recovery?.basis;
+          const basis=recoveryBasis(work,name,prior,item.market_refs);
+          if (basis===prior) continue;
+          groups ??= {...topup.groups};
+          groups[name]={...g,recovery:{...g.recovery,basis}};
+        }
+        if (groups) item={...item,result:{...item.result,topup:{...topup,groups}}};
       }
       const evidence = [...work.evidence];
       for (const ref of item.evidence || [])
@@ -3114,18 +3152,41 @@
         evidence:[...evidence,...(pricing?.evidence || [])]};
     }
 
-    const boundSizing = new WeakMap();
-    const sizingScope = group => JSON.stringify([group.books,group.funding_basis,group.sizes]);
+    // Keep only the last measured constraints per basket in this client.
+    // Direct portfolio submissions often copy the quoted rows by value.
+    const pricedSizing = new Map(), boundSizing = new WeakMap();
+    function sizingSnapshot(key,subject,measured) {
+      return {key,subject,books:JSON.stringify(measured.books),funding:measured.sizing_basis,
+        cases:measured.cases.map(c=>({pct:c.pct,blocked:[...(c.conditional_requirements?.blocked_by || [])]}))};
+    }
+    function rememberPricing(key,groups) {
+      pricedSizing.clear();
+      for (const [name,m] of Object.entries(groups)) {
+        if (m?.books && m.cases?.length) pricedSizing.set(name,sizingSnapshot(key,name,m));
+      }
+    }
+    function conditionalProblem(key,name,g) {
+      const trial=g?.recovery?.conditional_pct;
+      if (trial==null || g.recovery.loss_capacity || g.basket_comparison || !Array.isArray(g.sizes) ||
+          !g.sizes.length || g.sizes.some(s=>s?.pct==null || Object.keys(s).length!==1)) return;
+      const m=boundSizing.get(g) ?? pricedSizing.get(name);
+      if (!m || m.key!==key || m.subject!==name || m.funding!==g.funding_basis ||
+          m.books!==JSON.stringify(g.books)) return;
+      // A new size, price, funding assumption or explicit loss budget must
+      // be reevaluated by the service, not blocked on a previous comparison.
+      if (g.sizes.some(s=>!m.cases.some(c=>Number(c.pct)===Number(s.pct)))) return;
+      const target=m.cases.find(c=>Number(c.pct)===Number(trial));
+      if (!target || !g.sizes.some(s=>Number(s.pct)===Number(trial)))
+        return name+' 的 conditional_pct 只能选入本次已经比较的档位';
+      if (target.blocked.length)
+        return name+' 的 '+trial+'% 比较档不能作为条件金额（'+target.blocked.join('、')+
+          '）。保留实测 sizes，另选有价值和续批依据的可行档，或删除 conditional_pct 后说明独立首选或实际冲突';
+    }
     function tactical(view,subject,raw,pricing) {
       const w=view?.work, p=w?.policies?.[subject], r=copy(raw), recovery=r?.recovery;
       if (p?.kind!=='MONTHLY' || !recovery || !r.decision)
         throw Error('用 h.tactical(p,月供组名,该组补仓判断,q) 绑定已选来源与比较档');
-      if (sourceName(recovery.basis)!==undefined) {
-        const source=sourceName(recovery.basis), value=w.market_inputs?.[source];
-        if (!source.startsWith('valuation/') || !value?.assessment ||
-            !value.assets?.some(a=>Object.hasOwn(p.inputs.weights,a))) throw Error('核该组估值 '+source);
-        recovery.basis={source,quote:value.assessment};
-      }
+      if (recovery.basis!=null) recovery.basis=recoveryBasis(w,subject,recovery.basis);
       const measured=pricing?.groups?.[subject];
       if (r.sizes?.length && measured) {
         r.sizes=r.sizes.map(s=>typeof s==='object' ? s : {pct:s});
@@ -3135,10 +3196,7 @@
         if (measured.sizing_basis) r.funding_basis ??= measured.sizing_basis;
         if (view.changes?.key && JSON.stringify(r.books)===JSON.stringify(measured.books) &&
             r.funding_basis===measured.sizing_basis && r.sizes.every(s=>Object.keys(s).length===1)) {
-          // Hold the original constraints only for this in-memory object.
-          // New prices, sizes or loss budgets still get full service checks.
-          boundSizing.set(r,{key:view.changes.key,subject,scope:sizingScope(r),
-            cases:measured.cases.map(c=>({pct:c.pct,blocked:[...(c.conditional_requirements?.blocked_by || [])]}))});
+          boundSizing.set(r,sizingSnapshot(view.changes.key,subject,measured));
         }
       }
       return r;
@@ -3558,16 +3616,8 @@
               (s.unestablished?.length ? '部分已建立时可选 PARTIAL。' : '本组各项均有经济原件。'));
           if (s && g?.economics?.thesis==='PARTIAL' && (!s.unestablished?.length || !Object.keys(s.observed).length))
             problems.push(name+' PARTIAL 只适用于部分持有依据尚未建立');
-          const measured=boundSizing.get(g), trial=g?.recovery?.conditional_pct;
-          if (trial!=null && measured?.key===key && measured.subject===name &&
-              measured.scope===sizingScope(g) && !g.recovery.loss_capacity && !g.basket_comparison) {
-            const target=measured.cases.find(c=>Number(c.pct)===Number(trial));
-            if (!target || !g.sizes.some(s=>Number(s.pct)===Number(trial)))
-              problems.push(name+' 的 conditional_pct 只能选入本次已经比较的档位');
-            else if (target.blocked.length)
-              problems.push(name+' 的 '+trial+'% 比较档不能作为条件金额（'+target.blocked.join('、')+
-                '）。保留实测 sizes，另选有价值和续批依据的可行档，或删除 conditional_pct 后说明独立首选或实际冲突');
-          }
+          const problem=conditionalProblem(key,name,g);
+          if (problem) problems.push(problem);
           testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff);
         }
       }
@@ -3922,6 +3972,7 @@
       // The display is a comparison for the author. Never copy its decisions
       // or cash amounts into an executable request or a fresh valuation.
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
+      rememberPricing(key,q.groups);
       if (baskets.length || Object.keys(amounts).length) {
         for (const [asset,exit] of Object.entries(p.work.spot?.economic_exits || {})) {
           const capacity=p.work.spot.sale_capacity?.[asset];
@@ -3964,17 +4015,15 @@
       return monthlyResults(requests,await comparisons(requests));
     }
     function noticeDelay(original,now) {
-      // The next hourly read can fall on a different Japanese date.
-      // Time the existing single close read after propagation, without
-      // polling, resending or waiting for an assistant reply.
+      // Every hourly audit checks the original notice, even away from
+      // midnight. Subtract time already spent on other work. No polling,
+      // retransmission or dependency on an assistant response.
       const registered=pin.registered_ms, started=Date.parse(original.started_at);
       const accepted=Date.parse(original.accepted_at);
       if (!Number.isSafeInteger(registered) || registered<=0 || original.run_ref!==pin.run_id ||
           original.state!=='ACCEPTED' || !(registered<=started && started<=accepted && accepted<=now))
         return 0;
-      const hour=3600000, day=24*hour;
-      const nextDay=(Math.floor((registered+9*hour)/day)+1)*day-9*hour;
-      return now>=nextDay-hour ? Math.max(0,started+75000-now) : 0;
+      return Math.max(0,started+75000-now);
     }
     async function finish() {
       const remembered=load(noticeKey), attempt=remembered?.attempt_id ?? remembered;
