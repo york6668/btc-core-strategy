@@ -1652,6 +1652,40 @@ def contribution_funding(funds, unit, day, at):
     return result
 
 
+def concentration_paths(policy, requested, amounts):
+    """Use one set of marks for the numerator, denominator and proposed outlay."""
+    from .trading_accounts import risk_groups
+    funds = (policy.get('account_view') or {}).get('planning_funds') or {}
+    if not requested or not isinstance(requested, str):
+        return
+    group = next((name for name, members in risk_groups(funds).items() if requested in members), requested)
+    exposure = funds.get('exposures', {}).get(group)
+    if not exposure or exposure.get('value_usd') is None:
+        return
+    current = funds.get('wallet_mark')
+    # A partial refresh must never manufacture a whole-account percentage.
+    if not current and exposure.get('distinct_wallet_times'):
+        return
+    unit = policy['currency']
+    total = (current or funds).get('total_usd')
+    rate = (current or funds).get('usd_per_unit', {}).get(unit)
+    if not rate or Decimal(rate) <= 0 or not total or Decimal(total) <= 0:
+        return
+    weights = policy['inputs']['weights']
+    fraction = sum((Decimal(str(weights.get(a, 0))) for a in exposure['assets']), Decimal(0)) / 100
+    if fraction <= 0:
+        return
+    held = Decimal(exposure['value_usd'])
+    paths = {}
+    for amount in sorted(amounts):
+        value = held + amount * Decimal(rate) * fraction
+        paths[_amount_text(amount)] = {'value_usd': _amount_text(value),
+                                       'account_pct': _amount_text(value * 100 / Decimal(total))}
+    return {'exposure': group, 'assets': exposure['assets'], 'current_usd': exposure['value_usd'],
+            'total_usd': total, 'alternatives': paths,
+            **({'wallet_mark': current} if current else {})}
+
+
 def account_constraint(result, policy, selected=None, *, at=None):
     constraint = result.get('account_constraint')
     if constraint is None:
@@ -1673,27 +1707,15 @@ def account_constraint(result, policy, selected=None, *, at=None):
         elif facts['status'] != 'SHORTFALL':
             raise ValueError('a confirmed funding shortfall requires complete dated coverage')
     elif kind == 'CONCENTRATION':
-        group = constraint.get('exposure')
-        from .trading_accounts import risk_groups
-        group = next((name for name, members in risk_groups(funds).items() if group in members), group)
-        exposure = funds.get('exposures', {}).get(group)
-        rate, total = funds.get('usd_per_unit', {}).get(unit), funds.get('total_usd')
-        if (not exposure or exposure.get('value_usd') is None or exposure.get('distinct_wallet_times')
-                or not rate or not total or Decimal(total) <= 0):
-            raise Conflict('identify the measured risk group, whole-account value and settlement-currency valuation')
-        weights = policy['inputs']['weights']
-        fraction = sum((Decimal(str(weights.get(a, 0))) for a in exposure['assets']), Decimal(0)) / 100
         amounts = {_decimal(c.get('amount'), 'compared contribution') for c in result.get('comparisons', ())}
         budget = Decimal(policy['budget'])
-        if (fraction <= 0 or not {Decimal(0), budget} <= amounts or not any(0 < a < budget for a in amounts)
+        if (not {Decimal(0), budget} <= amounts or not any(0 < a < budget for a in amounts)
                 or any(a > budget for a in amounts)):
             raise ValueError('compare full, reduced and zero contributions for the affected risk exposure')
-        held = Decimal(exposure['value_usd'])
-        paths = {_amount_text(a): {'value_usd': _amount_text(held + a * Decimal(rate) * fraction),
-                                   'account_pct': _amount_text((held + a * Decimal(rate) * fraction) * 100 / Decimal(total))}
-                 for a in sorted(amounts)}
-        facts = {'exposure': group, 'assets': exposure['assets'], 'current_usd': exposure['value_usd'],
-                 'total_usd': total, 'alternatives': paths}
+        facts = concentration_paths(policy, constraint.get('exposure'), amounts)
+        if not facts:
+            raise Conflict('identify the measured risk group, whole-account value and settlement-currency valuation')
+        group, paths, weights = facts['exposure'], facts['alternatives'], policy['inputs']['weights']
         limit = constraint.get('policy_limit_pct')
         if limit is not None:
             cap = _decimal(limit, 'confirmed exposure capacity in percent')
@@ -1708,7 +1730,7 @@ def account_constraint(result, policy, selected=None, *, at=None):
             facts['policy_limit_pct'] = _amount_text(cap)
         else:
             basis = _decision_case(selected or {}, constraint.get('risk_basis'), policy, states={'IMPAIRED', 'OPEN_RISK'})
-            if set(exposure['assets']).isdisjoint((selected or {})[basis['source']]['assets']):
+            if set(facts['assets']).isdisjoint((selected or {})[basis['source']]['assets']):
                 raise Conflict('the cited risk must affect this actual correlated holding')
             scenarios = (result.get('comparison_at_price') or {}).get('cases', [])
             if len(scenarios) < 2:
@@ -1744,6 +1766,17 @@ def unresolved_contribution(target, group, budget, unit, risk, reason, gap, oppo
     return ' '.join(parts)
 
 
+def bounded_stress(study, full, source):
+    # Stress must actually be adverse both for the basket and for the
+    # cited driver. Never value uncovered principal at zero.
+    leg = next((v for v in study.get('legs', {}).values() if v['valuation'] == source), None)
+    stress = study.get('by_amount', {}).get(full, {}).get('adverse', {}).get('range')
+    if leg and stress:
+        affected = leg.get('bounds_pct') or leg['range_pct']['adverse']
+        return Decimal(affected['high']) < 0 and Decimal(stress['high']) < 0
+    return False
+
+
 def _risk_departure(selected, policy, anchor, comparison, judgement, at):
     """A negative scenario can justify less exposure without a broken holding thesis."""
     from .trading_comparison import planning_scenarios
@@ -1763,16 +1796,9 @@ def _risk_departure(selected, policy, anchor, comparison, judgement, at):
         comparison['departure_basis'] = 'MARGINAL_RISK'
         return basis
     study = planning_scenarios(policy, selected, comparison['paths'], at)
-    leg = next((v for v in study.get('legs', {}).values() if v['valuation'] == basis['source']), None)
-    measured = study.get('by_amount', {}).get(full, {})
-    stress = measured.get('adverse', {}).get('range')
-    # Stress must actually be adverse both for the basket and for the
-    # cited driver. Never value uncovered principal at zero.
-    if leg and stress:
-        affected = leg.get('bounds_pct') or leg['range_pct']['adverse']
-        if Decimal(affected['high']) < 0 and Decimal(stress['high']) < 0:
-            comparison['departure_basis'] = 'BOUNDED_STRESS'
-            return basis
+    if bounded_stress(study, full, basis['source']):
+        comparison['departure_basis'] = 'BOUNDED_STRESS'
+        return basis
     cases = comparison.get('cases') or []
     assets = selected[basis['source']]['assets']
     # With partial marks a comparable independently supported set of net

@@ -459,7 +459,40 @@ def response_text(choice):
     return lead[choice['response_needed']] + choice['risk'].strip()
 
 
-def choice_text(choice):
+def _lead_reason(choice, document):
+    # A standalone two-period total may be repeated by the dated payment
+    # clause. Keep the adopted choice and all consequential language intact.
+    reason = choice['reason']
+    if not document or document.get('limited'):
+        return reason
+    terms = document.get('allocation_terms') or {}
+    allocation = (document.get('modules') or {}).get('allocation') or {}
+    amount = r'[0-9]+(?:\.[0-9]+)?\s+USD[CT]'
+    day = r'\d{4}-\d\d-\d\d'
+    for key, row in choice['members'].items():
+        detail = terms.get(key) or {}
+        if row['kind'] != 'TOPUP' or detail.get('kind') != 'TOPUP':
+            continue
+        for clause in detail.get('required_clauses') or ():
+            if not clause or clause not in allocation.get(key, ''):
+                continue
+            matched = re.match(rf'^({day})、({day}) 各预留 ({amount}(?:、{amount})*)。', clause)
+            if not matched or matched[1] >= matched[2]:
+                continue
+            pairs = matched[3].split('、')
+            if len({p.split()[-1] for p in pairs}) != len(pairs):
+                continue
+            values = r'\s*[、及和]\s*'.join(re.escape(p).replace(r'\ ', r'\s*') for p in pairs)
+            spans = [(l, r) for l, r in _sentence_spans(reason)
+                     if re.fullmatch(rf'两期各预留\s*{values}。?', reason[l:r])]
+            for left, right in reversed(spans):
+                shorter = (reason[:left] + reason[right:]).strip()
+                if shorter:
+                    reason = shorter
+    return reason
+
+
+def choice_text(choice, *, document=None):
     """The joint author chooses the action. Execution terms are never inferred from prose."""
     from .trading_portfolio import spot_action
 
@@ -516,7 +549,7 @@ def choice_text(choice):
     actions.append(spot_action(choice['spot']))
     first = sentence(choice['preferred'])
     details = ''.join(line for line in actions if line not in first)
-    return (first + details + '\n\n' + sentence(choice['reason']) + sentence(choice['switch_when'])
+    return (first + details + '\n\n' + sentence(_lead_reason(choice, document)) + sentence(choice['switch_when'])
             + '\n\n' + sentence(response_text(choice))
             + '\n\n备选是' + sentence(choice['alternative']) + sentence(choice['opportunity_cost']))
 

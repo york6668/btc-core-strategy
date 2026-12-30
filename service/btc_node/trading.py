@@ -892,6 +892,8 @@ def reserved_funds(db, scope, baskets, payload, at):
                 following = trading_decisions._next_month(day)
                 day = following.replace(day=min(terms['day_of_month'], monthrange(following.year, following.month)[1]))
     funds = trading_accounts.planning_funds(payload, baskets, schedule)
+    if baskets and (mark := trading_accounts.wallet_valuation(payload, funds, at)):
+        funds['wallet_mark'] = mark
     if horizons:
         # Dates can coincide across groups, move or end. A count of distinct days
         # is not the number of periods authorized in the investment agreement.
@@ -3405,7 +3407,7 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         if choice['preferred'] != plan['conclusion'] or set(choice['members']) != set(plan['decisions']):
             raise Conflict('the portfolio headline must come from the complete adopted choice')
         headline = {'source': reference(portfolio), 'placement': 'lead', 'choice': choice,
-                    'text': trading_report.choice_text(choice)}
+                    'text': trading_report.choice_text(choice, document=document)}
         document['portfolio_conclusion'] = headline
         body = trading_report.render(document)
     measured = (set(base.get('account_assessed_members', ())) if support else

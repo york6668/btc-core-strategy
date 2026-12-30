@@ -724,6 +724,18 @@ def exception(row, assets, at, end, *, path, entry_test=None):
                              if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
+    if 'pair_cash' in item:
+        quoted = (entry_test or {}).get('quoted_exit') or {}
+        pair = quoted.get('two_leg_exit') or {}
+        cash = dec._decimal(item['pair_cash'], path + ' exception.pair_cash')
+        if (item['issue'] != 'VALUE' or 'risk_cash' in item or cash <= 0 or not pair
+                or check['asset'] not in pair.get('net_if_flat', {})
+                or cash != Decimal(quoted['amount']) or not check.get('outcome')
+                or _text(check['outcome']) in {_text(check.get(k)) for k in ('tested','flip','countercase','next')}):
+            raise Conflict(path + ' pair_cash 仅用于同组首批、同额的两项退出试算。'
+                           '另写 outcome 说明另一项价格不变和无回收时的取舍，不能替代独立经营证据')
+        from .codec import identity
+        check.update(pair_cash=dec._amount_text(cash), two_leg_exit_ref=identity(quoted))
     if 'risk_cash' in item:
         # Optional attribution to an actual all-in historical size. The two
         # stress tests are one method, never two fresh observations. A price
@@ -959,10 +971,23 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         history = prior_review if same_asset else {}
         seen = set(history.get('used_comparisons', ())) | _used_comparisons(history.get('observations'), ex['asset'])
         used = _used_comparisons(bound, ex['asset'])
-        if (key.startswith('topup/') and ex.get('single_risk_at_same_exit_fee') and ex.get('outcome')
+        if key.startswith('topup/'):
+            # This is one joint test for this basket, regardless of which
+            # leg remains the focus of the next review.
+            if 'two_leg_exit' in prior_review.get('used_comparisons', ()):
+                seen.add('two_leg_exit')
+            if ex.get('two_leg_exit_ref'):
+                from .codec import identity
+                trial = (row.get('entry_test') or {}).get('quoted_exit')
+                if (not trial or not trial.get('two_leg_exit') or identity(trial) != ex['two_leg_exit_ref']):
+                    raise Conflict(key + ' 退出测算与本轮首批不符，核对同额和实际假设')
+        if (key.startswith('topup/') and ex.get('outcome')
                 and (not old or _text(ex['tested']) != _text(old.get('tested')))
                 and _text(ex.get('outcome')) != _text(old.get('outcome'))):
-            used.add('single_risk_at_same_exit_fee')
+            if ex.get('single_risk_at_same_exit_fee'):
+                used.add('single_risk_at_same_exit_fee')
+            if ex.get('two_leg_exit_ref'):
+                used.add('two_leg_exit')
         # Solving a process gap and observing a second period are distinct.
         # An available but uncited comparison, a new quote or the same test on
         # a different rolling window must not erase a missed checkpoint.
@@ -1034,7 +1059,7 @@ def next_reviews(previous, market, view, at):
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
                                              'outcome', 'event_at', 'event_basis', 'without_progress',
                                              'used_comparisons', 'new_comparisons', 'awaiting_outcome',
-                                             'risk_cash', 'single_risk_at_same_exit_fee') if k in check}
+                                             'risk_cash', 'single_risk_at_same_exit_fee', 'pair_cash') if k in check}
         prior = check.get('observed_basis') or {}
         observed = _check_scope(market, view, at, check.get('affected_assets') or [check['asset']])
         changes = [a for a in sorted(observed.keys() | prior.keys()) if observed.get(a) != prior.get(a)]
@@ -1159,6 +1184,78 @@ def _quoted_exit_test(case, weights, unit):
             'funding_conditions': gaps.get('funding', []), 'required_net_exit': required}
 
 
+def _two_exit_test(case, quoted):
+    """How much must each unvalued leg recover if its peer exits flat or returns nothing?
+
+    Only an equal settlement currency and proportional exit fees allow the
+    net recovery ratio to be read as a price return. Never supply a valuation,
+    execution price, probability or a second observation from this test.
+    """
+    from .trading_recovery import _entry_debit, exit_cost
+    assets, unit = quoted['assets'], quoted['currency']
+    terms, charges = case.get('exit_terms') or {}, case.get('charges') or {}
+    if (len(assets) != 2 or len(set(assets)) != 2 or unit not in ('USDC', 'USDT')
+            or not quoted.get('horizon_days') or not charges.get('trade_debit')
+            or Decimal(charges['trade_debit']) != Decimal(quoted['debit'])
+            or case.get('exit_assumption') != 'SAME_VERIFIED_RATE_AND_FX'
+            or charges.get('funding_unit') != unit or charges.get('conversion')):
+        return
+    flat = {}
+    for a in assets:
+        fill = (case.get('fills') or {}).get(a) or {}
+        leg = (case.get('leg_values') or {}).get(a) or {}
+        term = terms.get(a) or {}
+        receipt = (charges.get('received_fees') or {}).get(a)
+        if (not fill.get('covered') or not fill.get('quantity') or not fill.get('notional')
+                or not leg.get('net_quantity') or not leg.get('entry') or not fill.get('vwap')
+                or any(x.get('currency') != unit for x in (leg, fill, term))
+                or (charges.get('fees_by_asset') or {}).get(a) is None
+                or Decimal(charges['fees_by_asset'][a]) < 0
+                or term.get('rate_pct') is None or not 0 <= Decimal(term['rate_pct']) < 100
+                or term.get('minimum') is None or Decimal(term['minimum']) != 0
+                or Decimal(term.get('quote_units_per_settlement') or '0') != 1
+                or Decimal((charges.get('quote_units_per_settlement') or {}).get(a) or '0') != 1):
+            return
+        rate = Decimal(term['rate_pct']) / 100
+        if (bool(charges.get('received_fees')) != (receipt is not None)
+                or Decimal(charges['fees_by_asset'][a]) != Decimal(fill['notional']) * rate):
+            return
+        if receipt is not None and (receipt.get('scope') != 'MAIN' or not receipt.get('as_of')
+                or any(receipt.get(k) is None for k in ('rate_pct', 'fee_quantity', 'net_quantity'))
+                or Decimal(receipt['rate_pct']) != Decimal(term['rate_pct'])
+                or Decimal(receipt['fee_quantity']) != Decimal(fill['quantity']) * rate
+                or Decimal(receipt['fee_quantity']) + Decimal(receipt['net_quantity']) != Decimal(fill['quantity'])):
+            return
+        paid, net = _entry_debit(charges, a, fill)
+        entry = Decimal(leg['entry'])
+        gross = entry * net
+        if (paid <= 0 or min(net, entry) <= 0 or net > Decimal(fill['quantity'])
+                or net != Decimal(leg['net_quantity']) or entry != Decimal(fill['vwap'])
+                or gross != Decimal(case['attribution']['principal'][a])):
+            return
+        flat[a] = gross - exit_cost(terms, {a: gross})
+        if flat[a] <= 0:
+            return
+
+    def needed(required, asset):
+        # If the other legs already cover the debit, avoid an impossible loss >100%.
+        return dec._amount_text(max(Decimal('-100'), (required / flat[asset] - 1) * 100))
+
+    scenarios = {}
+    for name, total in quoted['required_net_exit'].items():
+        target = Decimal(total)
+        row = case['attribution']['missing_exit_break_even'][name]
+        if (row.get('known_net_exit') is None or
+                abs(Decimal(row['known_net_exit']) + target - Decimal(quoted['debit'])) > Decimal('0.00000001')):
+            return
+        scenarios[name] = {
+            'change_if_both_flat': dec._amount_text(sum(flat.values()) - target),
+            'return_at_par_pct': {a: {'peer_flat': needed(target - flat[other], a),
+                                      'peer_no_recovery': needed(target, a)}
+                                  for a, other in (assets, assets[::-1])}}
+    return {'net_if_flat': {a: dec._amount_text(x) for a, x in flat.items()}, 'scenarios': scenarios}
+
+
 def _relative_cash_test(case, history, scenarios):
     """Value one missing leg at matched historical ratios, holding the other leg's scenario fixed.
 
@@ -1222,6 +1319,9 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None):
     paths = monthly_paths(result['weights'], amount, {'amount': amount})
     study = planning_scenarios(policy, terms, paths, at)
     quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
+    if quoted and len(quoted['assets']) == 2:
+        if pair := _two_exit_test(small, quoted):
+            quoted['two_leg_exit'] = pair
     if quoted and quoted['assets'] == ['BNB']:
         comparison = _relative_cash_test(small, history or result.get('relative_history'),
                                          small['attribution']['missing_exit_break_even'])

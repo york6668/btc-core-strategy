@@ -4,6 +4,8 @@
 
 ## 公开取证
 
+公开工作表的简读副本只在本次返回内用 blob_prefix 区分原件。实际提交仍用 h.inputs 或当轮原引用。utc_day 是行键所属 UTC 日，end_seconds 是各行终点相对起点的秒数。缺行与缺值均不补零。经营测算从 sheet.prices.driver_requests 读取。用 h.sheet(v)、o.observations、o.checks 展开原字段，不重取行情。
+
 按当前实有变化核 BTC 跨市场数据。先核 `v.closed_hour`。各场所 dataset 指向原始快照，rows 给末个已闭合小时，missing_times 标示缺口，separate 需按需另取。没有专属观察期，只需补最近完整小时或五分钟线时，用 `await h.observe([{step_seconds:3600,count:2,venues},{step_seconds:300,count:2,venues}])`，按当前服务时点确定上下界。场所、根数、周期按问题选择，不额外等待未来样本。预先确定的观察起止仍按原时段取证，使用 `const {observations,view}=await h.observe([{start,end,step_seconds,venues}])`。可传多段。先核整批终点。固定小时或五分钟区间属于本轮未冻结市场、已开始且距指定闭合点不超过 3 分钟，整批最多等待一次，闭合后按原时段取。其余未来终点提示段号，整批未提交。未到期的指定区间保留原时段，已闭合项独立核验。通过后按原次序登记，最后重读当前公开内容和 changes.key。主机对单段返回 NOT_SUBMITTED 只指该段，此前已登记内容按原身份核对。只刷新即 `await h.observe()`。公共阶段的整点、观察到期和补充资料登记后，依据新内容核验，旧键不能继续提交。底层使用 `trading.public {btc_window:{start,end,step_seconds,venues}}`。使用带时区的起点与不含在内的终点，1 至 240 个已闭合区间，step_seconds 为 3600 或 300。venues 只选能检验当下假设的 USDT、USDC、PERP、OI、COINBASE、KRAKEN、BITSTAMP。前两项为不同报价币种现货，PERP 为 USDT 永续，OI 是永续持仓量的时点值，含终点。其余为各 USD 现货。逐项核 venues 下的 rows、sources、missing_times、failures 和 after_market_cutoff，区分主动买入量、总成交和持仓量。缺失不按零计，不可跨市场抵消缺项。先用同轮冻结输入和已登记的同市场、同产品、同区间原件，只补缺口；按实际所用原件传 evidence。明确拒绝按原范围停止。
 
 公开研判先查 `holding_inputs` 和同轮 `holding_input_gaps`。`NO_RECEIPT` 仅表示未取得原件，先查原生采集是否已发起。`NATIVE_READ_FAILED` 与 `UNUSABLE_RECEIPT` 分别表示读取失败与原件不适用，只对可能改判的缺项继续查证。区块时点晚于行情截止的质押量仅作带时间的新观察，不能回填截止时点。
@@ -128,6 +130,8 @@ MiniMax 和智谱先读 `driver_requests[名称].operating_test.statement`。当
 
 ## 账户与成本
 
+集中度按账户研究时点比较。wallet_mark 只在本轮全部已核钱包、持仓和美元标价可对应，且没有未纳入净值的合约头寸时提供。它把同底层各钱包合并一次，分母不再累加重叠风险组。原 overview 总值仍保留原时点。禁止将它与后来更新的持仓拼接。concentration 的 account_pct 是用现有资金配置不同金额的估算，分母固定，未计新增费用，不推断实际交易或可用现金。集中度改变金额时仍须核协议中的实际限额，或以具体持有风险、同组正反情景和增量得失说明。计价不完整只限制这一路径。
+
 先核本轮独立市场冻结，读 `trading.personal_ready`。已有 `account_snapshot` 就复用，回读 `spot_totals_refresh.bound_checks`。未绑定时由当前 Reader 通过本机钥匙串进行同轮一次签名采集，核 Docker 原回执。按[主账户核对](binance-web.md)处理 `evidence_checks`，不要求网页结果或失败码。不得自行配置密钥、启动其他工作流或用代理账户代替。
 
 公开冻结后，先看 `main_account_refresh` 和 `spot_totals_refresh.cash_sources`。核对签名程序、同一主账户、适用查询清单、时间、覆盖交易对和回执版本。同轮已有 `spot_ref` 时复用现货原件。预览不等于已绑定。每项按自己的 as_of 核，漏页与超时只影响对应项。先恢复原未决操作，禁止因为未取得回执改用另一程序重读。
@@ -227,6 +231,8 @@ economic_exits 的 wallet_tests 以各钱包本身的数量核算。spot_free �
 公开研究截止、政策采用时点和适用计划日分别保留。以该轮 policy_basis 与 source.version 继续。历史判断只按当时已知版本复评。
 
 ## 补仓与资金
+
+组合中两项缺少估值时，entry_test.quoted_exit.two_leg_exit 以本次首批实际报价、净取得数量及相同退出费率核算。change_if_both_flat 表示两项均按买入价退出时整批相对留存现金的净变化。return_at_par_pct 列出另一项价格不变或无回收时本项打平所需涨跌幅。先复核净回收和等待成本。确已按这两项测算审查选择仍未决时，可给 exception.pair_cash 绑定所用的首批比较金额，并另写 outcome。不同情景和调换标的仍是同一次方法，不能增加独立观察次数。
 
 判断前用 `work.displayed_topup` 对照最近实收和本组仍有效的依据。它只用于判断变化，不恢复已过期、已改判或旧方法的决定和观察。可继续的比较在 `work.prior_topup` 和 `previous_groups`，历史报价只供比较，挂单及余额只认现行账本。持有逻辑、价格吸引力、本人配置倾向、执行能力分别判断。若改变其中一项，在本组理由、缺口或取舍中说明改变它的新事实和影响，不以账户待核推翻经营事实。`allocation_updates` 的补仓变化来自受影响组自身的正式字段。只有组别、动作、建议金额、币种、配比、批次及预留时点改变才按 PLAN，单独吸引力或估值缺口改变按 VALUE，持有依据与执行限制改变按 RISK。模型仍须核实际影响、解释原因。原应发事项由采纳和反馈评估共用，无需另开同一常规通知。
 
@@ -375,6 +381,8 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 保护复价触发盘中更新时，即使动作相同，评估和报送的 `reason` 也要面向读者说明相对实收的具体变化、为何改变或维持动作，以及提前复评的依据。服务把原因在首屏显示一次。期限、续跌价和反弹价相同且两版都可按主账户吃单费率核算时，服务补充跨过零点的两情景差额。分清短窗复测与续跌，不把情景差额当期望收益或成交盈亏。相邻复价按实际覆盖的最终决定合并，保留原到期和触发依据。
 
 ## 成稿与实收
+
+补仓段已列明各计划日、原币预留及支付限制时，首屏只说明它对当下行动的影响。避免在组合理由中再列一次相同金额。
 
 盘中判断在派发前被风险复评撤回时，按[跨轮核收](market-reporting.md#跨轮核收)核实。后续完整稿核收或 `trading.assess_feedback` 后重读 `trading.feedback`，区分原判断已被替代、配置原句已在后稿实收和仍待处理的事项。不要重发旧稿，也不要把原判断说成已送达。
 

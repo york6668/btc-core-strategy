@@ -1609,6 +1609,119 @@ def _wallet_coverage(spot, direct, sources, extra, settlement, hold_gaps):
     return coverage, all(planned.values())
 
 
+def wallet_valuation(payload, funds, at):
+    """Revalue the entire reconciled inventory, strictly within its account read.
+
+    The overview stays dated. Its denominator and unit exchange rates may
+    never be paired with a newer holding. This is a mark, not a NAV receipt,
+    payment balance, cost basis or evidence of a transaction.
+    """
+    from .binance_costs import dollar_mark
+    from .binance_spot import WALLETS, SPOT_TOOL
+    spot = (payload.get('scopes') or {}).get('main_spot') or {}
+    inventory = spot.get('verified_wallets') or {}
+    web = payload.get('web') or {}
+    api, futures = web.get('main_api') or {}, web.get('readonly_api') or {}
+    wallets = api.get('wallets') or {}
+    rows = wallets.get('rows') or {}
+    required = WALLETS.keys() | {'Copy Trading', 'Cross Margin', 'Isolated Margin', 'Options'}
+    start, captured = payload.get('account_window_start'), wallets.get('as_of')
+    if (not at or not start or not captured or not inventory or spot.get('status') != 'CURRENT'
+            or spot.get('tool') != SPOT_TOOL or api.get('source') != SPOT_TOOL or not spot.get('receipt_digest')
+            or spot.get('wallet_gaps') or not required <= rows.keys()
+            or futures.get('channel') != 'MACOS_KEYCHAIN' or api.get('completed_at') != futures.get('completed_at')
+            or (web.get('trading_bots') or {}).get('as_of') != captured
+            or (web.get('trading_bots') or {}).get('gap')
+            or set(inventory) != set(funds.get('wallet_valuation_basis', {}))
+            or set(funds.get('bot_valuation_basis', {})) - inventory.keys()
+            or set((web.get('overview') or {}).get('assets', {})) - inventory.keys()):
+        return
+
+    def within(stamp):
+        return stamp and millis(start) <= millis(stamp) <= millis(at)
+
+    if not all(map(within, [spot.get('as_of'), captured, api.get('completed_at')])):
+        return
+    # No netting assumptions for margin, derivatives or a wallet without
+    # its instrument detail. Other analysis can still use individual marks.
+    for name, row in rows.items():
+        if (row.get('gap') or not isinstance(row.get('assets'), dict)
+                or (not row['assets'] and (row.get('btc_equivalent') is None or Decimal(row['btc_equivalent'])))
+                or (name not in WALLETS and row['assets'])):
+            return
+    # Match raw per-wallet units, including the funding ticker conversion
+    # and the separate bot wallet. A whole missing asset must fail even if
+    # its aggregate and its subtotal disappeared together.
+    parts = {WALLETS.get(name, name): row['assets'] for name, row in rows.items()}
+    if len(parts) != len(rows) or '交易机器人' in parts:
+        return
+    parts['交易机器人'] = web['trading_bots'].get('assets')
+    if parts['交易机器人'] is None:
+        return
+    unmatched = {(name, symbol) for name, values in parts.items() for symbol in values}
+    for a, wallet in inventory.items():
+        quantity = Decimal(0)
+        for name, detail in wallet.get('wallets', {}).items():
+            symbol = detail.get('wallet_asset', a)
+            if (name, symbol) not in unmatched:
+                return
+            unmatched.remove((name, symbol))
+            source = parts[name][symbol]
+            if (not source or source.get('quantity') is None or detail.get('quantity') is None
+                    or detail.get('as_of') != captured or Decimal(source['quantity']) < 0
+                    or Decimal(source['quantity']) != Decimal(detail['quantity'])):
+                return
+            quantity += Decimal(detail['quantity'])
+        if wallet.get('quantity') is None or quantity != Decimal(wallet['quantity']):
+            return
+    if unmatched:
+        return
+    for view in (web, web.get('coin_futures') or {}):
+        pos = view.get('positions') or {}
+        if (pos.get('source') != 'BINANCE_API_READONLY' or not pos.get('complete')
+                or not within(pos.get('as_of')) or pos.get('rows') not in ({}, [])):
+            return
+    marks = payload.get('valuation_marks') or {}
+    positions = (payload.get('cost_account') or {}).get('positions', {})
+    if any(p.get('quantity') is not None and Decimal(p['quantity']) for k, p in positions.items() if k not in inventory):
+        return
+    check = inventory.keys() | (funds.get('monthly') or {}).keys()
+    check |= {marks[a]['currency'] for a in check if a in marks and marks[a].get('currency') not in (None, 'USD')}
+    if any(not within(marks.get(a, {}).get(k)) for a in check for k in ('as_of', 'received_at')):
+        return
+    if any(not marks[a].get('currency') or not marks[a].get('price')
+           or millis(marks[a]['as_of']) > millis(marks[a]['received_at']) for a in check):
+        return
+    totals = {}
+    for a, wallet in inventory.items():
+        p = positions.get(a) or {}
+        quality = p.get('quality') or {}
+        mark = dollar_mark(a, marks)
+        if (wallet.get('as_of') != captured or wallet.get('quantity') is None
+                or p.get('quantity') is None or p.get('price_usd') is None or not mark or mark[0] <= 0
+                or any((quality.get(k) or {}).get('status') != 'OBSERVED'
+                       or quality[k].get('as_of') != moment for k, moment in (('quantity', captured), ('valuation', mark[1])))
+                or Decimal(wallet['quantity']) < 0 or Decimal(wallet['quantity']) != Decimal(p['quantity'])
+                or Decimal(p['price_usd']) != mark[0]):
+            return
+        totals[a] = Decimal(wallet['quantity']) * mark[0]
+    # Only individual wallet entries enter the denominator. Common holdings,
+    # e.g. an ETF and another share class, may overlap as risk groups.
+    if any(row.get('value_usd') is None or Decimal(row['value_usd']) !=
+           sum((totals[a] for a in row['assets'] if a in totals), Decimal(0))
+           for row in funds['exposures'].values()):
+        return
+    total = sum(totals.values(), Decimal(0))
+    if total <= 0:
+        return
+    return {'basis': 'VERIFIED_WALLETS_AT_MARK', 'wallet_as_of': captured,
+            'mark_start': min((marks[a]['as_of'] for a in check), key=millis),
+            'mark_end': max((marks[a]['as_of'] for a in check), key=millis),
+            'asset_count': len(totals), 'total_usd': number(total),
+            'usd_per_unit': {a: number(pair[0]) for a in funds['monthly']
+                             if (pair := dollar_mark(a, marks)) and pair[0] > 0}}
+
+
 def planning_funds(payload, baskets, schedule=None):
     """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
     latest = payload.get('web', {}).get('overview') or {}
@@ -2043,6 +2156,9 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         stable['planning_funds'] = {k: funds[k] for k in
                                     ('complete', 'total_usd', 'pool', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
                                      'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events', 'cost_account') if k in funds}
+        if 'wallet_mark' in funds:
+            stable['planning_funds']['wallet_mark'] = {k: funds['wallet_mark'][k]
+                                                        for k in ('basis', 'asset_count', 'total_usd', 'usd_per_unit')}
         if policy['kind'] == 'TOPUP':
             pending = funds.get('spot_settlement', {})
             stable['settlement_evidence'] = fingerprint(encode({

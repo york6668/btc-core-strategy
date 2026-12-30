@@ -585,6 +585,15 @@ def planning_screen(policy, inputs, at):
     screen = {k: v for k, v in study.items() if k not in {'legs', 'by_amount'}}
     screen['sources'] = {asset: [leg['valuation'], leg['mark']['kind']] for asset, leg in study.get('legs', {}).items()}
     screen['holding_evidence'] = holding_evidence(policy['inputs']['weights'], inputs)
+    if (policy.get('account_view') or {}).get('planning_funds'):
+        concentration = {}
+        for asset in policy['inputs']['weights']:
+            risk = dec.concentration_paths(policy, asset, {Decimal(0), half, budget})
+            if risk:
+                concentration[risk['exposure']] = {
+                    'assets': risk['assets'], 'account_pct': {a: dec._amount_text(Decimal(v['account_pct']).quantize(
+                        Decimal('0.0001'))) for a, v in risk['alternatives'].items()}}
+        screen['concentration'] = concentration
     if study.get('gap'):
         return screen
     key = dec._amount_text(budget)
@@ -603,6 +612,8 @@ def planning_screen(policy, inputs, at):
     if study['unpriced'] and Decimal(full['unpriced_principal']):
         screen['unpriced_break_even_pct'] = {case: full[case]['unpriced_break_even_pct']
                                                for case in ('base', 'adverse')}
+    screen['bounded_stress_sources'] = sorted({leg['valuation'] for leg in study['legs'].values()
+                                                if dec.bounded_stress(study, key, leg['valuation'])})
     screen['measured_risk_sources'] = sorted(leg['valuation'] for leg in study['legs'].values()
         if 'gross_pct' in leg and Decimal(leg['gross_pct']['adverse']) < 0
         and (inputs[leg['valuation']].get('holding_case') or {}).get('state') == 'OPEN_RISK'

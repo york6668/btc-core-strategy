@@ -1383,7 +1383,7 @@
           .map(([k,v]) => [k,Object.fromEntries(Object.entries(v.conditions).filter(([,c]) => c.pending))])
           .filter(([,v]) => Object.keys(v).length)),
         account:pick(w.account,['reference','account_window_start','position_owner','evidence_checks','trading_bots_refresh']),
-        planning_funds:{...pick(funds,['ledger','valuation_fx','valuation_as_of','complete','total_usd','balances','wallets',
+        planning_funds:{...pick(funds,['ledger','valuation_fx','valuation_as_of','complete','total_usd','wallet_mark','balances','wallets',
           'eligible','eligible_as_of','cash_sources','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','exposures']),
           spot_settlement:settlement && omit(settlement,['observed','coverage'])},
@@ -1536,6 +1536,7 @@
         const p=c.policy || {},screen=p.planning_screen || {};
         coverage[name]={...pick(p,['kind','budget','currency','planned_date','funding_check']),
           weights:p.inputs?.weights,review:c.review,drivers:screen.measured_risk_sources,
+          ...(screen.bounded_stress_sources ? {bounded_stress_sources:screen.bounded_stress_sources} : {}),
           extra:screen.increment || screen.gap,
           previous:c.previous && pick(c.previous,['decision','amount','planned_date','valid_until'])};
       }
@@ -1546,10 +1547,11 @@
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
-        coverage,decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','balances','eligible',
+        coverage,decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','valuation_as_of','wallet_mark','balances','eligible',
           'eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','spot_settlement']),
         next:'先按各组目的选对照，取价后一次看 h.choices(p,q,monthly)，含处置、敞口及复评。' +
+          '各组补仓单独核 access 的 RIGHTS、CREDIT、EXIT。存量逐资产核净退出，分别给实测、反证及未能缩小冲突的理由。' +
           '按需从 h.sheet(p) 展开同一份原表，原决定见 coverage[组].previous，独立保护到期看 protection_due.items。'};
     }
 
@@ -1658,7 +1660,9 @@
         groups[subject]={weights:p.inputs.weights,date:p.planned_date,unit:p.currency,budget:p.budget,
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
           current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
+          ...pick(screen,['concentration','bounded_stress_sources']),
           entry_test:entry,first_comparison:priced.first_comparison,
+          ...(entry?.quoted_exit?.two_leg_exit ? {pair_review:'two_leg_exit 只看同批两项缺估值资产。change_if_both_flat 是二者原价退出后整批相对留现金的净差。return_at_par_pct 是另一项原价或无回收时，本项相对买价打平所需的涨跌幅。先检验小额与等待的取舍。仍无法排序且用过才给 exception.pair_cash=quoted_exit.amount 和独立 outcome，勿按概率或新经营期间计。'} : {}),
           ...(riskTest ? {risk_review:'已有实扣费用和单项打平边界。先核正常结算时首批和等待能否排序。仍未决且用过该测试，exception.risk_cash 填唯一历史档 cash，outcome 说明实际作用。不能据此认定今天可成交。'} : {}),
           ...(priced.sizing_basis ? {sizing_basis:priced.sizing_basis,comparison_base:priced.comparison_base} : {}),
           ...(!priced.entry_test?.purchase_costs && !w.entry_screens?.[subject]?.purchase_costs &&
@@ -1681,6 +1685,9 @@
       const summary={groups,holdings,wallet_review:walletReview(spot),options:spot.assessment_scope?.required && spotOptions(personal),
         exits:spot.economic_exits,spot_sales:quotes.spot_sales,observations:spot.conflict_evidence,
         exposures:w.planning_funds?.exposures,
+        ...(w.planning_funds?.wallet_mark ? {wallet_mark:w.planning_funds.wallet_mark,
+          exposure_scope:'concentration.account_pct 按本轮核清的钱包及美元标价，分母只算一次，按金额比较。不代表成交或支付能力。集中风险影响金额时，另核协议上限或同组实测风险、利弊和反向情景。'} :
+          {exposure_scope:'若有 distinct_wallet_times，原总值与新估值不能混算。用单项敞口与同期限增量判断，不能假设集中度超限。'}),
         ...(w.reserve_review ? {reserve_review:w.reserve_review,
           payment_scope:'按原日历核定。逐期限制在补仓段列示，首轮判断资金对选择的实际影响，避免重复明细。实际买入另核下单占用和留存。'} : {}),
         previous:due,repair_due:spot.repair_due,comparison_review:spot.comparison_review,operating:Object.fromEntries(Object.entries(operations).map(([key,r])=>
@@ -1765,6 +1772,11 @@
         }]));
         const quotes = Array.isArray(view.work.live_books) && view.work.valuation_review ? selection(view) : null;
         const intervals=quotes?.intervals || publicIntervals(view);
+        // Keep programmatic access from the valuation review without
+        // serializing the same operating statements in two places.
+        if (main.valuation_review && prices.driver_requests && !Object.hasOwn(main.valuation_review,'driver_requests'))
+          main.valuation_review=Object.defineProperty({...main.valuation_review},'driver_requests',
+            {value:prices.driver_requests});
         return {...main,intervals,prices,series,...(quotes ? {public_quotes:omit(quotes,
           ['as_of','market_cutoff','key','expires_ms','refresh_required','expired','spot_pairs','quoted','review','intervals'])} : {}),
           select_sources:"h.inputs(view, ...selectedSeries).evidence"};
@@ -1861,6 +1873,58 @@
       };
       return {...window,venues:Object.fromEntries(Object.entries(window.venues).map(([k,v])=>[k,table(v)]))};
     }
+    function clockRows(part,step) {
+      // Display only. Use actual keys, including holes and mismatched
+      // cadences. Fold the end column only if every observed end is exact.
+      if (!part?.fields || !part.rows || Object.hasOwn(part,'utc_day') ||
+          Object.hasOwn(part,'end_seconds') || Object.hasOwn(part,'utc_suffix')) return part;
+      const rows=Object.entries(part.rows);
+      if (rows.length<5 || !Array.isArray(part.fields)) return part;
+      const day=rows[0][0].slice(0,10), suffix=rows[0][0].slice(19), end=part.fields.indexOf('end');
+      const iso=(at,delta=0)=>{
+        const ms=Date.parse(at)+delta*1000;
+        return Number.isFinite(ms) && Math.abs(ms)<=8.64e15 ?
+          new Date(ms).toISOString().replace('.000Z',suffix) : null;
+      };
+      if (!['Z','+00:00'].includes(suffix) ||
+          !rows.every(([at,r])=>Array.isArray(r) && r.length===part.fields.length &&
+            at.startsWith(day+'T') && at===iso(at))) return part;
+      const fold=end>=0 && Number.isSafeInteger(step) && step>0 &&
+        rows.every(([at,r])=>typeof r[end]==='string' && r[end]===iso(at,step));
+      const project=row=>fold ? row.filter((_,i)=>i!==end) : row;
+      return {...part,utc_day:day,utc_suffix:suffix,...(fold ? {end_seconds:step} : {}),
+        fields:project(part.fields),rows:Object.fromEntries(rows.map(([at,r])=>[at.slice(11,19),project(r)]))};
+    }
+    function readingCopy(page) {
+      // Compact exact BLOB references only on the public reading copy.
+      // Keep a unique prefix per response. Never turn one into evidence.
+      const refs=new Set();
+      const blob=x=>x?.type==='BLOB' && Object.keys(x).length===2 &&
+        typeof x.digest==='string' && /^[0-9a-f]{64}$/.test(x.digest);
+      const visit=x=>{
+        if (blob(x)) refs.add(x.digest);
+        else if (x && typeof x==='object') Object.values(x).forEach(visit);
+      };
+      visit(page);
+      if (refs.size<16) return page;
+      let size=8;
+      while (new Set([...refs].map(k=>k.slice(0,size))).size<refs.size) size+=4;
+      const render=x=>blob(x) ? {blob_prefix:x.digest.slice(0,size)} :
+        Array.isArray(x) ? x.map(render) : x && typeof x==='object' ?
+          Object.fromEntries(Object.entries(x).map(([k,v])=>[k,render(v)])) : x;
+      const copy=render(page), w=copy.sheet;
+      if (w.series) {
+        const rows=windowTables({venues:w.series}).venues;
+        w.series=Object.fromEntries(Object.entries(rows).map(([k,r])=>[k,clockRows(r,r.step_seconds)]));
+      }
+      for (const o of copy.supplement?.observations || []) {
+        if (o?.venues && !Array.isArray(o.venues))
+          o.venues=Object.fromEntries(Object.entries(o.venues).map(([k,r])=>[k,clockRows(r,o.requested?.step_seconds)]));
+      }
+      copy.fields.read='经营试算见 sheet.prices.driver_requests。blob_prefix 只映射本页原件，提交用 h.inputs 和原始引用。'+
+        '有 utc_day 时，按该 UTC 日期和行键时分秒读数，end_seconds 为每行结束距起点的秒数。完整行和引用见 h.sheet(v) 与 o.observations、o.checks。';
+      return copy;
+    }
     async function brief(input,{full=false}={}) {
       const addition = input?.checks && input.view && !input.work ? input : null;
       const view = addition?.view || input;
@@ -1908,7 +1972,10 @@
           writing:addition.checks.writing,expand:'窗口按各场 fields 读 rows，时间为行键，all_rows 表示覆盖所有行，null 不能当零。原行在 o.observations。' +
             '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
             '宏观原表和时点在 supplement.macro.originals。批量读取 digests 自动展开原表，勿重复打印压缩文件。'};
-        return {sheet:work,...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
+        const page={sheet:work,...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
+        // Only the serialized briefing is compact. Code consulting
+        // individual fields in the same cell must see the original refs.
+        return full ? page : Object.defineProperty(page,'toJSON',{value:()=>readingCopy(page)});
       }
       const sampleDue = view.protection_due?.items?.length;
       const reviewDue = sampleDue || work.review_scope?.hedge?.pending?.some(c=>c.due);
@@ -2764,11 +2831,36 @@
       });
       return [...invalid].map(([why,nums])=>'情景 '+nums.join('、')+' 的 '+why);
     }
+    function departureReview(w,subject,r,refs,problems) {
+      const p=w.policies[subject], s=p.planning_screen, c=r.account_constraint;
+      if (!s || r.decision==='UNRESOLVED') return;
+      const test=r.comparison_at_price || {}, cases=test.cases;
+      if (c?.kind==='CONCENTRATION') {
+        const rows=s.concentration;
+        if (rows && !Object.entries(rows).some(([k,row])=>k===c.exposure || row.assets.includes(c.exposure)))
+          problems.push(subject+' 集中度只用本组可比敞口 '+(Object.keys(rows).join('、') || '本轮没有同口径占比，分开看各项实测风险'));
+        if (c.policy_limit_pct==null && (!c.risk_basis || !c.risk_tradeoff?.trim?.() || !(cases?.length>=2)))
+          problems.push(subject+' 无协议上限时，集中度另给 risk_basis、risk_tradeoff 和同组正反 cases。仅有占比不能减档');
+        return;
+      }
+      if (c || !Array.isArray(s.bounded_stress_sources) || r.amount==null ||
+          r.decision==='CONTINUE' && Number(r.amount)===Number(p.budget)) return;
+      const key=sourceName(test.ranking_basis) ?? test.ranking_basis?.source;
+      const state=w.market_inputs[key]?.holding_case?.state;
+      if (!key || !state || state==='IMPAIRED' || s.bounded_stress_sources.includes(key) ||
+          test.risk_tradeoff || (state==='OPEN_RISK' && cases?.length>=2 && test.checkpoint)) return;
+      // A selected subset can have a different supported interval. Only
+      // reject here when all measured inputs of the group are selected.
+      const names=Object.values(s.sources || {}).map(([name])=>name);
+      if (names.length && names.every(v=>refs.includes(v)))
+        problems.push(subject+' 减档缺少金额依据。用同组实测风险对照未投部分得失，给 comparison_at_price.risk_tradeoff={why,countercase,flip,未估部分另给residual}，或给有独立依据的正反净收益 cases 和 checkpoint。报价缺口不能减档');
+    }
     function monthlyReferences(w,item,problems) {
       const k=item.subject, refs=item.market_refs, r=item.result;
       if (!r) return;
       for (const issue of contributionCases(w.policies[k],r)) problems.push(k+' '+issue);
       if (!Array.isArray(refs)) return;
+      departureReview(w,k,r,refs,problems);
       const weights=w.policies[k].inputs.weights;
       const valid=refs.filter(key=>typeof key==='string' && key.startsWith('valuation/') &&
         w.market_inputs[key]?.assets?.some(a=>Object.hasOwn(weights,a)));
@@ -3015,6 +3107,9 @@
             fields.some(k=>!text(ex[k])) || !Number.isFinite(Date.parse(ex.review_at)))
           problem('先用已核估值、风险和改变金额的边界排序。仍无法排序才写本项 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at}',key);
         if (!ex) return;
+        if (Object.hasOwn(ex,'pair_cash') && (!path.startsWith('topup/') || ex.issue!=='VALUE' ||
+            !(Number(ex.pair_cash)>0) || !text(ex.outcome) || Object.hasOwn(ex,'risk_cash')))
+          problem('pair_cash 只在补仓 VALUE 实际使用同额两项退出测算时填，并写 outcome。不能与 risk_cash 混用',key);
         if (Object.hasOwn(ex,'risk_cash') && (!path.startsWith('topup/') || ex.issue!=='VALUE' ||
             !(Number(ex.risk_cash)>0) || !text(ex.outcome)))
           problem('risk_cash 仅补仓 VALUE 可选，核对单项打平历史金额及不同情景的实际影响并写 outcome',key);
@@ -3114,6 +3209,9 @@
         }
         for (const [name,group] of Object.entries(result?.topup?.groups || {})) {
           const economics=group?.economics || {}, recovery=group?.recovery || {};
+          const access=group?.access;
+          if (Object.keys(access || {}).length!==3 || !['RIGHTS','CREDIT','EXIT'].every(k=>access?.[k]))
+            problem('逐项核持有人权利、对手信用及退出。access 必须含 RIGHTS、CREDIT、EXIT，区分已有证据和剩余 gaps，不能用支付限制或未知替代方向',name+' 补仓');
           for (const k of ['now','wait_price','wait_evidence','reconsider_when'])
             if (monthlySwitches.has(normalize(recovery[k])))
               problem('补仓须单独比较首批和等待代价，不能照抄定投 switch_when',name+'.recovery.'+k);
