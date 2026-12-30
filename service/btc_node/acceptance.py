@@ -139,6 +139,15 @@ def inspect_run(db, *, run_ref):
         issues.append('INCOMPLETE_DECISION')
     if any(stages.get(phase, {}).get('count', 0) > 1 for phase in ('market', 'portfolio_decision')):
         issues.append('REPEATED_ADOPTION')
+    # Rejections never become adopted operations. The pinned host counts
+    # only distinct edits with the same on-sheet refusal before cleanup.
+    rework = pin.get('decision_rework') or {}
+    repeated = set()
+    for phase in ('market', 'portfolio_decision', 'hedge_advice', 'preflight'):
+        counts = rework.get(phase) or {}
+        if 2 <= counts.get('same_failure', 0) <= counts.get('attempts', 0):
+            repeated.add('REPEATED_VALIDATION_' + phase.upper())
+    issues.extend(sorted(repeated))
     # A repeated research failure warrants diagnosis. Market risk itself is
     # not a software failure. Recovery work remains scoped to that topic.
     compared = inspection or stages.get('portfolio_decision') or {}
@@ -147,7 +156,9 @@ def inspect_run(db, *, run_ref):
         issues.append('REPEATED_REVIEW_WITHOUT_PROGRESS')
     opened = []
     for problem in sorted(set(issues)):
-        if problem in {'DECISION_REVIEW_FAILED', 'PORTFOLIO_BINDING_MISMATCH',
+        if problem in repeated:
+            area = ['cli_mcp_runtime', 'research_corrections']
+        elif problem in {'DECISION_REVIEW_FAILED', 'PORTFOLIO_BINDING_MISMATCH',
                        'REPEATED_ADOPTION', 'REPEATED_REVIEW_WITHOUT_PROGRESS'}:
             area = ['personal_allocation', 'research_corrections']
         elif problem in {'MARKET_BINDING_MISSING', 'PORTFOLIO_MISSING', 'INCOMPLETE_DECISION',
@@ -168,12 +179,14 @@ def inspect_run(db, *, run_ref):
         else:
             # Temporary in-flight work stays on its actual reconciliation path.
             continue
+        facts = rework if problem in repeated else stages
         opened.append(_open_finding(state, problem, day, run_ref, pin['commit'], area,
-                                    identity(run_ref, pin['commit'], stages, problem)))
+                                    identity(run_ref, pin['commit'], facts, problem)))
     if opened:
         db.metadata('acceptance', state, write=True)
     pending = open_findings(db)
     return {**result, 'errors': sorted(set(issues)), 'reassess_method': escalated, 'open_findings': pending,
+            **({'decision_rework': rework} if rework else {}),
             'handoff': ('本轮已结束。原通知由下一次原调度核对，保留本次页面回执，不重发。'
                         if 'NOTIFICATION_UNCONFIRMED' in issues else
                         '本轮已结束。复评和未结项由下一次原调度承接。'),
@@ -387,11 +400,17 @@ def window(db, *, day):
             reasons.append('FEEDBACK_ASSESSMENT_MISSING')
         reasons.extend(_receipt_gaps(ref, pin, stages))
         from .trading_publication import notification
+        # A late native trigger belongs to its registration day through
+        # finish. Later reconciliations remain separate, even if now visible.
+        visible_through = millis(end) - 1
+        if complete:
+            visible_through = max(visible_through, millis(pin['finished_at']))
         for item in pin.get('receipt_links', []):
             if item.get('channel') != 'PRIVATE_PAGE':
                 continue
             notice = notification(db, item['report_id']) or {}
-            if notice.get('state') != 'VISIBLE' or millis(notice['checked_at']) >= millis(end):
+            if (notice.get('state') != 'VISIBLE' or not notice.get('checked_at')
+                    or millis(notice['checked_at']) > visible_through):
                 reasons.append('NOTIFICATION_UNCONFIRMED')
         runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural and complete,
                      'registered_ms': trigger, 'finished_at': pin.get('finished_at'), 'gaps': reasons, 'stages': stages})

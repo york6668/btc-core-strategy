@@ -483,10 +483,16 @@ def finish(config, run_id):
         run = read(path)
         if run.get('run_id') != run_id or run.get('status') not in ('ACTIVE', 'FINISHED'):
             raise ValueError('invalid original run identity or state')
-        from run_cache import release_completed, terminal
+        from run_cache import decision_rework, release_completed, terminal
         completed_now = run['status'] == 'ACTIVE'
         if completed_now:
             run.update(_completion_receipts(config, run))
+            try:
+                rework = decision_rework(root, run)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                rework = {'incomplete': True}
+            if rework:
+                run['decision_rework'] = rework
             run.update(status='FINISHED', finished_at=datetime.now(timezone.utc).isoformat())
             write(path, terminal(run))
     try:

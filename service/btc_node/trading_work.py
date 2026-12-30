@@ -147,7 +147,7 @@ def valuation_review(context, changes):
             'directions': '逐项重估 driver_inputs。value_drivers 写判断与证据，省略自动绑定的 entry。'
                           'return_pct 无法量化填 null，0 仅测打平。return_basis 写缺口或同期限回报依据。'
                           '其他标的完整重评须给 holding_case.observation，仍适用才引 valuation_facts[名称].observation。'
-                          '逐项核 thesis_keys，确无关联才写 unlinked_theses。rate_expectation.as_of 给带时区的实际截止时刻。'
+                          '产品内仅用 thesis_keys 引相关论点。对所有产品都无影响的论点只写 result.unlinked_theses[论点键]。rate_expectation.as_of 给带时区的实际截止时刻。'
                           '产品估值放 valuations，其他独立判断只用 assessments[名称]=正文。',
             **({'reviewed': 'Nonempty string per product explaining why its prior premise still holds. '
                             'Put changed fields next to reviewed, never inside it.'} if reviewable else {})}

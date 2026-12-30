@@ -1334,12 +1334,12 @@ def personal_context(db, run, release):
                                                                       explain=True)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
-    from .trading_quality import conflict_evidence, next_reviews
+    from .trading_quality import conflict_evidence, next_reviews, review_input
     observations = conflict_evidence(inputs, holding_view, run['known_at'])
     holding_view['conflict_evidence'] = {key: {k: v for k, v in fact.items() if k != 'proof'}
                                          for key, fact in observations.items()}
     if portfolio:
-        holding_view['decision_reviews'] = next_reviews(portfolio['payload'], inputs, holding_view, run['known_at'])
+        holding_view['decision_reviews'] = next_reviews(review_input(db, portfolio), inputs, holding_view, run['known_at'])
         original = portfolio['payload'].get('spot_discipline', {})
         assessed_at = datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc)
         holding_view['open_questions'] = trading_portfolio.holding_questions(
@@ -1916,7 +1916,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if findings:
         raise Conflict('。'.join(findings))
     assessed['decision_review'] = trading_quality.follow_up(
-        assessed, members, last_plan, market_inputs, holdings, run['known_at'], observations=observations)
+        assessed, members, trading_quality.review_input(db, previous), market_inputs, holdings,
+        run['known_at'], observations=observations)
     assessed.update(member_reviews=compared, policy_status=policy_status, unavailable_members=unavailable)
     portfolio = trading_portfolio.save(db, market=frozen, records=records, assessed=assessed,
                                       run=run, expected_version=expected_version)

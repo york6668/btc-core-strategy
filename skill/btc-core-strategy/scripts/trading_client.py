@@ -661,13 +661,26 @@ def _rejected_input(root, run, native, request, response):
     if not re.fullmatch('hourly:' + re.escape(owner) + ':' + method[8:] + ':[A-Za-z0-9_-]{1,64}',
                         request.get('operation_id') or ''):
         return response
-    digest = _save_work(root, run, native, 'rejected', request)
-    return {**response, 'rejected_input': digest}
+    message = response.get('message')
+    cause = (hashlib.sha256((response['error'] + '\n' + message).encode()).hexdigest()
+             if isinstance(message, str) and message.strip() else None)
+    digest = _save_work(root, run, native, 'rejected', request, rejection=cause)
+    result = {**response, 'rejected_input': digest}
+    if cause:
+        try:
+            from run_cache import decision_rework
+            count = decision_rework(root, run, matching=(method[8:], key, cause))
+            if count and count >= 2:
+                result['same_failure'] = count
+        except (ImportError, OSError, TypeError, ValueError, KeyError):
+            pass  # A diagnostic cannot invalidate the original editable receipt.
+    return result
 
 
-def _save_work(root, run, native, origin, request):
+def _save_work(root, run, native, origin, request, *, rejection=None):
     owner = run['run_id']
-    content = json.dumps({'run': owner, 'thread': native, 'commit': run['commit'], 'input': request},
+    content = json.dumps({'run': owner, 'thread': native, 'commit': run['commit'], 'input': request,
+                          **({'rejection': rejection} if rejection else {})},
                          ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
     digest = hashlib.sha256(content).hexdigest()
     folder = _draft_folder(root, owner)

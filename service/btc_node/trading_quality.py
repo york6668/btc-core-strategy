@@ -807,6 +807,39 @@ def _used_comparisons(bound, asset):
     return {label for field, label in groups.items() if asset + '.' + field in bound}
 
 
+def review_input(db, record):
+    """Recover an unfinished comparison from the same unresolved question.
+
+    A citation is not an evaluated method. Older reviews may have recorded
+    a first citation during a process investigation before recording its
+    outcome. Verify that transition against the actual preceding assessment.
+    Do not rewrite either assessment or count a new observation.
+    """
+    current = (record or {}).get('payload') or {}
+    reviews = current.get('decision_review') or {}
+    candidates = {key: row for key, row in reviews.items()
+                  if row.get('investigate_process') and row.get('used_comparisons')
+                  and not row.get('outcome') and not row.get('new_comparisons')}
+    if not candidates or not record.get('object_id') or not isinstance(record.get('version'), int):
+        return current
+    from .entities import Entities
+    prior = Entities(db).get('PLAN', record['object_id'], version=record['version'] - 1)
+    if not prior or prior['recorded_ms'] > record['recorded_ms']:
+        return current
+    checked = dict(reviews)
+    for key, row in candidates.items():
+        old = (prior['payload'].get('decision_review') or {}).get(key) or {}
+        if (not old.get('investigate_process') or not row.get('first_seen')
+                or any(old.get(k) != row.get(k) for k in ('asset', 'issue', 'first_seen', 'periods'))
+                or _text(old.get('tested')) == _text(row.get('tested'))):
+            continue
+        seen = set(old.get('used_comparisons', ())) | _used_comparisons(old.get('observations'), row['asset'])
+        first = _used_comparisons(row.get('observations'), row['asset']) - seen
+        if first:
+            checked[key] = {**row, 'awaiting_outcome': sorted(first)}
+    return {**current, 'decision_review': checked}
+
+
 def follow_up(portfolio, members, previous, market, view, at, *, observations=None):
     prior = (previous or {}).get('decision_review', {})
     pending, errors, outcomes = {}, [], {}
@@ -829,12 +862,10 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         switched = False
         if old and changed and _text(ex['tested']) == _text(old['tested']):
             errors.append(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
-        if due and not changed and not before_event:
-            outcome = _text(ex.get('outcome'))
-            if not outcome:
-                errors.append(key + ' 已到复核时间，用 exception.outcome 写本次原来源核查结果，勿顺延旧结论')
-            else:
-                outcomes.setdefault(outcome, {})[key] = ex['asset']
+        diagnosis = old.get('investigate_process') and not before_event
+        outcome = _text(ex.get('outcome'))
+        if (due or diagnosis) and not changed and not before_event and not outcome:
+            errors.append(key + ' 流程诊断或到期复核尚无结果。用 exception.outcome 写实测对排序的影响及剩余冲突')
         bound = _conflict(ex, key, assets, observations) if observations is not None else None
         history = prior_review if same_asset else {}
         seen = set(history.get('used_comparisons', ())) | _used_comparisons(history.get('observations'), ex['asset'])
@@ -842,8 +873,17 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         # Solving a process gap and observing a second period are distinct.
         # An available but uncited comparison, a new quote or the same test on
         # a different rolling window must not erase a missed checkpoint.
-        advanced = bool(old and used - seen and _text(ex['tested']) != _text(old.get('tested'))
-                        and _text(ex.get('outcome')) and _text(ex['outcome']) != _text(old.get('outcome')))
+        first = used - seen if _text(ex['tested']) != _text(old.get('tested')) else set()
+        recovered = used.intersection(old.get('awaiting_outcome', ())) if diagnosis else set()
+        evaluated = first | recovered
+        repeated = {_text(ex.get(k)) for k in ('tested', 'next', 'flip', 'countercase')}
+        repeated.update(_text(old.get(k)) for k in ('outcome', 'tested', 'next', 'flip', 'countercase'))
+        repeated.add(_text((old.get('conflict') or {}).get('balance')))
+        if diagnosis and evaluated and outcome and outcome in repeated:
+            errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
+        advanced = bool(old and evaluated and outcome and outcome not in repeated)
+        if outcome and (advanced or ((due or diagnosis) and not changed and not before_event)):
+            outcomes.setdefault(outcome, {})[key] = ex['asset']
         new_observation = changed and (bool(old) or not same_basis)
         no_progress = 0 if new_observation or advanced else (prior_review if same_basis else old).get('without_progress', 0)
         if due and not (changed or advanced or before_event):
@@ -863,7 +903,9 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if used or seen:
             check['used_comparisons'] = sorted(seen | used)
         if advanced:
-            check['new_comparisons'] = sorted(used - seen)
+            check['new_comparisons'] = sorted(evaluated)
+            if recovered:
+                check['completed_prior_comparisons'] = sorted(recovered)
             check['prior_missed_checks'] = old.get('without_progress', 0)
         if old and not (due or changed):
             check['review_at'] = min(ex['review_at'], old['review_at'], key=millis)
@@ -898,7 +940,7 @@ def next_reviews(previous, market, view, at):
                   'RECHECK' if due else 'REUSE_UNLESS_CHANGED')
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
                                              'outcome', 'event_at', 'event_basis', 'without_progress',
-                                             'used_comparisons', 'new_comparisons') if k in check}
+                                             'used_comparisons', 'new_comparisons', 'awaiting_outcome') if k in check}
         prior = check.get('observed_basis') or {}
         observed = _check_scope(market, view, at, check.get('affected_assets') or [check['asset']])
         changes = [a for a in sorted(observed.keys() | prior.keys()) if observed.get(a) != prior.get(a)]
@@ -928,9 +970,10 @@ def next_reviews(previous, market, view, at):
         result[key]['action'] = action
         if fresh:
             result[key]['new_observation'] = True
-        elif due and not (check.get('event_at') and millis(check['event_at']) > millis(at)):
+        elif (due or action == 'DIAGNOSE') and not (check.get('event_at') and millis(check['event_at']) > millis(at)):
             result[key]['required_if_unresolved'] = 'exception.outcome'
-            result[key]['outcome_scope'] = '给本资产实际核验结果与剩余冲突，不能跨标的套用同一结果'
+            result[key]['outcome_scope'] = ('先重排本项首选。仍未解决时说明用过的方法如何影响排序、为何仍冲突。'
+                                            'awaiting_outcome 是已引用但尚未评定的比较，复用有效实测，勿重取或改写成新观察')
     return result
 
 

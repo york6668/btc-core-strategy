@@ -8,7 +8,8 @@ import re
 from pathlib import Path
 
 FIELDS = ('run_id', 'commit', 'resume_context', 'status', 'started_at', 'finished_at',
-          'native_contexts', 'receipt_links_status', 'receipt_links', 'unlinked_report_ids')
+          'native_contexts', 'receipt_links_status', 'receipt_links', 'unlinked_report_ids',
+          'decision_rework')
 
 
 JST = timezone(timedelta(hours=9))
@@ -70,6 +71,71 @@ def _folder(root):
     if folder.is_symlink() or (root / 'runs').is_symlink():
         raise ValueError('unexpected run store link')
     return folder
+
+
+def decision_rework(root, run, *, matching=None):
+    """Count distinct failed edits on this run before releasing its private drafts.
+
+    Keep only counts by stage. A lost transport response, another worksheet,
+    a re-read of the same operation or an unrelated rejection is not a repeat.
+    """
+    owner = run['run_id']
+    if not re.fullmatch(r'[a-fA-F0-9-]{36}', owner):
+        return {}
+    folder = _folder(root) / owner
+    if folder.is_symlink():
+        raise ValueError('unexpected run work link')
+    if not folder.is_dir():
+        return {}
+    threads = {item['thread_id'] for item in run.get('native_contexts', ())}
+    failures = {}
+    partial = False
+    for path in folder.iterdir():
+        name = re.fullmatch(r'(rejected|preflight)-([a-f0-9]{64})\.json', path.name)
+        if not name:
+            continue
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('not a private draft')
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != name[2]:
+                raise ValueError('changed draft')
+            saved = json.loads(raw)
+            if saved['run'] != owner or saved['commit'] != run['commit'] or saved['thread'] not in threads:
+                raise ValueError('different decision owner')
+            request = saved['input']
+            if name[1] == 'preflight':
+                phase = 'preflight'
+                label = request['label']
+                worksheet = request['key']
+                messages = request.get('validation') or []
+                cause = json.dumps(sorted(messages), ensure_ascii=False) if messages else None
+            else:
+                phase = request['method'].removeprefix('trading.')
+                if phase not in ('market', 'portfolio_decision', 'hedge_advice'):
+                    raise ValueError('unexpected draft type')
+                prefix = 'hourly:' + owner + ':' + phase + ':'
+                label = request['operation_id'].removeprefix(prefix)
+                if prefix + label != request['operation_id']:
+                    raise ValueError('different operation')
+                worksheet = request['worksheet_key']
+                cause = saved.get('rejection')
+            if not re.fullmatch('[A-Za-z0-9_-]{1,64}', label) or not worksheet:
+                raise ValueError('missing edit identity')
+            # A draft without the exact reason contributes to cost only.
+            key = (worksheet, cause or ('unclassified', label))
+            failures.setdefault(phase, {}).setdefault(key, set()).add(label)
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            partial = True
+    if matching:
+        phase, worksheet, cause = matching
+        return len(failures.get(phase, {}).get((worksheet, cause), ()))
+    summary = {phase: {'attempts': len(set().union(*edits.values())),
+                       'same_failure': max(len(labels) for labels in edits.values())}
+               for phase, edits in failures.items()}
+    if partial:
+        summary['incomplete'] = True
+    return summary
 
 
 def _installation_releases(root):

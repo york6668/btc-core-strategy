@@ -2214,7 +2214,16 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
     allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'thesis_keys',
                'value_drivers',
                'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap', 'holding_bounds'}
-    if not isinstance(terms, dict) or terms.keys() - allowed or 'reference' not in terms:
+    if not isinstance(terms, dict):
+        raise ValueError('each product in result.valuations must be an object')
+    unsupported = terms.keys() - allowed
+    if unsupported:
+        names = sorted(k for k in unsupported if isinstance(k, str) and re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]{0,47}', k))
+        hint = ('。产品内仅用 thesis_keys 引用相关论点。完全不影响任何产品的论点，才按论点键写入 '
+                'result.unlinked_theses[论点键]。保留有效的价格引用和观察'
+                if 'unlinked_theses' in unsupported else '。按 result.valuations 的字段定义核对')
+        raise ValueError('估值项不支持以下字段 ' + (', '.join(names[:8]) or '（无效字段名）') + hint)
+    if 'reference' not in terms:
         raise ValueError('identify the factual value comparison for this product, or explicitly record reference=null')
     basis = _text(terms.get('basis'), 'the independent value comparison that supports this price judgement')
     sources = list(_evidence(terms.get('evidence', []), required=False))

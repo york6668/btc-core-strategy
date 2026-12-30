@@ -676,7 +676,9 @@
           (method==='hedge_advice' ? '核 book。需重取时重新比较，修订后交 h.hedge(新标签,key,body)。' : '')+
           '禁止原样重发。' :
           packet.draft_unavailable ? ' 原输入未留存，按当前工作视图重新评定。' : '';
-        const message = String(packet.message || packet.error || 'check receipt');
+        const signal = Number.isSafeInteger(packet.same_failure) && packet.same_failure>=2 ?
+          '同一工作表已经 '+packet.same_failure+' 次退回同一校验。停止重复提交，按同版字段定义核对实际失败项，保留其余有效判断。' : '';
+        const message = signal+String(packet.message || packet.error || 'check receipt');
         // Preserve independent field errors in the same public rejection.
         const limit = state==='REJECTED' && method==='market' ? 3000 : 600;
         throw error(state, key, message.slice(0,limit)+(message.length>limit?'（后文省略）':'')+help);
@@ -758,7 +760,9 @@
           const help = name === 'personal' && unknown.includes('spot_order') ?
             '现货委托取 p.work.planning_funds.spot_settlement.open。可卖量取 p.work.spot.sale_capacity。' :
             name === 'portfolio_decision' && unknown.includes('result') ?
-              '组合按 choice、decisions、spot_discipline 等独立字段提交。保护判断另查 hedge_advice.result。' :
+              '组合顶层用 choice、decisions、spot_discipline 等。组内决定查 h.spec("portfolio_decision.decisions")。保护另查 hedge_advice.result。' :
+            name === 'personal_ready' && unknown.includes('redemption') ?
+              '规划资金看 p.work.planning_funds，赎回用途、历史到款和限制取 p.work.spot.economic_exits[资产]。就绪查询只核已取报价。' :
               '只使用 available 列出的字段。';
           missed[name] = {unknown,available,help};
         }
@@ -796,7 +800,9 @@
       if (r.exit_code === 2 && r.output?.startsWith('{"unknown":')) {
         const {unknown,methods} = JSON.parse(r.output);
         const valid = selected.filter(k=>methods.includes(k));
-        const help = Object.keys(unknown).some(name=>/protection|hedge/.test(name)) ?
+        const help = Object.hasOwn(unknown,'decision_review') ?
+          '用 h.sheet(p).decision_reviews 取原复核要求，decision_exceptions 取写法。例外随对应决定的 exception 一起提交。' :
+          Object.keys(unknown).some(name=>/protection|hedge/.test(name)) ?
           '保护取样用 book_quote.comparison，到期评估用 review.benchmark_comparison，当前保护判断用 hedge_advice.result。' :
           '用 h.spec() 取当前可用方法。';
         if (allowPartial && (valid.length || hasKnown)) {
@@ -1375,7 +1381,7 @@
           close_only:closes,quoted:w.live_books.map(q=>pick(q,['symbol','currency','valid_until']))
         } : {}),
         next:pending ? '先刷新本轮公开资料，再核报价。' :
-          '按需 h.offers 取公开盘口。美元原股及基金带 currency=USD，代币另选交易对。收盘价仅供估值。' +
+          '按需取价。spot_pairs 的完整 USDT 或 USDC 交易对可直接放请求数组。美元原股及基金用 {symbol,currency:"USD"}。收盘价仅供估值。' +
           '目录不证明覆盖完整。若需报价，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o)) 一次核工作表和补充资料。后续取 o.view。'};
     }
     async function pricingMenu() {
@@ -1442,7 +1448,7 @@
       const funds=work.planning_funds || {},review={};
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
-          'required_if_unresolved','reassess']);
+          'required_if_unresolved','awaiting_outcome','reassess']);
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options',
           'repair_due','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
@@ -1594,7 +1600,8 @@
         Date.parse(view.market_cutoff)%3600000===0 ? closed(view) : null;
       return bounds ? {checked_at:new Date(bounds.checked_ms).toISOString(),
         hour_end:bounds.hour_end,five_minute_end:bounds.five_minute_end,
-        select:'普通对照用 {step_seconds,count,venues}，按本次已闭合范围选，不补等下一根。固定复评保留原时点，到期再核。'}
+        venues:[...new Set([...Object.keys(bounds.closed_hour?.venues || {}),...(bounds.closed_hour?.separate || [])])],
+        select:'每段分别给 {step_seconds,count,venues}。venues 从所列口径中明确选取，列表不保证有成交。固定复评保留原起止时间。'}
         : {refresh:'确认有效行情工作表后再选区间'};
     }
     function sheet(view) {
@@ -1646,6 +1653,7 @@
         economic_exits:view.work.spot?.economic_exits,
         decision_reviews:view.work.spot?.decision_reviews, repair_due:view.work.spot?.repair_due,
         decision_exceptions:'首选、备选和变化条件优先。仅经济上仍无法排序的月供 result、补仓组或单项持仓写 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at,if_clear:{more,less},conflict:{more,less,balance}}。' +
+          '对照 decision_reviews。已到期或换方法仍未解决时，outcome 写本项实测结果和剩余冲突。新比较在 tested 和 conflict 内引用，不把重复观察计作第二期。' +
           'conflict 两项引用 observations 的不同本组键，至少一项属于争议标的。balance 说明为何按实测得失连小额或附条件都分不出首选。' +
           '关键标的取不到两项实证，或权属、本金、敞口本身有争议时才用 conflict={missing,alternative,balance}，给确切缺失和替代取证的实际结果。' +
           '依次写本轮原件和替代算法实测、相反选择、翻转边界、下一实证及复核时间。假定可付可退出，more/less 分别给增加或保留与减少或放弃敞口如何胜出的独立经济依据，不跨组复用。旧原件不顺延。WALLET_USE 单项核用途和经济退出。spot_options 有 requires:robustness 时核对 economic_exits 的有利释放额、存量价值与损失，勿当作可赎回。',
@@ -1668,7 +1676,7 @@
         monthly_choices:'用 h.contribution(p,组,result,monthly?.[组]) 绑定本期日期、估值和原始证据。comparisons 可用 {金额:理由}。' +
           'policy.planning_screen 的 sensitivity、full_contribution 依次为基础和压力费前变化，部分覆盖只算已估部分。' +
           'case_basis 与 comparison_at_price.ranking_basis 可用本组 valuation/名称 字符串，自动绑定完整原文。' +
-          '先比较本期零、合理部分、足额与延期，能排序给当期金额、runner_up_amount 和改判点。未来盘口与补仓折价缺口不能削减定投。' +
+          '先比较本期零、合理部分、足额与延期，能排序给当期金额、runner_up_amount 和改判点。部分给 amount_basis，SKIP 给 month_close_reason，DEFER 给 defer_until。未来盘口与补仓折价缺口不能削减定投。' +
           'comparison_at_price={holding_period,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
         marginal_risk:'减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
@@ -1699,6 +1707,8 @@
         // Keep changed products, operating drivers and risks in full. Unchanged
         // cases can be expanded in place from this read, without another RPC.
         const prices = work.prices, scope = work.valuation_review;
+        if (prices?.review?.replace_inputs && prices.review.replace_inputs===work.replace_inputs)
+          prices.review=omit(prices.review,['replace_inputs']);
         if (scope?.mode === 'REVIEW' && prices?.valuations) {
           const revisit = new Set([...Object.keys(scope.required || {}),...Object.keys(scope.driver_inputs || {}),...Object.keys(scope.products || {}),
             ...Object.keys(prices.review?.holding_values_to_assess || {}),
@@ -1832,7 +1842,10 @@
       const recent = [];
       let closeAt = 0;
       for (const [i, window] of windows.entries()) {
-        if (window && typeof window==='object' && Object.hasOwn(window,'count')) {
+        if (!Array.isArray(window?.venues) || !window.venues.length ||
+            window.venues.some(k=>typeof k!=='string' || !k.trim()) || new Set(window.venues).size!==window.venues.length)
+          throw error('NOT_SUBMITTED','public','第 '+(i+1)+' 段缺少独立场所。每段都传 venues 数组，从 h.selection(v).intervals.venues 选取。批内没有新取证。');
+        if (typeof window==='object' && Object.hasOwn(window,'count')) {
           if ('start' in window || 'end' in window)
             throw error('NOT_SUBMITTED','public','固定起止与最近根数只能选一种，本批窗口均未提交。');
           recent.push(i);
@@ -1846,8 +1859,7 @@
         const step = window.step_seconds * 1000;
         if (![300,3600].includes(window.step_seconds) || stop - checked > maxWait || stop % step ||
             typeof window.start !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(window.start) ||
-            !(0 <= start && start <= checked) || start % step || stop-start > 240*step ||
-            !Array.isArray(window.venues) || !window.venues.length || new Set(window.venues).size !== window.venues.length)
+            !(0 <= start && start <= checked) || start % step || !(start < stop) || stop-start > 240*step)
           throw error('NOT_SUBMITTED','public','第 ' + (i+1) + ' 段尚未闭合，本批窗口均未提交。' +
             '核验时点 ' + new Date(checked).toISOString() + '，指定终点 ' + end + '。' +
             '在此终点前不要重试。常规对照用 h.observe([{step_seconds,count,venues}])，保留指定区间。');
@@ -1891,13 +1903,17 @@
       return {observations,view,checks:publicChecks(view,originals)};
     }
     async function offers(label, requests, windows=[], macroRequests=[]) {
+      // The public selection exposes full pairs. A bare underlying or token
+      // ticker still needs an explicit object to disambiguate its market.
+      if (Array.isArray(requests))
+        requests=requests.map(q=>typeof q==='string' && /^[A-Z0-9]+(?:USDT|USDC)$/.test(q) ? {symbol:q} : q);
       if (!Array.isArray(requests) || !requests.length || !/^[a-zA-Z0-9_-]{1,48}$/.test(label || '') ||
           requests.some(q=>!q || typeof q.symbol !== 'string'
             || !(q.currency === 'USD' ? /^[A-Z][A-Z0-9.-]{0,15}$/ : /^[A-Z0-9]{3,32}$/).test(q.symbol) || Object.keys(q).some(k=>!['symbol','currency','levels'].includes(k))
             || ('currency' in q && q.currency !== 'USD')
             || ('levels' in q && (q.currency || !Number.isInteger(q.levels) || q.levels<1 || q.levels>5000))) ||
           new Set(requests.map(q=>q.symbol)).size !== requests.length)
-        throw Error('select distinct public symbols with optional USD or spot depth');
+        throw error('NOT_SUBMITTED','public','报价数组每项给完整 USDT 或 USDC 交易对，或 {symbol}。美元原股及基金用 {symbol,currency:"USD"}，现货可给 levels。标的不能重复。');
       const {observations,view:before,checks} = await observe(windows,macroRequests);
       if (!Array.isArray(before.work.live_books)) throw Error('use public offers only before the market freeze');
       // Resolve only the exact public listing in this read. A token and
@@ -2792,11 +2808,15 @@
               problem('已有新经济期间，先核最新原件并重新比较，不能重复旧 tested',key);
             if (old.action==='CHANGE_METHOD' && normalize(ex.next)===normalize(old.next))
               problem('两次独立核验后仍未决，改换实际来源或研究方法',key);
-          } else if (Date.parse(old.review_at)<=now && !(Date.parse(old.event_at)>now)) {
+          } else if ((old.required_if_unresolved==='exception.outcome' || Date.parse(old.review_at)<=now) &&
+                     !(Date.parse(old.event_at)>now)) {
             if (!text(ex.outcome))
-              problem('上次复核已到期。按原件重新判断，仍未决时用 exception.outcome 说明这次核查结果',key);
+              problem('流程诊断或复核到期。先重选本项首选，仍未决时用 exception.outcome 说明本项实测对排序的影响和剩余冲突',key);
             else {
               const id=normalize(ex.outcome);
+              if (old.awaiting_outcome?.length &&
+                  [old.outcome,old.tested,old.next,old.flip,ex.tested,ex.next,ex.flip,ex.countercase].map(normalize).includes(id))
+                problem('outcome 核实新增比较对当前取舍的实际影响，勿复制实测输入或下一步',key);
               if (!outcomes.has(id)) outcomes.set(id,new Map());
               outcomes.get(id).set(path,ex.asset);
             }
@@ -2897,6 +2917,16 @@
             (result.amount!=null && Number(b.amount)===Number(result.amount)))))
           problem('branches 用 [{when,amount}]，条件金额要选已比较且异于首选的档位',group);
         if (result.decision !== 'UNRESOLVED') {
+          const monthly=context.policies?.[group], amount=Number(result.amount);
+          if (monthly?.kind==='MONTHLY' && amount>0 && amount<Number(monthly.budget) && !text(result.amount_basis))
+            problem('部分金额须给 result.amount_basis，解释该档相对足额及更小金额的取舍',group);
+          if (!text(comparison?.gap) && (!text(comparison?.checkpoint) ||
+              !Array.isArray(comparison.cases) || comparison.cases.length<2))
+            problem('comparison_at_price 需计划日后的 checkpoint 及至少两项可比 cases，确有缺口用该对象内的 gap 明确缺什么和如何核实',group);
+          if (result.decision==='SKIP' && !text(result.month_close_reason))
+            problem('当期不投须给 month_close_reason，解释为何不在本期投入',group);
+          if (result.decision==='DEFER' && !text(result.defer_until))
+            problem('延期须给 defer_until 和期限内的复核条件',group);
           if (!branches?.length && (result.risk_acceptance || (result.material_risk && !result.account_constraint &&
               ['INTACT','OPEN_RISK'].includes(comparison?.ranking_basis?.state))))
             problem('风险能改变金额时在 comparison_at_price.branches 列出可观察条件及另一档金额',group);
