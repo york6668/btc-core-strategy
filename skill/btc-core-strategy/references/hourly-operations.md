@@ -366,6 +366,8 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 `h.assess` 的 evidence 逐条选用实际依据。`p.work.market` 是市场绑定，不能把它直接塞进 evidence。用 `p.work.evidence` 或另取的真实公开引用。BLOB 核 digest，ENTITY 核 kind、object_id、version、digest，OBSERVATION 核 product、series、item_key、observation_key、有效窗口和当时已知的最新修订。
 
+同轮重新评估保护或修订报告时，spot_risk_reviewed 表示上次明确复核过相同实收底稿、组合及市场的现货风险。原判断继续有效时无需重填。若原判断错误，提交 REPORT_REQUIRED 和 reopen_spot_risk 为 true，说明为何改判。底稿、组合或市场改变时必须重新比较。计划改变仍独立处理。
+
 存量风险说明变化时，用 spot_risk_comparison 逐组对照实收采用的 prior 与本轮组合的 current。任一侧为空表示该侧没有对应说明，须核原风险是否增加或解除。分组仅压缩相同的前后原句，不判断风险轻重。同时核同一目的地的实收正文和本轮已采纳的全部相关持仓比较。若行动、影响决策的风险、重要限制及改判依据均实质沿用，向 `h.assess(标签,f,参数)` 提交明确的 same_spot_reason 说明对照依据，接口从对应的 f.allocation_updates 中取 allocation.spot 的唯一 RISK 条目，将 change.base_report_id、member 和已核理由交给 `trading.assess_feedback` 的 unchanged_spot_risk。不得用成员显示名、上次版本或带有额外字段的组合摘要代替该精确绑定。即使别处证据受限，也须单独核这项变化并在确认等义时提交该对照和依据。该复核只作用于该实收与该组合之间的存量风险说明。实际动作变化、实收纠错、日报和其他有效反馈照常处理。有实质风险变化时采用当前比较中的风险原句。
 
 `trading.personal` 返回的 `scenario_review` 列出当前市场与已采纳组合原市场的主情景、竞争路径及其绑定。changed_findings 对照有变化的综合判断、各市场定价、机会、交叉验证和失效条件。若原组合只列金额或单个市场，或原对冲只填下次检查时间，分别由对应作者用目前可知证据重评原问题，并注明仍缺的经济依据。即使情景或科技组沿用，也要判断这些证据是否改变整体承担的风险、等待代价或改判条件。实质变化时，用 `trading.portfolio_decision` 采纳当前组合比较，适用成员可继续 reuse。仅措辞变化时，沿用已采纳的比较；静默理由说明本轮市场变化对现有取舍的实际影响。原依据缺失、竞争路径数量改变或曾经的主情景降为备选、备选升为主情景时，通过组合入口重评。用 `trading.assess_feedback {outcome,reason,evidence}` 记录本轮实际结论，证据或交付受限用 EVIDENCE_LIMITED。正式冻结应发报告时，同一事务会保存应发时点、理由、证据、所涉义务及决定。盘中应发评估的 reason 用读者能直接理解的文字，写清相对上次实收哪项证据改变了判断，受影响的组和金额怎样处理。金额相同时交代为何仍维持。预览与冻结沿用这段已采纳的判断。由资金或估值比较发现应发、或直接出稿时，用 report 的 reason 给出同样的取舍。变更引用继续绑定原决定中的确切依据。已明确登记的应发评估沿用原时点和理由；直接冻结则使用成稿的实际理由及本轮已核依据。预览保持只读。下一轮从实收底稿的 feedback_assessment 查看上次为何通知。已核实的显著风险可在受影响的研究未采纳时先作有界反馈。

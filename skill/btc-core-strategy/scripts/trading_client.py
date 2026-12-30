@@ -499,7 +499,7 @@ def read_native_result(config, root, outcome, *, receiving_run=None):
 def _collect_public(config, release):
     require_admission(config)
     import market_observation
-    market = market_observation.validate_evidence(market_observation.collect())
+    market = market_observation.collect()
     sys.path.insert(0, str(release / 'service'))
     from btc_node import binance_prices
     # Independent public histories share one fixed cutoff. Capture the
@@ -508,7 +508,9 @@ def _collect_public(config, release):
     with ThreadPoolExecutor(max_workers=1) as pool:
         funds = pool.submit(binance_prices.fund_histories)
         holdings = binance_prices.holding_histories(config.get('public_bstocks') or {}, cutoff=market['cutoff'])
-        evidence = {'market': market, 'fund_histories': funds.result(), 'holding_histories': holdings}
+        histories = funds.result()
+    market = market_observation.validate_evidence(market_observation.complete_open_interest(market))
+    evidence = {'market': market, 'fund_histories': histories, 'holding_histories': holdings}
     if config.get('public_bstocks'):
         evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
     return evidence

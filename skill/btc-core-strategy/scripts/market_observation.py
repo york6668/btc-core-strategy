@@ -217,11 +217,6 @@ def _request_plan(s, cutoff):
     return {'endpoint': endpoint, 'parameters': params}
 
 
-def _raw_request(s, cutoff, client):
-    request = _request_plan(s, cutoff)
-    return client.get(request['endpoint'], request['parameters']), request
-
-
 def normalize(s, raw, cutoff):
     """Normalize real provider rows, reject partial/future/bad/duplicate samples."""
     start, end = requested_bounds(cutoff, s['interval_seconds'], s['count'])
@@ -415,6 +410,26 @@ def evidence_identity(evidence):
     return digest(body)
 
 
+def _fetch_source(s, cutoff, client):
+    started = time.monotonic()
+    request = _request_plan(s, cutoff)
+    try:
+        raw = client.get(request['endpoint'], request['parameters'])
+        dataset = normalize(s, raw, cutoff)
+        retrieval = {**request, 'retrieved_at': iso(time.time()), 'status': 'RECEIVED', 'elapsed_seconds': round(time.monotonic() - started, 3)}
+    except Exception as exc:
+        # Do not persist response bodies, request headers, or arbitrary exceptions.
+        if isinstance(exc, urllib.error.HTTPError):
+            failure = f'HTTP_{exc.code}'
+        elif isinstance(exc, (TimeoutError, urllib.error.URLError)):
+            failure = 'NETWORK_OR_TIMEOUT'
+        else:
+            failure = 'INVALID_PUBLIC_RESPONSE'
+        dataset = build_dataset(s, [], cutoff, ['SOURCE_UNAVAILABLE'])
+        retrieval = {**request, 'retrieved_at': iso(time.time()), 'status': failure, 'elapsed_seconds': round(time.monotonic() - started, 3)}
+    return s['dataset_id'], dataset, retrieval
+
+
 def collect(as_of=None, deep=False, timeout=12, client=None, cycle_cache=None):
     cutoff = utc_cutoff(as_of)
     client = client or PublicClient(timeout)
@@ -422,43 +437,52 @@ def collect(as_of=None, deep=False, timeout=12, client=None, cycle_cache=None):
     specs += [spec('binance_spot_1d', 'binance_spot', interval=86400, count=90), spec('binance_spot_1w', 'binance_spot', interval=604800, count=52)]
     if cycle_cache is not None:
         validate_evidence(cycle_cache)
-    datasets, retrievals, gaps = {}, {}, {}
+    datasets, retrievals = {}, {}
+
     def fetch(s):
-        started = time.monotonic()
-        request = _request_plan(s, cutoff)
         if cycle_cache and not deep and s['interval_seconds'] > HOUR:
+            request = _request_plan(s, cutoff)
             old = cycle_cache['datasets'].get(s['dataset_id'])
             receipt = cycle_cache['retrievals'].get(s['dataset_id'])
             if old and receipt and old['coverage']['complete'] and not old['issues'] and receipt['status'] == 'RECEIVED':
                 if all(receipt[k] == request[k] for k in ('endpoint', 'parameters')):
                     # Same completed daily/weekly window: retain its real retrieval time.
                     return s['dataset_id'], old, receipt
-        try:
-            raw, request = _raw_request(s, cutoff, client)
-            dataset = normalize(s, raw, cutoff)
-            retrieval = {**request, 'retrieved_at': iso(time.time()), 'status': 'RECEIVED', 'elapsed_seconds': round(time.monotonic() - started, 3)}
-        except Exception as exc:
-            # Do not persist response bodies, request headers, or arbitrary exceptions.
-            if isinstance(exc, urllib.error.HTTPError):
-                failure = f'HTTP_{exc.code}'
-            elif isinstance(exc, (TimeoutError, urllib.error.URLError)):
-                failure = 'NETWORK_OR_TIMEOUT'
-            else:
-                failure = 'INVALID_PUBLIC_RESPONSE'
-            dataset = build_dataset(s, [], cutoff, ['SOURCE_UNAVAILABLE'])
-            retrieval = {**request, 'retrieved_at': iso(time.time()), 'status': failure, 'elapsed_seconds': round(time.monotonic() - started, 3)}
-        return s['dataset_id'], dataset, retrieval
+        return _fetch_source(s, cutoff, client)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         for identifier, dataset, retrieval in pool.map(fetch, specs):
             datasets[identifier] = dataset
             retrievals[identifier] = retrieval
-            if not dataset['rows'] or dataset['coverage']['complete'] is False or dataset['issues']:
-                gaps[identifier] = {'coverage': dataset['coverage'], 'issues': dataset['issues'], 'status': retrieval['status']}
+    return _assemble(cutoff, datasets, retrievals)
+
+
+def _assemble(cutoff, datasets, retrievals):
+    gaps = {key: {'coverage': ds['coverage'], 'issues': ds['issues'], 'status': retrievals[key]['status']}
+            for key, ds in datasets.items()
+            if not ds['rows'] or ds['coverage']['complete'] is False or ds['issues']}
     evidence = {'schema': EVIDENCE_SCHEMA, 'observed_hour': iso(cutoff - HOUR), 'cutoff': iso(cutoff), 'datasets': datasets, 'windows': compute_windows(datasets, cutoff), 'gaps': gaps, 'retrievals': retrievals,
                 'limitations': list(LIMITATIONS)}
     evidence['evidence_id'] = evidence_identity(evidence)
     evidence['retrieval_id'] = digest({'evidence_id': evidence['evidence_id'], 'retrievals': retrievals})
     return evidence
+
+
+def complete_open_interest(market, *, client=None):
+    """One same-source read after parallel histories, before the original public freeze."""
+    key = 'binance_oi_1h'
+    old = market['datasets'][key]
+    if (market['retrievals'][key]['status'] != 'RECEIVED' or old['issues']
+            or old['coverage']['missing_times'] != [market['cutoff']]):
+        return market
+    cutoff = int(timestamp(market['cutoff']))
+    source = spec(key, 'binance_futures', 'OI')
+    _, new, receipt = _fetch_source(source, cutoff, client or PublicClient(2))
+    # A second request cannot overwrite different readings or mix two vintages.
+    if (receipt['status'] != 'RECEIVED' or new['issues'] or not new['coverage']['complete']
+            or new['rows'][:-1] != old['rows']
+            or timestamp(receipt['retrieved_at']) < timestamp(market['retrievals'][key]['retrieved_at'])):
+        return market
+    return _assemble(cutoff, {**market['datasets'], key: new}, {**market['retrievals'], key: receipt})
 
 
 def normalize_locked(as_of, inputs):

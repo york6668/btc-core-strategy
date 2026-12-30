@@ -98,7 +98,14 @@ def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ET
     if currency == 'USD' and zone.key == 'America/New_York':
         # An adjusted history can end before the last regular session.
         # Do not backdate a current price or impute a distribution return.
-        closed = _regular_close(row, cutoff, receipt['retrieved_at'], zone)
+        # The history cutoff fixes completed returns. A later regular
+        # trade has its own clock and does not finish the current session.
+        received = receipt['retrieved_at']
+        if symbol in PUBLIC_FUNDS and instrument == 'ETF' and utc(received) >= utc(cutoff):
+            trade = _regular_print(row, received, received, zone, intraday=True)
+            if trade and result['last_session'] < trade['session']:
+                result['session_trade'] = trade
+        closed = _regular_close(row, cutoff, received, zone)
         if closed:
             result['regular_close'] = closed
             if closed['session'] != result['last_session']:
@@ -114,6 +121,10 @@ def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ET
 
 def _regular_close(row, cutoff, received_at, zone, *, confirmed_price=None):
     """Use a completed regular session only for valuation, never as a live bid or ask."""
+    return _regular_print(row, cutoff, received_at, zone, confirmed_price=confirmed_price)
+
+
+def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intraday=False):
     try:
         meta = row['meta']
         period = meta['currentTradingPeriod']['regular']
@@ -134,10 +145,18 @@ def _regular_close(row, cutoff, received_at, zone, *, confirmed_price=None):
                 or (opened.hour, opened.minute, opened.second) != (9, 30, 0)
                 or closed > opened.replace(hour=16, minute=0) or fetched < horizon):
             return None
-        if opened <= fetched < closed:
-            return None
         delayed = False
-        if fetched < opened:
+        if intraday:
+            quote = row['indicators']['quote'][0]
+            if (bar != opened or not opened <= traded <= fetched < closed
+                    or confirmed_price is not None or not prices[-1]
+                    or any(len(quote[k]) != len(times) for k in ('low', 'high', 'volume'))
+                    or type(quote['volume'][-1]) is not int or quote['volume'][-1] <= 0):
+                return None
+            until = closed
+        elif opened <= fetched < closed:
+            return None
+        elif fetched < opened:
             # The feed already declares the next session. The latest completed
             # bar can precede a weekend, a holiday or an early close.
             if (bar.date() >= opened.date() or opened.date() != fetched.date()
@@ -173,6 +192,10 @@ def _regular_close(row, cutoff, received_at, zone, *, confirmed_price=None):
         if (not price.is_finite() or not last.is_finite() or price <= 0 or last <= 0
                 or price != last.quantize(tick)):
             return None
+        if intraday:
+            low, high = (Decimal(str(quote[k][-1])).quantize(tick) for k in ('low', 'high'))
+            if not 0 < low <= price <= high:
+                return None
         return {'session': str(bar.date()), 'price_usd': str(price), 'as_of': stamp(traded),
                 'received_at': stamp(fetched), 'valid_until': stamp(until),
                 **({'scheduled_close': stamp(closed)} if delayed else {})}

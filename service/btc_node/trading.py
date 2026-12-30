@@ -3660,7 +3660,9 @@ def feedback(db, run, release, action, params):
             history = _history_scope(db, run, market, joint, base, reviewed_states)
             if history:
                 before['history_scope'] = history
-            spot_review = (edition['feedback_assessment'] or {}).get('unchanged_spot_risk')
+            spot_review = _current_spot_review(edition['feedback_assessment'], base, joint, reference(market))
+            if spot_review:
+                before['spot_risk_reviewed'] = True
             if risk := delivery.response_update(db, target, base, joint, reference(market)):
                 before['portfolio_risk_update'] = risk
             before['allocation_updates'] = delivery.allocation_updates(
@@ -4803,8 +4805,19 @@ def _decision_limit(limit, portfolio):
     return {k: plain(limit[k], 'evidence_limit.' + k) for k in terms}
 
 
+def _current_spot_review(assessment, base, portfolio, market):
+    # The run may reassess a hedge or correct a preview. Those do not undo
+    # the reviewed comparison between this exact display and portfolio.
+    from .trading_delivery import matches_spot_risk_review
+    review = (assessment or {}).get('unchanged_spot_risk')
+    if (market and matches_spot_risk_review(review, base, portfolio)
+            and portfolio['payload']['market'] == market
+            and isinstance(review.get('reason'), str) and review['reason'].strip()):
+        return review
+
+
 def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_spot_risk=None, history_review=None,
-                    evidence_limit=None):
+                    evidence_limit=None, reopen_spot_risk=False):
     from . import trading_delivery as delivery
     snapshot = material(db, run)
     if evidence_limit is not None and outcome != 'EVIDENCE_LIMITED':
@@ -4837,10 +4850,19 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
     # Never derive a new notice from an old run superseded by a subsequent market.
     latest = trading_decisions.current_market(db, MARKET) if target else None
     current_binding = bool(latest and snapshot['market_binding'] == reference(latest))
-    if unchanged_spot_risk is not None and not current_binding:
+    if type(reopen_spot_risk) is not bool or (reopen_spot_risk and
+            (unchanged_spot_risk is not None or outcome != 'REPORT_REQUIRED')):
+        raise ValueError('reopen a reviewed spot risk only for a report without an unchanged risk claim')
+    if (unchanged_spot_risk is not None or reopen_spot_risk) and not current_binding:
         raise Conflict('compare spot risk only for the current market and portfolio')
     if current_binding:
         base, joint = delivery.report_base(db, target), trading_portfolio.current(db)
+        prior_review = _current_spot_review(snapshot.get('feedback_assessment'), base, joint, snapshot['market_binding'])
+        if reopen_spot_risk:
+            if not prior_review:
+                raise Conflict('no matching unchanged spot risk review to reopen')
+        elif unchanged_spot_risk is None:
+            unchanged_spot_risk = prior_review
         if unchanged_spot_risk is not None:
             if (not delivery.matches_spot_risk_review(unchanged_spot_risk, base, joint)
                     or joint['payload']['market'] != snapshot['market_binding']):

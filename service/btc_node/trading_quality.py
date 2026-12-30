@@ -816,6 +816,14 @@ def _observed_basis(asset, market, view, at):
     if listed.get('until'):
         data['listed'] = utc(listed['until']).date().isoformat()
     estimate = terms.get('holding_estimate') or {}
+    mark = terms.get('planning_mark') or {}
+    if mark.get('kind') == 'FUND_SESSION_TRADE' and millis(mark['received_at']) <= millis(at):
+        # Revisit the decision at a new session or a crossed valuation.
+        # Quotes within one session are not independent earnings periods.
+        data['session'] = mark['session']
+        if estimate.get('currency') == mark['currency']:
+            data['crossed'] = [k for k in ('base', 'adverse', 'risk_value')
+                               if estimate.get(k) is not None and Decimal(mark['price']) >= Decimal(estimate[k])]
     if estimate:
         data['holding'] = {k: estimate[k] for k in ('asset', 'horizon_days', 'base', 'adverse', 'risk_value')
                            if k in estimate}

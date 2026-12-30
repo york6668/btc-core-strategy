@@ -427,11 +427,12 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence):
 def _planning_leg(source, value, asset, at):
     """Use the adopted price of this instrument, not a quote embedded in commentary."""
     from .trading_entry import expired_value
-    mark = value.get('reference_mark') or {}
+    mark = value.get('planning_mark') or value.get('reference_mark') or {}
     estimate = value.get('holding_estimate') or value.get('holding_bounds') or {}
     if estimate.get('asset') != asset or expired_value(estimate, at):
         return 'NO_CURRENT_VALUE'
-    if not mark or mark.get('observed_ms', 0) > millis(at):
+    if (not mark or mark.get('observed_ms', 0) > millis(at)
+            or mark.get('received_at') and millis(mark['received_at']) > millis(at)):
         return 'NO_MATCHED_REFERENCE'
     if estimate['currency'] not in {'USD', 'USDC', 'USDT'} or mark['currency'] not in {'USD', 'USDC', 'USDT'}:
         return 'FX_REQUIRED'

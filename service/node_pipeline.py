@@ -179,9 +179,21 @@ def daily_usage(config, registry, window, comparison, baseline=None):
     complete = {'groups': {name: usage.summarize(items) for name, items in groups.items()}}
     status = ('COMPLETE' if not excluded and not comparison['errors']
               and raw['coverage']['status'] == 'COMPLETE_LOCAL_SCOPE' else 'PARTIAL')
+    # A model turn may have finished normally even if the service never
+    # adopted the decision or confirmed delivery. Keep that cost visible
+    # without counting it twice or admitting it to the successful sample.
+    omitted = [r for r in raw['thread_costs'] if r['root_thread_id'] in excluded]
+    signals = raw['recurrence_signals']
     return {'status': status, **complete, 'business_runs': len(eligible), 'excluded': excluded,
+            'excluded_costs': {'measured_roots': len({r['root_thread_id'] for r in omitted}),
+                               'measured_threads': len(omitted),
+                               'subset_of_all': {k: v for k, v in usage.summarize(omitted).items()
+                                                 if k != 'completed_runs'}},
+            'recurrence_signals': {name: signals[name] for name in
+                                   ('rework', 'repeated_errors', 'short_wait_calls', 'short_exec_yields', 'compactions')},
             'scope': 'Trigger date in Japan. Registered threads and descendants through read time. '
-                     'Incomplete work stays in costs only. Cached input counted once.',
+                     'Excluded trigger costs are a subset of observed threads, independent of model completion. '
+                     'No excluded work in business distributions. Cached input counted once.',
             'observed_costs': raw['cost_totals'], 'ordinary_target': usage.absolute_target(complete),
             'comparison': usage.compare(complete, baseline or {}),
             'baseline': 'SUPPLIED' if baseline is not None else 'NOT_SUPPLIED'}

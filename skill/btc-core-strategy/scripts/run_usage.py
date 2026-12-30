@@ -416,11 +416,25 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                      and (not v['completed_at'] or since is None or timestamp(v['completed_at']) >= since)))], **flags)
 
 
+def _uncached(rows, *, output):
+    # Subtract only within one usage record. Never subtract separate medians
+    # or assume a missing cache counter means a cache miss.
+    for row in rows:
+        total, cached = row.get('input_tokens'), row.get('cached_input_tokens')
+        written = row.get('output_tokens') if output else 0
+        if (all(type(x) is int for x in (total, cached, written))
+                and 0 <= cached <= total and written >= 0):
+            yield total - cached + written
+
+
 def summarize(rows):
     result = {'completed_runs': len(rows)}
     for key in ('model_roundtrips', 'tool_calls', 'elapsed_seconds', 'repeated_errors', 'wait_calls', 'short_wait_calls',
-                'short_exec_calls', 'short_exec_yields', 'total_tokens') + FIELDS:
-        if key == 'total_tokens':
+                'short_exec_calls', 'short_exec_yields', 'total_tokens', 'uncached_input_tokens',
+                'uncached_input_and_output_tokens') + FIELDS:
+        if key in ('uncached_input_tokens', 'uncached_input_and_output_tokens'):
+            known = sorted(_uncached(rows, output=key == 'uncached_input_and_output_tokens'))
+        elif key == 'total_tokens':
             # Each response already counts cached input in input_tokens.
             # Sum per run first. Two independent medians cannot be added.
             known = sorted(r['input_tokens'] + r['output_tokens'] for r in rows
@@ -823,13 +837,13 @@ def _sample(group, rows, key, name):
     if not count or 'UNKNOWN' in key.split('/'):
         return None
     metric = group.get(name)
-    if metric is None and name == 'total_tokens':
+    if metric is None and name in ('total_tokens', 'uncached_input_tokens', 'uncached_input_and_output_tokens'):
         # A frozen sample may predate the aggregate. Its actual paired
         # per-run counts are sufficient, even when a median alone is not.
         paired = [r for r in rows if (r.get('model'), r.get('effort'), r.get('stratum')) == tuple(key.rsplit('/', 2))]
         if len(paired) != count:
             return None
-        metric = summarize(paired)['total_tokens']
+        metric = summarize(paired)[name]
     return metric.get('median') if metric and metric.get('known_runs') == count else None
 
 
@@ -840,7 +854,7 @@ def compare(current, baseline):
     for key, value in current['groups'].items():
         old = baseline.get('groups', {}).get(key, {})
         deltas = {}
-        for name in ('total_tokens', 'model_roundtrips', *FIELDS):
+        for name in ('total_tokens', 'model_roundtrips', 'uncached_input_tokens', 'uncached_input_and_output_tokens', *FIELDS):
             before = _sample(old, baseline.get('runs', []), key, name)
             after = _sample(value, current.get('runs', []), key, name)
             deltas[name] = {'before_median': before, 'after_median': after,

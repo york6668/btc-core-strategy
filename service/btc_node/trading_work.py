@@ -408,15 +408,17 @@ def _previous(record):
     return previous
 
 
-def personal(context, snapshot):
+def personal(context, snapshot, *, at=None):
     """One copy of common wallet, payment and exposure facts, never a new account total."""
-    from .trading_proportional import PRODUCT_EVIDENCE
+    from .trading_proportional import PRODUCT_EVIDENCE, capital, required_clauses
+    from .trading_portfolio import CHOICE_FIELDS
     members = {}
     policy_set = context['policies']
     current = context['current']
     portfolio = context.get('portfolio')
     holdings = context.get('spot_holdings') or {}
     groups, plans, funds = {}, {}, {}
+    reserves = {}
     for subject, policy in policy_set.items():
         row = current.get(subject)
         members[subject] = {'subject': subject, 'expected_version': row['version'] if row else 0,
@@ -425,6 +427,13 @@ def personal(context, snapshot):
         plans[subject] = omit(policy, 'planning_funds', 'account_view', 'prior_topup')
         if policy.get('planning_funds'):
             view = omit(policy['planning_funds'], 'cost_account')
+            # Project the dated reserve from the same account and policy before any
+            # discretionary choice. Orders and the post-buy floor still belong to pricing.
+            if at and policy.get('kind') == 'TOPUP' and 'reserve_periods' in (view.get('pool') or {}):
+                cash, _ = capital(view, {}, at)
+                clauses = required_clauses({'cash': cash, 'groups': {}})
+                if clauses:
+                    reserves[subject] = clauses
             if not funds:
                 funds = view
             elif funds != view:
@@ -452,13 +461,15 @@ def personal(context, snapshot):
                 k in ('assessment/BTC', 'assessment/SPX', 'assessment/NDX', 'assessment/BTCUSDT-PERP')}
     # Public condition ids alone cannot authorize a personal linkage. Expose
     # the exact valuation key, live clocks and review state used by adoption.
-    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark', 'value_drivers')}
+    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark', 'planning_mark', 'value_drivers')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
     holding = {**select(holdings, 'open_questions', 'repair_due', 'decision_reviews', 'comparison_review', 'economic_exits', 'conflict_evidence', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),
                'holdings': {asset: omit(row, 'acquisition_cost') for asset, row in holdings.get('holdings', {}).items()}}
     costs = account.get('cost_account') or {}
     return {'members': members, 'expected_version': (portfolio or {}).get('version', 0),
+            'report_timing': {**dec.interim_patterns(), 'choices': list(CHOICE_FIELDS)},
+            **({'reserve_review': reserves} if reserves else {}),
             'market': context['market'], 'evidence': [{'type': 'BLOB', 'digest': snapshot['market']}],
             'market_inputs': selected, 'market_keys': list(values),
             'market_valid_until': context.get('market_valid_until'),

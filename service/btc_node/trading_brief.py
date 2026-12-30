@@ -18,6 +18,7 @@ TRANSPORT = {'retrieved_at', 'received_at', 'raw_available_at', 'captured_at', '
 
 _PERPETUAL = {'BTC': ('BTCUSDT', 'direct'), 'QQQ': ('QQQUSDT', 'direct'), 'VOO': ('SPYUSDT', 'proxy')}
 _KLINES = 'https://fapi.binance.com/fapi/v1/klines'
+_OPEN_INTEREST = 'https://fapi.binance.com/futures/data/openInterestHist'
 
 
 def _candle(row, native):
@@ -31,10 +32,10 @@ def _candle(row, native):
     return values
 
 
-def _contract_history(asset, item, known, end):
+def _contract_data(asset, item, known, name, endpoint):
     # The reader has already checked the bundle. Never borrow rows from a
     # previous attachment, a different proxy or a subsequently downloaded file.
-    ds = item['datasets']['derivative_cvd_long']
+    ds = item['datasets'][name]
     symbol, relation = _PERPETUAL[asset]
     source_id, = ds['source_ids']
     source = item['sources'][source_id]
@@ -45,9 +46,16 @@ def _contract_history(asset, item, known, end):
             or (ds['instrument'], ds['relation'], ds['unit']) != (symbol, relation, 'USDT')
             or ds['status'] not in ('ok', 'partial', 'collecting')
             or set(ds['quality']['reasons']) - {'source_partial', 'source_collecting'}
-            or (source['instrument'], source['endpoint_url'], source['access_scope']) != (symbol, _KLINES, 'public')
+            or (source['instrument'], source['endpoint_url'], source['access_scope']) != (symbol, endpoint, 'public')
             or type(available) not in (int, float) or not generated <= available * 1000 <= known
-            or not ds['as_of_ms'] < ds['calculated_at_ms'] <= generated):
+            or not ds['as_of_ms'] <= ds['calculated_at_ms'] <= generated):
+        return None
+    return ds
+
+
+def _contract_history(asset, item, known, end):
+    ds = _contract_data(asset, item, known, 'derivative_cvd_long', _KLINES)
+    if not ds:
         return {}
     bars = {}
     for r in ds['rows']:
@@ -75,8 +83,93 @@ def _btc_contract(market, known, end):
     return bars
 
 
+def _interest_points(rows, latest, *, auxiliary=None):
+    points = {}
+    for r in rows:
+        if auxiliary is None:
+            t = millis(r['time'])
+            pair = (r['quantity_btc'], r['notional_usdt'])
+        else:
+            t = r['observed_ms']
+            pair = (r['quantity'], r['notional_value'])
+            if (type(t) is not int or type(r['retrieved_at_ms']) is not int
+                    or not t <= r['retrieved_at_ms'] <= auxiliary
+                    or r['provenance'] != {'endpoint_url': _OPEN_INTEREST, 'access_scope': 'public', 'unit': 'USDT'}):
+                return {}
+        if (t % HOUR or t in points or t > latest
+                or any(type(v) not in (int, float) or not 0 <= v < math.inf for v in pair)):
+            return {}
+        points[t] = pair
+    return points
+
+
+def _btc_interest(market, known, end):
+    ds = market['datasets']['binance_oi_1h']
+    receipt = market['retrievals']['binance_oi_1h']
+    if (ds['source'] != 'binance_futures' or ds['instrument'] != 'BTCUSDT' or ds['kind'] != 'OI'
+            or ds['market'] != 'PERPETUAL' or ds['quote_unit'] != 'USDT' or ds['interval_seconds'] != 3600
+            or receipt['endpoint'] != _OPEN_INTEREST or receipt['status'] != 'RECEIVED'
+            or not end <= millis(receipt['retrieved_at']) <= known):
+        return {}
+    params = receipt['parameters']
+    if (params['symbol'] != 'BTCUSDT' or params['period'] != '1h' or params['endTime'] != end
+            or params['startTime'] != millis(ds['requested_start']) or millis(ds['requested_end']) != end):
+        return {}
+    points = _interest_points(ds['rows'], end)
+    return points if points and min(points) >= params['startTime'] else {}
+
+
+def _attached_interest(asset, item, known, end):
+    ds = _contract_data(asset, item, known, 'derivative_oi_long', _OPEN_INTEREST)
+    quantity_unit = 'BTC' if asset == 'BTC' else 'contracts'
+    if not ds or ds['field_units'] != {'quantity': quantity_unit, 'notional_value': 'USDT'}:
+        return {}
+    points = _interest_points(ds['rows'], end, auxiliary=ds['calculated_at_ms'])
+    return points if points and max(points) == ds['as_of_ms'] else {}
+
+
+def _matched_interest(asset, market, auxiliary, known, end, stop, flow):
+    """Contrast the same contract's stock and turnover. Never infer a flow from open interest."""
+    invalid = (KeyError, TypeError, ValueError, OverflowError)
+    try:
+        direct = _btc_interest(market, known, end) if asset == 'BTC' else {}
+    except invalid:
+        direct = {}
+    try:
+        other = _attached_interest(asset, auxiliary['assets'][asset], known, end)
+    except invalid:
+        other = {}
+    result = {}
+    if other and direct:
+        shared = direct.keys() & other.keys()
+        if not shared or any(direct[t] != other[t] for t in shared):
+            result['overlap'] = 'CONFLICT' if shared else 'NONE'
+            other = {}
+        else:
+            result['overlap_points'] = len(shared)
+    samples = {**other, **direct}
+    if not samples or not flow:
+        return result
+    result['quantity_unit'] = 'BTC' if asset == 'BTC' else 'contracts'
+    for span in flow:
+        hours = 24 * int(span[:-1])
+        start = stop - hours * HOUR
+        wanted = range(start, stop + HOUR, HOUR)
+        missing = sum(t not in samples for t in wanted)
+        if missing:
+            result[span] = {'missing_points': missing}
+            continue
+
+        def change(i):
+            return str(Decimal(str(samples[stop][i])) - Decimal(str(samples[start][i])))
+
+        result[span] = {'quantity_change': change(0), 'notional_change_usdt': change(1),
+                        'auxiliary_points': sum(t not in direct for t in wanted)}
+    return result
+
+
 def derivative_observations(market, auxiliary, as_of):
-    """Compute raw taker flow for exact hours. Never grant independent source status."""
+    """Align taker flow and open interest to the same contract and complete hours."""
     known, end = millis(as_of), millis(market['cutoff'])
     if end > known or end % HOUR:
         return {}
@@ -116,6 +209,8 @@ def derivative_observations(market, auxiliary, as_of):
             if all(t in bars for t in times):
                 amount = sum(2 * Decimal(str(bars[t][-1])) - Decimal(str(bars[t][-2])) for t in times)
                 net[str(days) + 'd'] = {'net_usdt': str(amount), 'auxiliary_hours': sum(t not in direct for t in times)}
+        if net and (interest := _matched_interest(asset, market, auxiliary, known, end, stop, net)):
+            row['open_interest'] = interest
         if net or 'overlap' in row:
             result[asset] = {**row, 'taker_flow': net}
     return result
@@ -355,6 +450,20 @@ def _window(series):
     return brief
 
 
+def _window_exclusions(gaps):
+    # Keep all raw warnings in the evidence and the exact paths projection.
+    # Only the closed-window read can distinguish exclusions from missing hours.
+    excluded = {}
+    for key in ('coinbase_spot_1h', 'kraken_spot_1h'):
+        gap = gaps.get(key) or {}
+        coverage = gap.get('coverage') or {}
+        if (gap.get('status') == 'RECEIVED' and gap.get('issues') == ['UNCLOSED_OR_FUTURE']
+                and coverage.get('complete') is True and coverage.get('missing_times') == []
+                and coverage.get('actual_count') == coverage.get('expected_count') == 240):
+            excluded[key] = 'UNCLOSED_OR_FUTURE'
+    return excluded
+
+
 def read(db, run, snapshot, context, params, *, personal=False, public_writing=None):
     if params.keys() - {'view', 'paths', 'key'} or params.get('view') not in ('brief', 'work'):
         raise ValueError('use view=work or view=brief, optional paths and the same phase key')
@@ -374,7 +483,8 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
     sections = {}
     if params['view'] == 'work' or 'work' in roots:
         from . import trading_work
-        sections['work'] = trading_work.personal(context, snapshot) if personal else trading_work.public(context, changes)
+        sections['work'] = (trading_work.personal(context, snapshot, at=run['known_at']) if personal
+                            else trading_work.public(context, changes))
     if not personal and public_writing and (params['view'] == 'work' or 'writing' in roots):
         sections['writing'] = public_writing()
     out = {'changes': changes, 'sections': [*context, *sections]}
@@ -395,6 +505,9 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
                    review={k: _take(v, ('status', 'reason', 'assessment_gap', 'review_at', 'expired'))
                            for k, v in context['review'].items()})
     else:
+        if excluded := _window_exclusions(out.get('gaps') or {}):
+            out['excluded_outside_closed_window'] = excluded
+            out['gaps'] = {k: v for k, v in out['gaps'].items() if k not in excluded}
         out.update(current_market=_record(context.get('current_market')),
                    review=_take(context.get('review') or {}, ('status', 'method_reassessment', 'replace_inputs',
                                'market_review_progress', 'valuation_questions', 'valuation_research_to_compare',

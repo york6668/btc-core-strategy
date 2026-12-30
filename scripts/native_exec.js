@@ -1372,7 +1372,7 @@
         'local_check','orders_through','pending_short','btc_exposure']),
         readonly_api:refresh.readonly_api && pick(refresh.readonly_api,['symbol','completed_at','last_positions_at',
           'commission_quote','positions','open','conditional','execution_check'])};
-      return {review_scope:reviewScope(view),funding_rule,...pick(w,['displayed_topup','product_evidence']),...common,
+      return {review_scope:reviewScope(view),funding_rule,...pick(w,['displayed_topup','product_evidence','reserve_review']),...common,
         policy_status:view.policy_status,cycle_evidence:w.cycle_evidence,
         ...pick(w,['market','market_valid_until','market_keys','previous_available','evidence','expected_version','members','policies','review',
                    'spot_comparisons','equity_references','scenario_review','previous_choice','cloud_reviews']),
@@ -1544,7 +1544,7 @@
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
           'required_if_unresolved','awaiting_outcome','reassess']);
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
-          'policy_status','market','market_valid_until','account','hedge','hedge_options',
+          'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
         coverage,decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','balances','eligible',
           'eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
@@ -1563,7 +1563,10 @@
       }
       const full_minus=Object.fromEntries(Object.entries(current.full_minus || {}).map(([amount,d])=>[amount,
         pick(d,['gaps','covered_net','unvalued','unvalued_proceeds_to_match','horizon','valuation_gap'])]));
+      const sessionTrades=Object.entries(scenario.legs || {}).filter(([,v])=>v.mark?.kind==='FUND_SESSION_TRADE');
       return {amounts:Object.keys(monthly.policy_paths || {}),period:scenario.period || screen.period,
+        ...(sessionTrades.length ? {session_trades_usd:Object.fromEntries(sessionTrades.map(([a,v])=>
+          [a,pick(v.mark,['price','observed_ms'])])),mark_scope:'当期正常盘成交，仅供费前试算。非买卖盘、成交承诺或收盘收益。'} : {}),
         before_costs:Object.keys(tested).length ? tested : screen.sensitivity,
         coverage_pct:scenario.covered_weight_pct ?? screen.covered_weight_pct,
         unpriced:scenario.unpriced || screen.unpriced,
@@ -1655,6 +1658,8 @@
       const summary={groups,holdings,wallet_review:walletReview(spot),options:spot.assessment_scope?.required && spotOptions(personal),
         exits:spot.economic_exits,spot_sales:quotes.spot_sales,observations:spot.conflict_evidence,
         exposures:w.planning_funds?.exposures,
+        ...(w.reserve_review ? {reserve_review:w.reserve_review,
+          payment_scope:'按原日历核定。逐期限制在补仓段列示，首轮判断资金对选择的实际影响，避免重复明细。实际买入另核下单占用和留存。'} : {}),
         previous:due,repair_due:spot.repair_due,comparison_review:spot.comparison_review,operating:Object.fromEntries(Object.entries(operations).map(([key,r])=>
           [key,{...pick(r,['comparison','test','fee_exclusive_break_even','progress','return_status']),
             ...(r.supply_tests?.circulation ? {circulating:pick(r.supply_tests.circulation,['basis','end','end_bnb','days'])} : {}),
@@ -2147,6 +2152,8 @@
           {direct_update:'无已登记义务且非应发日报。确有新变化时用已采纳决定的 digest 作 event_ref，附 change {base_report_id,path,before,after,impact}。实质不变时不创建通知。'} : {}),
         assess_spot:f.spot_risk_comparison ?
           '核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。' :
+          f.spot_risk_reviewed ?
+          '同轮同底稿与组合的现货风险已复核，重评其他项目时沿用。发现原判断错误用 reopen_spot_risk:true 并说明应报原因。' :
           '本次没有待核对的现货风险差异，省略 same_spot_reason。',
         feedback:concise(f)};
       return {p,f,summary,notices:notices(f)};
@@ -2536,12 +2543,15 @@
       const {same_spot_reason,...body} = input;
       if (same_spot_reason !== undefined) {
         const spot = (f?.allocation_updates || []).filter(x=>x.change?.path === 'allocation.spot');
-        const {change,member} = spot[0] || {};
-        if (spot.length !== 1 || change.impact !== 'RISK' || !change.base_report_id ||
+        const prior = !spot.length && f?.spot_risk_reviewed && f.feedback_assessment?.unchanged_spot_risk;
+        const change = spot[0]?.change || prior;
+        const member = spot[0]?.member || prior?.portfolio;
+        if ((!prior && (spot.length !== 1 || change.impact !== 'RISK')) || !change.base_report_id ||
             change.base_report_id !== f.base_report_id || f.report_base?.report_id !== f.base_report_id ||
             !member?.digest || !member.kind || !member.object_id || !member.version ||
-            !same_spot_reason?.trim() || 'unchanged_spot_risk' in body)
-          throw error('NOT_SUBMITTED','assess_feedback',f?.spot_risk_comparison ?
+            typeof same_spot_reason !== 'string' || !same_spot_reason.trim() || 'unchanged_spot_risk' in body ||
+            body.reopen_spot_risk)
+          throw error('NOT_SUBMITTED','assess_feedback',f?.spot_risk_comparison || prior ?
             '核实最近实收与本轮同一组合、现货差异和绑定身份。' :
             '本次没有待核对的现货风险差异，省略 same_spot_reason。其他应报事项仍须评估。');
         body.unchanged_spot_risk = {base_report_id:change.base_report_id,portfolio:member,reason:same_spot_reason};
@@ -3247,6 +3257,18 @@
           e.message.replace(/^portfolio_decision NOT_SUBMITTED /,''));
       }
     }
+    function timingIssues(body, rules) {
+      if (!rules) return [];
+      const claim=new RegExp(rules.claim,'u'), event=new RegExp(rules.event,'u'), split=new RegExp(rules.split,'u');
+      const fields={conclusion:body.conclusion,'spot_discipline.reason':body.spot_discipline?.reason};
+      for (const name of rules.choices) fields['choice.'+name]=body.choice?.[name];
+      for (const [name,item] of Object.entries(body.spot_discipline?.assessments || {}))
+        if (item?.decision!=='UNRESOLVED') fields['assessments.'+name+'.report_impact']=item?.report_impact;
+      const invalid=Object.keys(fields).filter(k=>typeof fields[k]==='string' &&
+        fields[k].split(split).some(p=>claim.test(p) && !event.test(p)));
+      return invalid.length ? [invalid.join('、')+' 未说明待核的具体事件。核已有资料及替代估算，说明当下判断和受限范围。'+
+        '真实临时状态在本句注明具体开盘、披露或有依据的复核时点。不要改词掩盖冲突。'] : [];
+    }
     async function submitPortfolio(label,key,body) {
       if (!key || !Array.isArray(body?.decisions))
         throw Error('supply p.changes.key and the decisions array');
@@ -3315,6 +3337,7 @@
         for (const issue of portfolioProblems(body,currentReviews))
           if (!issues.includes(issue)) issues.push(issue);
       }
+      issues.push(...timingIssues(body,w.report_timing));
       const delta = body.compensation, problems = issues;
       for (const entry of body.decisions) {
         const r=entry.result || {}, k=entry.subject;

@@ -987,6 +987,7 @@ def research_paragraphs(assessments, valuations):
 
 # Check explicit interim dispositions in newly authored reader-facing text.
 # A closing price or a past timestamp alone does not describe a pending event.
+_INTERIM_BOUNDARY = re.compile(r'[。！？；\n]')
 _INTERIM = re.compile(r'(?<!等)(?<!不)(?<!无须)(?<!无需)(?<!并非)(?<!不是)待核(?:实|对|定|验|查|准)?'
                       r'(?=[\s。！？；，、,.!?;）)]|$)')
 _CHECKPOINT = re.compile(
@@ -998,13 +999,18 @@ _CHECKPOINT = re.compile(
     r'[^。；]{0,18}(?:复评|复查|重评|重核|核对|核验|披露|开盘|公布|发布|可查|回查|再核|复核)')
 
 
+def interim_patterns():
+    """Use these same claim boundaries for the local portfolio preflight."""
+    return {'claim': _INTERIM.pattern, 'event': _CHECKPOINT.pattern, 'split': _INTERIM_BOUNDARY.pattern}
+
+
 def interim_issue(passages):
     affected = []
     for field, value in passages.items():
         if not isinstance(value, str):
             continue
         # Keep each independently asserted finding in its own scope.
-        for claim in re.split(r'[。！？；\n]', value):
+        for claim in _INTERIM_BOUNDARY.split(value):
             if _INTERIM.search(claim) and not _CHECKPOINT.search(claim):
                 affected.append(field)
                 break
@@ -1202,7 +1208,8 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                 prior = economic_inputs.prior_drivers(previous, asset)
                 drivers['progress'] = economic_inputs.progress(
                     asset, prior, drivers['gaps'], drivers.get('operating_test'), drivers.get('supply_tests'))
-        evidence = trading_valuation.bind_fund_history(verified['valuations'], fund_histories or {}, evidence)
+        evidence = trading_valuation.bind_fund_history(verified['valuations'], fund_histories or {}, evidence,
+                                                        at=run['known_at'])
         if verified['thesis_keys']:
             judgement['unlinked_theses'] = verified['thesis_keys']
         # Recheck the actual normalized rows before binding the thesis evidence.
@@ -2773,7 +2780,7 @@ def market_inputs(database, record, *, at, state=None):
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
                                              'value_zone', 'price_implication', 'nav_comparison', 'holding_case',
                                              'holding_estimate', 'holding_value_gap', 'holding_bounds', 'value_drivers',
-                                             'reference_mark') if key in terms}
+                                             'reference_mark', 'planning_mark') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids'] if key in checks}

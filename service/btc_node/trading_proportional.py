@@ -168,6 +168,12 @@ def capital(funds, prior, at, *, selected=None):
               'holds_by_currency': pool.get('holds_by_currency', {}), 'ledger_holds': amount_text(committed)}
     if 'reserve_periods' in pool:
         result['reserve_periods'] = pool['reserve_periods']
+        schedule = dates or conditional_dates or [{'date': d, 'contribution': n}
+                                                  for d, n in (pool.get('scheduled_dates') or {}).items()]
+        if not reserve_coverage(funds, schedule):
+            result['reserve_issue'] = 'CALENDAR'
+        elif base is None:
+            result['reserve_issue'] = 'CASH_SOURCE'
     if pool.get('observation_basis') == 'AVAILABLE_WALLETS_V2' and funds.get('cash_sources'):
         # Part of eligible, never a second credit. Keep old decisions reproducible.
         earn = [Decimal(s['redeemable']) for s in funds['cash_sources'].values() if s.get('redeemable') is not None]
@@ -193,9 +199,19 @@ def capital(funds, prior, at, *, selected=None):
     if conditional_dates and conditional_dates != dates:
         # Even if neither route leaves extra cash, a dated reserve may be covered on only one route.
         result['conditional_dates'] = conditional_dates
+        if 'reserve_periods' in pool and projection is not None and payment_coverage(result)[1]:
+            # Even zero supplemental capacity can rely on redemption to cover a dated reserve.
+            result['scheduled_by_unit'] = funds['scheduled_dates']
+            result['funding_gaps'] = pool.get('funding_gaps', {})
     if projection is not None and (base is None or projection > base):
         result.update(conditional_base=amount_text(projection),
                       funding_gaps=pool.get('funding_gaps', {}))
+    if 'reserve_periods' in pool and result.get('reserve_issue') != 'CALENDAR':
+        coverage, _ = payment_coverage(result)
+        unproved = {r['date']: amount_text(-Decimal(r['balance'])) for r in (conditional_dates or dates or ())
+                    if coverage.get(r['date']) == 'UNPROVEN' and Decimal(r['balance']) < 0}
+        if unproved:
+            result['uncovered_by_known_sources'] = unproved
     return result, _active_quotes(prior, at)
 
 
@@ -2349,6 +2365,8 @@ def payment_coverage(cash):
     balances = {row['date']: row.get('balance') for row in cash.get('after_contributions') or ()}
     projected = {row['date']: row.get('balance') for row in cash.get('conditional_dates') or ()}
     dates = sorted(set(cash.get('scheduled_dates', ())) | balances.keys() | projected.keys())
+    if cash.get('reserve_issue') == 'CALENDAR':
+        return {day: 'UNPROVEN' for day in dates}, []
     coverage, conditional = {}, []
     for day in dates:
         balance = balances.get(day)
@@ -2397,6 +2415,31 @@ def payment_terms(plan):
             'conversion': bool((plan.get('combined') or {}).get('next_conversion_needed'))}
 
 
+def _projected_reserve(cash, dates):
+    schedule = cash.get('scheduled_by_unit') or {}
+    base = '、'.join(dates) + ' 的定投预算按现有规划本金测算可覆盖。'
+    if not schedule:
+        return base
+    amounts = {row['date']: Decimal(row['contribution']) for row in cash['conditional_dates']}
+    groups = {}
+    for day in dates:
+        parts = tuple((unit, Decimal(rows[day])) for unit, rows in sorted(schedule.items()) if day in rows)
+        if (not parts or any(unit not in STABLECOINS or value < 0 for unit, value in parts)
+                or sum(n for _, n in parts) != amounts.get(day)):
+            return base
+        groups.setdefault(parts, []).append(day)
+    rows = []
+    for parts, days in groups.items():
+        split = '、'.join(f'{amount_text(n)} {unit}' for unit, n in parts if n)
+        if not split:
+            return base
+        rows.append('、'.join(days) + (' 各预留 ' if len(days) > 1 else ' 预留 ') + split)
+    gaps = cash.get('funding_gaps') or {}
+    condition = ('支付前须确认可赎金额及到账时间' if 'VERIFY_REDEMPTION_AND_CREDIT_TIME' in gaps.values()
+                 else '支付前须确认原币实际可用额')
+    return '，'.join(rows) + '。规划本金可覆盖，' + condition + '。'
+
+
 def required_clauses(plan):
     """Use the same independent payment and order clauses for drafting and final validation."""
     cash = plan.get('cash') or {}
@@ -2409,16 +2452,26 @@ def required_clauses(plan):
         periods = cash.get('reserve_periods')
         window = ('两期' if periods == 2 else f'{periods}期') if periods else '各期'
         clauses.append(f'扣除本批和{window}定投预留后{floor}留存 {retained:,.2f} U。')
+    elif cash.get('reserve_issue') == 'CALENDAR':
+        clauses.append('分币种定投日历与预留期数或合计未能对齐，不能释放额外补仓额度。')
+    elif cash.get('reserve_issue') == 'CASH_SOURCE':
+        clauses.append('尚无可核实的按期可用余额，条件测算不增加可支付的补仓额度。')
     elif cash.get('base') is None:
         clauses.append('可按期支付的补仓金额待核，未核资金不计入可用额。')
     coverage, projected = payment_coverage(cash)
     if projected:
-        clauses.append('、'.join(projected) + ' 的定投预算按现有规划本金测算可覆盖。')
+        clauses.append(_projected_reserve(cash, projected))
     limited = [day for day, status in coverage.items() if status == 'UNPROVEN' and day not in projected]
-    if limited:
+    gaps = cash.get('uncovered_by_known_sources') or {}
+    if limited and set(limited) == set(gaps):
+        amounts = '、'.join(f'{day} 差 {gaps[day]} U' for day in limited)
+        clauses.append('仅按已核来源，累计定投预留在 ' + amounts + '。余额及占用未能完整核对，不能据此认定实际短缺。')
+    elif limited and cash.get('reserve_issue') != 'CALENDAR':
         clauses.append('、'.join(limited) + ' 的定投预留按已知来源尚不能覆盖，其他可用资金仍待核实。')
     unknown = [day for day, status in coverage.items() if status == 'UNKNOWN']
-    if unknown:
+    if unknown and cash.get('reserve_issue') == 'CASH_SOURCE':
+        clauses.append('、'.join(unknown) + ' 缺少可计入的本金记录，无法推算预留差额。')
+    elif unknown:
         clauses.append('、'.join(unknown) + ' 的定投规划资金来源待核，暂无法核算。')
     for row in cash.get('conditional_dates') or cash.get('after_contributions') or ():
         if coverage[row['date']] == 'SHORTFALL':

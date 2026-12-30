@@ -71,18 +71,33 @@ def reference_mark(db, valuation, at):
     return {'price': dec._amount_text(price), 'currency': currency, 'kind': kind, 'observed_ms': marked}
 
 
-def bind_fund_history(values, histories, evidence):
-    """Keep a completed session for sensitivity even when no current quote was asserted."""
+def bind_fund_history(values, histories, evidence, *, at=None):
+    """Separate the valuation anchor, current-session sensitivity and completed return series."""
     from .binance_prices import PUBLIC_FUNDS
     latest = max((row.get('missing_close') or row.get('last_session') or '' for row in histories.values()), default='')
     refs = list(evidence)
     for value in values.values():
-        if len(value['assets']) != 1 or value.get('reference_mark') or value.get('reference'):
+        value.pop('planning_mark', None)
+        if len(value['assets']) != 1:
             continue
         asset = value['assets'][0]
         history = histories.get(asset) or {}
-        if (asset not in PUBLIC_FUNDS or not latest or history.get('last_session') != latest
-                or not history.get('source') or history.get('missing_close')):
+        if asset not in PUBLIC_FUNDS or not history.get('source'):
+            continue
+        mark = value.get('reference_mark') or {}
+        trade = history.get('session_trade')
+        if (at and trade and mark.get('kind') in (None, 'FUND_REGULAR', 'PRIOR_CLOSE')
+                and (mark or not value.get('reference'))
+                and mark.get('observed_ms', 0) < millis(trade['as_of']) <= millis(trade['received_at'])
+                <= millis(at) < millis(trade['valid_until'])
+                and (not mark.get('session') or mark['session'] < trade['session'])):
+            value['planning_mark'] = {'kind': 'FUND_SESSION_TRADE', 'price': trade['price_usd'], 'currency': 'USD',
+                                      'session': trade['session'], 'observed_ms': millis(trade['as_of']),
+                                      'received_at': trade['received_at'], 'source': history['source']}
+            if history['source'] not in refs:
+                refs.append(history['source'])
+        if (mark or value.get('reference') or not latest or history.get('last_session') != latest
+                or history.get('missing_close')):
             continue
         close = history.get('regular_close') or {}
         price = close.get('price_usd') or history.get('close_usd')
