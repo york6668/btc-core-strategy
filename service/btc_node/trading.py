@@ -1343,8 +1343,17 @@ def personal_context(db, run, release):
     observations = conflict_evidence(inputs, holding_view, run['known_at'])
     holding_view['conflict_evidence'] = {key: {k: v for k, v in fact.items() if k != 'proof'}
                                          for key, fact in observations.items()}
+    screens = trading_proportional.entry_screens(scope.get('basket-topup'), inputs, run['known_at'])
     if portfolio:
-        holding_view['decision_reviews'] = next_reviews(review_input(db, portfolio), inputs, holding_view, run['known_at'])
+        checks_due = next_reviews(review_input(db, portfolio), inputs, holding_view, run['known_at'],
+                                  entry_screens=screens)
+        holding_view['decision_reviews'] = checks_due
+        if affected := [key.split('/', 1)[1] for key, row in checks_due.items() if row.get('fee_change')]:
+            usable_plan = None
+            state = review['basket-topup']
+            state['fee_review'] = affected
+            if state.get('status') in {'CURRENT', 'UNRESOLVED'}:
+                state['status'] = 'NEEDS_REVIEW'
         original = portfolio['payload'].get('spot_discipline', {})
         assessed_at = datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc)
         holding_view['open_questions'] = trading_portfolio.holding_questions(
@@ -1382,7 +1391,7 @@ def personal_context(db, run, release):
     return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
             'fund_quote_groups': fund_quote_groups(scope, inputs, holding_view, run['known_at']),
-            'entry_screens': trading_proportional.entry_screens(scope.get('basket-topup'), inputs, run['known_at']),
+            'entry_screens': screens,
             'product_observations': trading_proportional.product_history(scope.get('basket-topup'), run['known_at']),
             'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
             'equity_references': trading_proportional.equity_references(
@@ -1790,6 +1799,12 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     from .trading_comparison import release_depth
     if account_ref and (studies := release_depth(db, run, material(db, run), holdings)):
         assessed['spot_discipline']['release_tests'] = studies
+    if 'basket-topup' in reuse and last_plan.get('decision_review'):
+        from .trading_quality import changed_fee_orders
+        screens = trading_proportional.entry_screens(scope['basket-topup'], market_inputs, run['known_at'])
+        if changes := changed_fee_orders(last_plan, screens):
+            raise Conflict('单项承压下已有新的费用或现金排序对照。重比受影响的额外投入与等待，勿直接沿用：'
+                           + '、'.join(key.split('/', 1)[1] for key in changes))
     for subject, ref in reuse.items():
         record = trading_decisions.current_decision(db, subject)
         if not record or reference(record) != ref or former.get(subject) != ref:

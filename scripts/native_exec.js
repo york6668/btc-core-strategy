@@ -1543,7 +1543,7 @@
       const funds=work.planning_funds || {},review={};
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
-          'required_if_unresolved','awaiting_outcome','reassess']);
+          'required_if_unresolved','awaiting_outcome','reassess','fee_change']);
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
@@ -1691,6 +1691,7 @@
           entry_test:entry,first_comparison:priced.first_comparison,
           ...(entry?.single_risk ? {single_risk_review:singleRiskReview(entry.single_risk)} : {}),
           ...(entry?.quoted_exit?.two_leg_exit ? {pair_review:'two_leg_exit 只看同批两项缺估值资产。change_if_both_flat 是二者原价退出后整批相对留现金的净差。return_at_par_pct 是另一项原价或无回收时，本项相对买价打平所需的涨跌幅。先检验小额与等待的取舍。仍无法排序且用过才给 exception.pair_cash=quoted_exit.amount 和独立 outcome，勿按概率或新经营期间计。'} : {}),
+          ...(entry?.purchase_costs?.isolated_net ? {cost_scope:'isolated_net 按同配比历史扣款，假设卖出再付同额费用。只让该项承压，其他维持基础。change_vs_cash 对照留现金，over_smaller 对照次低档留余款。都不能直接当作当前报价或下单条件。'} : {}),
           ...(riskTest ? {risk_review:'已有实扣费用和单项打平边界。先核正常结算时首批和等待能否排序。仍未决且用过该测试，exception.risk_cash 填唯一历史档 cash，outcome 说明实际作用。不能据此认定今天可成交。'} : {}),
           ...(priced.sizing_basis ? {sizing_basis:priced.sizing_basis,comparison_base:priced.comparison_base} : {}),
           ...(!priced.entry_test?.purchase_costs && !w.entry_screens?.[subject]?.purchase_costs &&
@@ -3174,11 +3175,21 @@
             !(Number(ex.risk_cash)>0) || !text(ex.outcome)))
           problem('risk_cash 仅补仓 VALUE 可选，核对单项打平历史金额及不同情景的实际影响并写 outcome',key);
         const old=prior[path], now=Date.now();
+        if (old?.fee_change) {
+          const id=normalize(ex.outcome);
+          if (!id || [old.outcome,old.tested,old.next,old.flip,old.countercase,old.balance,
+              ex.tested,ex.next,ex.flip,ex.countercase].map(normalize).includes(id))
+            problem('复核 fee_change 各金额相对留现金的排序。仍不能排序时，给独立 exception.outcome 说明对本次取舍的影响',key);
+          else {
+            if (!outcomes.has(id)) outcomes.set(id,new Map());
+            outcomes.get(id).set(path,ex.asset);
+          }
+        }
         if (Date.parse(ex.review_at)<=now || Date.parse(ex.review_at)>Date.parse(end))
           problem('复核时点须晚于当前时间且不晚于本项有效期 '+(end || '，按工作表核实'),key);
         if (ex.issue==='EXPOSURE' && path.startsWith('holding/') && context.economic?.[ex.asset]?.quantity)
           problem('已有共同数量或已核实数量，先重评同量持有和退出，别用可售数量不足代替经济判断',key);
-        if (old && (ex.asset!==old.asset || ex.issue!==old.issue) &&
+        if (old && !old.fee_change && (ex.asset!==old.asset || ex.issue!==old.issue) &&
             (old.action==='DIAGNOSE' || Number(old.without_progress)>=2 || Date.parse(old.review_at)<=now) &&
             !text(ex.outcome))
           problem('原决定已到期或连续无进展。换标的或争议点也要用 outcome 说明原问题的处理结果和现在仍无法排序的原因',key);
@@ -3190,7 +3201,7 @@
               problem('已有新经济期间，先核最新原件并重新比较，不能重复旧 tested',key);
             if (old.action==='CHANGE_METHOD' && normalize(ex.next)===normalize(old.next))
               problem('两次独立核验后仍未决，改换实际来源或研究方法',key);
-          } else if ((old.required_if_unresolved==='exception.outcome' || Date.parse(old.review_at)<=now) &&
+          } else if (!old.fee_change && (old.required_if_unresolved==='exception.outcome' || Date.parse(old.review_at)<=now) &&
                      !(Date.parse(old.event_at)>now)) {
             if (!text(ex.outcome))
               problem('流程诊断或复核到期。先重选本项首选，仍未决时用 exception.outcome 说明本项实测对排序的影响和剩余冲突',key);

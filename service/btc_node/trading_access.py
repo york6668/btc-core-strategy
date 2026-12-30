@@ -122,6 +122,38 @@ def _open_risk_test(asset, legs, principal, fee):
     return rows
 
 
+def _isolated_costs(samples, study, weights):
+    """Stress one open risk using actual leg principals at each all-in debit.
+
+    Cash retained under a smaller choice stays at par. Do not interpolate a
+    fee, blend two schedules at one debit, or compare dissimilar allocations.
+    """
+    from .codec import identity
+    from .trading_decisions import _amount_text as amount
+    if (not samples or len({key[0] for key in samples}) != len(samples)
+            or not any(v.get('single_risk_at_same_exit_fee') for v in samples.values())):
+        return {}
+    rows, terms = {}, []
+    for (cash, charges), item in sorted(samples.items()):
+        fees = dict(charges)
+        principal = {a: cash * Decimal(str(w)) / 100 - fees[a] for a, w in weights.items()}
+        terms.append((item['cash'], {a: amount(fees[a]) for a in sorted(fees)}))
+        for asset in item.get('single_risk_at_same_exit_fee', {}):
+            # Gross percentages are the original unrounded legs of this
+            # same study. Never subtract the displayed, rounded thresholds.
+            net = sum(paid * Decimal(study['legs'][a]['gross_pct']['adverse' if a == asset else 'base']) / 100
+                      for a, paid in principal.items()) - 2 * sum(fees.values())
+            cuts = rows.setdefault(asset, {})
+            change = {'change_vs_cash': amount(net)}
+            if cuts:
+                smaller = next(reversed(cuts))
+                change.update(smaller=smaller, over_smaller=amount(net - Decimal(cuts[smaller]['change_vs_cash'])))
+            cuts[item['cash']] = change
+    return {'isolated_net': rows, 'cost_basis_id': identity(
+        study.get('basis'), study['currency'], study['period'], terms,
+        {a: [amount(Decimal(str(w))), study['legs'][a].get('valuation')] for a, w in weights.items()})}
+
+
 def purchase_costs(account, weights, study, at, *, open_risks=()):
     """Reprice actual all-in allocations with the frozen scenario returns.
 
@@ -188,7 +220,7 @@ def purchase_costs(account, weights, study, at, *, open_risks=()):
         sizes = [samples[k] for k in sorted(samples)]
         _entry_sensitivity(sizes)
         return {'basis': 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY', 'currency': study['currency'],
-                'period': study['period'], 'sizes': sizes}
+                'period': study['period'], 'sizes': sizes, **_isolated_costs(samples, study, weights)}
 
 
 def observations(policy, basket, at, books=None):

@@ -656,6 +656,12 @@ def issues(portfolio, members, *, at=None, observations=None):
                 errors.append(key + ' 缺已比较档位之间的增量估值或实际覆盖缺口')
             if key.startswith('topup/') and not row.get('entry_test'):
                 errors.append(key + ' 缺首批增量比较或实际覆盖缺口')
+            if key.startswith('topup/') and 'decision_review' in portfolio:
+                saved = (portfolio.get('decision_review') or {}).get(key) or {}
+                order, _ = _fee_review({}, row.get('entry_test'))
+                if saved.get('fee_order') != order or (saved.get('fee_change') and (
+                        not _text(check.get('outcome')) or check['outcome'] != saved.get('outcome'))):
+                    errors.append(key + ' 核同配比扣款下的排序、复核结果及组合采用')
             if (key.startswith('holding/') and check.get('issue') == 'EXPOSURE'
                     and (row.get('exit_test') or {}).get('quantity')):
                 errors.append(key + ' 已核数量或两份签名数量折算同一美分，重评共同数量。单列对账和执行限制')
@@ -1007,6 +1013,46 @@ def review_input(db, record):
     return {**current, 'decision_review': checked}
 
 
+def _cash_order(changes):
+    """Order the measured sizes with unspent cash at par. Preserve ties."""
+    levels = {Decimal(0): ['0']}
+    for cash, net in changes.items():
+        levels.setdefault(net, []).append(cash)
+    return [sorted(levels[gain], key=Decimal) for gain in sorted(levels, reverse=True)]
+
+
+def _fee_review(previous, entry):
+    """Detect ranking changes, never turn sensitivity into an order or a new period."""
+    study = (entry or {}).get('purchase_costs') or {}
+    rows = study.get('isolated_net')
+    basis = study.get('cost_basis_id')
+    if not rows or not basis:
+        return None, None
+    fees = {r['cash']: Decimal(r['paid_fee']) for r in study['sizes']}
+    if len(fees) != len(study['sizes']) or any(set(sizes) != fees.keys() for sizes in rows.values()):
+        return None, None
+    old = previous.get('fee_order') or {}
+    same = old.get('basis') == basis
+    orders, changes = {}, {}
+    for asset, sizes in rows.items():
+        net = {cash: Decimal(test['change_vs_cash']) for cash, test in sizes.items()}
+        current = orders[asset] = _cash_order(net)
+        prior = (old.get('orders') or {}).get(asset) if same else None
+        if prior and current != prior:
+            changes[asset] = {'previous': prior, 'current': current}
+        elif not prior:
+            # No comparable earlier calculation. A change attributable to
+            # the assumed exit charge is a different, within-sample test.
+            paid = _cash_order({cash: gain + fees[cash] for cash, gain in net.items()})
+            if paid != current:
+                changes[asset] = {'after_buy': paid, 'same_exit_fee': current}
+            elif not old and 'single_risk_at_same_exit_fee' in previous.get('used_comparisons', ()):
+                # The earlier method evaluated break-even percentages. It
+                # had no ordering for all the debits under one common shock.
+                changes[asset] = {'first_comparison': current}
+    return {'basis': basis, 'orders': orders}, changes or None
+
+
 def follow_up(portfolio, members, previous, market, view, at, *, observations=None):
     prior = (previous or {}).get('decision_review', {})
     pending, errors, outcomes = {}, [], {}
@@ -1017,6 +1063,11 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if ((prior_review.get('affected_assets') and prior_review['affected_assets'] != sorted(assets))
                 or (plan_date and prior_review.get('planned_date') not in (None, plan_date))):
             prior_review = {}
+        fee_order = fee_change = None
+        if key.startswith('topup/'):
+            fee_order, fee_change = _fee_review(prior_review, row.get('entry_test'))
+            if not prior_review:
+                fee_change = None
         evidence = _check_scope(market, view, at, assets)
         same_basis = bool(evidence and evidence == prior_review.get('observed_basis'))
         same_asset = prior_review.get('asset') == ex['asset']
@@ -1042,7 +1093,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             errors.append(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
         diagnosis = prior_review.get('investigate_process') and not before_event
         outcome = _text(ex.get('outcome'))
-        if (due or diagnosis) and not changed and not before_event and not outcome:
+        if (due or diagnosis) and not fee_change and not changed and not before_event and not outcome:
             errors.append(key + ' 流程诊断或到期复核尚无结果。用 exception.outcome 写实测对排序的影响及剩余冲突')
         bound = _conflict(ex, key, assets, observations) if observations is not None else None
         history = prior_review if same_asset else {}
@@ -1083,10 +1134,13 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         repeated = {_text(ex.get(k)) for k in ('tested', 'next', 'flip', 'countercase')}
         repeated.update(_text(prior_review.get(k)) for k in ('outcome', 'tested', 'next', 'flip', 'countercase'))
         repeated.add(_text((prior_review.get('conflict') or {}).get('balance')))
-        if diagnosis and evaluated and outcome and outcome in repeated:
+        if fee_change and (not outcome or outcome in repeated):
+            errors.append(key + ' 额外投入有新的单项压力与费用对照。先重比各档与等待。'
+                          '仍有冲突时用独立的 exception.outcome 说明变化对取舍的影响和改判点')
+        elif diagnosis and evaluated and outcome and outcome in repeated:
             errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
         advanced = bool(prior_review and evaluated and outcome and outcome not in repeated)
-        if outcome and (advanced or ((due or diagnosis) and not changed and not before_event)):
+        if outcome and (fee_change or advanced or ((due or diagnosis) and not changed and not before_event)):
             outcomes.setdefault(outcome, {})[key] = ex['asset']
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
         if due and not (changed or advanced or before_event):
@@ -1098,6 +1152,10 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         # Reusing the same evidence may bring a review forward, never push it out.
         check = {**ex, 'affected_assets': sorted(assets),
                  'focus_since': old.get('focus_since', old.get('first_seen', at))}
+        if fee_order:
+            check['fee_order'] = fee_order
+        if fee_change:
+            check['fee_change'] = fee_change
         if past:
             check['past_focus'] = past
         if plan_date:
@@ -1135,8 +1193,19 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
     return pending
 
 
-def next_reviews(previous, market, view, at):
+def changed_fee_orders(previous, screens):
+    changes = {}
+    for key, check in previous.get('decision_review', {}).items():
+        if key.startswith('topup/'):
+            _, movement = _fee_review(check, screens.get(key.split('/', 1)[1]))
+            if movement:
+                changes[key] = movement
+    return changes
+
+
+def next_reviews(previous, market, view, at, *, entry_screens=None):
     result = {}
+    fee_changes = changed_fee_orders(previous, entry_screens or {})
     for key, check in previous.get('decision_review', {}).items():
         current = _opportunity(check, market, view, at)
         periods = check.get('periods')
@@ -1178,6 +1247,14 @@ def next_reviews(previous, market, view, at):
                                        '确属持仓权利或本金争议才用 conflict.ground，复核实质损失及改判边界')
             if action == 'REUSE_UNLESS_CHANGED':
                 action = 'REASSESS'
+        if movement := fee_changes.get(key):
+            if action in ('SCHEDULED', 'REUSE_UNLESS_CHANGED'):
+                action = 'REASSESS'
+            result[key].update(fee_change=movement, required_if_unresolved='exception.outcome',
+                countercase=check.get('countercase'), balance=(check.get('conflict') or {}).get('balance'),
+                fee_scope='仅列出的一项承压，按历史同配比实扣试算。各档从优到劣，同列为相等，0 表示留现金。'
+                          'first_comparison 表示首次测算，previous/current 是同费用下前后两次排序。after_buy/same_exit_fee 只比较本次是否假设另付等额卖费。'
+                          '对照基础、共同承压和等待代价。重新确定选择和改判金额，仍冲突才写独立结果。')
         if action in ('DIAGNOSE', 'CHANGE_METHOD'):
             result[key]['compare_again'] = (
                 '在现有持仓上，比较保留用途和同量释放净额。单列最大损失与重买成本' if key.startswith('holding/') else
