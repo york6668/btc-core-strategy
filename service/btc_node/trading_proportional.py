@@ -1935,7 +1935,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             trading_recovery.comparison_coverage(result, cases)
             result['economics'] = decision_factors(row, result, cash, cases, access)
             if action == 'UNRESOLVED' and not conditional_preference(result):
-                result['exception'] = exception(row, basket['weights'], at, judgement['valid_until'], path=group)
+                result['exception'] = exception(row, basket['weights'], at, judgement['valid_until'],
+                                                path=group, entry_test=result['entry_test'])
             if not cases:
                 indicative = equity_reference(db, basket, terms, at, run_ref)
                 if indicative:

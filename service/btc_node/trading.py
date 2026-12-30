@@ -1748,7 +1748,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
     assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
-    trading_portfolio.check_proposal(assessed, choice, scope)
+    trading_portfolio.check_proposal(assessed, choice, scope, spot=spot_discipline)
     differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run, db=db)
     if differences:
         assessed['cloud_reviews'] = differences
@@ -4813,6 +4813,10 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         raise ValueError('history_review supports only a proposed silent assessment')
     if outcome not in ('SILENT', 'EVIDENCE_LIMITED', 'REPORT_REQUIRED'):
         raise ValueError('record the real feedback determination')
+    if outcome == 'REPORT_REQUIRED':
+        from .trading_decisions import interim_issue
+        if issue := interim_issue({'reason': reason}):
+            raise ValueError(issue)
     if unchanged_spot_risk is not None and not snapshot.get('market_binding'):
         raise Conflict('review the adopted spot risk against the last display after freezing the market')
     refs = public_evidence(db, evidence, run=run, required=outcome != 'EVIDENCE_LIMITED' or unchanged_spot_risk is not None)

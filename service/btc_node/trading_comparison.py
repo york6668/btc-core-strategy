@@ -503,7 +503,10 @@ def planning_scenarios(policy, inputs, paths, at):
         by_size[size] = measured
     result['by_amount'] = by_size
     from .trading_access import purchase_costs
-    if check := purchase_costs(policy.get('account_view'), weights, result, at):
+    open_risks = {asset for asset, leg in known.items()
+                  if (inputs[leg['valuation']].get('holding_case') or {}).get('state') == 'OPEN_RISK'
+                  and 'risk_value' not in leg.get('gross_pct', {})}
+    if check := purchase_costs(policy.get('account_view'), weights, result, at, open_risks=open_risks):
         result['purchase_costs'] = check
     return result
 

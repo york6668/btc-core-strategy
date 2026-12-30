@@ -703,7 +703,7 @@ def valid_check(check, assets):
             len(fields) == 4 and '' not in fields and isinstance(check.get('review_at'), str))
 
 
-def exception(row, assets, at, end, *, path):
+def exception(row, assets, at, end, *, path, entry_test=None):
     """A known temporary market closure is not an investment exception."""
     item = row.get('exception')
     if not valid_check(item, assets):
@@ -724,6 +724,20 @@ def exception(row, assets, at, end, *, path):
                              if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
+    if 'risk_cash' in item:
+        # Optional attribution to an actual all-in historical size. The two
+        # stress tests are one method, never two fresh observations. A price
+        # comparison supplements the independent conflict, not its sources.
+        sizes = ((entry_test or {}).get('purchase_costs') or {}).get('sizes', [])
+        cash = dec._decimal(item['risk_cash'], path + ' exception.risk_cash')
+        trials = [(r.get('single_risk_at_same_exit_fee') or {}).get(check['asset'])
+                  for r in sizes if Decimal(r['cash']) == cash]
+        if (item['issue'] != 'VALUE' or len(trials) != 1 or not trials[0]
+                or not check.get('outcome') or _text(check['outcome']) in {
+                    _text(check.get(k)) for k in ('tested', 'flip', 'countercase', 'next')}):
+            raise Conflict(path + ' risk_cash 只选本组有唯一同额费表和单项风险测算的历史金额。'
+                           '用独立 outcome 对照其余腿两种情景，解释当前风险是否跨过打平点')
+        check.update(risk_cash=dec._amount_text(cash), single_risk_at_same_exit_fee=trials[0])
     if item.get('event_at') is not None:
         if not _text(item.get('event_basis')) or millis(item['event_at']) <= millis(at):
             raise Conflict(path + ' 仅有确切开放或披露依据才登记未来事件，已到期直接复核')
@@ -937,6 +951,10 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         history = prior_review if same_asset else {}
         seen = set(history.get('used_comparisons', ())) | _used_comparisons(history.get('observations'), ex['asset'])
         used = _used_comparisons(bound, ex['asset'])
+        if (key.startswith('topup/') and ex.get('single_risk_at_same_exit_fee') and ex.get('outcome')
+                and (not old or _text(ex['tested']) != _text(old.get('tested')))
+                and _text(ex.get('outcome')) != _text(old.get('outcome'))):
+            used.add('single_risk_at_same_exit_fee')
         # Solving a process gap and observing a second period are distinct.
         # An available but uncited comparison, a new quote or the same test on
         # a different rolling window must not erase a missed checkpoint.
@@ -1007,7 +1025,8 @@ def next_reviews(previous, market, view, at):
                   'RECHECK' if due else 'REUSE_UNLESS_CHANGED')
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
                                              'outcome', 'event_at', 'event_basis', 'without_progress',
-                                             'used_comparisons', 'new_comparisons', 'awaiting_outcome') if k in check}
+                                             'used_comparisons', 'new_comparisons', 'awaiting_outcome',
+                                             'risk_cash', 'single_risk_at_same_exit_fee') if k in check}
         prior = check.get('observed_basis') or {}
         observed = _check_scope(market, view, at, check.get('affected_assets') or [check['asset']])
         changes = [a for a in sorted(observed.keys() | prior.keys()) if observed.get(a) != prior.get(a)]

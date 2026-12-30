@@ -1286,7 +1286,7 @@ def _choice_fields(conclusion, arguments):
     return choice
 
 
-def check_proposal(plan, choice, scopes):
+def check_proposal(plan, choice, scopes, *, spot=None):
     """Report independent wording and funding issues before writing any members."""
     def funding():
         if not any(decisions.shared_funding(p, p.get('account_view')) for p in scopes.values()):
@@ -1302,7 +1302,24 @@ def check_proposal(plan, choice, scopes):
         if invalid:
             raise ValueError(', '.join(invalid) + ' ' + decisions.SHARED_FUNDING_REASON)
 
-    decisions.check_fields({'choice': lambda: _choice_fields(plan['conclusion'], choice), 'funding': funding})
+    def timing():
+        fields = {'conclusion': plan.get('conclusion')}
+        if isinstance(choice, dict):
+            fields.update(('choice.' + k, choice.get(k)) for k in CHOICE_FIELDS)
+        if isinstance(spot, dict):
+            fields['spot_discipline.reason'] = spot.get('reason')
+            rows = spot.get('assessments')
+            if isinstance(rows, dict):
+                for name, row in rows.items():
+                    # Unresolved holdings already project their bound event
+                    # or the actual economic conflict and reversal.
+                    if isinstance(row, dict) and row.get('decision') != 'UNRESOLVED':
+                        fields['assessments.' + name + '.report_impact'] = row.get('report_impact')
+        if issue := decisions.interim_issue(fields):
+            raise ValueError(issue)
+
+    decisions.check_fields({'choice': lambda: _choice_fields(plan['conclusion'], choice),
+                            'funding': funding, 'report': timing})
 
 
 def joint_choice(conclusion, arguments, records, assessed):

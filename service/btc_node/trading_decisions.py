@@ -985,6 +985,35 @@ def research_paragraphs(assessments, valuations):
     return {k: text for k, text in notes.items() if len(sentences(text)) > 1}
 
 
+# Check explicit interim dispositions in newly authored reader-facing text.
+# A closing price or a past timestamp alone does not describe a pending event.
+_INTERIM = re.compile(r'(?<!等)(?<!不)(?<!无须)(?<!无需)(?<!并非)(?<!不是)待核(?:实|对|定|验|查|准)?'
+                      r'(?=[\s。！？；，、,.!?;）)]|$)')
+_CHECKPOINT = re.compile(
+    r'(?:尚未|还未|未到|等待|等到|待(?!核)|下一?(?:个|次|份|期|场)|预计|将于|拟于|计划于|定于|直至|仍未)'
+    r'[^，,。；]{0,22}?(?:开盘|收盘|开市|收市|复牌|披露|发布|公布|公告|到账|结算|回执|到期|更新|出炉|确认|报表|财报|拍卖|报送|赎回开放)'
+    r'|(?:开盘|收盘|开市|收市|披露|发布|公布|公告|到账|结算|回执|到期|复牌|出炉|开放)(?:前|后|时|尚未|未到)'
+    r'|(?:[未没]开盘|未披露|未公布|未发布|未到期|未开市|开盘前|盘前|尚未到账)'
+    r'|(?:明日|明天|次日|下周|下月|今晚|明早|下个交易日|\d{1,2}[:：]\d{2}|\d{1,2}月\d{1,2}日)'
+    r'[^。；]{0,18}(?:复评|复查|重评|重核|核对|核验|披露|开盘|公布|发布|可查|回查|再核|复核)')
+
+
+def interim_issue(passages):
+    affected = []
+    for field, value in passages.items():
+        if not isinstance(value, str):
+            continue
+        # Keep each independently asserted finding in its own scope.
+        for claim in re.split(r'[。！？；\n]', value):
+            if _INTERIM.search(claim) and not _CHECKPOINT.search(claim):
+                affected.append(field)
+                break
+    if affected:
+        return ('、'.join(affected) + ' 未说明待核的具体事件。核已有事实和替代估算，给当下判断。'
+                '真实临时状态在本句注明等哪次开盘、披露或有据的复核时点。'
+                '仅执行受限说清可用范围和后果。仍不能排序请写明具体分歧及改判点，不能只换词')
+
+
 def public_findings(result, assessments, scenarios, conditions):
     """Adopt the author's investment arguments separately from the observations used to test them."""
     from .trading_report import MARKET_LABELS, sentences
@@ -1040,6 +1069,8 @@ def public_findings(result, assessments, scenarios, conditions):
     passages.update({f'findings.risks[{i}]': risk['condition'] + ' ' + risk['consequence']
                      for i, risk in enumerate(risks) if risk in selected})
     passages.update({('primary' if not i else f'alternatives[{i-1}]'): item for i, item in enumerate(scenarios)})
+    if timing := interim_issue(passages):
+        issues.append(timing)
     copies = []
     for field, text in passages.items():
         body = compact(text)

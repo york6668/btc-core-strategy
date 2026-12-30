@@ -94,7 +94,35 @@ def _entry_sensitivity(sizes):
         prior = current if unique else None
 
 
-def purchase_costs(account, weights, study, at):
+def _open_risk_test(asset, legs, principal, fee):
+    """Hold every other leg fixed and solve for this leg's return at basket parity.
+
+    Use exactly one historical charge on the way in and the same amount
+    as an exit sensitivity. Do not price an absent scenario, or treat the
+    crossing as a probability, a limit order or a second observation.
+    """
+    from .trading_decisions import _amount_text as amount
+
+    def pct(value):
+        return amount(round(value, 4))
+
+    rows = {}
+    for case in ('base', 'adverse'):
+        other = sum((paid * Decimal(legs[a]['gross_pct'][case]) / 100
+                     for a, paid in principal.items() if a != asset), Decimal(0))
+        required = (2 * fee - other) * 100 / principal[asset]
+        observed = Decimal(legs[asset]['gross_pct'][case])
+        rows[case] = {'model_return_pct': pct(observed),
+                      'return_at_par_pct': pct(required),
+                      'headroom_pp': pct(observed - required)}
+        if required < -100:
+            # A negative terminal value is not an attainable price for this leg.
+            del rows[case]['return_at_par_pct']
+            rows[case]['surplus_at_total_loss'] = amount(other - 2 * fee - principal[asset])
+    return rows
+
+
+def purchase_costs(account, weights, study, at, *, open_risks=()):
     """Reprice actual all-in allocations with the frozen scenario returns.
 
     Keep only a complete, same-weight, same-settlement-currency basket. A
@@ -149,6 +177,10 @@ def purchase_costs(account, weights, study, at):
                     scenarios[case]['shortfall_before_exit'] = amount(-gain)
             samples[key] = {'cash': amount(cash), 'paid_fee': amount(buy), 'observations': 0,
                             'last': charge['through'], 'scenarios': scenarios}
+            if open_risks:
+                samples[key]['single_risk_at_same_exit_fee'] = {
+                    asset: _open_risk_test(asset, legs, principal, buy)
+                    for asset in sorted(open_risks) if asset in principal}
         sample = samples[key]
         sample['observations'] += 1
         sample['last'] = max(sample['last'], charge['through'], key=millis)

@@ -774,6 +774,8 @@ def recent_execution(config, current):
         (r'per-asset total|returns_pct|costs for each compared', '情景收益逐资产、费用逐档。看各组 scenario_keys，净收益勿重复扣费'),
         (r'frozen spot assessment|quote 应为', '持仓依据按原估值全键绑定。quote 留给程序从原件取得'),
         (r'共用(?:增持依据|减量依据|无法缩小|反证|复核结果)', '逐用途实测两边能胜出的条件。优先核能成立的本期金额、首批或保留用途'),
+        (r'未说明待核的具体事件', '给当下取舍及实际影响，临时状态在相应句中写清具体事件或核验时点'),
+        (r'risk_cash', '核本组单项打平、历史费表和采用后的判断，不能把假设认作实收'),
         (r'same_spot_reason', '重新评估先读 h.checks 当前风险差异。变更已处理时勿沿用旧说明'),
         (r'portfolio overlay|compensation|by_account_mark|robustness', '按组核增量情景和逐项持仓依据'),
         (r'price_basis|case_basis', '估值用全键，price_basis 不填说明。先核同组引用'),

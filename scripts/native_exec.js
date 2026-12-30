@@ -1621,6 +1621,8 @@
         const evidence=screen.holding_evidence;
         const partial=evidence?.unestablished?.length && Object.keys(evidence.observed).length;
         const keys=Object.keys(p.inputs.weights);
+        const entry=priced.entry_test || w.entry_screens?.[subject];
+        const riskTest=(entry?.purchase_costs?.sizes || []).some(r=>r.single_risk_at_same_exit_fee);
         for (const [key,value] of Object.entries(terms)) {
           if (!key.startsWith('valuation/') || !value.value_drivers || !value.assets?.some(a=>keys.includes(a))) continue;
           const d=value.value_drivers;
@@ -1630,7 +1632,8 @@
         groups[subject]={weights:p.inputs.weights,date:p.planned_date,unit:p.currency,budget:p.budget,
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
           current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
-          entry_test:priced.entry_test || w.entry_screens?.[subject],first_comparison:priced.first_comparison,
+          entry_test:entry,first_comparison:priced.first_comparison,
+          ...(riskTest ? {risk_review:'已有实扣费用和单项打平边界。先核正常结算时首批和等待能否排序。仍未决且用过该测试，exception.risk_cash 填唯一历史档 cash，outcome 说明实际作用。不能据此认定今天可成交。'} : {}),
           ...(priced.sizing_basis ? {sizing_basis:priced.sizing_basis,comparison_base:priced.comparison_base} : {}),
           ...(!priced.entry_test?.purchase_costs && !w.entry_screens?.[subject]?.purchase_costs &&
               screen.purchase_costs ? {purchase_costs:screen.purchase_costs} : {}),
@@ -1678,6 +1681,7 @@
           'monthly.before_costs 是已估腿费前变化，' +
           'current.full_minus 是现时同费率下足额减各档，缺项只算打平门槛。drivers 可核风险，但压力损失本身不能指定行动。' +
           'entry_test 单测首批相对不追加，unit_only 为每百单位。proceeds_test 仅覆盖有估值的腿，不能当成兑付折扣。' +
+          '单项风险缺估值时看 single_risk_at_same_exit_fee。其他腿各按基础、压力情景，比较该腿模型回报与全组打平要求 return_at_par_pct。headroom_pp 是相差的百分点，无法从模型反推概率。' +
           '若有 quoted_exit，按该档实付和同费率看未估腿合计需净收回多少才整组打平。以此挑战等待和小额两边。不能用毛回报替代，未核到账只限支付。' +
           'relative_cash 固定 BTC 各情景，每个 filters 依次对应 net_minus_cash 同序的费后净增减。按原对齐最高、平移峰值与排除峰段比较，勿加总重叠样本、估概率或推断未来上限。' +
           'first_comparison 是同样资金等不到触发时的对照。covered_only 仍留未估腿现金，不能拆组下单。' +
@@ -2978,6 +2982,9 @@
             fields.some(k=>!text(ex[k])) || !Number.isFinite(Date.parse(ex.review_at)))
           problem('先用已核估值、风险和改变金额的边界排序。仍无法排序才写本项 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at}',key);
         if (!ex) return;
+        if (Object.hasOwn(ex,'risk_cash') && (!path.startsWith('topup/') || ex.issue!=='VALUE' ||
+            !(Number(ex.risk_cash)>0) || !text(ex.outcome)))
+          problem('risk_cash 仅补仓 VALUE 可选，核对单项打平历史金额及不同情景的实际影响并写 outcome',key);
         const old=prior[path], now=Date.now();
         if (Date.parse(ex.review_at)<=now || Date.parse(ex.review_at)>Date.parse(end))
           problem('复核时点须晚于当前时间且不晚于本项有效期 '+(end || '，按工作表核实'),key);
