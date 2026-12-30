@@ -332,8 +332,11 @@ def trading_guide(release, names):
     refs = release / 'skill/btc-core-strategy/references'
     documents = hourly_documents(release)
     files, selected = {}, {}
+    # A targeted reread must resolve to the very same text used at entry.
+    main = {'研判与个人决定', '报告、投递和下一轮', '历史复评和本轮反馈', '自主维护'}
     for name in dict.fromkeys(names):
-        path = documents.get(name, release / 'service/README.md' if name == '原生投递回执'
+        path = documents.get(name, documents['主任务'] if name in main else
+                             release / 'service/README.md' if name == '原生投递回执'
                              else refs / 'hourly-operations.md')
         if path not in files:
             files[path] = path.read_text(encoding='utf-8')
@@ -341,7 +344,8 @@ def trading_guide(release, names):
         if name in documents:
             selected[name] = text.strip()
             continue
-        depth = 3 if name in ('市场字段', '产品估值', '周期核对', '原生投递回执') else 2
+        depth = 3 if name in ('市场字段', '产品估值', '周期核对', '原生投递回执',
+                              '历史复评和本轮反馈', '自主维护', '个人决定的原件') else 2
         # Do not include a peer or the following parent when reading a subsection.
         sections = re.split(r'(?m)(?=^#{1,' + str(depth) + r'} )', text)
         matches = [s.strip() for s in sections if s.startswith('#' * depth + ' ' + name + '\n')]

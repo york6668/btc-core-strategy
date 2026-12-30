@@ -1392,11 +1392,16 @@ def personal_context(db, run, release):
         checks_due = next_reviews(review_input(db, portfolio), inputs, holding_view, run['known_at'],
                                   entry_screens=screens)
         holding_view['decision_reviews'] = checks_due
-        if affected := [key.split('/', 1)[1] for key, row in checks_due.items()
-                        if row.get('fee_change') or row.get('fee_scope_correction') or row.get('joint_review')]:
+        affected = [key.split('/', 1)[1] for key, row in checks_due.items()
+                    if row.get('fee_change') or row.get('fee_scope_correction') or row.get('joint_review')]
+        pressure = [key.split('/', 1)[1] for key, row in checks_due.items() if row.get('pressure_review')]
+        if affected or pressure:
             usable_plan = None
             state = review['basket-topup']
-            state['fee_review'] = affected
+            if affected:
+                state['fee_review'] = affected
+            if pressure:
+                state['pressure_review'] = pressure
             if state.get('status') in {'CURRENT', 'UNRESOLVED'}:
                 state['status'] = 'NEEDS_REVIEW'
         original = portfolio['payload'].get('spot_discipline', {})
@@ -1847,17 +1852,18 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     # action or the live holding basis used to trigger fresh decisions.
     if studies:
         assessed['spot_discipline']['release_tests'] = studies
-    if 'basket-topup' in reuse and last_plan.get('decision_review'):
-        from .trading_quality import changed_fee_orders, joint_review
+    from . import trading_quality
+    prior_review = trading_quality.review_input(db, previous)
+    if 'basket-topup' in reuse and prior_review.get('decision_review'):
         screens = trading_proportional.entry_screens(scope['basket-topup'], market_inputs, run['known_at'])
-        changes = changed_fee_orders(last_plan, screens)
-        for key, check in last_plan['decision_review'].items():
-            if key.startswith('topup/') and (check.get('fee_scope_correction') or
+        changes = trading_quality.changed_fee_orders(prior_review, screens)
+        for key, check in prior_review['decision_review'].items():
+            if key.startswith('topup/') and (check.get('fee_scope_correction') or check.get('pressure_review') or
                     (not (check.get('event_at') and millis(check['event_at']) > millis(run['known_at'])) and
-                     joint_review(check, screens.get(key.split('/', 1)[1])))):
+                     trading_quality.joint_review(check, screens.get(key.split('/', 1)[1])))):
                 changes[key] = True
         if changes:
-            raise Conflict('已有新的费用、联动承压或现金排序对照。重比受影响的额外投入与等待，勿直接沿用：'
+            raise Conflict('需复核首批打平条件、费用、联动承压或现金排序。重比受影响的额外投入与等待，勿直接沿用：'
                            + '、'.join(key.split('/', 1)[1] for key in changes))
     for subject, ref in reuse.items():
         record = trading_decisions.current_decision(db, subject)
@@ -1992,7 +1998,6 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                    and subject != trading_policy.POSITION_SUBJECT}
     previous_reviews = previous_payload.get('member_reviews', {})
     compared.update({subject: previous_reviews[subject] for subject in unavailable if subject in previous_reviews})
-    from . import trading_quality
     members = {subject: record['payload'] for subject, record in records.items()}
     observations = trading_quality.conflict_evidence(market_inputs, holdings, run['known_at'])
     findings = trading_quality.issues(assessed, members, at=run['known_at'], observations=observations)
@@ -2000,7 +2005,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if findings:
         raise Conflict('。'.join(findings))
     assessed['decision_review'] = trading_quality.follow_up(
-        assessed, members, trading_quality.review_input(db, previous), market_inputs, holdings,
+        assessed, members, prior_review, market_inputs, holdings,
         run['known_at'], observations=observations)
     assessed.update(member_reviews=compared, policy_status=policy_status, unavailable_members=unavailable)
     portfolio = trading_portfolio.save(db, market=frozen, records=records, assessed=assessed,

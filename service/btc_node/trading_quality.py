@@ -781,11 +781,17 @@ def _requires_par(when, hurdle=None):
                      r'|(?:净回款?|净返还)(?:超过|高于|越过|跨过|达到)(?:本组|整组)?压力(?:门槛|线)'
                      r'|(?:净回款|净返还|同量退出|净收回|实际回款|本金)(?:必须|需要|需|同时|足以|可同时|可)?覆盖(?:同周期|本组|小档|追加|整组)?压力(?:损失|亏损|与成本|全部损失)', clause):
             return True
+        # A condition can require par in the losing branch even when
+        # the favorable branch quotes a rounded or independent threshold.
+        if re.search(r'压力(?:净回|回收|退出|可回收)?打平(?:值|边界|要求|点|并以|才能|才|再)'
+                     r'|(?:不达|低于)(?:压力)?打平(?:则|时|就)?(?:继续|只|先|仍)?(?:留存|保留|等待|不投|不补)'
+                     r'|(?:未能|无法|不足以)(?:支持|覆盖)[^，,。；;]{0,8}压力所需净回[^。；;]{0,15}(?:保留|等待|不投|不补)', clause):
+            return True
         if not hurdle or Decimal(hurdle) <= 0:
             continue
         # A quoted net requirement may reflect a different risk appetite.
         # Only match the actual par proceeds within the published precision.
-        for match in re.finditer(r'压力(?:时|下|情景下)?(?:合计)?净回(?:款|收)?(?:至少|不低于|超过)'
+        for match in re.finditer(r'压力(?:时|下|情景下)?(?:[A-Z]{2,10})?(?:合计)?(?:净回(?:款|收)?|回收)(?:至少|不低于|超过|高于|跨过|达到|需)?约?'
                                  r'(\d+(?:\.\d+)?)(?![\d.%％])', clause):
             amount = Decimal(match.group(1))
             precision = amount.as_tuple().exponent
@@ -801,6 +807,25 @@ def _loss_reason(source, amounts):
     return bool(why and not _only_gap(why) and
                 why not in {_text(source.get(k)) for k in ('why','countercase','flip','tested','outcome','next')} and
                 (not amounts or amounts <= cash_tokens(text)))
+
+
+def _unjustified_hurdle(group):
+    recovery, ex = group.get('recovery') or {}, group.get('exception') or {}
+    trade = recovery.get('risk_tradeoff') or {}
+    if not (ex.get('issue') in ('VALUE','CONFLICT') or trade):
+        return
+    sides = ex.get('if_clear') or {}
+    alternatives = [ex.get('flip'), sides.get('more'), sides.get('less'), trade.get('flip'),
+                    recovery.get('reconsider_when')]
+    entry = group.get('entry_test') or {}
+    trial = entry.get('quoted_exit') or {}
+    if not any(_requires_par(t, (trial.get('required_net_exit') or {}).get('ADVERSE')) for t in alternatives):
+        return
+    amount = (entry.get('quoted_exit') or {}).get('amount') if ex else (
+        trade.get('amount') if not trade.get('unit_only') else None)
+    sizes = {Decimal(amount)} if amount else set()
+    if not _loss_reason(ex or trade, sizes):
+        return 'exception' if ex else 'recovery.risk_tradeoff'
 
 
 def pressure_issues(members):
@@ -822,21 +847,7 @@ def pressure_issues(members):
         if member['policy']['kind'] != 'TOPUP':
             continue
         for name, group in result.get('topup', {}).get('groups', {}).items():
-            recovery, ex = group.get('recovery') or {}, group.get('exception') or {}
-            trade = recovery.get('risk_tradeoff') or {}
-            if not (ex.get('issue') in ('VALUE','CONFLICT') or trade):
-                continue
-            alternatives = [ex.get('flip'), (ex.get('if_clear') or {}).get('more'), trade.get('flip'),
-                            recovery.get('reconsider_when')]
-            entry = group.get('entry_test') or {}
-            trial = entry.get('quoted_exit') or {}
-            if not any(_requires_par(t, (trial.get('required_net_exit') or {}).get('ADVERSE')) for t in alternatives):
-                continue
-            amount = (entry.get('quoted_exit') or {}).get('amount') if ex else (
-                trade.get('amount') if not trade.get('unit_only') else None)
-            sizes = {Decimal(amount)} if amount else set()
-            if not _loss_reason(ex or trade, sizes):
-                field = 'exception' if ex else 'recovery.risk_tradeoff'
+            if field := _unjustified_hurdle(group):
                 errors.append(name + ' 首批把压力打平当作改判条件。核小额可承受损失、错过收益及不可逆风险。'
                               '确需保本才用 ' + field + '.loss_reason 引对应实测档及独立理由，不能只因未知而搁置')
     return errors
@@ -1081,9 +1092,13 @@ def valid_check(check, assets):
 def exception(row, assets, at, end, *, path, entry_test=None):
     """A known temporary market closure is not an investment exception."""
     item = row.get('exception')
+    # When no earlier check was chosen, expiration is the next mandatory
+    # review. It never proves that a market opened or a filing arrived.
+    if isinstance(item, dict) and 'review_at' not in item and isinstance(end, str):
+        item = {**item, 'review_at': end}
     if not valid_check(item, assets):
         raise Conflict(path + ' 如确实无法排序，给 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,'
-                       'tested,countercase,flip,next,review_at}。先核可得原件和替代估值，说明相反选择怎样成立、'
+                       'tested,countercase,flip,next}。先核可得原件和替代估值，说明相反选择怎样成立、'
                        '改变排序的边界和明确取证时点。仅执行条件未齐须保留经济首选。')
     if not millis(at) < millis(item['review_at']) <= millis(end):
         raise Conflict(path + ' 给仍有效的下一次核查时间，不能晚于本判断的有效期')
@@ -1156,9 +1171,11 @@ def exception(row, assets, at, end, *, path, entry_test=None):
             raise Conflict(path + ' paired_with 与 risk_cash 须引用同组同档、基础为正且联动转负的另一项')
         check.update(paired_with=peer, joint_test=rows[peer])
     if item.get('event_at') is not None:
-        if not _text(item.get('event_basis')) or millis(item['event_at']) <= millis(at):
+        if (not isinstance(item['event_at'], str) or not _text(item.get('event_basis')) or
+                millis(item['event_at']) <= millis(at)):
             raise Conflict(path + ' 仅有确切开放或披露依据才登记未来事件，已到期直接复核')
         check.update(event_at=item['event_at'], event_basis=item['event_basis'].strip())
+        check['review_at'] = min(check['review_at'], check['event_at'], key=millis)
     return check
 
 
@@ -1384,8 +1401,11 @@ def _fee_corrections(db, current, reviews):
         key = 'topup/' + name
         if key not in reviews or group.get('decision') != 'UNRESOLVED':
             continue
+        if _unjustified_hurdle(group):
+            checked[key] = {**reviews[key], 'pressure_review':
+                            '上轮把压力打平当作首批门槛。先用当前小档核基础净差与留现，比较能承受的损失和错过的收益'}
         if correction := fee_scope_issue(group) or _unmeasured_cost_interval(group):
-            row = {**reviews[key], 'fee_scope_correction': correction}
+            row = {**checked[key], 'fee_scope_correction': correction}
             # Reopen the sizing comparison without losing the original
             # question, test history, review dates or period count.
             row.pop('reviewed_increment', None)
@@ -1771,6 +1791,8 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if capital and (not outcome or outcome in repeated):
             errors.append(key + ' ' + '、'.join(capital) + ' 已补到原表营运资金对照。按现有敞口和本次用途重排，'
                           '仍冲突用独立 exception.outcome 说明对排序的影响及改判点。原期复算不增加经营期')
+        if prior_review.get('pressure_review') and (not outcome or outcome in repeated):
+            errors.append(key + ' ' + prior_review['pressure_review'] + '。仍相持时在 exception.outcome 写实际取舍及改判点')
         if prior_review.get('fee_scope_correction') and (not outcome or outcome in repeated):
             errors.append(key + ' ' + prior_review['fee_scope_correction'] + '。仍相持时用独立 exception.outcome 写改判依据')
         elif fee_change and (not outcome or outcome in repeated):
@@ -1779,7 +1801,8 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         elif diagnosis and evaluated and outcome and outcome in repeated:
             errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
         advanced = bool(prior_review and evaluated and outcome and outcome not in repeated)
-        if outcome and (fee_change or capital or prior_review.get('fee_scope_correction') or release_change or advanced
+        if outcome and (fee_change or capital or prior_review.get('fee_scope_correction') or prior_review.get('pressure_review')
+                        or release_change or advanced
                         or ((due or diagnosis) and not changed and not before_event)):
             outcomes.setdefault(outcome, {})[key] = ex['asset']
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
@@ -1945,10 +1968,11 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                 fee_scope='仅列出的一项承压，按历史同配比实扣试算。各档从优到劣，同列为相等，0 表示留现金。'
                           'first_comparison 表示首次测算，previous/current 是同费用下前后两次排序。reference/session 分别为原参考价和本次常规盘美元卖一。after_buy/same_exit_fee 只比较本次是否假设另付等额卖费。'
                           '对照基础、共同承压和等待代价。重新确定选择和改判金额，仍冲突才写独立结果。')
-        if correction := check.get('fee_scope_correction'):
-            if action in ('SCHEDULED', 'REUSE_UNLESS_CHANGED'):
-                action = 'REASSESS'
-            result[key].update(fee_scope_correction=correction, required_if_unresolved='exception.outcome')
+        for issue in ('pressure_review', 'fee_scope_correction'):
+            if check.get(issue):
+                if action in ('SCHEDULED', 'REUSE_UNLESS_CHANGED'):
+                    action = 'REASSESS'
+                result[key].update({issue: check[issue], 'required_if_unresolved': 'exception.outcome'})
         if action in ('DIAGNOSE', 'CHANGE_METHOD'):
             result[key]['compare_again'] = (
                 '在现有持仓上，比较保留用途和同量释放净额。单列最大损失与重买成本' if key.startswith('holding/') else
@@ -2117,7 +2141,20 @@ def _paid_loss_test(case, quoted):
         # confined to the unpriced assets, not to the entire basket.
         net = Decimal(receipt) - debit
         changes[key] = {'if_flat': _rounded_sizing(net + combined), 'if_lost': _rounded_sizing(net)}
-    return {'basis': 'QUOTED_NET_UNPRICED_SCENARIOS', 'changes': changes}
+    # Compare the actual small order with unused cash at the same time.
+    # Do not convert a stress boundary or an unpriced leg into a policy.
+    flat_delta = {k: combined - Decimal(v) for k, v in quoted['required_net_exit'].items()}
+    base, adverse = flat_delta.get('BASE'), flat_delta.get('ADVERSE')
+    if base is None or adverse is None:
+        return
+    order = ('CASH_AHEAD' if max(flat_delta.values()) < 0 else
+             'LOT_AHEAD' if min(flat_delta.values()) > 0 else
+             'MIXED' if min(flat_delta.values()) < 0 < max(flat_delta.values()) else 'TOUCHES_PAR')
+    comparison = {'net_if_flat': _rounded_sizing(combined), 'flat_order': order}
+    # Only interpolate the two named scenarios. There is no probability model.
+    if base > 0 > adverse:
+        comparison['base_adverse_crossover_pct'] = _rounded_sizing(base * 100 / (base - adverse))
+    return {'basis': 'QUOTED_NET_UNPRICED_SCENARIOS', 'changes': changes, **comparison}
 
 
 def _two_exit_test(case, quoted):

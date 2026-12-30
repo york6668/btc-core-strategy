@@ -28,7 +28,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 普通轮以下列八步为一轮，每步将取数、定向核验与下一步已具备条件的读取合在一次 functions.exec 内按顺序 await。中位目标为 14 次。若常规步骤已经展示同一组原件、字段或方法，不为确认结构重新打印。按新信息和实际异常补足取证、独立研判和必要复核。
 
-1. 主入口顺序核 status 和 enter，读全同版方法。一次取 e.pin、e.adapter 和 Object.values(e.guidance)，核原生身份与既有终态。
+1. 主入口顺序核 status 和 enter，读全同版方法。一次取 e.pin、e.adapter 和 Object.values(e.guidance)，核原生身份与既有终态。已含主任务、策略、项目、闭环、决定、因子六份原文。确需回看局部时按 h.guide 的原章节名选研判与个人决定、报告、投递和下一轮、历史复评和本轮反馈、自主维护，勿为查一个字段重读六份方法。
 2. `const v=await h.open();text(await h.brief(v,{stage:'start'}))`。一次读原估值、经营试算、窗口、估值问题和三章方法，含市场字段。按 menu 核行情截止、intervals、review、待补利率和有效报价。spot_pairs 为股票代币，usd_references 为原股或基金，close_only 仅供估值。受影响项和确需的接口字段同次取。读到 next 后，下一单元合并取价和补证。未补取时以当前 v 代替 o。
 3. `const o=await h.offers(标签,报价请求,窗口数组,宏观原项);text(await h.brief(o,{stage:'changes'}))`。仅补证时将 h.offers 换为 h.observe(窗口数组,宏观原项)。完整首读后才用 changes。同一轮同一截止的相同部分见 already_read。截断或无法确认已读时用 h.brief(o) 重读。用 o.view 继续，本次 supplement 给窗口、盘口缺口和宏观原件，报价见 sheet.live_books，原件索引和基金明细见 o.checks。不再另印 prices 或 h.sheet。普通行情对照按 intervals 选 {step_seconds,count,venues}，已固定的复评保留原时点。已读 supplement.macro.originals 时直接使用其中的原表、日期、缺列和回执。确需复核其他原件时，h.get('source',{digests}) 对宏观文件按原请求解析，其余内容原样读。单份原始文件用 {digest}，批量原文件可选 project_macro:false，不把二进制编码展开为模型输入。FRED 按 1 至 20 项 series 数组及起止日 start、end，FOMC 传 date，EFFR 或 CME_FED_FUNDS 只传 source。宏观原项可省。报价请求数组可直接选 spot_pairs 的完整 USDT 或 USDC 交易对，或传 {symbol}。美元原股与基金用 {symbol,currency:"USD"}。每段的 venues 从 intervals.venues 选取。本轮未取得的原件不循环重试。后续单元用 `v=await h.get('public')`，跨整点先刷新未冻结输入。
    核 valuation_review.required、unassessed、driver_inputs、funds_without_prior_valuation 和到期条件。按 before_freeze 落实新观察或缺口研究，未出结果不妨碍独立判断。已有独立历史却缺本品种估值的基金，结合报价、分配和底层价值重新判断。普通变价只重估受影响项。按需用 `const {readings,evidence}=h.inputs(v,"BTC.bitstamp_1h","BNB.supply_tests")` 取 series 中有原件的已选系列，自动去重。核源时间。核对利率时区，不重复取同一原件。在受影响的产品中用 thesis_keys 列论点键。仅所有产品均不受影响的论点，才单列 result.unlinked_theses[论点键]。
@@ -50,7 +50,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 每个建议先问为何现在做，给首选和金额、最强备选、风险与改判点。先核 decision_reviews 中 changed 和 compare_again 的新材料及失效项，不顺延原缺口。区分本期定投、额外投入、存量及保护。未知不能推出暂停。定投可比较时优先形成有依据的本期金额，能翻转的事实用 branches 明列备选金额。补仓不要填写 economics.direction。持续问题按独立核验机会计，同源重复只算一次。已证缺陷即时处理。
 
-允许有依据的小档承受暂时浮亏。压力打平只刻画情景。先按现价比较投入和留现，区分暂时波动、永久损失和错过的补偿。未追加全额与最强备选金额不同时分别核，勿以全额代替小档。未估部分原价或无回收均为假设。若保本确为本组恢复或首批条件，在 risk_tradeoff.loss_reason 或补仓未决的 exception.loss_reason 引对应金额，解释为什么连该档压力损失也不能接受。不能只因资料不全设置这个条件。
+未决默认在判断到期复核，不必逐项抄时间。提前时才给 review_at。已证实的开盘或披露用 event_at 和 event_basis，不能把复核时间当作新证据。pressure_review 只重开上轮误用打平条件的比较。先读 entry_ranking 和 loss_test 的现金排序，再判断原价假设是否合适。能在正常交割下排序时直接选独立首批、条件首批或主动等待。允许有依据的小档承受暂时浮亏。压力打平只刻画情景。先按现价比较投入和留现，区分暂时波动、永久损失和错过的补偿。未追加全额与最强备选金额不同时分别核，勿以全额代替小档。未估部分原价或无回收均为假设。若保本确为本组恢复或首批条件，在 risk_tradeoff.loss_reason 或补仓未决的 exception.loss_reason 引对应金额，解释为什么连该档压力损失也不能接受。不能只因资料不全设置这个条件。
 
 首批比较看 entry_test.purchase_costs。用同一实际扣款与买费，先假设正常返还及卖费与买费相同。isolated_net 只让原风险项承压，paired_net 让另一项同时承压，其他保持基础。两种都不是今日实际成本。不要从一次历史实付推出真实成本区间。若愿承担联动压力，缺现行档位时可用工作表 reference_cash 明列有条件首选，不占款。若单位风险不值得，等待要给独立 risk_tradeoff 和错过的收益。若 decision_reviews 有 joint_review，正常履约后仍无法排序才给 exception.risk_cash、paired_with 和独立 outcome。两次独立观察后，核实是否完成了不同来源或方法的实际比较，不能靠改写 next 结案。
 
