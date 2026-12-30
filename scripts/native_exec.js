@@ -1588,7 +1588,7 @@
         before_costs:Object.keys(tested).length ? tested : screen.sensitivity,
         coverage_pct:scenario.covered_weight_pct ?? screen.covered_weight_pct,
         unpriced:scenario.unpriced || screen.unpriced,
-        ...pick(monthly,['gap']),...pick(scenario,['gaps']),
+        ...pick(monthly,['gap','increment_tests']),...pick(scenario,['gaps']),
         ranking_sources:Object.keys(monthly.ranking_sources || {}),
         current:{...pick(current,['gap','gaps','valuation_gaps','exit_assumption','cash_assumption']),full_minus}};
     }
@@ -1819,6 +1819,11 @@
               'uncovered_at_zero_cost_of_sales','balance_margin_at_same_revenue_pct','balance_stress',
               'post_period','statement_gap'])}])),
         ...pick(quotes,['gaps','without_cases','funds','hedge_options','product_evidence']),
+        ...(Object.values(monthly).some(m=>m.increment_tests) ? {increment_scope:
+          'increment_tests 按候选定投金额索引。同价情景下分别列未追加部分与现在首批的已估费前变化，不预测计划日价格。'+
+          'required_change_pct 是同一未估组合净回款打平要求的相对变化范围，正数更难。仅一项缺估时另给每单位净回款。'+
+          'historical_cash 仅该档实扣，卖费假设相同。若定投已因实测风险减档，检验小额、时点或集中度能否反转。'+
+          '有首选就定方向。风险取舍支持主动等待可给 WAIT 和独立 risk_tradeoff。仍未决用 exception.outcome 说明差异与翻转条件。'} : {}),
         product_scope:'settled 为证券现金匹配，sales 分账户列同计价币卖出匹配。保留原币种、笔数和末次成交或结算时刻。bid 仅证明当时买盘和规则。都不能推定返还权、偿付或未来卖出。proceeds_test 在已估部分按到期总值反算费前可承受折损，不能当作实际损失概率。',
         binding:'有持仓来源时省略 quote 自动绑定当前完整 assessment，不能用标价代替。robustness 用一段文字对比较优退出与保留用途。' +
           '情景写 assumption、returns_pct、cash_pct、cost_basis。见 scenario_keys。returns_pct 逐资产，costs 按最终比较各金额档及研究路径。收益已扣费才用 net_returns=true 替代 costs。' +
@@ -3316,11 +3321,24 @@
             !(Number(ex.risk_cash)>0) || !text(ex.outcome)))
           problem('risk_cash 仅补仓 VALUE 可选，核对单项打平历史金额及不同情景的实际影响并写 outcome',key);
         const old=prior[path], now=Date.now();
-        if (old?.fee_change) {
+        let paired=false;
+        if (old && path.startsWith('topup/') && ['VALUE','CONFLICT'].includes(ex.issue) &&
+            !(Date.parse(old.event_at)>now)) {
+          const name=path.slice(6), plan=body.decisions.find(v=>v?.subject===name)?.result;
+          const cmp=plan?.comparison_at_price, src=sourceName(cmp?.ranking_basis) ?? cmp?.ranking_basis?.source;
+          const test=context.increments?.[name]?.[plan?.amount], last=old.prior_increment;
+          const date=plan?.planned_date ?? context.policies?.[name]?.planned_date;
+          paired=!!(date && cmp?.risk_tradeoff && src && test && ['CONTINUE','SKIP'].includes(plan.decision) &&
+            (last?.source!==src || last?.planned_date!==date ||
+             last?.plan_amount!==test.plan_amount || last?.unselected!==test.unselected));
+        }
+        if (old?.fee_change || paired) {
           const id=normalize(ex.outcome);
           if (!id || [old.outcome,old.tested,old.next,old.flip,old.countercase,old.balance,
               ex.tested,ex.next,ex.flip,ex.countercase].map(normalize).includes(id))
-            problem('复核 fee_change 各金额相对留现金的排序。仍不能排序时，给独立 exception.outcome 说明对本次取舍的影响',key);
+            problem((paired?'比较定投未追加部分和当下首批的规模、风险及等待代价。':'')+
+              (old?.fee_change?'复核 fee_change 各金额相对留现金的排序。':'')+
+              '仍不能排序时，给独立 exception.outcome 说明对本次取舍的影响和翻转点',key);
           else {
             if (!outcomes.has(id)) outcomes.set(id,new Map());
             outcomes.get(id).set(path,ex.asset);
@@ -4120,6 +4138,9 @@
         }
       }
       applyFundScreens(p,q,monthly,key);
+      if (currentReviews?.key===key)
+        currentReviews.increments=Object.fromEntries(Object.entries(monthly).filter(([,m])=>m.increment_tests)
+          .map(([k,m])=>[k,m.increment_tests]));
       for (const [key,row] of Object.entries(q.funds || {})) {
         if (monthly[key]) monthly[key].evidence=[...(monthly[key].evidence || []),...row.evidence];
       }

@@ -2515,6 +2515,34 @@ def _btc_window_inputs(db, run, query):
             'run_originals': {'sources': originals, 'unreadable_source_digests': sorted(missing)}}
 
 
+def _compare_increments(requests, results, scope, screens):
+    """Join exactly one primary lot to its matching contribution within the same pricing batch."""
+    from .trading_quality import compare_increments
+    measured = {}
+    for query, row in zip(requests, results):
+        spec = query.get('topup_comparison') or {}
+        name = spec.get('basket')
+        if name and row.get('result', {}).get('basket') == name:
+            measured.setdefault(name, []).append({**row['result'], 'book_sources': spec.get('books')})
+    baskets = (scope.get('basket-topup') or {}).get('baskets') or {}
+    for query, row in zip(requests, results):
+        name = query.get('monthly_comparison', {}).get('subject')
+        monthly = row.get('result') or {}
+        if not name or not monthly or name not in baskets:
+            continue
+        policy, basket = scope[name], baskets[name]
+        if policy['inputs']['weights'] != basket['weights'] or policy['currency'] != basket['currency']:
+            continue
+        candidates = measured.get(name) or [{'entry_test': screens.get(name)}]
+        if len(candidates) != 1 or not candidates[0].get('entry_test'):
+            continue
+        group = {**candidates[0], 'weights': basket['weights']}
+        tests = {cash: test for cash in monthly.get('policy_paths', {}) if cash != 'research'
+                 and (test := compare_increments(monthly, group, policy['budget'], cash))}
+        if tests:
+            monthly['increment_tests'] = tests
+
+
 def _compare_personal(db, run, release, params):
     """Price independent alternatives against one frozen market and policy view."""
     from . import trading_decisions, trading_proportional
@@ -2566,6 +2594,7 @@ def _compare_personal(db, run, release, params):
     baskets = any('topup_comparison' in r for r in requests)
     funds = {req['monthly_comparison']['subject'] for req, row in zip(requests, results)
              if 'monthly_comparison' in req and row.get('result', {}).get('reference_scenarios', {}).get('fund_repricing')}
+    screens = {}
     if account_ref and (baskets or funds):
         from .trading_comparison import planning_screen, release_depth
         holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
@@ -2584,6 +2613,15 @@ def _compare_personal(db, run, release, params):
             reply['fund_screens'] = {name: {'planning': planning_screen(scope[name], inputs, run['known_at']),
                 'entry': screens.get(name), 'review': checks.get('topup/' + name)}
                 for name in sorted(funds)}
+    if account_ref and 'basket-topup' in scope:
+        prior_costs = {req['monthly_comparison']['subject'] for req, row in zip(requests, results)
+                       if 'monthly_comparison' in req and
+                       row.get('result', {}).get('reference_scenarios', {}).get('purchase_costs')}
+        if prior_costs - screens.keys():
+            topup = scope['basket-topup']
+            focused = {n: b for n, b in topup.get('baskets', {}).items() if n in prior_costs and n not in screens}
+            screens.update(trading_proportional.entry_screens({**topup, 'baskets': focused}, inputs, run['known_at']))
+        _compare_increments(requests, results, scope, screens)
     return reply
 
 

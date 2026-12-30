@@ -697,6 +697,12 @@ def issues(portfolio, members, *, at=None, observations=None):
                 if saved.get('fee_order') != order or (saved.get('fee_change') and (
                         not _text(check.get('outcome')) or check['outcome'] != saved.get('outcome'))):
                     errors.append(key + ' 核同配比扣款下的排序、复核结果及组合采用')
+                if (saved.get('increment_test') and
+                        shared_increment(members, key.split('/', 1)[1]) != saved['increment_test']) or (
+                        saved.get('increment_reviewed') and (not saved.get('increment_test') or
+                        saved.get('reviewed_increment') != _increment_basis(saved['increment_test']) or
+                        not _text(check.get('outcome')) or check['outcome'] != saved.get('outcome'))):
+                    errors.append(key + ' 核同一风险下定投未追加金额与当下首批的对照及复核结果')
             if (key.startswith('holding/') and check.get('issue') == 'EXPOSURE'
                     and (row.get('exit_test') or {}).get('quantity')):
                 errors.append(key + ' 已核数量或两份签名数量折算同一美分，重评共同数量。单列对账和执行限制')
@@ -1073,6 +1079,147 @@ def _cash_order(changes):
     return [sorted(levels[gain], key=Decimal) for gain in sorted(levels, reverse=True)]
 
 
+def _exit_hurdles(comparison, amount, group, entry):
+    """Use the same order books and exit fee convention for both incremental lots.
+
+    For non-negative unit proceeds a joint break-even varies between the
+    two extremes that assign all proceeds to one unvalued constituent.
+    Those endpoints are bounds, never independent forecasts or prices.
+    """
+    from .trading_comparison import same_horizon
+    spot = comparison.get('current_spot') or {}
+    delta = (spot.get('full_minus') or {}).get(amount) or {}
+    trial = entry.get('quoted_exit') or {}
+    books, sources = spot.get('books') or {}, group.get('book_sources') or {}
+    assets = trial.get('assets') or []
+    if (not assets or sorted(assets) != sorted(delta.get('unvalued', ()))
+            or sorted(assets) != sorted(entry.get('unpriced', ()))
+            or trial.get('amount') != entry.get('increment') or not same_horizon(delta, trial) or spot.get('cash_assumption') != 'PAR'
+            or (trial.get('horizon_days') and trial['horizon_days'] != entry.get('period'))
+            or spot.get('exit_assumption') != 'SAME_TAKER_RATE' or trial.get('basis') != 'SAME_VERIFIED_RATE_AND_FX'
+            or trial.get('currency') != spot.get('currency') or trial['currency'] != entry.get('currency')
+            or not sources or sources.keys() != books.keys() or sources.keys() != group['weights'].keys()
+            or any(not source or books[a].get('source') != source for a, source in sources.items())):
+        return
+    cases = [row for row in group.get('cases', ()) if row['amount'] == trial['amount']
+             and row['pct'] == entry.get('pct')]
+    if len(cases) != 1:
+        return
+    case = cases[0]
+    for a, book in books.items():
+        fee = case.get('exit_terms', {}).get(a) or {}
+        if (fee.get('currency') != trial['currency'] or Decimal(fee.get('minimum', '-1')) != 0
+                or Decimal(fee.get('quote_units_per_settlement', '0')) != 1 or not fee.get('rate_pct')
+                or Decimal(fee['rate_pct']) != Decimal(book.get('taker_pct', '-1'))):
+            return
+    earlier = {a: Decimal(delta['net_quantity'].get(a, '0')) for a in assets}
+    now = {a: Decimal(case['leg_values'][a].get('net_quantity') or '0') for a in assets}
+    if min(min(earlier.values()), min(now.values())) <= 0:
+        return
+    result = {}
+    for scenario in ('base', 'adverse'):
+        prior = Decimal(delta['unvalued_proceeds_to_match'][scenario])
+        first = Decimal(trial['required_net_exit'][scenario.upper()])
+        if min(prior, first) <= 0:
+            return
+        change = {a: 100 * (first * earlier[a] / (prior * now[a]) - 1) for a in assets}
+        row = {'required_change_pct': [_rounded_sizing(v) for v in (min(change.values()), max(change.values()))]}
+        if len(assets) == 1:
+            a = assets[0]
+            row.update(plan_net_per_unit=_rounded_sizing(prior / earlier[a]),
+                       first_net_per_unit=_rounded_sizing(first / now[a]))
+        result[scenario] = row
+    return {'assets': assets, 'first_debit': trial['debit'], 'plan_debit': delta['extra_spent'], **result}
+
+
+def _rounded_sizing(value):
+    return dec._amount_text(value.quantize(Decimal('0.000001')))
+
+
+def compare_increments(comparison, group, budget, amount):
+    """Separate current, smaller exposure from the unchosen plan increment.
+
+    The common mark explains size, not timing. For unmatched lots never
+    extrapolate a fee, assume settlement, or make up a residual valuation.
+    """
+    entry = group.get('entry_test') or {}
+    study = comparison.get('reference_scenarios') or {}
+    risks = (entry.get('single_risk') or {}).get('others_at_base') or {}
+    paths = study.get('by_amount') or {}
+    if (not risks or not budget or amount is None or amount not in paths or budget not in paths
+            or not entry.get('period') or entry['period'] != study.get('period')
+            or not entry.get('currency') or entry['currency'] != study.get('currency')
+            or not entry.get('basis') or entry['basis'] != study.get('basis')
+            or entry.get('coverage_pct') != study.get('covered_weight_pct')
+            or set(entry.get('unpriced') or ()) != set(study.get('unpriced') or ())
+            or (set(study.get('legs', {})) | set(study.get('unpriced', ()))) != group.get('weights', {}).keys()
+            or not set(risks).intersection(leg['valuation'] for leg in study.get('legs', {}).values())):
+        return
+    held = Decimal(budget) - Decimal(amount)
+    if held <= 0:
+        return
+    difference = {s: Decimal(paths[budget][s]['covered_change']) - Decimal(paths[amount][s]['covered_change'])
+                  for s in ('base', 'adverse')}
+    if difference['adverse'] >= 0:
+        return
+    if entry.get('unit_only'):
+        costs = entry.get('purchase_costs') or {}
+        if entry.get('unpriced') or not costs.get('cost_basis_id') or costs != study.get('purchase_costs'):
+            return
+        sizes = [s for s in costs['sizes'] if 0 < Decimal(s['cash']) < held]
+        if not sizes:
+            return
+        smaller = min(sizes, key=lambda s: Decimal(s['cash']))
+        if sum(Decimal(s['cash']) == Decimal(smaller['cash']) for s in sizes) != 1:
+            return
+        conditions = {'historical_cash': smaller['cash'], 'paid_fee': smaller['paid_fee'],
+                      'after_same_exit_fee': {k: _rounded_sizing(Decimal(smaller['scenarios'][k]['same_exit_fee']))
+                                              for k in difference}}
+        size = Decimal(smaller['cash'])
+    else:
+        limits = _exit_hurdles(comparison, amount, group, entry)
+        if not limits:
+            return
+        conditions = {'net_hurdles': limits}
+        size = Decimal(entry['increment'])
+    if not 0 < size < held:
+        return
+    return {'plan_amount': amount, 'unselected': dec._amount_text(held), 'first': dec._amount_text(size),
+            'currency': entry['currency'], 'period': entry['period'], 'coverage_pct': entry['coverage_pct'],
+            'first_pct_of_unselected': _rounded_sizing(100 * size / held),
+            'covered_before_costs': {s: [_rounded_sizing(v), _rounded_sizing(v * size / held)]
+                                     for s, v in difference.items()}, **conditions}
+
+
+def shared_increment(members, name):
+    """Rebuild from this portfolio's two adopted members, never from a prior plan."""
+    monthly, topup = members.get(name) or {}, members.get('basket-topup') or {}
+    result = monthly.get('result') or {}
+    policy = monthly.get('policy') or {}
+    choice = result.get('comparison_at_price') or {}
+    risk = choice.get('risk_tradeoff') or {}
+    group = (topup.get('result') or {}).get('topup', {}).get('groups', {}).get(name) or {}
+    first = group.get('entry_test') or {}
+    drivers = (first.get('single_risk') or {}).get('others_at_base') or {}
+    if (not monthly.get('market') or monthly['market'] != topup.get('market')
+            or not result.get('planned_date') or result.get('decision') not in ('CONTINUE', 'SKIP')
+            or policy.get('kind') != 'MONTHLY' or policy.get('weights') != group.get('weights')
+            or choice.get('departure_basis') != 'MARGINAL_RISK' or risk.get('source') not in drivers
+            or risk.get('period') != first.get('period') or risk.get('currency') != first.get('currency')
+            or risk.get('basis') != first.get('basis') or group.get('decision') != 'UNRESOLVED'
+            or (group.get('exception') or {}).get('issue') not in ('VALUE', 'CONFLICT')):
+        return
+    test = compare_increments(choice, group, policy['budget'], result['amount'])
+    if test and test['unselected'] == risk.get('amount'):
+        return {'planned_date': result['planned_date'], 'source': risk['source'], **test}
+
+
+def _increment_basis(trial):
+    # Keep only the choice being questioned across gaps. A missing
+    # order book must never restore prices from a prior comparison.
+    return {k: trial[k] for k in ('planned_date', 'source', 'plan_amount', 'unselected')}
+
+
 def _fee_review(previous, entry):
     """Detect ranking changes, never turn sensitivity into an order or a new period."""
     study = (entry or {}).get('purchase_costs') or {}
@@ -1117,8 +1264,9 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if ((prior_review.get('affected_assets') and prior_review['affected_assets'] != sorted(assets))
                 or (plan_date and prior_review.get('planned_date') not in (None, plan_date))):
             prior_review = {}
-        fee_order = fee_change = None
+        fee_order = fee_change = matched = None
         if key.startswith('topup/'):
+            matched = shared_increment(members, key.split('/', 1)[1])
             fee_order, fee_change = _fee_review(prior_review, row.get('entry_test'))
             if not prior_review:
                 fee_change = None
@@ -1204,13 +1352,19 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             errors.append(key + ' 已有新的同量逐档退出比较。先重评持有、部分减少与退出。仍无法排序时'
                           '从 ' + '、'.join(release_change) + ' 选实际比较的 exception.release_case，'
                           '在 tested 比原钱包参考和实际可试算部分，另用 outcome 解释净额、买回代价和剩余分歧')
+        last_increment = prior_review.get('reviewed_increment')
+        sizing_due = bool(prior_review and matched and not before_event and _increment_basis(matched) != last_increment)
+        if sizing_due and not fee_change and (not outcome or outcome in repeated):
+            errors.append(key + ' 同一风险已使定投减档。重比首批规模、等更低价和等证据。若风险取舍也支持主动等待，'
+                          '用 WAIT 及独立 risk_tradeoff。仍相持时用 exception.outcome 说明规模或时点为何改变取舍、'
+                          '什么净回款能翻转，不能用缺少执行凭据代替价值比较')
         if fee_change and (not outcome or outcome in repeated):
             errors.append(key + ' 额外投入有新的单项压力与费用对照。先重比各档与等待。'
                           '仍有冲突时用独立的 exception.outcome 说明变化对取舍的影响和改判点')
         elif diagnosis and evaluated and outcome and outcome in repeated:
             errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
         advanced = bool(prior_review and evaluated and outcome and outcome not in repeated)
-        if outcome and (fee_change or release_change or advanced or ((due or diagnosis) and not changed and not before_event)):
+        if outcome and (sizing_due or fee_change or release_change or advanced or ((due or diagnosis) and not changed and not before_event)):
             outcomes.setdefault(outcome, {})[key] = ex['asset']
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
         if due and not (changed or advanced or before_event):
@@ -1232,6 +1386,13 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             check['release_change'] = release_change
         if release_case:
             check['release_ref'] = _release_reference(portfolio['spot_discipline'], ex['asset'], release_case)
+        if matched and not before_event:
+            check['increment_test'] = matched
+            if outcome and outcome not in repeated and _increment_basis(matched) != last_increment:
+                check['increment_reviewed'] = True
+                last_increment = _increment_basis(matched)
+        if last_increment:
+            check['reviewed_increment'] = last_increment
         if fee_order:
             check['fee_order'] = fee_order
         if fee_change:
@@ -1301,6 +1462,8 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                                              'risk_cash', 'single_risk_at_same_exit_fee', 'pair_cash', 'risk_source',
                                              'last_release_orders')
                        if k in check}
+        if check.get('reviewed_increment'):
+            result[key]['prior_increment'] = check['reviewed_increment']
         if check.get('past_focus'):
             result[key].update(first_seen=check['first_seen'], focus_since=check['focus_since'],
                                earlier_issues=sorted(check['past_focus']))
