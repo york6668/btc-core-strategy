@@ -47,6 +47,69 @@ def _settled(positions, cutoff):
     return result
 
 
+def purchase_costs(account, weights, study, at):
+    """Reprice actual all-in allocations with the frozen scenario returns.
+
+    Keep only a complete, same-weight, same-settlement-currency basket. A
+    historical debit neither sets today's tariff nor proves access to sell.
+    """
+    legs = study.get('legs') or {}
+    if (not account or not weights or study.get('gap') or study.get('unpriced')
+            or set(legs) != set(weights) or not study.get('period')
+            or not all(v.get('gross_pct') for v in legs.values())):
+        return
+    from .trading_decisions import _amount_text as amount
+    cutoff = millis(at)
+    groups, usage = {}, Counter()
+    for asset, holding in (account.get('holdings') or {}).items():
+        for row in (holding.get('acquisition_cost') or {}).get('settlements', []):
+            charge = row.get('purchase_charges') or {}
+            refs = row.get('settlement_refs') or []
+            usage.update(refs)
+            if (asset in weights and charge.get('digest') and _known(charge.get('through'), cutoff)
+                    and _known(row.get('time'), cutoff) and _known(row.get('settlement_at'), cutoff)
+                    and row.get('settlement_status') == 'MATCHED_ACTUAL_CASH' and row.get('unit') == study['currency']
+                    and len(refs) == 2 and row.get('order_id') and _positive(row.get('amount'))
+                    and _positive(row.get('quantity')) and row.get('fee') is not None):
+                groups.setdefault(charge['digest'], []).append((asset, row))
+    samples = {}
+    for rows in groups.values():
+        charge = rows[0][1]['purchase_charges']
+        if (len(rows) != charge['fills'] or len({r['order_id'] for _, r in rows}) != charge['orders']
+                or charge['orders'] != len(weights) or any(r['purchase_charges'] != charge or
+                   any(usage[ref] != 1 for ref in r['settlement_refs']) for _, r in rows)):
+            continue
+        legs_paid = {asset: [r for a, r in rows if a == asset] for asset in weights}
+        if not all(len({r['order_id'] for r in fills}) == 1 for fills in legs_paid.values()):
+            continue
+        principal = {a: sum(Decimal(r['amount']) for r in fills) for a, fills in legs_paid.items()}
+        fees = {a: sum(Decimal(r['fee']) for r in fills) for a, fills in legs_paid.items()}
+        buy = sum(fees.values())
+        cash = sum(principal.values()) + buy
+        if min(fees.values()) <= 0 or any((principal[a] + fees[a]) * 100 != cash * Decimal(str(weights[a]))
+                                          for a in weights):
+            continue
+        key = cash, tuple(sorted(fees.items()))
+        if key not in samples:
+            scenarios = {}
+            for case in ('base', 'adverse'):
+                gain = sum(principal[a] * Decimal(legs[a]['gross_pct'][case]) / 100 for a in weights) - buy
+                scenarios[case] = {'after_buy': amount(gain), 'same_exit_fee': amount(gain - buy)}
+                if gain >= 0:
+                    scenarios[case]['other_cost_limit'] = amount(gain)
+                    scenarios[case]['proceeds_haircut_pct'] = amount(gain * 100 / (cash + gain))
+                else:
+                    scenarios[case]['shortfall_before_exit'] = amount(-gain)
+            samples[key] = {'cash': amount(cash), 'paid_fee': amount(buy), 'observations': 0,
+                            'last': charge['through'], 'scenarios': scenarios}
+        sample = samples[key]
+        sample['observations'] += 1
+        sample['last'] = max(sample['last'], charge['through'], key=millis)
+    if samples:
+        return {'basis': 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY', 'currency': study['currency'],
+                'period': study['period'], 'sizes': [samples[k] for k in sorted(samples)]}
+
+
 def observations(policy, basket, at, books=None):
     """Use only the bound member view and already validated native books."""
     account = policy.get('account_view') or {}

@@ -752,6 +752,14 @@ def _observed_basis(asset, market, view, at):
                                   'ALL' if w['available'] == w.get('quantity') else
                                   'PART' if Decimal(w['available']) > 0 else 'NONE')
                            for name, w in holding['wallets'].items()}
+    # A newly reconciled fee changes the historical sensitivity, not the
+    # number of holding periods. Ignore a repeat capture of the same posting.
+    charges = {charge['digest'] for row in (holding.get('acquisition_cost') or {}).get('settlements', ())
+               if row.get('settlement_status') == 'MATCHED_ACTUAL_CASH'
+               and (charge := row.get('purchase_charges')) and charge.get('through')
+               and millis(charge['through']) <= millis(at)}
+    if charges:
+        data['historical_purchase_costs'] = sorted(charges)
     # Do not carry private wallet observations into the public stage.
     economic = (view.get('economic_exits') or {}).get(asset) or {}
     if economic:
@@ -1066,11 +1074,11 @@ def _relative_cash_test(case, history, scenarios):
     return {'unit': 'BTC/BNB', 'filters': groups, 'scenarios': output}
 
 
-def small_entry_test(result, terms, cases, at, *, history=None):
+def small_entry_test(result, terms, cases, at, *, history=None, account=None):
     from .trading_comparison import monthly_paths, planning_scenarios, marginal_test
     small = min(cases, key=lambda c: Decimal(c['amount'])) if cases else None
     amount = small['amount'] if small else '100'
-    policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']}}
+    policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']}, 'account_view': account}
     paths = monthly_paths(result['weights'], amount, {'amount': amount})
     study = planning_scenarios(policy, terms, paths, at)
     quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
@@ -1080,6 +1088,7 @@ def small_entry_test(result, terms, cases, at, *, history=None):
         if comparison:
             quoted['relative_cash'] = comparison
     return {**marginal_test(study, amount), 'unit_only': not small,
+            **({'purchase_costs': study['purchase_costs']} if study.get('purchase_costs') else {}),
             **({'quoted_exit': quoted} if quoted else {}), **({'pct': small['pct']} if small else {})}
 
 

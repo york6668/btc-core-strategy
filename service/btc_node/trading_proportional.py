@@ -994,7 +994,7 @@ def entry_screens(policy, selected, at):
     if not policy or policy.get('inputs', {}).get('opportunity_basis') != 'DISCOUNT_RECOVERY':
         return {}
     return {group: small_entry_test(basket, topup.basket_valuations(selected, basket,
-                                           policy.get('planning_funds') or {}), [], at)
+                                           policy.get('planning_funds') or {}), [], at, account=policy.get('account_view'))
             for group, basket in policy.get('baskets', {}).items()}
 
 
@@ -1098,8 +1098,9 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
             case['value_comparison'] = levels
     if recovery:
         from .trading_quality import small_entry_test
-        result['value_support'] = value_support(cases)
-        result['entry_test'] = small_entry_test(basket, terms, cases, at, history=result.get('relative_history'))
+        result['entry_test'] = small_entry_test(basket, terms, cases, at, history=result.get('relative_history'),
+                                                account=policy.get('account_view'))
+        result['value_support'] = value_support(cases, result['entry_test'])
         result['product_observations'] = trading_access.observations(policy, basket, at, books)
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
 
@@ -1407,8 +1408,10 @@ def product_checks(db, raw, at, *, assets, executable, observations=None):
         raise ValueError('check custody/return rights, counterparty credit and exit terms separately: RIGHTS, CREDIT, EXIT')
     result = {}
     for kind, detail in raw.items():
+        if isinstance(detail, dict) and 'status' not in detail and detail.get('gaps'):
+            detail = {**detail, 'status': 'UNKNOWN'}
         if not isinstance(detail, dict) or detail.get('status') not in {'VERIFIED','BLOCKED','UNKNOWN'}:
-            raise ValueError('give VERIFIED, BLOCKED or UNKNOWN for each product access check')
+            raise ValueError('give original VERIFIED or BLOCKED evidence, or specify the exact access gaps')
         status = detail['status']
         if status == 'UNKNOWN':
             result[kind] = _unknown_product(kind, detail, assets)
@@ -1439,7 +1442,7 @@ def product_checks(db, raw, at, *, assets, executable, observations=None):
     return result
 
 
-def value_support(cases):
+def value_support(cases, entry=None):
     """Keep price compensation independent of funding, execution permission and risk appetite."""
     net = []
     positive = []
@@ -1459,7 +1462,10 @@ def value_support(cases):
         if bounds and bounds.get('high') is not None and Decimal(bounds['high']) <= 0:
             ceilings.append(case['pct'])
     excludes = bool(cases) and len(ceilings) == len(cases)
-    allowed = ['UNKNOWN']
+    # A measured price comparison remains meaningful without an executable
+    # net return. Preserve its real economic scope at collection and adoption.
+    coverage = Decimal((entry or {}).get('coverage_pct', '0'))
+    allowed = ['COVERED_ONLY' if coverage < 100 else 'BEFORE_COSTS'] if coverage > 0 and not net else ['UNKNOWN']
     if excludes or (net and len(net) == len(cases) and not positive):
         allowed.append('INSUFFICIENT')
     if positive and not excludes:
@@ -1594,8 +1600,13 @@ def _addition_direction(result, factors, reasons, cases):
 def decision_factors(row, result, cash, cases, access):
     """Preserve every independent restriction, including those left after funding is resolved."""
     raw = row.get('economics') or {}
+    support = value_support(cases, result.get('entry_test'))
+    observed = support['allowed'][0]
+    if (isinstance(raw, dict) and raw.get('value') in (None, 'UNKNOWN')
+            and observed in ('COVERED_ONLY', 'BEFORE_COSTS')):
+        raw = {**raw, 'value': observed}
     codes = {'thesis': ('INTACT','WEAKENED','IMPAIRED','PARTIAL','UNKNOWN'),
-             'value': ('ATTRACTIVE','INSUFFICIENT','UNKNOWN')}
+             'value': ('ATTRACTIVE','INSUFFICIENT','COVERED_ONLY','BEFORE_COSTS','UNKNOWN')}
     if not isinstance(raw, dict) or any(raw.get(k) not in states for k, states in codes.items()):
         raise ValueError('assess economics.thesis and value independently of execution. Omit direction for the derived result')
     factors = {k: raw[k] for k in codes}
@@ -1606,10 +1617,9 @@ def decision_factors(row, result, cash, cases, access):
                        '部分有依据且其余未建立可选 PARTIAL。费用、可付或赎回问题不决定持有逻辑')
     if factors['thesis'] == 'PARTIAL' and not (measured and gaps):
         raise Conflict('PARTIAL 仅用于已有部分持有依据且另有成员价值未建立的组合')
-    support = value_support(cases)
     if factors['value'] not in support['allowed']:
-        raise Conflict('economics.value requires a supported net comparison for the whole basket. '
-                       'Gross scenarios, an unverified cost or missing risk values do not prove insufficient value. '
+        raise Conflict('economics.value must match the measured scope. Only verified net comparisons support '
+                       'ATTRACTIVE or INSUFFICIENT. A missing quote or fee never establishes insufficient value. '
                        'Review value_support.allowed: ' + ', '.join(support['allowed']))
     factors['value_support'] = support
     factors['tradeoff'] = decisions._text(raw.get('tradeoff'), 'best alternative and error cost at the same horizon')
@@ -1905,16 +1915,9 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             from .trading_comparison import holding_evidence
             from .trading_quality import conditional_preference, exception, small_entry_test
             result['holding_evidence'] = holding_evidence(basket['weights'], terms)
-            result['economics'] = decision_factors(row, result, cash, cases, access)
             if action != 'BUY':
-                result['entry_test'] = small_entry_test(result, terms, cases, at)
-                entry, factors = result['entry_test'], result['economics']
-                # Preserve the net-price verdict and the measured gross
-                # boundary separately. Neither permits investing the cash.
-                if (factors['value'] == 'UNKNOWN' and not factors['value_support']['net_pcts']
-                        and Decimal(entry.get('coverage_pct', '0')) > 0):
-                    factors['net_verdict'] = factors['value']
-                    factors['value'] = 'COVERED_ONLY' if entry.get('unpriced') else 'BEFORE_COSTS'
+                result['entry_test'] = small_entry_test(result, terms, cases, at, account=policy.get('account_view'))
+            result['economics'] = decision_factors(row, result, cash, cases, access)
             if action == 'UNRESOLVED' and not conditional_preference(result):
                 result['exception'] = exception(row, basket['weights'], at, judgement['valid_until'], path=group)
             if not cases:

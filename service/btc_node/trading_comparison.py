@@ -502,6 +502,9 @@ def planning_scenarios(policy, inputs, paths, at):
             measured[case] = data
         by_size[size] = measured
     result['by_amount'] = by_size
+    from .trading_access import purchase_costs
+    if check := purchase_costs(policy.get('account_view'), weights, result, at):
+        result['purchase_costs'] = check
     return result
 
 
@@ -591,6 +594,8 @@ def planning_screen(policy, inputs, at):
     # Illustrate the marginal cost of taking a larger step. The split is
     # only the existing sensitivity, never a proposed amount.
     screen['increment'] = marginal_test(study, budget, half)
+    if study.get('purchase_costs'):
+        screen['purchase_costs'] = study['purchase_costs']
     if study['unpriced'] and Decimal(full['unpriced_principal']):
         screen['unpriced_break_even_pct'] = {case: full[case]['unpriced_break_even_pct']
                                                for case in ('base', 'adverse')}

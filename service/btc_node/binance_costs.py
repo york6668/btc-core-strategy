@@ -430,6 +430,66 @@ def settled_redemptions(finance):
             yield order, debits[0], credits[0]
 
 
+def _match_purchase_charges(fills, postings):
+    """Attach a group identity only to complete purchases with actual commission debits.
+
+    A simultaneous group can have identical commissions and split fills. Match
+    the multiset per order once, never allocate an ambiguous debit to a fill.
+    """
+    margin = timedelta(seconds=5)  # Same cash matching interval as stock_settlements.
+    orders, charges = defaultdict(list), []
+    for row in fills:
+        if row['side'] == 'BUY':
+            orders[row['order_id']].append(row)
+    for key, p in postings.items():
+        if p['operation'] == 'Equity Buy Fill - Commission Debit':
+            charges.append((utc(p['time']), key, p))
+    if not orders or not charges:
+        return
+    charges.sort()
+    batches = []
+    for start, end, rows in sorted(((min(utc(r['time']) for r in rows),
+                                     max(utc(r['time']) for r in rows), rows)
+                                    for rows in orders.values()), key=lambda g: g[0]):
+        # Merge overlapping search windows, including incompatible orders.
+        # A multi-period or partially reconciled batch is not a clean sample.
+        if not batches or start - batches[-1][1] > margin * 2:
+            batches.append([start, end, list(rows)])
+        else:
+            batches[-1][1] = max(end, batches[-1][1])
+            batches[-1][2].extend(rows)
+    i = 0
+    for start, end, rows in batches:
+        if (end - start > margin or len({r['unit'] for r in rows}) != 1
+                or any(r['settlement_status'] != 'MATCHED_ACTUAL_CASH' or r['fee'] is None
+                       or Decimal(r['fee']) < 0 for r in rows)):
+            continue
+        unit = rows[0]['unit']
+        while i < len(charges) and charges[i][0] < start - margin:
+            i += 1
+        selected = []
+        while i < len(charges) and charges[i][0] <= end + margin:
+            selected.append(charges[i])
+            i += 1
+        if not selected or any(p['asset'] != unit or Decimal(p['delta']) >= 0 for _, _, p in selected):
+            continue
+        fees = defaultdict(Decimal)
+        for row in rows:
+            fees[row['order_id']] += Decimal(row['fee'])
+        if Counter(fees.values()) != Counter(-Decimal(p['delta']) for _, _, p in selected):
+            continue
+        pairs = [ref for r in rows for ref in r['settlement_refs']]
+        if (len(set(pairs)) != len(pairs) or
+                any(Decimal(postings[b]['delta']) <= 0 or Decimal(postings[q]['delta']) >= 0
+                    for b, q in (r['settlement_refs'] for r in rows))):
+            continue
+        receipt = {'digest': fingerprint(encode(sorted(pairs + [key for _, key, _ in selected]))),
+                   'fills': len(rows), 'orders': len(fees),
+                   'through': stamp(max(selected[-1][0], end, *(utc(r['settlement_at']) for r in rows)))}
+        for row in rows:
+            row['purchase_charges'] = receipt
+
+
 def stock_settlements(finance):
     """Reconcile clipped execution displays with actual original settlement legs."""
     groups = defaultdict(list)
@@ -471,6 +531,7 @@ def stock_settlements(finance):
                             'fee': row['fee'] if row['side'] == 'BUY' else '0', 'fee_asset': quote[1]['asset'],
                             'settlement_status': 'MATCHED_ACTUAL_CASH', 'settlement_at': quote[1]['time'],
                             'settlement_refs': [base[0], quote[0]]})
+    _match_purchase_charges(results, postings)
     return results
 
 
@@ -1253,7 +1314,7 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
                 entry['matched_sales'] = verified_sales
         if a in equity:
             entry['settlements'] = [{k: r[k] for k in
-                ('order_id', 'sequence', 'time', 'quantity', 'unit', 'amount', 'fee', 'settlement_status', 'settlement_at', 'settlement_refs') if k in r}
+                ('order_id', 'sequence', 'time', 'quantity', 'unit', 'amount', 'fee', 'settlement_status', 'settlement_at', 'settlement_refs', 'purchase_charges') if k in r}
                 for r in settlements if r['asset'] == a and utc(r['time']) <= utc(end)]
         book = (
             inventory(qty, moves.get(a, ()), start, end, ledger.get('acquisition_fx', {}),

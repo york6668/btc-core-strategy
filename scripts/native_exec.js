@@ -1531,6 +1531,8 @@
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
           current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
           entry_test:priced.entry_test || w.entry_screens?.[subject],first_comparison:priced.first_comparison,
+          ...(!priced.entry_test?.purchase_costs && !w.entry_screens?.[subject]?.purchase_costs &&
+              screen.purchase_costs ? {purchase_costs:screen.purchase_costs} : {}),
           product:accessView(priced.product_observations || w.product_observations?.[subject]),
           ...(screen.residual_test ? {residual_test:screen.residual_test} : {}),
           monthly:comparisonView(monthly[subject],screen),
@@ -1572,6 +1574,8 @@
           '若有 quoted_exit，按该档实付和同费率看未估腿合计需净收回多少才整组打平。以此挑战等待和小额两边。不能用毛回报替代，未核到账只限支付。' +
           'relative_cash 固定 BTC 各情景，每个 filters 依次对应 net_minus_cash 同序的费后净增减。按原对齐最高、平移峰值与排除峰段比较，勿加总重叠样本、估概率或推断未来上限。' +
           'first_comparison 是同样资金等不到触发时的对照。covered_only 仍留未估腿现金，不能拆组下单。' +
+          'purchase_costs 按实际同配比扣款与买入费重算冻结情景。after_buy 对照持有现金，other_cost_limit 是剩余总成本空间，same_exit_fee 仅假设卖出再付同额。' +
+          '历史金额只检验小额与较大额的费用差异，不代表本次档位或现行费率。缺卖出费不能否定已算风险取舍。' +
           '按价格和风险独立选本期金额、额外首批或主动等待、存量保留或减量，列明强备选及改判点。' +
           '首次决定先核 wallet_review 的当前数量、用途和各钱包时刻。ZERO_IN_SCOPE 限本次覆盖，不代表成交。已核数量和未核赎回净值分开。' +
           'wallet_fact 全量在现货可用时，用 spot_sales 的同量净回款对比保留，不能沿用旧抵押或小额余额。试算不代表成交或兑付。' +
@@ -1669,7 +1673,7 @@
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
         marginal_risk:'减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
           '仅用 measured_risk_sources 中的实测风险，比较少投部分的同周期得失，说明未估部分达到打平点是否足以改判。足额承受风险写 risk_acceptance 和条件金额。',
-        topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。部分成员已有持有依据时可选 PARTIAL，净价证据只约束 value。' +
+        topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。部分成员已有持有依据时可选 PARTIAL。缺完整净价而有费前或部分测算时可省 value，按实测归入 BEFORE_COSTS 或 COVERED_ONLY。' +
           '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
           '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价按每百单位比较。未知不支持暂停。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
