@@ -646,8 +646,7 @@ def _holding_arguments(reviews):
         arguments[name] = fields
         missing = [k for k in required if k not in fields]
         impact = row.get('report_impact')
-        if row.get('decision') in ('UNRESOLVED', 'PREFER_REDUCTION') and (
-                not isinstance(impact, str) or not impact.strip()):
+        if row.get('decision') == 'PREFER_REDUCTION' and (not isinstance(impact, str) or not impact.strip()):
             missing.append('report_impact')
         if missing:
             problems.setdefault('缺 ' + ', '.join(missing), []).append(name)
@@ -736,7 +735,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         fields = arguments[name]
         valuation = selected.get(review.get('source'), {})
         if impaired.intersection(assets):
-            if not review.get('report_impact'):
+            if action != 'UNRESOLVED' and not review.get('report_impact'):
                 raise ValueError('explain how impaired value changes the case for retaining or reducing the existing exposure')
             if action != 'UNRESOLVED' and (valuation.get('holding_case') or {}).get('state') != 'IMPAIRED':
                 raise Conflict('assess the impaired position using the actual impairment evidence')
@@ -827,7 +826,10 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
                   if view.get('sale_capacity', {}).get(a, {}).get('non_spot')}
         normalized[name] = {**fields, **source, 'assets': sorted(assets), 'decision': action,
                             **({'non_spot': routes} if routes else {})}
-        if review.get('report_impact'):
+        if action == 'UNRESOLVED':
+            from .trading_quality import holding_impact
+            normalized[name]['report_impact'] = holding_impact(asset, review, source['exception'])
+        elif review.get('report_impact'):
             normalized[name]['report_impact'] = decisions._text(review['report_impact'], 'material limitation and its decision impact')
     if reviewed != required:
         raise Conflict('holding comparison omits exposures: ' + ', '.join(sorted(required - reviewed)))
@@ -986,10 +988,10 @@ def spot_action(discipline):
         return release + rest + ('、'.join(pending) + '的存量安排未决。' if pending else '')
     if action == 'HOLD':
         pending = discipline.get('unresolved_assets') or []
-        return ('已完成评估的现货继续持有；' + '、'.join(pending) + '的持有或减持安排待核。') if pending else '已有现货继续持有。'
+        return ('、'.join(pending) + '仍需比较持有和减持，其余现货继续持有。') if pending else '已有现货继续持有。'
     if discipline.get('unresolved_assets') == []:
         return '本轮没有可逐项判断的存量现货。'
-    return '已有现货的持有或减持安排待核。'
+    return '存量现货的持有与减持仍无法排序。'
 
 
 def _choice(record):

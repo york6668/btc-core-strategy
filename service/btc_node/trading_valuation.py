@@ -126,10 +126,61 @@ def requests(snapshot):
     return out
 
 
+def product_observations(snapshot):
+    """Standalone public measurements. Neither balances nor the investor's product use enter here."""
+    from datetime import timedelta
+    from .codec import utc
+    from .network_activity import network_trends
+    cutoff = snapshot.get('market_cutoff') or snapshot.get('public_cutoff')
+    if not cutoff:
+        return {}
+    day = str(utc(cutoff).date() - timedelta(days=1))
+    result = {}
+    for name in ('BFUSD', 'TRX'):
+        src = (snapshot.get('holding_inputs') or {}).get(name) or {}
+        item = src.get(name + 'USDT') or {}
+        if (item.get('day') != day or not item.get('source') or not item.get('close')
+                or item.get('missing_complete_through') or len(item.get('close_range_90d') or []) != 2):
+            continue
+        price = Decimal(item['close'])
+        low, high = map(Decimal, item['close_range_90d'])
+        if not all(n.is_finite() for n in (price, low, high)) or not 0 < low <= price <= high:
+            continue
+
+        def move(level):
+            return dec._amount_text((100 * (level / price - 1)).quantize(Decimal('0.0001')))
+
+        observed = {'day': day, 'close_usdt': item['close'], 'min_max_90d': item['close_range_90d'],
+                    'return_to_low_high_pct': [move(low), move(high)],
+                    'reference': {'source': item['source'], 'quote': item['close']},
+                    'observation': {'source': item['source'], 'quote': item['close_range_90d'][0]}}
+        if name == 'BFUSD':
+            if item.get('below_par_days') is None:
+                continue
+            observed.update(below_par_days=item['below_par_days'], return_to_par_pct=move(Decimal(1)))
+        else:
+            supply = src.get('net_issuance') or {}
+            if supply.get('day') == day and supply.get('source') and supply.get('circulating'):
+                trend = network_trends(supply, src.get('network_activity') or {})
+                if trend:
+                    observed.update(network=trend, circulating=supply['circulating'],
+                                    observation={'source': supply['source'], 'quote': str(supply['circulating'])})
+        result[name] = observed
+    return result
+
+
+
 def check_prices(snapshot, valuations):
     # Prices absent from the original snapshot never become zeros. A stale
     # public reference cannot displace an available observation for the asset.
     current = requests(snapshot)
+    for product in product_observations(snapshot):
+        view = valuations.get(product) or {}
+        if (not isinstance(view, dict) or view.get('assets', [product]) != [product]
+                or not view.get('reference') or not view.get('holding_case') or not view.get('price_implication')):
+            raise Conflict('review valuations.' + product + ' independently using work.valuation_review.products. '
+                           'Supply assessment, basis, price_implication, holding_case and holding_estimate '
+                           'or holding_value_gap. Current price and observation can be bound by work')
     for name, valuation in valuations.items():
         if not isinstance(valuation, dict):
             raise ValueError('valuation must be an object')

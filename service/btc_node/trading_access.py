@@ -1,0 +1,151 @@
+"""Evidence of access to the actual product. A market is not an account permission."""
+from collections import Counter
+from decimal import Decimal, InvalidOperation
+
+from .codec import millis
+
+
+def _known(value, cutoff):
+    try:
+        return bool(value and millis(value) <= cutoff)
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _positive(value):
+    try:
+        number = Decimal(str(value))
+        return number.is_finite() and number > 0
+    except InvalidOperation:
+        return False
+
+
+def _settled(positions, cutoff):
+    """A matched share and cash pair proves a single past settlement, not solvency.
+
+    Use the posting identities across instruments. An ambiguous match
+    must not be counted twice even if the statement is split into fills.
+    """
+    hits, uses = {}, Counter()
+    for asset, holding in positions.items():
+        for row in (holding.get('acquisition_cost') or {}).get('settlements', []):
+            refs = row.get('settlement_refs')
+            if not (_known(row.get('time'), cutoff) and _known(row.get('settlement_at'), cutoff)
+                    and row.get('settlement_status') == 'MATCHED_ACTUAL_CASH'
+                    and row.get('unit') and _positive(row.get('amount')) and _positive(row.get('quantity'))
+                    and isinstance(refs, list) and len(refs) == 2 and all(isinstance(k, str) and k for k in refs)):
+                continue
+            hits.setdefault(asset, []).append(row)
+            uses.update(refs)
+    result = {}
+    for asset, rows in hits.items():
+        pairs = [row for row in rows if all(uses[k] == 1 for k in row['settlement_refs'])]
+        if pairs:
+            result[asset] = {'matched_fills': len(pairs), 'units': sorted({r['unit'] for r in pairs}),
+                             'first': min((r['settlement_at'] for r in pairs), key=millis),
+                             'last': max((r['settlement_at'] for r in pairs), key=millis)}
+    return result
+
+
+def observations(policy, basket, at, books=None):
+    """Use only the bound member view and already validated native books."""
+    account = policy.get('account_view') or {}
+    positions = account.get('holdings') or {}
+    cutoff = millis(at)
+    cash = _settled(positions, cutoff)
+    result = {}
+    for asset in basket['weights']:
+        observed = {}
+        position = positions.get(asset) or {}
+        if (position.get('quantity_basis') == 'VERIFIED_WALLETS' and position.get('status') == 'NONZERO'
+                and not position.get('newer_component_change') and _known(position.get('as_of'), cutoff)):
+            wallets = position.get('wallets') or {}
+            names = sorted(k for k, item in wallets.items() if _known(item.get('as_of'), cutoff)
+                           and _positive(item.get('quantity')))
+            if names:
+                observed['account'] = {'wallets': names, 'as_of': position['as_of']}
+                for k in names:
+                    if wallets[k].get('wallet_asset') == 'EQ_' + asset:
+                        observed['account']['security'] = 'EQ_' + asset
+        trade = (position.get('acquisition_cost') or {}).get('last_observed_purchase') or {}
+        if (_known(trade.get('at'), cutoff) and _positive(trade.get('quantity'))
+                and _positive(trade.get('cost_usd'))):
+            observed['purchase_or_conversion_at'] = trade['at']
+        if asset in cash:
+            observed['cash_settlement'] = cash[asset]
+        matched = (position.get('acquisition_cost') or {}).get('matched_sales') or []
+        sales = [r for r in matched if r['unit'] == basket['currency'] and _known(r.get('last'), cutoff)
+                 and r.get('wallet') in ('Strategy', 'Spot') and _positive(r.get('proceeds'))
+                 and r.get('matched_fills', 0) > 0]
+        if sales:
+            observed['posted_sales'] = sales
+        # observed_books has already bound each symbol, receipt, run,
+        # trading session, price side and order limits. A reference mark
+        # or historical close is never admitted as a tradable market.
+        book = ((books or {}).get(asset) or {}).get('offer') or {}
+        rules = book.get('filters') or {}
+        event = book.get('observed_ms')
+        if (book.get('asset') == asset and book.get('source', {}).get('type') == 'BLOB'
+                and type(event) is int and 0 <= cutoff - event <= 15 * 60_000
+                and rules.get('LOT_SIZE') and not rules.get('indicative')):
+            market = {'currency': book['currency'], 'observed_ms': event, 'source': book['source']}
+            if book.get('currency') == basket['currency'] and book.get('asks') and book.get('bids'):
+                price, quantity = book['bids'][0]
+                if _positive(price) and _positive(quantity) and Decimal(price) < Decimal(book['asks'][0][0]):
+                    observed['spot_bid'] = {**market, 'bid': price, 'quantity': quantity}
+            elif book.get('currency') == 'USD' and book.get('session_verified') and book.get('rules_source'):
+                observed['regular_ask'] = {**market, 'rules': book['rules_source']}
+        if observed:
+            result[asset] = observed
+    return result
+
+
+def split_limits(checks, observed, questions):
+    """Only split a check when there is genuine evidence on that question.
+
+    Unknown sub-questions remain explicit. No observation in this module
+    can authorize an order, prove legal rights or clear a prior block.
+    """
+    for kind, check in checks.items():
+        if check['status'] != 'UNKNOWN':
+            continue
+        proven = {}
+        for asset in check['assets']:
+            item = observed.get(asset) or {}
+            if kind == 'CREDIT' and 'PERFORMANCE' in check['gaps']:
+                if item.get('cash_settlement'):
+                    proven[asset] = 'cash_settlement'
+                elif item.get('posted_sales'):
+                    proven[asset] = 'posted_sales'
+            if kind == 'EXIT' and 'TRADING' in check['gaps']:
+                for key in ('spot_bid', 'regular_ask', 'cash_settlement', 'posted_sales'):
+                    if item.get(key):
+                        proven[asset] = key
+                        break
+        if not proven:
+            continue
+        check.update(status='PARTIAL', evidence=proven)
+        if kind == 'CREDIT':
+            detail = ''
+            for key, proof in (('cash_settlement', '历史交割已匹配证券和现金'),
+                               ('posted_sales', '同币种卖出已匹配扣减、收入和费用')):
+                names = [a for a, k in proven.items() if k == key]
+                if names:
+                    n = sum(observed[a][key]['matched_fills'] if key == 'cash_settlement'
+                            else sum(r['matched_fills'] for r in observed[a][key]) for a in names)
+                    detail += '、'.join(names) + f' 的 {n} 笔{proof}。'
+            detail += '不能推定未来履约或兑付保障。'
+        else:
+            scope = {'spot_bid': '已核同对买盘及交易规则，仍须确认账户卖出权限与整笔净额',
+                     'regular_ask': '已核正常盘卖一及交易规则，缺同量退出依据',
+                     'cash_settlement': '已核历史证券交割，当前卖出通道另核',
+                     'posted_sales': '已核历史卖出入账，当前同量退出另核'}
+            detail = ''.join('、'.join(a for a, k in proven.items() if k == key) + ' ' + scope[key] + '。'
+                             for key in dict.fromkeys(proven.values()))
+        residual = {'TRADING': '本账户当期对该产品的卖出权限、限制和可成交数量',
+                    'PERFORMANCE': '该对手方当前的履约能力和整改情况'}
+        scope = '、'.join(check['assets'])
+        open_items = '、'.join(residual.get(k, questions[kind][k]) for k in check['gaps'])
+        check.update(reason=detail + f'{scope} 仍缺{open_items}的依据。',
+                     recheck=f'核对适用于 {scope} 的{open_items}。实际成交和交割只作历史对照。')
+    return checks

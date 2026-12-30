@@ -213,7 +213,7 @@ def build(db, run, release, assessed_at, public_seed, previous):
         cash_gap |= subject != trading_policy.POSITION_SUBJECT and (not policy or policy['kind'] == 'MONTHLY')
     if cash_gap or any('allocation.' + s in pending for s in monthly):
         pending.add('allocation.cash')
-    cash = trading_report.cash_summary(terms['cash'])
+    cash = trading_report.cash_summary(terms['cash'], allocation=terms)
     if cash:
         allocation['cash'] = '**月度规划留存。** ' + cash.rstrip('。') + '。'
     elif cash_gap:

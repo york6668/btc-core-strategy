@@ -148,12 +148,48 @@ def fully_allocated_budget(terms):
                 and not any(term.get('unavailable') for term in terms.values()))
 
 
-def cash_summary(balances, *, legacy=False):
-    def display(unit, amount):
-        return amount + ' ' + unit if amount is not None else unit + ' 待核定'
+def _retained_range(allocation, month, unit):
+    """Bounds on this period's unused budget, never the account's free cash."""
+    from .trading_accounts import STABLECOINS, STABLE_POOL
+    used = remaining = open_budget = Decimal(0)
+    for row in allocation.values():
+        if row.get('kind') != 'MONTHLY' or row.get('month') != month or row.get('unavailable'):
+            continue
+        currency = row.get('currency')
+        if (STABLE_POOL if currency in STABLECOINS else currency) != unit:
+            continue
+        if row.get('budget') is None:
+            return None
+        budget = Decimal(row['budget'])
+        if not budget.is_finite() or budget < 0:
+            return None
+        if row.get('amount') is None:
+            if row.get('decision') != 'UNRESOLVED':
+                return None
+            open_budget += budget
+        else:
+            amount = Decimal(row['amount'])
+            if not amount.is_finite() or not 0 <= amount <= budget:
+                return None
+            used += amount
+            remaining += budget - amount
+    if open_budget:
+        return used, remaining, remaining + open_budget
+
+
+def cash_summary(balances, *, allocation=None, legacy=False):
+    def display(unit, amount, month=None):
+        if amount is not None:
+            return amount + ' ' + unit
+        limits = _retained_range(allocation, month, unit) if allocation and month and not legacy else None
+        if not limits:
+            return unit + ' 待核定'
+        used, low, high = limits
+        known = f'，已定投入 {used:f} {unit}' if used else ''
+        return f'{low:f} 至 {high:f} {unit}（未定组按预算上下限测算{known}）'
     if any(isinstance(v, dict) for v in balances.values()):
         label = ' 规划留存 ' if legacy else ' 按计划投入后，月度预算预计留存 '
-        return '。'.join(month + label + '、'.join(display(u, n) for u, n in values.items())
+        return '。'.join(month + label + '、'.join(display(u, n, month) for u, n in values.items())
                         for month, values in balances.items()) + '。'
     return '、'.join(display(unit, amount) for unit, amount in balances.items())
 
@@ -294,7 +330,7 @@ def account_statement_text(statement, pool):
     return '\n'.join(lines)
 
 
-def check_allocation_amounts(item, text, terms):
+def check_allocation_amounts(item, text, terms, *, allocation=None):
     """Check the actual final copy against the amounts known for this allocation."""
     if terms.get('unavailable') or item == POSITION_SUBJECT:
         return
@@ -312,7 +348,8 @@ def check_allocation_amounts(item, text, terms):
         return
     if item == 'cash':
         if any(isinstance(v, dict) for v in terms.values()):
-            if cash_summary(terms) not in text and cash_summary(terms, legacy=True) not in text:
+            expected = cash_summary(terms, allocation=allocation)
+            if expected not in text and (expected != cash_summary(terms) or cash_summary(terms, legacy=True) not in text):
                 raise Conflict('show the separate planning balances for the respective months')
             return
         required = terms.items()

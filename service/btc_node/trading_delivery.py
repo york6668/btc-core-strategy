@@ -550,6 +550,33 @@ def _planning_correction(base, portfolio, original, visible):
                       '不推断此前建议是否执行。实际付款时再核赎回、换汇和到账条件。'}
 
 
+def _wallet_correction(db, base, portfolio, original, visible):
+    """Correct the original display using only the snapshot cited on that edition."""
+    from .trading_quality import wallet_conflicts
+    objects = Entities(db)
+    old = original['payload']
+    current = (portfolio['payload'].get('spot_discipline') or {}).get('assessments') or {}
+    covered = {a for row in current.values() for a in row.get('assets', ())}
+    if not covered or not old.get('spot_discipline'):
+        return None
+    members = {}
+    for subject, ref in old.get('decisions', {}).items():
+        record = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if record and trading_decisions.binding(record) == ref:
+            members[subject] = record['payload']
+    problems = wallet_conflicts(old, members)
+    passages = (visible.get('spot') or '', *trading_report.spot_lead_passages(base))
+    affected = [asset for asset, row in problems.items() if asset in covered and
+                any(text and trading_report.exact_passage(passage, text) for passage in passages
+                    for text in (row.get('report_impact'), row.get('reason')))]
+    if not affected:
+        return None
+    return {'report_id': base['report_id'], 'subjects': [], 'joint_conclusion': True,
+            'policy_scope': True, 'wallet_correction': sorted(affected),
+            'reason': '此前对 ' + '、'.join(sorted(affected)) + ' 的判断误用了钱包分布，撤回该依据。'
+                      '原报告所引账户快照显示全部余额在现货账户且可用。可用量不代表可按当时价格全部卖出或已成交。'}
+
+
 def _edition_correction(db, base, portfolio, market):
     if not base or not portfolio or portfolio['payload']['market'] != market:
         return None
@@ -680,6 +707,12 @@ def _edition_correction(db, base, portfolio, market):
     conclusion = base.get('portfolio_conclusion') or {}
     joint_ref = conclusion.get('source')
     joint_error = False
+    if (not base.get('limited') and joint_ref and joint_ref in base.get('decisions', ())
+            and trading_decisions.binding(portfolio) != joint_ref and joint_ref['object_id'] == portfolio['object_id']):
+        original = objects.get('PLAN', joint_ref['object_id'], version=joint_ref['version'])
+        if (original and trading_decisions.binding(original) == joint_ref and original['version'] < portfolio['version']
+                and (correction := _wallet_correction(db, base, portfolio, original, visible))):
+            return correction
     if (not base.get('limited') and portfolio['payload'].get('cash_pool') and joint_ref
             and joint_ref in base.get('decisions', ()) and trading_decisions.binding(portfolio) != joint_ref
             and not trading_decisions.single_currency_funding(portfolio['payload']['conclusion'])):
@@ -756,7 +789,8 @@ def allocation_correction(db, base, portfolio, market):
         return None
     previous = {**document, 'report_id': prior_id, 'decisions': original['decisions']}
     missed = _edition_correction(db, previous, portfolio, market)
-    if missed and (missed.get('accounting_correction') or missed.get('planning_correction')):
+    if missed and (missed.get('accounting_correction') or missed.get('planning_correction')
+                   or missed.get('wallet_correction')):
         return missed
     if missed and missed.get('unconfirmed_spot'):
         return {**missed, 'reason': '此前实收将计划配置或产品单位表述为已有的 ' + '、'.join(missed['unconfirmed_spot']) +

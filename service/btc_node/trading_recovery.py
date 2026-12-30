@@ -566,7 +566,7 @@ def _classify(row, result, terms, cases, base, access, cash):
     impaired = impaired_assets(terms, result['weights'])
     known_empty = cash.get('complete') and cash.get('base') is not None and Decimal(cash['base']) == 0
     blocked = [k for k, v in access.items() if v['status'] == 'BLOCKED']
-    missing = [k for k, v in access.items() if v['status'] == 'UNKNOWN']
+    missing = [k for k, v in access.items() if v['status'] not in ('VERIFIED', 'BLOCKED')]
     gaps = result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases))
     crosses = _open_interval(cases)
     findings = []
@@ -578,7 +578,7 @@ def _classify(row, result, terms, cases, base, access, cash):
     elif not base or result.get('sizing_basis') == 'CONDITIONAL':
         findings.append('FUNDING_UNKNOWN')
     findings.extend(k + '_BLOCKED' for k in blocked)
-    findings.extend(k + '_UNKNOWN' for k in missing)
+    findings.extend(k + '_' + access[k]['status'] for k in missing)
     if gaps:
         findings.append('VALUATION_UNKNOWN')
     if not cases:

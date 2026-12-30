@@ -20,11 +20,11 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business
                    'database.py', 'codec.py', 'schema.py', 'retention.py', 'collection.py', 'expiry_files.py', 'lifecycle.py', 'backup.py', 'catalog.py',
                    'reader_retention.py', 'reader_store.py', 'reader_prices.py', 'series.py', '__main__.py',
                    'failures.py', 'acceptance.py', 'fact_views.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
-                   'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'listed_minutes.py', 'trading_decisions.py',
+                   'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'listed_minutes.py', 'network_activity.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
                    'trading_public_report.py', 'trading_risk_seed.py', 'economic_inputs.py', 'hkex_statements.py',
-                   'trading_valuation.py', 'trading_quality.py', 'trading_publication.py', 'trading_brief.py', 'trading_work.py',
+                   'trading_valuation.py', 'trading_access.py', 'trading_quality.py', 'trading_publication.py', 'trading_brief.py', 'trading_work.py',
                    'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py', 'trading_macro.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_result', 'trading.preview_report'}
@@ -1296,6 +1296,21 @@ def personal_context(db, run, release):
     holding_view = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
     from .acceptance import open_findings
     holding_view['repair_due'] = open_findings(db)
+    # Offer the current private sell-side quote for reuse, never a public
+    # closing price, a basket bid or a quote from another account snapshot.
+    for asset, exit_view in holding_view.get('economic_exits', {}).items():
+        if not exit_view.get('wallet_fact'):
+            continue
+        for currency in holding_view['sale_capacity'][asset]['fees']:
+            ref = (material(db, run).get('latest_books') or {}).get('execution/spot/' + asset + currency)
+            if not ref:
+                continue
+            meta = db.metadata('trading.public.' + ref['digest']) or {}
+            if (meta.get('execution_basis') == {'market': reference(market), 'run': run['ref']}
+                    and (meta.get('direct_book_receipt') or {}).get('sell_rules') is not None
+                    and meta.get('known_at') and millis(meta['known_at']) <= millis(run['known_at'])
+                    and meta.get('valid_until') and millis(meta['valid_until']) > max(millis(), millis(run['known_at']))):
+                exit_view.setdefault('sale_books', {})[currency] = {'book': ref, 'valid_until': meta['valid_until']}
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'],
                                                                       explain=True)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
@@ -1343,6 +1358,8 @@ def personal_context(db, run, release):
     return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
             'fund_quote_groups': fund_quote_groups(scope, inputs, holding_view, run['known_at']),
+            'entry_screens': trading_proportional.entry_screens(scope.get('basket-topup'), inputs, run['known_at']),
+            'product_observations': trading_proportional.product_history(scope.get('basket-topup'), run['known_at']),
             'spot_comparisons': trading_proportional.spot_comparisons(scope.get('basket-topup'), inputs, run['known_at']),
             'equity_references': trading_proportional.equity_references(
                 db, scope.get('basket-topup'), inputs, run['known_at'], run['ref']),
@@ -3360,7 +3377,8 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
         document['used_displayed_base'] = True
     if support is None:
         for subject, member_terms in terms.items():
-            trading_report.check_allocation_amounts(subject, document['modules']['allocation'][subject], member_terms)
+            trading_report.check_allocation_amounts(subject, document['modules']['allocation'][subject], member_terms,
+                                                    allocation=terms)
     document['valid_until'] = expiries
     document['basis'] = basis
     document['market_sources'] = chosen
@@ -3732,7 +3750,7 @@ def feedback(db, run, release, action, params):
             delivery.check_displayed_correction(db, target, params.get('supersedes'), event)
             document['corrects'] = event
             explanation = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
-            if support is None and base and due and due.get('planning_correction'):
+            if support is None and base and due and (due.get('planning_correction') or due.get('wallet_correction')):
                 explanation = due['reason']
             document['correction_reason'] = explanation
         if presentation is not None:

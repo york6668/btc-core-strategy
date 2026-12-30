@@ -44,7 +44,7 @@ def allocation_changes(base, edits, terms, basis, records, portfolio, *, correct
             edits.pop(subject, None)
     if portfolio is not None:
         generated = _generated(output, spot=bool(portfolio['payload'].get('spot_discipline')))
-        cash = cash_summary(terms['cash'])
+        cash = cash_summary(terms['cash'], allocation=terms)
         partial = any(v.get('unavailable') and v.get('kind') in (None, 'MONTHLY') for k, v in terms.items() if k != 'cash')
         if partial:
             cash = cash + ' 上述金额仅涵盖已核月度组，全部预算余量待核。' if cash else '本期月度预算余量待核。'
@@ -401,7 +401,7 @@ def _shared_limit(document, records, protected=()):
         exit_terms = (group.get('economics') or {}).get('access', {}).get('EXIT') or {}
         policy = records[subject]['payload']['policy']
         if (risk and monthly_result['decision'] == group['decision'] == 'UNRESOLVED'
-                and exit_terms.get('status') in {'UNKNOWN', 'BLOCKED'} and exit_terms.get('reason') == risk
+                and exit_terms.get('status') in {'UNKNOWN', 'BLOCKED', 'PARTIAL'} and exit_terms.get('reason') == risk
                 and policy.get('weights') and policy['weights'] == group.get('weights')
                 and policy.get('currency') and policy['currency'] == group.get('currency')):
             limits.append(risk)
@@ -603,7 +603,8 @@ def consolidate_allocation(document, records, notices, coverage):
         if any(c.get('excerpt') and c['excerpt'] in original and c['excerpt'] not in text for c in coverage.values()):
             return
         try:
-            check_allocation_amounts(subject, text, document['allocation_terms'][subject])
+            check_allocation_amounts(subject, text, document['allocation_terms'][subject],
+                                     allocation=document['allocation_terms'])
         except Conflict:
             return
     document['presentation'] = {**presentation, 'deduplicated': {**others, **cuts}}

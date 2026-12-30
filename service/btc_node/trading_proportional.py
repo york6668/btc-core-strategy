@@ -2,7 +2,7 @@
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_FLOOR, ROUND_CEILING
 from zoneinfo import ZoneInfo
 
-from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
+from . import trading_access, trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
 from .codec import Conflict, encode, fingerprint, identity, millis, utc
 from .trading_policy import require_current_topup
 from .binance_ledger import current_spot_fee, received_fee_known
@@ -988,6 +988,16 @@ def previous_assessment(previous, policy, at):
     return view, live
 
 
+def entry_screens(policy, selected, at):
+    """Independent comparison per 100 when there is no quoted size, e.g. outside regular hours."""
+    from .trading_quality import small_entry_test
+    if not policy or policy.get('inputs', {}).get('opportunity_basis') != 'DISCOUNT_RECOVERY':
+        return {}
+    return {group: small_entry_test(basket, topup.basket_valuations(selected, basket,
+                                           policy.get('planning_funds') or {}), [], at)
+            for group, basket in policy.get('baskets', {}).items()}
+
+
 def preview(db, policy, selected, market, previous, at, request, run_ref):
     require_current_topup(policy['inputs'])
     previous, prior = previous_assessment(previous, policy, at)
@@ -1087,7 +1097,10 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
         if levels:
             case['value_comparison'] = levels
     if recovery:
+        from .trading_quality import small_entry_test
         result['value_support'] = value_support(cases)
+        result['entry_test'] = small_entry_test(basket, terms, cases, at)
+        result['product_observations'] = trading_access.observations(policy, basket, at, books)
     return {**result, 'basket': group, 'cases': cases, 'basket_comparison': offer}
 
 
@@ -1381,7 +1394,14 @@ def _unknown_product(kind, detail, assets):
     return {'status': 'UNKNOWN', 'gaps': sorted(gaps), 'assets': sorted(affected), **text}
 
 
-def product_checks(db, raw, at, *, assets, executable):
+def product_history(policy, at):
+    if not policy:
+        return {}
+    return {name: trading_access.observations(policy, basket, at)
+            for name, basket in policy.get('baskets', {}).items()}
+
+
+def product_checks(db, raw, at, *, assets, executable, observations=None):
     """Rights never follow from a price, funding balance or the valuation of the underlying."""
     if not isinstance(raw, dict) or raw.keys() != PRODUCT_EVIDENCE.keys():
         raise ValueError('check custody/return rights, counterparty credit and exit terms separately: RIGHTS, CREDIT, EXIT')
@@ -1411,6 +1431,8 @@ def product_checks(db, raw, at, *, assets, executable):
             raise Conflict('recheck expired product terms: ' + kind)
         entry.update(source={'type':'BLOB','digest':digest}, quote=quote, valid_until=expiry)
         result[kind] = entry
+    if observations:
+        trading_access.split_limits(result, observations, PRODUCT_EVIDENCE)
     failed = [k for k, v in result.items() if v['status'] != 'VERIFIED']
     if executable and failed:
         raise Conflict('the purchase depends on unresolved or blocked conditions: ' + ', '.join(failed))
@@ -1545,12 +1567,12 @@ def _addition_direction(result, factors, reasons, cases):
         if conditional:
             if (not review.get('basis') or value == 'INSUFFICIENT' or exceeds
                     or factors['thesis'] in ('UNKNOWN','PARTIAL') or conditional['pct'] not in positive):
-                return 'UNKNOWN', 'CONDITIONAL_TEST'
+                return 'UNRESOLVED', 'CONDITIONAL_TEST'
             return 'ADD', 'CONDITIONAL_ENTRY'
         if (support['upper_excludes'] or review.get('upper_bound_excludes_entry') or
                 (exceeds and len(cases) >= 2) or (value == 'INSUFFICIENT' and cases and len(net) == len(cases))):
             raise Conflict('已有各档净比较、上界或损失承受力的排除依据，先处理实际反证，再决定是否等待')
-        return 'UNKNOWN', 'OPEN_COMPARISON'
+        return 'UNRESOLVED', 'OPEN_COMPARISON'
     if action == 'WAIT' and review.get('risk_tradeoff'):
         return 'HOLD', 'INCREMENTAL_RISK'
     if support['upper_excludes'] or review.get('upper_bound_excludes_entry'):
@@ -1564,7 +1586,7 @@ def _addition_direction(result, factors, reasons, cases):
         if (value == 'ATTRACTIVE' and alternative in positive and not exceeds
                 and factors['thesis'] in ('INTACT', 'WEAKENED')):
             return 'ADD', 'EXECUTION_BLOCKED'
-        return 'UNKNOWN', 'EXECUTION_ONLY'
+        return 'UNRESOLVED', 'EXECUTION_ONLY'
     raise Conflict('WAIT needs measured insufficient compensation, a supported ceiling, loss capacity '
                    'or a verified exclusion. A citation or a missing input alone cannot rank waiting')
 
@@ -1635,7 +1657,7 @@ def decision_factors(row, result, cash, cases, access):
     factors.update(direction=direction, direction_basis=source)
     if source == 'INCREMENTAL_RISK':
         factors['risk_preference'] = 'RETAIN_CAPITAL'
-    if direction != 'UNKNOWN':
+    if direction not in ('UNKNOWN', 'UNRESOLVED'):
         basis = review.get('basis')
         if not basis or not result.get('reconsider_when') or factors['tradeoff'] in (result.get('gap'), result['reason']):
             raise Conflict('identify the decisive fact, compare a distinct alternative and give the reversal test')
@@ -1645,7 +1667,8 @@ def decision_factors(row, result, cash, cases, access):
     execution = {k: v for k, v in reasons.items()
                  if k in {'RIGHTS','EXIT','CREDIT','FUNDING','NET_PRICE','EXECUTION'}}
     factors.update(access=access, restrictions=reasons,
-                   execution='BLOCKED' if blocked else 'UNKNOWN' if execution else 'VERIFIED',
+                   execution=('BLOCKED' if blocked else 'PARTIAL' if 'PARTIAL' in execution.values()
+                              else 'UNKNOWN' if execution else 'VERIFIED'),
                    after_funding=[k for k in reasons if k != 'FUNDING' and
                                   (k != 'EXECUTION' or set(reasons[k]) - {'funding'})])
     return factors
@@ -1801,7 +1824,11 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             candidate = research_choice(row, cases)
             if candidate:
                 result['research_only'] = candidate
-            access = product_checks(db, row.get('access'), at, assets=basket['weights'], executable=False)
+            history = trading_access.observations(policy, basket, at, books)
+            if history:
+                result['product_observations'] = history
+            access = product_checks(db, row.get('access'), at, assets=basket['weights'],
+                                    executable=action == 'BUY', observations=history)
             from .trading_quality import topup_tradeoff
             topup_tradeoff(row, result, terms, cases, at)
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at,
@@ -1986,10 +2013,13 @@ _RISKS = {'stance', 'assessment', 'risk_value_gaps', 'review_existing', 'funding
 def comparable_group(row):
     # An unranked legacy entry could store any direction. Keep its immutable
     # record but never introduce a fictitious change from that hidden field.
+    if (row.get('direction_basis') in ('OPEN_COMPARISON', 'CONDITIONAL_TEST', 'EXECUTION_ONLY')
+            and row.get('direction') == 'UNKNOWN'):
+        return {**row, 'direction': 'UNRESOLVED'}
     if (not row.get('direction_basis') and row.get('decision') == 'UNRESOLVED'
             and row.get('value') == 'UNKNOWN' and row.get('assessment') == 'UNRESOLVED'
-            and not row.get('conditional_amount') and row.get('direction') not in (None, 'UNKNOWN')):
-        return {**row, 'direction': 'UNKNOWN'}
+            and not row.get('conditional_amount') and row.get('direction') not in (None, 'UNRESOLVED')):
+        return {**row, 'direction': 'UNRESOLVED'}
     return row
 
 
@@ -2025,12 +2055,12 @@ def changed_groups(before, after):
 
 
 _TRANSITIONS = {
-    'thesis': ('持有依据', {'PARTIAL': '部分成员已建立', 'INTACT': '仍成立', 'WEAKENED': '减弱', 'IMPAIRED': '受损', 'UNKNOWN': '待核'}),
-    'value': ('新增价值', {'COVERED_ONLY': '仅覆盖部分权重', 'BEFORE_COSTS': '已算费前情景', 'ATTRACTIVE': '有吸引力', 'INSUFFICIENT': '不足', 'UNKNOWN': '待核'}),
-    'direction': ('配置倾向', {'ADD': '增持', 'HOLD': '维持', 'REDUCE': '减持', 'PAUSE': '暂停', 'UNKNOWN': '待核'}),
-    'execution': ('执行条件', {'VERIFIED': '已核实', 'BLOCKED': '受阻', 'UNKNOWN': '待核'}),
+    'thesis': ('持有依据', {'PARTIAL': '部分成员已建立', 'INTACT': '仍成立', 'WEAKENED': '减弱', 'IMPAIRED': '受损', 'UNKNOWN': '尚无独立持有依据'}),
+    'value': ('新增价值', {'COVERED_ONLY': '仅覆盖部分权重', 'BEFORE_COSTS': '已算费前情景', 'ATTRACTIVE': '有吸引力', 'INSUFFICIENT': '不足', 'UNKNOWN': '缺整组含费比较'}),
+    'direction': ('配置倾向', {'ADD': '增持', 'HOLD': '维持', 'REDUCE': '减持', 'PAUSE': '暂停', 'UNKNOWN': '尚无排序', 'UNRESOLVED': '首批与等待未分高下'}),
+    'execution': ('执行条件', {'VERIFIED': '已核实', 'BLOCKED': '受阻', 'PARTIAL': '部分已核实，仍不能执行', 'UNKNOWN': '尚无可执行依据'}),
     'stance': ('补仓取舍', {'VALUE': '按价值买入', 'CONFIRMATION': '确认后买入', 'WAIT_PRICE': '等价格',
-                          'WAIT_EVIDENCE': '等证据', 'REVALUE': '重新估值', 'PAUSED': '暂停', 'UNRESOLVED': '待核'}),
+                          'WAIT_EVIDENCE': '等证据', 'REVALUE': '重新估值', 'PAUSED': '暂停', 'UNRESOLVED': '首批与等待未分高下'}),
 }
 _LIMIT_NAMES = {'RIGHTS': '产品权利', 'CREDIT': '对手方履约', 'EXIT': '退出', 'THESIS': '持有依据',
                 'VALUATION': '估值', 'RISK_VALUE': '风险估值', 'FUNDING': '支付能力', 'NET_PRICE': '成交净价',
@@ -2038,10 +2068,10 @@ _LIMIT_NAMES = {'RIGHTS': '产品权利', 'CREDIT': '对手方履约', 'EXIT': '
 
 
 def _constraint_label(value):
-    if value.endswith(('_UNKNOWN', '_BLOCKED')):
+    if value.endswith(('_UNKNOWN', '_BLOCKED', '_PARTIAL')):
         key, status = value.rsplit('_', 1)
         label = {'COMPARISON': '整组比较', 'ACCESS': '产品准入', **_LIMIT_NAMES}[key]
-        return label + ('待核' if status == 'UNKNOWN' else '受阻')
+        return label + {'UNKNOWN': '依据不足', 'BLOCKED': '受阻', 'PARTIAL': '仅部分有据'}[status]
     return {'IMPAIRED': '持有逻辑受损', 'NO_FREE_CASH': '无可用资金', 'RANGE_CROSSES_COST': '价值区间跨越净成本',
             'LEFT_ENTRY': '按价值买入', 'CONFIRMED_ENTRY': '确认后买入',
             **_TRANSITIONS['stance'][1]}[value]
@@ -2092,7 +2122,7 @@ def group_update(before, plan):
             notes.append(f"条件金额为 {right['conditional_amount']} {right['currency']}，未占款")
         if diff & _INSTRUCTIONS:
             if {'decision', 'amount', 'currency', 'stage'} & diff:
-                notes.append('补仓安排改为' + {'BUY': '买入', 'WAIT': '等待', 'UNRESOLVED': '金额待核'}[right['decision']])
+                notes.append('补仓安排改为' + {'BUY': '买入', 'WAIT': '等待', 'UNRESOLVED': '尚不能确定首批金额'}[right['decision']])
                 if right['decision'] == 'BUY':
                     notes[-1] += ' ' + right['amount'] + ' ' + right['currency']
                     if right.get('stage'):
@@ -2116,11 +2146,14 @@ def group_update(before, plan):
                 status = new.get(k)
                 if isinstance(status, list):
                     items = ['支付能力' if key == 'funding' else key for key in status]
-                    notes.append(label + '待核项改为' + '、'.join(items))
+                    notes.append(label + '受限于' + '、'.join(items))
                 elif status:
-                    notes.append(label + {'BLOCKED': '受阻', 'NO_CAPACITY': '不足',
-                                          'NO_COMPARABLE_SIZE': '缺可比档位',
-                                          'DEPTH_OR_QUOTE': '缺有效报价或深度'}.get(status, '待核'))
+                    if k == 'EXPOSURE' and status == 'INCOMPLETE':
+                        notes.append('无法合计存量与本批的压力损失')
+                    else:
+                        notes.append(label + {'BLOCKED': '受阻', 'PARTIAL': '仅部分有据', 'NO_CAPACITY': '不足',
+                                              'NO_COMPARABLE_SIZE': '缺可比档位', 'UNPROVEN': '未证实足额',
+                                              'DEPTH_OR_QUOTE': '缺有效报价或深度'}.get(status, '未获证实'))
                 else:
                     notes.append(label + '不再列为本轮限制')
         if not notes:
@@ -2158,7 +2191,7 @@ def action_text(row):
     if basis in {'UPPER_BOUND', 'NET_COMPARISON', 'LOSS_CAPACITY', 'INCREMENTAL_RISK'}:
         return group + ' 建议等候，本轮不追加'
     if row['decision'] == 'UNRESOLVED':
-        return group + (' 额外投入金额未定' if basis else ' 额外补仓待核')
+        return group + (' 首批与等待尚无法排序' if basis == 'OPEN_COMPARISON' else ' 额外投入金额未定')
     if row['decision'] == 'BUY':
         if row.get('stage'):
             stage = '首批' if row['stage'] == 'FIRST' else '追加'
@@ -2629,7 +2662,7 @@ def summary(choice):
     pending = [group_actions[k]['label'] for k in totals['pending_groups']
                if k not in totals['conditional_amounts']]
     if action == 'UNRESOLVED':
-        lines.append('本轮暂无可执行的额外补仓。')
+        lines.append('本轮尚不能确定额外补仓金额。' if pending else '有条件首选尚未占款。')
     elif action == 'WAIT':
         lines.append('本轮不额外补仓。' if any(row.get('direction_basis') for row in group_actions.values())
                      else '各组均建议等待，本轮不额外补仓。')
@@ -2647,7 +2680,7 @@ def summary(choice):
         if trigger.startswith(explanation) and exact_passage(trigger, explanation):
             explanation = trigger
         economics = row.get('economics') or {}
-        if economics.get('direction_basis') and economics['direction'] != 'UNKNOWN':
+        if economics.get('direction_basis') and economics['direction'] not in ('UNKNOWN', 'UNRESOLVED'):
             explanation = ' '.join(dict.fromkeys((row['reason'], economics['tradeoff'], explanation)))
         paragraph = action_text(group_actions[key]) + '。' + explanation + scenario_text(row, decision_only=True)
         # A group may already explain exactly what evidence would change its

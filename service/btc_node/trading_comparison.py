@@ -529,6 +529,18 @@ def marginal_test(study, larger, smaller='0'):
         return dec._amount_text(value.quantize(Decimal('0.0001')))
     out.update(period=study['period'], basis=study['basis'], coverage_pct=study['covered_weight_pct'],
                covered_change={k: rounded(v) for k, v in covered.items()})
+    # Apply loss of proceeds to terminal value, not original principal.
+    # A positive gross edge can absorb a haircut only on the valued sleeve.
+    # This is neither an estimated loss rate nor a redemption commitment.
+    principal = delta - missing
+    if principal > 0:
+        out['proceeds_test'] = {
+            'covered_principal': dec._amount_text(principal),
+            'scope': 'COVERED_ONLY' if missing else 'WHOLE_BASKET',
+            'basis': 'BEFORE_COSTS',
+            'scenarios': {key: ({'haircut_to_par_pct': rounded(100 * gain / (principal + gain))}
+                                if gain > 0 else {'shortfall_at_full_proceeds': rounded(-gain)})
+                          for key, gain in covered.items()}}
     if missing:
         out.update(unpriced=study['unpriced'], unpriced_principal=dec._amount_text(missing))
         if missing < delta:

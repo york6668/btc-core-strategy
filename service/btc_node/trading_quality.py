@@ -24,7 +24,7 @@ def _release_tests(routes, qty, mark, fees):
     result = {}
     if routes.get('free') is not None and 0 < (units := Decimal(routes['free'])) <= qty:
         result['spot_free'] = {**test(units), 'gaps': routes.get('gaps', [])}
-    for key, wallet in routes['non_spot'].items():
+    for key, wallet in routes.get('non_spot', {}).items():
         units = Decimal(wallet['wallet_units'])
         if not 0 < units <= qty:
             continue
@@ -155,6 +155,79 @@ def _retention_stress(series, quantity, mark, base, costs, asset):
     return result
 
 
+def spot_wallet(holding, at=None):
+    """Return only an unambiguous, wholly available spot position in this snapshot.
+
+    Available accounting units do not prove the order size, a fill, a
+    redemption facility or a future use of the instrument as collateral.
+    """
+    if (not holding or holding.get('quantity_basis') != 'VERIFIED_WALLETS'
+            or holding.get('newer_component_change') or not holding.get('as_of')):
+        return None
+    wallets = holding.get('wallets') or {}
+    if set(wallets) != {'现货账户'}:
+        return None
+    item = wallets['现货账户']
+    if (not item or not item.get('as_of') or millis(item['as_of']) != millis(holding['as_of'])
+            or (at and millis(item['as_of']) > millis(at)) or holding.get('quantity') is None
+            or item.get('quantity') is None or item.get('available') is None):
+        return None
+    total = Decimal(holding['quantity'])
+    if total > 0 and total == Decimal(item['quantity']) == Decimal(item['available']):
+        return {'kind': 'ALL_FREE_SPOT', 'units': dec._amount_text(total), 'as_of': item['as_of']}
+
+
+def _inconsistent_wallet(row, fact):
+    # Scope this to claims about the *current* wallet. A hypothetical use
+    # tomorrow, an historical split or a conditional haircut is not a claim.
+    check = row.get('exception') or {}
+    pieces = (row.get('reason'), row.get('report_impact'), check.get('tested'),
+              (check.get('conflict') or {}).get('missing'))
+    for content in pieces:
+        for sentence in re.split(r'[。；;\n]', _text(content)):
+            if (not sentence or re.search(r'^(若|假设|如果|一旦|未来|此前|历史|原先|上次|上轮|旧)', sentence)
+                    or re.search(r'(不再|无需|没有|并无|无须|已无|不在|并非|不能认定|不涉及|未用作|并未|已转|不需)', sentence)):
+                continue
+            if re.search(r'(?:主要|大部分|大额|主体|其余|剩余)(?:的)?(?:敞口|资产|余额|持仓|部分|仓位|资金|钱包)'
+                         r'.{0,16}(?:仍在合约|在保证金|在合约账户|抵押用途|抵押约束|解除抵押|解押|解锁抵押|赎回后释放)'
+                         r'|现货.{0,12}(?:只有|仅有|仅为|只能|只是).{0,9}(?:零钱|零头|小额|少量)'
+                         r'|(?:同轮|本轮|当前|现有).{0,20}现货与(?:主要|其余).{0,7}(?:分列|分开|分别识别)', sentence):
+                return True
+            match = re.search(r'现货(?:账户)?(?:余额|可用量?|总量|仅有|只有|仅剩|仅为)[:：约为共是有]*'
+                              r'(\d+(?:\.\d+)?)(?:枚|单位|份)(?:现货)?', sentence)
+            if match:
+                stated = Decimal(match[1])
+                # Allow the precision actually printed. A trial lot is not
+                # a statement of total units.
+                if (abs(stated - Decimal(fact['units'])) >= Decimal(1).scaleb(stated.as_tuple().exponent)
+                        and not re.search(r'(试卖|试算|抽样|示例|先卖|首批|最低|其中)', sentence[:match.start()])):
+                    return True
+    return False
+
+
+def wallet_conflicts(portfolio, members, *, at=None):
+    """Recheck old and new decisions against their own signed wallet snapshot."""
+    spot = portfolio.get('spot_discipline') or {}
+    snapshot = spot.get('snapshot')
+    if not snapshot:
+        return {}
+    bases = [m['account_basis'] for m in members.values() if
+             (m.get('account_basis') or {}).get('snapshot') == snapshot]
+    conflicts = {}
+    for row in (spot.get('assessments') or {}).values():
+        assets = row.get('assets') or []
+        if len(assets) != 1:
+            continue
+        asset = assets[0]
+        rows = [b['holdings'][asset] for b in bases if asset in (b.get('holdings') or {})]
+        if not rows:
+            continue
+        fact = spot_wallet(rows[0], at)
+        if fact and all(spot_wallet(h, at) == fact for h in rows) and _inconsistent_wallet(row, fact):
+            conflicts[asset] = row
+    return conflicts
+
+
 def economic_exits(view, snapshot, at, *, account=None):
     """Mark an existing exposure and an explicit competing use, not a sale receipt.
 
@@ -168,7 +241,14 @@ def economic_exits(view, snapshot, at, *, account=None):
         if asset not in view.get('holdings', {}):
             continue
         sample = None
-        if wallets:
+        held = view['holdings'][asset]
+        # A transfer to ordinary spot changes the route, not the instrument.
+        # Never carry over margin eligibility or an Earn entitlement.
+        direct = (asset in ('TRX', 'BFUSD') and not wallets and not routes.get('gaps')
+                  and held.get('quantity_basis') == 'VERIFIED_WALLETS'
+                  and not held.get('newer_component_change')
+                  and routes.get('free') is not None and Decimal(routes['free']) > 0)
+        if wallets or direct:
             position = _observed_position(view, asset, at=at, size_only=True)
             if not position:
                 continue
@@ -181,7 +261,7 @@ def economic_exits(view, snapshot, at, *, account=None):
             wallets = {'earn': sample}
         else:
             continue
-        if qty <= 0 or mark <= 0:
+        if qty <= 0 or mark <= 0 or (direct and Decimal(routes['free']) > qty):
             continue
         base = {'quantity': str(qty), 'reference_usd': str(mark), 'gross_usd': dec._amount_text(qty * mark),
                 'one_percent_usd': dec._amount_text(qty * mark / 100), 'routes': sorted(wallets)}
@@ -193,6 +273,8 @@ def economic_exits(view, snapshot, at, *, account=None):
             if pct is not None and 0 <= Decimal(pct) < 100 and rate.get('as_of') and millis(rate['as_of']) <= millis(at):
                 fees[unit] = {'taker_pct': pct, 'as_of': rate['as_of'],
                               'after_fee_usd_at_mark': dec._amount_text(qty * mark * (1 - Decimal(pct) / 100))}
+        if direct and (fact := spot_wallet(held, at)):
+            base['wallet_fact'] = fact
         if fees:
             base['release_at_mark'] = fees
         if sample:
@@ -224,14 +306,18 @@ def economic_exits(view, snapshot, at, *, account=None):
             continue
         observation = {'day': series['day'], 'source': series['source'], 'close_usdt': series['close'],
                        'range_usdt': bounds, 'change_30d_pct': series.get('change_30d_pct')}
-        if asset == 'BFUSD' and (wallets.get('margin') or {}).get('eligible') is True:
+        if asset == 'BFUSD' and (direct or (wallets.get('margin') or {}).get('eligible') is True):
+            if direct:
+                observation['use'] = 'SPOT'
             reward = (costs.get('booked_cash_results') or {}).get('BFUSD Daily Reward')
             if reward:
                 observation['booked_reward'] = {k: reward[k] for k in ('first_at', 'original') if k in reward}
                 observation['booked_reward'].update(reward.get('reward_observations', {}).get(asset, {}))
             observation.update(below_par_days=series.get('below_par_days'),
                                mark_to_par_usd=dec._amount_text(qty * (1 - mark)))
-        elif asset == 'TRX' and wallets.get('earn'):
+        elif asset == 'TRX' and (wallets.get('earn') or direct):
+            if direct:
+                observation['use'] = 'SPOT'
             supply = inputs.get('net_issuance') or {}
             if supply.get('day') != series['day'] or not supply.get('source') or not supply.get('issuance_90d'):
                 x[asset] = base
@@ -256,6 +342,17 @@ def economic_exits(view, snapshot, at, *, account=None):
 
 def _text(value):
     return ''.join(value.strip().split()).rstrip('。；，,.') if isinstance(value, str) else ''
+
+
+def holding_impact(asset, row, check):
+    """Use the actual ranking conflict and reversal instead of an undated interim label."""
+    impact = row.get('report_impact')
+    if impact and ('待核' not in impact or (check.get('event_at') and check.get('event_basis'))):
+        return impact
+    balance = (check.get('conflict') or {}).get('balance')
+    if not _text(balance) or not _text(check.get('flip')):
+        raise Conflict(asset + ' 给出仍不能排序的实际冲突和改判点')
+    return asset + ' ' + ' '.join(dict.fromkeys([balance.strip(), check['flip'].strip()]))
 
 
 def conditional_preference(group):
@@ -378,7 +475,8 @@ def _conflict(check, path, assets, evidence):
 
 def issues(portfolio, members, *, at=None, observations=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
-    errors = []
+    errors = [asset + ' 同轮已核全量在现货且可用，不能仍按小额现货或解除抵押推导选择。重核同量退出成本及持有价值'
+              for asset in wallet_conflicts(portfolio, members, at=at)]
     decisions, risk_choices = {}, {}
     for subject, payload in members.items():
         data = payload['result']
@@ -579,6 +677,16 @@ def _observed_basis(asset, market, view, at):
     if estimate:
         data['holding'] = {k: estimate[k] for k in ('asset', 'horizon_days', 'base', 'adverse', 'risk_value')
                            if k in estimate}
+    # A wallet transfer can change the route without changing total
+    # exposure or creating another independent valuation period.
+    holding = view.get('holdings', {}).get(asset) or {}
+    if (holding.get('quantity_basis') == 'VERIFIED_WALLETS' and not holding.get('newer_component_change')
+            and holding.get('as_of') and millis(holding['as_of']) <= millis(at) and holding.get('wallets')):
+        # A small reward changing the balance is not itself a new use.
+        data['wallets'] = {name: ('UNMEASURED' if w.get('available') is None else
+                                  'ALL' if w['available'] == w.get('quantity') else
+                                  'PART' if Decimal(w['available']) > 0 else 'NONE')
+                           for name, w in holding['wallets'].items()}
     # Do not carry private wallet observations into the public stage.
     economic = (view.get('economic_exits') or {}).get(asset) or {}
     if economic:

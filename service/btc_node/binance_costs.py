@@ -1072,12 +1072,71 @@ def _late_basis(previous, finance, asset, equity, events, rates):
     return result
 
 
+def _matched_sales(finance, disputed):
+    """Historical fills with unique asset, proceeds and applicable fee postings.
+
+    The exports can omit both order and trade identifiers. Never apportion
+    an ambiguous statement row between products, venues or identical fills.
+    Nothing here changes inventory, booked fees or today's sale capacity.
+    """
+    statement = finance.get('account_activity', {})
+    if not statement.get('as_of'):
+        return {}
+    actual = Counter((r['wallet'], r['time'], r['asset'], r['operation'], Decimal(r['delta']))
+                     for r in statement.get('records', {}).values() if r['wallet'] in ('Spot', 'Strategy')
+                     and r['operation'] in ('Transaction Sold', 'Transaction Revenue', 'Transaction Fee'))
+    expected, candidates = Counter(), []
+    for kind, wallet in (('spot_trades', 'Spot'), ('bot_trades', 'Strategy')):
+        export = finance.get(kind, {})
+        if not export.get('as_of'):
+            continue
+        cutoff = min(utc(export['as_of']), utc(statement['as_of']))
+        for row in export.get('records', {}).values():
+            at, asset, unit = row['time'], row['asset'], row['unit']
+            qty, gross = Decimal(row['quantity']), Decimal(row['amount'])
+            fee = Decimal(row['fee']) if row.get('fee') is not None else None
+            side = row['side']
+            legs = []
+            if fee:
+                legs.append((wallet, at, row['fee_asset'], 'Transaction Fee', -fee))
+            if side == 'SELL':
+                legs.extend([(wallet, at, asset, 'Transaction Sold', -qty),
+                             (wallet, at, unit, 'Transaction Revenue', gross)])
+            expected.update(legs)
+            if (side == 'SELL' and not {asset, unit, row.get('fee_asset')} & disputed
+                    and unit in ('USDC', 'USDT') and asset != unit and qty > 0 and gross > 0
+                    and utc(at) <= cutoff and fee is not None and fee >= 0
+                    and (not fee or (row['fee_asset'] == unit and gross > fee))):
+                candidates.append((asset, wallet, at, unit, legs, gross, fee))
+    result = defaultdict(list)
+    for asset, wallet, at, unit, legs, gross, fee in candidates:
+        if all(expected[k] == actual[k] == 1 for k in legs):
+            result[asset].append((at, wallet, unit, gross - fee, fee))
+    return result
+
+
+def _exit_receipts(rows, end):
+    seen = {}
+    for at, wallet, unit, net, fee in rows:
+        if utc(at) > utc(end):
+            continue
+        item = seen.setdefault((wallet, unit), {'wallet': wallet, 'unit': unit, 'matched_fills': 0,
+                                                 'proceeds': ZERO, 'fees': ZERO, 'last': at, 'first': at})
+        item['matched_fills'] += 1
+        item['first'] = min(item['first'], at, key=utc)
+        item['last'] = max(item['last'], at, key=utc)
+        item['proceeds'] += net
+        item['fees'] += fee
+    return [{**v, 'proceeds': num(v['proceeds']), 'fees': num(v['fees'])} for _, v in sorted(seen.items())]
+
+
 def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holdings=None):
     from .binance_ledger import portfolio_holding
 
     from .binance_spot import finance as joined_finance
     finance, disputed_trades = joined_finance(ledger)
     settlements = stock_settlements(finance)
+    exits = _matched_sales(finance, set(disputed_trades))
     moves, equity = movements(finance, stock_rows=settlements)
     overview = ledger.get('overview', {})
     assets = overview.get('assets', {})
@@ -1178,6 +1237,10 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
             purchase = _last_purchase(a, moves.get(a, ()), end, ledger.get('acquisition_fx', {}))
             if purchase:
                 entry['last_observed_purchase'] = purchase
+        if a in exits:
+            verified_sales = _exit_receipts(exits[a], end)
+            if verified_sales:
+                entry['matched_sales'] = verified_sales
         if a in equity:
             entry['settlements'] = [{k: r[k] for k in
                 ('order_id', 'sequence', 'time', 'quantity', 'unit', 'amount', 'fee', 'settlement_status', 'settlement_at', 'settlement_refs') if k in r}

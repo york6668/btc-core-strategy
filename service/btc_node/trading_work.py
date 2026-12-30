@@ -101,6 +101,8 @@ def live_premises(db, run, snapshot, record):
 
 def valuation_review(context, changes):
     """One answer for the worksheet, exact-path reads and the adopting transaction."""
+    from .trading_valuation import product_observations
+    products = product_observations(context)
     current = context.get('current_market') or {}
     prior = current.get('payload', {}).get('result', {}).get('valuations') or {}
     review = context.get('review') or {}
@@ -121,6 +123,11 @@ def valuation_review(context, changes):
             'required': {name: sorted(parts.keys() & {'reference', 'holding_case', 'basis', 'price_implication', 'assessment'})
                          for name, parts in replace.items() if name in reviewable and isinstance(parts, dict)},
             'driver_inputs': scope,
+            **({'products': products,
+                'product_review': '逐项写 valuations[产品]={assessment,basis,price_implication,holding_case:'
+                                  '{state,horizon,transmission,countercase},holding_value_gap}，可定价用 holding_estimate 替代缺口。'
+                                  '原件变化要重评。省略 reference 和 observation 时绑定表内收盘和实测值。'
+                                  '偏离面值、成交区间、供给和活动均不保证未来回款。'} if products else {}),
             'directions': '逐项重估 driver_inputs。value_drivers 写判断与证据，省略自动绑定的 entry。'
                           'return_pct 无法量化填 null，0 仅测打平。return_basis 写缺口或同期限回报依据。'
                           '产品估值放 valuations，其他独立判断只用 assessments[名称]=正文。',
@@ -230,6 +237,20 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
     if not isinstance(proposal, dict):
         raise ValueError('each reviewed valuation needs an edit or an explicit confirmation')
     fields = dict(proposal)
+    # Bind measurements, not the assessment. A prior price, horizon or
+    # economic judgment must never be relabelled as a new one on a different day.
+    if name in ('BFUSD', 'TRX'):
+        from .trading_valuation import product_observations
+        measured = product_observations(snapshot).get(name)
+        if measured:
+            quote = measured['reference']['quote']
+            if 'reference' not in fields and isinstance(fields.get('basis'), str) and fields['basis'].strip():
+                fields['reference'] = measured['reference']
+                if quote not in fields['basis']:
+                    fields['basis'] = measured['day'] + ' 收盘 ' + quote + ' USDT。' + fields['basis']
+            case = fields.get('holding_case')
+            if isinstance(case, dict) and 'observation' not in case:
+                fields['holding_case'] = {**case, 'observation': measured['observation']}
     if 'reviewed' in fields:
         dec._text(fields.pop('reviewed'), 'reviewed (text explaining why this product premise still holds)')
         if not base:
@@ -433,4 +454,4 @@ def personal(context, snapshot):
             'previous_choice': (portfolio or {}).get('payload', {}).get('choice'),
             'displayed_topup': context.get('displayed_topup'),
             **({'product_evidence': PRODUCT_EVIDENCE} if any(p.get('kind') == 'TOPUP' for p in policy_set.values()) else {}),
-            **select(context, 'spot_comparisons', 'fund_quote_groups', 'equity_references', 'cloud_reviews', 'scenario_review', 'cycle_evidence')}
+            **select(context, 'spot_comparisons', 'entry_screens', 'product_observations', 'fund_quote_groups', 'equity_references', 'cloud_reviews', 'scenario_review', 'cycle_evidence')}

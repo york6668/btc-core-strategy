@@ -79,6 +79,7 @@
     "service/btc_node/trading_policy.py",
     "service/btc_node/trading_portfolio.py",
     "service/btc_node/trading_publication.py",
+    "service/btc_node/trading_access.py",
     "service/btc_node/trading_quality.py",
     "service/btc_node/trading_report.py",
     "service/btc_node/trading_entry.py",
@@ -195,8 +196,8 @@
   ],
   "content_contract": {
     "node_schema": 2,
-    "market_method": "BOUNDED_DRIVER_VALUATION_V4",
-    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V19",
+    "market_method": "BOUNDED_DRIVER_VALUATION_V5",
+    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V20",
     "recovery": "BTC_LIVE_RECOVERY_V2"
   }
 }
