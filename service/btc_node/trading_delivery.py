@@ -919,9 +919,9 @@ def _monthly_premise(result):
     case = result.get('case_basis') or {}
     priced = result.get('comparison_at_price') or result.get('unranked_comparison') or {}
     mix = priced.get('paths', {}).get('research', {}).get('assets', {})
+    ranked = trading_decisions.monthly_alternatives(result)
     return (case.get('source'), case.get('state'), (result.get('account_constraint') or {}).get('kind'),
-            bool(priced.get('gap')), result.get('runner_up_amount'), mix,
-            sorted({b['amount'] for b in priced.get('branches', ())}))
+            bool(priced.get('gap')), ranked['runner_up_amount'], mix, ranked['conditional_amounts'])
 
 
 def displayed_basket_terms(base, subject):

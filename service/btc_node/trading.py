@@ -1896,8 +1896,10 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     compared = trading_portfolio.compare_members(db, prior_refs, records, reuse, reviews)
     independent = material(db, run).get('independent_condition_reviews', [])
     for subject, row in compared.items():
-        if (not independent or subject not in submitted or scope[subject]['kind'] != 'MONTHLY'
-                or row.get('relation') not in ('CONTINUE', 'REPRICE') or not row.get('previous')):
+        if not independent or subject not in submitted or scope[subject]['kind'] != 'MONTHLY' or not row.get('previous'):
+            continue
+        if (row.get('relation') not in ('CONTINUE', 'REPRICE') and
+                not (row.get('alternative_changes') and row['current_choice'] == row['previous_choice'])):
             continue
         prior = trading_decisions._bound_record(Entities(db), row['previous'])
         applied = trading_decisions.apply_monthly_checks(db, prior, records[subject], run, independent)

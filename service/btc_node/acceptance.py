@@ -77,6 +77,7 @@ def _open_finding(state, code, day, run_ref, release, criteria, proof):
     if day in state['days']:
         state['days'][day]['valid'] = False
     if item.get('last_run') != run_ref:
+        item.pop('adoption_review', None)
         item.update(last_run=run_ref, latest_proof=proof, last_release=release,
                     occurrences=item.get('occurrences', 0) + 1)
     return index
@@ -86,6 +87,9 @@ def open_findings(db):
     state = db.metadata('acceptance') or {}
     return [{'index': index, 'issue': item['finding'], 'last_run': item['last_run'],
              'occurrences': item['occurrences'],
+             **({'adoption_review': {phase: {k: v for k, v in scope.items() if not k.endswith('_proof')}
+                                     for phase, scope in item['adoption_review'].items()}}
+                if item.get('adoption_review') else {}),
              'remaining': (item.get('repair_progress') or {}).get('remaining_scope', [])}
             for index, item in enumerate(state.get('defects', []))
             if item and item.get('finding') and not item.get('repair')]
@@ -111,6 +115,61 @@ def _completed_stages(db, run_ref):
             if request.get('method') == 'trading.' + phase and request.get('params', {}).get('run_ref') == run_ref:
                 stages.setdefault(phase, {'count': 0})['count'] += 1
     return stages
+
+
+def _repeated_adoption(db, run_ref, stages):
+    """Compare this trigger before routine expiry. Retain scope and evidence fingerprints only."""
+    result = {}
+    for phase in ('market', 'portfolio_decision'):
+        stage = stages.get(phase, {})
+        count = stage.get('count', 0)
+        if count < 2:
+            continue
+        prefix = 'hourly:' + run_ref + ':' + phase + ':'
+        rows = db.rows("SELECT operation_id,request_digest,result_digest FROM operations "
+                       "WHERE operation_id LIKE %s AND status='COMMITTED' ORDER BY started_ms,finished_ms,operation_id",
+                       (prefix + '%',))
+        chain, prior, changed, fields = [], None, set(), set()
+        for row in rows:
+            if not row['operation_id'].startswith(prefix):
+                continue
+            req = db.value(row['request_digest'])
+            if req.get('method') != 'trading.' + phase or req.get('params', {}).get('run_ref') != run_ref:
+                continue
+            item = db.value(row['result_digest'])
+            if phase == 'market':
+                binding = item.get('market_binding') or {}
+                if not binding.get('digest') or binding.get('kind') != 'DECISION':
+                    continue
+                now = {'market': binding}
+            else:
+                now = item.get('payload') or {}
+                if (item.get('source_ref') != run_ref or not now.get('market')
+                        or not isinstance(now.get('decisions'), dict)):
+                    continue
+            chain.append(identity(req['method'], run_ref, row['request_digest'], row['result_digest']))
+            if prior is not None:
+                for key in ('market', 'decisions', 'choice', 'spot_discipline', 'decision_review',
+                            'member_reviews', 'evaluation', 'primary', 'alternatives', 'interactions',
+                            'compensation', 'conclusion', 'result', 'policy_status'):
+                    if prior.get(key) != now.get(key):
+                        changed.add(key)
+                for k in ('reason', 'risk', 'alternative', 'opportunity_cost', 'switch_when', 'response_needed'):
+                    if (prior.get('choice') or {}).get(k) != (now.get('choice') or {}).get(k):
+                        fields.add(k)
+            prior = now
+        # A missing or retired operation cannot prove two decisions were equivalent.
+        if len(chain) != count or (stage.get('proof') and chain[-1] != stage['proof']):
+            result[phase] = {'count': count, 'matched': len(chain), 'comparison': 'CHECK_ORIGINAL'}
+            continue
+        detail = {'count': count, 'first_proof': chain[0], 'last_proof': chain[-1],
+                  'changed': sorted(changed)}
+        if phase == 'portfolio_decision':
+            detail['choice_fields'] = sorted(fields)
+            detail['comparison'] = ('MARKET_CHANGED' if 'market' in changed else
+                                    'MEMBERS_CHANGED' if 'decisions' in changed else 'SAME_MARKET_AND_MEMBERS')
+        result[phase] = detail
+    return result
 
 
 def inspect_run(db, *, run_ref):
@@ -181,8 +240,11 @@ def inspect_run(db, *, run_ref):
             # Temporary in-flight work stays on its actual reconciliation path.
             continue
         facts = rework if problem in repeated else stages
-        opened.append(_open_finding(state, problem, day, run_ref, pin['commit'], area,
-                                    identity(run_ref, pin['commit'], facts, problem)))
+        index = _open_finding(state, problem, day, run_ref, pin['commit'], area,
+                              identity(run_ref, pin['commit'], facts, problem))
+        opened.append(index)
+        if problem == 'REPEATED_ADOPTION' and not state['defects'][index].get('adoption_review'):
+            state['defects'][index]['adoption_review'] = _repeated_adoption(db, run_ref, stages)
     if opened:
         db.metadata('acceptance', state, write=True)
     pending = open_findings(db)

@@ -1789,6 +1789,27 @@ def _risk_departure(selected, policy, anchor, comparison, judgement, at):
                    'risk, the same-horizon loss avoided and foregone upside, or a verified account constraint')
 
 
+def monthly_alternatives(result):
+    """Compare economic amounts, independently of the order or wording of the tests."""
+    priced = result.get('comparison_at_price') or result.get('unranked_comparison') or {}
+    runner = result.get('runner_up_amount')
+    amounts = {_decimal(b['amount'], 'conditional amount') for b in priced.get('branches', ())}
+    return {'runner_up_amount': _amount_text(_decimal(runner, 'next-best contribution')) if runner is not None else None,
+            'conditional_amounts': [_amount_text(a) for a in sorted(amounts)]}
+
+
+def monthly_reassessment(previous, current):
+    """A changed alternative to the same recommendation warrants its own reason."""
+    if (not previous.get('planned_date') or previous.get('planned_date') != current.get('planned_date')
+            or previous.get('decision') != current.get('decision')
+            or any(r.get('amount') is None or r.get('runner_up_amount') is None or
+                   not r.get('comparison_at_price') for r in (previous, current))
+            or _decimal(previous['amount'], 'prior amount') != _decimal(current['amount'], 'current amount')):
+        return {}
+    before, after = monthly_alternatives(previous), monthly_alternatives(current)
+    return {k: {'before': before[k], 'after': after[k]} for k in before if before[k] != after[k]}
+
+
 def _monthly_switch_text(choice, unit):
     comparison = choice.get('comparison_at_price') or choice.get('unranked_comparison') or {}
     branches = comparison.get('branches') or []

@@ -1121,6 +1121,18 @@ def compare_members(database, prior_refs, records, reuse, reviews):
         current_choice = _choice(current_record)
         row = {'previous': previous, 'previous_choice': prior_choice, 'current_choice': current_choice,
                'adoption': 'REUSED' if subject in reuse else 'ASSESSED'}
+        # Keep the arrangement itself independent of its best alternative.
+        # A fresh quote alone cannot explain adding/removing a conditional amount.
+        if (prior_choice is not None and subject not in reuse and
+                current_record['payload']['policy'].get('kind') == 'MONTHLY' and
+                prior_choice.get('currency') == current_choice.get('currency')):
+            change = decisions.monthly_reassessment(prior['payload']['result'], current_record['payload']['result'])
+            if change:
+                item = reviews.get(subject)
+                if not isinstance(item, dict) or item.get('relation') != 'REVISE':
+                    raise Conflict(subject + ' 同期首选未变，' + '、'.join(change)
+                                   + ' 已变化。复核原条件和经济差异，确有调整时用 REVISE 说明依据。')
+                row['alternative_changes'] = change
         if subject in reviews:
             review = reviews[subject]
             if not isinstance(review, dict) or not {'relation', 'reason'} <= review.keys() <= {

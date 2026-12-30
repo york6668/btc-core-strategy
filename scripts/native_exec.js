@@ -1614,6 +1614,29 @@
       }
       return rows;
     }
+    function priorMonthly(w,subject) {
+      const old=w.members?.[subject]?.previous, policy=w.policies?.[subject];
+      if (!old?.planned_date || old.planned_date!==policy?.planned_date || old.currency!==policy.currency ||
+          old.amount==null || old.runner_up_amount==null || !old.comparison_at_price) return;
+      return {...pick(old,['decision','amount','runner_up_amount','opportunity_cost']),
+        branches:old.comparison_at_price.branches || []};
+    }
+    function monthlyChange(w,item,review,problems) {
+      const subject=item.subject, old=priorMonthly(w,subject), r=item.result;
+      if (!old || old.decision!==r?.decision || r.planned_date!==w.policies[subject].planned_date ||
+          r.amount==null || Number(old.amount)!==Number(r.amount) || !r.comparison_at_price ||
+          review?.relation==='REVISE') return;
+      const amounts=rows=>Array.isArray(rows) ? [...new Set(rows.map(x=>Number(x?.amount)))].sort((a,b)=>a-b) : [];
+      const before=amounts(old.branches), after=amounts(r.comparison_at_price.branches);
+      const alt=amounts(r.comparisons).filter(x=>x!==Number(r.amount));
+      const runner=r.runner_up_amount ?? (alt.length===1 ? alt[0] : null);
+      const diffs=[];
+      if (runner!=null && Number(old.runner_up_amount)!==Number(runner))
+        diffs.push('最强备选 '+old.runner_up_amount+' → '+runner);
+      if (before.join()!==after.join()) diffs.push('条件档 '+(before.join('、')||'无')+' → '+(after.join('、')||'无'));
+      if (diffs.length) problems.push(subject+' 同期首选未变，'+diffs.join('，')+
+        '。复核原条件、证据和等待代价。确有调整时在 member_reviews 用 REVISE 说明原因，不能只记重报价。');
+    }
     function choices(personal,quotes={},monthly={}) {
       const w=personal?.work, terms=w?.market_inputs;
       if (!w || w.previous || !terms) throw Error('核当前个人工作表');
@@ -1642,7 +1665,7 @@
               screen.purchase_costs ? {purchase_costs:screen.purchase_costs} : {}),
           product:accessView(priced.product_observations || w.product_observations?.[subject]),
           ...(screen.residual_test ? {residual_test:screen.residual_test} : {}),
-          monthly:comparisonView(monthly[subject],screen),
+          prior_ranking:priorMonthly(w,subject),monthly:comparisonView(monthly[subject],screen),
           scenario_keys:{returns_pct:keys,costs:Object.keys(monthly[subject]?.policy_paths || {})},
           price_keys:priceKeys(terms,Object.keys(terms).filter(k=>terms[k]?.assets?.some?.(a=>keys.includes(a)))),
           ...(partial ? {mixed:'已有可用持有依据。未估腿单独处理，只能分开判断时可用 PARTIAL。'} : {}),
@@ -1681,7 +1704,7 @@
         binding:'有持仓来源时省略 quote 自动绑定当前完整 assessment，不能用标价代替。robustness 用一段文字对比较优退出与保留用途。' +
           '情景写 assumption、returns_pct、cash_pct、cost_basis。见 scenario_keys。returns_pct 逐资产，costs 按最终比较各金额档及研究路径。收益已扣费才用 net_returns=true 替代 costs。' +
           'price_basis 可省略，指定时仅选本组 price_keys 中的全键。case_basis、ranking_basis 和补仓 recovery.basis 用本组 valuation/ 全键或 {source}。fee_sensitivity 仅按上个周期估算。comparison_only 是两次签名读数的共同部分，仅比经济选择，执行先对账。',
-        compare:'先答在正常交割可退出的情形下，当前用途、增量和风险哪一边更有利。历史 stress 按同一产品实际天数重施于现敞口，residual_test 为未估部分实测，期限不匹配不能外推。' +
+        compare:'prior_ranking 是同一计划日的已采纳比较。重评条件，不照抄旧价。首选不变但最强备选或条件金额变化时，核明经济依据并在 member_reviews 用 REVISE 说明。先答在正常交割可退出的情形下，当前用途、增量和风险哪一边更有利。历史 stress 按同一产品实际天数重施于现敞口，residual_test 为未估部分实测，期限不匹配不能外推。' +
           '缺净价不妨碍比较有事实支持的风险取舍。主动等待须有更好的当下用款方案或实际风险代价，报价缺口本身不能推出等。' +
           'monthly.before_costs 是已估腿费前变化，' +
           'current.full_minus 是现时同费率下足额减各档，缺项只算打平门槛。drivers 可核风险，但压力损失本身不能指定行动。' +
@@ -1812,7 +1835,7 @@
         open_orders:'work.planning_funds.spot_settlement.open',
         prior_topup_sources:Object.fromEntries(Object.entries(view.work.prior_topup?.groups || {})
           .map(([key,row])=>[key,row.decisive_source ?? null])),
-        member_review:'用本次各组 recovery.basis.source 对照 prior_topup_sources，换关键产品或改变条款时在 member_reviews 说明。不能仅记 REPRICE。复用只用 CONTINUE、READY 或 UNRESOLVED。'};
+        member_review:'定投用 prior_ranking 核同一计划日的最强备选和条件档。首选不变但备选金额或条件金额变化时，核原条件去留和证据，在 member_reviews 用 REVISE 说明经济理由。用本次各组 recovery.basis.source 对照 prior_topup_sources，换关键产品或改变条款时在 member_reviews 说明。不能仅记 REPRICE。复用只用 CONTINUE、READY 或 UNRESOLVED。'};
     }
     // Only project the reading copy. Keep timestamps as keys and retain
     // nulls, the exact source mapping and every venue-specific column.
@@ -3341,7 +3364,10 @@
       const delta = body.compensation, problems = issues;
       for (const entry of body.decisions) {
         const r=entry.result || {}, k=entry.subject;
-        if (monthly.has(k)) monthlyReferences(w,entry,problems);
+        if (monthly.has(k)) {
+          monthlyReferences(w,entry,problems);
+          monthlyChange(w,entry,reviews[k],problems);
+        }
         const testRisk=(key,source,trade)=>{
           if (!trade) return;
           const screen=w.policies?.[key]?.planning_screen;

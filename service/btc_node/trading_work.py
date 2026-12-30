@@ -405,6 +405,7 @@ def _previous(record):
         previous['comparison_at_price'] = select(result['comparison_at_price'], 'holding_period', 'horizon',
                                                   'switch_when', 'branches', 'checkpoint')
         previous['runner_up_amount'] = result.get('runner_up_amount')
+        previous['currency'] = (payload.get('policy') or {}).get('currency')
     return previous
 
 

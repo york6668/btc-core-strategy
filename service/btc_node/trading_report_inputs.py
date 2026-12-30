@@ -691,7 +691,7 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
         if previous.get('input_review'):
             member['input_review'] = previous['input_review']
         if 'relation' in previous:
-            member['previous_choice_review'] = _fields(previous, ('previous', 'relation', 'reason'))
+            member['previous_choice_review'] = _fields(previous, ('previous', 'relation', 'reason', 'alternative_changes'))
         if subject == POSITION_SUBJECT:
             member.update(direction=position_line, decision_paragraph=position_choice(choice)['reason'],
                           previous_display=_fields(previous_position or {}, ('report_id', 'decision', 'action', 'value_zone', 'cover_timing')))
