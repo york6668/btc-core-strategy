@@ -1392,7 +1392,11 @@
       return Object.fromEntries(scope.required.map(asset=>{
         const options = valuations.filter(([,assets])=>assets.includes(asset)).map(([source])=>({source,
           ...(scope.exit_test?.[source]?.includes(asset) ? {requires:'robustness',compare:'economic_exits.'+asset} : {})}));
-        for (const [source,group] of marks) if (Object.hasOwn(group,asset))
+        // Prefer this instrument's own mark over borrowing the return
+        // of a peer. A proxy remains an explicit author choice.
+        const eligible=marks.filter(([,group])=>Object.hasOwn(group,asset));
+        eligible.sort(([,a],[,b])=>Number(!!a[asset].index_proxy)-Number(!!b[asset].index_proxy));
+        for (const [source,group] of eligible)
           options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD'});
         for (const [source,assets] of Object.entries(scope.by_thesis || {}))
           if (assets.includes(asset)) options.push({basis:'HOLDING_PURPOSE',source,only:'HOLD',requires:'robustness'});
@@ -1535,6 +1539,7 @@
           '按价格和风险独立选本期金额、额外首批或主动等待、存量保留或减量，列明强备选及改判点。' +
           'wallet_fact 全量在现货可用时，用 spot_sales 的同量净回款对比保留，不能沿用旧抵押或小额余额。试算不代表成交或兑付。' +
           'wallet_tests 按钱包比较同量参考净值，planning_ceiling 已含在理财钱包内，未扣赎回成本。receipts 是历史入账。' +
+          'RWUSD 按已核抵押用途和同量赎回比较。settled 为历史扣款和实际入账配对，at_previous_rates_usdc 只作情景，超出旧规模单列。钱包数量、抵押用途、可划转额和实收分别判断。' +
           'one_block 仅本区块执行费，不等于长期持有需求。TRX 的 network 比较非重叠日均，活跃地址不等于付费用户。' +
           '列名 listed 给同分钟一枚比一股的费前价格区间，历史换股单位不证明现行比例、权利或可兑换。' +
           '完整经营原件取 .operations，完整档取 q.detail(组)，约束和写法见 h.sheet(p)。'};
@@ -2667,6 +2672,8 @@
         evidence:[...evidence,...(pricing?.evidence || [])]};
     }
 
+    const boundSizing = new WeakMap();
+    const sizingScope = group => JSON.stringify([group.books,group.funding_basis,group.sizes]);
     function tactical(view,subject,raw,pricing) {
       const w=view?.work, p=w?.policies?.[subject], r=copy(raw), recovery=r?.recovery;
       if (p?.kind!=='MONTHLY' || !recovery || !r.decision)
@@ -2684,6 +2691,13 @@
           throw Error('只能绑定选中且已测算的比较档 '+subject);
         r.books ??= measured.books;
         if (measured.sizing_basis) r.funding_basis ??= measured.sizing_basis;
+        if (view.changes?.key && JSON.stringify(r.books)===JSON.stringify(measured.books) &&
+            r.funding_basis===measured.sizing_basis && r.sizes.every(s=>Object.keys(s).length===1)) {
+          // Hold the original constraints only for this in-memory object.
+          // New prices, sizes or loss budgets still get full service checks.
+          boundSizing.set(r,{key:view.changes.key,subject,scope:sizingScope(r),
+            cases:measured.cases.map(c=>({pct:c.pct,blocked:[...(c.conditional_requirements?.blocked_by || [])]}))});
+        }
       }
       return r;
     }
@@ -3011,6 +3025,16 @@
               (s.unestablished?.length ? '部分已建立时可选 PARTIAL。' : '本组各项均有经济原件。'));
           if (s && g?.economics?.thesis==='PARTIAL' && (!s.unestablished?.length || !Object.keys(s.observed).length))
             problems.push(name+' PARTIAL 只适用于部分持有依据尚未建立');
+          const measured=boundSizing.get(g), trial=g?.recovery?.conditional_pct;
+          if (trial!=null && measured?.key===key && measured.subject===name &&
+              measured.scope===sizingScope(g) && !g.recovery.loss_capacity && !g.basket_comparison) {
+            const target=measured.cases.find(c=>Number(c.pct)===Number(trial));
+            if (!target || !g.sizes.some(s=>Number(s.pct)===Number(trial)))
+              problems.push(name+' 的 conditional_pct 只能选入本次已经比较的档位');
+            else if (target.blocked.length)
+              problems.push(name+' 的 '+trial+'% 比较档不能作为条件金额（'+target.blocked.join('、')+
+                '）。保留实测 sizes，另选有价值和续批依据的可行档，或删除 conditional_pct 后说明独立首选或实际冲突');
+          }
           testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff);
         }
       }
@@ -3040,8 +3064,16 @@
         if (['REDUCE','HOLD'].includes(row.decision) && row.assets?.some(a=>scope.exit_test?.[row.source]?.includes(a)) &&
             !row.robustness?.trim?.())
           problems.push(name+' 用 robustness 说明较有利的净退出、已核持仓风险和保留价值如何改变选择');
-        if (row.basis==='ACCOUNT_MARK' && row.assets?.length!==1)
-          problems.push(name+' 按资产逐项比较账户现值，分开提交 ACCOUNT_MARK');
+        if (row.basis==='ACCOUNT_MARK' || 'index_proxy' in row) {
+          const asset=row.assets?.[0], mark=scope.by_account_mark?.[row.source]?.[asset];
+          if (row.assets?.length!==1 || row.decision!=='HOLD' || row.basis!=='ACCOUNT_MARK' ||
+              !mark || row.index_proxy!==mark.index_proxy) {
+            const options=Object.entries(scope.by_account_mark || {}).filter(([,v])=>v[asset])
+              .map(([key,v])=>key+(v[asset].index_proxy ? ' 配 index_proxy='+v[asset].index_proxy : ' 不填 index_proxy'));
+            problems.push(name+' 按资产逐项比较账户现值。ACCOUNT_MARK 仅支持单项 HOLD。'+
+              (options.length ? '按实际依据选 '+options.join(' 或 ') : '该项无适用的账户估值，查 spotOptions'));
+          }
+        }
       }
       if (problems.length) throw error('NOT_SUBMITTED','portfolio_decision',problems.join('。'));
       const entries = body.decisions.map(item => decision(w,w.members[item.subject],item));

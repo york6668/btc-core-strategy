@@ -578,7 +578,61 @@ def signed_inventory(ledger):
     return result
 
 
-def components(web, scope, *, gaps=None):
+def _empty_margin_inventory(web, scope, asset, prior, opened, at):
+    """Reconcile a missing old spot/margin asset against a complete current receipt.
+
+    This is only a balance in the signed main-account perimeter. The change
+    says nothing about a sale, proceeds, a redemption or its destination.
+    """
+    api, futures = web.get('main_api') or {}, web.get('readonly_api') or {}
+    main = api.get('wallets') or {}
+    rows = main.get('rows') or {}
+    margin = futures.get('margin_assets') or {}
+    statement = (margin.get('assets') or {}).get(asset) or {}
+    overview = web.get('overview') or {}
+    bots = web.get('trading_bots') or {}
+    old = prior.get('wallets') or {}
+    spot = (api.get('scopes') or {}).get('spot.account') or {}
+    required = WALLETS.keys() | {'Copy Trading', 'Cross Margin', 'Isolated Margin', 'Options'}
+    # Check the actual wallet balance, never multi-asset purchasing power.
+    if (not opened or not at or not prior.get('wallets_complete') or not old
+            or not overview.get('complete') or not overview.get('unfiltered')
+            or not prior.get('as_of') or millis(prior['as_of']) >= millis(opened)
+            or not set(old) <= {'现货账户', '合约账户（U本位）'}
+            or '合约账户（U本位）' not in old or statement.get('asset') != asset
+            or statement.get('wallet_balance') is None or Decimal(statement['wallet_balance']) != 0
+            or api.get('source') != SPOT_TOOL or not scope.get('receipt_digest')
+            or futures.get('channel') != 'MACOS_KEYCHAIN'
+            or not api.get('completed_at') or api['completed_at'] != futures.get('completed_at')
+            or millis(api['completed_at']) > millis(at)
+            or not spot.get('requested_at') or spot.get('requested_at') != scope.get('requested_at')
+            or spot.get('as_of') != scope.get('as_of') or spot.get('count') is None or spot.get('gap')
+            or asset in scope['view']['balances'] or 'LD' + asset in scope['view']['balances']
+            or not required <= rows.keys()
+            or scope.get('arguments') != {'scope': 'spot.account'}
+            or spot['count'] < len(scope['view']['balances'])
+            or any(r.get('wallet_asset') == asset or r.get('wallet_asset') == 'EQ_' + asset
+                   for r in rows['Funding'].get('assets', {}).values())
+            or 'EQ_' + asset in (rows['Funding'].get('assets') or {})
+            or any(k not in rows or rows[k].get('active') is not True for k in ('Spot', 'USDⓈ-M Futures'))
+            or any('assets' not in w or w.get('gap') for w in rows.values())
+            or 'assets' not in bots or any('quantity' not in r for r in bots['assets'].values())):
+        return
+    for name in ('flexible', 'locked'):
+        product = api.get(name) or {}
+        if 'rows' not in product or any(r.get('asset') in (asset, 'LD' + asset) for r in product['rows'].values()):
+            return
+    for part in (margin, spot, main, api['flexible'], api['locked']):
+        if (part.get('gap') or not part.get('requested_at') or not part.get('as_of')
+                or not millis(opened) <= millis(part['requested_at']) <= millis(part['as_of']) <= millis(api['completed_at'])):
+            return
+    if not millis(margin['as_of']) <= millis(spot['as_of']) <= millis(main['as_of']):
+        return
+    return {'basis': 'SIGNED_WALLET_INVENTORY', 'wallet_count': len(rows) + 1,
+            'margin_at': margin['as_of'], 'spot_at': spot['as_of'], 'wallets_at': main['as_of']}
+
+
+def components(web, scope, *, gaps=None, opened=None, at=None):
     gaps = {} if gaps is None else gaps
     api = web.get('main_api') or {}
     wallets = api.get('wallets') or {}
@@ -658,7 +712,12 @@ def components(web, scope, *, gaps=None):
                       **({'wallet_asset': r[asset]['wallet_asset']} if 'wallet_asset' in r[asset] else {})}
                   for k, r in parts.items() if asset in r}
         if not series and prior and Decimal(prior['quantity']):
-            gaps[asset] = 'WALLET_BALANCE_MISSING'
+            proof = _empty_margin_inventory(web, scope, asset, prior, opened, at)
+            if not proof:
+                gaps[asset] = 'WALLET_BALANCE_MISSING'
+            else:
+                result[asset] = {'wallets': {}, 'quantity': '0', 'as_of': wallets['as_of'],
+                                 'empty_scope': proof}
             continue
         if '现货账户' in series:
             series['现货账户']['available'] = current.get('free', '0')

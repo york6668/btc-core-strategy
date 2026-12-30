@@ -539,7 +539,10 @@ def _rate_expectation(terms, evidence, at):
     """Keep a shared discount-rate baseline with the prices for which it was known."""
     if not isinstance(terms, dict):
         raise ValueError('rate_expectation needs the asset valuation cutoff and its public basis')
-    cutoff = _time(terms.get('as_of'), 'asset valuation cutoff')
+    try:
+        cutoff = _time(terms.get('as_of'), 'asset valuation cutoff')
+    except ValueError as exc:
+        raise ValueError('rate_expectation.as_of 需给估值实际截止时刻和时区，不能只给日期') from exc
     sources = _evidence(terms.get('evidence'))
     assets = terms.get('assets')
     if (cutoff > millis(at) or any(ref not in evidence for ref in sources) or not isinstance(assets, list)
@@ -1072,6 +1075,24 @@ def require_thesis_scope(result):
                        'give its economic reason in result.unlinked_theses[key]. Unassessed: ' + ', '.join(missing))
 
 
+def _valuation_scope(valuations, theses, unrelated):
+    # Dependencies are explicit inputs. Check their coverage even when a
+    # product's observation is incomplete. Invalid keys still fail _valuation.
+    if not valuations:
+        return {}
+    links = {}
+    for product, item in valuations.items():
+        keys = item.get('thesis_keys') if isinstance(item, dict) else None
+        links[product] = {'thesis_keys': [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else []}
+    scope = {'valuations': links, 'theses': theses or {}}
+    if not isinstance(unrelated, dict) or unrelated.keys() - set(unscoped_theses(scope)):
+        raise ValueError('only a current thesis not cited by any product may be listed in unlinked_theses')
+    scope['unlinked_theses'] = {key: _text(why, 'why this thesis affects no product valuation')
+                                for key, why in unrelated.items()}
+    require_thesis_scope(scope)
+    return scope['unlinked_theses']
+
+
 def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None,
                  fund_histories=None, previous=None):
     scenario_sources = {}
@@ -1111,7 +1132,10 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     condition_ids = {condition['id'] for condition in horizon['conditions']}
     verified = check_fields({
         'findings': lambda: public_findings(result, assessments, arguments, horizon['conditions']),
-        'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses, run['known_at'])
+        'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses, run['known_at']),
+        'rate_expectation': lambda: (_rate_expectation(result['rate_expectation'], evidence, run['known_at'])
+                                     if result.get('rate_expectation') is not None else None),
+        'thesis_keys': lambda: _valuation_scope(valuations, theses, result.get('unlinked_theses', {}))
     })
     from . import trading_hedge
     findings = verified['findings']
@@ -1132,8 +1156,8 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     require_consistent_fund_flows(judgement)
     if event_comparisons:
         judgement['event_comparisons'] = event_comparisons
-    if result.get('rate_expectation') is not None:
-        judgement['rate_expectation'] = _rate_expectation(result['rate_expectation'], evidence, run['known_at'])
+    if verified['rate_expectation'] is not None:
+        judgement['rate_expectation'] = verified['rate_expectation']
     if theses:
         judgement['theses'] = theses
         evidence = valuation_evidence
@@ -1147,12 +1171,9 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                 prior = economic_inputs.prior_drivers(previous, asset)
                 drivers['progress'] = economic_inputs.progress(asset, prior, drivers['gaps'], drivers.get('operating_test'))
         evidence = trading_valuation.bind_fund_history(verified['valuations'], fund_histories or {}, evidence)
-        unrelated = result.get('unlinked_theses', {})
-        if not isinstance(unrelated, dict) or unrelated.keys() - set(unscoped_theses(judgement)):
-            raise ValueError('only a current thesis not cited by any product may be listed in unlinked_theses')
-        if unrelated:
-            judgement['unlinked_theses'] = {key: _text(why, 'why this thesis affects no product valuation')
-                                            for key, why in unrelated.items()}
+        if verified['thesis_keys']:
+            judgement['unlinked_theses'] = verified['thesis_keys']
+        # Recheck the actual normalized rows before binding the thesis evidence.
         require_thesis_scope(judgement)
         for key, ref in judgement.get('theses', {}).items():
             row = trading_theses.bound(database, ref, run['known_at'])

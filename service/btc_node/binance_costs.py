@@ -860,7 +860,7 @@ def account_income(ledger, end):
                                             'known_usd': ZERO, 'unpriced': 0,
                                             'first_at': r['time']})
             item['first_at'] = min(item['first_at'], r['time'])
-            if name == 'BFUSD Daily Reward' or name.startswith('Simple Earn '):
+            if name in ('BFUSD Daily Reward', 'RWUSD - Distribution') or name.startswith('Simple Earn '):
                 # Do not date all past receipts at the latest account refresh.
                 # The same earnings category can contain several assets.
                 periods = item.setdefault('reward_observations', {})
@@ -892,7 +892,7 @@ def trading_fees(ledger, end, contract):
     native = defaultdict(Decimal)
     usd = ZERO
     missing = 0
-    redeemed = 0
+    redeemed = []
     redemption_fees = ZERO
     for scope in ('spot_trades', 'bot_trades', 'stock_orders'):
         for fill in ledger.get('finance', {}).get(scope, {}).get('records', {}).values():
@@ -912,11 +912,13 @@ def trading_fees(ledger, end, contract):
                     missing += 1
                 else:
                     usd += value
-    for order, _, (_, at) in settled_redemptions(ledger.get('finance', {})):
+    for order, (_, debit), (_, at) in settled_redemptions(ledger.get('finance', {})):
         fee = Decimal(order['fee'])
         if utc(at) > utc(end):
             continue
-        redeemed += 1
+        # Actual paired cash entries only. The observed fee is not a
+        # current quote and the time between postings is not a promise.
+        redeemed.append((at, Decimal(order['gross']), fee, int((utc(at) - utc(debit)).total_seconds())))
         if fee:
             redemption_fees += fee
             native['USDC'] += fee
@@ -925,12 +927,20 @@ def trading_fees(ledger, end, contract):
                 missing += 1
             else:
                 usd += value
+    if redeemed:
+        dates, gross, _, times = zip(*redeemed)
+        rates = [100 * fee / units for _, units, fee, _ in redeemed]
+        history = {'count': len(redeemed), 'fee_usdc': num(redemption_fees),
+                   'first_credit': min(dates, key=utc), 'last_credit': max(dates, key=utc),
+                   'gross_range': [num(min(gross)), num(max(gross))],
+                   'fee_pct_range': [num(min(rates)), num(max(rates))],
+                   'posting_seconds': [min(times), max(times)]}
     futures = contract.get('Fee', {})
     for unit, amount in futures.get('original', {}).items():
         native[unit] -= Decimal(amount)
     return {'original': {u: num(q) for u, q in native.items()}, 'known_usd': num(usd - Decimal(futures.get('known_usd', '0'))),
             'unpriced_or_missing': missing + futures.get('unpriced', 0),
-            **({'rwusd_redemptions': {'count': redeemed, 'fee_usdc': num(redemption_fees)}} if redeemed else {})}
+            **({'rwusd_redemptions': history} if redeemed else {})}
 
 
 def history_coverage(finance, asset, equity, end):

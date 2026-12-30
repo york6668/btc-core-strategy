@@ -126,10 +126,12 @@ def valuation_review(context, changes):
             **({'products': products,
                 'product_review': '逐项写 valuations[产品]={assessment,basis,price_implication,holding_case:'
                                   '{state,horizon,transmission,countercase},holding_value_gap}，可定价用 holding_estimate 替代缺口。'
-                                  '原件变化要重评。省略 reference 和 observation 时绑定表内收盘和实测值。'
+                                  '仅 products 内的标的可省 reference 和 holding_case.observation，绑定表内收盘和实测值。'
                                   '偏离面值、成交区间、供给和活动均不保证未来回款。'} if products else {}),
             'directions': '逐项重估 driver_inputs。value_drivers 写判断与证据，省略自动绑定的 entry。'
                           'return_pct 无法量化填 null，0 仅测打平。return_basis 写缺口或同期限回报依据。'
+                          '其他标的完整重评须给 holding_case.observation，仍适用才引 valuation_facts[名称].observation。'
+                          '逐项核 thesis_keys，确无关联才写 unlinked_theses。rate_expectation.as_of 给带时区的实际截止时刻。'
                           '产品估值放 valuations，其他独立判断只用 assessments[名称]=正文。',
             **({'reviewed': 'Nonempty string per product explaining why its prior premise still holds. '
                             'Put changed fields next to reviewed, never inside it.'} if reviewable else {})}

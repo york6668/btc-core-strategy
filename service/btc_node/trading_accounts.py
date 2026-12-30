@@ -594,7 +594,8 @@ def spot_totals_refresh(db, run, material, web, bots):
     from .binance_spot import SPOT_TOOL, components
     wallet_gaps = {}
     if spot.get('tool') == SPOT_TOOL:
-        spot['verified_wallets'] = components(web, spot, gaps=wallet_gaps)
+        spot['verified_wallets'] = components(
+            web, spot, gaps=wallet_gaps, opened=material['market_review']['assessed_at'], at=run['known_at'])
     spot['quantity_changes'] = _spot_changes(overview, spot, previous)
     current = spot if spot.get('view') else spot.get('last_success') or {}
     gaps = {}
@@ -652,7 +653,8 @@ def _cash_floor(db, run, material, scope, market, web):
     # The preview and final calculation must see the same wallet components and fills.
     from .binance_spot import SPOT_TOOL, components
     if spot.get('tool') == SPOT_TOOL:
-        spot['verified_wallets'] = components(web, spot, gaps={})
+        spot['verified_wallets'] = components(
+            web, spot, gaps={}, opened=material['market_review']['assessed_at'], at=run['known_at'])
     ledger = dict(web)
     if ledger.get('main_api') and (spot.get('tool') == SPOT_TOOL or 'spot_open' not in ledger):
         merge_payments(ledger)
@@ -887,7 +889,9 @@ def import_snapshot(db, run, material, *, checks):
             if web['payload'].get('main_api', {}).get('origin', {}).get('run_id') != 'local:' + scopes['main_spot']['receipt_digest']:
                 raise Conflict(PREVIEW_CHANGED)
             wallet_gaps = {}
-            scopes['main_spot']['verified_wallets'] = components(payload['web'], scopes['main_spot'], gaps=wallet_gaps)
+            scopes['main_spot']['verified_wallets'] = components(
+                payload['web'], scopes['main_spot'], gaps=wallet_gaps,
+                opened=payload['account_window_start'], at=run['known_at'])
             if wallet_gaps:
                 scopes['main_spot']['wallet_gaps'] = wallet_gaps
         elif api_origin.get('binding') != fingerprint(run['ref'].encode()):

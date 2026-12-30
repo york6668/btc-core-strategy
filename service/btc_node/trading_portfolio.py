@@ -181,11 +181,21 @@ def holding_scenarios(view, selected, at):
 
 
 def _size_conversion(view, asset, position, source, at):
-    """Validate both clocks of a converted account mark for sub-cent sizing only."""
+    """Bind both clocks of an account valuation. Never infer an executable exit."""
     from . import binance_costs, binance_prices
     marks = view.get('valuation_marks') or {}
     book = marks.get(asset) or {}
     fx = marks.get('USDT') or {}
+    if asset == 'RWUSD':
+        # Gross redemption terms use a contemporaneous USDC mark. This
+        # instrument has no RWUSDUSDT sale book in the accounting path.
+        underlying = marks.get('USDC')
+        source = binance_prices.RWUSD_TERMS
+        if (not isinstance(underlying, dict)
+                or underlying.get('source') != binance_prices.spot_book_url('USDCUSDT')
+                or book != {**underlying, 'source': source, 'underlying_source': underlying['source'],
+                            'redemption_asset': 'USDC', 'gross_units': '1'}):
+            return None
     if (not isinstance(book, dict) or not isinstance(fx, dict)
             or book.get('currency') != 'USDT' or fx.get('currency') != 'USD'
             or book.get('source') != source or position.get('mark_source') != source
@@ -248,7 +258,7 @@ def _observed_position(view, asset, *, session=None, at=None, size_only=False, c
         mark = view.get('valuation_marks', {}).get(asset, {})
         if not isinstance(mark, dict):
             return None
-        if (pos.get('mark_source') == source or mark.get('currency') == 'USDT'
+        if (asset == 'RWUSD' or pos.get('mark_source') == source or mark.get('currency') == 'USDT'
                 or utc(pos['mark_as_of']) < utc(start)):
             conversion = _size_conversion(view, asset, pos, source, at)
             if not conversion:

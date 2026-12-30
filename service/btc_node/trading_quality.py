@@ -228,6 +228,33 @@ def wallet_conflicts(portfolio, members, *, at=None):
     return conflicts
 
 
+def _redemption_use(mark, qty, wallets, costs, at):
+    """Measure the verified margin use against gross redemption and past net receipts."""
+    margin = wallets.get('margin') or {}
+    if (not margin.get('as_of') or millis(margin['as_of']) > millis(at)
+            or margin.get('eligible') is not True or not 0 < Decimal(margin['wallet_units']) <= qty):
+        return
+    terms = {'source': mark['source'], 'use': 'MARGIN_ELIGIBLE', 'unit': mark['redemption_asset'],
+             'gross_units': mark['gross_units'], 'margin_units': margin['wallet_units'],
+             'comparison_only': True, 'requires': ['MARGIN_RELEASE', 'TRANSFER_LIMIT', 'REDEMPTION_LIMIT',
+                                                    'NET_RECEIPT', 'CREDIT_TIME']}
+    history = (costs.get('fees') or {}).get('rwusd_redemptions') or {}
+    if (history.get('last_credit') and millis(history['last_credit']) <= millis(at)
+            and len(history.get('fee_pct_range', ())) == 2):
+        terms['settled'] = history
+        lo, hi = map(Decimal, history['fee_pct_range'])
+        units = Decimal(margin['wallet_units'])
+        if 0 <= lo <= hi < 100:
+            terms['at_previous_rates_usdc'] = [dec._amount_text(units * (1 - rate / 100)) for rate in (hi, lo)]
+            low, high = map(Decimal, history['gross_range'])
+            terms['within_previous_sizes'] = low <= units <= high
+    reward = (costs.get('booked_cash_results') or {}).get('RWUSD - Distribution') or {}
+    period = (reward.get('reward_observations') or {}).get('RWUSD') or {}
+    if period.get('last_at') and millis(period['last_at']) <= millis(at):
+        terms['booked_reward'] = {'original': {'RWUSD': reward['original']['RWUSD']}, **period}
+    return terms
+
+
 def economic_exits(view, snapshot, at, *, account=None):
     """Mark an existing exposure and an explicit competing use, not a sale receipt.
 
@@ -282,6 +309,12 @@ def economic_exits(view, snapshot, at, *, account=None):
         else:
             base['wallet_tests'] = _release_tests(routes, qty, mark, fees)
         costs = (view.get('risk_account') or {}).get('cost_account') or {}
+        if asset == 'RWUSD':
+            if not sample and (use := _redemption_use(view['valuation_marks'][asset], qty, wallets, costs, at)):
+                base['observation'] = use
+                base['wallet_tests']['margin']['requires'] = use['requires']
+            x[asset] = base
+            continue
         rewards = {kind: data['original'][asset] for kind, data in (costs.get('booked_cash_results') or {}).items()
                    if kind.startswith('Simple Earn ') and asset in (data.get('original') or {})}
         if rewards:
@@ -433,6 +466,11 @@ def conflict_evidence(market, view, at):
                         'PER_DAY', network['activity_source'], day, held=True)
             add(asset, 'issuance_90d_net_over_stock_pct', obs.get('issuance_90d_net_over_stock_pct'),
                 'PERCENT', (obs.get('supply') or {}).get('source'), day, held=True)
+        settled = obs.get('settled') or {}
+        if (settled.get('last_credit') and millis(settled['last_credit']) <= millis(at)
+                and settled.get('fee_pct_range')):
+            add(asset, 'historical_exit_fee', settled['fee_pct_range'], 'PERCENT', view.get('snapshot'),
+                {k: settled[k] for k in ('first_credit', 'last_credit', 'count', 'gross_range')}, held=True)
         reward = obs.get('booked_reward') or {}
         if reward.get('first_at') and millis(reward['first_at']) <= millis(at):
             add(asset, 'booked_reward', (reward.get('original') or {}).get(asset), asset,
@@ -698,6 +736,8 @@ def _observed_basis(asset, market, view, at):
             data['use'] = [obs['day'], bool(obs.get('network')), obs.get('below_par_days')]
         if economic.get('receipts'):
             data['reward_end'] = {k: r.get('last_at') for k, r in economic['receipts'].items()}
+        if obs.get('use') == 'MARGIN_ELIGIBLE':
+            data['redemption'] = [obs['unit'], obs['gross_units'], (obs.get('settled') or {}).get('last_credit')]
         if (obs.get('booked_reward') or {}).get('last_at'):
             data['reward_at'] = obs['booked_reward']['last_at']
     return identity(asset, data) if data else None
