@@ -2131,6 +2131,23 @@ def value_corrections(before, prior, current, passage):
     return corrections
 
 
+def _observed_exit(row):
+    check = ((row.get('economics') or {}).get('access') or {}).get('EXIT') or {}
+    if check.get('status') != 'PARTIAL' or check.get('evidence_for') != 'TRADING':
+        return None
+    evidence = check.get('evidence', {})
+    phrases = []
+    for key, text in (('spot_bid', '同币种买盘'), ('posted_sales', '历史卖出到账'),
+                      ('regular_ask', '正常盘卖一'), ('cash_settlement', '历史证券交割')):
+        names = [a for a, proof in evidence.items() if proof == key]
+        if names:
+            names.sort()
+            prefix = '' if set(names) == set(row['weights']) else '、'.join(names) + '的'
+            phrases.append(prefix + text)
+    if phrases:
+        return '退出参考包括' + '、'.join(phrases) + '，仅凭这些记录无法确定本次可卖数量和净额'
+
+
 def group_update(before, plan):
     """One quote per member, derived only from groups that changed since actual display."""
     if not before or not plan.get('groups'):
@@ -2142,14 +2159,14 @@ def group_update(before, plan):
     fields = set().union(*changes.values())
     impact = ('PLAN' if fields & (_INSTRUCTIONS | {'membership', 'conditional_amount'}) else
               'RISK' if fields & _RISKS else 'VALUE')
-    lines = []
+    lines, exits = [], {}
     for subject, diff in changes.items():
         left, right = comparable_group(before.get(subject, {})), comparable_group(after.get(subject, {}))
         name = (right or left)['label']
         if 'membership' in diff:
             lines.append(name + ('本次纳入补仓判断。' if right else '已退出本次补仓范围。'))
             continue
-        notes = []
+        notes, sale = [], None
         if 'conditional_amount' in diff:
             notes.append(f"条件金额为 {right['conditional_amount']} {right['currency']}，未占款")
         if diff & _INSTRUCTIONS:
@@ -2180,7 +2197,9 @@ def group_update(before, plan):
                     items = ['支付能力' if key == 'funding' else key for key in status]
                     notes.append(label + '受限于' + '、'.join(items))
                 elif status:
-                    if k == 'EXPOSURE' and status == 'INCOMPLETE':
+                    if k == 'EXIT' and status == 'PARTIAL' and (sale := _observed_exit(plan['groups'][subject])):
+                        notes.append(sale)
+                    elif k == 'EXPOSURE' and status == 'INCOMPLETE':
                         notes.append('无法合计存量与本批的压力损失')
                     else:
                         notes.append(label + {'BLOCKED': '受阻', 'PARTIAL': '仅部分有据', 'NO_CAPACITY': '不足',
@@ -2205,8 +2224,11 @@ def group_update(before, plan):
                         right.get('funding_basis'), '未设条件档'))
                 if 'assessment' in diff and not notes:
                     notes.append('补仓限制改为' + _constraint_label(right['assessment']))
-        if notes:
+        if sale and notes == [sale]:
+            exits.setdefault(sale, []).append(name)
+        elif notes:
             lines.append(name + '的' + '，'.join(notes) + '。')
+    lines.extend('、'.join(names) + '的' + detail + '。' for detail, names in exits.items())
     return (impact, ''.join(lines)) if lines else None
 
 

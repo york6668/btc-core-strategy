@@ -588,7 +588,10 @@ def issues(portfolio, members, *, at=None, observations=None):
             decisions[subject] = data
             risk_choices['monthly/' + subject] = data.get('comparison_at_price') or {}
         elif payload['policy']['kind'] == 'TOPUP':
+            from .trading_access import missed_exit_evidence
             for name, group in data.get('topup', {}).get('groups', {}).items():
+                if missed := missed_exit_evidence(group):
+                    errors.append('、'.join(missed) + ' 已有场内交易资料，按本组原件重核退出。兑换和赎回分别判断')
                 risk_choices['topup/' + name] = group.get('recovery') or {}
     # A common trigger may matter to both activities, but a condition for
     # changing the next contribution cannot explain today's marginal lot.

@@ -1575,6 +1575,7 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
     topup_plan = result.get('topup') or {}
     if not frozen_display and payload['policy'].get('opportunity_basis') == 'DISCOUNT_RECOVERY':
         from .trading_recovery import adopted_criteria
+        from .trading_access import missed_exit_evidence
         if topup_plan.get('decision_version') != 3:
             return {**state, 'status': 'NEEDS_REVIEW', 'review_dated_cash_and_entire_basket': True}
         if any(row.get('reserve_until') and millis(row['reserve_until']) <= millis(run['known_at'])
@@ -1583,8 +1584,9 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
         for group in topup_plan.get('groups', {}).values():
             recovery = group.get('recovery', {})
             factors = group.get('economics')
-            if not factors or any(c.get('valid_until') and millis(c['valid_until']) <= millis(run['known_at'])
-                                  for c in factors['access'].values()):
+            if not factors or missed_exit_evidence(group) or any(
+                    c.get('valid_until') and millis(c['valid_until']) <= millis(run['known_at'])
+                    for c in factors['access'].values()):
                 return {**state, 'status': 'NEEDS_REVIEW', 'review_access_and_exit': True}
             if 'assessment' not in recovery:
                 return {**state, 'status': 'NEEDS_REVIEW', 'distinguish_missing_value_from_waiting': True}

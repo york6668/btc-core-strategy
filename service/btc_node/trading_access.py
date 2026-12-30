@@ -197,6 +197,25 @@ def observations(policy, basket, at, books=None):
     return result
 
 
+def _sale_facts(observed, assets):
+    proof = {}
+    for asset in assets:
+        item = observed.get(asset) or {}
+        for name in ('spot_bid', 'posted_sales', 'regular_ask', 'cash_settlement'):
+            if item.get(name):
+                proof[asset] = name
+                break
+    return proof
+
+
+def missed_exit_evidence(group):
+    """Identify existing trading facts discarded by an unresolved exit review."""
+    check = ((group.get('economics') or {}).get('access') or {}).get('EXIT') or {}
+    if check.get('status') != 'UNKNOWN':
+        return []
+    return sorted(_sale_facts(group.get('product_observations') or {}, check.get('assets', ())))
+
+
 def split_limits(checks, observed, questions):
     """Only split a check when there is genuine evidence on that question.
 
@@ -207,18 +226,18 @@ def split_limits(checks, observed, questions):
         if check['status'] != 'UNKNOWN':
             continue
         proven = {}
-        for asset in check['assets']:
-            item = observed.get(asset) or {}
-            if kind == 'CREDIT' and 'PERFORMANCE' in check['gaps']:
+        if kind == 'EXIT':
+            # A question about conversion or redemption cannot erase
+            # observations of the independent sale route for this asset.
+            # Preserve unproven terms even when that route is visible.
+            proven = _sale_facts(observed, check['assets'])
+        elif kind == 'CREDIT' and 'PERFORMANCE' in check['gaps']:
+            for asset in check['assets']:
+                item = observed.get(asset) or {}
                 if item.get('cash_settlement'):
                     proven[asset] = 'cash_settlement'
                 elif item.get('posted_sales'):
                     proven[asset] = 'posted_sales'
-            if kind == 'EXIT' and 'TRADING' in check['gaps']:
-                for key in ('spot_bid', 'regular_ask', 'cash_settlement', 'posted_sales'):
-                    if item.get(key):
-                        proven[asset] = key
-                        break
         if not proven:
             continue
         check.update(status='PARTIAL', evidence=proven)
@@ -233,6 +252,7 @@ def split_limits(checks, observed, questions):
                     detail += '、'.join(names) + f' 的 {n} 笔{proof}。'
             detail += '不能推定未来履约或兑付保障。'
         else:
+            check['evidence_for'] = 'TRADING'
             scope = {'spot_bid': '已核同对买盘及交易规则，仍须确认账户卖出权限与整笔净额',
                      'regular_ask': '已核正常盘卖一及交易规则，缺同量退出依据',
                      'cash_settlement': '已核历史证券交割，当前卖出通道另核',
@@ -242,7 +262,10 @@ def split_limits(checks, observed, questions):
         residual = {'TRADING': '本账户当期对该产品的卖出权限、限制和可成交数量',
                     'PERFORMANCE': '该对手方当前的履约能力和整改情况'}
         scope = '、'.join(check['assets'])
-        open_items = '、'.join(residual.get(k, questions[kind][k]) for k in check['gaps'])
+        gaps = check['gaps']
+        if kind == 'EXIT' and 'TRADING' not in gaps:
+            gaps = ['TRADING', *gaps]
+        open_items = '、'.join(residual.get(k, questions[kind][k]) for k in gaps)
         check.update(reason=detail + f'{scope} 仍缺{open_items}的依据。',
                      recheck=f'核对适用于 {scope} 的{open_items}。实际成交和交割只作历史对照。')
     return checks
