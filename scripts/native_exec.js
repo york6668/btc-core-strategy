@@ -1684,6 +1684,10 @@
         r.action==='REUSE_UNLESS_CHANGED' ? pick(r,['asset','issue','action','review_at','flip','next']) : r]));
       const summary={groups,holdings,wallet_review:walletReview(spot),options:spot.assessment_scope?.required && spotOptions(personal),
         exits:spot.economic_exits,spot_sales:quotes.spot_sales,observations:spot.conflict_evidence,
+        ...(quotes.release_tests ? {release_tests:Object.fromEntries(Object.entries(quotes.release_tests).map(([a,routes])=>
+          [a,Object.fromEntries(Object.entries(routes).map(([route,units])=>[route,
+            Object.fromEntries(Object.entries(units).map(([u,test])=>[u,omit(test,['basis','book','requires'])]))]))])),
+          release_scope:'受限存量若解除占用，同一时点比较 units 逐档卖出净额、留存余量与买回相同净数量所差现金。按原币及同费率，不含解锁成本。先判断价值取舍和翻转条件。不能按买一乘全部、当作可售、最低回款、到账或补仓资金。'} : {}),
         exposures:w.planning_funds?.exposures,
         ...(w.planning_funds?.wallet_mark ? {wallet_mark:w.planning_funds.wallet_mark,
           exposure_scope:'concentration.account_pct 按本轮核清的钱包及美元标价，分母只算一次，按金额比较。不代表成交或支付能力。集中风险影响金额时，另核协议上限或同组实测风险、利弊和反向情景。'} :
@@ -3654,13 +3658,14 @@
     }
     // Batch only calculations. Quotes and writes keep their original
     // identities and dependencies. A malformed receipt invalidates the batch.
-    async function comparisons(requests) {
+    async function comparisons(requests,pricing) {
       if (!requests.length) return [];
-      const {comparisons:values} = await get('personal',{comparisons:requests});
+      const {comparisons:values,release_tests} = await get('personal',{comparisons:requests});
       if (!Array.isArray(values) || values.length !== requests.length ||
           values.some(x=>!x || Object.keys(x).length !== 1 ||
             !(typeof x.gap === 'string' && x.gap || x.result && typeof x.result === 'object' && !Array.isArray(x.result))))
         throw error('UNKNOWN','personal','incomplete comparison receipt; check the original inputs');
+      if (pricing && release_tests) pricing.release_tests=release_tests;
       return values;
     }
     function monthlyRequests(work,groups,sizes) {
@@ -3713,7 +3718,7 @@
       }
       const monthly = monthlyRequests(work,result.groups,sizes);
       const requests = active.map(k=>({topup_comparison:rows[k].topup_comparison}));
-      const values = await comparisons([...requests,...monthly]);
+      const values = await comparisons([...requests,...monthly],result);
       for (const [i,basket] of active.entries()) {
         const {gap,result:v} = values[i];
         if (gap) {

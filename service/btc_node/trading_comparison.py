@@ -157,6 +157,100 @@ def spot_sale(db, run, view, *, asset, quantity, currency, book, preview=False):
                             capacity['order_count'][currency], preview=preview)}
 
 
+def _released_lot(offer, route, fee):
+    """Conditional proceeds and repurchase of the same slice, never a sell quote."""
+    from decimal import ROUND_CEILING
+    from .trading_entry import quantity_fill
+    filters = offer['filters']
+    step = Decimal((filters.get('LOT_SIZE') or {}).get('stepSize') or 0)
+    held = Decimal(route['wallet_units'])
+    ceiling = min(held, Decimal(route.get('planning_ceiling', held)))
+    rate = Decimal(fee['taker_pct']) / 100
+    if min(step, ceiling) <= 0 or not 0 <= rate < 1:
+        return
+    units = ceiling // step * step
+    bids = [(Decimal(p), Decimal(q)) for p, q in offer['bids']]
+    asks = [(Decimal(p), Decimal(q)) for p, q in offer['asks']]
+    if not bids or not asks or bids[-1][0] <= 0 or bids[0][0] >= asks[0][0]:
+        return
+    sold = quantity_fill(filters, bids, units, sell=True)
+    if not sold['covered']:
+        return
+    gross = Decimal(sold['notional'])
+    net = gross * (1 - rate)
+    show = dec._amount_text
+    result = {'units': show(units), 'left_in_wallet': show(held - units),
+              'levels': sold['levels_used'], 'best_bid': offer['bids'][0][0], 'worst_bid': sold['worst_bid'],
+              'lost_vs_best': show(units * bids[0][0] - gross), 'gross': show(gross),
+              'sell_fee': show(gross * rate), 'net_if_released': show(net),
+              'exit_at_par_same_fee': show(net / (units * (1 - rate)))}
+    # Received-unit commission applies to the replacement purchase. Round
+    # up to restore the units, retaining any excess rather than pricing it at zero.
+    required = (units / (1 - rate) / step).to_integral_value(rounding=ROUND_CEILING) * step
+    replacement = quantity_fill(filters, asks, required)
+    if replacement['covered'] and required * (1 - rate) >= units:
+        cost = Decimal(replacement['notional'])
+        result['replace'] = {'gross_units': show(required), 'levels': replacement['levels_used'],
+                             'extra_units': show(required * (1 - rate) - units),
+                             'cost': show(cost), 'cash_shortfall': show(cost - net)}
+    else:
+        result['replace_gap'] = replacement.get('gap') or 'INSUFFICIENT_NET_UNITS'
+    return result
+
+
+def release_depth(db, run, snapshot, view):
+    """Use already bound depth for non-spot exposure, separately from spot_sale.
+
+    Never infer release, a sell limit or executable liquidity. A comparison
+    cannot supply funds to an allocation, change the order book or authorize a sale.
+    """
+    account = view.get('snapshot')
+    if not account or account != snapshot.get('account_snapshot') or not snapshot.get('market_binding'):
+        return {}
+    basis = {'market': snapshot['market_binding'], 'run': run['ref']}
+    cutoff = millis(run['known_at'])
+    requests = {}
+    for asset, capacity in view.get('sale_capacity', {}).items():
+        position = view.get('holdings', {}).get(asset) or {}
+        if (not capacity.get('non_spot') or not capacity.get('orders_at')
+                or set(capacity['gaps']) - {'NO_DIRECT_SPOT_BALANCE','NO_FREE_UNITS'}
+                or position.get('quantity_basis') != 'VERIFIED_WALLETS' or position.get('newer_component_change')
+                or not position.get('as_of') or not position.get('quantity')):
+            continue
+        for unit, fee in capacity['fees'].items():
+            book = snapshot.get('latest_books', {}).get('execution/spot/' + asset + unit)
+            if (unit in ('USDC', 'USDT') and book and fee.get('as_of') and fee.get('source') == 'MACOS_KEYCHAIN'):
+                requests.setdefault(unit, {})[asset] = book
+    result = {}
+    for unit, selected in requests.items():
+        books, _ = spot_books(db, basis, run['known_at'], selected.values(), selected.keys(), unit)
+        for asset, offer in books.items():
+            if (offer.get('source') != selected[asset] or not offer.get('bids') or not offer.get('asks')
+                    or not offer.get('filters') or offer.get('execution_basis') != basis):
+                continue
+            capacity = view['sale_capacity'][asset]
+            position = view['holdings'][asset]
+            fee = capacity['fees'][unit]
+            stamp = offer['observed_ms']
+            if not millis(fee['as_of']) <= stamp <= cutoff:
+                continue
+            for name, route in capacity['non_spot'].items():
+                if (not route.get('requires') or not route.get('as_of') or not route.get('wallet_units')
+                        or Decimal(route['wallet_units']) > Decimal(position['quantity'])
+                        or (name == 'earn' and route.get('planning_ceiling') is None)):
+                    continue
+                times = [millis(v) for v in (capacity['orders_at'], position['as_of'], route['as_of'],
+                                              route.get('wallet_at', route['as_of']))]
+                if min(times) < cutoff - 900000 or max(times) > stamp:
+                    continue
+                lot = _released_lot(offer, route, fee)
+                if lot:
+                    result.setdefault(asset, {}).setdefault(name, {})[unit] = {
+                        'basis': 'AFTER_RELEASE_DEPTH_ONLY', 'requires': route['requires'],
+                        'observed_ms': stamp, 'book': selected[asset], 'taker_pct': fee['taker_pct'], **lot}
+    return result
+
+
 def retention_alternative(sale, selected, at):
     """Value retaining exactly the offered units against parking today's net proceeds."""
     from .trading_entry import expired_value

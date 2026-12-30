@@ -1785,6 +1785,11 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                                                      at=run['known_at'], db=db, run=run)
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
                                   'risk_basis': holding_risk_basis(holdings, market_inputs, run['known_at'])}
+    # Do not merge a conditional illustration into sale capacity, a user
+    # action or the live holding basis used to trigger fresh decisions.
+    from .trading_comparison import release_depth
+    if account_ref and (studies := release_depth(db, run, material(db, run), holdings)):
+        assessed['spot_discipline']['release_tests'] = studies
     for subject, ref in reuse.items():
         record = trading_decisions.current_decision(db, subject)
         if not record or reference(record) != ref or former.get(subject) != ref:
@@ -2501,7 +2506,8 @@ def _compare_personal(db, run, release, params):
             for r in requests):
         raise ValueError('select one to sixteen individual monthly or topup comparisons')
     market, inputs = frozen_market(db, run, with_inputs=True)
-    scope, _ = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
+    account_ref, snapshots = trading_accounts.run_reference(db, run), {}
+    scope, _ = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots)
     prior = (trading_decisions.current_decision(db, 'basket-topup')
              if 'basket-topup' in scope and any('topup_comparison' in r for r in requests) else None)
 
@@ -2531,7 +2537,13 @@ def _compare_personal(db, run, release, params):
             # Domain rejections are local. Transport, account and snapshot
             # failures must not turn into successful comparisons.
             results.append({'gap': str(exc)})
-    return {'comparisons': results}
+    reply = {'comparisons': results}
+    if account_ref and any('topup_comparison' in r for r in requests):
+        from .trading_comparison import release_depth
+        holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
+        if studies := release_depth(db, run, material(db, run), holdings):
+            reply['release_tests'] = studies
+    return reply
 
 
 def _macro_receipt(run, digest, meta, original, query):
