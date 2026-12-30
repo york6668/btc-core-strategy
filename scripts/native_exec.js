@@ -1716,6 +1716,8 @@
           'monthly.before_costs 是已估腿费前变化，' +
           'current.full_minus 是现时同费率下足额减各档，缺项只算打平门槛。drivers 可核风险，但压力损失本身不能指定行动。' +
           'entry_test 单测首批相对不追加，unit_only 为每百单位。proceeds_test 仅覆盖有估值的腿，不能当成兑付折扣。' +
+          '先用 single_risk 比基准和仅一项承压。others_at_base 按列出的估值键逐项施压，其余已估腿不变。QUOTED_NET_UNPRICED_FLAT 假设未估腿原价同费率退出，其他口径费前。unpriced_move_to_par_pct 是未估腿同幅变价到整组打平，covered_change 只算已估部分。' +
+          '若实测风险已使等待更好，选 WAIT 并以相应估值键作 recovery.basis，给 risk_tradeoff、首批可能占优的条件。有测算档需选实际 alternative_pct 并交 tradeoff、staged。别只追未估项。确实仍无法排序且用了此比较才给 exception.risk_source 和独立 outcome。' +
           '单项风险缺估值时看 single_risk_at_same_exit_fee。其他腿各按基础、压力情景，比较该腿模型回报与全组打平要求 return_at_par_pct。headroom_pp 是相差的百分点，无法从模型反推概率。' +
           '若有 quoted_exit，按该档实付和同费率看未估腿合计需净收回多少才整组打平。以此挑战等待和小额两边。不能用毛回报替代，未核到账只限支付。' +
           'relative_cash 固定 BTC 各情景，每个 filters 依次对应 net_minus_cash 同序的费后净增减。按原对齐最高、平移峰值与排除峰段比较，勿加总重叠样本、估概率或推断未来上限。' +
@@ -2449,6 +2451,8 @@
       if (!['SENDING','ACCEPTED'].includes(original.state)) return {state:original.state,report_id};
       const {turns,reason}=await originalTurns(id,{...original,request:true,shortNotice:true});
       const index=turns?.findIndex(t=>t.items?.at(-1)?.id===original.anchor_ref);
+      if (index===0 && !reason && original.state==='ACCEPTED' && load(noticeKey)===attempt_id)
+        store(noticeKey,{attempt_id,stale:true});
       if (!(index>0)) return {state:original.state,report_id,reason:reason ||
         (index===0 ? 'ORIGINAL_CURSOR_STILL_LATEST' : 'ORIGINAL_CURSOR_NOT_VISIBLE')};
       const turn=turns[index-1], msg=turn.items?.[0], line=msg?.content?.[0];
@@ -2458,7 +2462,9 @@
       const result=await save('VERIFY_NOTICE','_visible',{anchor_ref:original.anchor_ref,message_ref:msg.id,
         text:line.text,role:'user',truncated:false,message_at:new Date(turn.startedAt*1000).toISOString(),
         checked_at:new Date().toISOString()});
-      if (result.notification?.state==='VISIBLE' && load(noticeKey)===attempt_id) store(noticeKey,null);
+      const remembered=load(noticeKey);
+      if (result.notification?.state==='VISIBLE' && (remembered?.attempt_id ?? remembered)===attempt_id)
+        store(noticeKey,null);
       return {state:result.notification?.state,report_id,record_ref:msg.id};
     }
     async function attempt(report_id, attempt_id) {
@@ -3107,6 +3113,10 @@
             fields.some(k=>!text(ex[k])) || !Number.isFinite(Date.parse(ex.review_at)))
           problem('先用已核估值、风险和改变金额的边界排序。仍无法排序才写本项 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at}',key);
         if (!ex) return;
+        if (Object.hasOwn(ex,'risk_source') && (!path.startsWith('topup/') ||
+            !['VALUE','CONFLICT'].includes(ex.issue) || !text(ex.risk_source) ||
+            !ex.risk_source.startsWith('valuation/') || !text(ex.outcome)))
+          problem('risk_source 只引首批 single_risk.others_at_base 的估值键，用 outcome 说明该项压力如何影响排序',key);
         if (Object.hasOwn(ex,'pair_cash') && (!path.startsWith('topup/') || ex.issue!=='VALUE' ||
             !(Number(ex.pair_cash)>0) || !text(ex.outcome) || Object.hasOwn(ex,'risk_cash')))
           problem('pair_cash 只在补仓 VALUE 实际使用同额两项退出测算时填，并写 outcome。不能与 risk_cash 混用',key);
@@ -3118,6 +3128,10 @@
           problem('复核时点须晚于当前时间且不晚于本项有效期 '+(end || '，按工作表核实'),key);
         if (ex.issue==='EXPOSURE' && path.startsWith('holding/') && context.economic?.[ex.asset]?.quantity)
           problem('已有共同数量或已核实数量，先重评同量持有和退出，别用可售数量不足代替经济判断',key);
+        if (old && (ex.asset!==old.asset || ex.issue!==old.issue) &&
+            (old.action==='DIAGNOSE' || Number(old.without_progress)>=2 || Date.parse(old.review_at)<=now) &&
+            !text(ex.outcome))
+          problem('原决定已到期或连续无进展。换标的或争议点也要用 outcome 说明原问题的处理结果和现在仍无法排序的原因',key);
         if (old && ex.asset===old.asset && ex.issue===old.issue) {
           if (old.changed?.length && !old.new_observation && normalize(ex.tested)===normalize(old.tested))
             problem('同一观察期已有新依据，按实际变化更新 tested',key);
@@ -3887,8 +3901,21 @@
       const requests = monthlyRequests(work,quotes.groups || {},sizes);
       return monthlyResults(requests,await comparisons(requests));
     }
+    function noticeDelay(original,now) {
+      // The next hourly read can fall on a different Japanese date.
+      // Time the existing single close read after propagation, without
+      // polling, resending or waiting for an assistant reply.
+      const registered=pin.registered_ms, started=Date.parse(original.started_at);
+      const accepted=Date.parse(original.accepted_at);
+      if (!Number.isSafeInteger(registered) || registered<=0 || original.run_ref!==pin.run_id ||
+          original.state!=='ACCEPTED' || !(registered<=started && started<=accepted && accepted<=now))
+        return 0;
+      const hour=3600000, day=24*hour;
+      const nextDay=(Math.floor((registered+9*hour)/day)+1)*day-9*hour;
+      return now>=nextDay-hour ? Math.max(0,started+75000-now) : 0;
+    }
     async function finish() {
-      const attempt=load(noticeKey);
+      const remembered=load(noticeKey), attempt=remembered?.attempt_id ?? remembered;
       let notification;
       if (attempt && typeof tools.mcp__codex_app__read_thread==='function') {
         store(noticeKey,null);
@@ -3898,8 +3925,11 @@
             ['ACCEPTED','SENDING'].includes(n.state));
           // No sender is supplied. A missed read remains recoverable by
           // the next feedback check on the original route and cursor.
-          if (original) notification=await noticesForPage('finish_notice',undefined,original.report_id,f);
-          else if (f.notifications?.some(n=>n.attempt_id===attempt))
+          if (original) {
+            const delay=remembered?.stale ? noticeDelay(original,Date.now()) : 0;
+            if (delay>0) await new Promise(resolve=>setTimeout(resolve,delay));
+            notification=await noticesForPage('finish_notice',undefined,original.report_id,f);
+          } else if (f.notifications?.some(n=>n.attempt_id===attempt))
             notification={state:'CHECK_ORIGINAL_NOTICE',reason:'CHECK_ORIGINAL_SCOPE'};
         } catch (e) {
           notification={state:'CHECK_ORIGINAL_NOTICE',reason:e.state || 'READBACK_UNAVAILABLE'};

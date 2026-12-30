@@ -576,6 +576,21 @@ def holding_evidence(weights, inputs):
     return {'observed': observed, 'unestablished': sorted(open_values)}
 
 
+def measured_risk_legs(study, inputs, amount):
+    """Use the same eligible observations in planning, marginal sizing and adoption."""
+    size = study.get('by_amount', {}).get(dec._amount_text(Decimal(amount)))
+    if not size or Decimal(size['adverse']['covered_change']) >= 0:
+        return {}
+    result = {}
+    for asset, leg in study.get('legs', {}).items():
+        source = inputs.get(leg['valuation']) or {}
+        case = source.get('holding_case') or {}
+        if (case.get('state') == 'OPEN_RISK' and case.get('observation') and source.get('price_implication')
+                and 'gross_pct' in leg and Decimal(leg['gross_pct']['adverse']) < 0):
+            result[asset] = leg['valuation']
+    return result
+
+
 def planning_screen(policy, inputs, at):
     """Small decision-facing projection. A midpoint is a sensitivity, not a suggested contribution."""
     budget = Decimal(policy['budget'])
@@ -614,11 +629,7 @@ def planning_screen(policy, inputs, at):
                                                for case in ('base', 'adverse')}
     screen['bounded_stress_sources'] = sorted({leg['valuation'] for leg in study['legs'].values()
                                                 if dec.bounded_stress(study, key, leg['valuation'])})
-    screen['measured_risk_sources'] = sorted(leg['valuation'] for leg in study['legs'].values()
-        if 'gross_pct' in leg and Decimal(leg['gross_pct']['adverse']) < 0
-        and (inputs[leg['valuation']].get('holding_case') or {}).get('state') == 'OPEN_RISK'
-        and (inputs[leg['valuation']].get('holding_case') or {}).get('observation')
-        and Decimal(full['adverse']['covered_change']) < 0 and inputs[leg['valuation']].get('price_implication'))
+    screen['measured_risk_sources'] = sorted(measured_risk_legs(study, inputs, key).values())
     screen['sensitivity'] = {amount: [dec._amount_text(Decimal(row[c]['covered_change']).quantize(Decimal('0.01')))
                                       for c in ('base', 'adverse')] for amount, row in study['by_amount'].items()}
     screen['full_contribution'] = {

@@ -384,10 +384,21 @@ def briefing(result, config=None):
         if diagnostic:
             guidance['recent_execution'] = '原登记的近期执行统计，含关联工作。' + json.dumps(
                 diagnostic, ensure_ascii=False, separators=(',', ':'))
+    pin = {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
+                                   'project_dir', 'python', 'entry_action')}
+    # Only the registration of the original hourly invocation can identify
+    # its day. Neither a resumed client nor the eventual report sets it.
+    automation = (config or {}).get('automation_id')
+    times = {c.get('registered_ms') for c in result.get('native_contexts', ())
+             if automation and c.get('automation_id') == automation and
+             c.get('thread_id') == c.get('root_thread_id') == result['run_id']}
+    if len(times) == 1 and result.get('started_at'):
+        registered = times.pop()
+        if type(registered) is int and 0 < registered <= datetime.fromisoformat(result['started_at']).timestamp() * 1000:
+            pin['registered_ms'] = registered
     return {'run_id': result['run_id'], 'entry_action': result['entry_action'],
             'task': str(paths[0]), 'skill': str(paths[1]), 'methods': str(release / 'project-methods'),
-            'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
-                                           'project_dir', 'python', 'entry_action')},
+            'pin': pin,
             'guidance': guidance,
             'adapter': native_adapter(result)}
 
