@@ -111,7 +111,96 @@ def _exception_rows(portfolio, members):
                 yield 'holding/' + asset, row, [asset]
 
 
-def issues(portfolio, members, *, at=None):
+def conflict_evidence(market, view, at):
+    """Available observations, before any judgement about their direction.
+
+    Short names resolve only on the frozen market and this account snapshot.
+    A price, simulated scenario, cash balance or unavailable route cannot by
+    itself establish an economic conflict. Keep booked income holding-only.
+    """
+    from .codec import identity
+    facts = {}
+
+    def add(asset, field, value, unit, source, period, *, held=False):
+        if value is None or value == '' or not source:
+            return
+        key = asset + '.' + field
+        facts[key] = {'value': value, 'unit': unit, 'period': period,
+                      'proof': identity(asset, field, value, unit, source, period)}
+        if held:
+            facts[key]['holding_only'] = True
+
+    for key, value in market.items():
+        if not key.startswith('valuation/') or len(value.get('assets', ())) != 1:
+            continue
+        asset = value['assets'][0]
+        case = value.get('holding_case') or {}
+        obs = case.get('observation') or {}
+        if case.get('state') in ('INTACT', 'OPEN_RISK', 'IMPAIRED'):
+            add(asset, 'holding', obs.get('quote'), 'ORIGINAL', obs.get('source'), None)
+        drivers = value.get('value_drivers') or {}
+        for name, fact in (drivers.get('facts') or {}).items():
+            if fact.get('known_at') and millis(fact['known_at']) <= millis(at):
+                add(asset, name, fact.get('value'), fact.get('unit'), fact.get('source'),
+                    fact.get('period_end') or fact.get('observed_at'))
+        op = drivers.get('operating_test') or {}
+        if not op.get('known_at') or millis(op['known_at']) > millis(at):
+            continue
+        day = op.get('period_end')
+        if not day or day > utc(at).date().isoformat():
+            continue
+        add(asset, 'change_pct', op.get('change_pct'), 'PERCENT', op.get('source'), day)
+        statement = op.get('statement') or {}
+        for field in ('cash', 'bank_debt', 'operating_outflow', 'receivables_net_change',
+                      'revenue', 'adjusted_net_loss'):
+            add(asset, field, op.get(field, statement.get(field)), op.get('unit'), op.get('source'), day)
+    for asset, terms in view.get('economic_exits', {}).items():
+        obs = terms.get('observation') or {}
+        day = obs.get('day')
+        if day and day < utc(at).date().isoformat():
+            add(asset, 'below_par_days', obs.get('below_par_days'), 'DAYS_90', obs.get('source'), day, held=True)
+            add(asset, 'issuance_90d_net_over_stock_pct', obs.get('issuance_90d_net_over_stock_pct'),
+                'PERCENT', (obs.get('supply') or {}).get('source'), day, held=True)
+        reward = obs.get('booked_reward') or {}
+        if reward.get('first_at') and millis(reward['first_at']) <= millis(at):
+            add(asset, 'booked_reward', (reward.get('original') or {}).get(asset), asset,
+                view.get('snapshot'), {'since': reward['first_at']}, held=True)
+        if terms.get('booked_units') and terms.get('reward_windows'):
+            add(asset, 'booked_units', terms['booked_units'], asset,
+                view.get('snapshot'), terms['reward_windows'], held=True)
+    return facts
+
+
+def _conflict(check, path, assets, evidence):
+    """Bind both sides to actual, in-scope observations or isolate a real lack of data."""
+    conflict = check.get('conflict') or {}
+    balance = _text(conflict.get('balance'))
+    previous = {_text(check.get(k)) for k in ('tested', 'countercase', 'flip', 'next')}
+    previous.update(_text((check.get('if_clear') or {}).get(k)) for k in ('more', 'less'))
+    if not balance or balance in previous:
+        return None
+    allowed = {k: v for k, v in evidence.items() if k.split('.')[0] in assets and
+               (path.startswith('holding/') or not v.get('holding_only'))}
+    focus = {k for k in allowed if k.split('.')[0] == check.get('asset')}
+    refs = [conflict.get(k) for k in ('more', 'less')]
+    if 'missing' in conflict:
+        missing, alternative = (_text(conflict.get(k)) for k in ('missing', 'alternative'))
+        if (any(refs) or not missing or not alternative or missing == alternative or
+                ({missing, alternative} & (previous | {balance})) or
+                (len(focus) >= 2 and check.get('issue') not in ('EXPOSURE', 'RIGHTS', 'PRINCIPAL'))):
+            return None
+        # The number of measurements cannot resolve legal title, principal
+        # at risk or uncertain size. Keep the failed substitute, scoped to
+        # the original decision. Never substitute a zero or an invented fact.
+        return {'missing': conflict['missing'], 'alternative': conflict['alternative'],
+                'available': {k: allowed[k]['proof'] for k in sorted(focus)}}
+    if (not all(_text(r) and r in allowed for r in refs) or refs[0] == refs[1]
+            or not set(refs).intersection(focus)):
+        return None
+    return {k: allowed[k]['proof'] for k in refs}
+
+
+def issues(portfolio, members, *, at=None, observations=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
     errors = []
     decisions, risk_choices = {}, {}
@@ -123,8 +212,17 @@ def issues(portfolio, members, *, at=None):
         elif payload['policy']['kind'] == 'TOPUP':
             for name, group in data.get('topup', {}).get('groups', {}).items():
                 risk_choices['topup/' + name] = group.get('recovery') or {}
+    # A common trigger may matter to both activities, but a condition for
+    # changing the next contribution cannot explain today's marginal lot.
+    switches = {_text((monthly.get(field) or {}).get('switch_when')) for monthly in decisions.values()
+                for field in ('comparison_at_price', 'risk_acceptance', 'unranked_comparison')} - {''}
     reused = {}
     for name, choice in risk_choices.items():
+        if name.startswith('topup/'):
+            copied = [k for k in ('now', 'wait_price', 'wait_evidence', 'reconsider_when')
+                      if _text(choice.get(k)) in switches]
+            if copied:
+                errors.append(name + ' 的 ' + '、'.join(copied) + ' 重复定投改判条件，单独比较现在首批的收益和等待代价')
         trade = choice.get('risk_tradeoff')
         if isinstance(trade, dict):
             reasons = tuple(_text(trade.get(k)) for k in ('why', 'countercase', 'flip'))
@@ -134,9 +232,24 @@ def issues(portfolio, members, *, at=None):
         if len(names) > 1:
             errors.append('、'.join(names) + ' 完整复用了同一风险取舍。按各自期限、增量敞口与最强备选重评')
     challenges = {}
+    for name, item in portfolio.get('spot_discipline', {}).get('assessments', {}).items():
+        impact = _text(item.get('report_impact'))
+        if impact and item.get('decision') == 'UNRESOLVED':
+            challenges.setdefault(('持仓报告句，需给本项实际影响', impact), []).append('holding/' + name)
     for key, row, assets in _exception_rows(portfolio, members):
         check = row.get('exception') or {}
         if check:
+            if observations is not None:
+                grounded = _conflict(check, key, assets, observations)
+            else:
+                prior = portfolio.get('decision_review', {}).get(key) or {}
+                grounded = (check.get('conflict') and prior.get('conflict') == check['conflict']
+                            and prior.get('observations'))
+            if not grounded:
+                errors.append(key + ' 未说明两项现有经济事实为何相抵、改小金额或附条件仍不能排序。先比较有据首选，'
+                              '仅实质冲突填 exception.conflict={more,less,balance}，两边分别引本组实测键')
+            elif check['conflict'].get('balance'):
+                challenges.setdefault(('无法缩小或附条件的依据', _text(check['conflict']['balance'])), []).append(key)
             # Shared sources are allowed. Each choice needs its own economic
             # reversal, including a comparison with usable access and funding.
             sides = check.get('if_clear') or {}
@@ -210,6 +323,10 @@ def exception(row, assets, at, end, *, path):
     if isinstance(item.get('if_clear'), dict):
         check['if_clear'] = {k: item['if_clear'][k].strip() for k in ('more', 'less')
                              if _text(item['if_clear'].get(k))}
+    if isinstance(item.get('conflict'), dict):
+        check['conflict'] = {k: item['conflict'][k].strip()
+                             for k in ('more', 'less', 'balance', 'missing', 'alternative')
+                             if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
     if item.get('event_at') is not None:
@@ -264,10 +381,10 @@ def _new_sample(current, periods):
     return current[0] != 'RECONCILED_HOLDING' or current[3] != last[3]
 
 
-def follow_up(portfolio, members, previous, market, view, at):
+def follow_up(portfolio, members, previous, market, view, at, *, observations=None):
     prior = (previous or {}).get('decision_review', {})
-    pending = {}
-    for key, row, _ in _exception_rows(portfolio, members):
+    pending, errors = {}, []
+    for key, row, assets in _exception_rows(portfolio, members):
         ex = row['exception']
         old = prior.get(key) or {}
         if old.get('asset') != ex['asset'] or old.get('issue') != ex['issue']:
@@ -283,9 +400,9 @@ def follow_up(portfolio, members, previous, market, view, at):
         before_event = bool(event and not event_due)
         switched = False
         if old and changed and _text(ex['tested']) == _text(old['tested']):
-            raise Conflict(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
+            errors.append(key + ' 新核验机会已到。核原问题的实际结果，再写本次比较，不能顺延旧理由')
         if due and not changed and (event_due or not before_event) and not _text(ex.get('outcome')):
-            raise Conflict(key + ' 已到复核时间，用 exception.outcome 写本次原来源核查结果，勿顺延旧结论')
+            errors.append(key + ' 已到复核时间，用 exception.outcome 写本次原来源核查结果，勿顺延旧结论')
         # A missed resolution checkpoint is a process signal, never a new
         # piece of market evidence. Scheduled non-disclosure is not a miss.
         no_progress = 0 if changed else old.get('without_progress', 0)
@@ -295,10 +412,12 @@ def follow_up(portfolio, members, previous, market, view, at):
             no_progress += 1
         if len(periods) >= 2 and changed:
             if _text(ex['next']) == _text(old['next']):
-                raise Conflict(key + ' 两次独立有效核验仍未解决，改用新来源或不同分析方法')
+                errors.append(key + ' 两次独立有效核验仍未解决，改用新来源或不同分析方法')
             switched = True
         # Reusing the same evidence may bring a review forward, never push it out.
         check = dict(ex)
+        if observations is not None:
+            check['observations'] = _conflict(ex, key, assets, observations)
         if old and not (due or changed):
             check['review_at'] = min(ex['review_at'], old['review_at'], key=millis)
         if before_event and not changed and (not ex.get('event_at') or millis(ex['event_at']) > millis(event)):
@@ -308,6 +427,8 @@ def follow_up(portfolio, members, previous, market, view, at):
         pending[key] = {**check, 'periods': periods, 'first_seen': old.get('first_seen', at),
                         'without_progress': no_progress, 'investigate_process': no_progress >= 2,
                         'second_observation': switched, 'method_changed': switched or bool(old.get('method_changed'))}
+    if errors:
+        raise Conflict('。'.join(errors))
     return pending
 
 
@@ -324,7 +445,15 @@ def next_reviews(previous, market, view, at):
                   'RECHECK' if due else 'REUSE_UNLESS_CHANGED')
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
                                              'outcome', 'event_at', 'event_basis', 'without_progress') if k in check}
+        if not check.get('observations'):
+            result[key]['reassess'] = '缺已核正反依据，本轮先重新选经济首选，不沿用旧未决'
+            if action == 'REUSE_UNLESS_CHANGED':
+                action = 'REASSESS'
         result[key]['action'] = action
+        if fresh:
+            result[key]['new_observation'] = True
+        elif due and action != 'SCHEDULED':
+            result[key]['required_if_unresolved'] = 'exception.outcome'
     return result
 
 

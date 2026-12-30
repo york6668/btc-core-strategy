@@ -478,7 +478,7 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 有新结构化原件用 `const {view,evidence}=await h.sources('facts1',原件数组)`。每项为 `{source,url,observed_at,retrieved_at,content}`，保留实际 HTTPS 原地址、观察时点、取得时点与原文。登记后核 view.changes.key 和新事实，再构成判断。正文或 URL 不能当作 evidence。缺件只限制相关结论。既有原件直接按有效引用取，不重复登记。
 
-先看 `v.work.previous.rate_expectation`、`review.rate_evidence_clocks` 和 `review.replace_inputs`。h.observe 第二项或 h.offers 第四项可传 public.macro 的原项数组。按需选 `rate_expectation_to_check.macro`、带日期的 FOMC 或带序列及起止日的 FRED，未选不取。同一来源不同日期范围分别核 `checks.macro.originals` 的 requested、原件和日期。配合 `checks.macro.gaps` 查缺口，`checks.fund_flow` 同时给出有效的申赎原表范围，`checks.index` 给出原始引用。仅需单项时也可用 `await h.get('public',{macro:{source:'EFFR'}})` 核纽约联储有效利率，`CME_FED_FUNDS` 取 CME 公报第一页。只用本轮正式接口或已有结构化原件，缺件不改用网页搜索、摘要或 HTML，不循环重取。新登记后刷新公开键。有效日、交易日和资料到手时间分别记录。只有实际期价原件在 known_at 前已取得、有效利率原件在资产估价截止前已取得时才交 fed_funds，两项 BLOB 均列入 rate_expectation.evidence。时点缺证时省略 fed_funds，在 baseline 写明限制，后取数字只作明确注明时间的敏感性分析，不代入原估值。
+先看 `v.work.previous.rate_expectation`、`review.rate_evidence_clocks` 和 `review.replace_inputs`。h.observe 第二项或 h.offers 第四项可传 public.macro 的原项数组。按需选 `rate_expectation_to_check.macro`、带日期的 FOMC 或带序列及起止日的 FRED，未选不取。FRED 的 series 为 1 至 20 个不同代码的数组。批量入口遇连续单代码字符串且起止日相同，按原顺序合并为同一原表，显式数组保留原请求。按各列的实际日期和缺项核查。同一来源不同日期范围分别核 `checks.macro.originals` 的 requested、原件和日期。配合 `checks.macro.gaps` 查缺口，`checks.fund_flow` 同时给出有效的申赎原表范围，`checks.index` 给出原始引用。仅需单项时也可用 `await h.get('public',{macro:{source:'EFFR'}})` 核纽约联储有效利率，`CME_FED_FUNDS` 取 CME 公报第一页。只用本轮正式接口或已有结构化原件，缺件不改用网页搜索、摘要或 HTML，不循环重取。新登记后刷新公开键。有效日、交易日和资料到手时间分别记录。只有实际期价原件在 known_at 前已取得、有效利率原件在资产估价截止前已取得时才交 fed_funds，两项 BLOB 均列入 rate_expectation.evidence。时点缺证时省略 fed_funds，在 baseline 写明限制，后取数字只作明确注明时间的敏感性分析，不代入原估值。
 
 收到明确业务退回且返回了本轮原稿时，用 `const {view,key,body}=await h.draft('market','原标签')` 核输入与错误，按正确值修订后交 `h.market('新标签',key,body)`。键或采用条件变化时重评，原标签和未知操作均不重发。
 
@@ -495,11 +495,15 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 
 ## 个人提交
 
+先独立比较每项追加敞口的得失。已测部分和存量用途能支持首选时给当下金额、次优方案、条件金额与改判点。是否值得持有、是否值得现在多投、能否付款或退出分开判断。压力回报、费用和保障用途是判断依据，不能由缺价、未披露、未知权益或一条负收益自动决定行动。
+
+首读 h.brief(p) 核协议、资金和到期项。按实际需要一次 h.pricing 获取跨组比较，给 amounts:s.monthly,sensitivity:true 比较半档，核 h.choices(p,q,monthly) 的 groups、holdings、exits、options、observations、previous、exposures 和 operating。before_costs 和 additional 看同期限边际，正反情景都比。已估回报和未估腿打平线分开。额外首批核实际示例的买入、退出成本与压力风险，休市每百单位仅作对照。月度改判点不能充当等额外首批的依据。完整证据、工作方式及提交要求按需取 h.sheet(p)、p.work 原字段，勿重复抓取同一证据。
+
 decision_reviews 中 RECHECK 需按新证据或到期事实复核，已到期且无新样本时用 exception.outcome 给原来源实际结果。有明确开盘或披露安排才写 event_at 和 event_basis，事件前沿用时钟，不能靠挪动时间避免复评。CHANGE_METHOD 要求用另一种方法核比较，DIAGNOSE 表示已连续错过解决机会，排查来源接入、旧数据使用和分析方法。未到事件不累计，流程停滞不计作独立经济证据。实际存在首选的使用有条件行动，不填未决。
 
 h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济退出测算时，robustness 要对比已核数量按较有利条件释放的价值、保留用途及主要损失，不能用存量成本或缺报价直接推导持有。
 
-核前轮 decision_reviews、本轮经济边界及首次补查结果。用现有材料选首选和次选，能定部分金额先定。仅无法排序才留局部未决，按表内 decision_exceptions 记录独立核验依据、最强反证、可测翻转点与到期核实。给 exception.if_clear={more,less}，在原币可付、可正常退出条件下，分别核增加和减少敞口获胜的经济情形。共用原件可以，反证须对应各组实际得失。已有方向的执行障碍不改方向。
+核前轮 decision_reviews、本轮经济边界及首次补查结果。用现有材料选首选和次选，能定部分金额先定。仅无法排序才留局部未决，按表内 decision_exceptions 记录独立核验依据、最强反证、可测翻转点与到期核实。给 exception.if_clear={more,less}，假定可支付可退出，分别解释增加或保留、减少或放弃敞口的实证。exception.conflict={more,less,balance} 两项各用 observations 的本组不同实测键，至少一个属于争议资产，holding_only 只可用于存量。balance 明确实测边界为何连缩量或附条件都分不出首选。不可用假定收益高就保留的循环解释。只有关键资产不足两项实证，或权属、本金、敞口本身有争议时，用 conflict={missing,alternative,balance} 写关键缺失、实际替代取证结果和边界。共用原件可以，反证须对应各组实际得失。已有方向的执行障碍不改方向。
 
 有可核损失的 OPEN_RISK 可按 marginal_risk 比较少投金额或额外首批的边际得失。风险只支持经本人敞口、替代用途和持有期比较后的自主选择。月度 CONTINUE 选足额给 risk_acceptance，部分给 amount_basis、material_risk、reason 和 comparison_at_price.ranking_basis。补仓组可用 h.tactical(p,月度组名,组判断,q)，需要金额时显式给已核 sizes。选 WAIT 需证明优于小额参与，不得以缺某腿估值、未开市或支付条件不齐推断。economic_exits 的标价扣费只作有利退出对照，WALLET_USE 单项 HOLD 需独立给 robustness。非现货有独立经济依据支持减持但执行受限时，用 PREFER_REDUCTION、release={route,quantity,minimum_net_usd}、robustness 和 report_impact。只用该钱包已核数量，解释净额门槛与放弃持有用途。选择本品种估值 source 或有独立用途证据的 WALLET_USE，不填 reductions 或 cases。
 
@@ -507,7 +511,7 @@ h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济
 
 按 `p.work.spot.assessment_scope` 匹配每项。by_valuation 用单一对应 source 和原 assessment 作为 quote，省略 basis。by_account_mark 只对单一符合条件的 HOLD 选 ACCOUNT_MARK，核原 quote、现价与指数代理。只有 observed_size 内的资产按数量维持 HOLD 才填 OBSERVED_SIZE，并省略 source 和 quote。无依据的单列 UNRESOLVED 并交 report_impact。明确业务退回有原稿时，`const {view,key,body}=await h.draft('portfolio_decision','原标签')`，核原错和未变的依据后修订，交 `h.portfolio('新标签',key,body)`。
 
-核实 market_binding 后用 `const p=await h.get('personal',{view:'work'})`。客户端核主账户、签名范围及政策。`text(h.concise(p))` 读成员、政策、资金、持仓、未结和 linked_conditions，结合 positions、funds、prices、scenarios 分别核原仓位、结算覆盖、完整估值与周期原句。按需要选取 `h.concise(p,'funds')` 等或 p.work 对应项。保护、报价或复评改变后重取个人 work 和 key。组合与保护没有相互依赖时，先完成组合，再按临近送达的最新保护报价完成独立保护。保护优先或实际改变组合取舍时先处理保护，随后核对其余决定。`p.work.previous_available` 列出仍能查看正文的成员、保护与组合。只有引用时按新事实重新判断。可用原成员简表看 `p.work.members[组].previous`，原组合持有判断路径是 `portfolio.payload.spot_discipline`。 先读 agreement 的完整原则、适用资金与终止条款。副本异常按原页核实，禁止改权限或猜测其他目的地。
+核实 market_binding 后读取个人工作表。客户端核主账户、签名范围及政策。按需从 h.sheet(p) 和 h.concise(p) 读成员、政策、资金、持仓、未结和 linked_conditions，结合 positions、funds、prices、scenarios 分别核原仓位、结算覆盖、完整估值与周期原句。按需要选取 `h.concise(p,'funds')` 等或 p.work 对应项。保护、报价或复评改变后重取个人 work 和 key。组合与保护没有相互依赖时，先完成组合，再按临近送达的最新保护报价完成独立保护。保护优先或实际改变组合取舍时先处理保护，随后核对其余决定。`p.work.previous_available` 列出仍能查看正文的成员、保护与组合。只有引用时按新事实重新判断。可用原成员简表看 `p.work.members[组].previous`，原组合持有判断路径是 `portfolio.payload.spot_discipline`。 先读 agreement 的完整原则、适用资金与终止条款。副本异常按原页核实，禁止改权限或猜测其他目的地。
 
 优先用 h.pricing 合并定投及补仓比较，一批最多 16 项，同阶段共享市场、账户和政策，单项缺口在 q.gaps 或 monthly 对应项核查。从 h.selection(p) 取当前 baskets 和 monthly 可选键。baskets 只取选中的 p.work.spot_comparisons 键。保护取样会更新待核范围，先完成报价，再核到期样本。若已取样则重读 p，勿并发使用旧键。amounts 传所选 monthly 组键数组可比较零投入与原预算。考虑部分投入时传按组索引的金额字符串数组，可对缺盘口组单独试算。两档测算本身不构成选择。protect 只在已判断需要同时比较保护时给 true，主动复价另给 refresh:true。键取 p.changes.key，同一轮返回 p、q 与 monthly，月度提交附对应 monthly[组].evidence。分开取时 `const q=await h.compare('prices1',Object.keys(p.work.spot_comparisons))` 一次取得可比组、盘口、费用、缺项。先按本轮实仓和市场判断保护需要。只有同一单元准备比较保护时才传第三个参数 true。单独核实时用 `const q=await h.compare('protection1',[],true)`。查看月度、补仓或查字段不重取合约价。同轮同市场的完整现货组沿用原回执和原到期时间。行情实质变化或已触边，用新标签和第四个参数 true 复价。同一账户、政策和市场下，查字段和修正输入可沿用刚取得且尚未采纳的保护盘口，自动复用只在原观察后 60 秒内。h.compare 返回 `q.contract.reused_until` 时不延长原期限。主动复价用 `h.compare(新标签,[],true,true)`。采纳后重评、触边与派发复核必须新取。比较直接取 q.groups[组].books 提交到该组 books。按核过的 sizing_basis 选 funding_basis，需要指定档位再给 sizes 数组，每档一项 {pct}。逐腿原件在 q.detail(组)。单独重算传 topup_comparison={basket:组,books}。有独立同窗的完整原权重报价时才用 basket_comparison.legs。合约保护查 h.spec('hedge_advice.result')。同单元可用 `await h.monthly(p.work,q,各组试算额)`，参数为按实际定投组名索引的金额字符串数组，服务增加零和足额。只复用相同产品和结算币种的证据。采纳时附回各组 evidence。组内无可用盘口仍比较政策金额，写清可用报价、费用和深度缺口。查账户与成本核原时点和签名覆盖。按钱包去重。实际可调配 USDC 与 USDT 按 1 比 1 合计，保留币种、兑换和费用。未知仓位不作空仓，未知费率不作零。 对照各组 monthly[组].ranking_sources。case_basis 和 comparison_at_price.ranking_basis 可分别选 market_refs 内的 valuation/键，由原件补原句。account_effect 仅交 assessment。条件金额先核各档 conditional_requirements 的 blocked_by 和 next_pct。
 

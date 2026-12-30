@@ -1,6 +1,10 @@
 """Bounded reads of the frozen evidence. Differences identify work, never choose an investment."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from decimal import Decimal
+import math
+
 from .codec import Conflict, encode, fingerprint, millis
 from .retention import HOUR
 from . import trading_decisions as decisions
@@ -10,6 +14,111 @@ from . import trading_decisions as decisions
 # when comparing otherwise identical measurements, never for cache identity.
 TRANSPORT = {'retrieved_at', 'received_at', 'raw_available_at', 'captured_at', 'receipt_digest',
              'checked_at', 'retrieval_id', 'source_version', 'run_id', 'request_id', 'last_checked_ms'}
+
+
+_PERPETUAL = {'BTC': ('BTCUSDT', 'direct'), 'QQQ': ('QQQUSDT', 'direct'), 'VOO': ('SPYUSDT', 'proxy')}
+_KLINES = 'https://fapi.binance.com/fapi/v1/klines'
+
+
+def _candle(row, native):
+    keys = ('open', 'high', 'low', 'close', 'volume_btc' if native else 'volume', 'quote_volume', 'taker_buy_quote')
+    values = tuple(row[k] for k in keys)
+    if any(type(v) not in (int, float) or not 0 <= v < math.inf for v in values):
+        raise ValueError('invalid candle')
+    op, high, low, close, _, total, buy = values
+    if not 0 < low <= min(op, close) <= max(op, close) <= high or buy > total:
+        raise ValueError('invalid range or taker amount')
+    return values
+
+
+def _contract_history(asset, item, known, end):
+    # The reader has already checked the bundle. Never borrow rows from a
+    # previous attachment, a different proxy or a subsequently downloaded file.
+    ds = item['datasets']['derivative_cvd_long']
+    symbol, relation = _PERPETUAL[asset]
+    source_id, = ds['source_ids']
+    source = item['sources'][source_id]
+    generated = millis(item['generated_at'])
+    available = item['transport']['raw_available_at']
+    if (item['status'] != 'AUXILIARY' or item['asset_id'] != asset
+            or ds['analysis_eligible'] is not False or ds['target_asset'] != asset
+            or (ds['instrument'], ds['relation'], ds['unit']) != (symbol, relation, 'USDT')
+            or ds['status'] not in ('ok', 'partial', 'collecting')
+            or set(ds['quality']['reasons']) - {'source_partial', 'source_collecting'}
+            or (source['instrument'], source['endpoint_url'], source['access_scope']) != (symbol, _KLINES, 'public')
+            or type(available) not in (int, float) or not generated <= available * 1000 <= known
+            or not ds['as_of_ms'] < ds['calculated_at_ms'] <= generated):
+        return {}
+    bars = {}
+    for r in ds['rows']:
+        t = r['open_time']
+        if (type(t) is not int or t % HOUR or t in bars or t >= end
+                or not t + HOUR - 1 == r['close_time'] == r['observed_ms'] < r['retrieved_at_ms'] <= ds['calculated_at_ms']
+                or r['provenance'] != {'endpoint_url': _KLINES, 'access_scope': 'public', 'unit': 'USDT'}):
+            return {}
+        bars[t] = _candle(r, False)
+    return bars if bars and max(bars) + HOUR - 1 == ds['as_of_ms'] else {}
+
+
+def _btc_contract(market, known, end):
+    ds = market['datasets']['binance_futures_1h']
+    if (ds['source'] != 'binance_futures' or ds['instrument'] != 'BTCUSDT'
+            or ds['market'] != 'PERPETUAL' or ds['quote_unit'] != 'USDT' or ds['interval_seconds'] != 3600
+            or not end <= millis(market['retrievals']['binance_futures_1h']['retrieved_at']) <= known):
+        return {}
+    bars = {}
+    for r in ds['rows']:
+        t = millis(r['time'])
+        if t % HOUR or t in bars or t >= end or t + HOUR != millis(r['end']):
+            return {}
+        bars[t] = _candle(r, True)
+    return bars
+
+
+def derivative_observations(market, auxiliary, as_of):
+    """Compute raw taker flow for exact hours. Never grant independent source status."""
+    known, end = millis(as_of), millis(market['cutoff'])
+    if end > known or end % HOUR:
+        return {}
+    invalid = (TypeError, KeyError, ValueError, OverflowError)
+    try:
+        primary = _btc_contract(market, known, end)
+    except invalid:
+        primary = {}
+    result = {}
+    for asset, (symbol, relation) in _PERPETUAL.items():
+        try:
+            history = _contract_history(asset, auxiliary['assets'][asset], known, end)
+        except invalid:
+            history = {}
+        direct = primary if asset == 'BTC' else {}
+        row = {'instrument': symbol, 'relation': relation, 'analysis_eligible': False}
+        if history:
+            raw = auxiliary['assets'][asset]['datasets']['derivative_cvd_long']
+            row['attachment'] = {'status': raw['status'], 'hours': len(history),
+                                 'lag_hours': (end - max(history)) // HOUR - 1}
+        if direct and history:
+            common = history.keys() & direct.keys()
+            if not common or any(history[t] != direct[t] for t in common):
+                row['overlap'] = 'CONFLICT' if common else 'NONE'
+                history = {}
+            else:
+                row['overlap_hours'] = len(common)
+        bars = {**history, **direct}
+        if not bars:
+            continue
+        stop = max(bars) + HOUR
+        row['end_exclusive_utc'] = datetime.fromtimestamp(stop // 1000, timezone.utc).isoformat()
+        row['lag_hours'] = (end - stop) // HOUR
+        net = {}
+        for days in (1, 7, 14):
+            times = range(stop - days * 24 * HOUR, stop, HOUR)
+            if all(t in bars for t in times):
+                amount = sum(2 * Decimal(str(bars[t][-1])) - Decimal(str(bars[t][-2])) for t in times)
+                net[str(days) + 'd'] = {'net_usdt': str(amount), 'auxiliary_hours': sum(t not in direct for t in times)}
+        if net or 'overlap' in row:
+            result[asset] = {**row, 'taker_flow': net}
+    return result
 
 
 def _hash(value):
@@ -284,7 +393,9 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
                                'valuations_to_compare', 'unreadable_source_digests')),
                    windows={period: {k: _window(v) for k, v in rows.items()}
                             for period, rows in context['windows'].items()},
-                   auxiliary={k: _take(v, ('status', 'generated_at', 'reasons', 'transport'))
+                   auxiliary={k: {**_take(v, ('status', 'generated_at', 'reasons', 'transport')),
+                                  **({'contract_observation': context['derivative_observations'][k]}
+                                     if k in context.get('derivative_observations', {}) else {})}
                               for k, v in context.get('auxiliary', {}).get('assets', {}).items()},
                    theses={k: list(v) for k, v in context.get('theses', {}).items()},
                    holding_inputs={k: list(v) for k, v in context.get('holding_inputs', {}).items()},

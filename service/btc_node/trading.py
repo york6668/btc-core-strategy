@@ -447,7 +447,10 @@ def public_context(db, run):
         review = {**(review or {}), 'replace_inputs': renew, 'status': 'NEEDS_REVIEW'}
     if not binding:
         originals['live_books'] = _live_books(db, run, snapshot)
+    from .trading_brief import derivative_observations
+    auxiliary = db.value(snapshot['auxiliary'])
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **originals,
+            'derivative_observations': derivative_observations(market, auxiliary, snapshot['public_known_at']),
             'driver_requests': drivers,
             'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
@@ -458,7 +461,7 @@ def public_context(db, run):
             'closed_hour': _closed_hour(market),
             'windows': market['windows'], 'gaps': market['gaps'], 'retrievals': market['retrievals'],
             'limitations': market['limitations'], 'current_market': current,
-            'auxiliary': db.value(snapshot['auxiliary']), 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
+            'auxiliary': auxiliary, 'auxiliary_evidence': {'type': 'BLOB', 'digest': snapshot['auxiliary']},
             'review': review, 'review_targets': targets, 'theses': trading_theses.context(db, current, as_of),
             'research': research, 'pending_forecasts': trading_forecasts.pending(db, as_of if binding else run['known_at']),
             'event_forecasts': snapshot.get('event_forecasts', {})}
@@ -1268,8 +1271,11 @@ def personal_context(db, run, release):
                                                                       explain=True)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
+    from .trading_quality import conflict_evidence, next_reviews
+    observations = conflict_evidence(inputs, holding_view, run['known_at'])
+    holding_view['conflict_evidence'] = {key: {k: v for k, v in fact.items() if k != 'proof'}
+                                         for key, fact in observations.items()}
     if portfolio:
-        from .trading_quality import next_reviews
         holding_view['decision_reviews'] = next_reviews(portfolio['payload'], inputs, holding_view, run['known_at'])
         original = portfolio['payload'].get('spot_discipline', {})
         assessed_at = datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc)
@@ -1840,11 +1846,12 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     compared.update({subject: previous_reviews[subject] for subject in unavailable if subject in previous_reviews})
     from . import trading_quality
     members = {subject: record['payload'] for subject, record in records.items()}
-    findings = trading_quality.issues(assessed, members, at=run['known_at'])
+    observations = trading_quality.conflict_evidence(market_inputs, holdings, run['known_at'])
+    findings = trading_quality.issues(assessed, members, at=run['known_at'], observations=observations)
     if findings:
         raise Conflict('。'.join(findings))
     assessed['decision_review'] = trading_quality.follow_up(
-        assessed, members, last_plan, market_inputs, holdings, run['known_at'])
+        assessed, members, last_plan, market_inputs, holdings, run['known_at'], observations=observations)
     assessed.update(member_reviews=compared, policy_status=policy_status, unavailable_members=unavailable)
     portfolio = trading_portfolio.save(db, market=frozen, records=records, assessed=assessed,
                                       run=run, expected_version=expected_version)

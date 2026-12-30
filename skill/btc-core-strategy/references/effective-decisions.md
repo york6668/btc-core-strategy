@@ -1,6 +1,8 @@
 # 有效判断、组合决定和证据退出
 
-当前服务契约由 `export-manifest.json` 的 content_contract 固定。公开方法为 `BOUNDED_DRIVER_VALUATION_V4`，个人方法为 `PORTFOLIO_VALUE_AND_EXECUTION_V17`，补仓结构为 `decision_version=3`，节点为 `node_schema=2`。全程沿原生小时任务、MySQL 单写入入口及原目的地。旧入口、全历史重放、重排版本、过期补研究及未经重算的继续执行均停止。
+当前服务契约由 `export-manifest.json` 的 content_contract 固定。公开方法为 `BOUNDED_DRIVER_VALUATION_V4`，个人方法为 `PORTFOLIO_VALUE_AND_EXECUTION_V18`，补仓结构为 `decision_version=3`，节点为 `node_schema=2`。全程沿原生小时任务、MySQL 单写入入口及原目的地。旧入口、全历史重放、重排版本、过期补研究及未经重算的继续执行均停止。
+
+决策先比较持有用途、当前新增风险及最强备选，单独核支付和退出限制。沿用旧未决前必须重新核两边的实测证据。按本组本期金额和同量退出边界仍无法排序，才登记相反观察、缩量仍不能解决的原因以及下一次有效核验。极端缺证保留已尝试的替代取证及实质影响。工作表的 observations 来自冻结估值和账户原件，只有持仓可引用已入账收入。条件可翻转时优先给当下首选、条件金额和改判点。
 
 ## 重新判断仍在使用的状态
 
