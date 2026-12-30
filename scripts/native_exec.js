@@ -1581,12 +1581,14 @@
           'relative_cash 固定 BTC 各情景，每个 filters 依次对应 net_minus_cash 同序的费后净增减。按原对齐最高、平移峰值与排除峰段比较，勿加总重叠样本、估概率或推断未来上限。' +
           'first_comparison 是同样资金等不到触发时的对照。covered_only 仍留未估腿现金，不能拆组下单。' +
           'purchase_costs 按实际同配比扣款与买入费重算冻结情景。after_buy 对照持有现金，other_cost_limit 是剩余总成本空间，same_exit_fee 仅假设卖出再付同额。' +
-          '历史金额只检验小额与较大额的费用差异，不代表本次档位或现行费率。缺卖出费不能否定已算风险取舍。' +
+          'over_smaller 用同样总资金比较历史同权两档，余款按面值。adverse_mix_at_par_pct 是两种情景刚好打平时的压力权重，不能当概率。历史金额和费用不作当前报价。' +
           '按价格和风险独立选本期金额、额外首批或主动等待、存量保留或减量，列明强备选及改判点。' +
           '首次决定先核 wallet_review 的当前数量、用途和各钱包时刻。ZERO_IN_SCOPE 限本次覆盖，不代表成交。已核数量和未核赎回净值分开。' +
           'wallet_fact 全量在现货可用时，用 spot_sales 的同量净回款对比保留，不能沿用旧抵押或小额余额。试算不代表成交或兑付。' +
           'wallet_tests 按钱包比较同量参考净值，planning_ceiling 已含在理财钱包内，未扣赎回成本。receipts 是历史入账。' +
-          'RWUSD 按已核抵押用途和同量赎回比较。settled 为历史扣款和实际入账配对，at_previous_rates_usdc 只作情景，超出旧规模单列。钱包数量、抵押用途、可划转额和实收分别判断。' +
+          'RWUSD 先按可划转、正常偿付比较同量净回收与保留抵押用途。at_previous_rates_usdc 只作情景，超出旧规模单列。' +
+          'settled.closed_cash 用原实付和实收按发生时汇率比较。已含份额派息和赎回费，按真实到账日。separate_rewards 是另付代币的原账估值，不能再入账。ACT/365 单利打平率与抹平优势的回款折损只检验旧期，不能代入新持仓。' +
+          '额度或到账未齐可给有据 HOLD 或 PREFER_REDUCTION。确有本金或权属损失才给 conflict.ground 及翻转边界，见 h.sheet(p).decision_exceptions。' +
           'BNB circulating 是流通估计，不另扣销毁。pool_changes 已扣首区块奖励与佣金的 residual_bnb 仍含罚没等，不能直接判买卖。' +
           'one_block 仅本区块执行费，不等于长期持有需求。TRX 的 network 比较非重叠日均，活跃地址不等于付费用户。' +
           'post_period 是期后已完成融资。期末静态压力需重算，分别核净款、稀释、偿债及转股。融资不作经营回款或当前余额。' +
@@ -1656,6 +1658,7 @@
           '对照 decision_reviews。已到期或换方法仍未解决时，outcome 写本项实测结果和剩余冲突。新比较在 tested 和 conflict 内引用，不把重复观察计作第二期。' +
           'conflict 两项引用 observations 的不同本组键，至少一项属于争议标的。balance 说明为何按实测得失连小额或附条件都分不出首选。' +
           '关键标的取不到两项实证，或权属、本金、敞口本身有争议时才用 conflict={missing,alternative,balance}，给确切缺失和替代取证的实际结果。' +
+          '仅持仓权属或本金争议补 conflict.ground。RIGHTS 取 TITLE、SEGREGATION、RETURN，PRINCIPAL 取 OBLIGOR、SOLVENCY、PERFORMANCE。额度、抵押、到账限制单列。' +
           '依次写本轮原件和替代算法实测、相反选择、翻转边界、下一实证及复核时间。假定可付可退出，more/less 分别给增加或保留与减少或放弃敞口如何胜出的独立经济依据，不跨组复用。旧原件不顺延。WALLET_USE 单项核用途和经济退出。spot_options 有 requires:robustness 时核对 economic_exits 的有利释放额、存量价值与损失，勿当作可赎回。',
         non_spot:Object.fromEntries(Object.entries(view.work.spot?.sale_capacity || {})
           .filter(([,item])=>item.non_spot).map(([asset,item])=>[asset,item.non_spot])),
@@ -2841,6 +2844,10 @@
           if (['RIGHTS','PRINCIPAL'].includes(ex.issue) && !c.missing)
             problem('先判正常偿付和退出时的当下选择。仅实际权利或本金可能翻转且未能查明，给 conflict={missing,alternative,balance}，实测替代证据与打平边界，不能只引经营或价格',key);
           if (c.missing) {
+            const claims = {RIGHTS:['TITLE','SEGREGATION','RETURN'], PRINCIPAL:['OBLIGOR','SOLVENCY','PERFORMANCE']};
+            const relevant = kind==='holding' && Object.hasOwn(claims,ex.issue) && claims[ex.issue];
+            if (relevant && !relevant.includes(c.ground))
+              problem('可转额度、手续费、到账及担保占用只限执行。先比较正常清偿与保留用途。确有权利或本金损失才在 conflict.ground 给 '+relevant.join('、')+' 中的实际争议并说明改判边界',key);
             const count=Object.keys(context.evidence || {}).filter(id=>focus(id) && valid(id)).length;
             if (c.more || c.less || !text(c.missing) || !text(c.alternative) ||
                 new Set([...oldReasons,normalize(c.missing),normalize(c.alternative),normalize(c.balance)]).size!==9 ||
@@ -2848,6 +2855,9 @@
               problem('仅缺少关键标的两项实证或存在本金、权属、敞口本身争议可填 conflict={missing,alternative,balance}。给独立替代取证实际结果',key);
           } else if (!valid(c.more) || !valid(c.less) || c.more===c.less || ![c.more,c.less].some(focus))
             problem('conflict 两边用本组不同实测键，其中一项须属于未决资产。持有期已入账收益只用于持仓',key);
+          else if ([c.more,c.less].some(id=>id.endsWith('.closed_cash')) &&
+                   [c.more,c.less].every(id=>/\.(closed_cash|historical_exit_fee|booked_reward)$/.test(id)))
+            problem('已结清的净回款已含费用和派息，不能把同一收支再列为独立反证',key);
           else if ([c.more,c.less].every(id=>id.startsWith('BNB.circulating')) ||
                    [c.more,c.less].every(id=>['BNB.staking_net','BNB.pool_residual'].includes(id)))
             problem('重叠的流通记录或质押记录不构成两项独立依据。另核实际需求或付费',key);

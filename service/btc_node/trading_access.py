@@ -47,6 +47,38 @@ def _settled(positions, cutoff):
     return result
 
 
+def _entry_sensitivity(sizes):
+    """Challenge waiting and staged entry at the same horizon and total cash.
+
+    A two-case crossing describes how much weight the stress case would
+    need, never how likely it is. Never manufacture a fee for another size.
+    """
+    from .trading_decisions import _amount_text as amount
+    counts = Counter(item['cash'] for item in sizes)
+    prior = None
+    for current in sizes:
+        # The unused cash stays at par in both alternatives. A comparison
+        # across sizes requires one unambiguous charge schedule at each size.
+        unique = counts[current['cash']] == 1
+        for other in (None, prior) if unique and prior else (None,):
+            change = {}
+            for method in ('after_buy', 'same_exit_fee'):
+                base, stress = (Decimal(current['scenarios'][case][method]) -
+                                (Decimal(other['scenarios'][case][method]) if other else 0)
+                                for case in ('base', 'adverse'))
+                if other:
+                    change[method] = {'base': amount(base), 'adverse': amount(stress)}
+                if base > 0 > stress:
+                    target = change if other else current
+                    target.setdefault('adverse_mix_at_par_pct', {})[method] = amount(
+                        round(100 * base / (base - stress), 4))
+            if other:
+                current['over_smaller'] = {'smaller': other['cash'],
+                                           'increment': amount(Decimal(current['cash']) - Decimal(other['cash'])),
+                                           **change}
+        prior = current if unique else None
+
+
 def purchase_costs(account, weights, study, at):
     """Reprice actual all-in allocations with the frozen scenario returns.
 
@@ -106,8 +138,10 @@ def purchase_costs(account, weights, study, at):
         sample['observations'] += 1
         sample['last'] = max(sample['last'], charge['through'], key=millis)
     if samples:
+        sizes = [samples[k] for k in sorted(samples)]
+        _entry_sensitivity(sizes)
         return {'basis': 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY', 'currency': study['currency'],
-                'period': study['period'], 'sizes': [samples[k] for k in sorted(samples)]}
+                'period': study['period'], 'sizes': sizes}
 
 
 def observations(policy, basket, at, books=None):

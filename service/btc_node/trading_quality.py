@@ -487,6 +487,12 @@ def conflict_evidence(market, view, at):
                 and settled.get('fee_pct_range')):
             add(asset, 'historical_exit_fee', settled['fee_pct_range'], 'PERCENT', view.get('snapshot'),
                 {k: settled[k] for k in ('first_credit', 'last_credit', 'count', 'gross_range')}, held=True)
+        closed = settled.get('closed_cash') or {}
+        if closed.get('last_credit') and millis(closed['last_credit']) <= millis(at):
+            add(asset, 'closed_cash', {k: closed[k] for k in
+                ('difference_usd', 'cash_indifference_simple_act365_pct', 'haircut_erasing_gain_pct') if k in closed},
+                'HISTORICAL_USD_AND_PCT', view.get('snapshot'),
+                {k: closed[k] for k in ('first_payment', 'last_credit', 'subscriptions', 'redemptions')}, held=True)
         reward = obs.get('booked_reward') or {}
         if reward.get('first_at') and millis(reward['first_at']) <= millis(at):
             add(asset, 'booked_reward', (reward.get('original') or {}).get(asset), asset,
@@ -498,13 +504,24 @@ def conflict_evidence(market, view, at):
     return facts
 
 
+def _unverified_claim(check, path):
+    """Separate the return of principal from transfer availability or a settlement delay."""
+    if not path.startswith('holding/') or check.get('issue') not in ('RIGHTS', 'PRINCIPAL'):
+        return False
+    from .trading_proportional import PRODUCT_EVIDENCE
+    kind = 'RIGHTS' if check['issue'] == 'RIGHTS' else 'CREDIT'
+    conflict = check.get('conflict') or {}
+    ground = conflict.get('ground')
+    return not (conflict.get('missing') and isinstance(ground, str) and ground in PRODUCT_EVIDENCE[kind])
+
+
 def _conflict(check, path, assets, evidence):
     """Bind both sides to actual, in-scope observations or isolate a real lack of data."""
     conflict = check.get('conflict') or {}
     balance = _text(conflict.get('balance'))
     previous = {_text(check.get(k)) for k in ('tested', 'countercase', 'flip', 'next')}
     previous.update(_text((check.get('if_clear') or {}).get(k)) for k in ('more', 'less'))
-    if not balance or balance in previous:
+    if not balance or balance in previous or _unverified_claim(check, path):
         return None
     allowed = {k: v for k, v in evidence.items() if k.split('.')[0] in assets and
                (path.startswith('holding/') or not v.get('holding_only'))}
@@ -520,10 +537,14 @@ def _conflict(check, path, assets, evidence):
         # at risk or uncertain size. Keep the failed substitute, scoped to
         # the original decision. Never substitute a zero or an invented fact.
         return {'missing': conflict['missing'], 'alternative': conflict['alternative'],
+                **({'ground': conflict['ground']} if conflict.get('ground') else {}),
                 'available': {k: allowed[k]['proof'] for k in sorted(focus)}}
     if (not all(_text(r) and r in allowed for r in refs) or refs[0] == refs[1]
             or not set(refs).intersection(focus)):
         return None
+    if any(ref.endswith('.closed_cash') for ref in refs) and all(
+            ref.endswith(('.historical_exit_fee', '.closed_cash', '.booked_reward')) for ref in refs):
+        return None  # cash received already includes the rewards and redemption fee
     if (all(ref.startswith('BNB.circulating') for ref in refs)
             or set(refs) == {'BNB.staking_net', 'BNB.pool_residual'}):
         return None  # overlapping supply observations alone cannot establish offsetting drivers
@@ -576,13 +597,18 @@ def issues(portfolio, members, *, at=None, observations=None):
                 prior = portfolio.get('decision_review', {}).get(key) or {}
                 grounded = (check.get('conflict') and prior.get('conflict') == check['conflict']
                             and prior.get('observations'))
-            if check.get('issue') in ('RIGHTS', 'PRINCIPAL') and not (check.get('conflict') or {}).get('missing'):
+            unverified = _unverified_claim(check, key)
+            if unverified:
+                errors.append(key + ' 可转额度、手续费、到账时间及担保占用只限执行。先比较同量正常清偿与保留用途。'
+                              '确实影响本金才在 conflict.ground 标注实际争议。RIGHTS 取 TITLE、SEGREGATION 或 RETURN，'
+                              'PRINCIPAL 取 OBLIGOR、SOLVENCY 或 PERFORMANCE，并在 balance 说明何种损失会翻转判断')
+            elif check.get('issue') in ('RIGHTS', 'PRINCIPAL') and not (check.get('conflict') or {}).get('missing'):
                 errors.append(key + ' 经营、标价或过往收益不能证明权属或本金争议。先假设正常偿付和退出，'
                               '能排序则保留首选，仅限执行。确属关键事实缺失，说明哪项具体权利或损失、独立替代核验与临界影响')
-            if not grounded:
+            if not grounded and not unverified:
                 errors.append(key + ' 未说明两项现有经济事实为何相抵、改小金额或附条件仍不能排序。先比较有据首选，'
                               '仅实质冲突填 exception.conflict={more,less,balance}，两边分别引本组实测键')
-            elif check['conflict'].get('balance'):
+            elif grounded and check['conflict'].get('balance'):
                 challenges.setdefault(('无法缩小或附条件的依据', _text(check['conflict']['balance'])), []).append(key)
             # Shared sources are allowed. Each choice needs its own economic
             # reversal, including a comparison with usable access and funding.
@@ -662,7 +688,7 @@ def exception(row, assets, at, end, *, path):
                              if _text(item['if_clear'].get(k))}
     if isinstance(item.get('conflict'), dict):
         check['conflict'] = {k: item['conflict'][k].strip()
-                             for k in ('more', 'less', 'balance', 'missing', 'alternative')
+                             for k in ('more', 'less', 'balance', 'missing', 'alternative', 'ground')
                              if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
@@ -772,7 +798,10 @@ def _observed_basis(asset, market, view, at):
         if economic.get('receipts'):
             data['reward_end'] = {k: r.get('last_at') for k, r in economic['receipts'].items()}
         if obs.get('use') == 'MARGIN_ELIGIBLE':
-            data['redemption'] = [obs['unit'], obs['gross_units'], (obs.get('settled') or {}).get('last_credit')]
+            settled = obs.get('settled') or {}
+            data['redemption'] = [obs['unit'], obs['gross_units'], settled.get('last_credit')]
+            if settled.get('closed_cash'):
+                data['closed_cash'] = settled['closed_cash']
         if (obs.get('booked_reward') or {}).get('last_at'):
             data['reward_at'] = obs['booked_reward']['last_at']
     return identity(asset, data) if data else None
@@ -803,7 +832,8 @@ def _used_comparisons(bound, asset):
     groups = {'circulating_change_7d': 'circulation', 'circulating_change_28d': 'circulation',
               'pool_residual': 'pool_after_rewards',
               'placement_net': 'financing', 'placement_dilution': 'financing',
-              'historical_exit_fee': 'settled_exit', 'issuance_90d_net_over_stock_pct': 'net_issuance'}
+              'historical_exit_fee': 'settled_exit', 'closed_cash': 'net_receipts',
+              'issuance_90d_net_over_stock_pct': 'net_issuance'}
     return {label for field, label in groups.items() if asset + '.' + field in bound}
 
 
@@ -958,8 +988,11 @@ def next_reviews(previous, market, view, at):
             result[key]['reassess'] = '缺已核正反依据，本轮先重新选经济首选，不沿用旧未决'
             if action == 'REUSE_UNLESS_CHANGED':
                 action = 'REASSESS'
-        if check.get('issue') in ('PRINCIPAL', 'RIGHTS') and not (check.get('conflict') or {}).get('missing'):
-            result[key]['reassess'] = '原反证未指向具体本金或权属。先比正常交割、可退出时的价值。缺交易参数只限制执行'
+        if (_unverified_claim(check, key) or (check.get('issue') in ('PRINCIPAL', 'RIGHTS')
+                                              and not (check.get('conflict') or {}).get('missing'))):
+            result[key]['reassess'] = ('原反证未区分本金和执行。先按正常到账比较保留用途与同量净回收。'
+                                       '已有首选给 HOLD 或附净额门槛的 PREFER_REDUCTION，留执行条件。'
+                                       '确属持仓权利或本金争议才用 conflict.ground，复核实质损失及改判边界')
             if action == 'REUSE_UNLESS_CHANGED':
                 action = 'REASSESS'
         if action in ('DIAGNOSE', 'CHANGE_METHOD'):

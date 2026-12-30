@@ -948,6 +948,130 @@ def account_income(ledger, end):
     return amounts(totals), amounts(contract)
 
 
+def _closed_redemption_cash(ledger, end):
+    """Compare a completed RWUSD position with cash on the actual posting dates.
+
+    Use only a complete run from subscription through zero units. Net credits
+    already include distributions and fees. A missing FX observation, transfer
+    or unmatched posting invalidates this comparison, not the individual fees.
+    """
+    finance = ledger.get('finance', {})
+    activity = finance.get('account_activity', {})
+    rows = activity.get('records', {})
+    limit = utc(end)
+    subscriptions = defaultdict(list)
+    proceeds = {}
+    bonuses = []
+    units = []
+    for key, r in rows.items():
+        if r['operation'] == 'RWUSD - Boost Reward Distribution' and r['asset'] != 'RWUSD':
+            bonuses.append(r)
+            continue
+        if r['asset'] != 'RWUSD' and r['operation'] not in ('RWUSD - Subscription', 'RWUSD - Redemption'):
+            continue
+        when = utc(r['time'])
+        if when > limit:
+            continue
+        if r['asset'] == 'RWUSD':
+            units.append((when, key))
+        elif r['operation'] == 'RWUSD - Redemption':
+            proceeds[key] = when
+        else:
+            subscriptions[when].append(r)
+    if not units:
+        return
+    units.sort()
+    redeemed = {debit: (order, credit) for order, (debit, _), (credit, at) in settled_redemptions(finance)
+                if utc(at) <= limit}
+    # The statement must cover the product's inception, including possible
+    # inbound transfers before the first visible subscription.
+    from .binance_prices import RWUSD_LAUNCH
+    through = next((utc(b) for a, b in activity.get('windows', ()) if utc(a).timestamp() <= RWUSD_LAUNCH
+                    and utc(b) >= units[0][0]), None)
+    if not through:
+        return
+    balance = paid = rewards = received = fees = ZERO
+    flows, credits, completed = [], set(), None
+    used = set()
+    for when, key in units:
+        r = rows[key]
+        op = r['operation']
+        delta = Decimal(r['delta'])
+        if when > through or r['wallet'] != 'Spot':
+            break
+        if op == 'RWUSD - Subscription':
+            pair = subscriptions.get(when, [])
+            if (when in used or len(pair) != 1 or pair[0]['asset'] != 'USDT' or pair[0]['wallet'] != 'Spot'
+                    or delta <= 0 or Decimal(pair[0]['delta']) != -delta):
+                break
+            used.add(when)
+            paid += delta
+            flows.append((when, 'USDT', -delta))
+        elif op == 'RWUSD - Distribution' and balance > 0 and delta > 0:
+            rewards += delta
+        elif op == 'RWUSD - Redemption' and key in redeemed:
+            order, credit = redeemed[key]
+            c = rows[credit]
+            amount, fee = Decimal(c['delta']), Decimal(order['fee'])
+            if (credit in credits or c['wallet'] != 'Spot' or utc(c['time']) > through or
+                    amount <= 0 or fee < 0 or -delta != amount + fee or -delta > balance):
+                break
+            credits.add(credit)
+            received += amount
+            fees += fee
+            flows.append((utc(c['time']), 'USDC', amount))
+        else:
+            break
+        balance += delta
+        if not balance:
+            completed = (len(flows), paid, rewards, received, fees, len(used), len(credits))
+    if not completed:
+        return
+    n, paid, rewards, received, fees, count, exits = completed
+    flows = sorted(flows[:n])
+    start, last = flows[0][0], flows[-1][0]
+    if (paid + rewards != received + fees or last <= start or
+            any(t <= last and t not in used for t in subscriptions) or
+            any(t <= last and k not in credits for k, t in proceeds.items())):
+        return
+    # Compare growing each signed USD cash flow to the same last receipt at
+    # one flat simple ACT/365 rate. No reinvestment assumption for rewards.
+    spent = collected = dollar_seconds = ZERO
+    for t, unit, amount in flows:
+        value = value_in_usd({unit: amount}, t, ledger.get('acquisition_fx', {}))
+        if value is None or value * amount <= 0:
+            return
+        if amount < 0:
+            spent -= value
+        else:
+            collected += value
+        dollar_seconds -= value * Decimal(str((last - t).total_seconds()))
+    if dollar_seconds <= 0:
+        return
+    gain = collected - spent
+    # Keep additional tokens out of cash receipts even if they have a USD
+    # mark. They are also in account_income and must not be booked twice.
+    other = defaultdict(Decimal)
+    marked, missing = ZERO, 0
+    for row in bonuses:
+        if row['wallet'] == 'Spot' and start <= utc(row['time']) <= last:
+            delta = Decimal(row['delta'])
+            other[row['asset']] += delta
+            value = value_in_usd({row['asset']: delta}, row['time'], ledger.get('acquisition_fx', {}))
+            if value is None:
+                missing += 1
+            else:
+                marked += value
+    return {'first_payment': stamp(start), 'last_credit': stamp(last),
+            **({'separate_rewards': {'original': {u: num(q) for u, q in other.items()},
+                                      'known_usd': num(marked), 'unpriced': missing}} if other else {}),
+            'subscriptions': count, 'redemptions': exits, 'paid_usdt': num(paid),
+            'distributed_rwusd': num(rewards), 'credited_usdc': num(received), 'fee_included_usdc': num(fees),
+            'paid_usd': num(spent), 'credited_usd': num(collected), 'difference_usd': num(gain),
+            'cash_indifference_simple_act365_pct': num(round(gain * 36500 * 86400 / dollar_seconds, 6)),
+            **({'haircut_erasing_gain_pct': num(round(100 * gain / collected, 6))} if gain > 0 else {})}
+
+
 def trading_fees(ledger, end, contract):
     """Disclose recorded charges separately; inventory and derivatives already include them."""
     native = defaultdict(Decimal)
@@ -996,6 +1120,9 @@ def trading_fees(ledger, end, contract):
                    'gross_range': [num(min(gross)), num(max(gross))],
                    'fee_pct_range': [num(min(rates)), num(max(rates))],
                    'posting_seconds': [min(times), max(times)]}
+        closed = _closed_redemption_cash(ledger, end)
+        if closed:
+            history['closed_cash'] = closed
     futures = contract.get('Fee', {})
     for unit, amount in futures.get('original', {}).items():
         native[unit] -= Decimal(amount)
