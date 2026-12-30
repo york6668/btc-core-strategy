@@ -433,19 +433,25 @@ def choice_text(choice):
     actions, pending, schedule = [], [], {}
     for row in choice['members'].values():
         if row['kind'] == 'TOPUP':
-            approved, wait = [], []
-            for member in row['groups'].values():
+            approved, wait = [], {}
+            for name, member in row['groups'].items():
                 label = member['label']
                 if member['decision'] == 'BUY':
                     approved.append(label + ' ' + member['amount'] + ' U（至 ' + _display_time(member['valid_until']) + '）')
                 elif member['decision'] == 'UNRESOLVED':
-                    pending.append(label)
+                    conditional = (row.get('conditional_amounts') or {}).get(name)
+                    if conditional:
+                        actions.append(label + ' 首选条件金额 ' + conditional + ' U，条件兑现前不占款。')
+                    else:
+                        pending.append(label)
                 else:
-                    wait.append(label)
+                    stance = {'WAIT_PRICE': '等待价格改善', 'WAIT_EVIDENCE': '等待关键证据',
+                              'REVALUE': '重新估值后再比较', 'PAUSED': '因持有逻辑受损暂停'}.get(member.get('stance'), '等待')
+                    wait.setdefault(stance, []).append(label)
             if approved:
                 actions.append('额外补仓' + '、'.join(approved) + '，确认合计 ' + row['confirmed_amount'] + ' U。')
-            if wait:
-                actions.append('、'.join(wait) + '等待。')
+            for stance, labels in wait.items():
+                actions.append('、'.join(labels) + '的额外补仓' + stance + '。')
         elif row['kind'] == 'MONTHLY':
             day = row['planned_date'] or '日期待核'
             if row['decision'] == 'UNRESOLVED':
@@ -465,8 +471,11 @@ def choice_text(choice):
                 actions.append(row['asset'] + {'WAIT': '等待', 'AVOID': '回避', 'UNRESOLVED': '金额未定'}[row['decision']] + '。')
     if pending:
         actions.append('、'.join(pending) + '的额外补仓金额未定。')
+    by_day = {}
     for (day, phrase), labels in schedule.items():
-        actions.append(day + ' 定投' + '、'.join(labels) + ('各' if len(labels) > 1 and phrase[0].isdigit() else '') + phrase + '。')
+        unit = '各' if len(labels) > 1 and phrase[0].isdigit() else ' '
+        by_day.setdefault(day, []).append('、'.join(labels) + unit + phrase)
+    actions[:0] = [day + ' 定投建议为' + '，'.join(values) + '。' for day, values in by_day.items()]
     actions.append(spot_action(choice['spot']))
     first = sentence(choice['preferred'])
     details = ''.join(line for line in actions if line not in first)

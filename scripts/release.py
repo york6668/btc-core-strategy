@@ -351,17 +351,28 @@ def native_adapter(result):
     return loader.rstrip() + '(' + json.dumps(meta) + ')'
 
 
-def briefing(result):
+def briefing(result, config=None):
     """Hand over the actual pinned methods; never interpret their Markdown."""
     if result['entry_action'] == 'RETURN_FINISHED_RUN':
         return result
     release = Path(result['release'])
     paths = list(hourly_documents(release).values())
+    guidance = {str(p.relative_to(release)): p.read_text(encoding='utf-8') for p in paths}
+    if config and config.get('codex_automations_db') and result.get('native_contexts'):
+        import sqlite3
+        from run_usage import recent_execution
+        try:
+            diagnostic = recent_execution(config, result['run_id'])
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            diagnostic = {'用量记录未取得': type(exc).__name__}
+        if diagnostic:
+            guidance['recent_execution'] = '原登记的近期执行统计，含关联工作。' + json.dumps(
+                diagnostic, ensure_ascii=False, separators=(',', ':'))
     return {'run_id': result['run_id'], 'entry_action': result['entry_action'],
             'task': str(paths[0]), 'skill': str(paths[1]), 'methods': str(release / 'project-methods'),
             'pin': {k: result[k] for k in ('release', 'run_id', 'commit', 'node_config',
                                            'project_dir', 'python', 'entry_action')},
-            'guidance': {str(p.relative_to(release)): p.read_text(encoding='utf-8') for p in paths},
+            'guidance': guidance,
             'adapter': native_adapter(result)}
 
 
@@ -432,6 +443,24 @@ def _completion_receipts(config, run):
     return {'receipt_links_status': 'UNAVAILABLE'}
 
 
+def _inspect_finished(config, run):
+    # The observation is post-finish, idempotent and scoped to this native
+    # run. A failed audit must never reopen trading or replay a delivery.
+    if run.get('receipt_links_status') == 'NO_NATIVE_CONTEXT' or not config.get('automation_id'):
+        return {'action': 'NO_REGISTERED_CONTEXT'}
+    request = {'method': 'acceptance.inspect_run', 'params': {'run_ref': run['run_id']},
+               'operation_id': 'acceptance:finished:' + run['run_id']}
+    try:
+        process = subprocess.run(data_arguments(config, 'data'), input=json.dumps(request).encode(),
+                                 capture_output=True, timeout=20, check=True)
+        result = json.loads(process.stdout)
+        if result.get('ok') is True and (result.get('result') or {}).get('run_ref') == run['run_id']:
+            return result['result']
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        pass
+    return {'action': 'VERIFY_ORIGINAL_AUDIT', 'operation_id': request['operation_id']}
+
+
 def finish(config, run_id):
     with locked(config) as root:
         path = record_path(root, 'runs', run_id)
@@ -439,7 +468,8 @@ def finish(config, run_id):
         if run.get('run_id') != run_id or run.get('status') not in ('ACTIVE', 'FINISHED'):
             raise ValueError('invalid original run identity or state')
         from run_cache import release_completed, terminal
-        if run['status'] == 'ACTIVE':
+        completed_now = run['status'] == 'ACTIVE'
+        if completed_now:
             run.update(_completion_receipts(config, run))
             run.update(status='FINISHED', finished_at=datetime.now(timezone.utc).isoformat())
             write(path, terminal(run))
@@ -450,6 +480,7 @@ def finish(config, run_id):
         cache = {'state': 'CLEANUP_FAILED', 'error': type(exc).__name__}
     return {'run_id': run_id, 'status': 'FINISHED', 'commit': run['commit'],
             'host_cache': cache, 'finished_at': run.get('finished_at'),
+            **({'inspection': _inspect_finished(config, run)} if completed_now else {}),
             **{k: run[k] for k in ('receipt_links_status', 'receipt_links', 'unlinked_report_ids') if k in run}}
 
 
@@ -692,7 +723,7 @@ def main():
     elif args.command == 'enter':
         result = enter(config, args.run_id, args.resume_context)
         if args.briefing:
-            result = briefing(result)
+            result = briefing(result, config)
     elif args.command == 'bind-context':
         result = bind(config, args.run_id, args.context)
     elif args.command == 'finish':

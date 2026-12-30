@@ -116,7 +116,8 @@ def recovery_trigger(raw, action, conditions, terms, *, watch=False):
     if not isinstance(raw, dict):
         raise ValueError('supply the group recovery comparison and its own trigger')
     refs = raw.get('condition_ids')
-    if refs == [] and action == 'UNRESOLVED' and not watch:
+    if refs == [] and not watch and (action == 'UNRESOLVED' or
+                                     (action == 'WAIT' and raw.get('risk_tradeoff'))):
         change = decisions._text(raw.get('reconsider_when'), 'the observable change that would resolve this group')
         return [], change
     if 'reconsider_when' in raw:
@@ -130,7 +131,8 @@ def adopted_criteria(group, conditions):
     ids = recovery.get('condition_ids')
     if recovery.get('trigger_kind') == 'EVIDENCE_CHANGE':
         change = group.get('reconsider_when')
-        if (ids == [] and group.get('decision') == recovery.get('stance') == 'UNRESOLVED'
+        if (ids == [] and (group.get('decision') == recovery.get('stance') == 'UNRESOLVED'
+                           or (group.get('decision') == 'WAIT' and recovery.get('risk_tradeoff')))
                 and not group.get('watch') and isinstance(change, str) and change.strip()):
             return [change]
         return []
@@ -602,6 +604,9 @@ def _classify(row, result, terms, cases, base, access, cash):
     if action == 'WAIT' and not (impaired or known_empty or blocked):
         if review['stance'] == 'PAUSED':
             raise Conflict('a pause requires a verified exclusion, not a missing input')
+        if review.get('risk_tradeoff'):
+            # This ranks incremental risk, not net returns or eligibility.
+            return review['stance']
         if gaps or not cases:
             bounds = [c['attribution'].get('paired_net_exits') or c['attribution'].get('bounded_base_change')
                       for c in cases]
@@ -974,7 +979,8 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at, *, access, cash
                                               'exposure_gaps': candidate['capacity']['existing_gaps'],
                                               'size_reason': decisions._text(row.get('size_reason'),
                                                   'why this conditional size fits a second decline and the next tranche')}
-    if action == 'WAIT' and result['recovery']['assessment'] not in ('IMPAIRED', 'NO_FREE_CASH', 'ACCESS_BLOCKED'):
+    if (action == 'WAIT' and not result['recovery'].get('risk_tradeoff')
+            and result['recovery']['assessment'] not in ('IMPAIRED', 'NO_FREE_CASH', 'ACCESS_BLOCKED')):
         if not cases and not row.get('exclusion_basis'):
             raise Conflict('measure a small alternative before waiting, or identify the unresolved comparison')
         incomplete = result['valuation_gaps'] or (cases and not any(c['outcomes'] for c in cases))
@@ -1054,5 +1060,5 @@ def validate_sizes(db, row, result, terms, cases, pct, base, at, *, access, cash
             'two_batch_loss_usd': bigger['capacity'].get('minimum_two_batch_loss_usd'),
             'reason': decisions._text(raw.get('scale_up_reason'), 'why forgo the next larger measured size')}
             if bigger else {'limit': selected.get('trade_band'), 'reason': result['size_reason']})
-    if action == 'WAIT' and base is None:
+    if action == 'WAIT' and base is None and not result['recovery'].get('risk_tradeoff'):
         raise Conflict('mark funding unresolved when there is no confirmed spendable lower bound')

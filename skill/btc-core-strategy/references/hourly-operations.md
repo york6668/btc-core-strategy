@@ -429,15 +429,17 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 日报用本轮真实评估时刻，按日本时间 JST 标注。盘中更新、更正与风险提示也按 JST 跨日，定投日期沿用政策约定的北京时间。日报首屏取正式组合 conclusion；盘中先写相对上次实收的实质变化，交代是否改变原安排及原因。完整日报、盘中和已实收更正均将共同限制写一次。各组分别保留金额、等待代价和独有的改判条件。共同资金风险须在同一账户、同一计划日期下由每组独立确认。现货动作和逐项影响在首屏已完整展示时只计一次，后续变化与此前真实展示比较。每项须核销的原句、更正事实和依据保留在对应位置。盘中导语说明新证据与原决定的关系，避免重复本轮安排中的整段预算。仅时间或报价刷新时仍按[历史复评和本轮反馈](../../../tasks/hourly.md#历史复评和本轮反馈)核实静默条件。含整组补仓的组合把决定性经济理由直接写入 conclusion，primary 中用于跟踪入场的内部情景只供复评。默认省略 presentation。若本次已核关键变化尚需独立原句才能读懂，可用 presentation.lead 的 {path,quote} 选该项最短且自足的一段；原空单的摘句须保留实际适用前提。初次、每日及盘中都从同一目的地最近实收的可见原句更新六个模块，只改受影响的判断。预览时从首屏回查正式组合为何接受这项整体风险，再从对冲段回查独立采纳的剩余保护、适用期限和复评依据。若整体理由在上游缺失，回原作者按当期证据重评后再成稿。受限公开风险和实收更正各自沿用原入口。
 
-对本人已授权的私人报告，核稿、收件人和实际可用的原生发送入口后，按主任务用 `h.deliver(投递标签,报告编号,主核验身份,args=>tools.mcp__codex_app__send_message_to_thread(args))`。这是实际投递。它先重读本轮原稿和接收关系。普通稿以原会话末条完整回复为游标，独立新稿另核原尝试、可见前段和先后顺序。仅在首次申请明确 ready_to_send=true，报告、目标和正文相符时，把原回包的 `{threadId: destination.thread_id, prompt: request_body}` 直接交给原生入口一次。受理后在同一单元核请求和完整回复。不要拆开申请、拼装正文、透传项目或另取游标。
+核稿后按[主任务](../../../tasks/hourly.md#报告投递和下一轮)使用 h.deliver。正式报告页与投资协议页分别核对。同一份冻结正文只交私人报告页，回读完整后保留具体修订及时间。会话只接简短链接通知，状态单独核实。页面发布不要求等待模型回复，旧会话原文及历史尝试仅沿原渠道核对。
 
 原尝试只见前段时，按[原生投递回执](../../../service/README.md#原生投递回执)保留 UNKNOWN。仅在同轮已核原请求、评估及写稿都列出相符的 separate_report 且仍有独立应报依据时，核新稿不带旧义务，不重复已失效的风险原句。原件、末条、目的地或正文有变则保留待办。明确拒绝停止相应派发。满载续接须另核未派发证据。
 
-公开风险先行投递时，在同一获准工具编排内解析回执、把原请求字节直接交给已核目的地，回读正文在该编排内核对并登记。公开研判上下文只接收投递身份、状态和核对结果，不打印 request_body、个人段落或完整回读。按[正式服务的原生投递回执接口](../../../service/README.md#原生投递回执)登记工具受理、绑定实际原请求并核对其完成正文。投递回执和源稿保留原身份。效果无法确认时沿原尝试保留 UNKNOWN。明确拒绝时只停止对应发送，沿原证据保留义务。失败及未知范围、回读和更正按[当前交付方法](market-reporting.md#当前交付)处理。
+公开风险先行投递也只用已核私人页面和同一入口。公开判断上下文只接收投递身份、状态和核对结果，不打印个人正文。
 
 接收会话已满只限制该物理地址。原生返回 `detail.code=conversation_too_large` 时核原锚点之后的实际请求。明确未派发，而且没有相反的受理或绑定证据时登记 BLOCKED 和原错误码。来源未明、发送超时或未读到回复均只查原尝试。不得删除旧聊天或挪用其他已有聊天。
 
 **私人日报自动续接**
+
+以下会话原稿、标记及回复核收仅适用于切换前的历史尝试。新正文不走会话续接，禁止以旧流程处理受限稿。
 
 1. 取本轮采用后的 `const check=await h.checks()`。有满载证据时取 `let job=await h.receiver(check.f)`，PREPARE 可恢复，仅准备普通空白聊天，不提交。RECONCILE 只核上次创建，使用 `await h.receiver(check.f,job)` 恢复实际登记，或带上已知的新会话 ID。未核实原结果前不再新建。
 2. PREPARE 由本轮原生模型直接使用可用的 Computer Use 网页工具。先用当前原生 ChatGPT 接口核原会话，打开已登录 Chrome 的 https://chatgpt.com/ 新标签，核侧栏原链接与 job.previous.thread_id 一致，使用项目外的普通个人聊天，无共享、非临时、非工作模式。只在空白输入框填 job.marker。核对无误后取 job=await h.receiver(check.f,job)，仅新返回 CREATE 时在同一页发送一次。RECONCILE、超时和未知均只查证原操作。网页不得出现账户、政策或报告。核「收到」及正式 /c/ 地址。仍是 local-chatgpt 或结果未知时只核此页、同一标记与原生历史。网页会话操作遵循宿主调用规则。
@@ -492,6 +494,14 @@ BNB、MINIMAXB、ZHIPUB 各自单列 valuation。按[经营证据与价格](effe
 `research` 仅登记有具体决定用途和有效验证机会的问题，随 `scope,subject,question,evidence,expected_version` 提交 `window={review_at,observation_end,close_at,valid_until,impact}`。事件预测 `forecast` 先冻结原假设、cutoff、review_at、close_at、impact 和当时是否看过赔率。相同问题合并，缺资料不妨碍独立项。周期新观察用同一论点及有界事件。不得为补旧账开启研究。
 
 ## 个人提交
+
+decision_reviews 中 RECHECK 需按新证据或到期事实复核，已到期且无新样本时用 exception.outcome 给原来源实际结果。有明确开盘或披露安排才写 event_at 和 event_basis，事件前沿用时钟，不能靠挪动时间避免复评。CHANGE_METHOD 要求用另一种方法核比较，DIAGNOSE 表示已连续错过解决机会，排查来源接入、旧数据使用和分析方法。未到事件不累计，流程停滞不计作独立经济证据。实际存在首选的使用有条件行动，不填未决。
+
+h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济退出测算时，robustness 要对比已核数量按较有利条件释放的价值、保留用途及主要损失，不能用存量成本或缺报价直接推导持有。
+
+核前轮 decision_reviews、本轮经济边界及首次补查结果。用现有材料选首选和次选，能定部分金额先定。仅无法排序才留局部未决，按表内 decision_exceptions 记录独立核验依据、最强反证、可测翻转点与到期核实。已有方向的执行障碍不改方向。
+
+有可核损失的 OPEN_RISK 可按 marginal_risk 比较少投金额或额外首批的边际得失。风险只支持经本人敞口、替代用途和持有期比较后的自主选择。月度 CONTINUE 选足额给 risk_acceptance，部分给 amount_basis、material_risk、reason 和 comparison_at_price.ranking_basis。补仓组可用 h.tactical(p,月度组名,组判断,q)，需要金额时显式给已核 sizes。选 WAIT 需证明优于小额参与，不得以缺某腿估值、未开市或支付条件不齐推断。economic_exits 的标价扣费只作有利退出对照，WALLET_USE 单项 HOLD 需独立给 robustness。
 
 把个人结论写成当下建议、决定性依据、强备选及等待代价、风险与改判点。对比原配比下的期限与已估权重。月度用 `h.contribution(p,组,result,monthly?.[组])` 生成成员，自动绑定原计划日和证据。case_basis 和 comparison_at_price.ranking_basis 可用完整 valuation/键。comparisons 可按金额映射理由。金额可排序时给首选与 runner_up_amount，若关键事实可翻转，另列 comparison_at_price.branches=[{when,amount}]，amount 是已比较的另一档。非损害型风险偏离也要给 branches。确实不能排序时只该组 UNRESOLVED，至少两种可观察条件对应不同可比金额。普通波动、当期执行条件不明或缺少额外补仓优势均不独自决定本期金额。按项目方法分别看已知资产和未知部分打平的必要回报，勿默认折半或足额。
 

@@ -416,7 +416,7 @@ def personal(context, snapshot):
     selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
-    holding = {**select(holdings, 'open_questions', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),
+    holding = {**select(holdings, 'open_questions', 'repair_due', 'decision_reviews', 'economic_exits', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),
                'holdings': {asset: omit(row, 'acquisition_cost') for asset, row in holdings.get('holdings', {}).items()}}
     costs = account.get('cost_account') or {}
     return {'members': members, 'expected_version': (portfolio or {}).get('version', 0),

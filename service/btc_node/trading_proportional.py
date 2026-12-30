@@ -1502,6 +1502,8 @@ def _addition_direction(result, factors, reasons, cases):
                 return 'UNKNOWN', 'CONDITIONAL_TEST'
             return 'ADD', 'CONDITIONAL_ENTRY'
         return 'UNKNOWN', 'OPEN_COMPARISON'
+    if action == 'WAIT' and review.get('risk_tradeoff'):
+        return 'HOLD', 'INCREMENTAL_RISK'
     if support['upper_excludes'] or review.get('upper_bound_excludes_entry'):
         return 'HOLD', 'UPPER_BOUND'
     if exceeds and len(cases) >= 2:
@@ -1575,6 +1577,8 @@ def decision_factors(row, result, cash, cases, access):
         raise Conflict(f'economics.direction conflicts with {source} ({direction}). Omit direction. '
                        'Give the supporting comparison, or leave only the affected choice open')
     factors.update(direction=direction, direction_basis=source)
+    if source == 'INCREMENTAL_RISK':
+        factors['risk_preference'] = 'RETAIN_CAPITAL'
     if direction != 'UNKNOWN':
         basis = review.get('basis')
         if not basis or not result.get('reconsider_when') or factors['tradeoff'] in (result.get('gap'), result['reason']):
@@ -1742,6 +1746,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             if candidate:
                 result['research_only'] = candidate
             access = product_checks(db, row.get('access'), at, assets=basket['weights'], executable=False)
+            from .trading_quality import topup_tradeoff
+            topup_tradeoff(row, result, terms, cases, at)
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at,
                                             access=access, cash=cash)
             _retain_partial_comparison(result, cases)
@@ -1814,6 +1820,10 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             result.update(planned_pct=amount_text(pct), planned_amount=amount_text(amount))
         if recovery:
             result['economics'] = decision_factors(row, result, cash, cases, access)
+            if action == 'UNRESOLVED' and not result['recovery'].get('conditional'):
+                from .trading_quality import exception
+                check = exception(row, basket['weights'], at, judgement['valid_until'], path=group)
+                result['exception'] = check
             if not cases:
                 indicative = equity_reference(db, basket, terms, at, run_ref)
                 if indicative:
@@ -2079,7 +2089,7 @@ def action_text(row):
         return f"{group} {direction}，执行受限"
     if basis == 'IMPAIRED':
         return group + ' 持有依据受损，暂停新增'
-    if basis in {'UPPER_BOUND', 'NET_COMPARISON', 'LOSS_CAPACITY'}:
+    if basis in {'UPPER_BOUND', 'NET_COMPARISON', 'LOSS_CAPACITY', 'INCREMENTAL_RISK'}:
         return group + ' 建议等候，本轮不追加'
     if row['decision'] == 'UNRESOLVED':
         return group + (' 额外投入金额未定' if basis else ' 额外补仓待核')
@@ -2423,6 +2433,9 @@ def required_details(plan):
 def scenario_text(group, *, decision_only=False):
     if group.get('recovery'):
         lines = []
+        if group['recovery'].get('risk_tradeoff'):
+            from .trading_quality import risk_text
+            lines.append(risk_text(group['recovery']['risk_tradeoff']))
         if group.get('review_existing'):
             lines.append('持有依据受损，暂停整组新增，单独复评 ' + '、'.join(group['review_existing']) + ' 存量。')
         if group.get('reserve_until'):
@@ -2547,9 +2560,10 @@ def summary(choice):
     group_actions = actions(plan)
     lines = []
     action, totals = aggregate(plan['groups'])
-    pending = [group_actions[k]['label'] for k in totals['pending_groups']]
+    pending = [group_actions[k]['label'] for k in totals['pending_groups']
+               if k not in totals['conditional_amounts']]
     if action == 'UNRESOLVED':
-        lines.append('本轮暂无可执行的额外补仓。' + '、'.join(pending) + '的金额尚未确定。')
+        lines.append('本轮暂无可执行的额外补仓。')
     elif action == 'WAIT':
         lines.append('本轮不额外补仓。' if any(row.get('direction_basis') for row in group_actions.values())
                      else '各组均建议等待，本轮不额外补仓。')
@@ -2559,6 +2573,8 @@ def summary(choice):
     from .trading_report import exact_passage
     for key, row in plan['groups'].items():
         explanation = row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']
+        if check := row.get('exception'):
+            explanation = ' '.join(dict.fromkeys((explanation, check['flip'])))
         trigger = row['reconsider_when']
         # A longer condition can begin with the whole barrier. Keep the
         # full condition in place, including the evidence still required.

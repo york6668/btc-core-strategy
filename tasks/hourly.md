@@ -1,6 +1,6 @@
 # 交易系统主任务
 
-每轮对本人给出一个可以执行或明确待核的选择，说明为什么、多少、何时、承担什么风险、何时改判。保留未受影响的事实与结论。先独立冻结公开市场，再绑定本人账户。只做分析、建议和原已授权报告，禁止交易、划转、代签或推定用户执行。
+每轮自主找出影响投资选择的事实，核原件、比较和反证，给出当前首选、金额、条件金额、代价和改判条件。首次缺口当轮补取或换估值口径。缺精确值时比较情景、区间和打平要求。休市、待披露、支付和退出限制只影响相应环节，不能推出暂停或全组未决。只在极端情况下对无法确定的具体事实保留 UNKNOWN。独立冻结公开市场后才取本人材料。只做分析、建议和原已授权报告，禁止交易、划转、代签或推定用户执行。
 
 ## 使用统一入口
 
@@ -17,7 +17,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 ## 同轮取证和等待
 
-同轮禁止网页搜索和 HTML 取证。按「公开提交」核利率，先读既有原件，需补取时随下方窗口一并选取。新取得的其他公开结构化原件用 `h.sources(标签,原件数组)`，先核返回的 view 和 evidence。只有收到明确业务校验退回并附恢复提示，才用 `h.draft('market'、'portfolio_decision' 或 'hedge_advice',原标签)` 取原稿核错并按新标签交修订，绝不重发未知操作。
+同轮禁止网页搜索和 HTML 取证。按「公开提交」核利率，先读既有原件，需补取时随下方窗口一并选取。新取得的其他公开结构化原件用 `h.sources(标签,原件数组)`，先核返回的 view 和 evidence。只有收到明确业务校验退回并附恢复提示，才用 `h.draft('market'、'portfolio_decision' 或 'hedge_advice',原标签)` 取原稿核错并按新标签交修订。若返回 REASSESS，用 view 核变动，previous_input 仅供定位，按新键重新判断。绝不重发未知操作。
 
 1. 公开阶段只用本机正式公开接口与结构化原件。`const v=await h.open()` 先登记，再一次取证并读公开底稿，不提前或并发读后续项。用 `text(await h.brief(v))` 一次读本阶段工作表、方法和常用字段提示。按需用 h.spec 补单项，首次确需全量字段才用 h.brief(v,{full:true})。公开、个人各读一次。补读取本轮原字段或 h.sheet(v) 中所需项，方法或字段截断才按名称补取。sheet 是展示，提交取原视图 v 和原键。v.sections 是可选字段名数组。h.market 按原键自动绑定本轮 market_evidence，其他原件用 h.inputs(v,...所选系列).evidence 或本轮原始引用。windows 按 periods 和 sources 分组，按每个来源的 fields 逐列对应 measurements，保留独立时间、缺值与实际覆盖。
 2. 直接核 sheet 和 `sheet.prices` 中的逐项估值、经营缺口和反证，expand 标注的持有假设和测算从 `v.work.previous.valuations[名称]` 读。按需取 `h.concise(v,'base')`，可核已核公开底稿、风险、情景、原件、挂牌品种报价、底层股、基金历史与资金流依据。首读主视图按有效性给 `prior_fund_flow`、`prior_fund_flow_window`、`fund_flow_basis` 和 `source_index` 的原件引用。按实际经济日、版本及可用范围比较，宏观的前次读数不当成本轮新证。需补证时在补完的同一单元读 base。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。字段路径从原公开或个人对象根开始，也可按 `work` 和公开 `writing` 原路径取。h.fields 返回数组，各项为 {path,present,value}，按 present 核存在性。已有 v 时直接读 v.work，不要为猜字段反复取公开全文。`v.current_market` 只有引用，直接可读的判断在 `v.work.previous`。原估值只用于查证，用 h.fields 查 `['current_market','payload','result','valuations',名称]`。只取一项时不要将所有原件目录和全文同时打印。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。
@@ -55,16 +55,25 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 保护先对照 p.work.hedge.displayed 的最近实收。风险实质改变时按 hedge_options.risk_notice 随 h.hedge 交原句对比，方向相同也要独立判断。只滚动时间、价格或费用写法不构成风险变化。仅有吃单手续费参考时，scenarios 的 fees_slippage 填 null，滑点和资金费不按零补齐。
 
+每组定投用当日政策比较足额、部分、延期和当期不投。CONTINUE 可给部分或足额。规划资金为 PROJECTED 时仍要选择投资金额。测算未覆盖不能当零，按 planning_screen 的已估权重和打平要求挑战最强备选。首批补仓用原组配比独立测算，可用 h.tactical 绑定。不能把未来的结算问题降格成今天不投的理由。
+
+decision_reviews 逐一核原件或变化。仅确实无法排序的局部填 exception。无新事实且未到复核日保留原测试与期限。到期仍未披露时记 outcome 和下一实证。CHANGE_METHOD 时先取不同依据或换方法并记录结果，不能照抄。存量按持有、增加、部分或全额退出比较。经济用途与现货可卖量分开，economic_exits.release_at_mark 是按标价和已核费率的对照。历史入账不能年化，不能当可用资金。WALLET_USE 仅在单项用途确实胜过有利净退出时选 HOLD 并说明 robustness。保护按独立净效果比较。
+
 ## 报告、投递和下一轮
 
 用最新实收底稿评估，不把未核稿当底稿。若列 separate_report，先核 original 正是本轮只见前段的原尝试。daily 为真时优先新到期的完整 DAILY。其他时间仅对 changes 所列仍有实质影响的独立变化用 UPDATE。不得重发、替换或引用旧尝试的义务。替换零尝试稿用 supersedes 和该稿原义务，按新判断复评，核对 reassessed_risks 和当前保护条件。仅滚动时间、刷新价格、换说法不发新稿。
 
-按本轮预览核稿后，`const ack=h.adopted(await h.put('report',标签,params));text(ack)`。PENDING 只证明冻结。本人已授权的私人报告，核清原生发送入口、目的地和该稿全文后，用同一 report_id 在一个单元完成投递。若跨单元就用实得报告编号。首行给 120000 毫秒，保留本轮 h 初始化。执行 `text(await h.deliver(投递标签,报告编号,本人核验身份,args=>tools.mcp__codex_app__send_message_to_thread(args)))`。此调用会实际发送。沿已授权目的地核原件和末条，只在首次明确许可时原样派发一次，登记真实受理并回读。常规稿和独立新稿用同一入口。不单独申请或缓存发送许可，不从 h.state 或 h.attempt 拼请求。h.state 同步返回状态，运输受理不交 h.adopted。仅以 DELIVERED 和实收链接结案。异常或未知只核原尝试，明确拒绝停止相应发送，不重发。
+按本轮预览核稿后，`const ack=h.adopted(await h.put('report',标签,params));text(ack)`。PENDING 只证明冻结。跨单元用实际报告编号。核本人私有报告页和原会话通知授权后，按同一原生单元执行 `text(await h.deliver(投递标签,报告编号,本人核验身份,args=>tools.mcp__codex_app__send_message_to_thread(args)))`。完整报告只在固定页面更新一次。h.deliver 自动核本人、无共享、整稿与修订后，只把必要的短链接通知交给原会话。不得用会话发送正文或要求模型复述。分别核 PRIVATE_PAGE、通知 VISIBLE 与实际回读，不推定用户阅读。
 
-遇上轮仍未确认的原稿，按实际主核验身份用 `h.readback('verify1',report_id,attempt_id,agent_id)` 核普通反馈 reconcile 条目的 report_id 和 attempt.attempt_id。该方法内已按原尝试等待和核实。REPLY_PREFIX 已登记只见开头，保留 UNKNOWN 和原反馈。同轮不反复查询，不换会话，不再派发原稿。继续处理其他决定、研究和到期保护。遇身份或内容差异，按原证据分别复核，不能把等待时长或 completed 当作生成中断。
+遇原发布结果未明，用 `h.readback('verify1',report_id,attempt_id,agent_id)` 仅读原页或原会话。受限旧稿不重发。check.summary.notifications 列出未结通知，用 `text(await h.noticesForPage('notice1',args=>tools.mcp__codex_app__send_message_to_thread(args)))` 沿原授权处理。只有最新 PENDING 可首次派发。SENDING 和 ACCEPTED 仅读原通知，BLOCKED 保留拒绝，禁止改道。原稿受理、页面回读和短消息可见分别查证。
 
-采用后依交付提交核反馈。仅证实原生满载且明确未派发，按成稿与实收和原生投递回执自动创建或绑定同账户私人会话。PREPARE 只准备普通空白页，CREATE 才提交一次标记，RECONCILE 只查原结果。核 BOUND.page 的私人页回执或未同步原因。新地址首份发送最新完整报告，承接有效未结。未知操作沿原地址核实。报告只按本人已授权目的地发出，原回读核正文后才算送达，禁止用网页发送报告。
+按 check.summary 处理到期复评、有效日报和重要变化。实际拒绝沿原对象停止，其他研究、风险和已核决定继续。不因未确认而重发或换目的地。
 
 ### 历史复评和本轮反馈
 
 按复评提交核组合、历史等待、保护和经济样本。条件复评回执用 `h.adopted(await h.put('review',标签,参数))`，再读受影响的个人键。无应对时也要按事实说明判断。按交付提交核静默或出稿，未结和关键事实变化保留。应报时核实收底稿和有效完整模块，按原生投递回执核真实送达。最后核 finish 原始终态。
+
+
+### 自主维护
+
+核 finish 返回的 inspection，以及个人工作表 repair_due。近期执行统计供定位重复退回和无效等待，不据此跳过关键判断或改变投资方向。需补取、复算、重评或更正时由本任务直接处理，不等用户指出。当前轮还在进行时回到出错环节修正，独立项继续。已结束只核原结果，不重开。明确程序缺陷在已有工程授权内查本机核心源码，保留原输入和有效数据，修正根因并隔离复验。按原发布流程提交、验证发布物、同步原依赖和安装。安装需避开在途轮次，不能混版。实际采用和后续业务验收分别核，原 acceptance.repair 按范围保留未完成项。检查失败核原操作编号，不得据此重发或重跑交易。不另建调度、模型服务、代理队列或任务中心。

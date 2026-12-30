@@ -45,14 +45,117 @@ def start(db, *, release):
     return status(db)
 
 
+def _start_decision_window(state, release, day, at):
+    """Retain all observations. Only full dates after real use count for this method."""
+    if not state.get('decision_window'):
+        state['decision_window'] = {'release': release, 'first_observation_ms': at,
+                                    'first_full_day': (day + timedelta(days=1)).isoformat(), 'required_days': 3}
+
+
+def _covers(state, day, *, include_transition=False):
+    for window in (state, state.get('decision_window') or {}):
+        if window.get('first_full_day'):
+            first = datetime.fromisoformat(window['first_full_day']).date()
+            if -int(include_transition) <= (day - first).days < window['required_days']:
+                return True
+    return False
+
+
+def _open_finding(state, code, day, run_ref, release, criteria, proof):
+    """Persist one problem through recurrence, without resetting unrelated windows."""
+    index = next((i for i, item in enumerate(state['defects']) if item and item.get('finding') == code), None)
+    if index is None:
+        index = len(state['defects'])
+        state['defects'].append({'reason': code, 'finding': code, 'affected_days': [], 'criteria': criteria,
+                                 'recorded_at': stamp()})
+    item = state['defects'][index]
+    if item.get('repair'):
+        item.setdefault('prior_repairs', []).append(item.pop('repair'))
+        item['reopened_at'] = stamp()
+    if day not in item['affected_days']:
+        item['affected_days'].append(day)
+    if day in state['days']:
+        state['days'][day]['valid'] = False
+    if item.get('last_run') != run_ref:
+        item.update(last_run=run_ref, latest_proof=proof, last_release=release,
+                    occurrences=item.get('occurrences', 0) + 1)
+    return index
+
+
+def open_findings(db):
+    state = db.metadata('acceptance') or {}
+    return [{'index': index, 'issue': item['finding'], 'last_run': item['last_run'],
+             'occurrences': item['occurrences'],
+             'remaining': (item.get('repair_progress') or {}).get('remaining_scope', [])}
+            for index, item in enumerate(state.get('defects', []))
+            if item and item.get('finding') and not item.get('repair')]
+
+
+def inspect_run(db, *, run_ref):
+    """Post-finish check for this registered run. No dispatch or portfolio mutation."""
+    from .trading import _registered_run
+    pin = _registered_run(db, run_ref)
+    source = json.loads(Path(db.settings['host_node_config']).read_bytes())
+    registered = _trigger_ms(pin, run_ref, source.get('automation_id'))
+    if not registered or pin.get('status') != 'FINISHED' or not pin.get('finished_at'):
+        raise Conflict('inspect the original registered run only once it has finished')
+    state = db.metadata('acceptance') or {}
+    if state.get('method') != METHOD:
+        raise Conflict('missing natural observation method')
+    day = datetime.fromtimestamp(registered / 1000, JST).date().isoformat()
+    stages = state.get('runs', {}).get(day, {}).get(run_ref, {})
+    result = pipeline(db, run_ref=run_ref)
+    issues = list(result.get('errors', []))
+    if stages and not {'market', 'portfolio_decision', 'assess_feedback'} <= stages.keys():
+        issues.append('INCOMPLETE_DECISION')
+    if any(stages.get(phase, {}).get('count', 0) > 1 for phase in ('market', 'portfolio_decision')):
+        issues.append('REPEATED_ADOPTION')
+    # A repeated research failure warrants diagnosis. Market risk itself is
+    # not a software failure. Recovery work remains scoped to that topic.
+    compared = stages.get('portfolio_decision') or {}
+    escalated = compared.get('reassess_method', [])
+    if compared.get('stalled_checks'):
+        issues.append('REPEATED_REVIEW_WITHOUT_PROGRESS')
+    opened = []
+    for problem in sorted(set(issues)):
+        if problem in {'DECISION_REVIEW_FAILED', 'PORTFOLIO_BINDING_MISMATCH',
+                       'REPEATED_ADOPTION', 'REPEATED_REVIEW_WITHOUT_PROGRESS'}:
+            area = ['personal_allocation', 'research_corrections']
+        elif problem in {'MARKET_BINDING_MISSING', 'PORTFOLIO_MISSING', 'INCOMPLETE_DECISION',
+                         'ACCOUNT_BINDING_MISSING', 'FEEDBACK_ASSESSMENT_MISSING', 'MAINTENANCE_FAILED'}:
+            area = ['cli_mcp_runtime']
+        elif problem == 'NOTIFICATION_UNCONFIRMED':
+            # A new request can still be propagating. Inspect it on the next
+            # real opportunity, without assuming failure or repeating a send.
+            from .trading_publication import pending
+            from .trading import destination
+            notices = pending(db, destination(db))
+            if not any(n['state'] == 'BLOCKED' or
+                       n.get('run_ref') and n['run_ref'] != run_ref for n in notices):
+                continue
+            area = ['report_delivery']
+        elif problem in {'REPORT_NOT_CONFIRMED', 'DELIVERY_RECEIPT_MISMATCH', 'DAILY_REPORT_OVERDUE'}:
+            area = ['report_delivery']
+        else:
+            # Temporary in-flight work stays on its actual reconciliation path.
+            continue
+        opened.append(_open_finding(state, problem, day, run_ref, pin['commit'], area,
+                                    identity(run_ref, pin['commit'], stages, problem)))
+    if opened:
+        db.metadata('acceptance', state, write=True)
+    pending = open_findings(db)
+    return {**result, 'errors': sorted(set(issues)), 'reassess_method': escalated, 'open_findings': pending,
+            'action': 'REPAIR' if opened or pending else 'REVIEW_METHOD' if escalated else
+                      'RECONCILE' if issues else 'OBSERVED'}
+
+
 def observe_maintenance(db, attempt, capacity):
     """Keep the measured result with the original acceptance day, even after midnight."""
     state = db.metadata('acceptance') or {}
     if state.get('method') != METHOD or 'maintenance' not in state:
         return
     day = attempt['day']
-    offset = (datetime.fromisoformat(day) - datetime.fromisoformat(state['first_full_day'])).days
-    if not 0 <= offset < state['required_days']:
+    if not _covers(state, datetime.fromisoformat(day).date()):
         return
     result = attempt['result']
     state['maintenance'][day] = {
@@ -87,7 +190,6 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     state = db.metadata('acceptance')
     if not state or state.get('method') != METHOD:
         return
-    first = datetime.fromisoformat(state['first_full_day']).date()
     run = params['run_ref']
     from .trading import _registered_run
     pin = _registered_run(db, run)
@@ -96,8 +198,10 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     if trigger is None or trigger > at:
         return
     day = datetime.fromtimestamp(trigger / 1000, JST).date()
-    start_offset = -1 if 'maintenance' in state else 0
-    if not start_offset <= (day - first).days < state['required_days']:
+    if method == 'trading.open' and 'maintenance' in state and not state.get('decision_window'):
+        _start_decision_window(state, pin['commit'], datetime.fromtimestamp(at / 1000, JST).date(), at)
+        db.metadata('acceptance', state, write=True)
+    if not _covers(state, day, include_transition=True):
         return
     stages = state['runs'].setdefault(day.isoformat(), {}).setdefault(run, {})
     # The binding authenticates the pair without retaining the raw operation
@@ -108,12 +212,24 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     if phase == 'portfolio_decision':
         from .trading_decisions import binding
         choice = (result.get('payload') or {}).get('choice') or {}
+        findings = check_decision(db, result.get('payload') or {}, at=stamp(datetime.fromtimestamp(at / 1000, JST)))
+        if findings:
+            step['decision_issues'] = findings
+        pending = (result.get('payload') or {}).get('decision_review', {})
+        step['reassess_method'] = [k for k, row in pending.items() if row.get('second_observation')]
+        step['stalled_checks'] = [k for k, row in pending.items() if row.get('investigate_process')]
         if 'response_needed' in choice:
             step['response_needed'] = choice['response_needed']
             step['response_source'] = identity(binding(result), choice['response_needed'], choice['risk'])
     elif phase == 'assess_feedback':
         # A correction or allocation comparison can override requested silence.
         step['outcome'] = result.get('outcome')
+    elif phase == 'record_delivery' and params.get('action', '').endswith('_NOTICE'):
+        stage = stages.setdefault('notification', {'reports': {}})
+        stage.update(at_ms=at, count=stage.get('count', 0) + 1)
+        stage['reports'][result['report_id']] = {'proof': step['proof'], 'at_ms': at, 'status': result.get('status')}
+        db.metadata('acceptance', state, write=True)
+        return
     elif phase in ('record_delivery', 'report', 'begin_delivery'):
         reports = dict(stages.get(phase, {}).get('reports', {}))
         report_id = result.get('report_id')
@@ -132,11 +248,11 @@ def observe(db, method, params, result, request_digest, result_digest, at):
                     entry['attempt'] = identity(attempt)
                 if result.get('status') == 'DELIVERED' and result.get('receipt_link'):
                     from .trading import material_key
-                    from .trading_delivery import MATCHED_DISPLAYS
+                    from .trading_delivery import MATCHED_DISPLAYS, publication
                     confirmed = (db.metadata(material_key(run)) or {}).get('confirmed_reports', ())
                     if {'report_id': report_id, 'attempt_id': attempt} in confirmed:
                         entry['link'] = identity(result['receipt_link'])
-                        completed = receipt.get('assistant', {}).get('completed_at')
+                        completed = publication.display(receipt).get('completed_at')
                         if result.get('complete') and completed and result.get('created_at'):
                             displayed = utc(completed).astimezone(JST).date()
                             if displayed == utc(result['created_at']).astimezone(JST).date():
@@ -150,7 +266,7 @@ def observe(db, method, params, result, request_digest, result_digest, at):
                                 and 'response_needed' in choice and lead.get('source') in result.get('decisions', ())
                                 and result.get('text_match') in MATCHED_DISPLAYS):
                             from .trading_report import response_text
-                            visible = receipt.get('assistant', {}).get('body', '')
+                            visible = publication.display(receipt).get('body', '')
                             if response_text(choice) in visible:
                                 entry['displayed_response'] = identity(lead['source'], choice['response_needed'], choice['risk'])
                     elif report_id not in reports:
@@ -210,8 +326,7 @@ def window(db, *, day):
     if end > utc():
         raise ValueError('acceptance reads a complete Japanese calendar day')
     state = db.metadata('acceptance') or {}
-    offset = (date - datetime.fromisoformat(state['first_full_day']).date()).days if state else -1
-    if state.get('method') != METHOD or not 0 <= offset < state['required_days']:
+    if state.get('method') != METHOD or not _covers(state, date):
         raise Conflict('outside the active natural acceptance window')
     source = Path(db.settings['host_node_config'])
     automation = json.loads(source.read_bytes()).get('automation_id')
@@ -233,10 +348,21 @@ def window(db, *, day):
         required = {'open', 'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'}
         if required - stages.keys():
             reasons.append('INCOMPLETE_DECISION')
+        if stages.get('portfolio_decision', {}).get('decision_issues'):
+            reasons.append('DECISION_REVIEW_FAILED')
+        if stages.get('portfolio_decision', {}).get('stalled_checks'):
+            reasons.append('REPEATED_REVIEW_WITHOUT_PROGRESS')
         outcome = stages.get('assess_feedback', {}).get('outcome')
         if outcome not in ('SILENT', 'REPORT_REQUIRED', 'EVIDENCE_LIMITED'):
             reasons.append('FEEDBACK_ASSESSMENT_MISSING')
         reasons.extend(_receipt_gaps(ref, pin, stages))
+        from .trading_publication import notification
+        for item in pin.get('receipt_links', []):
+            if item.get('channel') != 'PRIVATE_PAGE':
+                continue
+            notice = notification(db, item['report_id']) or {}
+            if notice.get('state') != 'VISIBLE' or millis(notice['checked_at']) >= millis(end):
+                reasons.append('NOTIFICATION_UNCONFIRMED')
         runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural and complete,
                      'registered_ms': trigger, 'finished_at': pin.get('finished_at'), 'gaps': reasons, 'stages': stages})
     maintenance = state.get('maintenance', {}).get(day)
@@ -414,8 +540,9 @@ def repair(db, *, defect_index, release, reason, evidence_refs, preserve_window=
 def status(db):
     state = db.metadata('acceptance')
     if not state: return {'status': 'NOT_STARTED', 'scope': 'LOCAL_NATURAL_ACCEPTANCE'}
-    first = datetime.strptime(state['first_full_day'], '%Y-%m-%d').date()
-    required = [(first+timedelta(days=i)).isoformat() for i in range(state['required_days'])]
+    window = state.get('decision_window') or state
+    first = datetime.strptime(window['first_full_day'], '%Y-%m-%d').date()
+    required = [(first+timedelta(days=i)).isoformat() for i in range(window['required_days'])]
     missing, failed, replay = [], [], {}
     for day in required:
         review = state['days'].get(day)
@@ -435,11 +562,23 @@ def status(db):
                      if item and item.get('repair_progress')]
     return {'status': 'NEEDS_REPAIR' if failed or open_defects else 'FOLLOWING' if missing else 'NATURAL_WINDOW_REVIEWED',
             'scope': 'LOCAL_NATURAL_ACCEPTANCE',
+            'decision_window': state.get('decision_window'), 'prior_first_full_day': state['first_full_day'],
             'required_days': required, 'missing_or_invalid': missing, 'failed': failed,
             'replay_only': replay, 'release': state['release'],
             'open_defects':open_defects,'partial_repairs':partial_repairs,
             'method': state.get('method'),
             'overall_completion': 'This result covers local natural acceptance only. Source publication, node migration and cloud deployment have separate evidence and status.'}
+
+
+def check_decision(db, portfolio, *, at):
+    # Use the precise decisions cited by this portfolio, not later revisions.
+    from . import trading_quality, trading_decisions
+    if not portfolio.get('spot_discipline') or not portfolio.get('choice'):
+        return ['MISSING_PORTFOLIO_CHOICE']
+    objects = Entities(db)
+    members = {name: trading_decisions._bound_record(objects, ref)['payload']
+               for name, ref in portfolio.get('decisions', {}).items()}
+    return trading_quality.issues(portfolio, members, at=at)
 
 
 def pipeline(db, *, run_ref, active_ref=None):
@@ -474,6 +613,7 @@ def pipeline(db, *, run_ref, active_ref=None):
         errors.append('ACCOUNT_BINDING_MISSING')
     portfolio = db.one('SELECT version,method_version,digest FROM entity_versions WHERE entity_key=%s AND source_ref=%s '
                        'ORDER BY version DESC LIMIT 1', (key('PLAN', trading_portfolio.OBJECT_ID), run_ref))
+    decision_issues = []
     if not portfolio:
         errors.append('PORTFOLIO_MISSING')
     else:
@@ -481,6 +621,10 @@ def pipeline(db, *, run_ref, active_ref=None):
         if (result.get('market') != market or portfolio['method_version'] != pin['commit']
                 or not result.get('decisions') or not all(exact(ref) for ref in result['decisions'].values())):
             errors.append('PORTFOLIO_BINDING_MISMATCH')
+        else:
+            decision_issues = check_decision(db, result, at=pin['finished_at'])
+            if decision_issues:
+                errors.append('DECISION_REVIEW_FAILED')
     target = trading.destination(db)
     feedback = snapshot.get('feedback_assessment') or {}
     outcome = feedback.get('outcome')
@@ -493,6 +637,12 @@ def pipeline(db, *, run_ref, active_ref=None):
         errors.append('DELIVERY_RECEIPT_MISMATCH')
     if outcome == 'REPORT_REQUIRED' and feedback.get('report_id') not in {r['report_id'] for r in receipt['receipt_links']}:
         errors.append('REPORT_NOT_CONFIRMED')
+    page_notices = [delivery.publication.notification(db, item['report_id']) for item in receipt['receipt_links']
+                    if item.get('channel') == 'PRIVATE_PAGE']
+    if any(not row or row.get('state') != 'VISIBLE' for row in page_notices) or any(
+            n['state'] == 'BLOCKED' or n.get('run_ref') and n['run_ref'] not in (run_ref, active_ref)
+            for n in delivery.publication.pending(db, target)):
+        errors.append('NOTIFICATION_UNCONFIRMED')
     context = delivery.context(db, destination=target)
     block = context.get('dispatch_blocked')
     if block:
@@ -515,4 +665,6 @@ def pipeline(db, *, run_ref, active_ref=None):
     if (db.metadata('maintenance.attempt') or {}).get('state') == 'FAILED':
         errors.append('MAINTENANCE_FAILED')
     return {'errors': errors, 'outcome': outcome, 'confirmed': len(receipt['receipt_links']),
+            'published': len(page_notices), 'visible_notices': sum(1 for row in page_notices if (row or {}).get('state') == 'VISIBLE'),
+            **({'decision_issues': decision_issues} if decision_issues else {}),
             'run_ref': run_ref, 'release': pin['commit']}

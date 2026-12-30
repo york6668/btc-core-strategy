@@ -184,7 +184,8 @@ def _activity(name, args):
     return {
         'research_tool_observed': ('spawn_agent' in name or 'research-independent' in args
                                    or 'research-orchestrated-independent' in args),
-        'delivery_tool_observed': 'send_message_to_thread' in name or 'send_message_to_thread(' in args,
+        'delivery_tool_observed': ('send_message_to_thread' in name or 'send_message_to_thread(' in args
+                                   or bool(re.search(r'\bawait\s+[A-Za-z_$][\w$]*\.deliver\s*\(', args))),
         'reconciliation_tool_observed': (
             name.split('.')[-1] == 'exec'
             and bool(re.search(r'\bawait\s+[A-Za-z_$][\w$]*\.(?:readback|closeIfBlocked)\s*\(', args))),
@@ -676,6 +677,45 @@ def _all_known(values):
     if any(v is False for v in values):
         return False
     return True if values and all(v is True for v in values) else None
+
+
+def recent_execution(config, current):
+    """Short execution diagnostics only. The full audit retains family costs
+    and exact signatures. No personal evidence crosses the public research gate.
+    """
+    registered = {}
+    automation_roots(config.get('codex_automations_db'), config.get('automation_id'), registrations=registered)
+    if current not in registered:
+        return
+    before = timestamp(registered[current])
+    prior = sorted((timestamp(ts), k) for k, ts in registered.items() if timestamp(ts) < before)[-2:]
+    if not prior:
+        return
+    sample = audit(config['codex_state_db'], 0, before, root_threads=[k for _, k in prior])
+    signals = sample['recurrence_signals']
+    # Only emit known categories. Exception text can contain trade details.
+    aspects = (
+        (r'read window closed|dependencies changed|stale.*(work|view)', '工作表过期。先用当前视图复评，旧原件仅作对照'),
+        (r'fund_flow|dated fund', '资金流金额须核确切日期与原行。仅有缺口时给定性影响'),
+        (r'portfolio overlay|compensation|by_account_mark|robustness', '按组核增量情景和逐项持仓依据'),
+        (r'NOT_SUBMITTED|REJECTED', '先核本轮字段与原判断，再合并提交。只取明确退回的原稿'),
+        (r'undefined|is not a function|TypeError|ReferenceError', '按同版入口用已提供的方法和字段'))
+    counts = Counter()
+    for signature, count in signals['errors'].items():
+        for pattern, category in aspects:
+            if re.search(pattern, signature, re.I):
+                counts[category] += count
+                break
+    summary = []
+    for row in sample['runs']:
+        total = (row['input_tokens'] + row['output_tokens']
+                 if all(row.get(name) is not None for name in ('input_tokens', 'output_tokens')) else None)
+        summary.append({'类型': row['stratum'], '往返': row['model_roundtrips'], '总量': total,
+                        '秒': round(row['elapsed_seconds'], 1)})
+    return {'近期已完成': summary, '覆盖': sample['coverage']['status'],
+            '未完成': sample['trigger_counts']['incomplete_or_failed'],
+            '重复错误': signals['repeated_errors'], '短等待': signals['short_wait_calls'],
+            '需复核': dict(counts)}
 
 
 def absolute_target(current):

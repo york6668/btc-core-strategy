@@ -21,7 +21,7 @@ def _receipt_time(db, report, known):
     """A queued, accepted or subsequently edited decision does not establish a display."""
     from .trading import destination
     receipt = report.get('receipt') or {}
-    assistant = receipt.get('assistant') or {}
+    assistant = delivery.publication.display(receipt)
     if (report.get('status') != 'DELIVERED'
             or delivery._channel(report['destination']) != delivery._channel(destination(db))
             or not assistant.get('completed_at') or millis(receipt['checked_at']) > known
@@ -79,7 +79,7 @@ def _replacements(db, targets, known):
 
 def _replaced_at(times, target, report):
     replaced = times.get((entity_key(target['kind'], target['object_id']), target['version']))
-    proof = delivery.delayed_readback(report).get('full_readback_at', report['receipt']['assistant']['completed_at'])
+    proof = delivery.delayed_readback(report).get('full_readback_at', delivery.publication.display(report['receipt'])['completed_at'])
     # Ceil only when choosing eligible market trades. A replacement after
     # the original proof must not erase a valid delivered comparison.
     return timestamp(replaced) if replaced is not None and replaced <= millis(proof) else None
@@ -109,7 +109,7 @@ def evaluation_start(objects, record, data, known):
         if _replaced_at(_replacements(objects.db, [target], known), target, report['payload']):
             raise Conflict('decision replaced before confirmed display, no actionable delivered comparison')
         earliest = shown
-        ref.update(report_id=name, completed_at=report['payload']['receipt']['assistant']['completed_at'],
+        ref.update(report_id=name, completed_at=delivery.publication.display(report['payload']['receipt'])['completed_at'],
                    **delivery.delayed_readback(report['payload']))
     elif clock != 'DECISION' or data.get('report_id'):
         raise ValueError('use clock=DECISION or DELIVERED with its report_id; a frozen quote is a research reference')
@@ -635,7 +635,7 @@ def _subset_review(group, report):
         return
     terms = report['document'].get('allocation_terms', {}).get('basket-topup', {})
     clause = scenario_text(group)
-    body = delivery._restore_links(report['receipt']['assistant']['body'])
+    body = delivery._restore_links(delivery.publication.display(report['receipt'])['body'])
     if not clause or clause not in terms.get('required_details', ()) or clause not in body:
         return
     fields = ('assets', 'status', 'principal_by_asset', 'amount', 'entry_fee', 'conversion_cost', 'cash_held',
@@ -938,7 +938,7 @@ def _hedge_observations(item, view, report):
     if view.get('research_reference') is not None:
         price = view['research_reference']
         comparison['research'] = {'price': price, **price_effect(price)}
-    completed = utc(report['receipt']['assistant']['completed_at'])
+    completed = utc(delivery.publication.display(report['receipt'])['completed_at'])
     for stage, quote in (('decision', view.get('decision_quote')), ('dispatch', check.get('quote'))):
         if not isinstance(quote, dict) or quote.get('instrument') != 'BTCUSDT-PERP':
             continue

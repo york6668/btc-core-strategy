@@ -523,6 +523,13 @@ def planning_screen(policy, inputs, at):
         screen['base_break_even_total_drag_pct'] = dec._amount_text(100 * base / budget)
     full = study['by_amount'][key]
     screen['reference_only'] = planning_summary(study, key)
+    if study['unpriced'] and Decimal(full['unpriced_principal']):
+        screen['unpriced_break_even_pct'] = {case: full[case]['unpriced_break_even_pct']
+                                               for case in ('base', 'adverse')}
+    screen['measured_risk_sources'] = sorted(leg['valuation'] for leg in study['legs'].values()
+        if 'gross_pct' in leg and Decimal(leg['gross_pct']['adverse']) < 0
+        and (inputs[leg['valuation']].get('holding_case') or {}).get('state') == 'OPEN_RISK'
+        and inputs[leg['valuation']].get('price_implication'))
     screen['sensitivity'] = {amount: [dec._amount_text(Decimal(row[c]['covered_change']).quantize(Decimal('0.01')))
                                       for c in ('base', 'adverse')] for amount, row in study['by_amount'].items()}
     screen['full_contribution'] = {

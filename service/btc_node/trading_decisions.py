@@ -24,7 +24,7 @@ PERSONAL_PREFIX = 'trading/personal/'
 REVIEW_PREFIX = 'trading/review/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V15'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V16'
 MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V4'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
@@ -1364,6 +1364,10 @@ def _basket_comparison(raw, policy, judgement):
                          '[{when,amount}]. If they select the same amount, rank it and isolate payment constraints')
     if 'research' in paths:
         comparison['research_reason'] = _text(raw.get('research_reason'), 'why this changed mix merits research only')
+    if 'risk_tradeoff' in raw:
+        if unranked or Decimal(judgement['amount']) >= Decimal(policy['budget']):
+            raise ValueError('use risk_tradeoff only for a chosen reduction in the dated contribution')
+        comparison['risk_tradeoff'] = raw['risk_tradeoff']
     if raw.get('gap'):
         comparison['gap'] = _text(raw['gap'], 'missing comparison evidence and what would close it')
     if len(cases) < 2 and not comparison.get('gap'):
@@ -1685,11 +1689,19 @@ def _risk_departure(selected, policy, anchor, comparison, judgement, at):
     from .trading_comparison import planning_scenarios
     basis = _decision_case(selected, anchor, policy, states={'IMPAIRED', 'OPEN_RISK', 'INTACT'})
     if basis['state'] == 'IMPAIRED':
+        comparison.pop('risk_tradeoff', None)
         return basis
     if len(judgement['comparisons']) < 3 or not comparison.get('branches'):
         raise ValueError('compare a smaller tranche with full and zero. Give the observable condition and '
                          'revised amount in comparison_at_price.branches for a risk-based departure')
     full = _amount_text(Decimal(policy['budget']))
+    if 'risk_tradeoff' in comparison:
+        from .trading_quality import risk_tradeoff
+        comparison['risk_tradeoff'] = risk_tradeoff(
+            comparison['risk_tradeoff'], selected, policy['inputs']['weights'], policy['currency'],
+            Decimal(full) - Decimal(judgement['amount']), basis, at)
+        comparison['departure_basis'] = 'MARGINAL_RISK'
+        return basis
     study = planning_scenarios(policy, selected, comparison['paths'], at)
     leg = next((v for v in study.get('legs', {}).values() if v['valuation'] == basis['source']), None)
     measured = study.get('by_amount', {}).get(full, {})
@@ -1721,8 +1733,10 @@ def _monthly_switch_text(choice, unit):
     comparison = choice.get('comparison_at_price') or choice.get('unranked_comparison') or {}
     branches = comparison.get('branches') or []
     if branches:
-        verb = '安排' if choice['decision'] == 'UNRESOLVED' else '改为'
-        return '。'.join(f"{b['when'].rstrip('。，')}，{verb} {b['amount']} {unit}" for b in branches) + '。'
+        if choice['decision'] == 'UNRESOLVED':
+            return '条件试算。' + '。'.join(
+                f"{b['amount']} {unit} 对应条件为{b['when'].rstrip('。，')}" for b in branches) + '。'
+        return '。'.join(f"{b['when'].rstrip('。，')}，改为 {b['amount']} {unit}" for b in branches) + '。'
     return ''
 
 
@@ -1771,6 +1785,13 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
                 raise ValueError('an unranked comparison needs no ranking_basis. Cite the unresolved risk in case_basis')
         if result.get('price_basis') is not None or result.get('supporting_price_bases'):
             comparison['price_bases'] = monthly_price_bases(selected, result)
+        from .trading_quality import exception
+        check = exception(result, policy['inputs']['weights'], run['known_at'], judgement['valid_until'], path=group)
+        if check['issue'] == 'PRINCIPAL' and judgement['funding_check']['status'] in ('PROJECTED', 'COVERED'):
+            raise Conflict('规划本金已有依据。原币支付与下期投资金额分开判断')
+        if not constraint and check['asset'] not in selected[judgement['case_basis']['source']]['assets']:
+            raise Conflict('未决必须关联到能翻转该组金额的实际产品')
+        judgement['exception'] = check
         judgement['unranked_comparison'] = comparison
         judgement.update(material_risk=risk, amount_reason=reason, reason=unresolved_contribution(
             target, group, budget, unit, risk, reason, judgement['gap'], judgement['opportunity_cost']))
@@ -1844,6 +1865,7 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
     anchor = result['comparison_at_price'].get('ranking_basis')
     if constraint:
+        comparison.pop('risk_tradeoff', None)
         comparison['ranking_basis'] = {'source': 'account', 'quote': constraint['reason']}
     else:
         judgement['case_basis'] = _risk_departure(selected, policy, anchor, comparison, judgement, run['known_at'])
@@ -1852,6 +1874,8 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     rationale = _text(result.get('reason'), 'why the measured risk or constraint warrants this departure from the '
                       'standing contribution despite the strongest case for investing; use scenarios to test the cost')
     judgement['report_selected_amount'] = True
+    if measured := comparison.get('risk_tradeoff'):
+        rationale = ' '.join(dict.fromkeys((rationale, measured['why'], measured['countercase'])))
     judgement['reason'] = _monthly_reason(policy, judgement, _monthly_rationale(policy, judgement, rationale))
 
 
@@ -2473,7 +2497,7 @@ def monthly_risk_sources(inputs, policy):
 
 def monthly_holding_risks(inputs, policy):
     return {key: value for key, value in basket_valuations(inputs, policy).items()
-            if value.get('holding_case', {}).get('state') in {'IMPAIRED', 'OPEN_RISK'}}
+            if value.get('holding_case', {}).get('state') in UNRESOLVED_HOLDING_STATES}
 
 
 def applies_to_monthly_risk(condition, risks):
@@ -3141,6 +3165,7 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
     evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')
     return _save(objects, kind='PLAN', object_id=_object_id(PERSONAL_PREFIX, subject), scope='PERSONAL',
                  payload={'subject': subject, 'allocation_method': ALLOCATION_METHOD,
+                          **({'scenario_cost_display': 'ASSUMPTIONS'} if subject == POSITION_SUBJECT else {}),
                           'market': binding(public), 'policy': applied_policy, **account_basis,
                           'market_inputs': selected,
                           'result': judgement},

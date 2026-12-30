@@ -24,7 +24,7 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
                    'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
                    'trading_public_report.py', 'trading_risk_seed.py', 'economic_inputs.py', 'hkex_statements.py',
-                   'trading_valuation.py', 'trading_brief.py', 'trading_work.py',
+                   'trading_valuation.py', 'trading_quality.py', 'trading_publication.py', 'trading_brief.py', 'trading_work.py',
                    'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py', 'trading_macro.py')
 READS = {'trading.web_sync_status', 'trading.public', 'trading.personal', 'trading.personal_ready', 'trading.feedback', 'trading.source',
          'trading.research_result', 'trading.preview_report'}
@@ -1006,6 +1006,8 @@ def portfolio_holdings(db, account_ref, *, run, snapshots=None):
     view['valuation_marks'] = {k: v for k, v in account.get('valuation_marks', {}).items()
                                if k in closes or k in view.get('holdings', {}) or k == 'USDT'}
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
+    from .trading_quality import economic_exits
+    view['economic_exits'] = economic_exits(view, snapshot, run['known_at'])
     return view
 
 
@@ -1037,6 +1039,8 @@ def holding_risk_basis(view, inputs, at):
             for key in ('regular_close', 'proxy_close'):
                 if key in mark:
                     marks[asset][key] = {k: mark[key][k] for k in ('session', 'price_usd', 'valid_until')}
+    if view.get('economic_exits'):
+        risks['economic_exits'] = view['economic_exits']
     # Recompute the aggregate on every read. Only membership below the
     # threshold is decision-relevant. The account separately binds quantities.
     coverage.pop('combined_usd', None)
@@ -1063,7 +1067,7 @@ def assistant_receipt(db, run, report_id=None):
         if record['recorded_ms'] > millis(run['known_at']):
             return
         link = delivery.receipt_link(record['payload'], run['ref'], target)
-        if link and link['report_id'] == report_id and utc(link['checked_at']) <= utc(run['known_at']):
+        if link and link.get('channel') != 'PRIVATE_PAGE' and link['report_id'] == report_id and utc(link['checked_at']) <= utc(run['known_at']):
             return {k: link[k] for k in ('report_id', 'record_ref', 'run_ref', 'checked_at')}
     except (Conflict, ValueError):
         return
@@ -1258,11 +1262,15 @@ def personal_context(db, run, release):
     scenario_review = trading_portfolio.scenario_review(db, active, market)
     usable_plan = active if active and set(active['payload']['decisions']) == set(scope) else None
     holding_view = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
+    from .acceptance import open_findings
+    holding_view['repair_due'] = open_findings(db)
     holding_view['assessment_scope'] = trading_portfolio.holding_scope(holding_view, inputs, at=run['known_at'],
                                                                       explain=True)
     holding_view['forward_scenarios'] = trading_portfolio.holding_scenarios(holding_view, inputs, run['known_at'])
     discipline = active['payload'].get('spot_discipline', {}) if active else {}
     if portfolio:
+        from .trading_quality import next_reviews
+        holding_view['decision_reviews'] = next_reviews(portfolio['payload'], inputs, holding_view, run['known_at'])
         original = portfolio['payload'].get('spot_discipline', {})
         assessed_at = datetime.fromtimestamp(portfolio['known_ms'] / 1000, timezone.utc)
         holding_view['open_questions'] = trading_portfolio.holding_questions(
@@ -1647,7 +1655,7 @@ def adopt_personal(db, run, market, scope, inputs=None, /, *, subject, expected_
 def portfolio_decision(db, run, release, *, expected_version, market, conclusion, choice, primary, alternatives, interactions,
                        decisions, reuse, compensation, member_reviews=None, spot_discipline=None, cloud_reviews=None):
     from . import trading_decisions
-    from .trading_delivery import DEFAULT_TOPUP_REASON, reconcile_reverted_updates
+    from .trading_delivery import DEFAULT_TOPUP_REASON, reconcile_reverted_updates, reconcile_direction_updates
 
     frozen, market_inputs = frozen_market(db, run, with_inputs=True)
     if reference(frozen) != market:
@@ -1694,6 +1702,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
     if holdings.get('risk_account'):
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
+    holdings['market_end'] = frozen['payload']['result']['valid_until']
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope,
                                                      at=run['known_at'], db=db, run=run)
     assessed['spot_discipline'] = {**discipline, 'snapshot': account_ref, 'basis': holdings.get('basis'),
@@ -1829,6 +1838,13 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
                    and subject != trading_policy.POSITION_SUBJECT}
     previous_reviews = previous_payload.get('member_reviews', {})
     compared.update({subject: previous_reviews[subject] for subject in unavailable if subject in previous_reviews})
+    from . import trading_quality
+    members = {subject: record['payload'] for subject, record in records.items()}
+    findings = trading_quality.issues(assessed, members, at=run['known_at'])
+    if findings:
+        raise Conflict('。'.join(findings))
+    assessed['decision_review'] = trading_quality.follow_up(
+        assessed, members, last_plan, market_inputs, holdings, run['known_at'])
     assessed.update(member_reviews=compared, policy_status=policy_status, unavailable_members=unavailable)
     portfolio = trading_portfolio.save(db, market=frozen, records=records, assessed=assessed,
                                       run=run, expected_version=expected_version)
@@ -1838,6 +1854,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     except Conflict:
         target = None
     if target:
+        # Recover any prior, confirmed same-run repricing before the author
+        # sees stale obligations in the next personal feedback worksheet.
+        reconcile_direction_updates(db, target, run['known_at'])
         reconcile_reverted_updates(db, target, portfolio=portfolio)
     from . import trading_brief
     baseline = {s: {**policy, **trading_decisions.contribution_schedule(
@@ -1879,11 +1898,11 @@ def _research_assets(payload):
 
 
 def _unresearched(name, value, records, inputs):
-    """An unbounded holding question with a live condition, available inputs and no product research."""
+    """An unresolved holding driver can itself be the reason to investigate."""
     if (not value.get('holding_value_gap') or value.get('holding_estimate') or value.get('holding_bounds')
-            or not value.get('condition_ids') or (value.get('holding_case') or {}).get('state') not in ('INTACT', 'OPEN_RISK')):
+            or (value.get('holding_case') or {}).get('state') == 'IMPAIRED'):
         return []
-    uncovered = {a for a in value.get('assets', [name]) if inputs.get(a)}
+    uncovered = set(value.get('assets', [name]))
     for row in records:
         if row['scope'] == 'PUBLIC' and row['object_id'].startswith('trading/research/'):
             uncovered.difference_update(_research_assets(row['payload']))
@@ -1906,7 +1925,7 @@ def check_unresearched_gaps(previous, proposed, records, inputs):
                 continue
             # A primary assessment can address the question directly. A new market quote in the
             # general evidence list or an edit to the wording of the gap alone does not do so.
-            before = value['holding_case']
+            before = value.get('holding_case') or {}
             if (candidate.get('value_drivers') or {}).get('test') and (
                     candidate['value_drivers'].get('gaps') or candidate['value_drivers'].get('cases')):
                 continue  # Validated at adoption against the actual operating evidence.
@@ -3371,6 +3390,8 @@ def feedback(db, run, release, action, params):
             original = delivery.get(db, report_id=params['report_id'])
             if original['destination']['thread_id'] != target['thread_id']:
                 raise Conflict('recover the original report using its original approved destination')
+            if params['action'].endswith('_NOTICE'):
+                return delivery.publication.record_notice(db, original, params['action'], params['receipt'], run['ref'])
             prior = original['status'] == 'DELIVERED'
             result = delivery.record(db, **params)
         if result['status'] != 'DELIVERED':
@@ -3385,7 +3406,9 @@ def feedback(db, run, release, action, params):
                 delivery.reconcile_revised_updates(db, target, result['receipt']['checked_at'])
                 delivery.reconcile_covered_updates(db, target, result['receipt']['checked_at'], confirmed=result)
             delivery.reconcile_direction_updates(db, target, result['receipt']['checked_at'], confirmed=result)
-        return {**result, 'receipt_link': delivery.receipt_link(result, run['ref'], target)}
+        return {**result, 'receipt_link': delivery.receipt_link(result, run['ref'], target),
+                **({'notification': delivery.publication.notification(db, result['report_id'])}
+                   if result.get('publication') else {})}
     if action == 'review_public_baseline':
         if not material(db, run).get('market_binding'):
             raise Conflict('review the original personal display only after the public market stage')

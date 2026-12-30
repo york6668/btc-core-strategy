@@ -519,6 +519,13 @@ def holding_scope(view, selected, *, at, explain=False):
         total += amount
         observations[asset] = {**pos, 'value_usd': trading_accounts.number(amount)}
     result = {'required': sorted(required), 'by_valuation': by_valuation}
+    # A quote can mark the position without valuing its future cash flows.
+    # Compare a favorable release with retaining the existing exposure.
+    exits = {key: sorted(set(assets) & view.get('economic_exits', {}).keys())
+             for key, assets in by_valuation.items()
+             if (selected[key].get('holding_case') or {}).get('state') == 'UNESTABLISHED'}
+    if any(exits.values()):
+        result['exit_test'] = {k: v for k, v in exits.items() if v}
     if by_account_mark:
         result['by_account_mark'] = by_account_mark
     if by_thesis:
@@ -592,6 +599,8 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
                         challenges.append(drivers['test'])
             evidence_until = min(ends, key=millis)
             deadlines = [daily, evidence_until]
+            if review.get('exception'):
+                deadlines.append(review['exception']['review_at'])
             plans = set()
             for subject, policy in scope.items():
                 if policy['kind'] != 'MONTHLY' or asset not in policy['inputs']['weights']:
@@ -689,7 +698,17 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         source = {}
         if 'index_proxy' in review and review.get('basis') != 'ACCOUNT_MARK':
             raise ValueError('index_proxy is only a same-session return shock in by_account_mark')
-        if review.get('basis') == 'HOLDING_PURPOSE':
+        if review.get('basis') == 'WALLET_USE':
+            if len(assets) != 1 or action != 'HOLD' or 'source' in review or 'quote' in review:
+                raise Conflict('WALLET_USE only tests retaining one actual product against net release')
+            economic = (view.get('economic_exits') or {}).get(review['assets'][0], {})
+            if not economic.get('observation'):
+                raise Conflict('bind a comparable independent product observation and the verified wallet use')
+            test = decisions._text(review.get('robustness'), 'test a favorable redemption against the value of retaining it')
+            if test in fields.values():
+                raise Conflict('compare even a favorable net exit with the benefit and risk of holding')
+            source = {'basis': 'WALLET_USE', 'comparison': economic, 'robustness': test}
+        elif review.get('basis') == 'HOLDING_PURPOSE':
             if (action != 'HOLD' or len(assets) != 1 or review.get('quote') != valuation.get('assessment')
                     or not assets <= set(coverage.get('by_thesis', {}).get(review.get('source'), ()))):
                 raise Conflict('a purpose-based hold needs this actual observed holding case, not a missing exit quote')
@@ -732,7 +751,18 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
                                'work.spot.assessment_scope.by_valuation and its exact assessment. '
                                'Assess any uncovered instrument separately')
             source = {'source': review['source'], 'quote': review['quote']}
+            exposed = assets.intersection(coverage.get('exit_test', {}).get(review['source'], ()))
+            if exposed:
+                test = decisions._text(review.get('robustness'),
+                                       'compare the measured favorable exit and residual downside for ' + name)
+                if test in fields.values():
+                    raise Conflict('compare a favorable release with retaining this exposure and its downside')
+                source.update(robustness=test, comparison={a: view['economic_exits'][a] for a in sorted(exposed)})
         else:
+            if len(assets) != 1:
+                raise Conflict('only leave the actual affected holding unresolved, each with its separate reversal test')
+            from .trading_quality import exception
+            source['exception'] = exception(review, assets, at, view['market_end'], path=name)
             unresolved.update(assets)
         routes = {a: view['sale_capacity'][a]['non_spot'] for a in sorted(assets)
                   if view.get('sale_capacity', {}).get(a, {}).get('non_spot')}
@@ -1202,7 +1232,8 @@ def joint_choice(conclusion, arguments, records, assessed):
             for k, r in sorted(plan['groups'].items()):
                 end = min(filter(None, (order['valid_until'], r.get('reserve_until'))), key=millis)
                 order['groups'][k] = {'label': BASKET_NAMES.get(k, '／'.join(r['weights']) + ' 组'),
-                                      'decision': r['decision'], 'amount': r.get('amount'), 'valid_until': end}
+                                      'decision': r['decision'], 'amount': r.get('amount'), 'valid_until': end,
+                                      'stance': (r.get('recovery') or {}).get('stance')}
         elif policy['kind'] == 'MONTHLY':
             order.update(label=BASKET_NAMES.get(subject, '／'.join(policy['weights']) + ' 组'),
                          planned_date=result.get('planned_date'), defer_until=result.get('defer_until'),

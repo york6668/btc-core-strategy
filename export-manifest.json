@@ -76,6 +76,8 @@
     "service/btc_node/trading_delivery.py",
     "service/btc_node/trading_policy.py",
     "service/btc_node/trading_portfolio.py",
+    "service/btc_node/trading_publication.py",
+    "service/btc_node/trading_quality.py",
     "service/btc_node/trading_report.py",
     "service/btc_node/trading_entry.py",
     "service/btc_node/trading_topup.py",

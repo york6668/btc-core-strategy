@@ -391,6 +391,24 @@
         items.push({source, text:r.content_text});
       } catch { gaps[channel] = 'DETAIL_UNAVAILABLE'; }
     }
+    // Only the verified end of this same, truncated native message can
+    // extend it. A different run or a matching topic cannot close a gap.
+    for (const item of items) {
+      const s=item.source, ref=publication?.confirmed_replies?.[s.run_id], c=ref?.continuation;
+      if (!s.partial || !s.message_id || !c || !['channel','task_id','run_id','conversation_id','message_id','completed_at']
+          .every(k=>s[k] && s[k]===ref[k]) || c.message_id!==s.message_id ||
+          !(Date.parse(s.completed_at)<=Date.parse(c.at) && Date.parse(c.at)<=Date.now()) ||
+          !Number.isSafeInteger(c.visible_chars) || c.visible_chars<=0 ||
+          item.text.length!==c.prefix_chars || !c.prefix_start || !c.prefix_end ||
+          !item.text.startsWith(c.prefix_start) || !item.text.endsWith(c.prefix_end) ||
+          typeof c.tail!=='string') continue;
+      const [anchor,...rest]=c.tail.split('\n');
+      if (!anchor?.trim() || !rest.join('').trim() || !c.prefix_end.endsWith(anchor+' |')) continue;
+      item.text+='\n'+rest.join('\n');
+      item.source={...s,partial:false};
+      item.coverage={original_message_id:s.message_id,verified_at:c.at,visible_chars:c.visible_chars,
+        native_prefix_chars:c.prefix_chars,overlap:anchor};
+    }
     const recovered = items.filter(({source:s}) => !s.partial && (personal.work?.cloud_reviews || []).some(row => {
       const old = row.source;
       return row.disposition === 'PENDING' && old.partial === true && old.channel === s.channel &&
@@ -406,7 +424,7 @@
       const doc = await tools.mcp__codex_apps__chatgpt_space_read_page({page_id,view:'full'});
       const p = doc.structuredContent, c = p?.content, m = p?.metadata;
       if (doc.isError || !c?.page_id || c.page_id !== page_id || m?.page_id !== page_id ||
-          m.url !== target.page_url || c.title !== '投资方式与执行偏好' || !target.owner ||
+          m.url !== target.page_url || c.title !== (target.title || '投资方式与执行偏好') || !target.owner ||
           m.creator_account_user_id !== target.owner || m.drive_scope !== 'personal' || m.parent ||
           m.drive_space_id || m.owner_workspace_id || !m.access?.can_write || !m.access.can_share ||
           m.deleted_at || !Number.isSafeInteger(m.current_sequence) || !Array.isArray(c.blocks) ||
@@ -423,10 +441,13 @@
         throw Error('PAGE_AUDIENCE');
       return p;
     };
-    const agrees = p => p.content.blocks.length === blocks.length &&
-      p.content.blocks.every((b,i)=>b.markdown === blocks[i]);
+    const agrees = p => p.content.blocks.map(b=>b.markdown).join('\n\n')===blocks.join('\n\n');
     let p = await read(target.page_id);
     const {content:c,metadata:m} = p;
+    if (snapshot.preflight) {
+      if (m.projection_through_sequence!==m.current_sequence) throw Error('PAGE_PROJECTION');
+      return m.current_sequence;
+    }
     if (!agrees(p)) {
       if (!snapshot.changed || m.current_sequence !== target.sequence ||
           m.projection_through_sequence !== m.current_sequence) throw Error('PAGE_REVISION');
@@ -448,6 +469,10 @@
       try { edit = await tools.mcp__codex_apps__chatgpt_space_edit_page(args); }
       catch { /* Verify the original target below. */ }
       p = await read(c.page_id);
+      const result=edit?.structuredContent;
+      if (edit?.isError || result?.error || result?.commit_status==='not_committed' ||
+          result?.operation_results?.some(r=>r.ignored_reason || (r.status && r.status!=='applied')))
+        throw Error('PAGE_EDIT_RECONCILE');
       if (!agrees(p) || p.metadata.current_sequence <= m.current_sequence ||
           (edit?.structuredContent?.new_sequence && edit.structuredContent.new_sequence !== p.metadata.current_sequence))
         throw Error('PAGE_READBACK');
@@ -455,6 +480,12 @@
     if (p.metadata.projection_through_sequence !== p.metadata.current_sequence) p = await read(c.page_id);
     if (!agrees(p) || p.metadata.projection_through_sequence !== p.metadata.current_sequence)
       throw Error('PAGE_PROJECTION');
+    if (snapshot.report) {
+      if (p.metadata.current_sequence<=target.sequence) throw Error('PAGE_NOT_UPDATED');
+      return {page_id:p.content.page_id,owner:p.metadata.creator_account_user_id,owner_only:true,
+        title:p.content.title,sequence:p.metadata.current_sequence,projected:p.metadata.projection_through_sequence,
+        body:p.content.blocks.map(b=>b.markdown).join('\n\n')};
+    }
     return p.metadata.current_sequence;
   }
 
@@ -861,7 +892,7 @@
         latest:report && omit(report,['body','policy']),yesterday:yesterday && omit(yesterday,['body','policy']),
         changes:history?.changes, ...(history?.outcomes ? {outcomes:omit(history.outcomes,['reliability'])} : {}),
         reports:items.map(r=>({
-          source:r.source,message_id:r.message_id,characters:r.text.length,
+          source:r.source,message_id:r.message_id,characters:r.text.length,...(r.coverage ? {coverage:r.coverage} : {}),
           ...(recovered.includes(r) ? {review:'原先只读片段。先核 r.recovered 全文，原分歧仍在时按原身份更新 PENDING。'} : {}),
           ...(pending.some(c=>c.source.run_id === r.source.run_id && !c.source.partial) ?
             {pending_evidence:true} : {}),
@@ -925,9 +956,12 @@
       const {key,body} = await request('rejected_input',{operation_id,digest:previous.rejected_input});
       if (!key || !body || (method === 'market' && body.work !== key))
         throw Error('unable to bind the original worksheet');
-      const view = await get(method === 'market' ? 'public' : 'personal',{view:'work',key});
+      // Fetch the current view once. Requiring the stale key here used to
+      // reject a read after a real market change and lose the rejected input.
+      const view = await get(method === 'market' ? 'public' : 'personal');
       if (view.changes?.key !== key || view.changes.expired || view.changes.refresh_required)
-        throw Error('the original decision inputs changed. Reassess from the current work view');
+        return {view,previous_input:body,original_key:key,action:'REASSESS',
+          next:'旧稿只供定位退回原因。按 view 新增证据和当前时点复评，重取到期报价，使用新工作表和新标签。'};
       if (method === 'hedge_advice') {
         const member = view.work?.hedge;
         if (!member || !member.policy_basis || ['subject','policy_basis','expected_version'].some(k=>body[k]!==member[k])
@@ -1332,11 +1366,14 @@
       const valuations = Object.entries(scope.by_valuation || {});
       const marks = Object.entries(scope.by_account_mark || {});
       return Object.fromEntries(scope.required.map(asset=>{
-        const options = valuations.filter(([,assets])=>assets.includes(asset)).map(([source])=>({source}));
+        const options = valuations.filter(([,assets])=>assets.includes(asset)).map(([source])=>({source,
+          ...(scope.exit_test?.[source]?.includes(asset) ? {requires:'robustness',compare:'economic_exits.'+asset} : {})}));
         for (const [source,group] of marks) if (Object.hasOwn(group,asset))
           options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD'});
         for (const [source,assets] of Object.entries(scope.by_thesis || {}))
           if (assets.includes(asset)) options.push({basis:'HOLDING_PURPOSE',source,only:'HOLD',requires:'robustness'});
+        if (personal.work.spot.economic_exits?.[asset]?.observation)
+          options.push({basis:'WALLET_USE',only:'HOLD',requires:'robustness'});
         if (Object.hasOwn(scope.observed_size || {},asset))
           options.push({basis:'OBSERVED_SIZE',only:'HOLD'});
         return [asset,options.length ? options : [{only:'UNRESOLVED'}]];
@@ -1383,6 +1420,10 @@
           use:'退出成本可能改变取舍时，用 h.sale(标签,p.changes.key,请求)。FREE 只取现货可用量并向下对齐步长。' +
             '核实际数量和剩余量。depth_only 只测算买盘，不可据此减持。缺独立估值时不从卖价推断持有选择。'}} : {}),
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
+        economic_exits:view.work.spot?.economic_exits,
+        decision_reviews:view.work.spot?.decision_reviews, repair_due:view.work.spot?.repair_due,
+        decision_exceptions:'首选、备选和变化条件优先。仅无法排序的月供 result、补仓组或单项持仓写 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at}。' +
+          '依次写本轮原件和替代算法实测、相反选择、翻转边界、下一实证与本判断有效期内的复核时间。旧原件不顺延。WALLET_USE 单项核用途和经济退出。spot_options 有 requires:robustness 时核对 economic_exits 的有利释放额、存量价值与损失，勿当作可赎回。',
         non_spot:Object.fromEntries(Object.entries(view.work.spot?.sale_capacity || {})
           .filter(([,item])=>item.non_spot).map(([asset,item])=>[asset,item.non_spot])),
         hedge_options:hedgeOptions(view.work),
@@ -1405,7 +1446,11 @@
           '先比较本期零、合理部分、足额与延期，能排序给当期金额、runner_up_amount 和改判点。未来盘口与补仓折价缺口不能削减定投。' +
           'comparison_at_price={holding_period,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
-        topup_direction:'逐组比较现价首批、等价和等证据。economics 只交 thesis、value、tradeoff，方向由依据生成。未知不支持暂停。',
+        marginal_risk:'减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
+          '仅用 measured_risk_sources 中的实测风险，比较少投部分的同周期得失，说明未估部分达到打平点是否足以改判。足额承受风险写 risk_acceptance 和条件金额。',
+        topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。' +
+          '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
+          '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价按每百单位比较。未知不支持暂停。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
         methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
           ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',
@@ -1659,8 +1704,21 @@
     // whether the new risk calls for action or a message.
     async function checks() {
       const p = await get('personal');
-      const f = await get('feedback');
+      let f = await get('feedback');
+      const started=(f.notifications || []).find(n=>['SENDING','ACCEPTED'].includes(n.state));
+      let checked;
+      if (started) {
+        try {
+          checked=await noticesForPage('check_notice_'+started.attempt_id.replace(/^sha256:/,'').slice(0,20),
+            undefined,started.report_id,f);
+          if (checked.state==='VISIBLE') f=await get('feedback');
+        } catch (err) {
+          checked={state:'CHECK_ORIGINAL_NOTICE',report_id:started.report_id,reason:String(err.message).slice(0,96)};
+        }
+      }
       const summary = {review_scope:reviewScope(p),
+        notifications:(f.notifications || []).map(n=>pick(n,['report_id','page_ref','state'])),
+        ...(checked ? {notification_check:checked} : {}),
         ...pick(f,['dispatch_blocked','readback_required','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids']),
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
@@ -1786,52 +1844,99 @@
           draft.run_ref!==pin.run_id || draft.status!=='PENDING' || draft.attempt_count!==0 || draft.attempt!==null ||
           draft.transport || draft.superseded_by || draft.receipt || !same(draft.receiver || draft.destination) ||
           typeof draft.body!=='string' || !draft.body.trim()) fail('先核本轮已冻结、未尝试的原稿及当前授权接收关系');
-      const grant=f.readback_required
-        ? await beginSeparate(label,report_id,f)
-        : await put('begin_delivery',label,{report_id,anchor_ref:await cursor(f)});
-      const attempt_id=grant?.attempt_id, prompt=grant?.request_body;
-      const stop=(reason,extra={})=>({report_id,attempt_id,confirmed:false,ready_to_send:false,reason,
-        next:'只核原请求和原尝试。未确认不重发。明确拒绝保留原范围，只有满载且确证未派发才按原回执办理续接。',...extra});
+      const target=draft.publication;
+      if (!target || target.title!=='资产配置与交易系统｜正式报告' || !target.sequence ||
+          typeof tools.mcp__codex_apps__chatgpt_space_edit_page!=='function')
+        fail('核本人私人报告页、当前修订及写入能力。不能改发会话正文');
+      const sequence=await reconcilePage({target,preflight:true});
+      if (sequence!==target.sequence) fail('先核已有修订。未申请发布，不覆盖页面');
+      // A previously unlocated delivery must not be silently routed to a Page.
+      if (f.readback_required) fail('先核原投递及内容状态，未申请发布');
+      const grant=await put('begin_delivery',label,{report_id,anchor_ref:target.page_id+'@'+sequence});
+      const attempt_id=grant?.attempt_id;
       if (grant?.ready_to_send!==true || grant.status!=='SENDING' || grant.report_id!==report_id ||
           typeof attempt_id!=='string' || !attempt_id.trim() || !same(grant.destination) ||
-          typeof prompt!=='string' || !prompt.startsWith('VERBATIM：') || prompt.indexOf('\n\n')<0 ||
-          prompt.slice(prompt.indexOf('\n\n')+2)!==draft.body.replace(/([^\r\n])\n$/,'$1'))
-        return stop('CHECK_ORIGINAL_GRANT',{transport_called:false});
-      // Pass the original bytes directly. An unknown effect never returns to this call site.
+          grant.body_hash!==draft.body_hash || !grant.publication ||
+          Object.keys(target).some(k=>grant.publication[k]!==target[k]))
+        return {report_id,attempt_id,confirmed:false,ready_to_send:false,reason:'CHECK_ORIGINAL_GRANT'};
+      const confirmed=await verifyPage(label,report_id,attempt_id,agent_id,draft,true);
+      if (!confirmed.confirmed) return confirmed;
       try {
-        const result = await sendNative(Object.freeze({threadId:id,prompt}));
-        const parse = s=>{
-          if (typeof s!=='string') return s;
-          try { return JSON.parse(s); } catch { return null; }
-        };
-        const structured=parse(result?.structuredContent);
-        const text=result?.content?.length===1 && result.content[0].type==='text' && parse(result.content[0].text);
-        const ack=structured || text;
-        const ok=x=>x?.threadId===id && !x.error && !x.detail?.code;
-        const conflict=(result?.structuredContent!=null && !ok(structured)) || (result?.content?.length && !ok(text));
-        if (result?.isError || !ok(ack) || conflict) {
-          const full=x=>!x?.threadId && x?.detail?.code==='conversation_too_large';
-          const capacity=result?.isError===true && full(ack) && (result.structuredContent==null || full(structured)) &&
-            (!result.content?.length || full(text));
-          return stop('CHECK_NATIVE_RECEIPT',{transport_called:true,isError:result?.isError===true,
-            ...(capacity && {code:ack.detail.code})});
-        }
-        const accepted=await put('record_delivery',label+'_ack',{report_id,action:'ACKNOWLEDGE',receipt:{
-          schema:'BTC_TRANSPORT_RECEIPT_V1',attempt_id,recorded_at:new Date().toISOString(),status:'ACCEPTED',
-          record_refs:[ack.threadId],detail:{threadId:ack.threadId}}});
-        if (accepted?.status!=='SENDING' || accepted.report_id!==report_id ||
-            accepted.attempt?.attempt_id!==attempt_id || accepted.transport?.status!=='ACCEPTED' ||
-            accepted.transport.attempt_id!==attempt_id || accepted.transport.detail?.threadId!==id)
-          return stop('CHECK_ACCEPTANCE',{transport_called:true});
-        const receipt=await readback(label,report_id,attempt_id,agent_id);
-        return {report_id,attempt_id,transport_called:true,transport:'ACCEPTED',ready_to_send:false,...receipt};
+        const notice=await noticesForPage(label+'_note',sendNative,report_id);
+        return {...confirmed,notification:notice};
       } catch (cause) {
-        // The attempt already exists. Preserve the original failure and both
-        // identifiers for recovery, even if the native sender threw.
-        const problem=error('UNKNOWN','delivery',report_id+' '+attempt_id+' 已申请，仅核原尝试。'+String(cause?.message || cause));
-        problem.cause=cause;
-        throw problem;
+        return {...confirmed,notification:{state:'CHECK_ORIGINAL_NOTICE',reason:String(cause.message).slice(0,200)}};
       }
+    }
+    async function verifyPage(label,report_id,attempt_id,agent_id,draft,write) {
+      const target=draft.publication;
+      let observed;
+      try {
+        observed=await reconcilePage({target,blocks:draft.body.split('\n\n'),changed:write,report:true});
+      } catch (err) {
+        if (write) await put('record_delivery',label+'_observed',{report_id,action:'UNKNOWN',receipt:{
+          schema:'BTC_UNCONFIRMED_READBACK_V1',attempt_id,checked_at:new Date().toISOString(),
+          record_refs:[target.page_id],detail:'原页面的发布效果仍未确认，仅读回核对。'+String(err.message).slice(0,80)}});
+        return {report_id,attempt_id,confirmed:false,ready_to_send:false,reason:String(err.message).slice(0,96)};
+      }
+      const ref=target.page_id+'@'+observed.sequence, checked_at=new Date().toISOString();
+      const result=await put('record_delivery',label+'_page',{report_id,action:'CONFIRM',receipt:{
+        schema:'BTC_PRIVATE_PAGE_V1',destination:target,attempt_id,request_ref:attempt_id,record_refs:[attempt_id,ref],
+        checked_at,verified_by:agent_id,page:{...observed,completed_at:checked_at,record_ref:ref}}});
+      return {...pick(result,['status','text_match','receipt_link']),report_id,attempt_id,ready_to_send:false,
+        confirmed:result.status==='DELIVERED' && result.receipt_link?.channel==='PRIVATE_PAGE' &&
+          result.receipt_link.record_ref===ref};
+    }
+    async function noticesForPage(label,sendNative,report,verified) {
+      // Notifications are limited to the pre-existing authorized private chat.
+      // They carry one link. A reply, model interpretation or user action is
+      // never required to credit publication or to continue analysis.
+      if (!/^[a-zA-Z0-9_-]{1,60}$/.test(label)) throw Error('短标签');
+      const f=verified || await get('feedback'), pending=f.notifications || [];
+      const entry=pending.find(n=>report ? n.report_id===report : n.state!=='PENDING') || (!report && pending[0]);
+      if (!entry) return {state:'NO_PENDING_NOTICE'};
+      const {report_id,attempt_id,page_ref,receiver}=entry, id=receiver.thread_id;
+      const save=(action,suffix,proof)=>put('record_delivery',label+suffix,{report_id,action,
+        receipt:{attempt_id,page_ref,receiver,...proof}});
+      let original=entry;
+      if (entry.state==='BLOCKED') return {state:'BLOCKED',report_id};
+      if (entry.state==='PENDING') {
+        if (typeof sendNative!=='function' || typeof tools.mcp__codex_app__read_thread!=='function' ||
+            f.receiver?.thread_id!==id ||
+            pending.some(n=>n!==entry && n.state!=='PENDING')) return {state:'PENDING',report_id};
+        const anchor_ref=await cursor(f);
+        const grant=await save('BEGIN_NOTICE','_begin',{anchor_ref});
+        original=grant.notification;
+        if (grant.ready_to_send!==true || original?.state!=='SENDING' ||
+            original.receiver.thread_id!==id || original.anchor_ref!==anchor_ref ||
+            original.text!==entry.text || original.page_ref!==page_ref || original.text.length>200 ||
+            !original.text.includes('https://chatgpt.com/space/'+page_ref.split('@')[0]))
+          return {state:'CHECK_ORIGINAL_NOTICE',report_id};
+        const sent=await sendNative(Object.freeze({threadId:id,prompt:original.text}));
+        const parse = s=>{try {return typeof s==='string' ? JSON.parse(s) : s;} catch {return null;}};
+        const ack=[...(sent?.structuredContent!=null ? [parse(sent.structuredContent)] : []),
+          ...(sent?.content || []).map(c=>parse(c.text))];
+        if (sent?.isError && ack.length && ack.every(a=>a?.detail?.code==='conversation_too_large')) {
+          await save('BLOCK_NOTICE','_block',{refusal:'conversation_too_large'});
+          return {state:'BLOCKED',report_id};
+        }
+        if (!sent?.isError && ack.length && ack.every(a=>a?.threadId===id && !a.error && !a.detail?.code)) {
+          await save('ACK_NOTICE','_ack',{thread_id:id});
+          original={...original,state:'ACCEPTED'};
+        }
+      }
+      if (!['SENDING','ACCEPTED'].includes(original.state)) return {state:original.state,report_id};
+      const {turns}=await originalTurns(id,{...original,request:true});
+      const index=turns?.findIndex(t=>t.items?.at(-1)?.id===original.anchor_ref);
+      if (!(index>0)) return {state:original.state,report_id};
+      const turn=turns[index-1], msg=turn.items?.[0], line=msg?.content?.[0];
+      if (msg?.type!=='userMessage' || !msg.id || msg.truncated || msg.content.length!==1 || line?.truncated ||
+          !Number.isFinite(turn.startedAt) || typeof line?.text!=='string' || !line.text.includes('chatgpt.com/space/'))
+        return {state:original.state,report_id};
+      const result=await save('VERIFY_NOTICE','_visible',{anchor_ref:original.anchor_ref,message_ref:msg.id,
+        text:line.text,role:'user',truncated:false,message_at:new Date(turn.startedAt*1000).toISOString(),
+        checked_at:new Date().toISOString()});
+      return {state:result.notification?.state,report_id,record_ref:msg.id};
     }
     async function attempt(report_id, attempt_id) {
       if (![report_id,attempt_id].every(k => typeof k === 'string' && k.trim()))
@@ -1851,6 +1956,7 @@
       if (!['SENDING','UNKNOWN'].includes(r.status))
         return {...pick(r,['status','checked_at','completed_at','receipt_link','text_match']),
           confirmed:r.status === 'DELIVERED' && !!r.receipt_link};
+      if (r.publication) return verifyPage(label,report_id,attempt_id,agent_id,r,false);
       const a = r.attempt, dest = r.destination, id = dest?.thread_id;
       if (!id || !a?.anchor_ref || !r.body || !r.request_prefix || !Number.isFinite(Date.parse(a.started_at)))
         throw error('UNKNOWN','feedback','inspect the original receipt and current status');
@@ -2285,6 +2391,26 @@
         evidence:[...evidence,...(pricing?.evidence || [])]};
     }
 
+    function tactical(view,subject,raw,pricing) {
+      const w=view?.work, p=w?.policies?.[subject], r=copy(raw), recovery=r?.recovery;
+      if (p?.kind!=='MONTHLY' || !recovery || !r.decision)
+        throw Error('用 h.tactical(p,月供组名,该组补仓判断,q) 绑定已选来源与比较档');
+      if (typeof recovery.basis==='string') {
+        const source=recovery.basis, value=w.market_inputs?.[source];
+        if (!source.startsWith('valuation/') || !value?.assessment ||
+            !value.assets?.some(a=>Object.hasOwn(p.inputs.weights,a))) throw Error('核该组估值 '+source);
+        recovery.basis={source,quote:value.assessment};
+      }
+      const measured=pricing?.groups?.[subject];
+      if (r.sizes?.length && measured) {
+        r.sizes=r.sizes.map(s=>typeof s==='object' ? s : {pct:s});
+        if (r.sizes.some(s=>!measured.cases.some(c=>Number(c.pct)===Number(s.pct))))
+          throw Error('只能绑定选中且已测算的比较档 '+subject);
+        r.books ??= measured.books;
+        if (measured.sizing_basis) r.funding_basis ??= measured.sizing_basis;
+      }
+      return r;
+    }
     function portfolioProblems(body) {
       const issues = [], text = value => typeof value === 'string' && value.trim();
       const gaps = new Map();
@@ -2292,17 +2418,37 @@
         if (!gaps.has(issue)) gaps.set(issue,[]);
         gaps.get(issue).push(key);
       };
+      const checkException=(row,key)=>{
+        if (row.decision!=='UNRESOLVED') return;
+        const ex=row.exception, fields=['asset','tested','countercase','flip','next','review_at'];
+        if (!ex || !['VALUE','RIGHTS','PRINCIPAL','EXPOSURE','CONFLICT'].includes(ex.issue) ||
+            fields.some(k=>!text(ex[k])) || !Number.isFinite(Date.parse(ex.review_at)))
+          problem('先用已核估值、风险和改变金额的边界排序。仍无法排序才写本项 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at}',key);
+        else if (new Set([ex.tested,ex.countercase,ex.flip,ex.next].map(s=>s.trim())).size!==4)
+          problem('实测、反证、翻转边界和下一次核验分别写',key);
+      };
+      const checkRisk=(study,key)=>{
+        if (study && ['why','countercase','flip'].some(k=>!text(study[k])))
+          problem('risk_tradeoff 含 why、countercase、flip，部分估值另比较 residual',key);
+      };
       if (!text(body.primary) || !Array.isArray(body.alternatives) || body.alternatives.some(s=>!text(s)))
         issues.push('primary 填对个人组合的影响原文，alternatives 按公开情景顺序逐项填个人影响文字。不能直接填公开引文或 {source,quote}');
       for (const [i,member] of body.decisions.entries()) {
         const result = member?.result, comparison = result?.comparison_at_price;
         const group = member?.subject || 'decisions['+i+']';
         if (result?.planned_date || (result && Object.hasOwn(result,'comparison_at_price'))) {
+          checkException(result,group);
+          checkRisk(comparison?.risk_tradeoff,group);
           if (!text(comparison?.switch_when))
             problem('缺 result.comparison_at_price.switch_when，说明哪项可观察事实会改变该组金额',group);
         }
         for (const [name,group] of Object.entries(result?.topup?.groups || {})) {
           const economics=group?.economics || {}, recovery=group?.recovery || {};
+          if (!recovery.conditional_pct) checkException(group,name+' 补仓');
+          checkRisk(recovery.risk_tradeoff,name);
+          if (group?.decision==='WAIT' && group.sizes?.length && recovery.stance!=='PAUSED' &&
+              (!Number(recovery.alternative_pct) || !text(recovery.tradeoff) || !text(recovery.staged)))
+            problem('等待也要比较首批，给 recovery.alternative_pct、tradeoff、staged',name);
           if (group?.decision==='UNRESOLVED' && !text(group.gap)) problem('补仓未决要指出可翻转金额的 gap',name);
           if (group?.decision==='UNRESOLVED' && economics.direction && economics.direction!=='UNKNOWN' &&
               !(economics.direction==='ADD' && recovery.conditional_pct))
@@ -2348,6 +2494,8 @@
       for (const [key,row] of Object.entries(body.spot_discipline?.assessments || {})) {
         if (!row || typeof row !== 'object') { problem('持仓评估用对象',key); continue; }
         const fields=['reason','countercase','alternative','tradeoff','reconsider_when','limitations'];
+        checkException(row,key);
+        if (row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') fields.push('robustness');
         if (row.decision==='UNRESOLVED') fields.push('report_impact');
         const missing=fields.filter(k=>!text(row[k]));
         if (missing.length) problem('持仓缺 '+missing.join('、'),key);
@@ -2417,6 +2565,32 @@
       if (missing.length || new Set(covered).size !== covered.length ||
           covered.some(k=>typeof k !== 'string' || !Object.hasOwn(w.members,k)))
         throw Error('assess each work.members subject once or explicitly confirm reuse. Missing: ' + missing.join(', '));
+      const monthly = new Set(Object.keys(w.members).filter(s=>w.policies?.[s]?.kind==='MONTHLY'));
+      const overlays = Object.keys(w.members).filter(s=>!monthly.has(s));
+      const delta = body.compensation, problems = [];
+      if (!delta || Array.isArray(delta) || Object.keys(delta).some(s=>!overlays.includes(s)))
+        problems.push('compensation 仅按非定投项 '+overlays.join('、')+' 分列，没有时给空对象');
+      for (const s of overlays) {
+        const d=delta?.[s];
+        if (!d || !d.primary?.trim?.() || !Array.isArray(d.alternatives) ||
+            d.alternatives.length!==body.alternatives?.length ||
+            !d.alternatives.every(a=>a?.trim?.()) || Object.keys(d).length!==2)
+          problems.push(s+' 的 compensation 给 {primary, alternatives:[…]}，逐项说明有无新增安排的差异');
+        if (monthly.size && !body.interactions.some(e=>e.subject===s && monthly.has(e.depends_on)))
+          problems.push(s+' 补与定投组的实际依赖及影响');
+      }
+      for (const [name,row] of Object.entries(assessed)) {
+        const scope=w.spot.assessment_scope;
+        if (row.basis==='WALLET_USE' && (row.source || row.quote || row.decision!=='HOLD' ||
+            row.assets?.length!==1 || !w.spot.economic_exits?.[row.assets[0]]?.observation))
+          problems.push(name+' 的 WALLET_USE 仅适用于有实测用途的单项持有，不填 source 或 quote');
+        if (['REDUCE','HOLD'].includes(row.decision) && row.assets?.some(a=>scope.exit_test?.[row.source]?.includes(a)) &&
+            !row.robustness?.trim?.())
+          problems.push(name+' 用 robustness 说明较有利的净退出、已核持仓风险和保留价值如何改变选择');
+        if (row.basis==='ACCOUNT_MARK' && row.assets?.length!==1)
+          problems.push(name+' 按资产逐项比较账户现值，分开提交 ACCOUNT_MARK');
+      }
+      if (problems.length) throw error('NOT_SUBMITTED','portfolio_decision',problems.join('。'));
       const entries = body.decisions.map(item => decision(w,w.members[item.subject],item));
       for (const subject of confirmed) {
         const v = current[subject];
@@ -2794,8 +2968,8 @@
       return {assessment,finished:true,receipt};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, contribution, books, compare, monthly, pricing, selection, pricingMenu, copy,
-      offers, sale, checks, notices, receiver, cursor, deliver, readback, sample, measured, assess, writing, preview,
+      open, get, put, fields, guide, spec, sheet, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, market, hedge, portfolio, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
+      offers, sale, checks, notices, receiver, cursor, deliver, noticesForPage, readback, sample, measured, assess, writing, preview,
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc:(start, end, step_seconds, venues) => get('public',{btc_window:{start,end,step_seconds,venues}}),
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
