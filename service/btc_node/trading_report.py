@@ -467,8 +467,20 @@ def _lead_reason(choice, document):
         return reason
     terms = document.get('allocation_terms') or {}
     allocation = (document.get('modules') or {}).get('allocation') or {}
-    amount = r'[0-9]+(?:\.[0-9]+)?\s+USD[CT]'
     day = r'\d{4}-\d\d-\d\d'
+    amount = r'([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(\.[0-9]+)?\s*(USD[CT])'
+
+    def amounts(text):
+        # Both lists must be complete and unambiguous. No approximate
+        # figures, totals converted into one currency or extra conditions.
+        values = {}
+        for part in re.split(r'\s*[、及和]\s*', text):
+            item = re.fullmatch(amount, part)
+            if not item or item[3] in values:
+                return None
+            values[item[3]] = Decimal(item[1].replace(',', '') + (item[2] or ''))
+        return values
+
     for key, row in choice['members'].items():
         detail = terms.get(key) or {}
         if row['kind'] != 'TOPUP' or detail.get('kind') != 'TOPUP':
@@ -476,15 +488,18 @@ def _lead_reason(choice, document):
         for clause in detail.get('required_clauses') or ():
             if not clause or clause not in allocation.get(key, ''):
                 continue
-            matched = re.match(rf'^({day})、({day}) 各预留 ({amount}(?:、{amount})*)。', clause)
+            matched = re.match(rf'^({day})、({day}) 各预留 ([^。]+)。', clause)
             if not matched or matched[1] >= matched[2]:
                 continue
-            pairs = matched[3].split('、')
-            if len({p.split()[-1] for p in pairs}) != len(pairs):
+            scheduled = amounts(matched[3])
+            if not scheduled:
                 continue
-            values = r'\s*[、及和]\s*'.join(re.escape(p).replace(r'\ ', r'\s*') for p in pairs)
-            spans = [(l, r) for l, r in _sentence_spans(reason)
-                     if re.fullmatch(rf'两期各预留\s*{values}。?', reason[l:r])]
+            periods = rf"(?:两期|{re.escape(matched[1])}、{re.escape(matched[2])})\s*各"
+            spans = []
+            for left, right in _sentence_spans(reason):
+                stated = re.fullmatch(periods + r'(?:预留|规划)\s*([^。]+)。?', reason[left:right])
+                if stated and amounts(stated[1]) == scheduled:
+                    spans.append((left, right))
             for left, right in reversed(spans):
                 shorter = (reason[:left] + reason[right:]).strip()
                 if shorter:

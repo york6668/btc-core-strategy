@@ -2543,6 +2543,7 @@ def _compare_personal(db, run, release, params):
         holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
         if studies := release_depth(db, run, material(db, run), holdings):
             reply['release_tests'] = studies
+            reply['release_snapshot'] = holdings['snapshot']['digest']
     return reply
 
 

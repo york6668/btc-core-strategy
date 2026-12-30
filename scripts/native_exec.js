@@ -1639,6 +1639,33 @@
       if (diffs.length) problems.push(subject+' 同期首选未变，'+diffs.join('，')+
         '。复核原条件、证据和等待代价。确有调整时在 member_reviews 用 REVISE 说明原因，不能只记重报价。');
     }
+    function releaseReview(spot,quotes) {
+      const exits=spot.economic_exits && {...spot.economic_exits}, tests={};
+      const now=Date.now();
+      if (quotes.release_snapshot && quotes.release_snapshot===spot.snapshot?.digest) {
+        for (const [asset,routes] of Object.entries(quotes.release_tests || {})) {
+          if (!exits?.[asset]) continue;
+          for (const [route,units] of Object.entries(routes)) {
+            for (const [unit,test] of Object.entries(units)) {
+              if (test.basis!=='AFTER_RELEASE_DEPTH_ONLY' || !test.requires?.length ||
+                  !(test.observed_ms<=now && now<test.valid_until_ms)) continue;
+              const byRoute=tests[asset] ??= {};
+              (byRoute[route] ??= {})[unit]=omit(test,['basis','book']);
+            }
+          }
+          if (tests[asset]) exits[asset]={...exits[asset],after_release:tests[asset],
+            scope:'仅假设解除占用。按所列币逐档扣费，replace 为买回同量净单位。未扣释放成本，不代表可售或到账。'};
+        }
+      }
+      return {exits,tests};
+    }
+    function singleRiskReview(risk) {
+      const scope=risk.basis==='QUOTED_NET_UNPRICED_FLAT'
+        ? '按当时档位扣费，假设未估腿原价同费率退出。'
+        : '费前。covered_change 只算已估腿。';
+      return scope+'others_at_base 仅所列一项受压。先比首批与主动等待，核打平条件及放弃收益。'+
+        '实测风险足以支持 WAIT 时给 recovery.basis、risk_tradeoff 及改判金额。仍冲突且实际采用才给 exception.risk_source 和独立 outcome。';
+    }
     function choices(personal,quotes={},monthly={}) {
       const w=personal?.work, terms=w?.market_inputs;
       if (!w || w.previous || !terms) throw Error('核当前个人工作表');
@@ -1662,6 +1689,7 @@
           current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
           ...pick(screen,['concentration','bounded_stress_sources']),
           entry_test:entry,first_comparison:priced.first_comparison,
+          ...(entry?.single_risk ? {single_risk_review:singleRiskReview(entry.single_risk)} : {}),
           ...(entry?.quoted_exit?.two_leg_exit ? {pair_review:'two_leg_exit 只看同批两项缺估值资产。change_if_both_flat 是二者原价退出后整批相对留现金的净差。return_at_par_pct 是另一项原价或无回收时，本项相对买价打平所需的涨跌幅。先检验小额与等待的取舍。仍无法排序且用过才给 exception.pair_cash=quoted_exit.amount 和独立 outcome，勿按概率或新经营期间计。'} : {}),
           ...(riskTest ? {risk_review:'已有实扣费用和单项打平边界。先核正常结算时首批和等待能否排序。仍未决且用过该测试，exception.risk_cash 填唯一历史档 cash，outcome 说明实际作用。不能据此认定今天可成交。'} : {}),
           ...(priced.sizing_basis ? {sizing_basis:priced.sizing_basis,comparison_base:priced.comparison_base} : {}),
@@ -1682,12 +1710,9 @@
         Object.fromEntries(Object.entries(rows).map(([name,row])=>[name,pick(row,['change_usd','gaps','index_proxies'])]))]));
       const due=Object.fromEntries(Object.entries(spot.decision_reviews || {}).map(([key,r])=>[key,
         r.action==='REUSE_UNLESS_CHANGED' ? pick(r,['asset','issue','action','review_at','flip','next']) : r]));
+      const {exits,tests}=releaseReview(spot,quotes);
       const summary={groups,holdings,wallet_review:walletReview(spot),options:spot.assessment_scope?.required && spotOptions(personal),
-        exits:spot.economic_exits,spot_sales:quotes.spot_sales,observations:spot.conflict_evidence,
-        ...(quotes.release_tests ? {release_tests:Object.fromEntries(Object.entries(quotes.release_tests).map(([a,routes])=>
-          [a,Object.fromEntries(Object.entries(routes).map(([route,units])=>[route,
-            Object.fromEntries(Object.entries(units).map(([u,test])=>[u,omit(test,['basis','book','requires'])]))]))])),
-          release_scope:'受限存量若解除占用，同一时点比较 units 逐档卖出净额、留存余量与买回相同净数量所差现金。按原币及同费率，不含解锁成本。先判断价值取舍和翻转条件。不能按买一乘全部、当作可售、最低回款、到账或补仓资金。'} : {}),
+        exits,spot_sales:quotes.spot_sales,observations:spot.conflict_evidence,
         exposures:w.planning_funds?.exposures,
         ...(w.planning_funds?.wallet_mark ? {wallet_mark:w.planning_funds.wallet_mark,
           exposure_scope:'concentration.account_pct 按本轮核清的钱包及美元标价，分母只算一次，按金额比较。不代表成交或支付能力。集中风险影响金额时，另核协议上限或同组实测风险、利弊和反向情景。'} :
@@ -1744,6 +1769,11 @@
           'post_period 是期后已完成融资。期末静态压力需重算，分别核净款、稀释、偿债及转股。融资不作经营回款或当前余额。' +
           '列名 listed 给同分钟一枚比一股的费前价格区间，历史换股单位不证明现行比例、权利或可兑换。' +
           '完整经营原件取 .operations，完整档取 q.detail(组)，约束和写法见 h.sheet(p)。'};
+      // Keep direct lookup available without printing the same lot twice.
+      if (Object.keys(tests).length) Object.defineProperties(summary,{
+        release_tests:{value:tests},
+        release_scope:{value:'受限存量的逐档退出与买回现金差额见各 exits 的 after_release，先核 requires。'}
+      });
       return Object.defineProperty(summary,'operations',{value:operations});
     }
     function publicIntervals(view) {
@@ -1931,6 +1961,20 @@
         '有 utc_day 时，按该 UTC 日期和行键时分秒读数，end_seconds 为每行结束距起点的秒数。完整行和引用见 h.sheet(v) 与 o.observations、o.checks。';
       return copy;
     }
+    function briefSections(page) {
+      // The caller often omits the method already read. Share one prefix
+      // map across the remaining sections, even after object spread.
+      // Never attach a serializer to evidence or to the original worksheet.
+      const view={...page};
+      let short;
+      for (const key of ['sheet','supplement','fields']) {
+        if (!page[key]) continue;
+        view[key]=Object.defineProperty({...page[key]},'toJSON',{
+          value:()=>(short ??= readingCopy(page))[key]
+        });
+      }
+      return view;
+    }
     async function brief(input,{full=false}={}) {
       const addition = input?.checks && input.view && !input.work ? input : null;
       const view = addition?.view || input;
@@ -1969,7 +2013,8 @@
         const fields = full ? await spec('public.macro','public.btc_window','market.result',
           'market.thesis_reviews','market.condition_reviews') : {
           expand:"按需用 h.spec('market.result','market.thesis_reviews','market.condition_reviews','public.btc_window','public.macro')",
-          observed:'经营比较的源期间见 driver_requests[标的].progress。重复读取不增加次数。补新测算才展开原经营数据。'
+          observed:'经营比较的源期间见 driver_requests[标的].progress。重复读取不增加次数。补新测算才展开原经营数据。',
+          findings:'按已有事实写清当下判断。只有暂未开盘、未披露等情况用待核，并在本句写确切事件或复核时点。'
         };
         // Preserve each original observation and its actual use window. The current
         // quote rows, valuation requirements and prior fund-flow table are on work.
@@ -1981,7 +2026,7 @@
         const page={sheet:work,...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
         // Only the serialized briefing is compact. Code consulting
         // individual fields in the same cell must see the original refs.
-        return full ? page : Object.defineProperty(page,'toJSON',{value:()=>readingCopy(page)});
+        return full ? page : briefSections(page);
       }
       const sampleDue = view.protection_due?.items?.length;
       const reviewDue = sampleDue || work.review_scope?.hedge?.pending?.some(c=>c.due);
@@ -2957,6 +3002,7 @@
       if (!actions?.length) return;
       const flat = actions.length === 2 && actions.includes('KEEP') && actions.includes('INCREASE');
       return {actions,direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
+        evidence:'行情窗口用 h.btc(原起点,原终点,步长,原场所) 返回的 .evidence。只选实际依据，不抄 digest。work.evidence 自动并入。',
         scenario_costs:'fees_slippage 需双边手续费和滑点的估计。只有主账户吃单费率时填 null，由服务另算手续费参考。资金费未知也填 null。',
         ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
         ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
@@ -3660,12 +3706,12 @@
     // identities and dependencies. A malformed receipt invalidates the batch.
     async function comparisons(requests,pricing) {
       if (!requests.length) return [];
-      const {comparisons:values,release_tests} = await get('personal',{comparisons:requests});
+      const {comparisons:values,release_tests,release_snapshot} = await get('personal',{comparisons:requests});
       if (!Array.isArray(values) || values.length !== requests.length ||
           values.some(x=>!x || Object.keys(x).length !== 1 ||
             !(typeof x.gap === 'string' && x.gap || x.result && typeof x.result === 'object' && !Array.isArray(x.result))))
         throw error('UNKNOWN','personal','incomplete comparison receipt; check the original inputs');
-      if (pricing && release_tests) pricing.release_tests=release_tests;
+      if (pricing && release_tests) Object.assign(pricing,{release_tests,release_snapshot});
       return values;
     }
     function monthlyRequests(work,groups,sizes) {
@@ -3950,8 +3996,15 @@
           const inspection=receipt.inspection || {};
           // Only the terminal metadata and receipt counts. Do not cache
           // report links, review notes, operation bodies or thread content.
-          store(finishedKey,{status:'FINISHED',finished_at:receipt.finished_at,
-            ...pick(inspection,['published','confirmed','visible_notices','notice_states','action'])});
+          const terminal={status:'FINISHED',finished_at:receipt.finished_at,
+            ...pick(inspection,['published','confirmed','visible_notices','notice_states','action'])};
+          store(finishedKey,terminal);
+          // Surface the audit and original handoff to the finishing cell.
+          // A missing inspection or failed cleanup must remain visible.
+          const summary={...terminal,inspection:pick(inspection,['errors','handoff','outcome','open_findings',
+            'reassess_method','decision_rework','operation_id']),receipt_links_status:receipt.receipt_links_status,
+            unlinked:receipt.unlinked_report_ids?.length,cleanup:receipt.host_cache?.state};
+          return {...result,terminal:summary,...(notification ? {notification} : {})};
         }
       }
       return notification ? {...result,notification} : result;

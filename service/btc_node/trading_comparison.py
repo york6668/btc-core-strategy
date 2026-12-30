@@ -87,12 +87,12 @@ def spot_books(db, basis, at, evidence, assets, unit):
                 continue
             time = millis(receipt['requested_at'])
             if time > latest.get(asset, (-1,))[0]:
-                latest[asset] = time, row['name'].removeprefix('trading.public.')
+                latest[asset] = time, row['name'].removeprefix('trading.public.'), millis(meta['valid_until'])
                 ambiguous.discard(asset)
             elif time == latest[asset][0]:
                 ambiguous.add(asset)
     books, gaps = {}, {}
-    for asset, (_, digest) in latest.items():
+    for asset, (_, digest, expires) in latest.items():
         if asset in ambiguous:
             gaps[asset] = 'AMBIGUOUS_BOOK'
             continue
@@ -102,6 +102,7 @@ def spot_books(db, basis, at, evidence, assets, unit):
             raw = {'source': source, 'quote': quote, 'asset': asset, 'currency': unit,
                    'price': json.loads(quote)['asks'][0][0]}
             books[asset] = entry.ask(db, raw, {}, asset, at, 0, execution_basis=basis)
+            books[asset]['book_until_ms'] = expires
         except (Conflict, ValueError, KeyError, IndexError, TypeError):
             gaps[asset] = 'UNUSABLE_BOOK'
     return books, gaps
@@ -204,11 +205,13 @@ def release_depth(db, run, snapshot, view):
     Never infer release, a sell limit or executable liquidity. A comparison
     cannot supply funds to an allocation, change the order book or authorize a sale.
     """
+    from .binance_ledger import spot_fee_day_start
     account = view.get('snapshot')
     if not account or account != snapshot.get('account_snapshot') or not snapshot.get('market_binding'):
         return {}
     basis = {'market': snapshot['market_binding'], 'run': run['ref']}
     cutoff = millis(run['known_at'])
+    fee_day = spot_fee_day_start(run['known_at'])
     requests = {}
     for asset, capacity in view.get('sale_capacity', {}).items():
         position = view.get('holdings', {}).get(asset) or {}
@@ -232,7 +235,7 @@ def release_depth(db, run, snapshot, view):
             position = view['holdings'][asset]
             fee = capacity['fees'][unit]
             stamp = offer['observed_ms']
-            if not millis(fee['as_of']) <= stamp <= cutoff:
+            if not fee_day <= millis(fee['as_of']) <= stamp <= cutoff or not offer.get('book_until_ms'):
                 continue
             for name, route in capacity['non_spot'].items():
                 if (not route.get('requires') or not route.get('as_of') or not route.get('wallet_units')
@@ -241,13 +244,18 @@ def release_depth(db, run, snapshot, view):
                     continue
                 times = [millis(v) for v in (capacity['orders_at'], position['as_of'], route['as_of'],
                                               route.get('wallet_at', route['as_of']))]
-                if min(times) < cutoff - 900000 or max(times) > stamp:
+                # Keep the locked wallet, the commission day and the exact
+                # depth receipt on their own clocks. Never extend one by
+                # attaching it to a more recent decision.
+                until = min(min(times) + 900000, offer['book_until_ms'], fee_day + 86400000)
+                if max(times) > stamp or until <= max(cutoff, millis()):
                     continue
                 lot = _released_lot(offer, route, fee)
                 if lot:
                     result.setdefault(asset, {}).setdefault(name, {})[unit] = {
                         'basis': 'AFTER_RELEASE_DEPTH_ONLY', 'requires': route['requires'],
-                        'observed_ms': stamp, 'book': selected[asset], 'taker_pct': fee['taker_pct'], **lot}
+                        'observed_ms': stamp, 'valid_until_ms': until, 'book': selected[asset],
+                        'taker_pct': fee['taker_pct'], **lot}
     return result
 
 
