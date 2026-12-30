@@ -177,6 +177,74 @@ def _issuer_test(asset, fields, document):
     return test
 
 
+def _fee_prices(doc, prices, price_ref, test, cutoff):
+    """Reprice the *same* BSC USD fees. Not native charges or a second demand observation."""
+    from datetime import date, timedelta
+    from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
+    sources = binance_prices.holding_sources({})
+    if (not prices or prices.get('source') != 'BNB BNBUSDT' or
+            prices.get('url') != sources['spot_BNBUSDT']['url'] or
+            doc.get('url') != sources['BNB_fees']['url']):
+        return None
+    end = date.fromisoformat(test['period_end'])
+    start = end - timedelta(days=89)
+    last = int(datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+    if (str(start) != test['period_start'] or last * 1000 > min(millis(cutoff),
+            millis(doc['observed_at']), millis(prices['observed_at']))):
+        return None
+
+    amounts, candles = {}, {}
+    for ts, fee in json.loads(doc['content'], parse_float=Decimal)['totalDataChart']:
+        if not last - 90 * 86400 <= ts < last:
+            continue
+        if type(ts) is not int or ts % 86400 or ts in amounts or type(fee) not in (int, Decimal):
+            return None
+        amounts[ts] = Decimal(fee)
+        if not amounts[ts].is_finite() or amounts[ts] < 0:
+            return None
+    for row in json.loads(prices['content'], parse_float=Decimal):
+        ms = row[0]
+        if not (last - 90 * 86400) * 1000 <= ms < last * 1000:
+            continue
+        ts = ms // 1000
+        if (type(ms) is not int or ms % 86400000 or ts in candles or row[6] != ms + 86399999
+                or type(row[8]) is not int or row[8] <= 0):
+            return None
+        opened, high, low, close, volume = [Decimal(str(x)) for x in row[1:6]]
+        if (not all(x.is_finite() and x > 0 for x in (opened, high, low, close, volume))
+                or not low <= min(opened, close) <= max(opened, close) <= high):
+            return None
+        candles[ts] = high, close, low
+    if len(amounts) != 90 or amounts.keys() != candles.keys():
+        return None
+
+    def mean(offset, size):
+        period = [last - i * 86400 for i in range(offset + 1, offset + 1 + size)]
+        return [sum(amounts[t] / candles[t][i] for t in period) / size for i in range(3)]
+
+    def measured(values):
+        return {key: format(v.quantize(Decimal('0.000001'), rounding=mode), 'f')
+                for key, v, mode in zip(('low', 'close', 'high'), values,
+                                        (ROUND_FLOOR, ROUND_HALF_EVEN, ROUND_CEILING))}
+
+    recent = mean(0, 7)
+    def comparison(n):
+        prior = mean(7, n)
+        return {'prior': measured(prior),
+                'change_pct': measured([100 * (r / p - 1) for r, p in zip(recent, reversed(prior))])
+                if prior[0] > 0 else None}
+
+    return {'basis': 'USD_FEES_AT_DAILY_BNBUSDT_RANGE_USDT_PAR', 'unit': 'BNB_EQUIVALENT_PER_DAY',
+            'source': price_ref, 'known_at': max(prices['known_at'], test['known_at'], key=millis),
+            'recent_7d': measured(recent),
+            'vs_previous_7d': comparison(7), 'vs_previous_83d': comparison(83)}
+
+
+def operating_sources(test):
+    return tuple(row for row in (test, test.get('fee_prices'), test.get('statement'),
+                                  (test.get('post_period') or {}).get('translation')) if row)
+
+
 def _fees_test(db, run, snapshot):
     """Check non-overlapping paid USD fee windows. No coin balances are inferred."""
     from .trading_decisions import _amount_text as amount
@@ -197,10 +265,20 @@ def _fees_test(db, run, snapshot):
         return
     recent = Decimal(fees['total_7d_usd'])
     earlier = Decimal(fees['total_90d_usd']) - recent
-    return {'basis': 'BSC_DOLLAR_FEES_ONLY', 'source': ref, 'known_at': doc['known_at'],
+    test = {'basis': 'BSC_DOLLAR_FEES_ONLY', 'source': ref, 'known_at': doc['known_at'],
             'period_start': fees['first_day'], 'period_end': fees['day'], 'unit': 'USD_PER_DAY',
             'recent_7d': amount(recent / 7), 'preceding_83d': amount(earlier / 83),
             'change_pct': amount(100 * (recent * 83 / (7 * earlier) - 1)) if earlier > 0 else None}
+
+    price_ref = (snapshot['holding_inputs']['BNB'].get('BNBUSDT') or {}).get('source')
+    prices = _original(db, run, snapshot, price_ref)
+    try:
+        sensitivity = _fee_prices(doc, prices, price_ref, test, snapshot['public_cutoff'])
+    except binance_prices.ERRORS:
+        sensitivity = None
+    if sensitivity:
+        test['fee_prices'] = sensitivity
+    return test
 
 
 def _matches(terms, parsed):
@@ -567,11 +645,10 @@ def attach(db, run, snapshot, current, result, refs):
                         pool.append(ref)
         if test := tests.get(assets[0]):
             raw['operating_test'] = test
-            for document in (test, test.get('statement'), (test.get('post_period') or {}).get('translation')):
-                if document:
-                    for pool in (local, evidence):
-                        if document['source'] not in pool:
-                            pool.append(document['source'])
+            for document in operating_sources(test):
+                for pool in (local, evidence):
+                    if document['source'] not in pool:
+                        pool.append(document['source'])
         terms[key] = {**value, 'evidence': local,
                       'value_drivers': {**raw, 'facts': facts, 'gaps': gaps, 'limitations': limits}}
     return {**result, 'valuations': terms}, evidence

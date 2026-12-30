@@ -783,6 +783,11 @@ def _observed_basis(asset, market, view, at):
     if op.get('known_at') and millis(op['known_at']) <= millis(at):
         data['operating'] = {k: op[k] for k in ('basis', 'period_end', 'change_pct', 'revenue', 'operating_outflow',
                                                   'equipment_purchases', 'cash', 'bank_debt') if k in op}
+    # Price sensitivity can reverse a short-window inference without
+    # supplying another observation of on-chain demand.
+    sensitivity = op.get('fee_prices') or {}
+    if sensitivity.get('known_at') and millis(sensitivity['known_at']) <= millis(at):
+        data['fee_prices'] = {k: sensitivity[k]['change_pct'] for k in ('vs_previous_7d', 'vs_previous_83d')}
     # The financing note can change the economics immediately. It is
     # neither another operating period nor a source of operating cash.
     statement = op.get('statement') or {}

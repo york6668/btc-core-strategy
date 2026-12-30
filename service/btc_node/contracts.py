@@ -248,7 +248,7 @@ ALLOCATION_RESULT = {
                    'Use conditions [{id,review_of,review_at,observation_end,close_at,market_condition?}], omit criterion for monthly. For MONTHLY use [] or review_of=policy_date on its date or a frozen impaired/open valuation key. '
                    'Compare the budget, a justified partial amount and zero for the scheduled date. At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for that amount. Lower amounts also require material_risk. With a selected amount give '
                    'comparisons including zero, smaller and full, runner_up_amount, price_basis and comparison_at_price '
-                   '{holding_period,horizon,checkpoint,ranking_basis:{source,quote},switch_when,cases,gap?,research_amounts?,research_reason?}. Each case gives assumption, returns_pct, cash_pct, cost_basis and net_returns=true or costs by path. '
+                   '{holding_period,horizon,checkpoint,ranking_basis:{source,quote},switch_when,cases,gap?,research_amounts?,research_reason?}. Each case gives assumption, returns_pct keyed by every asset, cash_pct, cost_basis and either net_returns=true or costs keyed by every amount path. '
                    'The chosen comparisons item needs only amount. Other items need amount and reason. To show the selected minus runner-up net differences, mark the two relevant cases report_as=BASE and STRESS. Leave those numbers out of the rationale and explain any coverage gap. For an exception cite damage or a measured adverse holding risk '
                    'via ranking_basis={source:valuation/<name>,quote:full assessment}. For INTACT or OPEN_RISK '
                    'show loss on the cited leg and basket with covered stress or eligible net cases. '

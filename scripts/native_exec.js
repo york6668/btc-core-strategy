@@ -1476,7 +1476,7 @@
         } : {}),
         next:pending ? '先刷新本轮公开资料，再核报价。' :
           '按需取价。spot_pairs 的完整 USDT 或 USDC 交易对可直接放请求数组。美元原股及基金用 {symbol,currency:"USD"}。收盘价仅供估值。' +
-          '目录不证明覆盖完整。若需报价，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o)) 一次核工作表和补充资料。后续取 o.view。'};
+          '目录不证明覆盖完整。取价前在本单元读一次行情核对和公开提交。若需报价，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o)) 一次核工作表和补充资料。后续取 o.view。'};
     }
     async function pricingMenu() {
       // Quotes are never requested here. Refresh only an expired index,
@@ -1637,6 +1637,7 @@
           product:accessView(priced.product_observations || w.product_observations?.[subject]),
           ...(screen.residual_test ? {residual_test:screen.residual_test} : {}),
           monthly:comparisonView(monthly[subject],screen),
+          scenario_keys:{returns_pct:keys,costs:Object.keys(monthly[subject]?.policy_paths || {})},
           price_keys:priceKeys(terms,Object.keys(terms).filter(k=>terms[k]?.assets?.some?.(a=>keys.includes(a)))),
           ...(partial ? {mixed:'已有可用持有依据。未估腿单独处理，只能分开判断时可用 PARTIAL。'} : {}),
           ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,
@@ -1657,6 +1658,9 @@
             ...(r.supply_tests?.pools ? {pool_changes:{...pick(r.supply_tests.pools,['change_bnb','residual_bnb']),
               from:r.supply_tests.pools.start.chain_as_of,to:r.supply_tests.pools.end.chain_as_of,
               ...pick(r.supply_tests.pools.distribution,['reward_bnb','commission_bnb','paid_pools'])}} : {}),
+            ...(r.operating_test?.fee_prices ? {fee_prices:{
+              ...omit(r.operating_test.fee_prices,['source']),
+              scope:'同笔美元费按逐日交易区间折算。对照长短窗的方向和价格影响。非原币实收或持币量，不增加独立观察。'}} : {}),
             ...(r.gas_sample ? {one_block:pick(r.gas_sample,['basis','block','chain_as_of','fees_bnb',
               'paying_transactions','transactions','after_market_cutoff'])} : {}),
             ...(r.listed_comparison ? {listed:pick(r.listed_comparison,['symbol','basis','from','until',
@@ -1666,7 +1670,9 @@
               'post_period','statement_gap'])}])),
         ...pick(quotes,['gaps','without_cases','funds','hedge_options','product_evidence']),
         product_scope:'settled 为证券现金匹配，sales 分账户列同计价币卖出匹配。保留原币种、笔数和末次成交或结算时刻。bid 仅证明当时买盘和规则。都不能推定返还权、偿付或未来卖出。proceeds_test 在已估部分按到期总值反算费前可承受折损，不能当作实际损失概率。',
-        binding:'price_basis 可省略，指定时仅选本组 price_keys 中的全键。case_basis、ranking_basis 和补仓 recovery.basis 用本组 valuation/ 全键或 {source}。fee_sensitivity 仅按上个周期估算。comparison_only 是两次签名读数的共同部分，仅比经济选择，执行先对账。',
+        binding:'有持仓来源时省略 quote 自动绑定当前完整 assessment，不能用标价代替。robustness 用一段文字对比较优退出与保留用途。' +
+          '情景写 assumption、returns_pct、cash_pct、cost_basis。见 scenario_keys。returns_pct 逐资产，costs 按最终比较各金额档及研究路径。收益已扣费才用 net_returns=true 替代 costs。' +
+          'price_basis 可省略，指定时仅选本组 price_keys 中的全键。case_basis、ranking_basis 和补仓 recovery.basis 用本组 valuation/ 全键或 {source}。fee_sensitivity 仅按上个周期估算。comparison_only 是两次签名读数的共同部分，仅比经济选择，执行先对账。',
         compare:'先答在正常交割可退出的情形下，当前用途、增量和风险哪一边更有利。历史 stress 按同一产品实际天数重施于现敞口，residual_test 为未估部分实测，期限不匹配不能外推。' +
           '缺净价不妨碍比较有事实支持的风险取舍。主动等待须有更好的当下用款方案或实际风险代价，报价缺口本身不能推出等。' +
           'monthly.before_costs 是已估腿费前变化，' +
@@ -1680,6 +1686,7 @@
           'purchase_costs 按实际同配比扣款与买入费重算冻结情景。after_buy 对照持有现金，other_cost_limit 是剩余总成本空间，same_exit_fee 仅假设卖出再付同额。' +
           'over_smaller 只比历史同权两档的增量，余款按面值。adverse_mix_at_par_pct 为压力打平权重，不是概率。' +
           'par_after_same_exit_fee 固定汇率、买卖费和期限。各腿买价同幅变 price_move_pct 或到期价值同幅变 value_move_pct 时与现金打平。两者分开算。历史金额和费用不作当前报价。' +
+          '无法排序时分别检验原持仓的净退出与新增首批的压力，if_clear、反证、conflict.balance 各自给出两边可能胜出的实测范围，不能用共同缺口代替。' +
           '按价格和风险独立选本期金额、额外首批或主动等待、存量保留或减量，列明强备选及改判点。' +
           '首次决定先核 wallet_review 的当前数量、用途和各钱包时刻。ZERO_IN_SCOPE 限本次覆盖，不代表成交。已核数量和未核赎回净值分开。' +
           'wallet_fact 全量在现货可用时，用 spot_sales 的同量净回款对比保留，不能沿用旧抵押或小额余额。试算不代表成交或兑付。' +
@@ -1780,6 +1787,7 @@
           'policy.planning_screen 的 sensitivity、full_contribution 依次为基础和压力费前变化，部分覆盖只算已估部分。' +
           'case_basis 与 comparison_at_price.ranking_basis 可用本组 valuation/名称 字符串，自动绑定完整原文。' +
           '先比较本期零、合理部分、足额与延期，能排序给当期金额、runner_up_amount 和改判点。部分给 amount_basis，SKIP 给 month_close_reason，DEFER 给 defer_until。未来盘口与补仓折价缺口不能削减定投。' +
+          'cases 中 returns_pct 以组内全部资产为键给同期收益百分数，cash_pct 单列。费用用逐档 costs，或收益已扣费时 net_returns=true 并省略 costs。' +
           'comparison_at_price={holding_period,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
         marginal_risk:'减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
@@ -1852,7 +1860,10 @@
           }));
           if (folded.length) prices.expand = '原持有假设和测算取 v.work.previous.valuations[名称]。涉及该判断时先读原文。';
         }
-        const method = await guide('公开提交','行情核对');
+        // The quote menu precedes collection. Keep the two instructions
+        // with that small read so the supplemental rows fit in one reply.
+        const method = full || !addition ? await guide('行情核对','公开提交') :
+          "报价前已读的章节不再附上。尚未核对时用 text(await h.guide('行情核对','公开提交'))，不必重取本批行情。";
         const fields = full ? await spec('public.macro','public.btc_window','market.result',
           'market.thesis_reviews','market.condition_reviews') : {
           expand:"按需用 h.spec('market.result','market.thesis_reviews','market.condition_reviews','public.btc_window','public.macro')",
@@ -2681,9 +2692,46 @@
           !(v.assets?.includes('GLD') && v.reference!=null && !Object.hasOwn(v,'nav_comparison'));
       });
     }
+    // The service compares total returns on the same assets across
+    // amounts. Costs live on the cash paths, never on the asset axis.
+    function contributionCases(policy,result) {
+      const test=result.comparison_at_price, cases=test?.cases;
+      if (cases===undefined) return [];
+      if (!Array.isArray(cases)) return ['comparison_at_price.cases 按情景列数组'];
+      const assets=Object.keys(policy.inputs.weights);
+      const amountKeys=['0',policy.budget,result.amount,...(Array.isArray(result.comparisons) ?
+        result.comparisons.map(row=>row?.amount) : [])].filter(x=>x!=null).map(x=>{
+        const match=/^\+?(\d+)(?:\.(\d*))?$/.exec(String(x).trim());
+        if (!match) return null; // Delegate nonstandard decimal notation to the service.
+        const fraction=match[2]?.replace(/0+$/,'');
+        return match[1].replace(/^0+(?=\d)/,'')+(fraction ? '.'+fraction : '');
+      });
+      const paths=[...new Set(amountKeys)];
+      if (test.research_amounts!=null) paths.push('research');
+      const exact=(row,keys)=>row && typeof row==='object' && !Array.isArray(row) &&
+        Object.keys(row).length===keys.length && keys.every(k=>Object.hasOwn(row,k));
+      const invalid=new Map();
+      const issue=(i,reason)=>{
+        if (!invalid.has(reason)) invalid.set(reason,[]);
+        invalid.get(reason).push(i+1);
+      };
+      cases.forEach((row,i)=>{
+        if (!exact(row?.returns_pct,assets) || assets.some(a=>row.returns_pct[a]==null))
+          issue(i,'returns_pct 按 '+assets.join('、')+' 逐资产填同期总收益率百分数，勿用金额作键，未知收益勿当零');
+        if (!row?.assumption?.trim?.() || !row?.cost_basis?.trim?.() || row?.cash_pct==null)
+          issue(i,'写清 assumption、同期现金收益 cash_pct 和 cost_basis');
+        if (row?.net_returns===true ? row.costs!=null :
+            (!row?.costs || row.net_returns || (!paths.includes(null) && !exact(row.costs,paths))))
+          issue(i,'费用已计入收益才用 net_returns=true 并省略 costs，否则 costs 逐档给增量费用'+
+            (paths.includes(null) ? '' : '，键为 '+paths.join('、')));
+      });
+      return [...invalid].map(([why,nums])=>'情景 '+nums.join('、')+' 的 '+why);
+    }
     function monthlyReferences(w,item,problems) {
       const k=item.subject, refs=item.market_refs, r=item.result;
-      if (!Array.isArray(refs) || !r) return;
+      if (!r) return;
+      for (const issue of contributionCases(w.policies[k],r)) problems.push(k+' '+issue);
+      if (!Array.isArray(refs)) return;
       const weights=w.policies[k].inputs.weights;
       const valid=refs.filter(key=>typeof key==='string' && key.startsWith('valuation/') &&
         w.market_inputs[key]?.assets?.some(a=>Object.hasOwn(weights,a)));
@@ -3107,7 +3155,8 @@
           repeated.get(id).names.push(key);
         }
         const restricted=row.decision==='PREFER_REDUCTION';
-        if (restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') fields.push('robustness');
+        if ((restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') && !text(row.robustness))
+          problem('robustness 用一段非空文字说明较有利净退出、保留用途、反证和改判边界，勿填对象',key);
         if (restricted) fields.push('report_impact');
         if (restricted && (row.assets?.length!==1 || !text(row.release?.route) ||
             !(Number(row.release?.quantity)>0) || !(Number(row.release?.minimum_net_usd)>0)))
@@ -3306,6 +3355,14 @@
       }
       for (const [name,row] of Object.entries(assessed)) {
         const scope=w.spot.assessment_scope;
+        // A quote mismatch is a local draft problem. Collect it here
+        // together with all other legs before changing any bindings.
+        if (row.source && ['REDUCE','HOLD','PREFER_REDUCTION'].includes(row.decision)) {
+          const assessment=w.market_inputs[row.source]?.assessment;
+          if (!assessment) problems.push(name+' 按 h.spotOptions(p) 选本轮持仓依据，不沿用失效引用');
+          else if ('quote' in row && row.quote!==assessment)
+            problems.push(name+' 的 quote 应为本轮完整 assessment。核对来源后可省略由原件绑定，不填价格');
+        }
         if (row.decision==='PREFER_REDUCTION') {
           const route=w.spot.sale_capacity?.[row.assets[0]]?.non_spot?.[row.release.route] ||
             (row.release.route==='earn' && w.spot.economic_exits?.[row.assets[0]]?.comparison_only);
@@ -3351,7 +3408,6 @@
       for (const issue of Object.values(spot.assessments || {})) {
         if (!issue.source || !['REDUCE','HOLD','PREFER_REDUCTION'].includes(issue.decision)) continue;
         const value = w.market_inputs[issue.source]?.assessment;
-        if (!value || ('quote' in issue && value !== issue.quote)) throw Error('frozen spot assessment changed');
         const scope = w.spot.assessment_scope;
         const marks = scope.by_account_mark?.[issue.source];
         const asset = issue.assets?.[0];
