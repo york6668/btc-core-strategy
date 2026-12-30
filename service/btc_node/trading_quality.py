@@ -6,7 +6,7 @@ checks keep a missing observation from silently becoming the recommendation.
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import re
 
 from .codec import Conflict, millis, utc
@@ -622,6 +622,56 @@ def _retention_issues(spot):
                        '持有用途、释放成本的打平点和改判条件。受限本身不构成持有理由')
 
 
+_TOTAL_FEE = re.compile(
+    r'(?:双边|买卖|往返)?(?:全成本|总成本|全部成本|全部费用|总费用|总费)'
+    r'(?:须|应|需|仍)?(?:不超过|低于|高于|超过|小于|大于|上限为?|打平点为?|[<>≤≥])'
+    r'约?(\d+\.\d{2,})(?![\d.%％]|个?基点|bps?)', re.I)
+
+
+def fee_scope_issue(group):
+    """Catch a historical net residual used verbatim as the all-in hurdle.
+
+    Only compare explicit monetary thresholds with this group's own frozen
+    debit and fees. Leave independent risk discounts and extra costs alone.
+    Older records have no before_fees field. Do not mutate their evidence.
+    """
+    costs = (group.get('entry_test') or {}).get('purchase_costs') or {}
+    if costs.get('basis') != 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY':
+        return
+    ex = group.get('exception') or {}
+    clauses = [group.get(k) for k in ('reason', 'reconsider_when')]
+    for source in (ex, group.get('recovery'), ex.get('conflict'), ex.get('if_clear')):
+        if isinstance(source, dict):
+            clauses.extend(v for v in source.values() if isinstance(v, str))
+    thresholds = []
+    for clause in re.split('[。；，！？]', _text('。'.join(c for c in clauses if isinstance(c, str)))):
+        for m in _TOTAL_FEE.finditer(clause):
+            if not re.search('额外|新增|余下|剩余|另付|再付|安全边际|折让|保守|留出|折扣|缓冲|并非|不能当', clause):
+                thresholds.append(Decimal(m[1]))
+    if not thresholds:
+        return
+    rows = []
+    for size in costs.get('sizes') or []:
+        for case, scenario in size.get('scenarios', {}).items():
+            try:
+                paid, cash = Decimal(size['paid_fee']), Decimal(size['cash'])
+                after, net = Decimal(scenario['after_buy']), Decimal(scenario['same_exit_fee'])
+                if not (cash > paid > 0 and abs(after - paid - net) < Decimal('1e-12')):
+                    continue
+            except (InvalidOperation, TypeError, KeyError):
+                continue
+            rows.append((after + paid, after, net, cash, paid, case))
+    for threshold in thresholds:
+        tolerance = Decimal('0.5').scaleb(threshold.as_tuple().exponent)
+        if threshold <= 0 or any(abs(gross - threshold) <= tolerance for gross, *_ in rows):
+            continue
+        for gross, after, net, cash, paid, case in rows:
+            if min(abs(net - threshold), abs(after - threshold)) <= tolerance:
+                return (f'历史扣款 {cash} 的 {case} 情景按原本金 {cash-paid}，全部费用打平点约 {gross:.2f}。'
+                        f'扣买入费后为 {after:.2f}，假设再扣同额卖费后为 {net:.2f}。'
+                        f'不能直接用 {threshold} 作全成本界线。按当前本金、费用与风险重比首批和留现')
+
+
 def issues(portfolio, members, *, at=None, observations=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
     errors = [asset + ' 同轮已核全量在现货且可用，不能仍按小额现货或解除抵押推导选择。重核同量退出成本及持有价值'
@@ -637,6 +687,8 @@ def issues(portfolio, members, *, at=None, observations=None):
             for name, group in data.get('topup', {}).get('groups', {}).items():
                 if missed := missed_exit_evidence(group):
                     errors.append('、'.join(missed) + ' 已有场内交易资料，按本组原件重核退出。兑换和赎回分别判断')
+                if correction := fee_scope_issue(group):
+                    errors.append(name + ' ' + correction)
                 risk_choices['topup/' + name] = group.get('recovery') or {}
     # A common trigger may matter to both activities, but a condition for
     # changing the next contribution cannot explain today's marginal lot.
@@ -1052,6 +1104,30 @@ def _earlier_focus(db, record, reviews):
     return checked
 
 
+def _fee_corrections(db, current, reviews):
+    ref = (current.get('decisions') or {}).get('basket-topup')
+    if not ref or not any(k.startswith('topup/') for k in reviews):
+        return reviews
+    from .entities import Entities
+    try:
+        groups = dec._bound_record(Entities(db), ref)['payload']['result']['topup']['groups']
+    except (Conflict, ValueError, KeyError):
+        return reviews
+    checked = dict(reviews)
+    for name, group in groups.items():
+        key = 'topup/' + name
+        if key not in reviews or group.get('decision') != 'UNRESOLVED':
+            continue
+        if correction := fee_scope_issue(group):
+            row = {**reviews[key], 'fee_scope_correction': correction}
+            # Reopen the sizing comparison without losing the original
+            # question, test history, review dates or period count.
+            row.pop('reviewed_increment', None)
+            row.pop('reviewed_size_tradeoff', None)
+            checked[key] = row
+    return checked
+
+
 def review_input(db, record):
     """Recover an unfinished comparison from the same unresolved question.
 
@@ -1064,7 +1140,7 @@ def review_input(db, record):
     reviews = current.get('decision_review') or {}
     if not reviews or not record.get('object_id') or not isinstance(record.get('version'), int):
         return current
-    reviews = _earlier_focus(db, record, reviews)
+    reviews = _fee_corrections(db, current, _earlier_focus(db, record, reviews))
     current = {**current, 'decision_review': reviews}
     candidates = {key: row for key, row in reviews.items()
                   if row.get('investigate_process') and row.get('used_comparisons')
@@ -1415,13 +1491,16 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                           '为何能改变取舍及改判点。勿只复述首批、费用或执行限制')
         if sizing_due and sizing:
             outcomes.setdefault(_text(sizing), {})[key] = ex['asset']
-        if fee_change and (not outcome or outcome in repeated):
+        if prior_review.get('fee_scope_correction') and (not outcome or outcome in repeated):
+            errors.append(key + ' ' + prior_review['fee_scope_correction'] + '。仍相持时用独立 exception.outcome 写改判依据')
+        elif fee_change and (not outcome or outcome in repeated):
             errors.append(key + ' 额外投入有新的单项压力与费用对照。先重比各档与等待。'
                           '仍有冲突时用独立的 exception.outcome 说明变化对取舍的影响和改判点')
         elif diagnosis and evaluated and outcome and outcome in repeated:
             errors.append(key + ' 复核结果重复上轮或本次输入，核实新比较对当前取舍的具体影响')
         advanced = bool(prior_review and evaluated and outcome and outcome not in repeated)
-        if outcome and (fee_change or release_change or advanced or ((due or diagnosis) and not changed and not before_event)):
+        if outcome and (fee_change or prior_review.get('fee_scope_correction') or release_change or advanced
+                        or ((due or diagnosis) and not changed and not before_event)):
             outcomes.setdefault(outcome, {})[key] = ex['asset']
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
         if due and not (changed or advanced or before_event):
@@ -1558,6 +1637,10 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                 fee_scope='仅列出的一项承压，按历史同配比实扣试算。各档从优到劣，同列为相等，0 表示留现金。'
                           'first_comparison 表示首次测算，previous/current 是同费用下前后两次排序。reference/session 分别为原参考价和本次常规盘美元卖一。after_buy/same_exit_fee 只比较本次是否假设另付等额卖费。'
                           '对照基础、共同承压和等待代价。重新确定选择和改判金额，仍冲突才写独立结果。')
+        if correction := check.get('fee_scope_correction'):
+            if action in ('SCHEDULED', 'REUSE_UNLESS_CHANGED'):
+                action = 'REASSESS'
+            result[key].update(fee_scope_correction=correction, required_if_unresolved='exception.outcome')
         if action in ('DIAGNOSE', 'CHANGE_METHOD'):
             result[key]['compare_again'] = (
                 '在现有持仓上，比较保留用途和同量释放净额。单列最大损失与重买成本' if key.startswith('holding/') else

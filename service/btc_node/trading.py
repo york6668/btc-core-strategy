@@ -1363,7 +1363,8 @@ def personal_context(db, run, release):
         checks_due = next_reviews(review_input(db, portfolio), inputs, holding_view, run['known_at'],
                                   entry_screens=screens)
         holding_view['decision_reviews'] = checks_due
-        if affected := [key.split('/', 1)[1] for key, row in checks_due.items() if row.get('fee_change')]:
+        if affected := [key.split('/', 1)[1] for key, row in checks_due.items()
+                        if row.get('fee_change') or row.get('fee_scope_correction')]:
             usable_plan = None
             state = review['basket-topup']
             state['fee_review'] = affected

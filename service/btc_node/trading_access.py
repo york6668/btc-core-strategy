@@ -200,14 +200,17 @@ def purchase_costs(account, weights, study, at, *, open_risks=()):
         if key not in samples:
             scenarios = {}
             for case in ('base', 'adverse'):
-                gain = sum(principal[a] * Decimal(legs[a]['gross_pct'][case]) / 100 for a in weights) - buy
-                scenarios[case] = {'after_buy': amount(gain), 'same_exit_fee': amount(gain - buy)}
+                gross = sum(principal[a] * Decimal(legs[a]['gross_pct'][case]) / 100 for a in weights)
+                gain = gross - buy
+                scenarios[case] = {'before_fees': amount(gross), 'after_buy': amount(gain),
+                                   'same_exit_fee': amount(gain - buy)}
                 if gain >= 0:
                     scenarios[case]['other_cost_limit'] = amount(gain)
                     scenarios[case]['proceeds_haircut_pct'] = amount(gain * 100 / (cash + gain))
                 else:
                     scenarios[case]['shortfall_before_exit'] = amount(-gain)
-            samples[key] = {'cash': amount(cash), 'paid_fee': amount(buy), 'observations': 0,
+            samples[key] = {'cash': amount(cash), 'principal': amount(cash - buy),
+                            'paid_fee': amount(buy), 'observations': 0,
                             'last': charge['through'], 'scenarios': scenarios}
             if open_risks:
                 samples[key]['single_risk_at_same_exit_fee'] = {

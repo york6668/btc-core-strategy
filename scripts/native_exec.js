@@ -1593,7 +1593,7 @@
       const funds=work.planning_funds || {},review={};
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
-          'required_if_unresolved','awaiting_outcome','reassess','fee_change']);
+          'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction']);
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
@@ -1919,7 +1919,7 @@
           'first_comparison 是同样资金等不到触发时的对照。covered_only 仍留未估腿现金，不能拆组下单。' +
           'unpriced_stress 的 whole 含存量。increment 只算首批相对不加仓，已估腿承压、汇率和卖费固定。' +
           'change_at_par_pct 是其余腿从当前标记价同幅变动至增量打平的百分比，不能按存量亏损决定首批。' +
-          'purchase_costs 按实际同配比扣款与买入费重算冻结情景。after_buy 对照持有现金，other_cost_limit 是剩余总成本空间，same_exit_fee 仅假设卖出再付同额。' +
+          'purchase_costs 按历史同配比扣款。固定本金 principal，before_fees 是费前增益，正数才有全部费用打平空间。after_buy 或 other_cost_limit 已扣买入费，same_exit_fee 又假设扣同额卖费。两者只剩额外费用空间。负数为缺口。本金变须重算。' +
           'over_smaller 只比历史同权两档的增量，余款按面值。adverse_mix_at_par_pct 为压力打平权重，不是概率。' +
           'par_after_same_exit_fee 固定汇率、买卖费和期限。各腿买价同幅变 price_move_pct 或到期价值同幅变 value_move_pct 时与现金打平。两者分开算。历史金额和费用不作当前报价。' +
           '无法排序时分别检验原持仓的净退出与新增首批的压力，if_clear、反证、conflict.balance 各自给出两边可能胜出的实测范围，不能用共同缺口代替。' +
@@ -3455,7 +3455,7 @@
               (last?.source!==src || last?.planned_date!==date ||
                last?.plan_amount!==test.plan_amount || last?.unselected!==test.unselected)) paired=test;
         }
-        if (old?.fee_change || paired) {
+        if (old?.fee_change || old?.fee_scope_correction || paired) {
           const used=[old.outcome,old.tested,old.next,old.flip,old.countercase,old.balance,
             ex.tested,ex.next,ex.flip,ex.countercase].map(normalize);
           const record=id=>{
@@ -3471,10 +3471,11 @@
                 '。有首选给方向，主动等待用 WAIT 和独立 risk_tradeoff。仍相持在 exception.outcome 或 size_tradeoff 中引两笔金额、规模或时点为何改变取舍和改判点',key);
             else record(id);
           }
-          if (old.fee_change) {
+          if (old.fee_change || old.fee_scope_correction) {
             const id=normalize(ex.outcome);
             if (!id || used.includes(id))
-              problem('复核 fee_change 各金额相对留现金的排序。仍不能排序时，给独立 exception.outcome 说明对本次取舍的影响和翻转点',key);
+              problem((old.fee_scope_correction || '复核 fee_change 各金额相对留现金的排序')+
+                '。仍不能排序时，给独立 exception.outcome 说明对本次取舍的影响和翻转点',key);
             else record(id);
           }
         }
@@ -3482,7 +3483,7 @@
           problem('复核时点须晚于当前时间且不晚于本项有效期 '+(end || '，按工作表核实'),key);
         if (ex.issue==='EXPOSURE' && path.startsWith('holding/') && context.economic?.[ex.asset]?.quantity)
           problem('已有共同数量或已核实数量，先重评同量持有和退出，别用可售数量不足代替经济判断',key);
-        if (old && !old.fee_change && (ex.asset!==old.asset || ex.issue!==old.issue) &&
+        if (old && !old.fee_change && !old.fee_scope_correction && (ex.asset!==old.asset || ex.issue!==old.issue) &&
             (old.action==='DIAGNOSE' || Number(old.without_progress)>=2 || Date.parse(old.review_at)<=now) &&
             !text(ex.outcome))
           problem('原决定已到期或连续无进展。换标的或争议点也要用 outcome 说明原问题的处理结果和现在仍无法排序的原因',key);
@@ -3494,7 +3495,7 @@
               problem('已有新经济期间，先核最新原件并重新比较，不能重复旧 tested',key);
             if (old.action==='CHANGE_METHOD' && normalize(ex.next)===normalize(old.next))
               problem('两次独立核验后仍未决，改换实际来源或研究方法',key);
-          } else if (!old.fee_change && (old.required_if_unresolved==='exception.outcome' || Date.parse(old.review_at)<=now) &&
+          } else if (!old.fee_change && !old.fee_scope_correction && (old.required_if_unresolved==='exception.outcome' || Date.parse(old.review_at)<=now) &&
                      !(Date.parse(old.event_at)>now)) {
             if (!text(ex.outcome))
               problem('流程诊断或复核到期。先重选本项首选，仍未决时用 exception.outcome 说明本项实测对排序的影响和剩余冲突',key);
