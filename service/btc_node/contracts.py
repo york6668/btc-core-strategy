@@ -261,6 +261,8 @@ ALLOCATION_RESULT = {
                    'Only economically unrankable items need exception:{asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,review_at,outcome?,if_clear:{more,less}}. With payment and exit assumed feasible, justify economically opposite outcomes for this exposure. A measured conditional amount without a supported preference remains a test. '
                    'A smaller CONTINUE or a deliberate WAIT may rank smaller incremental risk using risk_tradeoff:{why,countercase,flip,residual?} inside comparison_at_price or recovery. '
                    'Use a measured adverse loss on a cited OPEN_RISK and test the unpriced share at the break-even return in residual. A full contribution with risk uses risk_acceptance. '
+                   'Stress break-even is not a standing requirement. If a positive branch truly needs no loss under stress, '
+                   'justify that size and exposure in risk_tradeoff.loss_reason or, for an open top-up, exception.loss_reason. '
                    'A tie needs two observable branches with distinct measured amounts. If no part can be sized, supply partial_gap. Optional scenarios are full minus alternatives, with no report_as. '
                    'Use FUNDING only for a confirmed shortfall. Use FUNDING_GAP only for UNVERIFIED planning principal that changes the amount. '
                    'For product risk cite an OPEN_RISK, IMPAIRED or UNESTABLISHED group valuation in case_basis {source,quote} and explain material_risk. '

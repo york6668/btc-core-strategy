@@ -752,13 +752,94 @@ def joint_review(check, entry, second=False):
 
 def _only_gap(text):
     """A bare execution gap cannot justify an economic risk preference."""
+    claim = _text(text)
+    # A cash label identifies a size, not a reason to reject it.
+    claim = re.sub(r'(?<![A-Za-z])(?:[￥¥$])?\d[\d,]*(?:\.\d+)?(?:USDC|USDT|USD|U|美元|元)?(?:这|该)?档?', '', claim, flags=re.I)
+    claim = claim.strip('、及和与/／，,的:：()（）')
+    if not claim:
+        return True
     return bool(re.fullmatch(
         r'(?:仅因|只因|由于|因为|因|目前|当前|本轮|暂时|仍|尚|暂|还|实际|同量|真实|[，,、和与])*(?:'
         r'(?:费用|成交|报价|费率|手续费|成本|到账|返还|入账|账户|资金|余额|证据|信息|数据|执行条件|条件|权限|付款|赎回|披露|市场|状态|价格|开盘|通道|净额|估值|资料|[及和与、])*(?:仍|尚|暂|还)?'
         r'(?:未知|不足|待核|不明|不清楚|不确定|无法核实|未核实|未确认|未取得|缺失|未披露|不全|未齐|未开盘|休市|UNKNOWN)|'
         r'(?:没有|缺少|无法核实|尚无|未取得)(?:实际|当前|确切|真实)?(?:报价|费用|证据|数据|费率|到账|披露|估值|信息))'
         r'(?:[，,。]|因此|所以|先|暂|建议|本期|本轮|当前|决定|只能|选择|等待|等候|暂停|观望|保留现金|不补仓|不投|不加仓|减档|不追加|待核)*',
-        _text(text), re.I))
+        claim, re.I))
+
+
+def _requires_par(when, hurdle=None):
+    """Look at action conditions only. A sensitivity or less pressure is not a par requirement."""
+    for clause in re.split(r'[。；;\n]', when or ''):
+        clause = _text(clause)
+        if not clause:
+            continue
+        # Do not treat a rejection of the premise as the premise.
+        if re.search(r'(?:不以|无需|无须|不必|并非|不用|不要求|不需|不强求|不把|不将|即使未|不作为|不是|并不要求|仅作|只作|允许浮亏|无需保本|不设|即便|仍未覆盖|尚未覆盖|没有覆盖)', clause):
+            continue
+        if re.search(r'(?:填平|补平|抵尽|全额弥补|足额覆盖|完全覆盖)(?:[^，,。；;]{0,12})压力(?:损失|缺口|回撤|与成本|亏损)?'
+                     r'|压力[^，,。；;]{0,12}(?:保本|抵平|打平线|不亏|无亏损|盈亏平衡线)'
+                     r'|(?:净回款?|净返还)(?:超过|高于|越过|跨过|达到)(?:本组|整组)?压力(?:门槛|线)'
+                     r'|(?:净回款|净返还|同量退出|净收回|实际回款|本金)(?:必须|需要|需|同时|足以|可同时|可)?覆盖(?:同周期|本组|小档|追加|整组)?压力(?:损失|亏损|与成本|全部损失)', clause):
+            return True
+        if not hurdle or Decimal(hurdle) <= 0:
+            continue
+        # A quoted net requirement may reflect a different risk appetite.
+        # Only match the actual par proceeds within the published precision.
+        for match in re.finditer(r'压力(?:时|下|情景下)?(?:合计)?净回(?:款|收)?(?:至少|不低于|超过)'
+                                 r'(\d+(?:\.\d+)?)(?![\d.%％])', clause):
+            amount = Decimal(match.group(1))
+            precision = amount.as_tuple().exponent
+            if -8 <= precision < 0 and abs(Decimal(hurdle) - amount) <= Decimal(5).scaleb(precision - 1):
+                return True
+    return False
+
+
+def _loss_reason(source, amounts):
+    """A stricter economic choice needs its own reason at the size actually compared."""
+    text = source.get('loss_reason')
+    why = _text(text)
+    return bool(why and not _only_gap(why) and
+                why not in {_text(source.get(k)) for k in ('why','countercase','flip','tested','outcome','next')} and
+                (not amounts or amounts <= cash_tokens(text)))
+
+
+def pressure_issues(members):
+    """A break-even line describes a scenario. Do not silently make it a policy for taking risk."""
+    errors = []
+    for subject, member in members.items():
+        result = member['result']
+        if member['policy']['kind'] == 'MONTHLY':
+            comparison = result.get('comparison_at_price') or {}
+            trade = comparison.get('risk_tradeoff')
+            if not isinstance(trade, dict) or result.get('amount') is None:
+                continue
+            above = {Decimal(row['amount']) for row in comparison.get('branches') or ()
+                     if Decimal(row['amount']) > Decimal(result['amount']) and _requires_par(row.get('when'))}
+            if above and not _loss_reason(trade, above):
+                sizes = '、'.join(dec._amount_text(v) for v in sorted(above))
+                errors.append(subject + ' ' + sizes + ' 档把压力打平当作恢复条件。重比允许小额浮亏时的机会和永久损失，'
+                              '先核最强备选。确需保本才用 risk_tradeoff.loss_reason 引对应金额和本组独立理由')
+        if member['policy']['kind'] != 'TOPUP':
+            continue
+        for name, group in result.get('topup', {}).get('groups', {}).items():
+            recovery, ex = group.get('recovery') or {}, group.get('exception') or {}
+            trade = recovery.get('risk_tradeoff') or {}
+            if not (ex.get('issue') in ('VALUE','CONFLICT') or trade):
+                continue
+            alternatives = [ex.get('flip'), (ex.get('if_clear') or {}).get('more'), trade.get('flip'),
+                            recovery.get('reconsider_when')]
+            entry = group.get('entry_test') or {}
+            trial = entry.get('quoted_exit') or {}
+            if not any(_requires_par(t, (trial.get('required_net_exit') or {}).get('ADVERSE')) for t in alternatives):
+                continue
+            amount = (entry.get('quoted_exit') or {}).get('amount') if ex else (
+                trade.get('amount') if not trade.get('unit_only') else None)
+            sizes = {Decimal(amount)} if amount else set()
+            if not _loss_reason(ex or trade, sizes):
+                field = 'exception' if ex else 'recovery.risk_tradeoff'
+                errors.append(name + ' 首批把压力打平当作改判条件。核小额可承受损失、错过收益及不可逆风险。'
+                              '确需保本才用 ' + field + '.loss_reason 引对应实测档及独立理由，不能只因未知而搁置')
+    return errors
 
 
 def _unmeasured_cost_interval(group):
@@ -1018,6 +1099,10 @@ def exception(row, assets, at, end, *, path, entry_test=None):
                              if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
+    if 'loss_reason' in item:
+        if not entry_test or item['issue'] not in ('VALUE', 'CONFLICT'):
+            raise Conflict(path + ' 首批压力取舍限本组额外风险比较')
+        check['loss_reason'] = dec._text(item['loss_reason'], 'why the measured loss at this size is unacceptable')
     if 'size_tradeoff' in item:
         if not entry_test or item['issue'] not in ('VALUE', 'CONFLICT') or not _text(item['size_tradeoff']):
             raise Conflict(path + ' size_tradeoff 只用于核同风险下的首批与定投未追加部分')
@@ -1905,6 +1990,8 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
     # automatic trigger based on a ratio or an invented probability.
     answers = {k: dec._text(raw.get(k), 'risk_tradeoff.' + k) for k in
                ('why', 'countercase', 'flip')}
+    if 'loss_reason' in raw:
+        answers['loss_reason'] = dec._text(raw['loss_reason'], 'why the measured loss at this size is unacceptable')
     if _only_gap(answers['why']):
         raise Conflict('未核实的条件本身不能决定风险取舍。按已核增量损失、替代用途和错过的收益重比')
     if len({_text(x) for x in (*answers.values(), anchor['quote'])}) != 4:
@@ -2011,6 +2098,26 @@ def _flat_exits(case, quoted):
             return
 
     return flat
+
+
+def _paid_loss_test(case, quoted):
+    """Use the actual lot and one cash comparator, never a recovery forecast or a loss limit."""
+    flat = _flat_exits(case, quoted)
+    if not flat:
+        return
+    observed = case['attribution']['missing_exit_break_even']
+    combined = sum(flat.values())
+    debit = Decimal(quoted['debit'])
+    changes = {}
+    for key, required in quoted['required_net_exit'].items():
+        receipt = observed[key].get('known_net_exit')
+        if receipt is None or abs(Decimal(receipt) + Decimal(required) - debit) > Decimal('0.00000001'):
+            return
+        # Unspent cash is the same on both sides. A total loss here is
+        # confined to the unpriced assets, not to the entire basket.
+        net = Decimal(receipt) - debit
+        changes[key] = {'if_flat': _rounded_sizing(net + combined), 'if_lost': _rounded_sizing(net)}
+    return {'basis': 'QUOTED_NET_UNPRICED_SCENARIOS', 'changes': changes}
 
 
 def _two_exit_test(case, quoted):
@@ -2172,6 +2279,8 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None, fu
     paths = monthly_paths(result['weights'], amount, {'amount': amount})
     study = planning_scenarios(policy, terms, paths, at)
     quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
+    if quoted and (changes := _paid_loss_test(small, quoted)):
+        quoted['loss_test'] = changes
     if quoted and len(quoted['assets']) == 2:
         if pair := _two_exit_test(small, quoted):
             quoted['two_leg_exit'] = pair

@@ -44,11 +44,13 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 ## 原件核对
 
-`h.closed(v)` 给实际闭合覆盖和本轮时钟，`h.closed(v,[{step_seconds,count,venues}])` 只算区间。常规多窗口用 `h.observe([{step_seconds,count,venues}])`，固定观察期限用 start、end 取代 count。以真实完整闭合时点为准，不缩短原观察，不因历史取样多等下一根。按需读行情核对、公开取证、周期核对。无原件不能把缺口推成否定结论。仅在有实际观察机会时安排复核，到期按原证据关闭。
+`h.closed(v)` 给实际闭合覆盖和本轮时钟，`h.closed(v,[{step_seconds,count,venues}])` 只算区间。常规多窗口用 `h.observe([{step_seconds,count,venues}])`，固定观察期限用 start、end 取代 count。以真实完整闭合时点为准，不缩短原观察，不因历史取样多等下一根。按需读行情核对、公开取证、周期核对。双计价主动净额以 spot_net_quote 同窗逐项核对，整小时和最后五或十五分钟写清时段。冻结前核实 BTC、合约和交叉验证三处，冻结后有误在本轮评估及更正报告区分实际窗口，保留原文，勿重提市场。无原件不能把缺口推成否定结论。仅在有实际观察机会时安排复核，到期按原证据关闭。
 
 ## 研判与个人决定
 
 每个建议先问为何现在做，给首选和金额、最强备选、风险与改判点。先核 decision_reviews 中 changed 和 compare_again 的新材料及失效项，不顺延原缺口。区分本期定投、额外投入、存量及保护。未知不能推出暂停。定投可比较时优先形成有依据的本期金额，能翻转的事实用 branches 明列备选金额。补仓不要填写 economics.direction。持续问题按独立核验机会计，同源重复只算一次。已证缺陷即时处理。
+
+允许有依据的小档承受暂时浮亏。压力打平只刻画情景。先按现价比较投入和留现，区分暂时波动、永久损失和错过的补偿。未追加全额与最强备选金额不同时分别核，勿以全额代替小档。未估部分原价或无回收均为假设。若保本确为本组恢复或首批条件，在 risk_tradeoff.loss_reason 或补仓未决的 exception.loss_reason 引对应金额，解释为什么连该档压力损失也不能接受。不能只因资料不全设置这个条件。
 
 首批比较看 entry_test.purchase_costs。用同一实际扣款与买费，先假设正常返还及卖费与买费相同。isolated_net 只让原风险项承压，paired_net 让另一项同时承压，其他保持基础。两种都不是今日实际成本。不要从一次历史实付推出真实成本区间。若愿承担联动压力，缺现行档位时可用工作表 reference_cash 明列有条件首选，不占款。若单位风险不值得，等待要给独立 risk_tradeoff 和错过的收益。若 decision_reviews 有 joint_review，正常履约后仍无法排序才给 exception.risk_cash、paired_with 和独立 outcome。两次独立观察后，核实是否完成了不同来源或方法的实际比较，不能靠改写 next 结案。
 

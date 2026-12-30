@@ -671,6 +671,14 @@ def _holding_arguments(reviews):
         for a, b in (('countercase', 'reconsider_when'), ('tradeoff', 'reason')):
             if a in fields and fields[a] == fields.get(b):
                 problems.setdefault(a + ' 复用了 ' + b, []).append(name)
+        if row.get('decision') == 'PREFER_REDUCTION' or row.get('basis') in ('WALLET_USE', 'HOLDING_PURPOSE'):
+            why = row.get('robustness')
+            if not isinstance(why, str) or not why.strip():
+                problems.setdefault('缺独立的 robustness', []).append(name)
+            else:
+                duplicate = next((k for k, value in fields.items() if value == why.strip()), None)
+                if duplicate:
+                    problems.setdefault('robustness 复用了 ' + duplicate + '，请独立检验更有利的退出条件', []).append(name)
     if problems:
         raise ValueError('。'.join(issue + '（' + ', '.join(names) + '）' for issue, names in problems.items())
                          + '。逐项比较当前持有和净退出。countercase 写最强反证，tradeoff 写释放资金的去向、费用和放弃的收益。')

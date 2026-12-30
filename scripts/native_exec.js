@@ -1611,7 +1611,7 @@
       const current=monthly.current_spot || {}, tested={};
       for (const [amount,row] of Object.entries(scenario.by_amount || {})) {
         const pair=Object.fromEntries(['base','adverse'].filter(k=>row[k]).map(k=>[k,
-          pick(row[k],['covered_change','unpriced_break_even_pct','range','vs_par','contribution'])]));
+          pick(row[k],['covered_change','unpriced_break_even_pct','if_unpriced_lost','range','vs_par','contribution'])]));
         tested[amount]={...pair,...pick(row,['unpriced_principal'])};
       }
       const full_minus=Object.fromEntries(Object.entries(current.full_minus || {}).map(([amount,d])=>[amount,
@@ -1633,6 +1633,9 @@
           session_asks_usd:Object.fromEntries(Object.entries(scenario.legs).map(([a,v])=>
             [a,pick(v.mark,['price','observed_ms'])])),
           mark_scope:'同一常规盘美元卖一，沿用独立终值、原权重及固定汇率。未核账户交易渠道、换汇、深度或计划日成交。'} : {}),
+        ...(current.partial_minus_cash ? {partial_minus_cash:Object.fromEntries(
+          Object.entries(current.partial_minus_cash).map(([amount,d])=>[amount,
+            pick(d,['gaps','covered_net','unvalued','unvalued_proceeds_to_match','horizon','valuation_gap','loss_test'])]))} : {}),
         ...(sessionTrades.length ? {session_trades_usd:Object.fromEntries(sessionTrades.map(([a,v])=>
           [a,pick(v.mark,['price','observed_ms'])])),mark_scope:'当期正常盘成交，仅供费前试算。非买卖盘、成交承诺或收盘收益。'} : {}),
         before_costs:Object.keys(tested).length ? tested : screen.sensitivity,
@@ -1912,9 +1915,13 @@
         binding:'有持仓来源时省略 quote 自动绑定当前完整 assessment，不能用标价代替。robustness 用一段文字对比较优退出与保留用途。' +
           '情景写 assumption、returns_pct、cash_pct、cost_basis。见 scenario_keys。returns_pct 逐资产，costs 按最终比较各金额档及研究路径。收益已扣费才用 net_returns=true 替代 costs。' +
           'price_basis 可省略，指定时仅选本组 price_keys 中的全键。case_basis、ranking_basis 和补仓 recovery.basis 用本组 valuation/ 全键或 {source}。fee_sensitivity 仅按上个周期估算。comparison_only 是两次签名读数的共同部分，仅比经济选择，执行先对账。',
+        loss_review:'对比首选和最强备选，另看未追加全额。未估部分原价时看 covered_change，完全无法收回看 if_unpriced_lost，均费前。'+
+          'quoted_exit.loss_test 是同批原价与无法回收假设的费后净差，两者均非事实预测。切勿把压力打平变成默认门槛。'+
+          '如确有独立必要，在 risk_tradeoff.loss_reason 或未决补仓 exception.loss_reason 写相应金额和本组理由。',
         compare:'prior_ranking 仅供复评同一期原条件。账户变化时仍核各档，保留有效条件，勿沿用旧报价和资金。首选未变而备选或条件金额变更时，在各组 member_reviews 用 REVISE 写明变动金额（含零档）、新证据和经济取舍。先答在正常交割可退出的情形下，当前用途、增量和风险哪一边更有利。历史 stress 按同一产品实际天数重施于现敞口，residual_test 为未估部分实测，期限不匹配不能外推。' +
           '缺净价不妨碍比较有事实支持的风险取舍。主动等待须有更好的当下用款方案或实际风险代价，报价缺口本身不能推出等。' +
           'monthly.before_costs 是已估腿费前变化，' +
+          'partial_minus_cash 用每个小档自己的份额和费用与留存比。loss_test 只假设未估部分原价或无回收，余腿各按基础和压力估算。' +
           'current.full_minus 是现时同费率下足额减各档，缺项只算打平门槛。drivers 可核风险，但压力损失本身不能指定行动。' +
           'entry_test 单测首批相对不追加，unit_only 为每百单位。proceeds_test 仅覆盖有估值的腿，不能当成兑付折扣。' +
           '先用 single_risk 比基准和仅一项承压。others_at_base 按列出的估值键逐项施压，其余已估腿不变。QUOTED_NET_UNPRICED_FLAT 假设未估腿原价同费率退出，其他口径费前。unpriced_move_to_par_pct 是未估腿同幅变价到整组打平，covered_change 只算已估部分。' +
@@ -2266,7 +2273,7 @@
         // quote rows, valuation requirements and prior fund-flow table are on work.
         const extra = addition && {observations:full ? addition.observations : addition.observations.map(w=>windowTables(w)),
           quote_gaps:addition.gaps,matched_books:Object.keys(addition.books || {}),macro:addition.checks.macro,
-          writing:addition.checks.writing,expand:'完整成交窗 flow 给 BTC 和原计价主动净额，非申赎。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
+          writing:addition.checks.writing,expand:'flow 是主动净额，非申赎。spot_net_quote 分列同一截止的两计价净额，60m/15m/5m 须注明窗口。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
             '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
             '宏观原表和时点在 supplement.macro.originals。批量读取 digests 自动展开原表，勿重复打印压缩文件。'};
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
@@ -3498,6 +3505,28 @@
       const monthlySwitches=new Set(body.decisions.flatMap(e=>[e?.result?.comparison_at_price?.switch_when,
         e?.result?.risk_acceptance?.switch_when]).map(normalize).filter(Boolean));
       const repeated=new Map(), outcomes=new Map(), holdTests=new Map();
+      // Look only at an action condition. A pressure figure in a calculation is not a rule.
+      const requiresPar=(value,hurdle)=>String(value || '').split(/[。；;\n]/u).some(raw=>{
+        const s=normalize(raw);
+        if (!s || /不以|无需|无须|不必|并非|不用|不要求|不需|不强求|不把|不将|即使未|不作为|不是|并不要求|仅作|只作|允许浮亏|不设|即便|仍未覆盖|尚未覆盖|没有覆盖/u.test(s)) return false;
+        if (/(?:填平|补平|抵尽|全额弥补|足额覆盖|完全覆盖)[^，,。；;]{0,12}压力|压力[^，,。；;]{0,12}(?:保本|抵平|打平线|不亏|无亏损|盈亏平衡线)|(?:净回款?|净返还)(?:超过|高于|越过|跨过|达到)(?:本组|整组)?压力(?:门槛|线)|(?:净回款|净返还|同量退出|净收回|实际回款|本金)(?:必须|需要|需|同时|足以|可同时|可)?覆盖(?:同周期|本组|小档|追加|整组)?压力(?:损失|亏损|与成本|全部损失)/u.test(s)) return true;
+        if (!(Number(hurdle)>0)) return false;
+        for (const m of s.matchAll(/压力(?:时|下|情景下)?(?:合计)?净回(?:款|收)?(?:至少|不低于|超过)(\d+\.(\d{1,8}))(?![\d.%％])/gu))
+          if (Math.abs(Number(hurdle)-Number(m[1]))<=0.5*10**(-m[2].length)) return true;
+        return false;
+      });
+      const onlyGap=value=>{
+        const s=normalize(value).replace(/(?<![A-Za-z])(?:[￥¥$])?\d[\d,]*(?:\.\d+)?(?:USDC|USDT|USD|U|美元|元)?(?:这|该)?档?/gi,'')
+          .replace(/^[、及和与/／，,的:：()（）]+|[、及和与/／，,的:：()（）]+$/gu,'');
+        return !s || /^(?:(?:仅因|由于|因为|因|当前|本轮|实际|同量|仍|尚|暂|真实)*(?:费用|成交|报价|费率|成本|到账|资金|证据|信息|数据|执行条件|条件|权限|付款|披露|价格|通道|估值)*(?:未知|不足|待核|不明|未确认|未取得|未披露|未开盘|休市|UNKNOWN))(?:[，,。]|因此|所以|建议|等待|暂停|不投|减档|不追加)*$/i.test(s);
+      };
+      const checkLoss=(key,source,cash,field)=>{
+        const why=normalize(source?.loss_reason);
+        if (onlyGap(why) || ['why','countercase','flip','tested','outcome','next'].some(k=>normalize(source?.[k])===why) ||
+            cash.some(amount=>!cashTokens(source.loss_reason).has(Number(amount))))
+          problem('压力打平只作情景。先重比能承受浮亏的小档、永久损失及错过的机会。确需保本才在 '+
+            field+'.loss_reason 按'+(cash.join('、')||'该')+'档给独立理由',key);
+      };
       const checkException=(row,key,path,end)=>{
         if (row?.decision!=='UNRESOLVED') return;
         const ex=row.exception, fields=['asset','tested','countercase','flip','next','review_at'];
@@ -3638,7 +3667,7 @@
         const fields=['why','countercase','flip'].map(k=>normalize(study[k]));
         if (fields.some(k=>!k) || new Set(fields).size!==3)
           problem('risk_tradeoff 含不同的 why、countercase、flip，部分估值另比较 residual',key);
-        else if (/^(?:(?:仅因|由于|因为|因|当前|本轮|实际|同量|仍|尚|暂|真实)*(?:费用|成交|报价|费率|成本|到账|资金|证据|信息|数据|执行条件|条件|权限|付款|披露|价格|通道|估值)*(?:未知|不足|待核|不明|未确认|未取得|未披露|未开盘|休市|UNKNOWN))(?:[，,。]|因此|所以|建议|等待|暂停|不投|减档|不追加)*$/i.test(fields[0]))
+        else if (onlyGap(fields[0]))
           problem('未知本身不能排风险顺序。核增量损失、替代用途和错失收益',key);
         else {
           const signature=JSON.stringify(fields);
@@ -3654,6 +3683,11 @@
         if (result?.planned_date || (result && Object.hasOwn(result,'comparison_at_price'))) {
           checkException(result,group,'monthly/'+group,result.valid_until);
           checkRisk(comparison?.risk_tradeoff,group);
+          if (comparison?.risk_tradeoff && result.amount!=null && Array.isArray(comparison.branches)) {
+            const sizes=comparison.branches.filter(b=>Number(b?.amount)>Number(result.amount) &&
+              requiresPar(b?.when)).map(b=>b.amount);
+            if (sizes.length) checkLoss(group,comparison.risk_tradeoff,sizes,'risk_tradeoff');
+          }
           if (!text(comparison?.switch_when))
             problem('缺 result.comparison_at_price.switch_when，说明哪项可观察事实会改变该组金额',group);
         }
@@ -3675,6 +3709,10 @@
           if (group?.decision==='UNRESOLVED' && text(group.gap) && monthlyGaps.get(name)===normalize(group.gap))
             problem('补仓重复定投缺口，比较小额首批、等价、等证据三者的边际得失',name);
           checkRisk(recovery.risk_tradeoff,name+' 补仓');
+          const ex=group.exception, quoted=context.quoted?.[name], risk=recovery.risk_tradeoff;
+          if ((['VALUE','CONFLICT'].includes(ex?.issue) || risk) &&
+              [ex?.flip,ex?.if_clear?.more,risk?.flip,recovery.reconsider_when].some(s=>requiresPar(s,quoted?.hurdle)))
+            checkLoss(name+' 补仓',ex || risk,ex && quoted?.amount ? [quoted.amount] : [],ex?'exception':'recovery.risk_tradeoff');
           if (group?.decision==='WAIT' && group.sizes?.length && recovery.stance!=='PAUSED' &&
               (!Number(recovery.alternative_pct) || !text(recovery.tradeoff) || !text(recovery.staged)))
             problem('等待也要比较首批，给 recovery.alternative_pct、tradeoff、staged',name);
@@ -3750,6 +3788,12 @@
         const restricted=row.decision==='PREFER_REDUCTION';
         if ((restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') && !text(row.robustness))
           problem('robustness 用一段非空文字说明较有利净退出、保留用途、反证和改判边界，勿填对象',key);
+        if (restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') {
+          const reused=fields.find(k=>text(row.robustness) && text(row.robustness)===text(row[k]));
+          if (reused) problem('robustness 重复 '+reused+'。'+(restricted ?
+            '说明最低净额为什么值得放弃当前用途并承担再配置代价' :
+            '即使按有利条件足额退出，仍有何理由保留或改判'),key);
+        }
         if (restricted) fields.push('report_impact');
         if (restricted && (row.assets?.length!==1 || !text(row.release?.route) ||
             !(Number(row.release?.quantity)>0) || !(Number(row.release?.minimum_net_usd)>0)))
@@ -4390,9 +4434,15 @@
         }
       }
       applyFundScreens(p,q,monthly,key);
-      if (currentReviews?.key===key)
+      if (currentReviews?.key===key) {
         currentReviews.increments=Object.fromEntries(Object.entries(monthly).filter(([,m])=>m.increment_tests)
           .map(([k,m])=>[k,m.increment_tests]));
+        currentReviews.quoted={};
+        for (const [name,group] of Object.entries(q.groups || {})) {
+          const lot=group.entry_test?.quoted_exit;
+          if (lot) currentReviews.quoted[name]={amount:lot.amount,hurdle:lot.required_net_exit?.ADVERSE};
+        }
+      }
       for (const [key,row] of Object.entries(q.funds || {})) {
         if (monthly[key]) monthly[key].evidence=[...(monthly[key].evidence || []),...row.evidence];
       }

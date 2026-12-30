@@ -219,7 +219,10 @@ def inspect_run(db, *, run_ref):
     for problem in sorted(set(issues)):
         if problem in repeated:
             area = ['cli_mcp_runtime', 'research_corrections']
+        elif problem == 'BTC_SPOT_WINDOW_MISMATCH':
+            area = ['prices_history', 'research_corrections']
         elif problem in {'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
+                       'STRESS_RULE_WITHOUT_BASIS',
                        'PORTFOLIO_BINDING_MISMATCH',
                        'REPEATED_ADOPTION', 'REPEATED_REVIEW_WITHOUT_PROGRESS'}:
             area = ['personal_allocation', 'research_corrections']
@@ -249,10 +252,13 @@ def inspect_run(db, *, run_ref):
         # Keep the specific failed checks with the finding past routine
         # operation expiry. These are rule diagnostics or path names, never
         # a draft, a holding rationale or the underlying evidence body.
-        if problem in ('DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
+        if problem in ('BTC_SPOT_WINDOW_MISMATCH', 'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
+                       'STRESS_RULE_WITHOUT_BASIS',
                        'REPEATED_REVIEW_WITHOUT_PROGRESS'):
-            checks = {'DECISION_REVIEW_FAILED': result.get('decision_issues'),
+            checks = {'BTC_SPOT_WINDOW_MISMATCH': result.get('spot_issues'),
+                      'DECISION_REVIEW_FAILED': result.get('decision_issues'),
                       'ALTERNATIVE_REVIEW_FAILED': result.get('alternative_issues'),
+                      'STRESS_RULE_WITHOUT_BASIS': result.get('pressure_issues'),
                       'ISSUER_EVIDENCE_MISMATCH': result.get('issuer_issues'),
                       'REPEATED_REVIEW_WITHOUT_PROGRESS': compared.get('stalled_checks')}[problem]
             if checks:
@@ -334,7 +340,11 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     if phase == 'portfolio_decision':
         from .trading_decisions import binding
         choice = (result.get('payload') or {}).get('choice') or {}
-        findings = check_decision(db, result.get('payload') or {}, at=stamp(datetime.fromtimestamp(at / 1000, JST)))
+        pressure = []
+        findings = check_decision(db, result.get('payload') or {}, at=stamp(datetime.fromtimestamp(at / 1000, JST)),
+                                  pressure=pressure)
+        if pressure:
+            step['pressure_issues'] = pressure
         if findings:
             step['decision_issues'] = findings
         step.update(_decision_follow_up(result.get('payload') or {}))
@@ -470,6 +480,8 @@ def window(db, *, day):
             reasons.append('INCOMPLETE_DECISION')
         if stages.get('portfolio_decision', {}).get('decision_issues'):
             reasons.append('DECISION_REVIEW_FAILED')
+        if stages.get('portfolio_decision', {}).get('pressure_issues'):
+            reasons.append('STRESS_RULE_WITHOUT_BASIS')
         if stages.get('portfolio_decision', {}).get('stalled_checks'):
             reasons.append('REPEATED_REVIEW_WITHOUT_PROGRESS')
         outcome = stages.get('assess_feedback', {}).get('outcome')
@@ -696,7 +708,7 @@ def status(db):
             'overall_completion': 'This result covers local natural acceptance only. Source publication, node migration and cloud deployment have separate evidence and status.'}
 
 
-def check_decision(db, portfolio, *, at):
+def check_decision(db, portfolio, *, at, pressure=None):
     # Use the precise decisions cited by this portfolio, not later revisions.
     from . import trading_quality, trading_decisions
     if not portfolio.get('spot_discipline') or not portfolio.get('choice'):
@@ -704,7 +716,9 @@ def check_decision(db, portfolio, *, at):
     objects = Entities(db)
     members = {name: trading_decisions._bound_record(objects, ref)['payload']
                for name, ref in portfolio.get('decisions', {}).items()}
-    return trading_quality.issues(portfolio, members, at=at)
+    findings = trading_quality.issues(portfolio, members, at=at)
+    (pressure if pressure is not None else findings).extend(trading_quality.pressure_issues(members))
+    return findings
 
 
 def pipeline(db, *, run_ref, active_ref=None, inspection=None):
@@ -733,13 +747,19 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
     if not snapshot or snapshot.get('release') != pin.get('commit'):
         errors.append('RUN_SNAPSHOT_MISMATCH')
     market = snapshot.get('market_binding')
+    review, spot_issues = snapshot.get('market_review') or {}, []
     if not exact(market):
         errors.append('MARKET_BINDING_MISSING')
+    elif review.get('mode') == 'ADOPT' and review.get('assessed_at') and review.get('evidence'):
+        adopted = db.value(market['digest'])['payload']['result']
+        spot_issues, _ = trading.spot_claim_check(db, snapshot, review['evidence'], adopted, review['assessed_at'])
+        if spot_issues:
+            errors.append('BTC_SPOT_WINDOW_MISMATCH')
     if not exact(snapshot.get('account_snapshot')):
         errors.append('ACCOUNT_BINDING_MISSING')
     portfolio = db.one('SELECT version,method_version,digest FROM entity_versions WHERE entity_key=%s AND source_ref=%s '
                        'ORDER BY version DESC LIMIT 1', (key('PLAN', trading_portfolio.OBJECT_ID), run_ref))
-    decision_issues, alternative_issues, issuer_issues = [], [], []
+    decision_issues, alternative_issues, issuer_issues, pressure_issues = [], [], [], []
     if not portfolio:
         errors.append('PORTFOLIO_MISSING')
     else:
@@ -750,7 +770,9 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
         else:
             if inspection is not None:
                 inspection.update(_decision_follow_up(result))
-            decision_issues = check_decision(db, result, at=pin['finished_at'])
+            decision_issues = check_decision(db, result, at=pin['finished_at'], pressure=pressure_issues)
+            if pressure_issues:
+                errors.append('STRESS_RULE_WITHOUT_BASIS')
             if decision_issues:
                 errors.append('DECISION_REVIEW_FAILED')
             alternative_issues = trading_portfolio.alternative_issues(result.get('member_reviews', {}), result['decisions'])
@@ -807,4 +829,6 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             **({'decision_issues': decision_issues} if decision_issues else {}),
             **({'alternative_issues': alternative_issues} if alternative_issues else {}),
             **({'issuer_issues': issuer_issues} if issuer_issues else {}),
+            **({'pressure_issues': pressure_issues} if pressure_issues else {}),
+            **({'spot_issues': spot_issues} if spot_issues else {}),
             'run_ref': run_ref, 'release': pin['commit']}

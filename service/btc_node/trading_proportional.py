@@ -2693,6 +2693,13 @@ def _entry_boundary(group):
             values.append(f'{label}约 {needed:.5g}' if needed > 0 else label + '情景下其余标的已覆盖支出')
     condition = '假设原币足额到账，' if trial['funding_conditions'] else ''
     period = f"{trial['horizon_days']} 天后" if trial['horizon_days'] else '期末'
+    if change := (trial.get('loss_test') or {}).get('changes'):
+        chart = '、'.join(trial['assets'])
+        flat, bad = change['BASE'], change['ADVERSE']
+        return (f"{condition}按原配比 {trial['amount']} {trial['currency']} 档和同档买卖费率，"
+                f"假设{period} {chart} 按原价退出，较留存现金基础净差 {Decimal(flat['if_flat']):+.2f}、"
+                f"压力 {Decimal(bad['if_flat']):+.2f} {trial['currency']}。"
+                f"若压力下这部分无法收回，净差为 {Decimal(bad['if_lost']):+.2f} {trial['currency']}。试算不占款。")
     return (f"{condition}按原配比 {trial['amount']} {trial['currency']} 档和当前费率测算，"
             f"{period}整组打平所需的 {target} 净回款（{trial['currency']}）为"
             + '、'.join(values) + '。仅作测算，不占款。')
@@ -2721,6 +2728,9 @@ def scenario_text(group, *, decision_only=False):
         if group['recovery'].get('risk_tradeoff'):
             from .trading_quality import risk_text
             lines.append(risk_text(group['recovery']['risk_tradeoff']))
+        if reason := ((group.get('exception') or {}).get('loss_reason') or
+                      (group['recovery'].get('risk_tradeoff') or {}).get('loss_reason')):
+            lines.append(reason)
         if group.get('review_existing'):
             lines.append('持有依据受损，暂停整组新增，单独复评 ' + '、'.join(group['review_existing']) + ' 存量。')
         if group.get('reserve_until'):

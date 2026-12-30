@@ -660,6 +660,34 @@ def _assessment_binding(snapshot):
     return bound
 
 
+def spot_claim_check(db, snapshot, refs, proposed, known_at):
+    from . import trading_decisions as decisions
+    claims = list(decisions.spot_claims(proposed))
+    if not claims:
+        return [], {}
+    # The post-run inspection can execute in a fresh service process.
+    from .execution import load_methods
+    load_methods(_collector_release(db))
+    from btc_windows import admitted_spot_net
+    cutoff = millis(snapshot['public_cutoff'])
+    digests = {r['digest'].removeprefix('sha256:') for r in refs if r.get('type') == 'BLOB'}
+    hourly = ()
+    if snapshot['market'] in digests:
+        hourly = _hour_rows(db.value(snapshot['market']), 'USDT', cutoff - 3_600_000, cutoff)
+    # Only references that passed public_evidence on this run. No collection or historical lookahead.
+    sources = _registered_sources(db, digests, millis(known_at), set(), after=cutoff - 3_600_000)
+    pairs = admitted_spot_net(cutoff // 1000, hourly, sources)
+    return decisions.spot_mismatches(claims, pairs), pairs
+
+
+def check_spot_claims(db, snapshot, refs, proposed, known_at):
+    bad, pairs = spot_claim_check(db, snapshot, refs, proposed, known_at)
+    if bad:
+        rows = '，'.join(span + ' USDT ' + p['USDT'] + ' / USDC ' + p['USDC'] for span, p in pairs.items())
+        raise Conflict('、'.join(bad) + ' 的现货主动净额方向与窗口不一致。截止 ' + snapshot['public_cutoff']
+                       + '，' + rows + '。明确本小时或最后五、十五分钟，仅改受影响的判断并重新核权衡。')
+
+
 def market_ready(db, run, *, evidence, market=None, expected_version=None, result=None, reason=None, notification=None,
                  public_copy=None, thesis_reviews=None, forecast_comparisons=None, condition_reviews=None):
     from . import trading_decisions as decisions
@@ -670,8 +698,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         raise Conflict('new closed hour. Read trading.public with view=work, then reassess changes on this run')
     independent = not original_binding
     if original_binding and market != original_binding:
-        raise Conflict('this run cannot switch its frozen market. Use trading.review for its own expired conditions '
-                       'or measurements and trading.record_delivery for receipts. Leave new decisions to the next run')
+        raise Conflict('本轮已冻结公开判断，不能改写。发现误述时在本轮反馈说明原句、正确观察窗和影响，核更正责任，'
+                       '下一独立轮重评。到期条件或度量用 trading.review，核原送达用 trading.record_delivery。')
     refs = public_evidence(db, evidence, run=run)
     if not deep_gate.check_scope(db, scope='btc/market')['allowed']:
         raise Conflict('known market defect limits new market conclusions')
@@ -737,6 +765,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         if isinstance(proposed, dict):
             from .trading_valuation import check_prices
             check_prices(snapshot, proposed.get('valuations', {}))
+            check_spot_claims(db, snapshot, refs, proposed, run['known_at'])
             session = decisions.us_session_review(proposed, snapshot.get('fund_histories', {}))
             if session:
                 raise Conflict('Reassess ' + ', '.join(session['fields']) + ' before freezing. VOO and QQQ have '
@@ -1967,6 +1996,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     members = {subject: record['payload'] for subject, record in records.items()}
     observations = trading_quality.conflict_evidence(market_inputs, holdings, run['known_at'])
     findings = trading_quality.issues(assessed, members, at=run['known_at'], observations=observations)
+    findings.extend(trading_quality.pressure_issues(members))
     if findings:
         raise Conflict('。'.join(findings))
     assessed['decision_review'] = trading_quality.follow_up(

@@ -515,7 +515,50 @@ def _monthly_spot_summary(base, unit, differences):
         return '按当前卖盘试算买入，退出沿用同档吃单费率，留存按面额计。' + ''.join(lines)
 
 
-def monthly_spot(db, run, market, policy, inputs, paths, evidence):
+def _cash_sensitivity(amount, change, rates):
+    """For a real lot versus zero, reconcile the omitted sleeve at two possible exits."""
+    missing = change.get('unvalued')
+    hurdles = change.get('unvalued_proceeds_to_match')
+    net = change.get('covered_net')
+    if not missing or not net or not hurdles or amount.get('gaps'):
+        return
+    proceeds = Decimal(0)
+    for asset in missing:
+        leg = amount.get('legs', {}).get(asset)
+        if (not leg or change['net_quantity'].get(asset) != leg['net_quantity']
+                or asset not in rates or not 0 <= rates[asset] < 100):
+            return
+        proceeds += Decimal(leg['net_quantity']) * Decimal(leg['vwap']) * (1 - rates[asset] / 100)
+    spent = sum(Decimal(amount['legs'][a]['spent']) for a in missing)
+    if any(abs(spent - Decimal(net[k]) - Decimal(v)) > Decimal('0.00000001') for k, v in hurdles.items()):
+        return
+    return {k: {'if_flat': dec._amount_text(proceeds - Decimal(v)), 'if_lost': dec._amount_text(-Decimal(v))}
+            for k, v in hurdles.items()}
+
+
+def _spot_preference(unit, chosen, runner, higher, lower, change):
+    """Use exactly the compared paths. Price a partial alternative on its own depth."""
+    if not change.get('covered_net'):
+        return
+    amount = '留存现金' if lower == '0' else f'{lower} {unit} 档'
+    prefix = f'首选 {chosen}、备选 {runner} {unit}。按当前卖盘和同档买卖费率，{higher} {unit} 档相对{amount}，'
+    test = change.get('loss_test')
+    if test:
+        names = '、'.join(change['unvalued'])
+        base, adverse = test['base'], test['adverse']
+        return (prefix + f"假设 {names} 按原价退出，基础净差 {Decimal(base['if_flat']):+.2f}、"
+                f"压力净差 {Decimal(adverse['if_flat']):+.2f} {unit}。"
+                f"若压力情景下这部分完全无法收回，净差为 {Decimal(adverse['if_lost']):+.2f} {unit}。")
+    net = change['covered_net']
+    if missing := change.get('unvalued'):
+        hurdle = change['unvalued_proceeds_to_match']
+        return (prefix + f"可估成分基础净差 {Decimal(net['base']):+.2f}、压力净差 {Decimal(net['adverse']):+.2f} {unit}。"
+                f"{'、'.join(missing)} 净回款差分别为 {Decimal(hurdle['base']):+.2f}、"
+                f"{Decimal(hurdle['adverse']):+.2f} {unit} 时打平。")
+    return prefix + f"基础净差 {Decimal(net['base']):+.2f}、压力净差 {Decimal(net['adverse']):+.2f} {unit}。"
+
+
+def monthly_spot(db, run, market, policy, inputs, paths, evidence, *, chosen=None, runner=None):
     """Reference at current direct spot quotes. No forecast of the plan-date execution price."""
     from . import trading_entry as entry
     from .binance_ledger import current_spot_fee, received_fee_known
@@ -585,12 +628,32 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence):
         known[a] = estimate
         terminal[a] = {k: Decimal(estimate[k]) * fx for k in ('base', 'adverse')}
     base = dec._amount_text(Decimal(policy['budget']))
-    differences = {}
-    for key, other in amounts.items():
-        if key == base:
-            continue
-        changed = {a for a in weights if paths[base]['assets'][a] != paths[key]['assets'][a]}
-        differences[key] = _monthly_spot_delta(amounts[base], other, changed, terminal, rates, known)
+
+    def between(left, right):
+        changed = {a for a in weights if paths[left]['assets'][a] != paths[right]['assets'][a]}
+        value = _monthly_spot_delta(amounts[left], amounts[right], changed, terminal, rates, known)
+        if right == '0' and (test := _cash_sensitivity(amounts[left], value, rates)):
+            value['loss_test'] = test
+        return value
+
+    differences = {key: between(base, key) for key in amounts if key != base}
+    partial = {}
+    if '0' in amounts:
+        partial = {key: between(key, '0') for key in amounts if key not in ('0', base, 'research')}
+        if partial:
+            result['partial_minus_cash'] = partial
+    if chosen in amounts and runner in amounts and chosen != runner and 'research' not in (chosen, runner):
+        higher, lower = sorted((chosen, runner), key=Decimal, reverse=True)
+        if higher == base:
+            change = differences[lower]
+        elif lower == '0':
+            change = partial[higher]
+        else:
+            change = between(higher, lower)
+        result['preference'] = {'higher': higher, 'lower': lower, 'higher_minus_lower': change,
+                                'selected': chosen, 'alternative': runner}
+        if message := _spot_preference(unit, chosen, runner, higher, lower, change):
+            result['preference']['summary'] = message
     summary = _monthly_spot_summary(base, unit, differences)
     return {**result, 'valuation_gaps': value_gaps, 'valuation_fx': marks,
             'exit_assumption': 'SAME_TAKER_RATE', 'cash_assumption': 'PAR', 'paths': amounts,
@@ -710,6 +773,9 @@ def _scenarios(policy, inputs, paths, at, *, basis='FROZEN_REFERENCE_BEFORE_COST
                     'contribution': {a: dec._amount_text(v) for a, v in parts.items()}}
             if residual:
                 data['unpriced_break_even_pct'] = dec._amount_text(-100 * gain / residual)
+                # Alternative stress test, separate from the measured part
+                # and the return needed to break even. Never a forecast.
+                data['if_unpriced_lost'] = dec._amount_text(gain - residual)
             else:
                 data['gross_vs_cash'] = dec._amount_text(gain)
             if not any(legs[a] for a in gaps):
@@ -767,7 +833,8 @@ def marginal_test(study, larger, smaller='0'):
                                 if gain > 0 else {'shortfall_at_full_proceeds': rounded(-gain)})
                           for key, gain in covered.items()}}
     if missing:
-        out.update(unpriced=study['unpriced'], unpriced_principal=dec._amount_text(missing))
+        out.update(unpriced=study['unpriced'], unpriced_principal=dec._amount_text(missing),
+                   if_unpriced_lost={k: rounded(v - missing) for k, v in covered.items()})
         if missing < delta:
             out['unpriced_break_even_pct'] = {k: rounded(-100 * v / missing) for k, v in covered.items()}
         return out
@@ -879,6 +946,16 @@ def planning_summary(study, amount, *, chosen=None, runner=None):
                 f"基础 {difference('base'):+.2f}、压力 {difference('adverse'):+.2f} {unit}。")
     if Decimal(size['unpriced_principal']):
         names = '、'.join(study['unpriced'])
+        if (chosen in study['by_amount'] and runner in study['by_amount'] and chosen != runner
+                and not ('range' in base and 'range' in adverse)):
+            high, low = sorted((chosen, runner), key=Decimal, reverse=True)
+            difference = marginal_test(study, high, low)
+            if difference.get('if_unpriced_lost') and Decimal(difference['coverage_pct']) > 0:
+                value = difference['covered_change']
+                return (assumptions + f"首选 {chosen}、备选 {runner} {unit}。{high} 档相对 {low} 档的{when}费前净差，"
+                        f"在 {names} 价格不变时为基础 {Decimal(value['base']):+.2f}、"
+                        f"压力 {Decimal(value['adverse']):+.2f} {unit}。若压力情景下这部分无法收回，"
+                        f"净差为 {Decimal(difference['if_unpriced_lost']['adverse']):+.2f} {unit}。")
         if 'range' in base and 'range' in adverse:
             def span(row):
                 return f"{Decimal(row['range']['low']):+.2f} 至 {Decimal(row['range']['high']):+.2f}"

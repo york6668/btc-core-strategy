@@ -866,6 +866,60 @@ def check_fund_periods(result):
                 raise Conflict(f'{path}: {exc}') from exc
 
 
+_PAIR_DIRECTION = re.compile(r'(?:两(?:种|个)?|双)计价(?:的)?(?:现货)?(?:主动(?:成交|流|净额)?|均|都|同时|一同|同向|同步|已|重新|转|持续|为|恢复){0,5}?'
+                             r'(?P<side>净买|净卖|转正|转负|转买|转卖|分歧|分化|一买一卖|方向相反)')
+_PAIR_PERIOD = re.compile(r'(?<![0-9])(?:(?P<minute>\d+|十五|五|六十|三十)(?:分钟|min|m)|'
+                          r'(?P<hour>\d*|一|两|二|三|四|六|十二)小时|(?P<day>日线|全天|整日|完整日|昨日|上小时|上一小时))', re.I)
+
+
+def spot_claims(result):
+    """Isolate current BTC spot assertions. Keep catalysts, forecasts and dated windows separate."""
+    def obj(value):
+        return value if isinstance(value, dict) else {}
+    findings = obj(result.get('findings'))
+    targets = {'findings.markets.BTC': obj(obj(findings.get('markets')).get('BTC')),
+               'findings.crosscheck': obj(findings.get('crosscheck'))}
+    fields = {name + '.' + k: rec.get(k) for name, rec in targets.items() for k in ('conclusion', 'reason')}
+    fields.update({'assessments.' + k: v for k, v in obj(result.get('assessments')).items()
+                   if isinstance(k, str) and k.startswith('BTC')})
+    fields.update({k: result.get(k) for k in ('conclusion', 'primary')})
+    for key, message in fields.items():
+        if not isinstance(message, str):
+            continue
+        for sentence in re.split(r'[。；！？\n]', re.sub(r'[ \t]', '', message)):
+            for match in _PAIR_DIRECTION.finditer(sentence):
+                before, after = sentence[:match.start()], sentence[match.end():]
+                if (re.search(r'(?:若|如果|除非|假如|一旦|假设|尚待|能否|尚未|并非|没有|并未|未见|未能|未证实|不再|需等|不能|可能|等待|误写|误称|未确认|上轮|此前)[^。；]*$', before)
+                        or re.search(r'\d{1,2}[:：]\d{2}(?:[A-Z]{2,4})?[-–—到至]\d{1,2}[:：]\d{2}', before)
+                        or re.match(r'(?:时|才|则|后再|尚未|未获|不足以证明同向)', after)):
+                    continue
+                units = list(_PAIR_PERIOD.finditer(before))
+                window = None
+                if units:
+                    period = units[-1]
+                    value = period.group('minute')
+                    if value in ('五', '5', '十五', '15', '60', '六十'):
+                        window = {'五': '5', '十五': '15', '六十': '60'}.get(value, value) + 'm'
+                    elif period.group('hour') in ('', '一', '1'):
+                        window = '60m'
+                    else:
+                        continue
+                side = match['side']
+                yield key, window, 1 if side in ('净买', '转正', '转买') else -1 if side in ('净卖', '转负', '转卖') else 0
+
+
+def spot_mismatches(claims, pairs):
+    bad = []
+    for key, window, side in claims:
+        values = pairs.get(window or '60m')
+        if not values:
+            continue
+        a, b = (Decimal(values[unit]) for unit in ('USDT', 'USDC'))
+        if (a * b >= 0 if side == 0 else min(side * a, side * b) <= 0) and key not in bad:
+            bad.append(key)
+    return bad
+
+
 def require_consistent_fund_flows(result):
     """Compare direction only with complete aggregate readings. Never infer a trading decision."""
     check_fund_periods(result)
@@ -1817,6 +1871,33 @@ def _risk_departure(selected, policy, anchor, comparison, judgement, at):
                    'risk, the same-horizon loss avoided and foregone upside, or a verified account constraint')
 
 
+def bind_alternative(judgement, comparison):
+    """Keep the full deviation in risk_tradeoff, and the actual second choice in the same comparison."""
+    trade = comparison.get('risk_tradeoff')
+    if not trade or judgement.get('runner_up_amount') is None or judgement.get('amount') is None:
+        return
+    trial, = comparison['increments']
+    if trial.get('gap'):
+        return
+    chosen, other = judgement['amount'], judgement['runner_up_amount']
+    if ({trial['from'], trial['to']} != {chosen, other} or trial['currency'] != trade['currency']
+            or trial['period'] != trade['period'] or trial['basis'] != trade['basis']):
+        raise Conflict('核本期首选与最强备选增量的期限、金额和估值口径')
+    # The alternative may reduce exposure. Reverse both signed differences
+    # together. Unpriced assets staying flat or being written off are tests.
+    direction = Decimal(1) if other == trial['to'] else Decimal(-1)
+
+    def signed(row):
+        return {k: _amount_text(direction * Decimal(v)) for k, v in row.items()}
+
+    data = {'selected': chosen, 'alternative': other, 'increment': trial['increment'],
+            'covered_change': signed(trial['covered_change'])}
+    if trial.get('unpriced'):
+        data.update(unpriced_principal=trial['unpriced_principal'],
+                    if_unpriced_lost=signed(trial['if_unpriced_lost']))
+    trade['alternative_minus_selected'] = data
+
+
 def monthly_alternatives(result):
     """Compare economic amounts, independently of the order or wording of the tests."""
     priced = result.get('comparison_at_price') or result.get('unranked_comparison') or {}
@@ -1984,7 +2065,8 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
                       'standing contribution despite the strongest case for investing; use scenarios to test the cost')
     judgement['report_selected_amount'] = True
     if measured := comparison.get('risk_tradeoff'):
-        rationale = ' '.join(dict.fromkeys((rationale, measured['why'], measured['countercase'])))
+        rationale = ' '.join(dict.fromkeys(filter(None, (
+            rationale, measured['why'], measured['countercase'], measured.get('loss_reason')))))
     judgement['reason'] = _monthly_reason(policy, judgement, _monthly_rationale(policy, judgement, rationale))
 
 
@@ -3235,12 +3317,17 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
                 elif judgement.get('runner_up_amount') is not None:
                     lo, hi = sorted((Decimal(judgement['amount']), Decimal(judgement['runner_up_amount'])))
                     comparison['increments'] = [marginal_test(study, hi, lo)]
+                    bind_alternative(judgement, comparison)
                 view = monthly_spot(database, run, binding(public), policy, selected, comparison['paths'],
-                                    _evidence(evidence, required=False))
+                                    _evidence(evidence, required=False),
+                                    chosen=judgement.get('amount'), runner=judgement.get('runner_up_amount'))
                 _bind_monthly_spot(comparison, view)
                 if not any(c.get('report_as') for c in comparison.get('cases', ())):
-                    explanation = (view or {}).get('summary') or planning_summary(
-                        study, applied_policy['budget'], chosen=judgement.get('amount'), runner=judgement.get('runner_up_amount'))
+                    preference = (view or {}).get('preference') or {}
+                    explanation = (preference.get('summary') or
+                                   (not preference and (view or {}).get('summary')) or
+                                   planning_summary(study, applied_policy['budget'], chosen=judgement.get('amount'),
+                                                    runner=judgement.get('runner_up_amount')))
                     if explanation:
                         judgement['reason'] += ' ' + explanation
                 switch = _monthly_switch_text(judgement, applied_policy['currency'])

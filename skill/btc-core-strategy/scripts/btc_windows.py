@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal
 from http.client import HTTPException
 import hashlib
 import json
-from math import fsum
+from math import fsum, isclose
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import market_observation as market
@@ -145,9 +146,79 @@ def request(query, call, run_key):
         if not bitstamp['ok']:
             return bitstamp
         data['BITSTAMP'] = bitstamp['result']
+    pairs = spot_net_quote(data, stop, query['step_seconds'])
     refs = {row['source']['digest']: row['source'] for view in data.values() for row in view['sources']}
     return {'ok': True, 'result': {'requested': query, 'market_cutoff': context['market_cutoff'],
-                                   'venues': data, 'evidence': list(refs.values())}}
+                                   'venues': data, 'evidence': list(refs.values()),
+                                   **({'spot_net_quote': pairs} if pairs else {})}}
+
+
+def spot_net_quote(data, stop, step):
+    """Compare only complete spot windows, keeping each book in its own quote unit."""
+    return {span: pair for span, pair in _spot_totals(data, stop, step).items() if len(pair) == 2}
+
+
+def _spot_totals(data, stop, step):
+    if step not in (300, 3600) or not all(k in data for k in ('USDT', 'USDC')):
+        return {}
+    bars = {}
+    for name in ('USDT', 'USDC'):
+        view = data[name]
+        if view['venue'] != name or view['instrument'] != 'BTC' + name:
+            return {}
+        values = bars[name] = {}
+        for row in view['rows'].values():
+            at = market.timestamp(row['time'])
+            if (not stop - 3600 <= at < stop or market.timestamp(row['end']) != at + step
+                    or row.get('quote_volume') is None or row.get('taker_buy_quote') is None):
+                continue
+            if at in values:
+                raise ValueError('repeated observation for ' + name + ' at ' + row['time'])
+            values[at] = 2 * Decimal(str(row['taker_buy_quote'])) - Decimal(str(row['quote_volume']))
+    out = {}
+    for minutes in ((60, 15, 5) if step == 300 else (60,)):
+        times = range(stop - minutes * 60, stop, step)
+        out[str(minutes) + 'm'] = {k: format(sum(v[t] for t in times), 'f') for k, v in bars.items()
+                                    if all(t in v for t in times)}
+    return out
+
+
+def admitted_spot_net(stop, hourly, originals):
+    """Frozen observations only. No downloads, new receipts or inferences across gaps."""
+    first = stop - 3600
+    rows, plans = {}, {}
+    for step in (300, 3600):
+        rows[step] = {}
+        for name in ('USDT', 'USDC'):
+            item, endpoint, _ = _plan(name, first, stop, step)
+            plans[step, name] = (item, endpoint)
+            view = rows[step][name] = dict(venue=name, instrument='BTC' + name, rows={}, sources=[],
+                                         wanted=set(range(first, stop, step)))
+            if step == 3600 and name == 'USDT':
+                _merge(view, hourly, None, None, until=stop)
+    for url, ref, doc in originals:
+        end = market.timestamp(ref['observed_at'])
+        if not first < end <= market.timestamp(ref['known_at']):
+            continue
+        for (step, name), (item, endpoint) in plans.items():
+            if not _same_product({**ref, 'url': url}, name, step, endpoint, first, stop):
+                continue
+            try:
+                content = json.loads(doc['content'])
+                parts = market.normalize(item, content, stop)
+            except (ValueError, TypeError, KeyError, ArithmeticError, OverflowError):
+                continue
+            _merge(rows[step][name], parts['rows'], ref, ref['known_at'], until=min(stop, end))
+    out = _spot_totals(rows[300], stop, 300)
+    hour = _spot_totals(rows[3600], stop, 3600)['60m']
+    # A complete hour from twelve closed bars has the same horizon as
+    # the direct hour on the other book. Never add overlapping windows.
+    for key, value in hour.items():
+        other = out['60m'].get(key)
+        if other is not None and not isclose(float(other), float(value), abs_tol=1e-6, rel_tol=1e-12):
+            raise ValueError('conflicting BTC ' + key + ' active flows on the same hour. Check both originals')
+        out['60m'][key] = value
+    return {span: pair for span, pair in out.items() if len(pair) == 2}
 
 
 def _taker_flow(view, first, stop, step):
