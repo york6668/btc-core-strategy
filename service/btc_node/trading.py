@@ -386,7 +386,11 @@ def public_context(db, run):
         missing = [name for name, value in valuations.items()
                    if 'reference' not in value or not value.get('price_implication') or name in nav_review]
         covered = {asset for name, value in valuations.items() for asset in value.get('assets', [name])}
-        missing.extend(sorted(set(snapshot.get('bstocks', {}).get('underlyings', ())) - covered))
+        required = set((snapshot.get('bstocks') or {}).get('underlyings', ()))
+        # Research only the public instrument here. Account usage is assessed
+        # later even if no substantiated public terminal value can be obtained.
+        required.update(a for a in ('TRX', 'BFUSD') if snapshot.get('holding_inputs', {}).get(a))
+        missing.extend(sorted(required - covered - set(missing)))
         if missing:
             review['valuations_to_compare'] = missing
         review.update(holding_value_review(valuations, as_of if binding else run['known_at']))
@@ -431,6 +435,8 @@ def public_context(db, run):
             drivers[name]['operating_test'] = tests[name]
         drivers[name]['observed'] = observed
         drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
+        prior = economic_inputs.prior_drivers(current, name)
+        drivers[name]['progress'] = economic_inputs.progress(name, prior, drivers[name]['missing'], tests.get(name))
     from .trading_work import live_premises
     current, renew = live_premises(db, run, snapshot, decisions.analysis_view(current, run['known_at']))
     if review and current and originals.get('source_index', {}).get('market') == decisions.binding(current):
@@ -739,7 +745,8 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         updated = trading_theses.revisions(db, current, result.get('theses', {}), checks, refs, run)
         record = decisions.adopt_market(db, subject=MARKET, expected_version=expected_version,
                                        result=result, evidence=refs, run=run, theses=updated,
-                                       event_comparisons=comparisons)
+                                       event_comparisons=comparisons, previous=current,
+                                       fund_histories=snapshot.get('fund_histories'))
         if reviewed and decisions.decision_state(db, record, at=run['known_at'])['status'] != 'CURRENT':
             raise Conflict('the proposed public result still needs revision after the submitted condition reviews')
     else:
@@ -1035,6 +1042,8 @@ def holding_risk_basis(view, inputs, at):
     coverage.pop('combined_usd', None)
     risks['spot_scope'] = {**coverage, 'observed_size': sorted(coverage.get('observed_size', ()))}
     risks['spot_exit'] = {asset: {**{k: row.get(k) for k in ('free', 'locked', 'wallets', 'gaps', 'order_count')},
+                                 'non_spot': {k: {name: v for name, v in route.items() if name not in ('as_of', 'wallet_at')}
+                                              for k, route in row.get('non_spot', {}).items()},
                                  'fees': {unit: fee['taker_pct'] for unit, fee in row['fees'].items()}}
                           for asset, row in view.get('sale_capacity', {}).items()}
     return fingerprint(encode(risks))
@@ -1212,6 +1221,8 @@ def personal_context(db, run, release):
             policy['funding_check'] = decisions.contribution_funding(
                 policy.get('planning_funds') or {}, policy['currency'], schedule['planned_date'], run['known_at'])
             policy['risk_sources'] = decisions.monthly_risk_sources(inputs, policy)
+            from .trading_comparison import planning_screen
+            policy['planning_screen'] = planning_screen(policy, inputs, run['known_at'])
             if schedule.get('deferred_until'):
                 policy['deferral_source'] = reference(records[subject])
     portfolio = trading_portfolio.current(db)
@@ -1946,6 +1957,8 @@ def valuation_questions(valuations, review, records, inputs):
                            'countercase': value['holding_case'].get('countercase'),
                            'available_inputs': {a: sorted(inputs.get(a, {})) for a in assets},
                            'research': work}
+        if progress := (value.get('value_drivers') or {}).get('progress'):
+            questions[name]['operating_review'] = progress
         unassessed = _unresearched(name, value, records, inputs)
         if unassessed:
             questions[name]['unresearched_assets'] = unassessed

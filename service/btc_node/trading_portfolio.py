@@ -353,6 +353,44 @@ def _holding_mark(view, value, required, at, *, clock_gaps=None):
     return marks
 
 
+def _non_spot_routes(asset, wallets, account, balances, current):
+    """Describe offsetting wallet claims without making them transferable spot units."""
+    web = account.get('web') or {}
+    earned = wallets.get('理财账户') or {}
+    flexible = (web.get('main_api') or {}).get('flexible') or {}
+    routes = {}
+    if (current(earned.get('as_of')) and current(flexible.get('requested_at')) and current(flexible.get('as_of'))
+            and millis(flexible['requested_at']) <= millis(flexible['as_of'])):
+        products = [p for p in (flexible.get('rows') or {}).values() if p['asset'] == asset]
+        if products:
+            total = sum(Decimal(p['quantity']) for p in products)
+            possible = sum((Decimal(p['planning_limit']) for p in products if p['can_redeem']), Decimal(0))
+            shares = balances.get('LD' + asset, {}).get('free')
+            ceiling = min(Decimal(earned['quantity']), possible)
+            if shares is not None:
+                ceiling = min(ceiling, Decimal(shares))
+            routes['earn'] = {
+                'as_of': flexible['as_of'], 'wallet_at': earned['as_of'], 'wallet_units': earned['quantity'],
+                'product_units': trading_accounts.number(total), 'planning_ceiling': trading_accounts.number(ceiling),
+                'wallet_minus_products': trading_accounts.number(Decimal(earned['quantity']) - total),
+                'collateral_known': all(p.get('collateral') is not None for p in products),
+                'requires': ['REDEMPTION_LIMIT', 'NET_RECEIPT', 'SPOT_CREDIT']}
+    margin = (web.get('readonly_api') or {}).get('margin_assets') or {}
+    statement = (margin.get('assets') or {}).get(asset) or {}
+    futures = wallets.get('合约账户（U本位）') or {}
+    if (statement and current(futures.get('as_of')) and current(margin.get('requested_at'))
+            and current(margin.get('as_of')) and millis(margin['requested_at']) <= millis(margin['as_of'])
+            and Decimal(futures['quantity']) == Decimal(statement['wallet_balance'])):
+        routes['margin'] = {
+            'as_of': margin['as_of'], 'wallet_units': futures['quantity'],
+            'margin_available': statement.get('available_balance'), 'eligible': statement.get('multi_asset_eligible'),
+            'requires': ['MARGIN_RELEASE', 'TRANSFER_LIMIT', 'SPOT_CREDIT']}
+    if '交易机器人' in wallets and current(wallets['交易机器人'].get('as_of')):
+        routes['bot'] = {'as_of': wallets['交易机器人']['as_of'], 'wallet_units': wallets['交易机器人']['quantity'],
+                         'requires': ['ORDER_RELEASE', 'NET_RETURN', 'SPOT_CREDIT']}
+    return routes
+
+
 def sale_capacity(view, account, funds, at):
     """A sale is limited by the verified spot wallet, not by the size of the exposure."""
     from .binance_ledger import current_spot_fee, received_fee_known
@@ -386,6 +424,10 @@ def sale_capacity(view, account, funds, at):
                 or not holding.get('quantity') or not row.get('quantity')
                 or Decimal(holding['quantity']) != Decimal(row['quantity'])):
             gaps.append('VERIFY_WALLETS')
+        if not gaps:
+            routes = _non_spot_routes(asset, wallets, account, balances, current)
+            if routes:
+                item['non_spot'] = routes
         if not wallet and not balance:
             gaps.append('NO_DIRECT_SPOT_BALANCE' if wallets and not gaps else 'VERIFY_SPOT_BALANCE')
         elif (not current(wallet.get('as_of')) or wallet.get('available') is None
@@ -429,7 +471,7 @@ def holding_scope(view, selected, *, at, explain=False):
     """The account determines coverage. A rounded web mark never removes an instrument."""
     holdings = view.get('holdings', {})
     required = {a for a, row in holdings.items() if a not in trading_accounts.STABLECOINS and held_exposure(row)}
-    by_valuation, by_account_mark, limits = {}, {}, {}
+    by_valuation, by_account_mark, limits, by_thesis = {}, {}, {}, {}
     unmatched = set(required)
     for source_key, value in selected.items():
         if not source_key.startswith('valuation/'):
@@ -445,6 +487,10 @@ def holding_scope(view, selected, *, at, explain=False):
         quoted = direct - closed if value.get('reference') and value.get('assessment') else set()
         if quoted:
             by_valuation[source_key] = sorted(quoted)
+        case = value.get('holding_case') or {}
+        if (len(direct) == 1 and not quoted and not closed and case.get('state') in ('INTACT', 'OPEN_RISK')
+                and case.get('observation') and value.get('assessment') and value.get('holding_value_gap')):
+            by_thesis[source_key] = sorted(direct)
         if covered - quoted:
             gaps = {} if explain else None
             marks = _holding_mark(view, value, required, at, clock_gaps=gaps)
@@ -475,6 +521,8 @@ def holding_scope(view, selected, *, at, explain=False):
     result = {'required': sorted(required), 'by_valuation': by_valuation}
     if by_account_mark:
         result['by_account_mark'] = by_account_mark
+    if by_thesis:
+        result['by_thesis'] = by_thesis
     if limits:
         supported = {a for group in (*by_valuation.values(), *by_account_mark.values()) for a in group}
         unavailable = {asset: limits[asset] for asset in sorted(limits.keys() - supported)}
@@ -641,7 +689,16 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         source = {}
         if 'index_proxy' in review and review.get('basis') != 'ACCOUNT_MARK':
             raise ValueError('index_proxy is only a same-session return shock in by_account_mark')
-        if review.get('basis') == 'ACCOUNT_MARK':
+        if review.get('basis') == 'HOLDING_PURPOSE':
+            if (action != 'HOLD' or len(assets) != 1 or review.get('quote') != valuation.get('assessment')
+                    or not assets <= set(coverage.get('by_thesis', {}).get(review.get('source'), ()))):
+                raise Conflict('a purpose-based hold needs this actual observed holding case, not a missing exit quote')
+            source = {'basis': 'HOLDING_PURPOSE', 'source': review['source'], 'quote': review['quote'],
+                      'robustness': decisions._text(review.get('robustness'),
+                                                   'why holding still wins at a feasible favorable net exit')}
+            if source['robustness'] in fields.values():
+                raise ValueError('separately test what a usable exit would have to deliver to change the holding choice')
+        elif review.get('basis') == 'ACCOUNT_MARK':
             marks = coverage.get('by_account_mark', {}).get(review.get('source'), {})
             if action != 'HOLD' or len(assets) != 1 or not assets <= marks.keys() or review.get('quote') != valuation.get('assessment'):
                 raise Conflict('ACCOUNT_MARK only supports an explicit HOLD of one matched instrument. '
@@ -677,7 +734,10 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             source = {'source': review['source'], 'quote': review['quote']}
         else:
             unresolved.update(assets)
-        normalized[name] = {**fields, **source, 'assets': sorted(assets), 'decision': action}
+        routes = {a: view['sale_capacity'][a]['non_spot'] for a in sorted(assets)
+                  if view.get('sale_capacity', {}).get(a, {}).get('non_spot')}
+        normalized[name] = {**fields, **source, 'assets': sorted(assets), 'decision': action,
+                            **({'non_spot': routes} if routes else {})}
         if review.get('report_impact'):
             normalized[name]['report_impact'] = decisions._text(review['report_impact'], 'material limitation and its decision impact')
     if reviewed != required:

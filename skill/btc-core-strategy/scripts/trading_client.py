@@ -502,9 +502,13 @@ def _collect_public(config, release):
     market = market_observation.validate_evidence(market_observation.collect())
     sys.path.insert(0, str(release / 'service'))
     from btc_node import binance_prices
-    evidence = {'market': market, 'fund_histories': binance_prices.fund_histories(),
-                'holding_histories': binance_prices.holding_histories(
-                    config.get('public_bstocks') or {}, cutoff=market['cutoff'])}
+    # Independent public histories share one fixed cutoff. Capture the
+    # short-lived product quotes last, before the original single write.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        funds = pool.submit(binance_prices.fund_histories)
+        holdings = binance_prices.holding_histories(config.get('public_bstocks') or {}, cutoff=market['cutoff'])
+        evidence = {'market': market, 'fund_histories': funds.result(), 'holding_histories': holdings}
     if config.get('public_bstocks'):
         evidence['bstocks'] = market_observation.collect_bstocks(config['public_bstocks'])
     return evidence

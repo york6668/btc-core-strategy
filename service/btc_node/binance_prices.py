@@ -398,11 +398,18 @@ def holding_sources(underlyings, *, cutoff=None):
                         'url': 'https://fapi.binance.com/fapi/v1/fundingRate?symbol=BNBUSDT&limit=30'},
     }
     if cutoff is not None:
+        # The endpoint's latest row can be provisional. Request only
+        # completed UTC dates and independently check the dated series.
+        end = millis(cutoff) // 86400000 * 86400000
+        sources['TRX_supply'] = {
+            'asset': 'TRX', 'series': 'net_issuance',
+            'url': ('https://apilist.tronscanapi.com/api/turnover?from=issuance'
+                    f'&start_timestamp={end - 91 * 86400000}&end_timestamp={end - 1}&type=0')}
         for step in (3600, 300):
             spec = bitstamp_window(utc(cutoff) - timedelta(hours=2), cutoff, step)
             sources['BTC_' + spec['series']] = spec
-    for symbol, limit in (('BNBBTC', 1000), ('BTCUSDT', 1000), ('BNBUSDT', 31)):
-        sources['spot_' + symbol] = {'asset': 'BTC' if symbol == 'BTCUSDT' else 'BNB',
+    for symbol, limit in (('BNBBTC', 1000), ('BTCUSDT', 1000), ('BNBUSDT', 31), ('TRXUSDT', 92), ('BFUSDUSDT', 92)):
+        sources['spot_' + symbol] = {'asset': symbol.removesuffix('USDT') if symbol.endswith('USDT') else 'BNB',
                                     'series': symbol, 'symbol': symbol,
                                     'url': SPOT + f'klines?symbol={symbol}&interval=1d&limit={limit}'}
     for asset, listing in underlyings.items():
@@ -506,6 +513,15 @@ def _spot_history(symbol, rows, end, *, closes=None):
             result['flows'].append({'from': str(dates[-1]), 'to': str(finish),
                                     'turnover_quote': str(sum(days[d][1] for d in dates)),
                                     'net_taker_buy_quote': str(sum(days[d][2] for d in dates))})
+    if symbol in ('BFUSDUSDT', 'TRXUSDT'):
+        window = [last - timedelta(days=i) for i in range(90)]
+        if all(d in days for d in window):
+            prices = [days[d][0] for d in window]
+            result['close_range_90d'] = [str(min(prices)), str(max(prices))]
+            result['change_30d_pct'] = str(100 * (prices[0] / prices[30] - 1))
+            if symbol == 'BFUSDUSDT':
+                result['market_vs_par_bps'] = str(10000 * (prices[0] - 1))
+                result['below_par_days'] = sum(x < 1 for x in prices)
     if symbol in ('BNBBTC', 'BTCUSDT'):
         previous = last - timedelta(days=30)
         if previous in days:
@@ -809,6 +825,42 @@ def _perpetual_history(spec, rows, end):
     return result
 
 
+def _trx_issuance(raw, before):
+    """Separate produced and burned TRX. A staking balance is a stock, not a payment flow."""
+    rows = {}
+    for item in raw['data']:
+        day = date.fromisoformat(item['day'])
+        if not before - timedelta(days=91) <= day < before:
+            continue
+        fields = ('total_produce', 'total_burn', 'worth', 'total_turn_over', 'freeze1Balance', 'freeze2Balance')
+        if day in rows or any(type(item[k]) is not int or (k != 'worth' and item[k] < 0) for k in fields):
+            raise ValueError('duplicate or invalid TRX day')
+        if item['total_produce'] - item['total_burn'] != item['worth'] or not item['total_turn_over']:
+            raise ValueError('TRX production and burn do not reconcile to net issuance')
+        rows[day] = item
+    if not rows:
+        raise ValueError('no completed TRX supply days')
+    end = max(rows)
+    recent = rows[end]
+    result = {'day': str(end), 'observations': len(rows), 'unit': 'TRX',
+              'circulating': recent['total_turn_over'], 'staked': recent['freeze1Balance'] + recent['freeze2Balance']}
+    if end < before - timedelta(days=1):
+        result['missing_complete_through'] = str(before - timedelta(days=1))
+    for n in (7, 90):
+        days = [end - timedelta(days=i) for i in range(n + 1)]
+        if any(day not in rows for day in days):
+            continue
+        names = {'produced': 'total_produce', 'burned': 'total_burn', 'net': 'worth'}
+        totals = {k: sum(rows[day][source] for day in days[:-1]) for k, source in names.items()}
+        # TRONSCAN publishes whole units for the supply stock and the flows.
+        # Keep their actual discrepancy visible, never fill an undisclosed change.
+        prior = rows[days[-1]]
+        totals['stock_minus_flow'] = recent['total_turn_over'] - prior['total_turn_over'] - totals['net']
+        totals['staked_change'] = result['staked'] - prior['freeze1Balance'] - prior['freeze2Balance']
+        result[f'issuance_{n}d'] = {**totals, 'from': str(days[-2]), 'to': str(end)}
+    return result
+
+
 def holding_observations(spec, receipt, cutoff, *, closes=None):
     if receipt['url'] != spec['url']:
         raise ValueError('the history must come from the documented product series')
@@ -824,7 +876,9 @@ def holding_observations(spec, receipt, cutoff, *, closes=None):
     day = min(utc(cutoff), utc(receipt['retrieved_at'])).date()
     first = day - timedelta(days=90)
     raw = json.loads(receipt['content'])
-    if spec['series'] in ('BNBBTC', 'BTCUSDT', 'BNBUSDT'):
+    if spec['series'] == 'net_issuance':
+        return _trx_issuance(raw, day)
+    if spec['series'] in ('BNBBTC', 'BTCUSDT', 'BNBUSDT', 'TRXUSDT', 'BFUSDUSDT'):
         return _spot_history(spec['symbol'], raw, min(millis(cutoff), millis(receipt['retrieved_at'])), closes=closes)
     if spec['series'] in ('open_interest', 'funding'):
         return _perpetual_history(spec, raw, min(millis(cutoff), millis(receipt['retrieved_at'])))
@@ -836,7 +890,28 @@ def holding_observations(spec, receipt, cutoff, *, closes=None):
             raise ValueError('no completed BTC cost and market observation')
         recent = rows[-1]
         ratios = sorted(Decimal(r['CapMVRVCur']) for r in rows)
+        # Repricing coins at their last move is not evidence of an equal
+        # amount of new cash or durable demand. Compare matching day-ends.
+        changes = {}
+        days = {r['time'][:10]: r for r in rows}
+        end = datetime.fromisoformat(recent['time'][:10]).date()
+        for lag in (7, 30):
+            prior = days.get((end - timedelta(days=lag)).isoformat())
+            if not prior or len(days) != len(rows):
+                continue
+            try:
+                current_qty, earlier_qty = (Decimal(r['SplyCur']) for r in (recent, prior))
+                if not all(q.is_finite() and q > 0 for q in (current_qty, earlier_qty)):
+                    continue
+            except (KeyError, TypeError, ArithmeticError):
+                continue
+            new_cost, old_cost = (Decimal(r['PriceUSD']) / Decimal(r['CapMVRVCur']) for r in (recent, prior))
+            changes[str(lag)] = {'from': prior['time'][:10], 'to': end.isoformat(),
+                                 'supply_change_btc': str(current_qty - earlier_qty),
+                                 'implied_realized_cap_change_usd': str(current_qty * new_cost - earlier_qty * old_cost),
+                                 'implied_cost_change_pct': str(100 * (new_cost / old_cost - 1))}
         return {'day': recent['time'][:10], 'price_usd': recent['PriceUSD'], 'mvrv': recent['CapMVRVCur'],
+                'cost_basis_changes': changes,
                 'implied_realized_price_usd': str(Decimal(recent['PriceUSD']) / Decimal(recent['CapMVRVCur'])),
                 'supply_btc': recent.get('SplyCur'), 'first_day': rows[0]['time'][:10], 'observations': len(rows),
                 'observed_mvrv_range': [str(ratios[0]), str(ratios[-1])]}

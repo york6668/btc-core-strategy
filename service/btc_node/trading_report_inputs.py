@@ -675,7 +675,8 @@ def writing_inputs(market, portfolio, records, position_line, previous_position=
             member['account_assessment'] = payload['account_basis']['assessment']
         if choice.get('unranked_comparison'):
             member['unranked_comparison'] = _fields(choice['unranked_comparison'], (
-                'holding_period', 'horizon', 'switch_when', 'gap', 'partial_gap'))
+                'holding_period', 'horizon', 'switch_when', 'gap', 'partial_gap', 'branches', 'reference_scenarios',
+                'current_spot', 'checkpoint'))
         comparison = choice.get('comparison_at_price') or {}
         if 'holding_period' in comparison:
             member['holding_period'] = comparison['holding_period']

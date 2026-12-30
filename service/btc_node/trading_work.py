@@ -262,6 +262,14 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
         if not request:
             continue
         drivers = fields.get('value_drivers')
+        if isinstance(drivers, dict) and drivers.get('reuse_gaps') is True:
+            previous = (base or {}).get('value_drivers') or {}
+            if ('reviewed' not in proposal or not previous.get('gaps') or 'gaps' in drivers or
+                    request.get('progress', {}).get('action') != 'REUSE_UNCHANGED_FINDINGS' or
+                    set(previous['gaps']) != set(request['missing']) or drivers.get('facts')):
+                raise Conflict(name + ' changed or unverified driver coverage. Reconcile each fact and gap')
+            # Never carry a quotation, assumption, multiple or prior monetary result.
+            drivers = {**omit(drivers, 'reuse_gaps'), 'facts': {}, 'gaps': previous['gaps']}
         if not isinstance(drivers, dict):
             raise ValueError('Supply valuations.' + name + '.value_drivers even when reviewed. '
                              'Use driver_requests.' + asset + ' to assess current economics and the return for waiting.')
@@ -353,7 +361,11 @@ def _previous(record):
         # Expose the reasoning for reappraisal, not old executable quotes.
         previous['comparisons'] = result['comparisons']
         previous['unranked_comparison'] = select(result['unranked_comparison'], 'holding_period', 'horizon',
-                                                 'switch_when', 'gap', 'partial_gap')
+                                                 'switch_when', 'gap', 'partial_gap', 'branches')
+    if result.get('comparison_at_price'):
+        previous['comparison_at_price'] = select(result['comparison_at_price'], 'holding_period', 'horizon',
+                                                  'switch_when', 'branches', 'checkpoint')
+        previous['runner_up_amount'] = result.get('runner_up_amount')
     return previous
 
 
@@ -401,7 +413,7 @@ def personal(context, snapshot):
                 k in ('assessment/BTC', 'assessment/SPX', 'assessment/NDX', 'assessment/BTCUSDT-PERP')}
     # Public condition ids alone cannot authorize a personal linkage. Expose
     # the exact valuation key, live clocks and review state used by adoption.
-    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs')}
+    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
     holding = {**select(holdings, 'open_questions', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),

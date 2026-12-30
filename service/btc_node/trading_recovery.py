@@ -591,8 +591,12 @@ def _classify(row, result, terms, cases, base, access, cash):
         findings.append('FUNDING_UNKNOWN' if all(set(c['execution_gaps']) == {'funding'} for c in cases)
                         else 'EXECUTION_UNKNOWN')
     review['constraints'] = list(dict.fromkeys(findings))
-    if impaired and (action == 'BUY' or action == 'WAIT' and review['stance'] != 'PAUSED'):
-        raise Conflict('pause new money for the impaired basket and reassess the affected existing positions')
+    if impaired:
+        reason = terms.get((review.get('basis') or {}).get('source'), {})
+        if (action != 'WAIT' or review['stance'] != 'PAUSED'
+                or (reason.get('holding_case') or {}).get('state') != 'IMPAIRED'
+                or not set(impaired).intersection(reason.get('assets', ()))):
+            raise Conflict('bind WAIT/PAUSED to the damaged holding itself and reassess its existing exposure')
     if action == 'BUY' and (not base or known_empty or blocked or missing):
         raise Conflict('resolve every purchase constraint: ' + ', '.join(review['constraints']))
     if action == 'WAIT' and not (impaired or known_empty or blocked):

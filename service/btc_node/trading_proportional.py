@@ -1392,7 +1392,7 @@ def value_support(cases):
             ceilings.append(case['pct'])
     excludes = bool(cases) and len(ceilings) == len(cases)
     allowed = ['UNKNOWN']
-    if excludes or (net and len(net) == len(cases)):
+    if excludes or (net and len(net) == len(cases) and not positive):
         allowed.append('INSUFFICIENT')
     if positive and not excludes:
         allowed.append('ATTRACTIVE')
@@ -1465,14 +1465,66 @@ def equity_references(db, policy, selected, at, run_ref):
     return result
 
 
+def _addition_direction(result, factors, reasons, cases):
+    """Derive the new-money preference from priced alternatives and verified exclusions.
+
+    A blocked payment decides execution, never the investment thesis. An
+    existing-position reduction is assessed separately in the spot review.
+    """
+    review = result['recovery']
+    support = factors['value_support']
+    action, value = result['decision'], factors['value']
+    impaired = review['assessment'] == 'IMPAIRED'
+    if impaired != (factors['thesis'] == 'IMPAIRED'):
+        raise Conflict('use IMPAIRED only for damage established by the frozen basket holding case')
+    conditional = review.get('conditional')
+    blocked = 'BLOCKED' in reasons.values() or reasons.get('FUNDING') == 'NO_CAPACITY'
+    net = set(support['net_pcts'])
+    positive = set(support['positive_pcts'])
+    loss = review.get('loss_capacity')
+    exceeds = bool(cases and loss) and all(
+        c['capacity'].get('joint_loss_usd') is not None and
+        Decimal(c['capacity']['joint_loss_usd']) > Decimal(loss['upper_usd']) for c in cases)
+    if review.get('stance') == 'PAUSED' and not impaired:
+        raise Conflict('use PAUSED only for demonstrated impairment. Distinguish blocked execution from value')
+    if impaired:
+        if action != 'WAIT' or review['stance'] != 'PAUSED':
+            raise Conflict('use WAIT/PAUSED for the evidenced damage and review existing exposure')
+        return 'PAUSE', 'IMPAIRED'
+    if action == 'BUY':
+        if result.get('planned_pct') not in positive:
+            raise Conflict('the chosen size itself needs a positive verified net edge')
+        return 'ADD', 'PRICED_ENTRY'
+    if action == 'UNRESOLVED':
+        if conditional:
+            if (not review.get('basis') or value == 'INSUFFICIENT' or exceeds
+                    or factors['thesis'] == 'UNKNOWN' or conditional['pct'] not in positive):
+                return 'UNKNOWN', 'CONDITIONAL_TEST'
+            return 'ADD', 'CONDITIONAL_ENTRY'
+        return 'UNKNOWN', 'OPEN_COMPARISON'
+    if support['upper_excludes'] or review.get('upper_bound_excludes_entry'):
+        return 'HOLD', 'UPPER_BOUND'
+    if exceeds and len(cases) >= 2:
+        return 'HOLD', 'LOSS_CAPACITY'
+    if value == 'INSUFFICIENT' and cases and len(net) == len(cases):
+        return 'HOLD', 'NET_COMPARISON'
+    if blocked:
+        alternative = (review.get('comparison') or {}).get('alternative_pct')
+        if (value == 'ATTRACTIVE' and alternative in positive and not exceeds
+                and factors['thesis'] in ('INTACT', 'WEAKENED')):
+            return 'ADD', 'EXECUTION_BLOCKED'
+        return 'UNKNOWN', 'EXECUTION_ONLY'
+    raise Conflict('WAIT needs measured insufficient compensation, a supported ceiling, loss capacity '
+                   'or a verified exclusion. A citation or a missing input alone cannot rank waiting')
+
+
 def decision_factors(row, result, cash, cases, access):
     """Preserve every independent restriction, including those left after funding is resolved."""
     raw = row.get('economics') or {}
     codes = {'thesis': ('INTACT','WEAKENED','IMPAIRED','UNKNOWN'),
-             'value': ('ATTRACTIVE','INSUFFICIENT','UNKNOWN'),
-             'direction': ('ADD','HOLD','REDUCE','PAUSE','UNKNOWN')}
+             'value': ('ATTRACTIVE','INSUFFICIENT','UNKNOWN')}
     if not isinstance(raw, dict) or any(raw.get(k) not in states for k, states in codes.items()):
-        raise ValueError('assess economics.thesis, value and personal direction independently of execution')
+        raise ValueError('assess economics.thesis and value independently of execution. Omit direction for the derived result')
     factors = {k: raw[k] for k in codes}
     support = value_support(cases)
     if factors['value'] not in support['allowed']:
@@ -1482,8 +1534,6 @@ def decision_factors(row, result, cash, cases, access):
     factors['value_support'] = support
     factors['tradeoff'] = decisions._text(raw.get('tradeoff'), 'best alternative and error cost at the same horizon')
     review = result.get('recovery', {})
-    if review.get('assessment') == 'IMPAIRED' and factors['thesis'] != 'IMPAIRED':
-        raise Conflict('reassess the damaged holding thesis before considering additions')
     reasons = {}
     for kind, entry in access.items():
         if entry['status'] != 'VERIFIED':
@@ -1520,13 +1570,17 @@ def decision_factors(row, result, cash, cases, access):
         if unsupported:
             raise Conflict('even the supported upper bound falls below the selected net cost and compensation: '
                            + ', '.join(unsupported))
-    if result['decision'] == 'BUY' and (reasons or factors['value'] != 'ATTRACTIVE' or factors['direction'] != 'ADD'):
+    direction, source = _addition_direction(result, factors, reasons, cases)
+    if 'direction' in raw and raw['direction'] != direction:
+        raise Conflict(f'economics.direction conflicts with {source} ({direction}). Omit direction. '
+                       'Give the supporting comparison, or leave only the affected choice open')
+    factors.update(direction=direction, direction_basis=source)
+    if direction != 'UNKNOWN':
+        basis = review.get('basis')
+        if not basis or not result.get('reconsider_when') or factors['tradeoff'] in (result.get('gap'), result['reason']):
+            raise Conflict('identify the decisive fact, compare a distinct alternative and give the reversal test')
+    if result['decision'] == 'BUY' and (reasons or factors['value'] != 'ATTRACTIVE'):
         raise Conflict('resolve every constraint and establish the incremental value before buying')
-    if result['decision'] == 'WAIT' and (factors['value'] == 'UNKNOWN' or factors['direction'] == 'UNKNOWN'):
-        if (not result.get('exclusion_basis') and not review.get('upper_bound_excludes_entry')
-                and 'BLOCKED' not in reasons.values()
-                and factors['thesis'] != 'IMPAIRED' and reasons.get('FUNDING') != 'NO_CAPACITY'):
-            raise Conflict('unknown value or direction cannot decide waiting without an independent exclusion')
     blocked = ('BLOCKED' in reasons.values() or reasons.get('FUNDING') == 'NO_CAPACITY')
     execution = {k: v for k, v in reasons.items()
                  if k in {'RIGHTS','EXIT','CREDIT','FUNDING','NET_PRICE','EXECUTION'}}
@@ -1794,6 +1848,8 @@ def actions(plan):
         selected['label'] = BASKET_NAMES.get(key, '／'.join(row['weights']) + ' 组')
         if row.get('economics'):
             selected.update({k: row['economics'][k] for k in ('thesis', 'value', 'direction', 'execution', 'restrictions')})
+            if row['economics'].get('direction_basis'):
+                selected['direction_basis'] = row['economics']['direction_basis']
         if row['decision'] == 'BUY':
             selected.update(pct=row['planned_pct'], tranche_id=row.get('tranche_id') or row['watch']['id'])
         if row.get('recovery'):
@@ -1851,6 +1907,16 @@ _RISKS = {'stance', 'assessment', 'risk_value_gaps', 'review_existing', 'funding
           'thesis', 'direction', 'execution', 'restrictions', 'constraints'}
 
 
+def comparable_group(row):
+    # An unranked legacy entry could store any direction. Keep its immutable
+    # record but never introduce a fictitious change from that hidden field.
+    if (not row.get('direction_basis') and row.get('decision') == 'UNRESOLVED'
+            and row.get('value') == 'UNKNOWN' and row.get('assessment') == 'UNRESOLVED'
+            and not row.get('conditional_amount') and row.get('direction') not in (None, 'UNKNOWN')):
+        return {**row, 'direction': 'UNKNOWN'}
+    return row
+
+
 def group_changes(before, after):
     """Compare the adopted instructions and economic judgements, never the wording or source id."""
     changes = {}
@@ -1858,8 +1924,11 @@ def group_changes(before, after):
         if subject not in before or subject not in after:
             changes[subject] = {'membership'}
             continue
-        prior, current = before[subject], after[subject]
+        prior, current = comparable_group(before[subject]), comparable_group(after[subject])
         diff = set()
+        if (current.get('direction_basis') == 'CONDITIONAL_ENTRY' and
+                prior.get('conditional_amount') != current.get('conditional_amount')):
+            diff.add('conditional_amount')
         for key in _INSTRUCTIONS | _VALUE | _RISKS:
             if key in ('thesis', 'value', 'direction', 'execution', 'restrictions', 'constraints') and key not in prior:
                 if key == 'execution' and current.get(key) == 'BLOCKED':
@@ -1933,16 +2002,18 @@ def group_update(before, plan):
     if not changes:
         return None
     fields = set().union(*changes.values())
-    impact = ('PLAN' if fields & (_INSTRUCTIONS | {'membership'}) else
+    impact = ('PLAN' if fields & (_INSTRUCTIONS | {'membership', 'conditional_amount'}) else
               'RISK' if fields & _RISKS else 'VALUE')
     lines = []
     for subject, diff in changes.items():
-        left, right = before.get(subject, {}), after.get(subject, {})
+        left, right = comparable_group(before.get(subject, {})), comparable_group(after.get(subject, {}))
         name = (right or left)['label']
         if 'membership' in diff:
             lines.append(name + ('本次纳入补仓判断。' if right else '已退出本次补仓范围。'))
             continue
         notes = []
+        if 'conditional_amount' in diff:
+            notes.append(f"条件金额为 {right['conditional_amount']} {right['currency']}，未占款")
         if diff & _INSTRUCTIONS:
             if {'decision', 'amount', 'currency', 'stage'} & diff:
                 notes.append('补仓安排改为' + {'BUY': '买入', 'WAIT': '等待', 'UNRESOLVED': '金额待核'}[right['decision']])
@@ -2000,8 +2071,18 @@ def group_update(before, plan):
 
 def action_text(row):
     group = row.get('label') or '／'.join(row['weights'])
+    basis = row.get('direction_basis')
+    if basis == 'CONDITIONAL_ENTRY':
+        return f"{group} 有条件优先补 {row['conditional_amount']} {row['currency']}，当前不占款"
+    if basis in {'EXECUTION_BLOCKED', 'EXECUTION_ONLY'}:
+        direction = '有新增价值' if basis == 'EXECUTION_BLOCKED' else '新增价值未定'
+        return f"{group} {direction}，执行受限"
+    if basis == 'IMPAIRED':
+        return group + ' 持有依据受损，暂停新增'
+    if basis in {'UPPER_BOUND', 'NET_COMPARISON', 'LOSS_CAPACITY'}:
+        return group + ' 建议等候，本轮不追加'
     if row['decision'] == 'UNRESOLVED':
-        return group + ' 额外补仓待核'
+        return group + (' 额外投入金额未定' if basis else ' 额外补仓待核')
     if row['decision'] == 'BUY':
         if row.get('stage'):
             stage = '首批' if row['stage'] == 'FIRST' else '追加'
@@ -2470,7 +2551,8 @@ def summary(choice):
     if action == 'UNRESOLVED':
         lines.append('本轮暂无可执行的额外补仓。' + '、'.join(pending) + '的金额尚未确定。')
     elif action == 'WAIT':
-        lines.append('各组均建议等待，本轮不额外补仓。')
+        lines.append('本轮不额外补仓。' if any(row.get('direction_basis') for row in group_actions.values())
+                     else '各组均建议等待，本轮不额外补仓。')
     else:
         lines.append('本轮已确定的额外补仓合计 ' + totals['confirmed_amount'] + ' U。'
                      + ('、'.join(pending) + '的金额尚未确定，未计入合计。' if pending else ''))
@@ -2482,6 +2564,9 @@ def summary(choice):
         # full condition in place, including the evidence still required.
         if trigger.startswith(explanation) and exact_passage(trigger, explanation):
             explanation = trigger
+        economics = row.get('economics') or {}
+        if economics.get('direction_basis') and economics['direction'] != 'UNKNOWN':
+            explanation = ' '.join(dict.fromkeys((row['reason'], economics['tradeoff'], explanation)))
         paragraph = action_text(group_actions[key]) + '。' + explanation + scenario_text(row, decision_only=True)
         # A group may already explain exactly what evidence would change its
         # assessment. A substring, another group's text or a trial cannot

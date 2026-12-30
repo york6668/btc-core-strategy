@@ -24,8 +24,8 @@ PERSONAL_PREFIX = 'trading/personal/'
 REVIEW_PREFIX = 'trading/review/'
 PRICE_BASELINE_DIRECTIONAL = 'PRICE_BASELINE_DIRECTIONAL'
 CONTRACT_DIRECTIONAL = 'CONTRACT_DIRECTIONAL'
-ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V14'
-MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V3'
+ALLOCATION_METHOD = 'PORTFOLIO_VALUE_AND_EXECUTION_V15'
+MARKET_METHOD = 'BOUNDED_DRIVER_VALUATION_V4'
 SHORT_REVIEW = 'BINANCE_SPOT_HEDGE_ADVICE'
 SHORT_DIRECTIONS = {'INCREASE', 'KEEP', 'REDUCE'}
 POSITION_ACTIONS = {'KEEP', 'REDUCE', 'EXIT'}
@@ -439,7 +439,7 @@ def assessment_gap(payload):
     if payload['policy']['kind'] == 'TOPUP':
         plan = result.get('topup') or {}
         if (plan.get('decision_version') != 3 or not plan.get('groups') or 'planned' not in plan
-                or not all(g.get('economics') for g in plan['groups'].values())):
+                or not all((g.get('economics') or {}).get('direction_basis') for g in plan['groups'].values())):
             return 'reassess_basket_entry_from_product_value'
     sizing = result.get('size_review')
     if sizing:
@@ -1072,7 +1072,8 @@ def require_thesis_scope(result):
                        'give its economic reason in result.unlinked_theses[key]. Unassessed: ' + ', '.join(missing))
 
 
-def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None):
+def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None,
+                 fund_histories=None, previous=None):
     scenario_sources = {}
     alternatives = result.get('alternatives')
     if not isinstance(alternatives, list) or not alternatives:
@@ -1138,7 +1139,14 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
         evidence = valuation_evidence
     if valuations:
         judgement['valuations'] = verified['valuations']
-        from . import trading_theses
+        from . import economic_inputs, trading_theses, trading_valuation
+        for item in judgement['valuations'].values():
+            drivers = item.get('value_drivers') or {}
+            if drivers.get('gaps'):
+                asset, = item['assets']
+                prior = economic_inputs.prior_drivers(previous, asset)
+                drivers['progress'] = economic_inputs.progress(asset, prior, drivers['gaps'], drivers.get('operating_test'))
+        evidence = trading_valuation.bind_fund_history(verified['valuations'], fund_histories or {}, evidence)
         unrelated = result.get('unlinked_theses', {})
         if not isinstance(unrelated, dict) or unrelated.keys() - set(unscoped_theses(judgement)):
             raise ValueError('only a current thesis not cited by any product may be listed in unlinked_theses')
@@ -1336,6 +1344,24 @@ def _basket_comparison(raw, policy, judgement):
         comparison['partial_gap'] = _text(raw.get('partial_gap'), 'why no partial amount can be tested')
     paths = monthly_paths(weights, policy['budget'], judgement, raw.get('research_amounts'))
     comparison['paths'] = paths
+    tests = raw.get('branches')
+    if tests is not None:
+        if not isinstance(tests, list) or not tests:
+            raise ValueError('branches are conditional alternatives [{when,amount}] using the measured amounts')
+        branches = []
+        for test in tests:
+            if not isinstance(test, dict) or set(test) != {'when', 'amount'}:
+                raise ValueError('each amount switch has one observable when and one compared amount')
+            when = _text(test['when'], 'which observable outcome changes the contribution')
+            amount = _amount_text(_decimal(test['amount'], 'conditional amount'))
+            if (amount not in paths or amount == judgement.get('amount')
+                    or any(branch['when'] == when for branch in branches)):
+                raise ValueError('each distinct test must select a different measured alternative to the current plan')
+            branches.append({'when': when, 'amount': amount})
+        comparison['branches'] = branches
+    if unranked and len({b['amount'] for b in comparison.get('branches', ())}) < 2:
+        raise ValueError('show which two distinct outcomes can reverse this amount in comparison_at_price.branches '
+                         '[{when,amount}]. If they select the same amount, rank it and isolate payment constraints')
     if 'research' in paths:
         comparison['research_reason'] = _text(raw.get('research_reason'), 'why this changed mix merits research only')
     if raw.get('gap'):
@@ -1643,7 +1669,7 @@ def account_constraint(result, policy, selected=None, *, at=None):
 def unresolved_contribution(target, group, budget, unit, risk, reason, gap, opportunity_cost):
     """Keep the amount and each distinct whole statement of this one decision."""
     from .trading_report import _sentence_spans
-    parts = [f"{target} {group} 组基准 {budget} {unit}，本期金额待复评。"]
+    parts = [f"{target} {group} 组基准 {budget} {unit}，以下条件会改变金额。"]
     seen = set()
     for source in (risk, reason, gap, opportunity_cost):
         for left, right in _sentence_spans(source):
@@ -1652,6 +1678,52 @@ def unresolved_contribution(target, group, budget, unit, risk, reason, gap, oppo
                 seen.add(line)
                 parts.append(line)
     return ' '.join(parts)
+
+
+def _risk_departure(selected, policy, anchor, comparison, judgement, at):
+    """A negative scenario can justify less exposure without a broken holding thesis."""
+    from .trading_comparison import planning_scenarios
+    basis = _decision_case(selected, anchor, policy, states={'IMPAIRED', 'OPEN_RISK', 'INTACT'})
+    if basis['state'] == 'IMPAIRED':
+        return basis
+    if len(judgement['comparisons']) < 3 or not comparison.get('branches'):
+        raise ValueError('compare a smaller tranche with full and zero. Give the observable condition and '
+                         'revised amount in comparison_at_price.branches for a risk-based departure')
+    full = _amount_text(Decimal(policy['budget']))
+    study = planning_scenarios(policy, selected, comparison['paths'], at)
+    leg = next((v for v in study.get('legs', {}).values() if v['valuation'] == basis['source']), None)
+    measured = study.get('by_amount', {}).get(full, {})
+    stress = measured.get('adverse', {}).get('range')
+    # Stress must actually be adverse both for the basket and for the
+    # cited driver. Never value uncovered principal at zero.
+    if leg and stress:
+        affected = leg.get('bounds_pct') or leg['range_pct']['adverse']
+        if Decimal(affected['high']) < 0 and Decimal(stress['high']) < 0:
+            comparison['departure_basis'] = 'BOUNDED_STRESS'
+            return basis
+    cases = comparison.get('cases') or []
+    assets = selected[basis['source']]['assets']
+    # With partial marks a comparable independently supported set of net
+    # cases may quantify the loss avoided and the opportunity forgone.
+    if (basis['state'] == 'OPEN_RISK' and comparison.get('checkpoint') and len(cases) >= 2
+            and len({c['assumption'] for c in cases}) > 1
+            and any(Decimal(c['selected_minus'][full]['net']) > 0
+                    and any(Decimal(c['returns_pct'][a]) < Decimal(c['cash_pct'])
+                            for a in assets if a in c['returns_pct']) for c in cases)
+            and any(Decimal(c['selected_minus'][full]['net']) < 0 for c in cases)):
+        comparison['departure_basis'] = 'NET_TRADEOFF'
+        return basis
+    raise Conflict('a missing quote or an open question cannot cut the contribution. Show the affected holding '
+                   'risk, the same-horizon loss avoided and foregone upside, or a verified account constraint')
+
+
+def _monthly_switch_text(choice, unit):
+    comparison = choice.get('comparison_at_price') or choice.get('unranked_comparison') or {}
+    branches = comparison.get('branches') or []
+    if branches:
+        verb = '安排' if choice['decision'] == 'UNRESOLVED' else '改为'
+        return '。'.join(f"{b['when'].rstrip('。，')}，{verb} {b['amount']} {unit}" for b in branches) + '。'
+    return ''
 
 
 def scheduled_contribution(database, result, judgement, policy, selected, run, previous):
@@ -1721,6 +1793,9 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
         comparison = _basket_comparison(result.get('comparison_at_price'), policy, judgement)
         if len(judgement['comparisons']) < 3 and not comparison.get('gap'):
             raise ValueError('compare a defensible smaller tranche as well as waiting, or explain why it cannot be sized')
+        if (risks or result.get('material_risk')) and not comparison.get('branches'):
+            raise ValueError('identify which observation would change the accepted risk and the resulting '
+                             'alternative amount in comparison_at_price.branches')
         if result.get('price_basis') or not comparison.get('gap'):
             primary, *supporting = monthly_price_bases(selected, result)
             judgement['price_basis'] = primary
@@ -1771,10 +1846,10 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     if constraint:
         comparison['ranking_basis'] = {'source': 'account', 'quote': constraint['reason']}
     else:
-        judgement['case_basis'] = _decision_case(selected, anchor, policy, states={'IMPAIRED'})
+        judgement['case_basis'] = _risk_departure(selected, policy, anchor, comparison, judgement, run['known_at'])
         comparison['ranking_basis'] = {k: judgement['case_basis'][k] for k in ('source', 'quote')}
     judgement['comparison_at_price'] = comparison
-    rationale = _text(result.get('reason'), 'why the evidenced impairment warrants this departure from the '
+    rationale = _text(result.get('reason'), 'why the measured risk or constraint warrants this departure from the '
                       'standing contribution despite the strongest case for investing; use scenarios to test the cost')
     judgement['report_selected_amount'] = True
     judgement['reason'] = _monthly_reason(policy, judgement, _monthly_rationale(policy, judgement, rationale))
@@ -2331,6 +2406,8 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
         item['condition_ids'] = sorted(refs)
     if 'value_zone' in terms:
         item['value_zone'] = _value_zone(terms['value_zone'])
+    if mark := trading_valuation.reference_mark(database, item, at):
+        item['reference_mark'] = mark
     return item
 
 
@@ -2608,7 +2685,8 @@ def market_inputs(database, record, *, at, state=None):
     for name, terms in valuations.items():
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
                                              'value_zone', 'price_implication', 'nav_comparison', 'holding_case',
-                                             'holding_estimate', 'holding_value_gap', 'holding_bounds', 'value_drivers') if key in terms}
+                                             'holding_estimate', 'holding_value_gap', 'holding_bounds', 'value_drivers',
+                                             'reference_mark') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids'] if key in checks}
@@ -2992,10 +3070,22 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
             scheduled_contribution(database, result, judgement, policy, selected, run, previous)
             comparison = judgement.get('comparison_at_price') or judgement.get('unranked_comparison')
             if comparison and comparison.get('paths'):
-                from .trading_comparison import monthly_spot
+                from .trading_comparison import monthly_spot, planning_scenarios, planning_summary
+                study = planning_scenarios(policy, selected, comparison['paths'], run['known_at'])
+                comparison['reference_scenarios'] = study
                 view = monthly_spot(database, run, binding(public), policy, selected, comparison['paths'],
                                     _evidence(evidence, required=False))
                 _bind_monthly_spot(comparison, view)
+                if not any(c.get('report_as') for c in comparison.get('cases', ())):
+                    explanation = (view or {}).get('summary') or planning_summary(
+                        study, applied_policy['budget'], chosen=judgement.get('amount'), runner=judgement.get('runner_up_amount'))
+                    if explanation:
+                        judgement['reason'] += ' ' + explanation
+                switch = _monthly_switch_text(judgement, applied_policy['currency'])
+                if not switch and comparison['switch_when'] not in judgement['reason']:
+                    switch = comparison['switch_when']
+                if switch:
+                    judgement['reason'] += ' ' + switch
         else:
             if 'calendar' in policy:
                 judgement['month'] = _monthly_window(policy, judgement, run)

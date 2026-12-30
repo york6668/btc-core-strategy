@@ -240,6 +240,7 @@ def _link_statement(asset, test, original, editions, requests):
     amounts = parsed['amounts']
     test['statement'] = {'source': ref, 'known_at': row['known_at'], 'basis': 'HKEX_INTERIM_RECONCILED',
                          'pages': sorted({line['page'] for line in parsed['rows']}), **amounts}
+    test['balance_stress'] = balance_stress(amounts)
     if asset == 'ZHIPUB':
         # The exact segment amounts supersede a rounded revenue mix. Do not
         # count the API and cloud series as two separate sources of revenue.
@@ -247,6 +248,26 @@ def _link_statement(asset, test, original, editions, requests):
         test['platform_and_api_timing'] = {
             'basis': 'UNIFORM_REPORTED_SALES_PACE', 'days': days,
             'cash_tied_up_per_extra_collection_day': amounts['api_daily_sales_pace']}
+
+
+def balance_stress(amounts):
+    """Static financing and collections tests on the same reported six months."""
+    from .trading_decisions import _amount_text as number
+    revenue = Decimal(amounts['revenue'])
+    cash = Decimal(amounts['cash_less_bank_debt_and_leases'])
+    receivables = Decimal(amounts['receivables_net'])
+    result = {'basis': 'RESERVE_ALL_BANK_DEBT_AND_LEASES',
+              'net_cash_to_half_year_sales': number(cash / revenue),
+              'receivable_change_over_sales_pct': number(100 * Decimal(amounts['receivables_net_change']) / revenue),
+              'net_receivables_over_sales_pct': number(100 * receivables / revenue)}
+    # Debt dates need not coincide. Do not present the reserve stress as
+    # available cash, net asset value or a prediction of financing needs.
+    gap = amounts.get('operating_and_ppe_shortfall')
+    if gap is not None and Decimal(gap) > 0:
+        repeat = Decimal(gap)
+        result.update(months_after_reserves_at_same_use=number(6 * max(Decimal(0), cash) / repeat),
+                      twelve_month_gap_at_same_use=number(max(Decimal(0), 2 * repeat - cash)))
+    return result
 
 
 def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at):
@@ -265,6 +286,58 @@ def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retri
     if not _matches(tests[asset], parsed):
         raise Conflict('issuer totals disagree with the active disclosure. Resolve the difference before use')
     return encode(parsed).decode()
+
+
+def progress(asset, prior, gaps, test):
+    """Count independent operating comparisons, never attempts or valuations.
+
+    A new quote, a new block, a corrected edition and a rolling window that
+    overlaps the previous one cannot establish a second operating period.
+    This measures a failed *method*, not independent evidence for any of the
+    still missing drivers. Carry only the two periods needed to escalate.
+    """
+    if not gaps:
+        return {}
+    def interval(row):
+        if not row:
+            return None
+        expected = 'BSC_DOLLAR_FEES_ONLY' if asset == 'BNB' else 'REPORTED_PERIOD_FIXED_OTHER_ITEMS'
+        if row.get('basis') != expected:
+            return None
+        start, end = row.get('period_start'), row.get('period_end')
+        if start and end and start <= end:
+            return [start, end]
+
+    same = set(prior.get('gaps', {})) == set(gaps)
+    periods = []
+    if same:
+        periods = list((prior.get('progress') or {}).get('periods', []))
+        if not periods and (old := interval(prior.get('operating_test'))):
+            periods.append(old)
+    fresh = interval(test)
+    if not fresh:
+        status = 'NO_VERIFIED_OBSERVATION'
+    elif not periods or fresh[0] > periods[-1][1]:
+        periods = [*periods, fresh][-2:]
+        status = 'NEW_PERIOD'
+    elif fresh == periods[-1]:
+        status = 'SAME_PERIOD'
+    else:
+        status = 'OVERLAPPING_OR_OLDER'
+    # Even two independent fee tests do not establish durable coin demand.
+    change = len(periods) == 2
+    return {'periods': periods, 'observation': status, 'change_method': change,
+            'next_test': ('核新增净锁定扣奖励、可售释放与持续用币需求。手续费金额不能替代持币需求。'
+                          if asset == 'BNB' else
+                          '核新披露的回款、融资和稀释，分别测每份可归属现金、权益及退出折价。'),
+            'action': ('CHANGE_BASIS' if change else 'COMPARE' if status == 'NEW_PERIOD' else
+                       'CHECK_SOURCE' if not fresh else 'REUSE_UNCHANGED_FINDINGS')}
+
+
+def prior_drivers(current, asset):
+    values = (current or {}).get('payload', {}).get('result', {}).get('valuations', {})
+    return next((v['value_drivers'] for k, v in values.items() if v.get('assets', [k]) == [asset]
+                 and v.get('value_drivers')), {})
 
 
 def observations(db, run, snapshot, current, additions=None, *, requests=None):
@@ -345,7 +418,7 @@ def attach(db, run, snapshot, current, result, refs):
                         evidence.append(ref)
         # Always recompute the service-owned comparison. A submitted copy
         # cannot supply or replace the identified issuer or network history.
-        raw = {k: v for k, v in raw.items() if k != 'operating_test'}
+        raw = {k: v for k, v in raw.items() if k not in ('operating_test', 'progress')}
         if test := tests.get(assets[0]):
             raw['operating_test'] = test
             for document in (test, test.get('statement')):

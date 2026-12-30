@@ -172,7 +172,7 @@ def main():
     parser.add_argument('--config', default=os.environ.get('BTC_SERVICE_CONFIG'))
     sub = parser.add_subparsers(dest='command', required=True)
     for name in ('init', 'serve', 'request', 'mcp', 'maintenance', 'maintenance-loop', 'scheduler-loop',
-                 'capacity-audit', 'reader-poll'):
+                 'capacity-audit', 'reader-poll', 'record-display-restriction'):
         sub.add_parser(name)
     p = sub.add_parser('expiry-preview')
     p.add_argument('--manifest', required=True)
@@ -196,6 +196,20 @@ def main():
         if not token:
             parser.error('reader credential must be supplied on stdin')
         print(json.dumps(poll(settings, token), ensure_ascii=False))
+        return 0
+    if args.command == 'record-display-restriction':
+        from . import trading, trading_delivery
+        proof = json.load(sys.stdin)
+        database = Database(settings)
+        try:
+            with database.writer(), database.transaction():
+                if (database.metadata('writer') or {}).get('owner') != 'DOCKER':
+                    raise Conflict('record the restriction on the active Docker writer')
+                result = trading_delivery.record_display_restriction(
+                    database, destination=trading.destination(database), **proof)
+        finally:
+            database.close()
+        print(json.dumps(result, ensure_ascii=False))
         return 0
     if args.command == 'reader-cutover':
         from .reader_store import seed

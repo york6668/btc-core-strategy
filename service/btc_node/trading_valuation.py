@@ -19,6 +19,86 @@ DRIVERS = {
 CASES = ('base', 'adverse', 'delayed')
 
 
+def reference_mark(db, valuation, at):
+    """Identify a frozen research price, never an executable order or an accounting mark."""
+    from urllib.parse import parse_qs, urlsplit
+    from .binance_prices import PUBLIC_FUNDS, fund_url
+    from .trading_outcomes import _public_history
+    assets, ref = valuation['assets'], valuation.get('reference')
+    if len(assets) != 1 or not ref:
+        return None
+    asset = assets[0]
+    try:
+        price = dec._decimal(ref['quote'], 'research price')
+        if price <= 0:
+            return None
+        url, content, received = _public_history(db, ref['source'], valuation['evidence'], millis(at))
+        link = urlsplit(url)
+        if asset in PUBLIC_FUNDS and url == fund_url(asset):
+            series, = content['chart']['result']
+            meta = series['meta']
+            marked = int(meta['regularMarketTime']) * 1000
+            if (meta['symbol'] != asset or meta['currency'] != 'USD' or meta['instrumentType'] != 'ETF'
+                    or marked > received):
+                return None
+            regular = Decimal(str(meta['regularMarketPrice']))
+            if regular != price:
+                last = series['indicators']['quote'][0]['close'][-1]
+                tick = Decimal(1).scaleb(-meta['priceHint'])
+                if last != price or abs(price - regular) > tick / 2:
+                    return None
+            kind, currency = 'FUND_REGULAR', 'USD'
+        elif asset in PUBLIC_FUNDS and link.hostname == 'nbstream.binance.com':
+            from .trading_entry import ask
+            proof = db.value(ref['source']['digest'].removeprefix('sha256:'))
+            terms = {**ref, 'asset': asset, 'currency': 'USD', 'price': ref['quote'], 'quote': proof['content']}
+            offer = ask(db, terms, valuation, asset, at, 0)
+            if not offer.get('session_verified'):
+                return None
+            kind, currency, marked = 'FUND_ASK', 'USD', offer['observed_ms']
+        elif link.hostname == 'api.binance.com' and link.path == '/api/v3/depth':
+            pair, = parse_qs(link.query)['symbol']
+            if pair not in (asset + 'USDT', asset + 'USDC') or Decimal(content['asks'][0][0]) != price:
+                return None
+            meta = db.metadata('trading.public.' + ref['source']['digest'].removeprefix('sha256:'))
+            if (meta.get('execution_basis') or (meta.get('direct_book_receipt') or {}).get('url') != url):
+                return None
+            kind, currency, marked = 'PUBLIC_ASK', pair[len(asset):], millis(meta['observed_at'])
+        else:
+            return None
+    except (Conflict, ValueError, TypeError, ArithmeticError, KeyError, IndexError):
+        return None
+    return {'price': dec._amount_text(price), 'currency': currency, 'kind': kind, 'observed_ms': marked}
+
+
+def bind_fund_history(values, histories, evidence):
+    """Keep a completed session for sensitivity even when no current quote was asserted."""
+    from .binance_prices import PUBLIC_FUNDS
+    latest = max((row.get('missing_close') or row.get('last_session') or '' for row in histories.values()), default='')
+    refs = list(evidence)
+    for value in values.values():
+        if len(value['assets']) != 1 or value.get('reference_mark') or value.get('reference'):
+            continue
+        asset = value['assets'][0]
+        history = histories.get(asset) or {}
+        if (asset not in PUBLIC_FUNDS or not latest or history.get('last_session') != latest
+                or not history.get('source') or history.get('missing_close')):
+            continue
+        close = history.get('regular_close') or {}
+        price = close.get('price_usd') or history.get('close_usd')
+        if price is None or dec._decimal(price, 'historical close') <= 0:
+            continue
+        mark = {'kind': 'PRIOR_CLOSE', 'price': str(price), 'currency': 'USD', 'session': latest,
+                'source': history['source']}
+        if close.get('confirmed_source'):
+            mark['confirmed_source'] = close['confirmed_source']
+        value['reference_mark'] = mark
+        for ref in (mark['source'], mark.get('confirmed_source')):
+            if ref and ref not in refs:
+                refs.append(ref)
+    return refs
+
+
 def requests(snapshot):
     out = {}
     for asset, fields in DRIVERS.items():

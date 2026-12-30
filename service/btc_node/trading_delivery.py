@@ -799,10 +799,11 @@ def response_update(db, target, base, portfolio, market):
 def _monthly_premise(result):
     # Ignore a fresh quotation or a rewording of the very same premise.
     case = result.get('case_basis') or {}
-    priced = result.get('comparison_at_price') or {}
+    priced = result.get('comparison_at_price') or result.get('unranked_comparison') or {}
     mix = priced.get('paths', {}).get('research', {}).get('assets', {})
     return (case.get('source'), case.get('state'), (result.get('account_constraint') or {}).get('kind'),
-            bool(priced.get('gap')), result.get('runner_up_amount'), mix)
+            bool(priced.get('gap')), result.get('runner_up_amount'), mix,
+            sorted({b['amount'] for b in priced.get('branches', ())}))
 
 
 def displayed_basket_terms(base, subject):
@@ -812,9 +813,11 @@ def displayed_basket_terms(base, subject):
     groups = ((base.get('allocation_terms') or {}).get(subject) or {}).get('groups')
     if not groups or not trading_report.displayed_modules(base)['allocation'].get(subject):
         return None
+    from .trading_proportional import comparable_group
     fields = ('label', 'thesis', 'direction', 'value', 'execution', 'constraints')
     return {'report_id': base['report_id'], 'receipt_checked_at': base['receipt_checked_at'],
-            'groups': {k: {f: v[f] for f in fields if f in v} for k, v in groups.items()}}
+            'groups': {k: {f: x for f, x in comparable_group(v).items() if f in fields}
+                       for k, v in groups.items()}}
 
 
 def basket_change(base, member):
@@ -2301,6 +2304,10 @@ def _require_obligation(db, *, kind, subject, trigger_ref, reason, due_at, legac
     identifier, prior = _notice_identity(db, payload, legacy_destination)
     if prior:
         return prior['payload']
+    restriction = db.metadata('trading.display.notice.' + identity(identifier))
+    if restriction:
+        return {**payload, 'obligation_id': identifier, 'status': 'DISPLAY_RESTRICTED',
+                'report_id': restriction['report_id']}
     payload['obligation_id'] = identifier
     if assessed_change and subject == 'spot' and change and change['impact'] == 'PLAN':
         payload['unserved_comparison'] = _comparison_identity(payload)
@@ -2575,6 +2582,8 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
     route = receiver(db, destination)
     if not support:
         check_receiver_edition(route, document, complete)
+    if db.metadata('trading.display.restriction.' + identity(body_hash)):
+        raise Conflict('a restricted display cannot be submitted again or routed to another conversation')
     key = _frozen_id(destination, body_hash, document, obligation_ids, decisions, complete, support,
                      supersedes, decision_coverage, position_line, route['receiver'])
     prior = Entities(db).get('DELIVERY', key)
@@ -2605,6 +2614,8 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
             raise Conflict('replacement requires the active original report and destination')
         if prior_report['status'] in {'SENDING', 'UNKNOWN'}:
             raise Conflict('verify the original delivery before replacing its report or moving its feedback')
+        if prior_report['status'] == 'DISPLAY_RESTRICTED':
+            raise Conflict('do not replace a restricted display')
         if prior_report['status'] == 'BLOCKED':
             raise Conflict('the rejected original delivery needs recovery in its original authorization scope')
         corrected_display = (prior_report['status'] == 'DELIVERED' and document['purpose'] == 'CORRECTION'
@@ -2891,6 +2902,8 @@ def begin(db, *, destination, report_id, anchor_ref, run_ref, hedge_check=None, 
     if value['status'] not in {'PENDING', 'NOT_SENT_CONFIRMED'} or value.get('superseded_by'):
         return {'report_id': report_id, 'ready_to_send': False, 'status': value['status'],
                 'attempt_id': (value.get('attempt') or {}).get('attempt_id')}
+    if db.metadata('trading.display.restriction.' + identity(value['body_hash'])):
+        raise Conflict('the original display is restricted')
     _require_dispatchable(db, destination)
     if _receiver(value) != receiver(db, destination)['receiver']:
         raise Conflict('recompose the previous receiver draft using current decisions and verified obligations')
@@ -4020,6 +4033,56 @@ def _check_displayed_hedge(db, report):
     if not shown or shown['decision'] != ref or shown.get('position_pending_review'):
         return None
     return trading_hedge.readback_check(record, report['receipt']['checked_at'])
+
+
+def record_display_restriction(db, *, destination, report_id, receipt):
+    """Close only an accepted, partially observed native request with an explicit UI restriction.
+
+    Maintenance shares the node writer with delivery. This is neither a
+    failed send nor a receipt. It changes no cursor, routing or daily credit.
+    """
+    row = _by_id(db, report_id, REPORT)
+    value = row['payload']
+    _exact(receipt, 'schema destination attempt_id request_ref assistant_ref checked_at record_refs '
+           'display_notice evidence_ref', 'original native restriction')
+    if value['destination'] != destination or receipt['destination'] != _receiver(value):
+        raise Conflict('the original channel and physical receiver must both match')
+    if value['status'] == 'DISPLAY_RESTRICTED' and value.get('restriction') == receipt:
+        return {'status': value['status'], 'report_id': report_id, 'changed': False}
+    partial = value.get('partial_readback') or {}
+    assistant = partial.get('assistant') or {}
+    refs = _attempt_receipt(receipt, value, checked='checked_at')
+    transport = value.get('transport') or {}
+    if (not row['active'] or value['status'] != 'UNKNOWN' or value.get('superseded_by')
+            or receipt['schema'] != 'BTC_RESTRICTED_DISPLAY_V1'
+            or receipt['display_notice'] != '出于安全原因，无法显示此内容'
+            or not re.fullmatch(r'sha256:[0-9a-f]{64}', _text(receipt['evidence_ref'], 'native observation digest'))
+            or transport.get('status') != 'ACCEPTED' or transport.get('attempt_id') != receipt['attempt_id']
+            or partial.get('attempt_id') != receipt['attempt_id']
+            or receipt['request_ref'] != partial.get('request_ref')
+            or receipt['assistant_ref'] != assistant.get('record_ref')
+            or refs != [receipt['request_ref'], receipt['assistant_ref']]
+            or len(set(refs)) != 2
+            or millis(receipt['checked_at']) < max(millis(partial['checked_at']), millis(transport['recorded_at']),
+                                                  millis(value['unconfirmed']['checked_at']))
+            or _confirmed_display(db, value, partial) != 'MISMATCH' or not _pending_prefix(_body(db, value), partial)):
+        raise Conflict('require the explicit restriction on the exact unconfirmed native response')
+    notices = [_by_id(db, key, OBLIGATION) for key in value['obligation_ids']]
+    if any(not entry['active'] or entry['payload'].get('report_id') != report_id
+           or entry['payload'].get('status') != 'OPEN' for entry in notices):
+        raise Conflict('feedback ownership changed. Reconcile the original record before closing')
+    reason = 'Record explicit display restriction without granting delivery credit'
+    # Content-free deduplication survives normal expiry of the report and its body.
+    marker = {'report_id': report_id, 'status': 'DISPLAY_RESTRICTED', 'restriction': receipt}
+    db.metadata('trading.display.restriction.' + identity(value['body_hash']), marker, write=True)
+    for entry in notices:
+        key = entry['object_id']
+        db.metadata('trading.display.notice.' + identity(key), {'report_id': report_id}, write=True)
+        _put(db, key, entry, {**entry['payload'], 'status': marker['status'],
+                              'resolution': {'kind': marker['status'], 'attempt_id': receipt['attempt_id'],
+                                             'checked_at': receipt['checked_at']}}, reason, active=False)
+    _put(db, report_id, row, {**value, **marker}, reason, active=False, dependencies=_body_dependency(value))
+    return {'status': marker['status'], 'report_id': report_id, 'changed': True, 'affected': len(notices)}
 
 
 def record(db, *, report_id, action, receipt):

@@ -424,6 +424,147 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence):
             'full_minus': differences, **({'summary': summary} if summary else {})}
 
 
+def _planning_leg(source, value, asset, at):
+    """Use the adopted price of this instrument, not a quote embedded in commentary."""
+    from .trading_entry import expired_value
+    mark = value.get('reference_mark') or {}
+    estimate = value.get('holding_estimate') or value.get('holding_bounds') or {}
+    if estimate.get('asset') != asset or expired_value(estimate, at):
+        return 'NO_CURRENT_VALUE'
+    if not mark or mark.get('observed_ms', 0) > millis(at):
+        return 'NO_MATCHED_REFERENCE'
+    if estimate['currency'] not in {'USD', 'USDC', 'USDT'} or mark['currency'] not in {'USD', 'USDC', 'USDT'}:
+        return 'FX_REQUIRED'
+    horizon = estimate.get('checkpoint') or estimate.get('horizon_days')
+    if not horizon:
+        return 'NO_COMMON_PERIOD'
+    price = Decimal(mark['price'])
+    def rate(n):
+        return dec._amount_text(100 * (Decimal(n) / price - 1))
+    leg = {'valuation': source, 'mark': mark, 'period': horizon, 'value_unit': estimate['currency']}
+    if 'base' in estimate:
+        leg['gross_pct'] = {k: rate(estimate[k]) for k in ('base', 'adverse', 'risk_value') if k in estimate}
+        leg['range_pct'] = {
+            k: {side: rate(v) for side, v in estimate.get('ranges', {}).get(k, dict.fromkeys(('low', 'high'), estimate[k])).items()}
+            for k in ('base', 'adverse')}
+    else:
+        leg['bounds_pct'] = {k: rate(estimate[k]) for k in ('low', 'high')}
+    return leg
+
+
+def planning_scenarios(policy, inputs, paths, at):
+    """Reference sensitivities before fees. No plan-date book, cash yield or probability is implied."""
+    weights = policy['inputs']['weights']
+    unit = policy['currency']
+    if unit not in {'USD', 'USDC', 'USDT'}:
+        return {'gap': 'FX_REQUIRED'}
+    known, gaps = {}, {}
+    for asset in weights:
+        matches = [(k, v) for k, v in inputs.items() if k.startswith('valuation/') and asset in v.get('assets', ())]
+        if len(matches) != 1:
+            gaps[asset] = 'NO_UNIQUE_VALUATION'
+            continue
+        leg = _planning_leg(*matches[0], asset, at)
+        if isinstance(leg, str):
+            gaps[asset] = leg
+        else:
+            known[asset] = leg
+    result = {'basis': 'FROZEN_REFERENCE_BEFORE_COSTS', 'currency': unit, 'cash': 'PAR',
+              'fx': 'FIXED_USD_PARITY', 'legs': known, 'gaps': gaps}
+    periods = {v['period'] for v in known.values()}
+    if len(periods) != 1:
+        return {**result, 'gap': 'INCOMPARABLE_PERIODS' if periods else 'NO_MEASURED_LEG'}
+    result['period'] = periods.pop()
+    points = {a: v for a, v in known.items() if 'gross_pct' in v}
+    unknown = sorted(weights.keys() - points.keys())
+    result['unpriced'] = unknown
+    result['covered_weight_pct'] = dec._amount_text(sum((Decimal(str(weights[a])) for a in points), Decimal(0)))
+    by_size = {}
+    for size, path in paths.items():
+        legs = {a: Decimal(v) for a, v in path['assets'].items()}
+        residual = sum((legs[a] for a in unknown), Decimal(0))
+        measured = {'unpriced_principal': dec._amount_text(residual)}
+        for case in ('base', 'adverse'):
+            parts = {a: legs[a] * Decimal(v['gross_pct'][case]) / 100 for a, v in points.items()}
+            gain = sum(parts.values(), Decimal(0))
+            data = {'covered_change': dec._amount_text(gain),
+                    'contribution': {a: dec._amount_text(v) for a, v in parts.items()}}
+            if residual:
+                data['unpriced_break_even_pct'] = dec._amount_text(-100 * gain / residual)
+            else:
+                data['gross_vs_cash'] = dec._amount_text(gain)
+            if not any(legs[a] for a in gaps):
+                interval = {side: sum((legs[a] * Decimal((v.get('bounds_pct') or v['range_pct'][case])[side])
+                                        / 100 for a, v in known.items()), Decimal(0)) for side in ('low', 'high')}
+                data['range'] = {k: dec._amount_text(v) for k, v in interval.items()}
+                data['vs_par'] = ('ABOVE' if interval['low'] > 0 else 'BELOW' if interval['high'] < 0
+                                  else 'EVEN' if interval['low'] == interval['high'] else 'CROSSES')
+            measured[case] = data
+        by_size[size] = measured
+    result['by_amount'] = by_size
+    return result
+
+
+def planning_screen(policy, inputs, at):
+    """Small decision-facing projection. A midpoint is a sensitivity, not a suggested contribution."""
+    budget = Decimal(policy['budget'])
+    half = budget / 2
+    paths = monthly_paths(policy['inputs']['weights'], budget, {'amount': half})
+    study = planning_scenarios(policy, inputs, paths, at)
+    screen = {k: v for k, v in study.items() if k not in {'legs', 'by_amount'}}
+    screen['sources'] = {asset: [leg['valuation'], leg['mark']['kind']] for asset, leg in study.get('legs', {}).items()}
+    if study.get('gap'):
+        return screen
+    key = dec._amount_text(budget)
+    screen['vs_cash'] = {case: row['vs_par'] for case, row in study['by_amount'][key].items()
+                         if isinstance(row, dict) and 'vs_par' in row}
+    if study['covered_weight_pct'] == '100' and budget:
+        base = Decimal(study['by_amount'][key]['base']['gross_vs_cash'])
+        screen['base_break_even_total_drag_pct'] = dec._amount_text(100 * base / budget)
+    full = study['by_amount'][key]
+    screen['reference_only'] = planning_summary(study, key)
+    screen['sensitivity'] = {amount: [dec._amount_text(Decimal(row[c]['covered_change']).quantize(Decimal('0.01')))
+                                      for c in ('base', 'adverse')] for amount, row in study['by_amount'].items()}
+    screen['full_contribution'] = {
+        a: [dec._amount_text(Decimal(full[c]['contribution'][a]).quantize(Decimal('0.01')))
+            for c in ('base', 'adverse')] for a in full['base']['contribution']}
+    return screen
+
+
+def planning_summary(study, amount, *, chosen=None, runner=None):
+    """Show exactly which part breaks even. Never describe a partial estimate as the group return."""
+    size = study.get('by_amount', {}).get(amount)
+    if not size or not Decimal(amount) or (not Decimal(study['covered_weight_pct']) and study['gaps']):
+        return None
+    period = study['period']
+    when = str(period) + '天' if isinstance(period, int) else '至' + period[:10]
+    unit = study['currency']
+    prices = '含前收的参考价' if any(v['mark']['kind'] == 'PRIOR_CLOSE' for v in study['legs'].values()) else '冻结参考价'
+    assumptions = f'按{prices}、固定汇率和现金面额试算，'
+    prefix = assumptions + f'基准 {amount} {unit} 的{when}费前'
+    base, adverse = size['base'], size['adverse']
+    if (chosen is not None and runner is not None and not Decimal(size['unpriced_principal'])
+            and chosen in study['by_amount'] and runner in study['by_amount']):
+        def difference(case):
+            returns = study['by_amount']
+            return (Decimal(returns[chosen][case]['gross_vs_cash'])
+                    - Decimal(returns[runner][case]['gross_vs_cash']))
+        return (assumptions + f"首选 {chosen} 比次选 {runner} {unit} 的{when}费前损益差为"
+                f"基础 {difference('base'):+.2f}、压力 {difference('adverse'):+.2f} {unit}。")
+    if Decimal(size['unpriced_principal']):
+        names = '、'.join(study['unpriced'])
+        if 'range' in base and 'range' in adverse:
+            def span(row):
+                return f"{Decimal(row['range']['low']):+.2f} 至 {Decimal(row['range']['high']):+.2f}"
+            return prefix + f'基础及压力损益区间为 {span(base)}、{span(adverse)} {unit}。'
+        return (prefix + f"可估部分损益为基础 {Decimal(base['covered_change']):+.2f}、"
+                f"压力 {Decimal(adverse['covered_change']):+.2f} {unit}，{names} 合计需回报 "
+                f"{Decimal(base['unpriced_break_even_pct']):+.2f}%、"
+                f"{Decimal(adverse['unpriced_break_even_pct']):+.2f}% 才分别打平。")
+    return (prefix + f"损益为基础 {Decimal(base['gross_vs_cash']):+.2f}、"
+            f"压力 {Decimal(adverse['gross_vs_cash']):+.2f} {unit}。")
+
+
 def monthly_preview(db, run, market, policy, inputs, request):
     budget = Decimal(policy['budget'])
     amounts = [dec._decimal(n, 'monthly alternative') for n in request.get('amounts', [])]
@@ -435,7 +576,8 @@ def monthly_preview(db, run, market, policy, inputs, request):
     # missing. This read never establishes execution or a decision.
     evidence = dec._evidence(request.get('evidence', []), required=False)
     view = monthly_spot(db, run, market, policy, inputs, paths, evidence)
-    return {'policy_paths': paths, 'current_spot': view or {'gap': 'NO_DIRECT_SPOT_COVERAGE'}}
+    return {'policy_paths': paths, 'current_spot': view or {'gap': 'NO_DIRECT_SPOT_COVERAGE'},
+            'reference_scenarios': planning_scenarios(policy, inputs, paths, run['known_at'])}
 
 
 def same_horizon(a, b):
