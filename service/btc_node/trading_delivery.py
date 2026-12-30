@@ -334,6 +334,23 @@ def report_base(db, destination, *, identity_only=False, stored=False):
                                 if k not in ('shorten', 'deduplicated')}
     if 'feedback_assessment' in record:
         base['feedback_assessment'] = record['feedback_assessment']
+    if not stored and not base.get('limited'):
+        terms = base.get('allocation_terms') or {}
+        spot = terms.get('spot') or {}
+        joint = base.get('portfolio_conclusion') or {}
+        shown_choice = (joint.get('choice') or {}).get('spot') or {}
+        if (spot.get('decision') == shown_choice.get('decision') and shown_choice.get('release_preferences')
+                and joint.get('source') in base['decisions']):
+            # Older editions showed the release terms but omitted them from the spot comparison fields.
+            missing = {key: shown_choice[key] for key in ('release_preferences', 'also_holding')
+                       if key not in spot and key in shown_choice}
+            if missing:
+                restored = {**spot, **missing}
+                action = trading_portfolio.spot_action(restored)
+                section = trading_report.displayed_modules(base).get('allocation', {}).get('spot', '')
+                lead = trading_report.portfolio_lead(joint) if joint.get('placement') == 'lead' else ''
+                if action in section or action in lead:
+                    base['allocation_terms'] = {**terms, 'spot': restored}
     # The receipt preceding a cutover may have shown the constraints
     # without storing their comparison keys. Recover those facts solely
     # from the exact adopted decision behind the actual display.

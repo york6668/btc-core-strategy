@@ -246,7 +246,9 @@ def add_spot_decision(portfolio, public_sections, order, terms, allocation):
     if not spot:
         return
     order.insert(order.index(POSITION_SUBJECT) if POSITION_SUBJECT in order else len(order), 'spot')
-    terms['spot'] = {'kind': 'SPOT', **_fields(spot, ('decision', 'reductions', 'unresolved_assets', 'assessments', 'sale_terms'))}
+    terms['spot'] = {'kind': 'SPOT', **_fields(spot, (
+        'decision', 'reductions', 'unresolved_assets', 'assessments', 'sale_terms',
+        'release_preferences', 'also_holding'))}
     action = spot_action(spot)
     reason = spot['reason']
     public = {line for section in ('market', 'crosschecks')
