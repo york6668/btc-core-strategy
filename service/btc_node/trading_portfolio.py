@@ -670,10 +670,13 @@ def _release_preference(review, view, valuation, fields, at):
     holding = view['holdings'][asset]
     economic = view.get('economic_exits', {}).get(asset) or {}
     route = view['sale_capacity'].get(asset, {}).get('non_spot', {}).get(offer['route']) or {}
+    sample = economic.get('comparison_only') if offer['route'] == 'earn' else None
+    if sample and sample.get('basis') == 'SAME_CENT_ONLY':
+        route = {**sample, 'as_of': sample['product_at']}
     qty = decisions._decimal(offer['quantity'], 'economic quantity')
     floor = decisions._decimal(offer['minimum_net_usd'], 'economic minimum net USD')
     if (not economic or not route.get('requires') or not route.get('as_of') or millis(route['as_of']) > millis(at)
-            or holding.get('quantity_basis') != 'VERIFIED_WALLETS' or holding.get('newer_component_change')
+            or (not sample and holding.get('quantity_basis') != 'VERIFIED_WALLETS') or holding.get('newer_component_change')
             or not 0 < qty <= min(Decimal(route['wallet_units']), Decimal(economic['quantity'])) or floor <= 0):
         raise Conflict('只比较当前已核非现货钱包内的真实数量和正数净回款门槛，不能当作可售或已到账')
     why = decisions._text(review.get('robustness'), 'why the economic threshold compensates lost future use')
@@ -694,7 +697,7 @@ def _release_preference(review, view, valuation, fields, at):
                'minimum_net_usd': decisions._amount_text(floor)}
     return {**source, 'release': release, 'robustness': why, 'comparison': economic,
             'reference_amount_usd': decisions._amount_text(qty * Decimal(economic['reference_usd'])),
-            'execution': 'RELEASE_REQUIRED'}
+            'execution': 'RECONCILE_BEFORE_RELEASE' if sample else 'RELEASE_REQUIRED'}
 
 
 def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None):

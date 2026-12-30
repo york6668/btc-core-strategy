@@ -160,6 +160,8 @@ MiniMax 和智谱先读 `driver_requests[名称].operating_test.statement`。当
 
 ## 定投与存量
 
+上一费率周期的同一交易对只供 fee_sensitivity。比较采用本轮有效盘口、原权重及上周期签名费率，保留当期交易费缺口。不得报为可成交净额。comparison_only 保留理财钱包与活期产品两份签名读数。仅在差额低于半美分、总值同一美分且无其他余额时，用两者较小值比较同量持有与释放。实际归属、可赎与可用另核，LD 凭证不叠加。
+
 核过个人工作表后跨单元用 `const s=await h.pricingMenu()` 取当前组名、原键与有效期。过期仅刷新可选组，报价另核原键和本轮变化。索引不含余额、金额、报价或决定。按所选范围用 `const {p,q,monthly}=await h.pricing(标签,s.key,{baskets,funds,amounts,protect,refresh})` 一次核对。比价前仍按原键重取当前完整资料。只有同一单元已取得 p 时可直接传 p。未读、过期、取样或提交后须重新读工作表核变化。按需提供现货组、美元基金组、各定投组的金额字符串数组映射、是否同时比较保护以及是否主动复价。返回 p、q、monthly 与分次读取相同。不得借用前一工作视图的余额、权重、币种或盘口。缺直接盘口的定投组仍可独立核相同预算下的配置取舍。
 
 先核本轮有效政策、账户和原安排中的风险及恢复条件。上次判断还缺哪项事实，当前有什么新进展、已到的核实时点或实际行动需要它，先确定再查。同一缺口无新证据时沿用原限制。
@@ -205,6 +207,8 @@ review_targets 列出其余目标。若有 also_due，按决策方法检查其�
 加密和股票代币定投用 `trading.personal {monthly_comparison:{subject,amounts,evidence,research_amounts?}}` 核当轮直购试算。amounts 列部分金额字符串，evidence 列本轮各腿盘口的 source，采纳时给该定投成员同一批证据。按 current_spot.full_minus 区分扣费后已估部分、缺值部分的打平要求和取整留存。读取 current_spot.summary 与各档数据核差额。comparison_at_price.gap 只写缺什么、影响和改判依据，不手填成对金额。未估部分保留打平要求。计划日另外取价。
 
 美股收盘按[有效决定](effective-decisions.md)核两次日线与当期账户。若有 confirmed_source，一并核本轮 source、原取证时间和有效期。复权数据只用到 periods_through。缺少交叉确认时不沿用旧价。
+
+economic_exits 的 wallet_tests 以各钱包本身的数量核算。spot_free 只含已核可用现货，仍须对照未结订单、实际盘口和交易限制。earn 的 planning_ceiling 已含在钱包内，margin 另核担保用途，bot 另核解冻和返还。在参考价扣除已核卖方费率的金额仅供情景比较，未包含转出成本或滑点。用实际报价才能确定执行净额。历史奖励用 receipts 或 observation.booked_reward 中各资产的实际起止与入账天数。没有记录的日期不能据此判作无收益，不得用当前余额反推历史收益率。
 
 月度三组按原配比评估。另用 trading.portfolio_decision 顶层 `spot_discipline={reason,assessments:{名称:{assets,decision,…}}}` 评估存量。用对象按名称索引，assets 数组确定实际范围。每项给 decision，取 HOLD、REDUCE、PREFER_REDUCTION、UNRESOLVED 之一。服务从逐项动作汇总，勿交 spot_discipline.decision。减持给 reductions、cases。按 work.spot.assessment_scope.required 全覆盖一次，by_valuation 给每项有价格依据的实际持仓。对无公开参考价或 work.regular_closes 已证实收盘的品种，不用收盘价替代盘口。按 by_account_mark[source][asset] 单项核数量、账户标价、两项情景变化和原 holding_case。有 index_proxy 时按原值明填，写明只共用同指数变动率，另核跟踪差异。账户标价只用于比较现有敞口，两项变化未扣处置成本。若即使缺少可成交价也能判断维持，单项写 basis=ACCOUNT_MARK、decision=HOLD 和对应 source，h.portfolio 绑定该轮原 assessment。交代费用、放弃的收益、不确定性是否影响取舍及改判条件。边界可能反转就待核。不能用它支持增减仓或代替成交价。`h.spotOptions(p)` 按实际持仓列当轮可用依据。only 是该依据可支持的动作上限，仍须独立判断。未匹配估值时，若现货标价经稳定币折美元，须核同轮取得的两份报价、最后成交时点及折算结果。仅用于规模判断时，最早观测至最后接收限 60 秒，折算行情的最后成交可略早于采集开始。逐项及零星项合计均严格低于 0.005 美元才列入 observed_size。不放宽可成交价、资金或其他估值时效。无估值的 observed_size 仅在独立判定因金额微小维持时可选 basis=OBSERVED_SIZE，省略 source、quote，仍写判断、反证、备选、代价、限制和改判条件。其他缺口只让相应资产未决。逐项结合 trading.personal.spot_holdings 与冻结的持有理由。减持逐项算清可卖量、风险减少、回款用途与放弃的收益。候选撤销、池用尽或无补仓主体时仍作此决定。存量对应 IMPAIRED 时用受损原证据复核，和 UNRESOLVED 一样在逐项 assessments 中写 report_impact。
 
@@ -330,7 +334,7 @@ conclusion 写唯一首选和动作，choice.reason 写使它胜过备选的事�
 
 samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价。现货与同量空单的组合按相同时间网格核最大回撤。这里不含费用、滑点和资金费，区间内的峰谷可能漏掉。实际资金费按原窗口独立核，条件不足时不计完整净结果。MEASURED 只确认这次观察已登记，不表示执行条件已经改变。
 
-现价判断先行。读取 `trading.personal` 的 protection_due，由 `await h.sample(item)` 按原实收和截止逐版取样。当前同一运行已取的原件直接在 items[].sample，复核时使用原件。只有仍待测且没有原件时才将原 comparison 交给 `trading.book_quote` 的 BTCUSDT-PERP。遇 sample_gap 核原操作，不重复取。核对费用、实际限制及改判依据后用 `await h.measured(标签,item,解释)` 绑定原件提交 MEASURED，查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
+现价判断先行。protection_due.next_due_at 表示已实收且仍有效的最近一项未来复评时刻。未到期先做独立判断。若本轮必须核实、当前风险与交付允许且距到期不超过 90 秒，可用 `const {p,items}=await h.protectionAt(原 next_due_at)` 按该时点一次等待再取，核对当前 items 及历史缺口。已有到期项、时间不符或超出本次等待范围时直接返回，不能反复读表等整点。读取 `trading.personal` 的 protection_due，由 `await h.sample(item)` 按原实收和截止逐版取样。当前同一运行已取的原件直接在 items[].sample，复核时使用原件。只有仍待测且没有原件时才将原 comparison 交给 `trading.book_quote` 的 BTCUSDT-PERP。遇 sample_gap 核原操作，不重复取。核对费用、实际限制及改判依据后用 `await h.measured(标签,item,解释)` 绑定原件提交 MEASURED，查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
 
 日报另用同一 performance 指定 kind=SPOT，逐项核实收中存量续持与减持的原期限，按原组合 target 和 condition_id 登记已到期的每单位对照。缺独立估值、只有相关产品、未到期或费用不全的分开说。价格代理和未核实可卖数量不作已实现净回报。
 
@@ -474,6 +478,8 @@ samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价�
 
 ## 公开提交
 
+BNB.gas_sample 与质押原件绑定到同一已确认区块。按回执的实际耗气量乘有效气价计入执行费，核交易总数、顺序和区块总耗气量。仅证明该区块的原币付费活动。它和以美元计量的网络费用期间不同，不能外推日收入、常驻余额、销毁量或持币价值。晚于行情截止的区块按链上实际时间标明。TRX.network_activity 是按完整 UTC 日核实的活跃地址与交易笔数，地址数不代表独立人数或付费人数。用同日期发行、销毁、净发行和质押变化交叉验证。最近 7 日与此前 83 日按日均比较，同期缺失的指标不互相推算。
+
 港股同窗比较取 h.inputs(v,'标的.listed_minute') 的原股、代币、港元兑美元、USDT 兑美元和常规时段原件。price_ratio 是同一分钟内一枚代币折港元价格除以一股港元价的外界，使用四条区间的相反端点。先看 from、until、cutoff_lag_minutes 与成交覆盖，缺成交不填前值。不把分钟范围当作同时可成交价差。HISTORICAL_CONVERSION_UNIT 只证明上市资料曾公布的换股单位。单独核发行人、权属、返还、当期转换限制、交易和退出成本。不得用它们直接判定产品溢价可兑现或消除个人风险。
 
 逐产品核估值、主要反证与前轮实测。driver_requests 绑定本轮经营事实，提交 value_drivers.test、return_basis、return_pct 及可补证的 gaps。已经自动绑定的事实无需抄写。仅在 progress.action 为 REUSE_UNCHANGED_FINDINGS 且核对过原缺口后，reviewed 可加 value_drivers.reuse_gaps=true 替代 gaps。CHANGE_BASIS 时更换未解决的估值方法。用 TRX 的历史发行与流通、BFUSD 实测折溢价分别评价用途与风险，只有成交数据不能推断产品偿付和赎回。
@@ -505,7 +511,7 @@ decision_reviews 中 RECHECK 需按新证据或到期事实复核，已到期且
 
 h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济退出测算时，robustness 要对比已核数量按较有利条件释放的价值、保留用途及主要损失，不能用存量成本或缺报价直接推导持有。
 
-核前轮 decision_reviews、本轮经济边界及首次补查结果。用现有材料选首选和次选，能定部分金额先定。仅无法排序才留局部未决，按表内 decision_exceptions 记录独立核验依据、最强反证、可测翻转点与到期核实。给 exception.if_clear={more,less}，假定可支付可退出，分别解释增加或保留、减少或放弃敞口的实证。exception.conflict={more,less,balance} 两项各用 observations 的本组不同实测键，至少一个属于争议资产，holding_only 只可用于存量。balance 明确实测边界为何连缩量或附条件都分不出首选。不可用假定收益高就保留的循环解释。只有关键资产不足两项实证，或权属、本金、敞口本身有争议时，用 conflict={missing,alternative,balance} 写关键缺失、实际替代取证结果和边界。共用原件可以，反证须对应各组实际得失。已有方向的执行障碍不改方向。
+核前轮 decision_reviews、本轮经济边界及首次补查结果。先把真实的支付与退出限制放在一边，判断现时价值、用途与补偿。证明返还或本金本身有争议需点明缺的具体权利、独立替代核验和对应损失如何改变首选，用 conflict={missing,alternative,balance}。历史收益、标价、业绩和可售余量均不能单独证明返还权。用现有材料选首选和次选，能定部分金额先定。仅无法排序才留局部未决，按表内 decision_exceptions 记录独立核验依据、最强反证、可测翻转点与到期核实。给 exception.if_clear={more,less}，假定可支付可退出，分别解释增加或保留、减少或放弃敞口的实证。exception.conflict={more,less,balance} 两项各用 observations 的本组不同实测键，至少一个属于争议资产，holding_only 只可用于存量。balance 明确实测边界为何连缩量或附条件都分不出首选。不可用假定收益高就保留的循环解释。只有关键资产不足两项实证，或权属、本金、敞口本身有争议时，用 conflict={missing,alternative,balance} 写关键缺失、实际替代取证结果和边界。共用原件可以，反证须对应各组实际得失。已有方向的执行障碍不改方向。
 
 有可核损失的 OPEN_RISK 可按 marginal_risk 比较少投金额或额外首批的边际得失。风险只支持经本人敞口、替代用途和持有期比较后的自主选择。月度 CONTINUE 选足额给 risk_acceptance，部分给 amount_basis、material_risk、reason 和 comparison_at_price.ranking_basis。补仓组可用 h.tactical(p,月度组名,组判断,q)，需要金额时显式给已核 sizes。选 WAIT 需证明优于小额参与，不得以缺某腿估值、未开市或支付条件不齐推断。economic_exits 的标价扣费只作有利退出对照，WALLET_USE 单项 HOLD 需独立给 robustness。非现货有独立经济依据支持减持但执行受限时，用 PREFER_REDUCTION、release={route,quantity,minimum_net_usd}、robustness 和 report_impact。只用该钱包已核数量，解释净额门槛与放弃持有用途。选择本品种估值 source 或有独立用途证据的 WALLET_USE，不填 reductions 或 cases。
 

@@ -649,13 +649,16 @@ def flexible_available(item):
     return {'as_of': at, 'balances': balances}
 
 
+def spot_fee_day_start(at):
+    cutoff = millis(at)
+    return cutoff - (cutoff - 8 * 3_600_000) % 86_400_000
+
+
 def current_spot_fee(fee, at):
     """Use a main-account observation only within its own 08:00 UTC fee assessment day."""
     if not fee or fee.get('scope') != 'MAIN' or not fee.get('as_of'):
         return False
-    cutoff = millis(at)
-    start = cutoff - (cutoff - 8 * 3_600_000) % 86_400_000
-    return start <= millis(fee['as_of']) <= cutoff
+    return spot_fee_day_start(at) <= millis(fee['as_of']) <= millis(at)
 
 
 def received_fee_known(fee):

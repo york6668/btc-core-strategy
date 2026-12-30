@@ -1,5 +1,5 @@
 """Size whole-basket additions against one dated, reconciled stablecoin balance."""
-from decimal import Decimal, ROUND_DOWN, ROUND_FLOOR, ROUND_CEILING
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_FLOOR, ROUND_CEILING
 from zoneinfo import ZoneInfo
 
 from . import trading_comparison, trading_decisions as decisions, trading_entry, trading_topup as topup, trading_recovery
@@ -270,6 +270,39 @@ def direct_pairs(basket, funds, at):
     return pairs
 
 
+def prior_fee_sensitivity(basket, funds, at):
+    """One previous assessment day can price a sensitivity, never an executable fee."""
+    from .binance_ledger import spot_fee_day_start
+    weights = basket.get('weights') or {}
+    unit = basket.get('currency')
+    if unit not in ('USDC', 'USDT') or not weights:
+        return
+    start = spot_fee_day_start(at)
+    total = weighted = Decimal(0)
+    previous = False
+    legs = {}
+    for asset, weight in weights.items():
+        pair = asset + unit
+        fee = (funds.get('spot_fees') or {}).get(pair) or {}
+        if (fee.get('scope') != 'MAIN' or fee.get('source') != 'MACOS_KEYCHAIN'
+                or fee.get('taker_pct') is None or not fee.get('as_of')):
+            return
+        try:
+            when = millis(fee['as_of'])
+            rate, share = Decimal(str(fee['taker_pct'])), Decimal(str(weight))
+        except (ValueError, TypeError, InvalidOperation, OverflowError):
+            return
+        if (not start - 86_400_000 <= when <= millis(at) or not rate.is_finite() or not 0 <= rate < 100
+                or not share.is_finite() or not 0 < share <= 100 or not received_fee_known(fee)):
+            return
+        previous |= when < start
+        total += share
+        weighted += share * rate
+        legs[asset] = {'pair': pair, 'as_of': fee['as_of'], 'taker_pct': amount_text(rate)}
+    if previous and total == 100:
+        return {'basis': 'PRIOR_FEE_SENSITIVITY', 'weighted_pct': amount_text(weighted / 100), 'legs': legs}
+
+
 def spot_comparisons(policy, selected, at):
     """A missing terminal value can still be priced in reverse at current spot depth."""
     if (not policy or policy['inputs'].get('opportunity_basis') != 'DISCOUNT_RECOVERY'
@@ -279,6 +312,9 @@ def spot_comparisons(policy, selected, at):
     groups = {}
     for key, basket in policy['baskets'].items():
         pairs = direct_pairs(basket, funds, at)
+        prior = None if pairs else prior_fee_sensitivity(basket, funds, at)
+        if prior:
+            pairs = {a: leg['pair'] for a, leg in prior['legs'].items()}
         if not pairs:
             continue
         terms = topup.basket_valuations(selected, basket)
@@ -286,6 +322,7 @@ def spot_comparisons(policy, selected, at):
         if not pairs.keys() <= covered:
             continue
         groups[key] = {'pairs': pairs, 'book_quote': {'basket': key},
+                       **({'fee_sensitivity': prior} if prior else {}),
                        'missing_values': sorted(value_gaps(terms, basket, at))}
     return groups
 
@@ -479,7 +516,12 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
                decision_case=None, fees=None, recovery=False, loss=None, only_requested=False):
     if not isinstance(sizes, list):
         raise ValueError('supply candidate sizes as a list of {pct,cost_pct,cost_basis}')
-    if not sizes and not (recovery and (fees or offer) and Decimal(cash.get('base') or '0')):
+    prior = None
+    if (recovery and not fees and not offer and books and books.keys() == basket['weights'].keys()
+            and all(isinstance(s, dict) and set(s) == {'pct'} for s in sizes)
+            and all(q['offer']['currency'] == basket['currency'] for q in books.values())):
+        prior = prior_fee_sensitivity(basket, funds, at)
+    if not sizes and not (recovery and (fees or offer or prior) and Decimal(cash.get('base') or '0')):
         return []
     if cash['base'] is None or 'cost_account' not in funds:
         raise Conflict('a measured size needs confirmed spendable cash and the bound account')
@@ -491,14 +533,17 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
     model = fees or (offer or {}).get('fee_terms')
     if model and any(q['offer']['currency'] != model['legs'][a]['currency'] for a, q in quotes.items()):
         raise Conflict('use fees for the same pair and settlement currency as the execution book')
-    estimate = None
+    estimate = Decimal(prior['weighted_pct']) if prior else None
     if recovery and not model and sizes and all(isinstance(s, dict) and s.get('cost_pct') is not None for s in sizes):
         rates = {decisions._decimal(s['cost_pct'], 'indicative entry cost') for s in sizes}
         if len(rates) == 1 and max(rates) < 100:
             estimate = rates.pop()
     band = trade_band(basket, quotes, model, funds, base, estimate) if recovery else {}
+    basis = '按同份盘口、下单步长、实际费率和剩余资金测算' if model else '沿已给费率假设，仅供比较'
+    if prior:
+        basis = '按上一费率周期主账户原件及本轮盘口、步长测算，仅供敏感性比较，不代表当期费率或可成交净额'
+        sizes = [{**s, 'cost_pct': prior['weighted_pct'], 'cost_basis': basis} for s in sizes]
     if recovery and band.get('minimum') and not only_requested:
-        basis = '按同份盘口、下单步长、实际费率和剩余资金测算' if model else '沿已给费率假设，仅供比较'
         if band.get('indicative_rules'):
             basis = '按美股盘口、原股步长和 USDC 限额折算，仅供比较，待核美元下单规则'
         sizes = measured_sizes(sizes, band, cash, basis)
@@ -546,6 +591,7 @@ def size_cases(funds, basket, terms, cash, at, sizes, *, offer=None, offered_pct
                  if price_legs else None)
         cases.append({**row, 'pct': amount_text(pct), 'cost_pct': amount_text(cost), 'cost_basis': item['cost_basis'],
                       **({'cost_sensitivity': sensitivity} if sensitivity else {}),
+                      **({'fee_sensitivity': prior} if prior else {}),
                       'estimated_cost': amount_text(amount * cost / 100),
                       'charges': charges, 'fee_basis': {a: f['scope'] for a, f in model['legs'].items()} if model else 'ESTIMATE',
                       'decision_case': view['decision_case'], 'net_returns_pct': view['net_returns_pct'],

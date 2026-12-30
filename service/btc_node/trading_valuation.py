@@ -114,6 +114,7 @@ def requests(snapshot):
                  'quote': str(mark)} if mark is not None and source else None
         out[asset] = {'entry': entry, 'drivers': list(fields), 'available': sorted(item), 'currency': 'USDT',
                       **({'listed_comparison': item['listed_minute']} if item.get('listed_minute') else {}),
+                      **({'gas_sample': item['gas_sample']} if item.get('gas_sample') else {}),
                       'price': mark, 'observed': observed, 'source': source, 'basis': basis,
                       'fee_exclusive_break_even': mark,
                       'unit': 'USDT', 'per_unit': asset,
@@ -327,6 +328,20 @@ def assess(db, asset, raw, sources, valuation, at):
             if report and (report['source'] not in sources or millis(report['known_at']) > millis(at)):
                 raise Conflict('the operating comparison needs its exact available original')
         output['operating_test'] = test
+    if sample := raw.get('gas_sample'):
+        from .economic_inputs import _stake
+        from .network_activity import gas_sample
+        if asset != 'BNB' or sample.get('source') not in sources or sample.get('finality') not in sources:
+            raise Conflict('bind BSC execution receipts and the finalized staking block together')
+        doc, stake = (db.value(sample[k]['digest'].removeprefix('sha256:')) for k in ('source', 'finality'))
+        point = _stake(stake)
+        original = gas_sample({**doc, 'retrieved_at': doc['known_at']}, doc['observed_at'])
+        if (doc.get('source') != 'BNB gas_sample' or max(millis(x['known_at']) for x in (stake, doc)) > millis(at)
+                or millis(original['chain_as_of']) != millis(doc['observed_at'])
+                or any(point[k] != original[k] for k in ('block', 'block_hash', 'chain_as_of'))
+                or any(v != sample.get(k) for k, v in original.items() if k != 'after_market_cutoff')):
+            raise Conflict('fee sample differs from the original finalized BSC block')
+        output['gas_sample'] = sample
     if pair := raw.get('listed_comparison'):
         if (pair.get('basis') != 'TRADED_MINUTE_BEFORE_COSTS' or millis(pair['until']) > millis(at)
                 or len(pair['sources']) != 4 or any(ref not in sources for ref in

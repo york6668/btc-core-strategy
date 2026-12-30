@@ -13,7 +13,149 @@ from .codec import Conflict, millis, utc
 from . import trading_decisions as dec
 
 
-def economic_exits(view, snapshot, at):
+def _release_tests(routes, qty, mark, fees):
+    # Compare the verified slice on its own. A planning ceiling is neither
+    # a confirmed redemption nor a second balance to add to that wallet.
+    def test(units):
+        gross = units * mark
+        return {'units': dec._amount_text(units), 'gross_usd': dec._amount_text(gross),
+                'after_seller_fee_usd_at_mark': {k: dec._amount_text(gross * (1 - Decimal(v['taker_pct']) / 100))
+                                                 for k, v in fees.items()}}
+    result = {}
+    if routes.get('free') is not None and 0 < (units := Decimal(routes['free'])) <= qty:
+        result['spot_free'] = {**test(units), 'gaps': routes.get('gaps', [])}
+    for key, wallet in routes['non_spot'].items():
+        units = Decimal(wallet['wallet_units'])
+        if not 0 < units <= qty:
+            continue
+        result[key] = {**test(units), 'requires': wallet['requires']}
+        if key == 'earn' and wallet.get('planning_ceiling') is not None:
+            ceiling = Decimal(wallet['planning_ceiling'])
+            if 0 <= ceiling <= units:
+                result[key]['planning_ceiling'] = dec._amount_text(ceiling)
+            result[key]['wallet_minus_products'] = wallet.get('wallet_minus_products')
+        if key == 'margin':
+            result[key]['eligible'] = wallet.get('eligible')
+    return result
+
+
+def _earn_sensitivity(view, account, asset, at):
+    """Value two neighboring signed readings. Neither is a reconciled balance."""
+    from . import binance_prices, trading_accounts
+    from .trading_portfolio import _size_conversion
+    spot = (account.get('scopes') or {}).get('main_spot') or {}
+    web = account.get('web') or {}
+    api = web.get('main_api') or {}
+    wallets, flexible = (api.get(k) or {} for k in ('wallets', 'flexible'))
+    bots = web.get('trading_bots') or {}
+    balances = (spot.get('view') or {}).get('balances') or {}
+    if ((spot.get('wallet_gaps') or {}).get(asset) != 'EARN_EXCEEDS_WALLET'
+            or spot.get('tool') != 'BINANCE_API_READONLY' or spot.get('status') != 'CURRENT'
+            or spot.get('arguments') != {'scope': 'spot.account'} or not spot.get('receipt_digest')
+            or not account.get('account_window_start') or account['account_window_start'] != view.get('account_window_start')
+            or asset in balances or asset in (bots.get('assets') or {}) or bots.get('gap')
+            or bots.get('channel') != 'MACOS_KEYCHAIN' or bots.get('as_of') != wallets.get('as_of')
+            or view['holdings'][asset].get('newer_component_change')):
+        return
+    start = millis(account['account_window_start'])
+    for doc in (wallets, flexible, spot):
+        if (not doc.get('requested_at') or not doc.get('as_of') or doc.get('gap')
+                or not start <= millis(doc['requested_at']) <= millis(doc['as_of']) <= millis(at)):
+            return
+    rows = wallets.get('rows') or {}
+    if ({k for k, row in rows.items() if asset in (row.get('assets') or {})} != {'Earn'}
+            or any('LD' + asset in (row.get('assets') or {}) for row in rows.values())
+            or not 0 <= millis(flexible['as_of']) - millis(wallets['as_of']) <= 60_000):
+        return
+    product = [p for p in (flexible.get('rows') or {}).values() if p.get('asset') == asset]
+    position = (view.get('risk_account') or {}).get('cost_account', {}).get('positions', {}).get(asset, {})
+    if (not product or not position.get('price_usd') or not position.get('mark_as_of')
+            or not _size_conversion(view, asset, position, binance_prices.spot_book_url(asset + 'USDT'), at)):
+        return
+    certificate = balances.get('LD' + asset) or {}
+    price = Decimal(position['price_usd'])
+    wallet = Decimal(rows['Earn']['assets'][asset]['quantity'])
+    total = sum(Decimal(p['quantity']) for p in product)
+    shares = Decimal(certificate.get('free') or '0') + Decimal(certificate.get('locked') or '0')
+    difference = (total - wallet) * price
+    if (not 0 <= shares <= wallet or wallet <= 0 or not 0 < difference < trading_accounts.HALF_CENT_USD
+            or round(total * price, 2) != round(wallet * price, 2)):
+        return
+    return {'basis': 'SAME_CENT_ONLY', 'wallet_units': dec._amount_text(wallet),
+            'product_units': dec._amount_text(total), 'reference_usd': dec._amount_text(price),
+            'product_gross_usd': dec._amount_text(total * price), 'difference_usd': dec._amount_text(difference),
+            'wallet_at': wallets['as_of'], 'product_at': flexible['as_of'],
+            'requires': ['VERIFY_WALLETS', 'REDEMPTION_LIMIT', 'NET_RECEIPT', 'SPOT_CREDIT']}
+
+
+def price_stress(snapshot, asset, at):
+    """A recorded price move is a sensitivity for the same product, never its forward value."""
+    symbol = asset + 'USDT'
+    row = snapshot.get('holding_inputs', {}).get(asset, {}).get(symbol) or {}
+    move = row.get('price_moves') or {}
+    if (not row.get('source') or row.get('symbol') != symbol or row.get('quote') != 'USDT'
+            or move.get('basis') != 'TRADED_UTC_CLOSE_USDT' or not move.get('to')
+            or row.get('day') != move['to'] or not 0 < (utc(at).date() - date.fromisoformat(move['to'])).days <= 2
+            or not 7 <= move['days'] <= 90):
+        return None
+    return {**move, 'source': row['source']}
+
+
+def residual_test(screen, weights, snapshot, at):
+    """Test the measured break-even against the same unpriced instruments.
+
+    Keep the legs together on the actual window. Short observations and
+    different day-ends cannot establish a return over the planning horizon.
+    """
+    increment = screen.get('increment') or {}
+    names = increment.get('unpriced') or []
+    if not names or not increment.get('unpriced_break_even_pct'):
+        return
+    readings = {a: price_stress(snapshot, a, at) for a in names}
+    if not all(readings.values()):
+        return
+    windows = {(p['from'], p['to'], p['days']) for p in readings.values()}
+    if len(windows) != 1:
+        return
+    start, end, span = windows.pop()
+    total = sum(Decimal(str(weights[a])) for a in names)
+    if total <= 0:
+        return
+    # This is the observed return of the original residual proportions
+    # within their own USDT quote. The other legs remain scenarios.
+    weighted = sum(Decimal(str(weights[a])) * Decimal(v['change_pct']) for a, v in readings.items()) / total
+    result = {'from': start, 'to': end, 'days': span, 'observed_usdt_pct': dec._amount_text(weighted),
+              'legs': {a: {'weight': weights[a], 'source': v['source'], 'change_pct': v['change_pct']}
+                       for a, v in readings.items()},
+              'basis': 'HISTORICAL_SHOCK_BEFORE_FX_AND_COSTS', 'matched_horizon': span == increment.get('period')}
+    if result['matched_horizon']:
+        result['distance_to_par_pp'] = {k: dec._amount_text(weighted - Decimal(x))
+                                        for k, x in increment['unpriced_break_even_pct'].items()}
+    return result
+
+
+def _retention_stress(series, quantity, mark, base, costs, asset):
+    dollars = quantity * mark
+    changes = {k: dec._amount_text(dollars * Decimal(series[k + '_pct']) / 100)
+               for k in ('change', 'low_vs_last', 'high_vs_last')}
+    result = {**series, 'at_exposure_usd': changes}
+    # Historical reward quantities are known payments. Show how small an
+    # adverse move on today's position would offset their current mark.
+    # This is neither a yield nor an assumption that the reward recurs.
+    units = dict(base.get('booked_units') or {})
+    if asset == 'BFUSD':
+        entry = (costs.get('booked_cash_results') or {}).get('BFUSD Daily Reward') or {}
+        if (entry.get('original') or {}).get(asset) is not None:
+            units['BFUSD Daily Reward'] = entry['original'][asset]
+    if units:
+        receipts = sum(Decimal(str(v)) for v in units.values())
+        if receipts > 0:
+            result.update(paid_units_at_mark_usd=dec._amount_text(receipts * mark),
+                          decline_offsetting_paid_units_pct=dec._amount_text(100 * receipts / quantity))
+    return result
+
+
+def economic_exits(view, snapshot, at, *, account=None):
     """Mark an existing exposure and an explicit competing use, not a sale receipt.
 
     An eligible margin balance and an earn position are distinct economic
@@ -23,12 +165,22 @@ def economic_exits(view, snapshot, at):
     x = {}
     for asset, routes in view.get('sale_capacity', {}).items():
         wallets = routes.get('non_spot', {})
-        if not wallets or asset not in view.get('holdings', {}):
+        if asset not in view.get('holdings', {}):
             continue
-        position = _observed_position(view, asset, at=at, size_only=True)
-        if not position:
+        sample = None
+        if wallets:
+            position = _observed_position(view, asset, at=at, size_only=True)
+            if not position:
+                continue
+            qty, mark = Decimal(position['quantity']), Decimal(position['price_usd'])
+        elif account and 'VERIFY_WALLETS' in routes.get('gaps', ()):
+            sample = _earn_sensitivity(view, account, asset, at)
+            if not sample:
+                continue
+            qty, mark = Decimal(sample['wallet_units']), Decimal(sample['reference_usd'])
+            wallets = {'earn': sample}
+        else:
             continue
-        qty, mark = Decimal(position['quantity']), Decimal(position['price_usd'])
         if qty <= 0 or mark <= 0:
             continue
         base = {'quantity': str(qty), 'reference_usd': str(mark), 'gross_usd': dec._amount_text(qty * mark),
@@ -43,12 +195,23 @@ def economic_exits(view, snapshot, at):
                               'after_fee_usd_at_mark': dec._amount_text(qty * mark * (1 - Decimal(pct) / 100))}
         if fees:
             base['release_at_mark'] = fees
+        if sample:
+            base['comparison_only'] = sample
+        else:
+            base['wallet_tests'] = _release_tests(routes, qty, mark, fees)
         costs = (view.get('risk_account') or {}).get('cost_account') or {}
         rewards = {kind: data['original'][asset] for kind, data in (costs.get('booked_cash_results') or {}).items()
                    if kind.startswith('Simple Earn ') and asset in (data.get('original') or {})}
         if rewards:
             base['booked_units'] = rewards
             base['reward_windows'] = costs.get('flexible_reward_windows', [])
+            dates = {k: span for k in rewards if
+                     (span := costs['booked_cash_results'][k].get('reward_observations', {}).get(asset))}
+            if dates:
+                base['receipts'] = dates
+        movement = price_stress(snapshot, asset, at)
+        if movement:
+            base['stress'] = _retention_stress(movement, qty, mark, base, costs, asset)
         inputs = snapshot.get('holding_inputs', {}).get(asset, {})
         series = inputs.get(asset + 'USDT') or {}
         if (asset not in ('BFUSD', 'TRX') or not series.get('day') or
@@ -65,6 +228,7 @@ def economic_exits(view, snapshot, at):
             reward = (costs.get('booked_cash_results') or {}).get('BFUSD Daily Reward')
             if reward:
                 observation['booked_reward'] = {k: reward[k] for k in ('first_at', 'original') if k in reward}
+                observation['booked_reward'].update(reward.get('reward_observations', {}).get(asset, {}))
             observation.update(below_par_days=series.get('below_par_days'),
                                mark_to_par_usd=dec._amount_text(qty * (1 - mark)))
         elif asset == 'TRX' and wallets.get('earn'):
@@ -72,6 +236,10 @@ def economic_exits(view, snapshot, at):
             if supply.get('day') != series['day'] or not supply.get('source') or not supply.get('issuance_90d'):
                 x[asset] = base
                 continue
+            from .network_activity import network_trends
+            trend = network_trends(supply, inputs.get('network_activity') or {})
+            if trend:
+                observation['network'] = trend
             observation['supply'] = {k: supply[k] for k in ('source', 'issuance_7d', 'issuance_90d', 'circulating')
                                      if k in supply}
             for window in ('issuance_7d', 'issuance_90d'):
@@ -161,15 +329,21 @@ def conflict_evidence(market, view, at):
         day = obs.get('day')
         if day and day < utc(at).date().isoformat():
             add(asset, 'below_par_days', obs.get('below_par_days'), 'DAYS_90', obs.get('source'), day, held=True)
+            network = obs.get('network') or {}
+            for field in ('active_addresses', 'transactions'):
+                if network.get('activity_source'):
+                    add(asset, field, {k: network[k][field] for k in ('latest_7d', 'prior_83d')},
+                        'PER_DAY', network['activity_source'], day, held=True)
             add(asset, 'issuance_90d_net_over_stock_pct', obs.get('issuance_90d_net_over_stock_pct'),
                 'PERCENT', (obs.get('supply') or {}).get('source'), day, held=True)
         reward = obs.get('booked_reward') or {}
         if reward.get('first_at') and millis(reward['first_at']) <= millis(at):
             add(asset, 'booked_reward', (reward.get('original') or {}).get(asset), asset,
-                view.get('snapshot'), {'since': reward['first_at']}, held=True)
+                view.get('snapshot'), {k: reward[k] for k in ('first_at', 'last_at', 'observed_utc_days')
+                                       if k in reward}, held=True)
         if terms.get('booked_units') and terms.get('reward_windows'):
             add(asset, 'booked_units', terms['booked_units'], asset,
-                view.get('snapshot'), terms['reward_windows'], held=True)
+                view.get('snapshot'), terms.get('receipts') or terms['reward_windows'], held=True)
     return facts
 
 
@@ -247,6 +421,9 @@ def issues(portfolio, members, *, at=None, observations=None):
                 prior = portfolio.get('decision_review', {}).get(key) or {}
                 grounded = (check.get('conflict') and prior.get('conflict') == check['conflict']
                             and prior.get('observations'))
+            if check.get('issue') in ('RIGHTS', 'PRINCIPAL') and not (check.get('conflict') or {}).get('missing'):
+                errors.append(key + ' 经营、标价或过往收益不能证明权属或本金争议。先假设正常偿付和退出，'
+                              '能排序则保留首选，仅限执行。确属关键事实缺失，说明哪项具体权利或损失、独立替代核验与临界影响')
             if not grounded:
                 errors.append(key + ' 未说明两项现有经济事实为何相抵、改小金额或附条件仍不能排序。先比较有据首选，'
                               '仅实质冲突填 exception.conflict={more,less,balance}，两边分别引本组实测键')
@@ -266,6 +443,9 @@ def issues(portfolio, members, *, at=None, observations=None):
                 errors.append(key + ' 缺已比较档位之间的增量估值或实际覆盖缺口')
             if key.startswith('topup/') and not row.get('entry_test'):
                 errors.append(key + ' 缺首批增量比较或实际覆盖缺口')
+            if (key.startswith('holding/') and check.get('issue') == 'EXPOSURE'
+                    and (row.get('exit_test') or {}).get('quantity')):
+                errors.append(key + ' 已核数量或两份签名数量折算同一美分，重评共同数量。单列对账和执行限制')
             if key.startswith('holding/') and not row.get('exit_test'):
                 errors.append(key + ' 缺同量有利退出与持有的比较或实际覆盖缺口')
         if not check:
@@ -372,6 +552,56 @@ def _opportunity(ex, market, view, at):
     return None
 
 
+def _observed_basis(asset, market, view, at):
+    """Detect materially different evidence, separate from independent observations.
+
+    A new source may answer an old question in the same observation
+    period. Refresh the question immediately without incrementing its
+    independent-sample count for a repeat capture or a changed price.
+    """
+    from .codec import identity
+    data = {}
+    terms = _source(market, asset)
+    drivers = terms.get('value_drivers') or {}
+    for name, fact in (drivers.get('facts') or {}).items():
+        if isinstance(fact, dict) and fact.get('value') is not None:
+            data[name] = {k: fact[k] for k in ('value', 'unit', 'period_start', 'period_end') if k in fact}
+    op = drivers.get('operating_test') or {}
+    if op.get('known_at') and millis(op['known_at']) <= millis(at):
+        data['operating'] = {k: op[k] for k in ('basis', 'period_end', 'change_pct', 'revenue', 'operating_outflow',
+                                                  'equipment_purchases', 'cash', 'bank_debt') if k in op}
+    if drivers.get('gas_sample'):
+        data['measured_gas'] = True
+    listed = drivers.get('listed_comparison') or {}
+    if listed.get('until'):
+        data['listed'] = utc(listed['until']).date().isoformat()
+    estimate = terms.get('holding_estimate') or {}
+    if estimate:
+        data['holding'] = {k: estimate[k] for k in ('asset', 'horizon_days', 'base', 'adverse', 'risk_value')
+                           if k in estimate}
+    # Do not carry private wallet observations into the public stage.
+    economic = (view.get('economic_exits') or {}).get(asset) or {}
+    if economic:
+        data['comparison'] = 'SAME_CENT_ONLY' if economic.get('comparison_only') else 'RECONCILED'
+        if economic.get('stress'):
+            data['stress_day'] = economic['stress']['to']
+        obs = economic.get('observation') or {}
+        if obs.get('day'):
+            data['use'] = [obs['day'], bool(obs.get('network')), obs.get('below_par_days')]
+        if economic.get('receipts'):
+            data['reward_end'] = {k: r.get('last_at') for k, r in economic['receipts'].items()}
+        if (obs.get('booked_reward') or {}).get('last_at'):
+            data['reward_at'] = obs['booked_reward']['last_at']
+    return identity(asset, data) if data else None
+
+
+def _check_scope(market, view, at, assets):
+    # An entry decision must reopen if evidence on another leg changes,
+    # even when the reported gap on the focus instrument is unchanged.
+    return {a: value for a in sorted(assets)
+            if (value := _observed_basis(a, market, view, at))}
+
+
 def _new_sample(current, periods):
     if not current:
         return False
@@ -388,9 +618,10 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
     pending, errors = {}, []
     for key, row, assets in _exception_rows(portfolio, members):
         ex = row['exception']
-        old = prior.get(key) or {}
-        if old.get('asset') != ex['asset'] or old.get('issue') != ex['issue']:
-            old = {}
+        prior_review = prior.get(key) or {}
+        old = prior_review if prior_review.get('asset') == ex['asset'] and prior_review.get('issue') == ex['issue'] else {}
+        evidence = _check_scope(market, view, at, assets)
+        same_basis = bool(evidence and evidence == prior_review.get('observed_basis'))
         current = _opportunity(ex, market, view, at)
         periods = list(old.get('periods', []))
         changed = _new_sample(current, periods)
@@ -407,7 +638,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             errors.append(key + ' 已到复核时间，用 exception.outcome 写本次原来源核查结果，勿顺延旧结论')
         # A missed resolution checkpoint is a process signal, never a new
         # piece of market evidence. Scheduled non-disclosure is not a miss.
-        no_progress = 0 if changed else old.get('without_progress', 0)
+        no_progress = 0 if changed else (prior_review if same_basis else old).get('without_progress', 0)
         # A new plan of investigation is not a new observation. Rewording
         # the next step must not erase missed checkpoints or count as evidence.
         if due and not changed and not before_event:
@@ -418,6 +649,10 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
             switched = True
         # Reusing the same evidence may bring a review forward, never push it out.
         check = dict(ex)
+        if evidence:
+            check.update(observed_basis=evidence, affected_assets=sorted(assets))
+        if old and evidence and old.get('observed_basis') and not same_basis and _text(ex['tested']) == _text(old['tested']):
+            errors.append(key + ' 已有新的实测比较。结合新增资料重算原矛盾，不可直接照搬上次未决')
         if observations is not None:
             check['observations'] = _conflict(ex, key, assets, observations)
         if old and not (due or changed):
@@ -438,19 +673,41 @@ def next_reviews(previous, market, view, at):
     result = {}
     for key, check in previous.get('decision_review', {}).items():
         current = _opportunity(check, market, view, at)
-        prior = check.get('periods')
-        fresh = _new_sample(current, prior)
+        periods = check.get('periods')
+        fresh = _new_sample(current, periods)
         due = millis(check['review_at']) <= millis(at)
-        action = ('CHANGE_METHOD' if fresh and prior else 'RECHECK' if fresh else
+        action = ('CHANGE_METHOD' if fresh and periods else 'RECHECK' if fresh else
                   'DIAGNOSE' if check.get('investigate_process') else
                   'SCHEDULED' if check.get('event_at') and millis(check['event_at']) > millis(at) else
                   'RECHECK' if due else 'REUSE_UNLESS_CHANGED')
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
                                              'outcome', 'event_at', 'event_basis', 'without_progress') if k in check}
-        if not check.get('observations'):
+        prior = check.get('observed_basis') or {}
+        observed = _check_scope(market, view, at, check.get('affected_assets') or [check['asset']])
+        changes = [a for a in sorted(observed.keys() | prior.keys()) if observed.get(a) != prior.get(a)]
+        if changes:
+            result[key]['changed' if prior else 'check_basis'] = changes
+            result[key]['reassess'] = '有新增或需复核的比较依据。核原件实际变化，不把同期更新当独立样本'
+            if action in ('REUSE_UNLESS_CHANGED', 'SCHEDULED'):
+                action = 'REASSESS'
+        if (key.startswith('holding/') and check['issue'] == 'EXPOSURE'
+                and (view.get('economic_exits') or {}).get(check['asset'], {}).get('quantity')):
+            result[key]['reassess'] = '原数量问题已有可比范围，按共同数量重评持有与释放，保留账户差异'
+            if action == 'REUSE_UNLESS_CHANGED':
+                action = 'REASSESS'
+        elif not check.get('observations'):
             result[key]['reassess'] = '缺已核正反依据，本轮先重新选经济首选，不沿用旧未决'
             if action == 'REUSE_UNLESS_CHANGED':
                 action = 'REASSESS'
+        if check.get('issue') in ('PRINCIPAL', 'RIGHTS') and not (check.get('conflict') or {}).get('missing'):
+            result[key]['reassess'] = '原反证未指向具体本金或权属。先比正常交割、可退出时的价值。缺交易参数只限制执行'
+            if action == 'REUSE_UNLESS_CHANGED':
+                action = 'REASSESS'
+        if action in ('DIAGNOSE', 'CHANGE_METHOD'):
+            result[key]['compare_again'] = (
+                '在现有持仓上，比较保留用途和同量释放净额。单列最大损失与重买成本' if key.startswith('holding/') else
+                '独立比较额外首批相对不加仓的压力损失与等待错过的收益，检验未估部分越过打平点的可能' if key.startswith('topup/') else
+                '用已测压力和未估部分打平条件选择本期金额，分开比较延期和小额')
         result[key]['action'] = action
         if fresh:
             result[key]['new_observation'] = True

@@ -860,6 +860,14 @@ def account_income(ledger, end):
                                             'known_usd': ZERO, 'unpriced': 0,
                                             'first_at': r['time']})
             item['first_at'] = min(item['first_at'], r['time'])
+            if name == 'BFUSD Daily Reward' or name.startswith('Simple Earn '):
+                # Do not date all past receipts at the latest account refresh.
+                # The same earnings category can contain several assets.
+                periods = item.setdefault('reward_observations', {})
+                span = periods.setdefault(unit, {'first_at': r['time'], 'last_at': r['time'], 'days': set()})
+                span['first_at'] = min(span['first_at'], r['time'], key=utc)
+                span['last_at'] = max(span['last_at'], r['time'], key=utc)
+                span['days'].add(utc(r['time']).date())
             item['original'][unit] += d
             if value is None:
                 item['unpriced'] += 1
@@ -870,7 +878,11 @@ def account_income(ledger, end):
     def amounts(bucket):
         return {name: {'original': {a: num(n) for a, n in v['original'].items()},
                        'unpriced_original': {a: num(n) for a, n in v['unpriced_original'].items()},
-                       'known_usd': num(v['known_usd']), 'unpriced': v['unpriced'], 'first_at': v['first_at']}
+                       'known_usd': num(v['known_usd']), 'unpriced': v['unpriced'], 'first_at': v['first_at'],
+                       **({'reward_observations': {unit: {'first_at': period['first_at'], 'last_at': period['last_at'],
+                                                        'observed_utc_days': len(period['days'])}
+                                                  for unit, period in v['reward_observations'].items()}}
+                          if v.get('reward_observations') else {})}
                 for name, v in bucket.items()}
     return amounts(totals), amounts(contract)
 

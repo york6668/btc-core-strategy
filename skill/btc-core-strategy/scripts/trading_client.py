@@ -691,9 +691,14 @@ def _portfolio_input(root, run, native, params):
         saved = _read_work(root, run, native, 'preflight', params['digest'])
         if saved['label'] != label:
             raise ValueError('use the same preflight label')
-        return {'ok': True, 'result': {'key': saved['key'], 'body': saved['body']}}
+        return {'ok': True, 'result': {k: saved[k] for k in ('key', 'body', 'missing_fields') if k in saved}}
     body = params.get('body')
-    if (set(params) != {'label', 'key', 'body'} or not re.fullmatch('[0-9a-f]{64}', params['key'] or '')
+    missing = params.get('missing_fields', [])
+    if (set(params) - {'missing_fields'} != {'label', 'key', 'body'}
+            or not isinstance(missing, list)
+            or any(not isinstance(path, list) or not path or not all(isinstance(k, str) and k for k in path)
+                   for path in missing)
+            or not re.fullmatch('[0-9a-f]{64}', params['key'] or '')
             or not isinstance(body, dict) or not isinstance(body.get('decisions'), list)
             or not isinstance(body.get('spot_discipline'), dict) or not isinstance(body.get('choice'), dict)
             or body.keys() & {'operation_id', 'run_ref', 'method'}):

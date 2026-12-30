@@ -1314,6 +1314,7 @@ def due_protection(db, run):
         row['sample_label'] = 'sample-' + fingerprint(encode(row))[:40]
     _collected_samples(db, run, items)
     return {'as_of': at, 'from_at': since, 'due': due, 'items': items, 'truncated': len(items) < due,
+            **({'next_due_at': history['next_due_at']} if history.get('next_due_at') else {}),
             'unverified_receipts': history['excluded'].get('unverified_receipts', 0)}
 
 
@@ -1482,6 +1483,12 @@ def _performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fa
             'excluded': dict(excluded), 'opportunity_counts': summary, 'hypothetical': True, 'reliability': coverage}
     if timing:
         base['timing'] = timing
+    if open_only and kind == 'HEDGE' and timing == 'PROTECTION':
+        # Use all actionable delivered windows, before presentation limits.
+        # A scheduled comparison is not a sample or a due obligation yet.
+        next_due = min((row['due_ms'] for row in items if row['status'] == 'NOT_DUE'), default=None)
+        if next_due is not None:
+            base['next_due_at'] = timestamp(next_due)
     version_counts = {k: dict(v) for k, v in counts.items()}
     if grouped:
         return {**base, 'version_counts': version_counts, 'version_total': len(items),

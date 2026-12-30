@@ -206,7 +206,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     errors = Counter(); aborted = set(); waits = 0; short_waits = 0; compactions = 0
     error_occurrences = []; seen_errors = set()
     control_occurrences = []
-    short_exec_calls = {}; short_exec_yields = set()
+    short_exec_calls = {}; short_exec_yields = set(); pricing_cells = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
     unattributed = dict(model_roundtrips=0, **{key: 0 for key in FIELDS})
@@ -311,6 +311,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 calls[active_call_id] = active_turn
                 name = p.get('name', ''); args = str(p.get('input', p.get('arguments', '')))
                 activity = _activity(name, args)
+                if name.split('.')[-1] == 'exec' and re.search(r'\bawait\s+[A-Za-z_$][\w$]*\.pricing\s*\(', args):
+                    pricing_cells.add(active_call_id)
                 for key, observed in activity.items():
                     flags[key] |= observed
                 tool = name.split('.')[-1]
@@ -351,6 +353,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     return dict(totals, model_roundtrips=len(usage) if usage else None, tool_calls=len(calls),
                 completed=complete, completed_at=completed_at, failed_or_interrupted=bool(aborted - completed),
                 error_counts=dict(errors), error_occurrences=error_occurrences, control_occurrences=control_occurrences,
+                pricing_cells=len(pricing_cells),
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
                 wait_calls=waits, short_wait_calls=short_waits, compactions=compactions,
                 short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields),
@@ -665,7 +668,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
             for scope,items in {'all':costs,'main':[r for r in costs if r['role']=='main'],
                 'subagent':[r for r in costs if r['role']=='subagent'],
                 'incomplete_or_failed':incomplete_costs}.items()},
-        'recurrence_signals':{'errors':dict(errors),'repeated_errors':sum(max(0,n-1) for n in errors.values()),
+        'recurrence_signals':{'errors':dict(errors), 'rework':_rework(costs),'repeated_errors':sum(max(0,n-1) for n in errors.values()),
                               'wait_calls':sum(r['wait_calls'] for r in costs),
                               'short_wait_calls':sum(r['short_wait_calls'] for r in costs),
                               'short_exec_calls':sum(r['short_exec_calls'] for r in costs),
@@ -677,6 +680,22 @@ def _all_known(values):
     if any(v is False for v in values):
         return False
     return True if values and all(v is True for v in values) else None
+
+
+def _rework(costs):
+    """Separate distinct failing calls from repeated text and controls."""
+    failed, stages = set(), {}
+    for cost in costs:
+        for e in cost.get('error_occurrences', []):
+            key = (cost.get('thread_id'), e['call_id'])
+            failed.add(key)
+            stage = re.search(r'(?:^|Error: )(?:trading\.)?(public|market|portfolio_decision|hedge_advice|'
+                              r'assess_feedback|report|personal|pricing|book_quote)\s+'
+                              r'(NOT_SUBMITTED|REJECTED|UNKNOWN)\b', e['signature'])
+            if stage:
+                stages.setdefault(stage.group(1) + '/' + stage.group(2), set()).add(key)
+    return {'failed_calls': len(failed), 'stage_calls': {k: len(v) for k, v in sorted(stages.items())},
+            'pricing_cells': sum(cost.get('pricing_cells', 0) for cost in costs)}
 
 
 def recent_execution(config, current):
@@ -698,7 +717,8 @@ def recent_execution(config, current):
         (r'read window closed|dependencies changed|stale.*(work|view)', '工作表过期。先用当前视图复评，旧原件仅作对照'),
         (r'fund_flow|dated fund', '资金流金额须核确切日期与原行。仅有缺口时给定性影响'),
         (r'portfolio overlay|compensation|by_account_mark|robustness', '按组核增量情景和逐项持仓依据'),
-        (r'NOT_SUBMITTED|REJECTED', '先核本轮字段与原判断，再合并提交。只取明确退回的原稿'),
+        (r'price_basis|case_basis', '估值用全键，price_basis 不填说明。先核同组引用'),
+        (r'NOT_SUBMITTED|REJECTED', '未提交草稿用 h.unsubmitted，明确退回用 h.draft，未知先对原操作'),
         (r'undefined|is not a function|TypeError|ReferenceError', '按同版入口用已提供的方法和字段'))
     counts = Counter()
     for signature, count in signals['errors'].items():
@@ -712,7 +732,12 @@ def recent_execution(config, current):
                  if all(row.get(name) is not None for name in ('input_tokens', 'output_tokens')) else None)
         summary.append({'类型': row['stratum'], '往返': row['model_roundtrips'], '总量': total,
                         '秒': round(row['elapsed_seconds'], 1)})
+    rework = signals['rework']
+    if rework['pricing_cells'] > len(sample['runs']):
+        counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期已完成': summary, '覆盖': sample['coverage']['status'],
+            '有错误的调用数': rework['failed_calls'], '分环节调用数': rework['stage_calls'],
+            '含比价请求的单元数': rework['pricing_cells'],
             '未完成': sample['trigger_counts']['incomplete_or_failed'],
             '重复错误': signals['repeated_errors'], '短等待': signals['short_wait_calls'],
             '需复核': dict(counts)}

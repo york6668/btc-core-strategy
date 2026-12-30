@@ -466,8 +466,15 @@ def attach(db, run, snapshot, current, result, refs):
                         evidence.append(ref)
         # Always recompute the service-owned comparison. A submitted copy
         # cannot supply or replace the identified issuer or network history.
-        raw = {k: v for k, v in raw.items() if k not in ('operating_test', 'progress', 'listed_comparison')}
-        pair = snapshot.get('holding_inputs', {}).get(assets[0], {}).get('listed_minute')
+        raw = {k: v for k, v in raw.items() if k not in ('operating_test', 'progress', 'listed_comparison', 'gas_sample')}
+        inputs = snapshot.get('holding_inputs', {}).get(assets[0], {})
+        if sample := inputs.get('gas_sample'):
+            raw['gas_sample'] = sample
+            for ref in (sample['source'], sample['finality']):
+                for pool in (local, evidence):
+                    if ref not in pool:
+                        pool.append(ref)
+        pair = inputs.get('listed_minute')
         if pair:
             raw['listed_comparison'] = pair
             for ref in [*pair['sources'], pair['session_source']]:

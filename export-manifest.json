@@ -66,6 +66,7 @@
     "service/btc_node/binance_costs.py",
     "service/btc_node/binance_prices.py",
     "service/btc_node/listed_minutes.py",
+    "service/btc_node/network_activity.py",
     "service/btc_node/trading_theses.py",
     "service/btc_node/trading_decisions.py",
     "service/btc_node/trading_comparison.py",
@@ -195,7 +196,7 @@
   "content_contract": {
     "node_schema": 2,
     "market_method": "BOUNDED_DRIVER_VALUATION_V4",
-    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V18",
+    "allocation_method": "PORTFOLIO_VALUE_AND_EXECUTION_V19",
     "recovery": "BTC_LIVE_RECOVERY_V2"
   }
 }

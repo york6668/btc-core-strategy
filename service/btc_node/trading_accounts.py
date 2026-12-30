@@ -115,7 +115,7 @@ def frozen_btc_mark(market, digest):
 
 
 def sale_fee_pairs(previous, products, at):
-    """Select fees from direct spot units, independently of their investment valuation.
+    """Select fee reads for direct units or verified redeemable exposure.
 
     A prior, signed balance can only select a read. A sale comparison still
     needs current free units, orders, seller fees and an actual bid-side book.
@@ -132,20 +132,39 @@ def sale_fee_pairs(previous, products, at):
             or not millis(opened) <= millis(spot['requested_at']) <= millis(spot['as_of'])
             <= previous['known_ms'] <= millis(at)):
         return set()
+    from .trading_portfolio import _non_spot_routes
     result = set()
-    for asset, balance in ((spot.get('view') or {}).get('balances') or {}).items():
-        if (products.get(asset) != 'SPOT' or asset in STABLECOINS or asset in (spot.get('wallet_gaps') or {})
+    balances = (spot.get('view') or {}).get('balances') or {}
+    def current(ts):
+        return bool(ts and millis(opened) <= millis(ts) <= previous['known_ms'])
+    for asset, verified in (spot.get('verified_wallets') or {}).items():
+        if (not isinstance(verified, dict) or products.get(asset) != 'SPOT' or asset in STABLECOINS or asset in (spot.get('wallet_gaps') or {})
                 or not re.fullmatch('[A-Z0-9]{1,24}', asset)):
             continue
-        verified = (spot.get('verified_wallets') or {}).get(asset) or {}
-        wallet = (verified.get('wallets') or {}).get('现货账户') or {}
+        wallets = verified.get('wallets') or {}
+        wallet = wallets.get('现货账户') or {}
         mark = (payload.get('valuation_marks') or {}).get(asset) or {}
         unit = mark.get('currency')
         if (unit not in STABLECOINS or mark.get('source') != SPOT + 'ticker/bookTicker?symbol=' + asset + unit
-                or not all(ts and millis(opened) <= millis(ts) <= previous['known_ms']
-                           for ts in (wallet.get('as_of'), verified.get('as_of'), mark.get('received_at')))):
+                or not current(verified.get('as_of')) or not current(mark.get('received_at'))):
+            continue
+        # A funding plan is useful even before credit to spot. Select only the
+        # pair actually marked on this snapshot. This cannot authorize orders,
+        # history queries, redemption or sale of these units.
+        if '理财账户' in wallets:
+            try:
+                earn = _non_spot_routes(asset, wallets, payload, balances, current).get('earn') or {}
+                if earn.get('collateral_known'):
+                    ceiling, qty, price = map(Decimal, (earn['planning_ceiling'], verified['quantity'], mark['price']))
+                    if (all(n.is_finite() for n in (ceiling, qty, price))
+                            and 0 < ceiling <= qty and ceiling * price >= HALF_CENT_USD):
+                        result.add((asset, unit))
+            except (InvalidOperation, KeyError, TypeError, ValueError):
+                pass
+        if asset not in balances or not current(wallet.get('as_of')):
             continue
         try:
+            balance = balances[asset]
             free, locked, quantity = (Decimal(balance[k]) for k in ('free', 'locked', 'quantity'))
             available, direct = (Decimal(wallet[k]) for k in ('available', 'quantity'))
             total, price = Decimal(verified['quantity']), Decimal(mark['price'])
@@ -156,6 +175,31 @@ def sale_fee_pairs(previous, products, at):
                     and free * price >= HALF_CENT_USD):
                 result.add((asset, unit))
         except (InvalidOperation, KeyError, TypeError, ValueError):
+            continue
+    # A tiny signed timing difference can still identify which commission
+    # to read for a hypothetical release. Never use it to approve a sale.
+    from datetime import datetime, timezone
+    from .trading_quality import _earn_sensitivity
+    web = payload.get('web') or {}
+    for asset, gap in (spot.get('wallet_gaps') or {}).items():
+        if (gap != 'EARN_EXCEEDS_WALLET' or products.get(asset) != 'SPOT'
+                or asset in STABLECOINS or not re.fullmatch('[A-Z0-9]{1,24}', asset)):
+            continue
+        row = (web.get('overview') or {}).get('assets', {}).get(asset)
+        if not row:
+            continue
+        try:
+            view = {'account_window_start': opened, 'valuation_marks': payload.get('valuation_marks'),
+                    'risk_account': {'cost_account': payload.get('cost_account') or {}},
+                    'holdings': {asset: binance_ledger.portfolio_holding(asset, row, spot)}}
+            sample = _earn_sensitivity(view, payload, asset, datetime.fromtimestamp(previous['known_ms'] / 1000, timezone.utc))
+            if not sample:
+                continue
+            wallets = {'理财账户': {'quantity': sample['wallet_units'], 'as_of': sample['wallet_at']}}
+            plan = _non_spot_routes(asset, wallets, payload, balances, current).get('earn') or {}
+            if plan.get('collateral_known') and Decimal(plan['planning_ceiling']) * Decimal(sample['reference_usd']) >= HALF_CENT_USD:
+                result.add((asset, 'USDT'))
+        except (KeyError, TypeError, ValueError, InvalidOperation):
             continue
     return result
 

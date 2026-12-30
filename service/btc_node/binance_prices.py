@@ -401,6 +401,9 @@ def holding_sources(underlyings, *, cutoff=None):
         # The endpoint's latest row can be provisional. Request only
         # completed UTC dates and independently check the dated series.
         end = millis(cutoff) // 86400000 * 86400000
+        from .network_activity import TRON_URL
+        sources['TRX_usage'] = {'asset': 'TRX', 'series': 'network_activity', 'url': TRON_URL}
+        sources['BNB_gas'] = {'asset': 'BNB', 'series': 'gas_sample', 'url': BSC_RPC}
         sources['TRX_supply'] = {
             'asset': 'TRX', 'series': 'net_issuance',
             'url': ('https://apilist.tronscanapi.com/api/turnover?from=issuance'
@@ -408,7 +411,9 @@ def holding_sources(underlyings, *, cutoff=None):
         for step in (3600, 300):
             spec = bitstamp_window(utc(cutoff) - timedelta(hours=2), cutoff, step)
             sources['BTC_' + spec['series']] = spec
-    for symbol, limit in (('BNBBTC', 1000), ('BTCUSDT', 1000), ('BNBUSDT', 31), ('TRXUSDT', 92), ('BFUSDUSDT', 92)):
+    from .economic_inputs import ISSUERS
+    direct = ['BNBUSDT', 'TRXUSDT', 'BFUSDUSDT', *(a + 'USDT' for a in ISSUERS if a in underlyings)]
+    for symbol, limit in [('BNBBTC', 1000), ('BTCUSDT', 1000), *((s, 366) for s in direct)]:
         sources['spot_' + symbol] = {'asset': symbol.removesuffix('USDT') if symbol.endswith('USDT') else 'BNB',
                                     'series': symbol, 'symbol': symbol,
                                     'url': SPOT + f'klines?symbol={symbol}&interval=1d&limit={limit}'}
@@ -430,6 +435,9 @@ def holding_histories(underlyings, *, cutoff=None):
         try:
             if spec.get('series') == 'staking':
                 return key, staking_receipt()
+            if spec.get('series') == 'gas_sample':
+                from .network_activity import gas_receipt
+                return key, gas_receipt(receipts.get('BNB_staked'))
             content, receipt = get(spec['url'], dated_history=True)
             return key, {'content': content, 'url': receipt['url'], 'retrieved_at': receipt['received_at']}
         except ERRORS as error:
@@ -439,10 +447,12 @@ def holding_histories(underlyings, *, cutoff=None):
     from . import listed_minutes
     products = holding_sources(underlyings, cutoff=cutoff)
     with ThreadPoolExecutor(max_workers=5) as pool:
-        receipts = dict(pool.map(read, products.items()))
+        receipts = dict(pool.map(read, ((k, spec) for k, spec in products.items() if k != 'BNB_gas')))
         # Price only products whose actual regular feed overlaps the
         # comparison window. Both currency series are shared by all legs.
         _, extra = listed_minutes.requests(products, receipts, cutoff)
+        if 'BNB_gas' in products:
+            extra['BNB_gas'] = products['BNB_gas']
         receipts.update(pool.map(read, extra.items()))
         return receipts
 
@@ -505,6 +515,32 @@ def spot_day_flow(source, day):
             'net_taker_buy_quote': str(net), 'observed_at': source['observed_at'], 'known_at': source['known_at']}
 
 
+def _realized_price_moves(days, last):
+    """Use consecutive traded closes. Do not pad a new listing or bridge a missing day."""
+    descending = []
+    for i in range(361):
+        day = last - timedelta(days=i)
+        if day not in days or days[day][1] <= 0:
+            break
+        descending.append(days[day][0])
+    if len(descending) < 8:
+        return None
+    n = min(90, len(descending) - 1)
+    close = descending[0]
+    window = descending[:n + 1]
+    def pct(end, start):
+        return str((100 * (end / start - 1)).quantize(Decimal('0.000001')))
+    result = {'from': str(last - timedelta(days=n)), 'to': str(last), 'days': n,
+              'basis': 'TRADED_UTC_CLOSE_USDT', 'change_pct': pct(close, window[-1]),
+              'low_vs_last_pct': pct(min(window), close), 'high_vs_last_pct': pct(max(window), close)}
+    # Each return uses a separate interval. Adjacent windows share only
+    # their boundary close. These are observations, never outcome odds.
+    if n == 90:
+        result['nonoverlap_90d_pct'] = [pct(descending[i - 90], descending[i])
+                                       for i in range(90, len(descending), 90)]
+    return result
+
+
 def _spot_history(symbol, rows, end, *, closes=None):
     days = _spot_days(rows, end)
     last = max(days)
@@ -520,6 +556,10 @@ def _spot_history(symbol, rows, end, *, closes=None):
             result['flows'].append({'from': str(dates[-1]), 'to': str(finish),
                                     'turnover_quote': str(sum(days[d][1] for d in dates)),
                                     'net_taker_buy_quote': str(sum(days[d][2] for d in dates))})
+    if symbol.endswith('USDT') and symbol != 'BTCUSDT' and last == expected:
+        moves = _realized_price_moves(days, last)
+        if moves:
+            result['price_moves'] = moves
     if symbol in ('BFUSDUSDT', 'TRXUSDT'):
         window = [last - timedelta(days=i) for i in range(90)]
         if all(d in days for d in window):
@@ -885,7 +925,14 @@ def holding_observations(spec, receipt, cutoff, *, closes=None):
     raw = json.loads(receipt['content'])
     if spec['series'] == 'net_issuance':
         return _trx_issuance(raw, day)
-    if spec['series'] in ('BNBBTC', 'BTCUSDT', 'BNBUSDT', 'TRXUSDT', 'BFUSDUSDT'):
+    if spec['series'] == 'network_activity':
+        from .network_activity import trx_activity
+        return trx_activity(raw, day)
+    if spec['series'] == 'gas_sample':
+        from .network_activity import gas_sample
+        return gas_sample(receipt, cutoff)
+    if (spec.get('symbol') == spec['series'] and
+            (spec['series'] == 'BNBBTC' or spec['series'].endswith('USDT'))):
         return _spot_history(spec['symbol'], raw, min(millis(cutoff), millis(receipt['retrieved_at'])), closes=closes)
     if spec['series'] in ('open_interest', 'funding'):
         return _perpetual_history(spec, raw, min(millis(cutoff), millis(receipt['retrieved_at'])))

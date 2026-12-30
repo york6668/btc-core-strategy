@@ -201,6 +201,12 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
                 continue
             try:
                 facts = binance_prices.holding_observations(spec, receipt, market['cutoff'], closes=closes)
+                if spec['series'] == 'gas_sample':
+                    stake = inputs.get('BNB', {}).get('staking') or {}
+                    if not stake.get('source') or any(facts[k] != stake.get(k) for k in
+                                                     ('block', 'block_hash', 'chain_as_of')):
+                        raise ValueError('execution fees must match the observed finalized height')
+                    facts['finality'] = stake['source']
             except binance_prices.ERRORS as error:
                 gaps[key] = {'reason': 'UNUSABLE_RECEIPT', 'url': spec['url'],
                              'error': type(error).__name__, 'checked_at': receipt.get('retrieved_at')}
@@ -1019,7 +1025,7 @@ def portfolio_holdings(db, account_ref, *, run, snapshots=None):
                                if k in closes or k in view.get('holdings', {}) or k == 'USDT'}
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
     from .trading_quality import economic_exits
-    view['economic_exits'] = economic_exits(view, snapshot, run['known_at'])
+    view['economic_exits'] = economic_exits(view, snapshot, run['known_at'], account=account)
     return view
 
 
@@ -1052,7 +1058,16 @@ def holding_risk_basis(view, inputs, at):
                 if key in mark:
                     marks[asset][key] = {k: mark[key][k] for k in ('session', 'price_usd', 'valid_until')}
     if view.get('economic_exits'):
-        risks['economic_exits'] = view['economic_exits']
+        risks['economic_exits'] = {}
+        for asset, terms in view['economic_exits'].items():
+            bound = dict(terms)
+            if 'comparison_only' in bound:
+                bound['comparison_only'] = {k: v for k, v in bound['comparison_only'].items()
+                                            if k not in ('wallet_at', 'product_at')}
+            if 'release_at_mark' in bound:
+                bound['release_at_mark'] = {k: {name: val for name, val in row.items() if name != 'as_of'}
+                                            for k, row in bound['release_at_mark'].items()}
+            risks['economic_exits'][asset] = bound
     # Recompute the aggregate on every read. Only membership below the
     # threshold is decision-relevant. The account separately binds quantities.
     coverage.pop('combined_usd', None)
@@ -1208,6 +1223,8 @@ def personal_context(db, run, release):
     hedge = hedge_context(db, run, scope, status, market, inputs)
     scope, status = allocation_scope(scope, status)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
+    from .trading_quality import residual_test
+    public_snapshot = material(db, run)
     current_baskets = {}
     displayed_topup = None
     if account_ref and ('basket-topup' in scope or hedge.get('policy')):
@@ -1238,7 +1255,10 @@ def personal_context(db, run, release):
                 policy.get('planning_funds') or {}, policy['currency'], schedule['planned_date'], run['known_at'])
             policy['risk_sources'] = decisions.monthly_risk_sources(inputs, policy)
             from .trading_comparison import planning_screen
-            policy['planning_screen'] = planning_screen(policy, inputs, run['known_at'])
+            screen = policy['planning_screen'] = planning_screen(policy, inputs, run['known_at'])
+            stress = residual_test(screen, policy['inputs']['weights'], public_snapshot, run['known_at'])
+            if stress:
+                screen['residual_test'] = stress
             if schedule.get('deferred_until'):
                 policy['deferral_source'] = reference(records[subject])
     portfolio = trading_portfolio.current(db)
@@ -1302,7 +1322,7 @@ def personal_context(db, run, release):
         usable_plan = None
     # Keep every pending check in the member state. A public observation is
     # not itself a private review. A new dated allocation can apply it once.
-    independent = material(db, run).get('independent_condition_reviews', [])
+    independent = public_snapshot.get('independent_condition_reviews', [])
     targets, monthly = [], []
     for subject, state in review.items():
         record, policy = records[subject], scope[subject]
@@ -3496,6 +3516,14 @@ def feedback(db, run, release, action, params):
                           'reconcile_report_ids': [item['report_id'] for item in status['reconcile']],
                           'writing_inputs': {'allocation': {'status': 'NEEDS_ADOPTION'}}}
                 result.update({k: status[k] for k in ('dispatch_blocked', 'readback_required') if k in status})
+                if not params:
+                    # A pending readback belongs to its original publication.
+                    # It needs no new portfolio decision. Withhold report text,
+                    # message text and all grants to send until the normal view.
+                    result['notifications'] = [
+                        {k: item[k] for k in ('report_id', 'attempt_id', 'receiver', 'page_ref',
+                                             'state', 'anchor_ref', 'started_at', 'run_ref')}
+                        for item in status['notifications'] if item['state'] in ('SENDING', 'ACCEPTED')]
                 if not params and (notice := delivery.spot_display_review(db, status['reconcile'])):
                     result['spot_display_review'] = notice
                 if 'decision_id' in params:
