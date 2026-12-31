@@ -1597,14 +1597,24 @@
           if (series.length) return inputs(view).valuationInputs;
           const w=view.work;
           const sources=w.run_originals?.sources || [];
+          const drivers=Object.fromEntries(Object.entries(view.driver_requests || {}).map(([asset,d])=>{
+            const test=d.operating_test;
+            return [asset,{measured:Object.keys(d.observed || {}),missing:d.missing,progress:d.progress,
+              ...(test ? {operating:pick(test,['basis','period_start','period_end','cash_gap','capital_gaps']),
+                capital:Object.keys(test.capital_filings || {}),cash_flow:!!test.cash_flow} : {}),
+              ...(d.issuer_document ? {pending:d.issuer_document.url} : {}),
+              ...(d.capital_documents ? {pending_capital:Object.keys(d.capital_documents)} : {})}];
+          }));
           return {key:view.changes?.key,market_cutoff:view.market_cutoff,
             review:pick(w.valuation_review || {},['mode','reviewable','products','reuse_gaps_with_review']),
             current:{calculated,closes,distributions,asks,underlyings,listed_minutes:originals.listed_minutes,
               books:w.live_books,series:seriesWithEvidence,market:originals.market,
-              rate_expectation_to_check:w.review?.rate_expectation_to_check,
-              sources:sources.map(x=>pick(x,['source','digest','observed_at','known_at']))},
+              rate_expectation_to_check:w.review?.rate_expectation_to_check,rate_evidence_clocks:w.review?.rate_evidence_clocks,
+              drivers,cycle:Object.fromEntries(Object.entries(w.cycle || {}).map(([k,r])=>
+                [k,pick(r || {},['target','premise','review_at'])])),
+              sources:sources.map(x=>pick(x,['source','url','digest','observed_at','known_at']))},
             priors,assessments:w.previous.assessments,previous_rate:w.previous.rate_expectation,
-            read:'priors 只作原假设对照。是否能沿用逐项核 review。不适用的附加 evidence 省略，不传 undefined。缺失的必要依据另补。宏观计价按原时点，不能用当前利率代替。'};
+            read:'current.drivers 按各项列实测范围，pending 是未核原件，不能据此判断经营转弱。经营数据和证据看同表 v.driver_requests。priors 只作原假设对照。是否能沿用逐项核 review。不适用的附加 evidence 省略，不传 undefined。缺失的必要依据另补。宏观计价按原时点，不能用当前利率代替。'};
         }}});
     }
     // This is an index of the current public material, not a list of
@@ -2211,6 +2221,7 @@
         const partial=evidence?.unestablished?.length && Object.keys(evidence.observed).length;
         const keys=Object.keys(p.inputs.weights);
         const entry=priced.entry_test || quotes.fund_screens?.[subject]?.entry || w.entry_screens?.[subject];
+        const costs=entry?.purchase_costs || screen.purchase_costs;
         const riskTest=(entry?.purchase_costs?.sizes || []).some(r=>r.single_risk_at_same_exit_fee);
         const referenceDrivers=referenceRiskSources(entry);
         for (const [key,value] of Object.entries(terms)) {
@@ -2248,7 +2259,10 @@
           product:accessView(priced.product_observations || w.product_observations?.[subject]),
           ...(screen.residual_test ? {residual_test:screen.residual_test} : {}),
           prior_ranking:priorMonthly(w,subject),monthly:comparisonView(monthly[subject],screen),
-          scenario_keys:{returns_pct:keys,costs:Object.keys(monthly[subject]?.policy_paths || {})},
+          scenario_keys:{returns_pct:keys,costs:Object.keys(monthly[subject]?.policy_paths || {}),
+            ...(costs?.sizes?.length ? {purchase_costs:[...new Set(costs.sizes.flatMap(s=>Object.keys(s.scenarios || {})))]} : {}),
+            ...(entry?.quoted_exit?.cash_comparison?.scenarios ?
+              {cash_comparison:Object.keys(entry.quoted_exit.cash_comparison.scenarios)} : {})},
           price_keys:priceKeys(terms,Object.keys(terms).filter(k=>terms[k]?.assets?.some?.(a=>keys.includes(a)))),
           ...(partial ? {mixed:'已有可用持有依据。未估腿单独处理，只能分开判断时可用 PARTIAL。'} : {}),
           ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,trade_band:priced.trade_band,
@@ -2336,7 +2350,7 @@
           'first_comparison 是同样资金等不到触发时的对照。covered_only 仍留未估腿现金，不能拆组下单。' +
           'unpriced_stress 的 whole 含存量。increment 只算首批相对不加仓，已估腿承压、汇率和卖费固定。' +
           'change_at_par_pct 是其余腿从当前标记价同幅变动至增量打平的百分比，不能按存量亏损决定首批。' +
-          'groups[组].purchase_costs?.sizes 取历史同配比实扣，已在 entry_test 展示时不再复印。固定本金 principal，before_fees 是费前增益，正数才有全部费用打平空间。after_buy 或 other_cost_limit 已扣买入费，same_exit_fee 又假设扣同额卖费。两者只剩额外费用空间。负数为缺口。本金变须重算。' +
+          'groups[组].purchase_costs?.sizes 取历史同配比实扣，逐档用 scenarios.base 和 scenarios.adverse。现金对照 cash_comparison.scenarios 用 BASE 和 ADVERSE。两套键见 scenario_keys。固定本金 principal，before_fees 是费前增益，正数才有全部费用打平空间。after_buy 或 other_cost_limit 已扣买入费，same_exit_fee 又假设扣同额卖费。两者只剩额外费用空间。负数为缺口。本金变须重算。' +
           'over_smaller 只比历史同权两档的增量，余款按面值。adverse_mix_at_par_pct 为压力打平权重，不是概率。' +
           'par_after_same_exit_fee 固定汇率、买卖费和期限。各腿买价同幅变 price_move_pct 或到期价值同幅变 value_move_pct 时与现金打平。两者分开算。历史金额和费用不作当前报价。' +
           '无法排序时分别检验原持仓的净退出与新增首批的压力，if_clear、反证、conflict.balance 各自给出两边可能胜出的实测范围，不能用共同缺口代替。' +

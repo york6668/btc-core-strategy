@@ -486,10 +486,13 @@ def _capital_review(market, assets, at):
         progress = drivers.get('progress') or {}
         if not statement.get('known_at') or millis(statement['known_at']) > millis(at):
             continue
-        if (progress.get('financing_changed') and op.get('capital_update') and op.get('capital_filings')
+        restored = set(progress.get('restored_inputs', ()))
+        funding = {k for k in restored if k == 'financing' or k.startswith('capital/')}
+        financing = progress.get('financing_changed') or funding
+        if (financing and op.get('capital_update') and op.get('capital_filings')
                 and all(millis(r['known_at']) <= millis(at) for r in op['capital_filings'].values())):
             review[asset] = op['capital_update']['basis']
-        elif progress.get('working_capital_changed') and test.get('basis'):
+        elif (progress.get('working_capital_changed') or restored - funding) and test.get('basis'):
             review[asset] = test['basis']
     return review
 
@@ -505,12 +508,21 @@ def issuer_evidence_issues(portfolio, valuations, at):
             if asset in _ISSUER_MOVEMENTS and (code in _ISSUER_FIELDS + _CASH_FIELDS or code in _CAPITAL_FIELDS
                                                 or code in _ISSUER_MOVEMENTS[asset].values()):
                 chosen[key, field] = observed.get(field)
-    if not chosen:
-        return []
     market = {'valuation/' + k: v for k, v in valuations.items() if
               len(v.get('assets') or []) == 1 and v['assets'][0] in _ISSUER_MOVEMENTS}
-    actual = conflict_evidence(market, {}, at)
+    # A faulty progress flag also affects ranked decisions without a conflict.
+    # The absence of a document alone is not proof of a processing defect.
     errors = []
+    for value in market.values():
+        drivers = value.get('value_drivers') or {}
+        progress = drivers.get('progress') or {}
+        if (not drivers.get('operating_test') and progress.get('observation') == 'NO_VERIFIED_OBSERVATION'
+                and (progress.get('financing_changed') or progress.get('working_capital_changed')
+                     or progress.get('action') == 'REUSE_UNCHANGED_FINDINGS')):
+            errors.append(value['assets'][0] + ' 未取得经营原表却标记变化或沿用原结论。核原件取回、登记及期间，再重比受影响的决定')
+    if not chosen:
+        return errors
+    actual = conflict_evidence(market, {}, at)
     for (key, field), proof in chosen.items():
         asset, _, code = field.partition('.')
         value = _source(market, asset)
@@ -2253,7 +2265,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if sizing_due and sizing:
             outcomes.setdefault(_text(sizing), {})[key] = ex['asset']
         if capital and (not outcome or outcome in repeated):
-            errors.append(key + ' ' + '、'.join(capital) + ' 已补到现金、营运资金或股本变化。按现有敞口和本次用途重排，'
+            errors.append(key + ' ' + '、'.join(capital) + ' 请按本次核实的现金、营运资金或股本资料，结合现有敞口和本次用途重排，'
                           '仍冲突用独立 exception.outcome 说明对排序的影响及改判点。原期复算不增加经营期')
         if prior_review.get('pressure_review') and (not outcome or outcome in repeated):
             errors.append(key + ' ' + prior_review['pressure_review'] + '。仍相持时在 exception.outcome 写实际取舍及改判点')

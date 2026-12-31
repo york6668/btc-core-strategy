@@ -669,6 +669,28 @@ def _interim_originals(response, params, send, key, *, cash_only=False):
     return response
 
 
+def _opened_public(params, send, key):
+    """Complete the public collection once, whichever read crossed the hour."""
+    work = {'view': 'work'}
+    ready = send('trading.public', work)
+    if not ready['ok'] or 'refresh_of' in ready['result']:
+        return ready
+    ready = _interim_originals(ready, work, send, key)
+    if params == work or not ready['ok'] or 'refresh_of' in ready['result']:
+        return ready
+    # A BTC window and the macro index do not carry the issuer requests.
+    # Keep their original request, including the exact start/end and venues.
+    view = send('trading.public', params)
+    if view['ok'] and 'refresh_of' not in view['result']:
+        gaps = dict(ready['result'].get('issuer_gaps', {}))
+        pool = ready['result'].get('driver_requests', {}).get('BNB', {}).get('pool_gap')
+        if pool:
+            gaps['BNB'] = pool
+        if gaps:
+            view['result']['refresh_gaps'] = gaps
+    return view
+
+
 def _public_read(config, release, params, send, key, *, initialize=False):
     """Collect once per actual closed hour, only while the public phase is still open."""
     previous = send('trading.public', params)
@@ -677,9 +699,7 @@ def _public_read(config, release, params, send, key, *, initialize=False):
         prepared = send('trading.open', _collect_public(config, release), 'trading-open:' + key)
         if not prepared['ok']:
             return prepared
-        previous = send('trading.public', params)
-        if previous['ok'] and 'refresh_of' not in previous['result']:
-            previous = _interim_originals(previous, params, send, key)
+        previous = _opened_public(params, send, key)
     if not previous['ok'] or 'refresh_of' not in previous['result']:
         return previous
     old = previous['result']['refresh_of']
@@ -688,13 +708,10 @@ def _public_read(config, release, params, send, key, *, initialize=False):
                     'trading-refresh:' + key + ':' + old['digest'])
     if not prepared['ok']:
         return prepared
-    refreshed = send('trading.public', params)
+    refreshed = _opened_public(params, send, key + ':' + old['digest'])
     if refreshed['ok']:
         if 'refresh_of' in refreshed['result']:
             return {'ok': False, 'message': 'another hour closed. Re-read the same public work before assessment'}
-        refreshed = _interim_originals(refreshed, params, send, key + ':' + old['digest'])
-        if not refreshed['ok'] or 'refresh_of' in refreshed['result']:
-            return refreshed
         refreshed['result']['refreshed_from'] = previous['result']['previous_cutoff']
     return refreshed
 
@@ -887,10 +904,15 @@ def request(config, run_id, arguments, stdin):
         response = subprocess.run(arguments, input=json.dumps(envelope).encode(), capture_output=True)
         return decode_node_response(response, operation)
 
+    refresh_gaps = {}
+
     def call(name, supplied, operation=None):
         if (name == 'trading.public' and not operation and
                 (supplied in ({}, {'view': 'brief'}, {'view': 'work'}) or set(supplied) == {'btc_window'})):
-            return _public_read(config, release, supplied, send, key)
+            response = _public_read(config, release, supplied, send, key)
+            if response['ok']:
+                refresh_gaps.update(response['result'].get('refresh_gaps', {}))
+            return response
         return send(name, supplied, operation)
 
     def personal_ready(*, refresh):
@@ -945,7 +967,10 @@ def request(config, run_id, arguments, stdin):
 
     if (method in {'trading.forecast', 'trading.forecast_quote', 'trading.forecast_settle'} or
             method == 'trading.public' and params.keys() & _NATIVE_PUBLIC):
-        return event_request(release, method, params, value.get('operation_id'), call, key)
+        response = event_request(release, method, params, value.get('operation_id'), call, key)
+        if method == 'trading.public' and response['ok'] and refresh_gaps and isinstance(response['result'], dict):
+            response['result']['refresh_gaps'] = refresh_gaps
+        return response
 
     if method == 'trading.open':
         if params and params not in ({'view': 'brief'}, {'view': 'work'}):

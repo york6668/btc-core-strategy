@@ -139,6 +139,8 @@ def valuation_review(context, changes):
                                                     _reusable_gaps(prior.get(name), request)),
                                                 'missing': request.get('missing', [])}
             progress = request.get('progress') or {}
+            if progress.get('missing_inputs') or progress.get('restored_inputs'):
+                scope[name][key].update(changed=True, source_review=progress['next_test'])
             if progress.get('financing_changed'):
                 scope[name][key].update(changed=True, financing_review=progress['next_test'])
             if progress.get('working_capital_changed'):

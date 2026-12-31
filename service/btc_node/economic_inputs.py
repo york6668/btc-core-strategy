@@ -649,7 +649,10 @@ def progress(asset, prior, gaps, test, supply=None, *, snapshot=None):
         if not periods and (old := interval(prior.get('operating_test'))):
             periods.append(old)
     fresh = interval(test)
+    prior_check = prior.get('progress') or {}
     past = (snapshot or {}).get('issuer_periods', {}).get(asset)
+    if asset in ISSUERS and not past:
+        past = prior_check.get('last_reported_period')
     if not fresh:
         status = 'NO_VERIFIED_OBSERVATION'
     elif not periods and fresh == (past or interval(prior.get('operating_test'))):
@@ -667,37 +670,70 @@ def progress(asset, prior, gaps, test, supply=None, *, snapshot=None):
     change = len(periods) == 2
     # Corrected coverage of the same filing can reverse a cash stress test.
     # Compare source terms, never a rolling FX mark or a repeat parsing date.
-    def financing(row):
-        row = row or {}
-        return ((row.get('statement') or {}).get('financing'),
-                {k: v['amounts'] for k, v in row.get('capital_filings', {}).items()})
-    funding_change = financing(test) != financing(prior.get('operating_test'))
-    def movement(row):
-        row = row or {}
-        cash = {k: v for k, v in (row.get('cash_flow') or {}).items() if k not in ('source', 'known_at', 'pages')}
-        return (row.get('statement') or {}).get('working_capital'), row.get('working_capital_stress'), cash
-    capital_change = movement(test) != movement(prior.get('operating_test'))
+    previous = prior.get('operating_test') or {}
+    previous_period = interval(previous) or past
+    recovered_period = bool(fresh and past and fresh == past and not interval(previous))
+    # Fee periods do not bound independently sourced BNB supply windows.
+    continuing = asset == 'BNB' or not fresh or fresh == previous_period
+    outstanding = set(prior_check.get('missing_inputs', ())) if continuing else set()
+    missing, restored = set(outstanding), set()
+    if asset in ISSUERS and not fresh and previous_period:
+        missing.add('statement')
+    if recovered_period:
+        missing.discard('statement')
+        restored.add('statement')
 
-    # Reconsider newly measurable supply without promoting a rolling estimate
-    # or a second read of a distribution into an independent operating period.
-    def comparisons(row):
-        row = row or {}
+    def differences(old, new):
+        # An omitted document is neither a zero nor a change in the business.
+        # Keep a missing series open until it returns or its period is superseded.
+        def measured(value):
+            return value is not None and value != {} and value != []
+        available = {k for k, v in new.items() if measured(v)}
+        if continuing:
+            missing.update(k for k, v in old.items() if measured(v) and k not in available)
+        restored.update(available & outstanding)
+        missing.difference_update(available)
+        # A newly measured comparison with no prior result must be reviewed.
+        # For a recovered source, review the restored comparison separately.
+        return any(new[k] != old.get(k) for k in available - outstanding)
+
+    def financing(row):
+        return {'financing': (row.get('statement') or {}).get('financing'),
+                **{'capital/' + k: v['amounts'] for k, v in row.get('capital_filings', {}).items()}}
+
+    def movement(row):
+        cash = {k: v for k, v in (row.get('cash_flow') or {}).items() if k not in ('source', 'known_at', 'pages')}
+        return {'working_capital': (row.get('statement') or {}).get('working_capital'),
+                'working_capital_stress': row.get('working_capital_stress'), 'cash_flow': cash}
+
+    def supply_facts(row):
         circle = row.get('circulation') or {}
         pools = row.get('pools') or {}
-        return (circle.get('end'), circle.get('days'), (pools.get('distribution') or {}).get('block_hash'))
-    supply_change = asset == 'BNB' and comparisons(supply) != comparisons(prior.get('supply_tests'))
+        windows = {'circulation/' + days: (circle['end'], row) for days, row in circle.get('days', {}).items()
+                   if circle.get('end') and row}
+        return {**windows, 'distribution': (pools.get('distribution') or {}).get('block_hash')}
+
+    funding_change = differences(financing(previous), financing(test or {})) and not recovered_period
+    capital_change = differences(movement(previous), movement(test or {})) and not recovered_period
+    supply_change = asset == 'BNB' and differences(supply_facts(prior.get('supply_tests') or {}), supply_facts(supply or {}))
+    note = '核上次已取得而本轮缺少的原件。资料缺失不表示经营或供给变化，按仍有的证据先排序。' if missing else ''
+    if restored:
+        note += '重比恢复原件涉及的估值、个人选择和已发依据。取回原件本身不增加观察次数。'
     return {'periods': periods, 'observation': status, 'change_method': change,
             **({'financing_changed': True} if funding_change else {}),
             **({'supply_changed': True} if supply_change else {}),
             **({'working_capital_changed': True} if capital_change else {}),
-            'next_test': ('核原表现金流、受限现金或营运资金变化。经营消耗与融资分开，重比每份价值。'
+            **({'missing_inputs': sorted(missing)} if missing else {}),
+            **({'last_reported_period': previous_period} if asset in ISSUERS and previous_period and not fresh else {}),
+            **({'restored_inputs': sorted(restored)} if restored else {}),
+            'next_test': note + ('核原表现金流、受限现金或营运资金变化。经营消耗与融资分开，重比每份价值。'
                           if capital_change else '核期后配售与可转债，按每股重算原压力。分开比较净融资、还本、转股稀释和经营回款。'
                           if funding_change else
                           '核新增净锁定扣奖励、可售释放与持续用币需求。手续费金额不能替代持币需求。'
-                          if asset == 'BNB' else
-                          '核新披露的回款、融资和稀释，分别测每份可归属现金、权益及退出折价。'),
-            'action': ('CHANGE_BASIS' if change else 'COMPARE'
-                       if status == 'NEW_PERIOD' or funding_change or supply_change or capital_change else
+                          if asset == 'BNB' and (supply_change or not note) else
+                          '' if note else '核新披露的回款、融资和稀释，分别测每份可归属现金、权益及退出折价。'),
+            'action': ('CHECK_SOURCE' if missing else 'CHANGE_BASIS' if change else 'COMPARE'
+                       if restored or status == 'NEW_PERIOD' or funding_change or supply_change or capital_change else
                        'CHECK_SOURCE' if not fresh else 'REUSE_UNCHANGED_FINDINGS')}
 
 
@@ -795,6 +831,8 @@ def prepare_issuer_history(db, run, snapshot, prior):
     if not prior or not ISSUERS.keys() & snapshot.get('holding_inputs', {}).keys():
         return
     periods, units = {}, {}
+    required = ISSUERS.keys() & snapshot['holding_inputs'].keys()
+    notice_seen = False
     for attempt in range(2):
         if not prior or prior.get('scope') != 'PUBLIC' or prior.get('kind') != 'DECISION' or not prior.get('active'):
             break
@@ -804,10 +842,13 @@ def prepare_issuer_history(db, run, snapshot, prior):
             if op.get('basis') == 'REPORTED_PERIOD_FIXED_OTHER_ITEMS' and op.get('period_start') and op.get('period_end'):
                 periods.setdefault(name, [op['period_start'], op['period_end']])
         claims = list(_notice_claims(values))
-        if claims:
-            # Do not skip a changed or conflicting unit in favour of the old one.
+        if claims and not notice_seen:
+            # A token-unit notice can survive a lost operating table. Its
+            # presence must not cut off the search for the reporting period.
+            notice_seen = True
             if all(c.get('value') == '1' and not c.get('inverse') for _, c, _ in claims):
                 units = _listed_units(db, run, snapshot, values, historical=True)
+        if notice_seen and required <= periods.keys():
             break
         if attempt == 0 and prior.get('version', 0) > 1:
             prior = Entities(db).get('DECISION', prior['object_id'], version=prior['version'] - 1)
