@@ -1692,6 +1692,47 @@
           '补仓例外独立核本组风险、现金与同量对照。实测键从 observations 明选。持有所得只说明存量。按 decision_reviews 的要求给本轮 outcome。' +
           '未读前页、缺测算或工作键更新时回到 h.brief(p) 和 h.choices(p,q,monthly) 核实。'};
     }
+    function pricedPortfolio(personal,updates) {
+      // One quote batch and its own personal view, in this cell only. Keep the
+      // complete alternatives. Equal rows have one named owner, never a cache.
+      if (!personal?.changes?.key || updates.key!==personal.changes.key ||
+          personal.work?.previous || !personal.work?.members)
+        throw error('NOT_SUBMITTED','pricing','报价和组合工作表不同。按当前工作键复核两侧。');
+      const portfolio=portfolioPage(personal,sheet(personal));
+      const shared={},prices={...updates};
+      const equal=(a,b)=>a!=null && b!=null && JSON.stringify(a)===JSON.stringify(b);
+      for (const [key,target] of [['options','spot_options'],['comparison_review','comparison_review'],
+                                  ['product_evidence','product_evidence']]) {
+        if (!equal(updates[key],portfolio[target])) continue;
+        shared[key]='portfolio.'+target;
+        delete prices[key];
+      }
+      if (updates.previous) {
+        const prior={...updates.previous}, paths=[];
+        for (const [path,row] of Object.entries(prior)) {
+          if (!equal(row,portfolio.decision_reviews?.[path])) continue;
+          delete prior[path];
+          paths.push(path);
+        }
+        if (paths.length) {
+          prices.previous=prior;
+          shared.previous={in:'portfolio.decision_reviews',paths};
+        }
+      }
+      const groups={...updates.groups}, increments=[];
+      for (const [key,row] of Object.entries(groups)) {
+        if (!equal(row.additional,portfolio.members?.[key]?.increment)) continue;
+        groups[key]=omit(row,['additional']);
+        increments.push(key);
+      }
+      if (increments.length) {
+        shared.additional={in:'portfolio.members[组].increment',groups:increments};
+        prices.groups=groups;
+      }
+      return {prices,portfolio,shared,
+        read:'本批价格与组合共用一个工作键。共同项按 shared 查原位置，其他差异两边保留。先读 prices.groups 的逐档损益，再与 portfolio.members 的前次决定及 portfolio.decision_reviews 逐项对照。解除限制后的退出仍见 prices.after_release。'};
+    }
+
     function personalStart(work) {
       // A first pass is enough to choose what to price and what to review.
       // Keep the agreement, restrictions, clock and hedge intact. Detailed
@@ -3839,8 +3880,11 @@
       const text=reasons.join(' ').replaceAll('＋','+').replace(/[−－]/g,'-');
       const values=[...text.matchAll(/(?<![\d.])[+-]\s*\d+\.\d{2,}(?!\d|\.\d|\s*[%％])/g)];
       const pair=[test.scenarios.ADVERSE.net_minus_cash,test.countercase.net_minus_cash];
-      if (!pair.every(x=>values.some(([v])=>Math.abs(Number(x)-Number(v.replace(/\s/g,'')))<=
-          0.5*10**(-v.split('.')[1].length)+Number.EPSILON*Math.abs(Number(x)))))
+      if (!pair.every(x=>values.some(([v])=>{
+        const value=Number(v.replace(/\s/g,''));
+        return Number(x)*value>0 && Math.abs(Number(x)-value)<=
+          0.5*10**(-v.split('.')[1].length)+Number.EPSILON*Math.abs(Number(x));
+      })))
         return name+' 先比首批与等待。按同档压力、最强反例分别核有符号净差 '+
           pair.map(v=>(Number(v)>0?'+':'')+v).join(' / ')+'（可到分），分别写实测对取舍的影响。'+
           (request?'用 quoted_first.balance 和 size_reason':risk?'用 risk_tradeoff.why、countercase 和 residual':'仍冲突才用 exception.outcome 和 countercase');
@@ -4400,7 +4444,7 @@
       const fields={conclusion:body.conclusion,'spot_discipline.reason':body.spot_discipline?.reason};
       for (const name of rules.choices) fields['choice.'+name]=body.choice?.[name];
       for (const [name,item] of Object.entries(body.spot_discipline?.assessments || {}))
-        if (item?.decision!=='UNRESOLVED') fields['assessments.'+name+'.report_impact']=item?.report_impact;
+        if (item?.decision!=='UNRESOLVED') fields['spot_discipline.assessments.'+name+'.report_impact']=item?.report_impact;
       for (const entry of body.decisions || []) {
         fields[entry.subject+'.reason']=entry.result?.reason;
         for (const [name,row] of Object.entries(entry.result?.topup?.groups || {}))
@@ -4750,7 +4794,9 @@
           continue;
         }
         const cases = v.cases.map(c => ({
-          ...pick(c,['pct','amount','horizon','horizon_days','price_basis','price_as_of','depth_covers_size','price_gaps',
+          // Keep the service's lot boundary. Both tactical() and the comparison
+          // check need to distinguish generated lots from a custom size.
+          ...pick(c,['pct','amount','candidate_boundary','horizon','horizon_days','price_basis','price_as_of','depth_covers_size','price_gaps',
             'execution_gaps','fee_basis','fee_sensitivity','cash_order','after_contributions','net_after_exit','valuation_gaps',
             'conditional_requirements','outcomes',
             'range_assessment','risk_value_gaps','adverse_change_usd','supported_edge_pct','capacity','value_comparison',
@@ -4988,6 +5034,7 @@
           return lot ? [[name,lot]] : [];
         }))},
         before:{get:()=>beforePricing(p,sheet(p))},
+        decision:{get:()=>pricedPortfolio(p,result.updates)},
         updates:{get:()=>{
           const view=priceUpdates(p,result.q,monthly);
           if (protect) view.protection_check=protectionComparison(observation,{

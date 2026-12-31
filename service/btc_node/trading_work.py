@@ -101,6 +101,15 @@ def live_premises(db, run, snapshot, record):
     return {**record, 'payload': payload}, renew
 
 
+def _reusable_gaps(base, request):
+    """Economic observations may be unchanged while a price assessment has expired."""
+    previous = (base or {}).get('value_drivers') or {}
+    gaps = previous.get('gaps')
+    if (gaps and (request.get('progress') or {}).get('action') == 'REUSE_UNCHANGED_FINDINGS'
+            and set(gaps) == set(request.get('missing') or ())):
+        return gaps
+
+
 def valuation_review(context, changes):
     """One answer for the worksheet, exact-path reads and the adopting transaction."""
     from .trading_valuation import product_observations
@@ -120,6 +129,8 @@ def valuation_review(context, changes):
             earlier = (prior.get(name, {}).get('value_drivers') or {}).get('entry')
             scope.setdefault(name, {})[key] = {'entry': request['entry'],
                                                 'changed': earlier != request['entry'],
+                                                'reuse_gaps_with_review': bool(name in reviewable and
+                                                    _reusable_gaps(prior.get(name), request)),
                                                 'missing': request.get('missing', [])}
             progress = request.get('progress') or {}
             if progress.get('financing_changed'):
@@ -143,6 +154,9 @@ def valuation_review(context, changes):
             'required': {name: sorted(parts.keys() & {'reference', 'holding_case', 'basis', 'price_implication', 'assessment'})
                          for name, parts in replace.items() if name in reviewable and isinstance(parts, dict)},
             'driver_inputs': scope,
+            **({'driver_gaps': 'progress 表示经营事实进度。仅当本标的 reuse_gaps_with_review 为真且明确 reviewed，'
+                               '才可用 reuse_gaps 复用同一缺口。重建时按 missing 逐项给当前 gaps，实测和重估另核。'}
+               if scope else {}),
             **({'products': products,
                 'product_review': '逐项写 valuations[产品]={assessment,basis,price_implication,holding_case:'
                                   '{state,horizon,transmission,countercase},holding_value_gap}，可定价用 holding_estimate 替代缺口。'
@@ -345,13 +359,12 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
             continue
         drivers = fields.get('value_drivers')
         if isinstance(drivers, dict) and drivers.get('reuse_gaps') is True:
-            previous = (base or {}).get('value_drivers') or {}
-            if ('reviewed' not in proposal or not previous.get('gaps') or 'gaps' in drivers or
-                    request.get('progress', {}).get('action') != 'REUSE_UNCHANGED_FINDINGS' or
-                    set(previous['gaps']) != set(request['missing']) or drivers.get('facts')):
-                raise Conflict(name + ' changed or unverified driver coverage. Reconcile each fact and gap')
+            gaps = _reusable_gaps(base, request)
+            if 'reviewed' not in proposal or not gaps or 'gaps' in drivers or drivers.get('facts'):
+                raise Conflict('不能沿用旧经营缺口。仅本轮可复评且已写 reviewed、缺项相同、经营事实不变时，'
+                               '方可单独用 reuse_gaps。重建时按 driver_requests.missing 逐项给 gaps 并重新估值。')
             # Never carry a quotation, assumption, multiple or prior monetary result.
-            drivers = {**omit(drivers, 'reuse_gaps'), 'facts': {}, 'gaps': previous['gaps']}
+            drivers = {**omit(drivers, 'reuse_gaps'), 'facts': {}, 'gaps': gaps}
         if not isinstance(drivers, dict):
             raise ValueError('Supply valuations.' + name + '.value_drivers even when reviewed. '
                              'Use driver_requests.' + asset + ' to assess current economics and the return for waiting.')
@@ -382,6 +395,44 @@ def _independent_assessments(assessments, valuations):
         elif not isinstance(text, str) or not text.strip() or text != valuations[name].get('assessment'):
             raise ValueError('conflicting judgement for ' + name + '. Use only valuations for the product')
     return result
+
+
+def _independent_market_checks(db, run, snapshot, body):
+    """Offer additional diagnostics only when expansion has already failed.
+
+    Reuse production checks on direct claims and literal fund quotes. They
+    need neither a successful operating model nor an inferred valuation.
+    """
+    from .trading_valuation import holding_measurement
+    checks, passages = {}, {}
+    findings = body.get('findings')
+    if isinstance(findings, dict):
+        rows = {k: findings.get(k) for k in ('opportunities', 'crosscheck')}
+        markets = findings.get('markets')
+        if isinstance(markets, dict):
+            rows.update({'markets.' + k: v for k, v in markets.items()})
+        for label, item in rows.items():
+            fields = ('conclusion', 'tradeoff' if label == 'opportunities' else 'reason')
+            if isinstance(item, dict) and set(item) == set(fields) and all(isinstance(item[k], str) for k in fields):
+                passages['findings.' + label] = dec.finding_text(item)
+
+    def timing():
+        if issue := dec.interim_issue(passages):
+            raise ValueError(issue)
+
+    checks['findings'] = timing
+    histories = snapshot.get('fund_histories') or {}
+    for name, item in body['valuations'].items():
+        if not isinstance(item, dict):
+            continue
+        assets = item.get('assets') or [name]
+        case = item.get('holding_case')
+        obs = case.get('observation') if isinstance(case, dict) else None
+        if (isinstance(assets, list) and len(assets) == 1 and isinstance(assets[0], str)
+                and assets[0] in histories and isinstance(obs, dict) and set(obs) == {'source', 'quote'}):
+            checks['valuations.' + name] = lambda a=assets, o=obs: holding_measurement(
+                db, a, o, snapshot, None, run['known_at'])
+    return checks
 
 
 def market(db, run, params):
@@ -422,9 +473,21 @@ def market(db, run, params):
         raise ValueError('submit scenarios and findings. Derived prose is supplied by the decision service')
     prior = old.get('valuations', {})
     reviewable = valuation_review(context, changes)['reviewable']
-    expanded = dec.check_fields({name: lambda k=name, value=item: _valuation(
-        db, run, snapshot, context, k, value, prior[k] if k in reviewable else None)
-        for name, item in values.items()})
+    try:
+        expanded = dec.check_fields({name: lambda k=name, value=item: _valuation(
+            db, run, snapshot, context, k, value, prior[k] if k in reviewable else None)
+            for name, item in values.items()})
+    except ValueError as initial:
+        if type(initial) not in (Conflict, ValueError):
+            raise
+        try:
+            dec.check_fields(_independent_market_checks(db, run, snapshot, body))
+        except ValueError as independent:
+            if type(independent) not in (Conflict, ValueError):
+                raise
+            category = Conflict if Conflict in (type(initial), type(independent)) else ValueError
+            raise category(str(initial) + ' / ' + str(independent)) from initial
+        raise
     body['valuations'] = expanded
     if isinstance(body.get('assessments'), dict):
         body['assessments'] = _independent_assessments(body['assessments'], expanded)
