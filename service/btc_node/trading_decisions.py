@@ -1675,6 +1675,23 @@ def displayed_scenario_pair(text, amount, unit, base, stress, *, historical=None
             and (historical is None or shown(r'历史[^。！？；\d+-]{0,14}反例(?:同档)?', historical, marker.end())))
 
 
+def _flat_scenario_note(tests):
+    # monthly_outcomes uses a return for every asset. A fee or execution
+    # gap does not turn a full scenario into a partial valuation. Report
+    # only an actual assumption common to both displayed scenarios.
+    if any(case.get('price_window') for case in tests.values()):
+        return ''
+    rates = [case.get('returns_pct') or {} for case in tests.values()]
+    flat = sorted(asset for asset in rates[0] if all(asset in row and Decimal(row[asset]) == 0 for row in rates))
+    return '两种情景均假设 ' + '、'.join(flat) + ' 的回报率为 0%。' if flat else ''
+
+
+def legacy_monthly_pair(choice, tests, generated):
+    """Recognize the old machine sentence without changing a saved reason."""
+    if generated and (choice.get('comparison_at_price') or {}).get('gap'):
+        return ' 只比较可估值部分。' + generated.removeprefix(' ' + _flat_scenario_note(tests))
+
+
 def _monthly_rationale(policy, judgement, reason):
     """Use the actual runner-up, direction, cash return and fees of the frozen decision."""
     comparison = judgement['comparison_at_price']
@@ -1712,8 +1729,7 @@ def _monthly_rationale(policy, judgement, reason):
                        for case in tests.values())
         scope = ('按历史涨跌、汇率不变试算，' if computed else
                  '所标日期为涨跌相同的历史区间。按汇率不变试算，')
-    if comparison.get('gap'):
-        scope = '只比较可估值部分。' + scope
+    scope = _flat_scenario_note(tests) + scope
     return (f"{reason} {scope}{judgement['amount']} 相对 {runner} {unit} 的{common}差额分别为"
             f"{outcome('BASE', '基础情景')}、{outcome('STRESS', '压力情景')}。")
 
@@ -1798,10 +1814,12 @@ def monthly_explanation(choice):
         return reason
     # Remove only the exact generated sentence, never an authored passage.
     generated = _monthly_rationale({'currency': unit}, choice, '')
+    if generated and generated not in reason:
+        generated = legacy_monthly_pair(choice, tests, generated)
     if not generated or reason.count(generated) != 1 or reason.index(generated) < reason.index(why) + len(why):
         return reason
-    scope = '，仅计可估值部分' if comparison.get('gap') else ''
-    return reason.replace(generated, '', 1).replace(why, f'以下是投入相对留现的费前差额{scope}。' + why, 1)
+    intro = _flat_scenario_note(tests) + '以下是投入相对留现的费前差额。'
+    return reason.replace(generated, '', 1).replace(why, intro + why, 1)
 
 
 def monthly_decision_text(choice):

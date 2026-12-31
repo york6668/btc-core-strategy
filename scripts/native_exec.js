@@ -3072,6 +3072,7 @@
           result.allocation_review='先核 feedback.allocation_updates。changed_directions 按同一标的列新旧方向。'+
             'contribution 对照 displayed 与 current，changed_terms 只列有依据的差异。source 是所引依据，'+
             'runner_up_amount 是备选，conditional_amounts 是条件金额，都不能代替当前首选。'+
+            '有同期限参考测算时 unpriced 是缺终值的标的，has_gap 只指这项覆盖。执行限制、费用与情景假设单独核。'+
             '评估会按实际变化登记义务，取 h.writing() 的结果选稿。';
         } else if (!due && !blocked) {
           result.direct_update='无已登记义务且非应发日报。确有独立新变化且评估后仍无对应义务时，'+

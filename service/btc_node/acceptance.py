@@ -342,7 +342,8 @@ def inspect_run(db, *, run_ref):
                 continue
             area = ['report_delivery']
         elif problem in {'REPORT_NOT_CONFIRMED', 'DELIVERY_RECEIPT_MISMATCH', 'DAILY_REPORT_OVERDUE',
-                         'FEEDBACK_OVERDUE', 'WITHDRAWAL_RECEIPT_MISMATCH', 'REPORT_COPY_REPEATED'}:
+                         'FEEDBACK_OVERDUE', 'WITHDRAWAL_RECEIPT_MISMATCH', 'REPORT_COPY_REPEATED',
+                         'REPORT_SCENARIO_SCOPE_MISMATCH'}:
             area = ['report_delivery']
         else:
             # Temporary in-flight work stays on its actual reconciliation path.
@@ -356,13 +357,14 @@ def inspect_run(db, *, run_ref):
         # a draft, a holding rationale or the underlying evidence body.
         if problem in ('BTC_SPOT_WINDOW_MISMATCH', 'HEDGE_REVIEW_WINDOW_MISMATCH', 'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
                        'FUND_HOLDING_SOURCE_MISMATCH', 'FUND_REFERENCE_NOT_APPLIED', 'STRESS_RULE_WITHOUT_BASIS', 'REPORT_COPY_REPEATED',
-                       'REPEATED_REVIEW_WITHOUT_PROGRESS'):
+                       'REPORT_SCENARIO_SCOPE_MISMATCH', 'REPEATED_REVIEW_WITHOUT_PROGRESS'):
             checks = {'BTC_SPOT_WINDOW_MISMATCH': result.get('spot_issues'),
                       'HEDGE_REVIEW_WINDOW_MISMATCH': result.get('hedge_issues'),
                       'DECISION_REVIEW_FAILED': result.get('decision_issues'),
                       'ALTERNATIVE_REVIEW_FAILED': result.get('alternative_issues'),
                       'STRESS_RULE_WITHOUT_BASIS': result.get('pressure_issues'),
                       'REPORT_COPY_REPEATED': result.get('copy_issues'),
+                      'REPORT_SCENARIO_SCOPE_MISMATCH': result.get('scenario_issues'),
                       'FUND_HOLDING_SOURCE_MISMATCH': result.get('fund_issues'),
                       'FUND_REFERENCE_NOT_APPLIED': result.get('price_issues'),
                       'ISSUER_EVIDENCE_MISMATCH': result.get('issuer_issues'),
@@ -1029,6 +1031,36 @@ def _corrected_review(db, prior, cutoff):
     return refs
 
 
+def _corrected_scenario(db, pin, prior):
+    """A clean run or a different correction is not delivery of this amendment."""
+    from . import trading, trading_delivery as delivery
+    original = trading._registered_run(db, prior)
+    affected = {link['report_id'] for link in original.get('receipt_links', ())
+                if link.get('channel') == 'PRIVATE_PAGE'}
+    objects = Entities(db)
+    for link in pin.get('receipt_links', ()):
+        if link.get('channel') != 'PRIVATE_PAGE':
+            continue
+        current = objects.get('DELIVERY', link['report_id'])
+        report = (current or {}).get('payload') or {}
+        doc = report.get('document') or {}
+        if (report.get('run_ref') != pin['run_id'] or report.get('status') != 'DELIVERED'
+                or report.get('text_match') not in delivery.MATCHED_DISPLAYS
+                or report.get('destination') != trading.destination(db) or doc.get('purpose') != 'CORRECTION'
+                or doc.get('corrects') not in affected):
+            continue
+        earlier = objects.get('DELIVERY', doc['corrects'])
+        old = (earlier or {}).get('payload') or {}
+        if old.get('run_ref') != prior or not old.get('document'):
+            continue
+        due = delivery._scenario_scope_correction(db, {**old['document'], 'report_id': doc['corrects'],
+                                                       'decisions': old['decisions']})
+        if due and due['reason'] in (doc.get('correction_reason') or ''):
+            return [{'type': 'ENTITY', 'kind': 'DELIVERY', 'object_id': item['object_id'], 'version': item['version']}
+                    for item in (earlier, current)]
+    raise Conflict('核原定投测算范围和同一份实收的正式更正。静默、普通更新和其他更正均不能代替。')
+
+
 def verify_scope(db, *, run_ref, defect_index, scope, reason):
     """Attach one independently assessed, pre-existing scope to a finished natural run.
 
@@ -1088,6 +1120,8 @@ def verify_scope(db, *, run_ref, defect_index, scope, reason):
             *_post_recurrence(db, pin, finding, progress), *_run_operations(db, pin, stages, risk_only=risk_only)]
     if finding['issue'] == 'HEDGE_REVIEW_WINDOW_MISMATCH':
         refs.extend(_corrected_review(db, finding['last_run'], millis(pin['finished_at'])))
+    if finding['issue'] == 'REPORT_SCENARIO_SCOPE_MISMATCH':
+        refs.extend(_corrected_scenario(db, pin, finding['last_run']))
     remaining = finding['remaining'][1:]
     result = repair(db, defect_index=defect_index, release=pin['commit'], reason=reason,
                     evidence_refs=refs, preserve_window=True, verified_scope=[scope], remaining_scope=remaining)
@@ -1267,17 +1301,20 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
         errors.append('RUN_SNAPSHOT_MISMATCH')
     market = snapshot.get('market_binding')
     review, spot_issues = snapshot.get('market_review') or {}, []
+    values = None
     if not exact(market):
         errors.append('MARKET_BINDING_MISSING')
-    elif review.get('mode') == 'ADOPT' and review.get('assessed_at') and review.get('evidence'):
+    else:
         adopted = db.value(market['digest'])['payload']['result']
-        spot_issues, _ = trading.spot_claim_check(db, snapshot, review['evidence'], adopted, review['assessed_at'])
-        if spot_issues:
-            errors.append('BTC_SPOT_WINDOW_MISMATCH')
+        values = adopted.get('valuations') or {}
+        if review.get('mode') == 'ADOPT' and review.get('assessed_at') and review.get('evidence'):
+            spot_issues, _ = trading.spot_claim_check(db, snapshot, review['evidence'], adopted, review['assessed_at'])
+            if spot_issues:
+                errors.append('BTC_SPOT_WINDOW_MISMATCH')
     fund_issues, price_issues = [], []
-    if inspection is not None and 'MARKET_BINDING_MISSING' not in errors:
+    if inspection is not None and values:
         from .trading_valuation import fund_price_issue, reference_mark
-        for row in db.value(market['digest'])['payload']['result'].get('valuations', {}).values():
+        for row in values.values():
             assets = row.get('assets') or []
             if len(assets) != 1:
                 continue
@@ -1298,6 +1335,7 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
     portfolio = db.one('SELECT version,method_version,digest FROM entity_versions WHERE entity_key=%s AND source_ref=%s '
                        'ORDER BY version DESC LIMIT 1', (key('PLAN', trading_portfolio.OBJECT_ID), run_ref))
     decision_issues, alternative_issues, issuer_issues, pressure_issues = [], [], [], []
+    bound_portfolio = {}
     if not portfolio:
         errors.append('PORTFOLIO_MISSING')
     else:
@@ -1317,12 +1355,15 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             alternative_issues = trading_portfolio.alternative_issues(result.get('member_reviews', {}), result['decisions'])
             if alternative_issues:
                 errors.append('ALTERNATIVE_REVIEW_FAILED')
-            if 'MARKET_BINDING_MISSING' not in errors and result.get('decision_review'):
-                from .trading_quality import issuer_evidence_issues
-                values = db.value(market['digest'])['payload']['result'].get('valuations') or {}
-                issuer_issues = issuer_evidence_issues(result, values, pin['finished_at'])
-                if issuer_issues:
-                    errors.append('ISSUER_EVIDENCE_MISMATCH')
+            bound_portfolio = result
+    # The public evidence can contradict itself even if all decisions ranked,
+    # or if the personal assessment did not commit. Only check personal
+    # citations against a portfolio that actually binds this market.
+    if values:
+        from .trading_quality import issuer_evidence_issues
+        issuer_issues = issuer_evidence_issues(bound_portfolio, values, pin['finished_at'])
+        if issuer_issues:
+            errors.append('ISSUER_EVIDENCE_MISMATCH')
     hedge_issues = sorted({issue for _, _, _, issue in trading_hedge.review_conflicts(db, run_ref)})
     if hedge_issues:
         errors.append('HEDGE_REVIEW_WINDOW_MISMATCH')
@@ -1338,20 +1379,24 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
         errors.append('DELIVERY_RECEIPT_MISMATCH')
     if outcome == 'REPORT_REQUIRED' and feedback.get('report_id') not in {r['report_id'] for r in receipt['receipt_links']}:
         errors.append('REPORT_NOT_CONFIRMED')
-    copy_issues = []
+    copy_issues, scenario_issues = [], []
     if inspection is not None:
         # The current native inspection owns newly published text. Do not
         # reopen a past delivery during status queries or receipt recovery.
-        from .trading_report import allocation_repetitions
+        from .trading_report import allocation_repetitions, monthly_scope_issues
         for link in receipt['receipt_links']:
             if link.get('channel') == 'PRIVATE_PAGE':
                 published = Entities(db).get('DELIVERY', link['report_id'])['payload']
                 if published.get('run_ref') == run_ref and published.get('document'):
                     # Only the members frozen into this exact published text.
                     # A later plan can have different payoffs for the same amount.
-                    members = (db.value(row['digest'])['payload'] for row in published.get('decisions', ())
-                               if row.get('kind') == 'PLAN' and row.get('object_id') != trading_portfolio.OBJECT_ID)
+                    members = [db.value(row['digest'])['payload'] for row in published.get('decisions', ())
+                               if row.get('kind') == 'PLAN' and row.get('object_id') != trading_portfolio.OBJECT_ID]
                     copy_issues.extend(allocation_repetitions(published['document'], members=members))
+                    scope = monthly_scope_issues(published['document'], members)
+                    scenario_issues.extend('allocation.' + k + ' ' + reason for k, reason in scope.items())
+        if scenario_issues:
+            errors.append('REPORT_SCENARIO_SCOPE_MISMATCH')
         if copy_issues:
             errors.append('REPORT_COPY_REPEATED')
     page_notices = [delivery.publication.notification(db, item['report_id']) for item in receipt['receipt_links']
@@ -1396,6 +1441,7 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             'published': len(page_notices), 'visible_notices': sum(1 for row in page_notices if (row or {}).get('state') == 'VISIBLE'),
             'notice_states': [(row or {}).get('state', 'NO_RECEIPT') for row in page_notices],
             **({'copy_issues': copy_issues} if copy_issues else {}),
+            **({'scenario_issues': scenario_issues} if scenario_issues else {}),
             **({'decision_issues': decision_issues} if decision_issues else {}),
             **({'alternative_issues': alternative_issues} if alternative_issues else {}),
             **({'issuer_issues': issuer_issues} if issuer_issues else {}),

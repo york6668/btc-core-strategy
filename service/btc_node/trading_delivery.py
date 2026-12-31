@@ -1068,12 +1068,45 @@ def _rate_timing_correction(db, base):
                       '这些资料无法还原估值时市场已计入的政策变化。本次仅纠正这项归因。'}
 
 
+def _scenario_scope_correction(db, base):
+    """A valuation note never proves which legs produced a displayed delta."""
+    if not base.get('report_id') or not base.get('public_market') or base.get('limited'):
+        return
+    lines = trading_report.displayed_modules(base)['allocation']
+    if not any('只比较可估值部分。' in line for line in lines.values()):
+        return
+    from .trading import destination
+    objects = Entities(db)
+    row = objects.get('DELIVERY', base['report_id'])
+    report = row and row['payload']
+    if (not report or report.get('status') != 'DELIVERED' or report.get('text_match') not in MATCHED_DISPLAYS
+            or report.get('destination') != destination(db) or report.get('decisions') != base.get('decisions')
+            or report.get('document', {}).get('public_market') != base['public_market']
+            or trading_report.displayed_modules(report['document'])['allocation'] != lines):
+        return
+    members = []
+    for ref in report['decisions']:
+        if ref['kind'] != 'PLAN' or not ref['object_id'].startswith(trading_decisions.PERSONAL_PREFIX):
+            continue
+        name = ref['object_id'].removeprefix(trading_decisions.PERSONAL_PREFIX)
+        if '只比较可估值部分。' not in lines.get(name, ''):
+            continue
+        record = objects.get('PLAN', ref['object_id'], version=ref['version'])
+        if (record and trading_decisions.binding(record) == ref and record['payload'].get('subject') == name
+                and record['payload'].get('market') == base['public_market']):
+            members.append(record['payload'])
+    issues = trading_report.monthly_scope_issues(report['document'], members)
+    if issues:
+        return {'report_id': base['report_id'], 'subjects': list(issues), 'policy_scope': True,
+                'scenario_scope': True, 'reason': ''.join(issues.values())}
+
+
 def allocation_correction(db, base, portfolio, market):
     due = _edition_correction(db, base, portfolio, market)
     if not base or not portfolio or portfolio['payload']['market'] != market:
         return due
     if base.get('public_market') != market:
-        for check in (_spot_timing_correction, _rate_timing_correction):
+        for check in (_spot_timing_correction, _rate_timing_correction, _scenario_scope_correction):
             timing = check(db, base)
             if not timing:
                 continue
@@ -1151,9 +1184,17 @@ def _monthly_premise(result):
     priced = result.get('comparison_at_price') or result.get('unranked_comparison') or {}
     mix = priced.get('paths', {}).get('research', {}).get('assets', {})
     ranked = trading_decisions.monthly_alternatives(result)
+    # A cost or settlement caveat may be repeated or omitted without
+    # changing the legs we can value. Retain its text for risk review.
+    study = priced.get('reference_scenarios') or {}
+    unpriced = None
+    if (study.get('period') and not study.get('gap') and isinstance(study.get('unpriced'), list)
+            and study.get('covered_weight_pct') is not None):
+        unpriced = sorted(study['unpriced'])
+    gap = bool(priced.get('gap') or study.get('gap')) if unpriced is None else bool(unpriced)
     return {'source': case.get('source'), 'state': case.get('state'),
             'account_constraint': (result.get('account_constraint') or {}).get('kind'),
-            'has_gap': bool(priced.get('gap')), 'research_mix': mix, **ranked}
+            'has_gap': gap, 'unpriced': unpriced, 'research_mix': mix, **ranked}
 
 
 def displayed_basket_terms(base, subject):

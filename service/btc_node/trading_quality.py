@@ -498,9 +498,9 @@ def _capital_review(market, assets, at):
 
 
 def issuer_evidence_issues(portfolio, valuations, at):
-    """Recompute cited issuer references from this portfolio's original market."""
+    """Check issuer progress and, when available, citations bound to that market."""
     chosen = {}
-    for key, check in portfolio.get('decision_review', {}).items():
+    for key, check in (portfolio.get('decision_review') or {}).items():
         observed = check.get('observations') or {}
         for name in ('more', 'less'):
             field = (check.get('conflict') or {}).get(name) or ''

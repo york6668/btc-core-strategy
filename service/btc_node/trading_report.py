@@ -469,6 +469,46 @@ def terminal_amount_action(condition, unit):
         r'(?P<value>\d+(?:,\d{3})*(?:\.\d+)?)\s*' + re.escape(unit) + '$', condition)
 
 
+def monthly_scope_issues(document, members):
+    """Only challenge a partial-scope label on a verified displayed pair."""
+    from .trading_decisions import _monthly_rationale, legacy_monthly_pair
+    lines = displayed_modules(document)['allocation']
+    issues = {}
+    for member in members:
+        name, choice = member.get('subject'), member.get('result') or {}
+        line = lines.get(name, '')
+        comp = choice.get('comparison_at_price') or {}
+        study = comp.get('reference_scenarios') or {}
+        paths = comp.get('paths') or {}
+        runner = choice.get('runner_up_amount')
+        assets = (paths.get(choice.get('amount')) or {}).get('assets') or {}
+        if (not assets or not runner or not choice.get('reason') or choice['reason'] not in line
+                or '只比较可估值部分。' not in choice['reason'] or not isinstance(study.get('unpriced'), list)):
+            continue
+        tests = {case.get('report_as'): case for case in comp.get('cases', ()) if case.get('report_as')}
+        policy = member.get('policy') or {}
+        if tests.keys() != {'BASE', 'STRESS'} or policy.get('kind') != 'MONTHLY' or not policy.get('currency'):
+            continue
+        deltas = [(row.get('selected_minus', {}).get(runner) or {}).get('assets_vs_cash', {})
+                  for row in tests.values()]
+        if any(row.keys() != assets.keys() for row in deltas):
+            continue
+        old = legacy_monthly_pair(choice, tests, _monthly_rationale(policy, choice, ''))
+        if not old or old not in choice['reason']:
+            continue
+        missing = set(study['unpriced'])
+        group = '／'.join(sorted(assets))
+        if not missing and study.get('covered_weight_pct') == '100':
+            issues[name] = f'上一份将 {group} 组的定投测算写成只覆盖部分资产。参考估值和两种情景均计入了全组。'
+        elif included := sorted(k for k in missing & assets.keys() if any(Decimal(row[k]) for row in deltas)):
+            counted = '、'.join(included)
+            source = ('历史涨跌' if all((row.get('price_window') or {}).get('basis') == 'MATCHED_CHANGES_UNCHANGED_FX'
+                                     for row in tests.values()) else '情景回报')
+            issues[name] = (f'上一份将 {group} 组的定投差额写成只计入有估值的资产。'
+                            f'差额已计入 {counted} 的{source}，缺少的是独立终值估计。')
+    return issues
+
+
 def allocation_repetitions(document, *, members=()):
     """Inspect only visible allocation lines. Do not compare different groups or the lead."""
     from .trading_decisions import monthly_explanation
