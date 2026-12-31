@@ -1480,8 +1480,11 @@
       const seriesWithEvidence=Object.keys(readings).filter(k=>references[k].length);
       const underlyings=Object.fromEntries(seriesWithEvidence.filter(k=>k.endsWith('.underlying'))
         .map(k=>[k.slice(0,-'.underlying'.length),readings[k]]));
+      const listedMinutes=Object.fromEntries(seriesWithEvidence.filter(k=>k.endsWith('.listed_minute'))
+        .map(k=>[k.slice(0,-'.listed_minute'.length),readings[k]]));
       const market=view.market_evidence;
       const originals={series:seriesWithEvidence,underlyings:Object.keys(underlyings),
+        listed_minutes:Object.keys(listedMinutes),
         ...(market?.type==='BLOB' && /^[0-9a-f]{64}$/.test(market.digest) ? {market} : {})};
       // The previous market can expire while a public check is in progress.
       // Keep its optional index separate from this run's actual receipts.
@@ -1502,6 +1505,7 @@
         if (row?.basis==='PUBLIC_ASK' && row.entry?.quote && row.entry?.source)
           asks[name]=pick(row.entry,['quote','source']);
       return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
+        listedMinutes:{value:listedMinutes},
         priors:{value:priors},asks:{value:asks},index:{value:index}});
     }
     // This is an index of the current public material, not a list of
@@ -2435,7 +2439,7 @@
         valuation_questions:work.prices.review?.valuation_questions,
         driver_requests:work.prices.driver_requests,
         next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
-          '原股用 i.underlyings[代币]，系列全键从 i.originals.series 选，不按报价推断字段。' +
+          '原股用 i.underlyings[代币]。同分钟四项齐全才有 i.listedMinutes[代币]。名单看 listed_minutes，空表不取该项。' +
           '先核覆盖、有效期和原估值。按需选报价。已读全本段时，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。' +
           '无需取价时沿用 v。上段截断用 h.brief(o) 补。入口读全后不重取项目、闭环、决定。查单节用 h.guide("决定/存量现货和改判条件")。'};
       // Compact only the displayed first page. Keep the full references
@@ -2583,8 +2587,9 @@
         if (stage==='changes') {
           const inputsNow=inputs(view);
           fields.current_inputs={underlying_series:inputsNow.originals.series.filter(k=>k.endsWith('.underlying')),
+            listed_minutes:inputsNow.originals.listed_minutes,
             ask_keys:Object.keys(inputsNow.asks),prior_keys:Object.keys(inputsNow.priors),
-            read:'const i=h.inputs(v)。原股读 i.underlyings[代币]，原始系列按上列完整键选。'+
+            read:'const i=h.inputs(v)。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
               'OPEN_RISK 分开估 adverse ≤ risk_value ≤ base。更差的叠加压力另核 adverse。若给范围，adverse=ranges.adverse.low。'+
               '核原价 i.asks、原假设 i.priors、计算值 i.calculated 和 sheet.valuation_review；完整行情见 h.sheet(v)。'};
         }
@@ -5241,6 +5246,14 @@
           reply.scope!==scope || !Array.isArray(reply.remaining) || reply.remaining.includes(scope) ||
           reply.complete!==(reply.remaining.length===0) || !Number.isSafeInteger(reply.evidence_count) || reply.evidence_count<2)
         throw error('UNKNOWN','acceptance:scope:'+pin.run_id+':'+index,'核原验收记录，勿重交。');
+      const last=finished();
+      if (last?.inspection?.open_findings?.some(x=>x.index===index)) {
+        // Distinguish the original observation from later acknowledgements.
+        // No scope prose, reasons, operation bodies or destination data.
+        const checked=pick(reply,['complete','evidence_count']);
+        store(finishedKey,{...last,verified:{...last.verified,
+          [index]:{...checked,remaining_count:reply.remaining.length}}});
+      }
       return pick(reply,['defect_index','scope','remaining','complete','evidence_count']);
     }
     async function finish() {
@@ -5276,12 +5289,23 @@
           // report links, review notes, operation bodies or thread content.
           const terminal={status:'FINISHED',finished_at:receipt.finished_at,
             ...pick(inspection,['published','confirmed','visible_notices','notice_states','action','review_day'])};
-          store(finishedKey,terminal);
+          const delivery={receipt_links_status:receipt.receipt_links_status,
+            unlinked:receipt.unlinked_report_ids?.length,cleanup:receipt.host_cache?.state};
+          if (receipt.inspection || !finished()) {
+            const saved={...terminal,...Object.fromEntries(Object.entries(delivery).filter(([,v])=>v!=null))};
+            if (Array.isArray(inspection.open_findings))
+              saved.inspection={...pick(inspection,['outcome']),
+                open_findings:inspection.open_findings.filter(item=>Number.isSafeInteger(item?.index))
+                  .map(item=>({...pick(item,['index','issue','occurrences']),
+                    remaining_count:item.remaining?.length,observed_this_run:item.last_run===pin.run_id}))};
+            store(finishedKey,saved);
+          }
           // Surface the audit and original handoff to the finishing cell.
           // A missing inspection or failed cleanup must remain visible.
           const summary={...terminal,inspection:pick(inspection,['errors','handoff','outcome','open_findings',
-            'reassess_method','decision_rework','withdrawals','operation_id']),receipt_links_status:receipt.receipt_links_status,
-            unlinked:receipt.unlinked_report_ids?.length,cleanup:receipt.host_cache?.state};
+            'reassess_method','decision_rework','withdrawals','operation_id','copy_issues']),...delivery};
+          if (inspection.open_findings?.some(x=>x.last_run===pin.run_id && !x.remaining?.length))
+            summary.follow_up='本轮有新发现。原核验项尚未登记的留在原缺陷。先查失败依据，按工程方法处理。验收维护不属于交易请求，不查 h.spec。';
           if (terminal.review_day) {
             try { summary.daily=await day(); }
             catch (e) { summary.daily={day:terminal.review_day,read_error:String(e.message).slice(0,240)}; }

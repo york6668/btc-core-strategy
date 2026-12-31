@@ -261,7 +261,8 @@ def _entry_page(output):
             yield value
 
     body = '\n'.join(texts(output))
-    if len(body.encode('utf-8')) > 38000 or 'Script error:' in body:
+    # Limit a 66 kB pinned page plus the native receipt and diagnostics.
+    if len(body.encode('utf-8')) > 71000 or 'Script error:' in body:
         return
     headers = re.findall(r'(?m)^## 入口原文 第([1-9][0-9]?)/([1-9][0-9]?)页\r?$', body)
     if len(headers) == 1:

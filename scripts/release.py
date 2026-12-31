@@ -312,7 +312,7 @@ def native_entry(config):
             'read': '已核本轮原生登记。直接按 next 进入，项目路径和同版方法均由入口返回，勿按启动目录推断。'
                     '首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
                     '内层 yield_time_ms 30000、max_output_tokens 38000。会话未完成只取原会话完整输出。'
-                    '若外层返回 cell_id，functions.wait 按该单元传 max_tokens 32000，勿重做 enter。'
+                    '若外层返回 cell_id，functions.wait 传 yield_time_ms 90000 和 max_tokens 32000，勿作一秒轮询或重做 enter。'
                     '只解析一次 JSON，核 e.run_id。已结束读 receipt_links。开始或恢复时只存 '
                     'store("pin",e.pin);store("adapter",e.adapter)。'
                     '只输出 text(Object.values(e.guidance).join("\\n\\n"))。按首尾页码逐段读完六份原文。'
@@ -334,7 +334,9 @@ def method_pages(guidance):
     for path, body in guidance.items():
         for line in ('【' + path + '】\n' + body + '\n').splitlines(keepends=True):
             length = len(line.encode('utf-8'))
-            if page and size + length > 33000:
+            # Native cells receive this text only, not the adapter source.
+            # Count encoded bytes before adding diagnostics and the tail.
+            if page and size + length > 66000:
                 pages.append(''.join(page))
                 page, size = [], 0
             page.append(line)

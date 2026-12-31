@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 import json
 import re
 
@@ -48,8 +49,14 @@ def requests(products, receipts, cutoff):
             hours = m['currentTradingPeriod']['regular']
             start, end = hours['start'], hours['end']
             tick = m['regularMarketTime']
-            if not (type(start) is int and type(end) is int and start < end and start <= tick <= end
-                    and max(stop - WINDOW, start) + 60 <= min(stop, tick)):
+            # A late daily tick can follow the end of regular trading.
+            # It permits looking for an earlier print on that same date,
+            # never extending the session or replacing minute evidence.
+            if not (type(start) is int and type(end) is int and start < end
+                    and max(stop - WINDOW, start) + 60 <= min(stop, tick, end)):
+                continue
+            zone = ZoneInfo(m['exchangeTimezoneName'])
+            if datetime.fromtimestamp(tick, zone).date() != datetime.fromtimestamp(start, zone).date():
                 continue
         except (prices.ERRORS + (AttributeError,)):
             continue
