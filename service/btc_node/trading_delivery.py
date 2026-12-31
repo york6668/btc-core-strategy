@@ -1447,7 +1447,7 @@ def states_flat_action(record, reason):
             and position_action(record) == 'KEEP')
 
 
-def _main_hedge_line(payload, choice, transition, *, brief=False):
+def _main_hedge_line(payload, choice, transition, *, brief=False, legacy_scenario_notice=False):
     status = payload['policy']['position_status']
     unit = payload['result'].get('unit_assessment') or {}
     executable = (status == 'PRESENT'
@@ -1511,10 +1511,8 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
             if refreshed or limits is not None:
                 end = trading_hedge.advice_deadline(result).astimezone(DAY)
                 when = end.strftime('%m/%d %H:%M:%S' if end.second or end.microsecond else '%m/%d %H:%M')
-                if limits is not None and 'CONTINUATION' in limits and 'REBOUND' in limits:
-                    boundary = (f"永续买一降至 {limits['CONTINUATION']} 或卖一升至 {limits['REBOUND']} USDT"
-                                if brief else '永续触及续跌或反弹情景价')
-                    action += f'。本轮保护判断最迟至 {when} JST，{boundary}须提前重评'
+                if legacy_scenario_notice and limits is not None and 'CONTINUATION' in limits and 'REBOUND' in limits:
+                    action += f'。本轮保护判断最迟至 {when} JST，永续触及续跌或反弹情景价须提前重评'
                 else:
                     action += f'。本轮保护判断仅在 {when} JST 前有效'
             if brief:
@@ -1591,7 +1589,7 @@ def _main_hedge_line(payload, choice, transition, *, brief=False):
     return line + f'本轮永续参考 {price} USDT。'
 
 
-def position_line(record, reason=None, *, transition=None, legacy=False):
+def position_line(record, reason=None, *, transition=None, legacy=False, legacy_scenario_notice=False):
     payload = record['payload']
     choice = position_action(record)
     policy = payload.get('policy', {})
@@ -1599,7 +1597,7 @@ def position_line(record, reason=None, *, transition=None, legacy=False):
     standalone = account is None and (choice in ('UNRESOLVED', 'NO_POSITION')
                                       or 'current_price' in (payload['result'].get('unit_assessment') or {}))
     if policy.get('position_account') == 'MAIN' and (standalone or (account or {}).get('basis_revision', 0) >= 3):
-        line = _main_hedge_line(payload, choice, transition)
+        line = _main_hedge_line(payload, choice, transition, legacy_scenario_notice=legacy_scenario_notice)
         return line if reason is None else line + ' ' + _text(reason, 'reviewed position explanation').strip()
     # Old frozen reports are compared with their original rendering on recovery.
     labels = {'REDUCE': '建议减持空单', 'KEEP': '建议维持空头保护规模', 'INCREASE': '建议增持空单',
@@ -1629,18 +1627,22 @@ def explained_position(record, explanation):
     if not explanation:
         return position_line(record)
     text = ' '.join(explanation[key] for key in ('reason', 'comparison') if key in explanation)
+    # Older frozen editions must still match their original position paragraph on readback.
+    legacy_scenario_notice = not explanation.get('authored_reassessment')
     if explanation.get('action_in_reason'):
         # Preserve the signed reason as one contiguous passage. A saved
         # explanation without this layout keeps its historical rendering.
         if not states_flat_action(record, explanation['reason']):
             raise Conflict('verify the adopted direction before combining the position action and reason')
-        line = position_line(record, transition=explanation.get('transition'))
+        line = position_line(record, transition=explanation.get('transition'),
+                             legacy_scenario_notice=legacy_scenario_notice)
         prefix = _futures_observation(record['payload']['policy'])
         opening = prefix + _NO_OPEN + '。'
         if not line.startswith(opening):
             raise Conflict('the displayed account premise or action differs from the adopted reason')
         return prefix + _text(text, 'reviewed position explanation').strip() + ' ' + line[len(opening):]
-    return position_line(record, text, transition=explanation.get('transition'), legacy='market' not in explanation)
+    return position_line(record, text, transition=explanation.get('transition'), legacy='market' not in explanation,
+                         legacy_scenario_notice=legacy_scenario_notice)
 
 
 def _request_body(body):

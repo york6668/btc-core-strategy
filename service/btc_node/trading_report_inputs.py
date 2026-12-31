@@ -223,7 +223,11 @@ def position_explanation(record, previous, edit=None, *, material_quotes=()):
                     break
         reason = ' '.join(parts)
     summary = {'decision': ref, 'market': payload['market'], 'reason': reason}
-    if states_flat_action(record, reason):
+    if reassess:
+        if reassess not in reason:
+            summary['reason'] = reason + ' ' + reassess
+        summary['authored_reassessment'] = True
+    if states_flat_action(record, summary['reason']):
         summary['action_in_reason'] = True
     change = position_transition(record, previous)
     if change:
