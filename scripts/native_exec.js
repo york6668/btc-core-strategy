@@ -1937,7 +1937,22 @@
             '各情景的排序不同，解释哪一种更有依据以及错误的代价。'
       }[x.flat_order];
       if (!compare) return {};
-      return {entry_ranking:compare};
+      const c=q.cash_comparison;
+      if (!c) return {entry_ranking:compare};
+      const signed=v=>(Number(v)>0?'+':'')+v;
+      const more=c.larger, base=c.scenarios.BASE;
+      return {entry_ranking:compare, lot_drivers:Object.values(c.drivers),
+        cash_review:'首档 '+c.amount+' '+c.currency+' 实扣 '+c.debit+'。余项同价退出时基础路径最多可扣 '+base.debit_to_tie+
+          ' 才打平。实扣不变则余项需相对原价净回变化 '+signed(base.unpriced_move_to_tie_pct)+'%。用经营实测衡量。'+
+          '首档压力 '+signed(c.scenarios.ADVERSE.net_minus_cash)+'，最强反例 '+signed(c.countercase.net_minus_cash)+
+          (c.countercase.from ? ' 取自 '+c.countercase.from+' 同窗联动。' : ' 取自基础情景。')+
+          '用这两个带正负号的净差（可到分）和独立经济理由重排。主动等待可用 WAIT、首档 recovery.alternative_pct、'+
+          'basis 引 lot_drivers、risk_tradeoff 的 why、countercase、residual、flip。'+
+          (more && Number(base.net_minus_cash)>0 && Number(more.scenarios.ADVERSE.net_minus_cash)<Number(c.scenarios.ADVERSE.net_minus_cash) ?
+          '若愿优先承担这一档风险，持有完好、同费原价返还等条件合理且余款能供两档，'+
+          '可用 UNRESOLVED 仅保留执行限制。给 recovery.basis 引 lot_drivers、recovery.quoted_first={amount,more,less,balance}。'+
+          'more 和 less 引未估资产的两项 observations，balance 和组层 size_reason 分析两侧、为何不扩大金额和失效点。无 exception，不占款。' : '')+
+          '连续无进展且确实仍相持时用 exception.outcome 和 countercase 核两侧为何都足以翻转。原价退出不代表预测。'};
     }
     function referenceRiskSources(entry) {
       // Only the frozen unit study can qualify a stress comparison when
@@ -3741,7 +3756,7 @@
       const q=m.first;
       if (!q || !['USDT','USDC'].includes(q.currency)) return;
       const ex=g.exception;
-      const fields=[g.reason,g.reconsider_when,...[ex,ex?.if_clear,ex?.conflict,g.recovery]
+      const fields=[g.reason,g.reconsider_when,...[ex,ex?.if_clear,ex?.conflict,g.recovery,g.recovery?.risk_tradeoff,g.recovery?.quoted_first]
         .flatMap(o=>Object.values(o || {})).filter(x=>typeof x==='string')];
       const lot=/(?<![\d.,+\-−])(\d{1,12}\.\d{2,8})(USDT|USDC)(?:现价|原配比)?(首档|首批|档|试算)?/g;
       for (const field of fields) {
@@ -3759,9 +3774,77 @@
         }
       }
     }
+    function bookKey(books) {
+      return JSON.stringify(books,(_,v)=>v && typeof v==='object' && !Array.isArray(v) ?
+        Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
+    }
+    function sized(g,measured) {
+      return g?.sizes?.length || (Object.keys(g?.books || {}).length && measured);
+    }
+    function quotedSources(work,name,g,lot) {
+      if (g?.decision!=='WAIT' || !g.recovery?.risk_tradeoff || g.basket_comparison) return [];
+      const pct=Number(g.recovery.alternative_pct);
+      if (lot) return Number(lot.pct)===pct ? Object.values(lot.test.drivers) : [];
+      // A later client has no cached trade bands. Only the service can
+      // reproduce the exact lot, expiry, paid fees and independent driver.
+      // Keep amounts and private reasoning out of the cross-cell cache.
+      if (!(pct>0 && pct<=100) ||
+          !['VERIFIED','CONDITIONAL'].includes(g.funding_basis)) return [];
+      const policy=work.policies?.[name], basket=Object.keys(policy?.inputs?.weights || {});
+      if (!basket.length || basket.length!==Object.keys(g.books || {}).length ||
+          !basket.every(a=>g.books[a]?.type==='BLOB' && /^(?:sha256:)?[a-f0-9]{64}$/.test(g.books[a].digest))) return [];
+      const screen=policy.planning_screen;
+      return (screen?.unpriced || []).flatMap(a=>{
+        const held=screen.holding_evidence?.observed?.[a];
+        return held?.state==='OPEN_RISK' && held.source && basket.includes(a) ? [held.source] : [];
+      });
+    }
+    function quotedComparison(key,name,g) {
+      const m=boundSizing.get(g) ?? pricedSizing.get(name);
+      if (!m?.comparison || m.key!==key || m.subject!==name || m.funding!==g.funding_basis ||
+          m.books!==bookKey(g.books) || !sized(g,true) || !Array.isArray(g.sizes ?? []) || g.basket_comparison ||
+          (g.sizes || []).some(s=>!s?.pct || Object.keys(s).length!==1 || !m.cases.some(c=>Number(c.pct)===Number(s.pct)))) return;
+      const matched=amount=>m.cases.find(c=>c.amount===amount && (c.generated ||
+        g.sizes?.some(s=>Number(s.pct)===Number(c.pct))));
+      const first=matched(m.comparison.amount);
+      if (!first) return;
+      return {test:m.comparison,pct:first.pct,larger:!!matched(m.comparison.larger?.amount)};
+    }
+    function comparisonIssue(key,name,g,old) {
+      const bound=quotedComparison(key,name,g);
+      if (!bound) return;
+      const {test,pct,larger}=bound, r=g.recovery || {}, ex=g.exception, request=r.quoted_first;
+      const driver=Object.values(test.drivers).includes(sourceName(r.basis) ?? r.basis?.source);
+      const risk=r.risk_tradeoff;
+      let reasons;
+      if (request) {
+        if (!driver || !larger || Number(request.amount)!==Number(test.amount) ||
+            !(Number(test.scenarios.BASE.net_minus_cash)>0) ||
+            !(Number(test.larger.scenarios.ADVERSE.net_minus_cash)<Number(test.scenarios.ADVERSE.net_minus_cash)))
+          return name+' quoted_first 须核第一档和更大档、原经营风险及基础正余量。仅历史联动不能确定首选';
+        reasons=[request.balance,g.size_reason];
+      } else if (risk && driver && Number(pct)===Number(r.alternative_pct)) {
+        reasons=[risk.why,risk.countercase,risk.residual];
+      } else if (ex && Number(old?.without_progress)>=2 && !old.new_observation &&
+                 !old.event_at && ['VALUE','CONFLICT'].includes(ex.issue)) {
+        reasons=[ex.outcome,ex.countercase];
+      }
+      if (!reasons) return;
+      const text=reasons.join(' ').replaceAll('＋','+').replace(/[−－]/g,'-');
+      const values=[...text.matchAll(/(?<![\d.])[+-]\s*\d+\.\d{2,}(?!\d|\.\d|\s*[%％])/g)];
+      const pair=[test.scenarios.ADVERSE.net_minus_cash,test.countercase.net_minus_cash];
+      if (!pair.every(x=>values.some(([v])=>Math.abs(Number(x)-Number(v.replace(/\s/g,'')))<=
+          0.5*10**(-v.split('.')[1].length)+Number.EPSILON*Math.abs(Number(x)))))
+        return name+' 先比首批与等待。按同档压力、最强反例分别核有符号净差 '+
+          pair.map(v=>(Number(v)>0?'+':'')+v).join(' / ')+'（可到分），分别写实测对取舍的影响。'+
+          (request?'用 quoted_first.balance 和 size_reason':risk?'用 risk_tradeoff.why、countercase 和 residual':'仍冲突才用 exception.outcome 和 countercase');
+    }
     function sizingSnapshot(key,subject,measured) {
-      return {key,subject,books:JSON.stringify(measured.books),funding:measured.sizing_basis,
-        first:firstQuote(measured),cases:measured.cases.map(c=>({pct:c.pct,amount:c.amount,blocked:[...(c.conditional_requirements?.blocked_by || [])]}))};
+      return {key,subject,books:bookKey(measured.books),funding:measured.sizing_basis,
+        first:firstQuote(measured),comparison:copy(measured.entry_test?.quoted_exit?.cash_comparison ?? null),
+        cases:measured.cases.map(c=>({pct:c.pct,amount:c.amount,
+          generated:['MINIMUM','ADDITIONAL_LOT','DEPTH_OR_CASH','ADJACENT_LIMIT'].includes(c.candidate_boundary),
+          blocked:[...(c.conditional_requirements?.blocked_by || [])]}))};
     }
     function rememberPricing(key,groups) {
       pricedSizing.clear();
@@ -3771,23 +3854,24 @@
     }
     function conditionalProblem(key,name,g) {
       const trial=g?.recovery?.conditional_pct;
-      if (!g || g.basket_comparison || !Array.isArray(g.sizes) ||
-          !g.sizes.length || g.sizes.some(s=>s?.pct==null || Object.keys(s).length!==1)) return;
+      if (!g || g.basket_comparison || !Array.isArray(g.sizes ?? []) ||
+          !sized(g,true) || (g.sizes || []).some(s=>s?.pct==null || Object.keys(s).length!==1)) return;
       const m=boundSizing.get(g) ?? pricedSizing.get(name);
       if (!m || m.key!==key || m.subject!==name || m.funding!==g.funding_basis ||
-          m.books!==JSON.stringify(g.books)) return;
+          m.books!==bookKey(g.books)) return;
       // A new size, price, funding assumption or explicit loss budget must
       // be reevaluated by the service, not blocked on a previous comparison.
-      if (g.sizes.some(s=>!m.cases.some(c=>Number(c.pct)===Number(s.pct)))) return;
+      if (g.sizes?.some(s=>!m.cases.some(c=>Number(c.pct)===Number(s.pct)))) return;
       // Compare the first lot only for the same quoted selection. Rebased
       // sizes and alternative assumptions are checked by the server.
-      if (m.first && g.sizes.some(s=>Number(s.pct)===Number(m.cases.find(c=>c.amount===m.first.amount)?.pct))) {
+      const first=m.first && m.cases.find(c=>c.amount===m.first.amount);
+      if (first && (first.generated || g.sizes?.some(s=>Number(s.pct)===Number(first.pct)))) {
         const mismatch=quoteProblem(name,g,m);
         if (mismatch) return mismatch;
       }
       if (trial==null || g.recovery.loss_capacity) return;
       const target=m.cases.find(c=>Number(c.pct)===Number(trial));
-      if (!target || !g.sizes.some(s=>Number(s.pct)===Number(trial)))
+      if (!target || (!target.generated && !g.sizes?.some(s=>Number(s.pct)===Number(trial))))
         return name+' 的 conditional_pct 只能选入本次已经比较的档位';
       if (target.blocked.length)
         return name+' 的 '+trial+'% 比较档不能作为条件金额（'+target.blocked.join('、')+
@@ -3799,14 +3883,15 @@
         throw Error('用 h.tactical(p,月供组名,该组补仓判断,q) 绑定已选来源与比较档');
       if (recovery.basis!=null) recovery.basis=recoveryBasis(w,subject,recovery.basis);
       const measured=pricing?.groups?.[subject];
-      if (r.sizes?.length && measured) {
-        r.sizes=r.sizes.map(s=>typeof s==='object' ? s : {pct:s});
-        if (r.sizes.some(s=>!measured.cases.some(c=>Number(c.pct)===Number(s.pct))))
+      if (measured && (r.sizes?.length || (measured.cases?.some(c=>c.candidate_boundary==='MINIMUM') &&
+          (r.books || recovery.quoted_first || recovery.risk_tradeoff)))) {
+        if (r.sizes?.length) r.sizes=r.sizes.map(s=>typeof s==='object' ? s : {pct:s});
+        if (r.sizes?.some(s=>!measured.cases.some(c=>Number(c.pct)===Number(s.pct))))
           throw Error('只能绑定选中且已测算的比较档 '+subject);
         r.books ??= measured.books;
         if (measured.sizing_basis) r.funding_basis ??= measured.sizing_basis;
-        if (view.changes?.key && JSON.stringify(r.books)===JSON.stringify(measured.books) &&
-            r.funding_basis===measured.sizing_basis && r.sizes.every(s=>Object.keys(s).length===1)) {
+        if (view.changes?.key && bookKey(r.books)===bookKey(measured.books) &&
+            r.funding_basis===measured.sizing_basis && (r.sizes || []).every(s=>Object.keys(s).length===1)) {
           boundSizing.set(r,sizingSnapshot(view.changes.key,subject,measured));
         }
       }
@@ -3895,7 +3980,7 @@
             else record(id);
           }
           if (old.joint_review && ex.asset===old.asset && ['VALUE','CONFLICT'].includes(ex.issue) &&
-              !row.sizes?.length && !row.basket_comparison) {
+              !sized(row,context.quoted?.[path.slice(6)]?.amount) && !row.basket_comparison) {
             const selected=Object.entries(old.joint_review).find(([k])=>Number(k)===Number(ex.risk_cash));
             if (!selected || !selected[1].includes(ex.paired_with) || !text(ex.outcome) || used.includes(normalize(ex.outcome)))
               problem('先核正常返还和同费时的单项及联动承压。仍无法排序才用 exception.risk_cash 和 paired_with 选 joint_review 中同档另一项，给独立 outcome 和翻转依据',key);
@@ -4058,12 +4143,17 @@
           for (const k of ['now','wait_price','wait_evidence','reconsider_when'])
             if (monthlySwitches.has(normalize(recovery[k])))
               problem('补仓须单独比较首批和等待代价，不能照抄定投 switch_when',name+'.recovery.'+k);
-          const entry=recovery.reference_cash;
+          const entry=recovery.reference_cash, first=recovery.quoted_first;
+          if (first && (group?.decision!=='UNRESOLVED' || recovery.stance!=='UNRESOLVED' ||
+              economics.thesis!=='INTACT' || entry || recovery.conditional_pct || recovery.risk_tradeoff ||
+              !sized(group,true) || group.exception || !text(group.size_reason) || !text(first.amount) ||
+              !text(first.more) || !text(first.less) || !text(first.balance) || first.more===first.less || !recovery.basis))
+            problem('quoted_first 只用于当前实测的条件首档。核独立持有依据、两档、经营反证和 size_reason，不能同时有例外或占款',name);
           if (entry && (group?.decision!=='UNRESOLVED' || economics.thesis!=='INTACT' || recovery.conditional_pct ||
-              group.sizes?.length || group.exception || !text(group.size_reason) || !text(entry.amount) ||
+              sized(group,context.quoted?.[name]?.amount) || group.exception || !text(group.size_reason) || !text(entry.amount) ||
               !text(entry.asset) || !text(entry.paired_with) || entry.asset===entry.paired_with || !recovery.basis))
             problem('reference_cash 仅用于正常返还下有条件偏向首批。核原风险、金额、另一项与 size_reason。不能混用已报价档位或未决例外',name);
-          if ((!recovery.conditional_pct && !entry) || ['UNKNOWN','PARTIAL'].includes(economics.thesis) || economics.value==='INSUFFICIENT')
+          if ((!recovery.conditional_pct && !entry && !first) || ['UNKNOWN','PARTIAL'].includes(economics.thesis) || economics.value==='INSUFFICIENT')
             checkException(group,name+' 补仓','topup/'+name,result.valid_until);
           if (group?.decision==='UNRESOLVED' && text(group.gap) && monthlyGaps.get(name)===normalize(group.gap))
             problem('补仓重复定投缺口，比较小额首批、等价、等证据三者的边际得失',name);
@@ -4077,12 +4167,12 @@
           if ((['VALUE','CONFLICT'].includes(ex?.issue) || risk) &&
               [ex?.flip,ex?.if_clear?.more,ex?.if_clear?.less,risk?.flip,recovery.reconsider_when].some(s=>requiresPar(s,quoted?.hurdle)))
             checkLoss(name+' 补仓',ex || risk,ex && quoted?.amount ? [quoted.amount] : [],ex?'exception':'recovery.risk_tradeoff');
-          if (group?.decision==='WAIT' && group.sizes?.length && recovery.stance!=='PAUSED' &&
+          if (group?.decision==='WAIT' && sized(group,quoted?.amount) && recovery.stance!=='PAUSED' &&
               (!Number(recovery.alternative_pct) || !text(recovery.tradeoff) || !text(recovery.staged)))
             problem('等待也要比较首批，给 recovery.alternative_pct、tradeoff、staged',name);
           if (group?.decision==='UNRESOLVED' && !text(group.gap)) problem('补仓未决要指出可翻转金额的 gap',name);
           if (group?.decision==='UNRESOLVED' && economics.direction && !['UNKNOWN','UNRESOLVED'].includes(economics.direction) &&
-              !(economics.direction==='ADD' && (recovery.conditional_pct || entry)))
+              !(economics.direction==='ADD' && (recovery.conditional_pct || entry || first)))
             problem('未决补仓无已核方向，去掉预填的 economics.direction，条件金额绑定当轮依据和测算档',name);
           if (!text(economics.tradeoff)) problem('economics.tradeoff 写最强备选的得失',name);
         }
@@ -4391,13 +4481,13 @@
           monthlyReferences(w,entry,problems);
           monthlyChange(w,entry,reviews[k],problems,rankingReasons);
         }
-        const testRisk=(key,source,trade,group)=>{
+        const testRisk=(key,source,trade,group,lot)=>{
           if (!trade) return;
           const screen=w.policies?.[key]?.planning_screen;
           if (!screen) return;
-          const refs=group?.decision==='WAIT' && !group.sizes?.length && !group.basket_comparison ?
+          const refs=group?.decision==='WAIT' && !sized(group,!!lot) && !group.basket_comparison ?
             referenceRiskSources(w.entry_screens?.[key]) : [];
-          const eligible=[...(screen.measured_risk_sources || []),...refs];
+          const eligible=[...(screen.measured_risk_sources || []),...refs,...quotedSources(w,key,group,lot)];
           if (!eligible.includes(sourceName(source) ?? source?.source)) {
             const support=eligible.length ? '增量压力比较需用该组实测来源 '+eligible.join('、') :
               !group && screen.bounded_stress_sources?.length ?
@@ -4420,7 +4510,9 @@
             problems.push(name+' PARTIAL 只适用于部分持有依据尚未建立');
           const problem=conditionalProblem(key,name,g);
           if (problem) problems.push(problem);
-          testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff,g);
+          const comparison=g && comparisonIssue(key,name,g,currentReviews?.key===key && currentReviews.reviews?.['topup/'+name]);
+          if (comparison) problems.push(comparison);
+          testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff,g,g && quotedComparison(key,name,g));
         }
       }
       if (!delta || Array.isArray(delta) || Object.keys(delta).some(s=>!overlays.includes(s)))

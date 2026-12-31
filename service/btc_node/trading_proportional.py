@@ -1618,6 +1618,48 @@ def reference_entry(row, result, terms, cases, cash):
                              'execution_gaps': review.get('constraints', [])}
 
 
+def _quoted_preference(row, result, terms, cash, at):
+    """A conditional small-lot preference. No spend, reserve, or assumed terminal price."""
+    from .trading_quality import _boundary_assessed, _conflict, _only_gap, conflict_evidence
+    raw = row['recovery']
+    request = raw['quoted_first']
+    review = result['recovery']
+    if (result['decision'] != 'UNRESOLVED' or review.get('stance') != 'UNRESOLVED'
+            or review.get('assessment') == 'IMPAIRED' or review.get('conditional')
+            or {'reference_cash', 'conditional_pct', 'risk_tradeoff'} & raw.keys()
+            or row.get('exception') or row.get('pct') is not None or not isinstance(request, dict)
+            or request.keys() != {'amount', 'more', 'less', 'balance'}
+            or not all(isinstance(v, str) and v.strip() for v in request.values())):
+        raise Conflict('quoted_first 仅供已有实测首档的条件首选。用 {amount,more,less,balance} 独立给两侧依据及取舍，不与占款、例外或其他首选并用')
+    entry = result.get('entry_test') or {}
+    test = (entry.get('quoted_exit') or {}).get('cash_comparison') or {}
+    more = test.get('larger')
+    base = review.get('basis') or {}
+    source = base.get('source')
+    focus = next((a for a, k in test.get('drivers', {}).items() if k == source), None)
+    available = Decimal(result.get('comparison_base') or '0')
+    if (not focus or not more or Decimal(test['scenarios']['BASE']['net_minus_cash']) <= 0
+            or Decimal(more['scenarios']['ADVERSE']['net_minus_cash']) >= Decimal(test['scenarios']['ADVERSE']['net_minus_cash'])
+            or decisions._decimal(request['amount'], 'quoted_first.amount') != Decimal(test['amount'])
+            or base.get('quote') != terms[source].get('assessment') or test['currency'] != result['currency']
+            or test['amount'] != entry.get('increment') or result['holding_evidence'].get('unestablished')
+            or not cash.get('reserve_periods') or available < Decimal(test['amount']) + Decimal(more['amount'])):
+        raise Conflict('核首档原单位、独立经营风险、基础正余量和更大档追加压力，以及两档与跨期预留。历史反弹不能单独支持倾向首批')
+    balance = request['balance']
+    reason = decisions._text(row.get('size_reason'), 'why a smaller conditional size beats waiting and adding more')
+    observations = _conflict({'asset': focus, 'issue': 'VALUE', 'conflict': request},
+                             'topup/first', set(test['drivers']), conflict_evidence(terms, {}, at))
+    if (not observations or _only_gap(balance) or _only_gap(reason) or not result.get('reconsider_when')
+            or reason == balance or any(v in (result['reason'], result.get('gap'), result['reconsider_when'])
+                                        for v in (balance, reason))
+            or not _boundary_assessed(test, balance, reason)):
+        raise Conflict('引用同组两侧实证。在 balance 和 size_reason 比较带符号的首档优势与压力净差、经营条件、分段价值和失效点')
+    review['conditional'] = {'amount': test['amount'], 'larger': more['amount'], 'size_reason': reason,
+                             'quoted_first': {**request, 'amount': test['amount'], 'observations': observations},
+                             'risk_value_gaps': review.get('risk_value_gaps', []),
+                             'execution_gaps': review.get('constraints', [])}
+
+
 def _addition_direction(result, factors, reasons, cases):
     """Derive the new-money preference from priced alternatives and verified exclusions.
 
@@ -1649,6 +1691,11 @@ def _addition_direction(result, factors, reasons, cases):
             raise Conflict('the chosen size itself needs a positive verified net edge')
         return 'ADD', 'PRICED_ENTRY'
     if action == 'UNRESOLVED':
+        if conditional and conditional.get('quoted_first'):
+            if (not cases or blocked or factors['thesis'] != 'INTACT' or value != 'COVERED_ONLY'
+                    or exceeds or review.get('upper_bound_excludes_entry') or not review.get('basis')):
+                raise Conflict('同档敏感性只说明部分已估值的条件首选，不覆盖持有受损、实证排除或超出承受能力的情况')
+            return 'ADD', 'QUOTED_FIRST'
         if conditional and conditional.get('reference'):
             if (cases or blocked or factors['thesis'] != 'INTACT' or value != 'BEFORE_COSTS'
                     or review.get('upper_bound_excludes_entry') or not review.get('basis')):
@@ -1924,7 +1971,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             access = product_checks(db, row.get('access'), at, assets=basket['weights'],
                                     executable=action == 'BUY', observations=history)
             from .trading_quality import topup_tradeoff
-            reference_screen = topup_tradeoff(row, result, terms, cases, at, account=policy.get('account_view'),
+            reference_screen = topup_tradeoff(row, result, terms, cases, at, account=policy.get('account_view'), history=relative,
                                                fund_asks=policy.get('fund_asks', {}).get(group))
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at,
                                             access=access, cash=cash)
@@ -2000,13 +2047,16 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             from .trading_comparison import holding_evidence
             from .trading_quality import conditional_preference, exception, small_entry_test
             result['holding_evidence'] = holding_evidence(basket['weights'], terms)
-            if action != 'BUY':
+            if action != 'BUY' and 'entry_test' not in result:
                 result['entry_test'] = small_entry_test(result, terms, cases, at, history=relative,
                                                         reference_screen=reference_screen,
                                                         account=policy.get('account_view'),
                                                         fund_asks=policy.get('fund_asks', {}).get(group))
             trading_recovery.comparison_coverage(result, cases)
-            reference_entry(row, result, terms, cases, cash)
+            if 'quoted_first' in row['recovery']:
+                _quoted_preference(row, result, terms, cash, at)
+            else:
+                reference_entry(row, result, terms, cases, cash)
             result['economics'] = decision_factors(row, result, cash, cases, access)
             if action == 'UNRESOLVED' and not conditional_preference(result):
                 result['exception'] = exception(row, basket['weights'], at, judgement['valid_until'],
@@ -2126,7 +2176,7 @@ def group_changes(before, after):
             continue
         prior, current = comparable_group(before[subject]), comparable_group(after[subject])
         diff = set()
-        if (current.get('direction_basis') in ('CONDITIONAL_ENTRY','REFERENCE_ENTRY') and
+        if (current.get('direction_basis') in ('CONDITIONAL_ENTRY','REFERENCE_ENTRY','QUOTED_FIRST') and
                 prior.get('conditional_amount') != current.get('conditional_amount')):
             diff.add('conditional_amount')
         for key in _INSTRUCTIONS | _VALUE | _RISKS:
@@ -2310,6 +2360,8 @@ def group_update(before, plan):
 def action_text(row):
     group = row.get('label') or '／'.join(row['weights'])
     basis = row.get('direction_basis')
+    if basis == 'QUOTED_FIRST':
+        return f"{group} 按同量退出情景有条件偏向首批 {row['conditional_amount']} {row['currency']}，不占款"
     if basis == 'REFERENCE_ENTRY':
         return f"{group} 按原配比历史费用试算，有条件偏向首批 {row['conditional_amount']} {row['currency']}，未确认成交条件，不占款"
     if basis == 'CONDITIONAL_ENTRY':
@@ -2719,6 +2771,7 @@ def required_details(plan):
             continue
         review = group['recovery']
         if (review.get('edge_pct') or review.get('conditional') or review.get('missing_exit') or _entry_boundary(group)
+                or (review.get('risk_tradeoff') or {}).get('cash_comparison')
                 or (group.get('research_only') or {}).get('rule_review') == 'RECONSIDER'
                 or 'IMPAIRED' in review.get('constraints', ()) or 'RANGE_CROSSES_COST' in review.get('constraints', ())):
             detail = scenario_text(group, decision_only=True)
@@ -2741,7 +2794,10 @@ def scenario_text(group, *, decision_only=False):
         if group.get('reserve_until'):
             lines.append(entry_text(group))
         conditional = group['recovery'].get('conditional')
-        if conditional and (reference := conditional.get('reference')):
+        if conditional and conditional.get('quoted_first'):
+            from .trading_quality import _lot_text
+            lines.append(_lot_text(group['entry_test']['quoted_exit']['cash_comparison'], conditional['size_reason']))
+        elif conditional and (reference := conditional.get('reference')):
             lines.append(f"按历史买费 {reference['paid_fee']} {group['currency']} 并假设卖费相同、正常返还，"
                          f"{reference['asset']} 单独承压时较留存多 {Decimal(reference['alone']):.2f}，"
                          f"与 {reference['other']} 共同承压时少 {abs(Decimal(reference['joint'])):.2f}。"

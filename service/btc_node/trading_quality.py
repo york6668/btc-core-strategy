@@ -391,7 +391,7 @@ def holding_impact(asset, row, check):
 def conditional_preference(group):
     # A tested size alone does not establish a preference.
     return (group.get('recovery', {}).get('conditional') and
-            group.get('economics', {}).get('direction_basis') in ('CONDITIONAL_ENTRY','REFERENCE_ENTRY'))
+            group.get('economics', {}).get('direction_basis') in ('CONDITIONAL_ENTRY','REFERENCE_ENTRY','QUOTED_FIRST'))
 
 
 def _exception_rows(portfolio, members):
@@ -1019,7 +1019,8 @@ def _quoted_claim(group, trial):
     need = trial.get('required_net_exit') or {}
     ex = group.get('exception') or {}
     passages = [group.get(k) for k in ('reason', 'reconsider_when')]
-    for item in (ex, ex.get('if_clear'), ex.get('conflict'), group.get('recovery')):
+    for item in (ex, ex.get('if_clear'), ex.get('conflict'), group.get('recovery'),
+                 (group.get('recovery') or {}).get('risk_tradeoff')):
         if isinstance(item, dict):
             passages.extend(v for v in item.values() if isinstance(v, str))
 
@@ -1161,6 +1162,55 @@ def _mark_return_issues(data):
                 break
 
 
+def _lot_issue(name, plan, group, observations):
+    """Reconcile the conditional amount, decision, quotation and chosen independent facts."""
+    review = group.get('recovery') or {}
+    risk = review.get('risk_tradeoff') or {}
+    conditional = review.get('conditional') or {}
+    choice = conditional.get('quoted_first') or {}
+    economics = group.get('economics') or {}
+    entry = group.get('entry_test') or {}
+    quote = entry.get('quoted_exit') or {}
+    test = quote.get('cash_comparison') or {}
+    weight = (review.get('basis') or {}).get('source')
+    message = name + ' 原配比实测与持有依据、条件金额、两侧取舍或可执行状态不符'
+    if not (risk.get('cash_comparison') or choice or economics.get('direction_basis') == 'QUOTED_FIRST'):
+        return
+    focus = next((a for a, k in test.get('drivers', {}).items() if k == weight), None)
+    if (not focus or test.get('amount') != entry.get('increment') or test.get('amount') != quote.get('amount')
+            or test.get('currency') != group.get('currency') or name in plan.get('approved_groups', {})
+            or not group.get('cases') or group.get('exception') or group.get('planned_amount')):
+        return message
+    first = min(group['cases'], key=lambda c: Decimal(c['amount']))
+    measured = _quoted_exit_test(first, group['weights'], group['currency'])
+    if (not measured or any(measured[k] != quote.get(k) for k in measured)
+            or measured['amount'] != test.get('amount') or measured['horizon_days'] != test.get('horizon_days')
+            or set(measured['assets']) != set(test['drivers']) or _paid_loss_test(first, measured) != quote.get('loss_test')
+            or _cash_boundary(first, measured) != {k: test.get(k) for k in ('amount', 'debit', 'scenarios')}):
+        return message
+    if risk.get('cash_comparison'):
+        if (conditional or risk['cash_comparison'] != test or risk['amount'] != test['amount']
+                or risk['source'] != weight or group['decision'] != 'WAIT' or review['stance'] == 'PAUSED'
+                or group.get('amount') != '0' or name in plan.get('conditional_amounts', {})
+                or economics.get('direction') != 'HOLD' or economics.get('direction_basis') != 'INCREMENTAL_RISK'
+                or not _boundary_assessed(test, risk.get('why'), risk.get('countercase'), risk.get('residual'))):
+            return message
+        return
+    if (not choice or not conditional_preference(group) or group.get('decision') != 'UNRESOLVED'
+            or group.get('amount') is not None or economics.get('direction') != 'ADD'
+            or economics.get('direction_basis') != 'QUOTED_FIRST' or economics.get('thesis') != 'INTACT'
+            or economics.get('value') != 'COVERED_ONLY' or not test.get('larger')
+            or Decimal(test['scenarios']['BASE']['net_minus_cash']) <= 0
+            or conditional.get('amount') != test['amount'] or choice.get('amount') != test['amount']
+            or conditional.get('larger') != test['larger']['amount']
+            or plan.get('conditional_amounts', {}).get(name) != test['amount'] or not choice.get('observations')
+            or not _boundary_assessed(test, choice.get('balance'), conditional.get('size_reason'))):
+        return message
+    if observations is not None and choice['observations'] != _conflict(
+            {'asset': focus, 'issue': 'VALUE', 'conflict': choice}, 'topup/' + name, set(test['drivers']), observations):
+        return message
+
+
 def issues(portfolio, members, *, at=None, observations=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
     errors = [asset + ' 同轮已核全量在现货且可用，不能仍按小额现货或解除抵押推导选择。重核同量退出成本及持有价值'
@@ -1175,6 +1225,8 @@ def issues(portfolio, members, *, at=None, observations=None):
         elif payload['policy']['kind'] == 'TOPUP':
             from .trading_access import missed_exit_evidence
             for name, group in data.get('topup', {}).get('groups', {}).items():
+                if mismatch := _lot_issue(name, data['topup'], group, observations):
+                    errors.append(mismatch)
                 if missed := missed_exit_evidence(group):
                     errors.append('、'.join(missed) + ' 已有场内交易资料，按本组原件重核退出。兑换和赎回分别判断')
                 if correction := _entry_correction(group):
@@ -2095,6 +2147,15 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         no_progress = 0 if changed or advanced else prior_review.get('without_progress', 0)
         if due and not (changed or advanced or before_event):
             no_progress += 1
+        # An unresolved cash comparison must confront the actual competing
+        # outcomes. A changed quotation or a restatement is not progress.
+        test = ((row.get('entry_test') or {}).get('quoted_exit') or {}).get('cash_comparison')
+        if (diagnosis and key.startswith('topup/') and test and ex['issue'] in ('VALUE','CONFLICT')
+                and not changed and (not outcome or outcome in repeated
+                    or not _boundary_assessed(test, ex.get('outcome'), ex.get('countercase'))
+                    or _only_gap(ex.get('outcome')))):
+            errors.append(key + ' 连续到期后仍无新事实。先比较有据的主动等待和条件首批。仍相持才在 exception.outcome '
+                          '解释两侧经营依据为什么无法排序，结合 countercase 写本档压力及最强反例带正负号的净差，精确到分。')
         if (joint_due and ex['asset'] != prior_review['asset'] and (not outcome or outcome in repeated)):
             errors.append(key + ' 换关注项前先用 outcome 核原风险项的单项与联动压力怎样影响了首批排序')
         if joint_due and ex['asset'] == prior_review['asset'] and ex['issue'] in ('VALUE','CONFLICT'):
@@ -2301,7 +2362,7 @@ def _increment_screen(terms, weights, currency, amount, at, fund_asks, *, accoun
     return planning_scenarios(policy, terms, paths, at, reference_stress=reference)
 
 
-def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_asks=None, reference_screen=None):
+def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_asks=None, reference_screen=None, cash_comparison=None):
     """A voluntary exposure comparison, never permission to purchase or proof of a net loss.
 
     Test marginal capital using common-horizon estimates and matched marks. If a leg is
@@ -2320,7 +2381,11 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
     if not measured or Decimal(measured['adverse']['covered_change']) >= 0:
         raise Conflict('test the actual marginal exposure on one horizon, with a loss in the covered stress case')
     drivers = measured_risk_legs(screen, terms, quantity)
-    if (driver not in drivers.values() or not terms[driver].get('assessment')
+    quoted_driver = (cash_comparison and driver in cash_comparison['drivers'].values()
+                     and cash_comparison['amount'] == quantity and cash_comparison['currency'] == currency
+                     and str(cash_comparison['horizon_days']) == str(screen['period'])
+                     and set(cash_comparison['drivers']) == set(screen['unpriced']))
+    if ((driver not in drivers.values() and not quoted_driver) or not terms[driver].get('assessment')
             or anchor.get('quote') != terms[driver]['assessment']):
         raise Conflict('用同档已核压力来源和原估值。无报价的补仓可核同期间下行与本组边际损失。')
     # A risk preference is the author's decision under these numbers, not an
@@ -2336,6 +2401,11 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
     if screen['unpriced']:
         answers['residual'] = dec._text(raw.get('residual'),
             'compare the unpriced share at its break-even return, and explain why the measured risk still dominates')
+    if quoted_driver:
+        if (_only_gap(answers['residual']) or _only_gap(answers['countercase'])):
+            raise Conflict('用原配比的经营证据解释补偿差距与首批胜出的情形，不能凭缺数推导等待')
+        if not _boundary_assessed(cash_comparison, answers['why'], answers['residual'], answers['countercase']):
+            raise Conflict('核 cash_comparison 的首批基础、压力及最强反例，用 risk_tradeoff 分析两侧实测差额及改变取舍的经济依据')
     # Optional fields add independent evidence. Counting a fixed number of
     # unique strings accepted copied reasons and rejected complete ones.
     arguments = [_text(x) for x in (*answers.values(), anchor['quote'])]
@@ -2346,6 +2416,8 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
         asset = next(a for a, source in drivers.items() if source == driver)
         if asset in history['assets']:
             answers['reference_stress'] = {'asset': asset, 'asset_period': history['asset_period']}
+    if quoted_driver:
+        answers['cash_comparison'] = cash_comparison
     return {**answers, 'source': driver, 'amount': quantity, 'currency': currency,
             'basis': screen['basis'], 'period': screen['period'], 'covered_weight_pct': screen['covered_weight_pct'],
             'unpriced': screen['unpriced'], 'comparison': measured}
@@ -2713,6 +2785,102 @@ def _single_risk(study, terms, amount, case, quoted):
     return {'basis': basis, 'base': result(base), 'others_at_base': alternatives}
 
 
+def _boundary_assessed(study, *reasons):
+    """Match a conditional downside and its strongest measured alternative, allowing ordinary cent rounding."""
+    expected = [study['scenarios']['ADVERSE']['net_minus_cash'], study['countercase']['net_minus_cash']]
+    named = ' '.join(t for t in reasons if t).translate(str.maketrans('＋−－', '+--'))
+    signed = re.findall(r'(?<![\d.])[+-]\s*\d+\.\d{2,}(?!\d|\.\d|\s*[%％])', named)
+    amounts = {Decimal(re.sub(r'\s+', '', t)) for t in signed}
+    return all(any(v * Decimal(n) > 0 and abs(v - Decimal(n)) <= Decimal(5).scaleb(v.as_tuple().exponent - 1)
+                   for v in amounts) for n in expected)
+
+
+def _lot_text(test, reason=''):
+    paths = test['scenarios']
+    net = lambda k: Decimal(paths[k]['net_minus_cash'])
+    label = '、'.join(test['drivers'])
+    text = (f"首档 {test['amount']} {test['currency']}，同费率、汇率不变且 {label} 按买价退出时，"
+            f"{test['horizon_days']} 天")
+    if reason and _boundary_assessed(test, reason):
+        return text + '按同档留现比较。' + reason
+    text += f"基础情景较留现 {net('BASE'):+.2f}，压力 {net('ADVERSE'):+.2f}。"
+    other = test['countercase']
+    if other['case'] == 'MATCHED_CHANGES':
+        text += (f"按 {other['from']} 至 {other['to']} 的共同变动试算，"
+                 f"首批可多得 {Decimal(other['net_minus_cash']):.2f} {test['currency']}。")
+    return text + reason
+
+
+def _cash_boundary(case, quote):
+    """Keep the observed units fixed. The cost to tie is not a new executable quote."""
+    flat = _flat_exits(case, quote)
+    if not flat or (net := sum(flat.values())) <= 0:
+        return
+    debit = Decimal(quote['debit'])
+    scenarios = {}
+    for path, exit_required in quote['required_net_exit'].items():
+        shortfall = Decimal(exit_required) - net
+        scenarios[path] = {
+            'net_minus_cash': _rounded_sizing(-shortfall),
+            'unpriced_move_to_tie_pct': _rounded_sizing(100 * shortfall / net),
+            'debit_to_tie': _rounded_sizing(debit - shortfall)}
+    return {'amount': quote['amount'], 'debit': quote['debit'], 'scenarios': scenarios}
+
+
+def _lot_comparison(terms, weights, small, cases, quoted):
+    """Attribute a residual hurdle to observed business risk.
+
+    A missing mark is neither a loss nor an investment view. Compare equal
+    quantities at the verified fees and show the competing positive path.
+    """
+    if not (quoted or {}).get('loss_test'):
+        return
+    assets = quoted['assets']
+    drivers = {}
+    for asset in assets:
+        found = [(key, v) for key, v in terms.items() if v.get('assets') == [asset] and key.startswith('valuation/')]
+        if len(found) != 1:
+            return
+        key, value = found[0]
+        evidence = value.get('holding_case') or {}
+        operating = (value.get('value_drivers') or {}).get('operating_test') or {}
+        if (evidence.get('state') != 'OPEN_RISK' or not evidence.get('observation')
+                or not evidence.get('transmission') or not value.get('price_implication')
+                or not value.get('assessment') or not operating.get('source') or not operating.get('period_end')
+                or small['leg_values'][asset].get('state') != 'OPEN_RISK'):
+            return
+        drivers[asset] = key
+    test = _cash_boundary(small, quoted)
+    if not test:
+        return
+    paths = test['scenarios']
+    base = Decimal(paths['BASE']['net_minus_cash'])
+    adverse = Decimal(paths['ADVERSE']['net_minus_cash'])
+    if adverse >= 0:
+        return
+    counter = {'case': 'BASE', 'net_minus_cash': paths['BASE']['net_minus_cash']} if base > 0 else None
+    moves = (quoted.get('relative_cash') or {}).get('paired_moves') or {}
+    if (moves.get('basis') == 'MATCHED_CHANGES_UNCHANGED_FX' and moves.get('rows')
+            and moves.get('currency') == quoted['currency'] and moves.get('amount') == quoted['amount']
+            and str(moves.get('horizon_days')) == str(quoted['horizon_days'])):
+        peak = max(moves['rows'], key=lambda r: Decimal(r['joint_net']))
+        if Decimal(peak['joint_net']) > max(base, 0):
+            counter = {'case': 'MATCHED_CHANGES', 'net_minus_cash': peak['joint_net'],
+                       'from': peak['from'], 'to': peak['to']}
+    if not counter:
+        return
+    result = {**test, 'currency': quoted['currency'], 'horizon_days': quoted['horizon_days'],
+              'drivers': drivers, 'countercase': counter}
+    larger = min((r for r in cases if Decimal(r['amount']) > Decimal(small['amount'])),
+                 key=lambda r: Decimal(r['amount']), default=None)
+    if larger:
+        other = _quoted_exit_test(larger, weights, quoted['currency'])
+        if (other and other['assets'] == assets and other['horizon_days'] == quoted['horizon_days']
+                and _paid_loss_test(larger, other) and Decimal(other['debit']) > Decimal(quoted['debit'])):
+            result['larger'] = _cash_boundary(larger, other)
+    return result
+
+
 def small_entry_test(result, terms, cases, at, *, history=None, account=None, fund_asks=None, reference_screen=None):
     from .trading_comparison import marginal_test
     small = min(cases, key=lambda c: Decimal(c['amount'])) if cases else None
@@ -2732,6 +2900,8 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None, fu
             quoted['relative_cash'] = comparison
             if history and (moves := _paired_moves(small, quoted, history)):
                 comparison['paired_moves'] = moves
+    if comparison := _lot_comparison(terms, result['weights'], small, cases, quoted):
+        quoted['cash_comparison'] = comparison
     risks = _single_risk(study, terms, amount, small, quoted)
     return {**marginal_test(study, amount), 'unit_only': not small,
             **({'fund_repricing': study['fund_repricing'], 'fund_asks': fund_asks} if 'fund_repricing' in study else {}),
@@ -2740,7 +2910,7 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None, fu
             **({'quoted_exit': quoted} if quoted else {}), **({'pct': small['pct']} if small else {})}
 
 
-def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=None):
+def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=None, history=None):
     """Match the alternative to a tested small lot, or show unit economics only."""
     raw = row['recovery']
     if 'risk_tradeoff' not in raw:
@@ -2748,13 +2918,16 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=Non
     review = result['recovery']
     if result['decision'] != 'WAIT' or review['stance'] not in ('WAIT_PRICE', 'WAIT_EVIDENCE', 'REVALUE'):
         raise Conflict('a risk comparison can support a deliberate wait, not a purchase, pause or unresolved direction')
-    reference = None
+    reference = lot = None
     if cases:
         pct = dec._decimal(raw.get('alternative_pct'), 'competing small tranche')
         candidate = next((c for c in cases if Decimal(c['pct']) == pct), None)
         if not candidate:
             raise Conflict('select an observed alternative_pct to test the incremental exposure')
         amount = candidate['amount']
+        if candidate is min(cases, key=lambda c: Decimal(c['amount'])):
+            result['entry_test'] = small_entry_test(result, terms, cases, at, history=history, account=account, fund_asks=fund_asks)
+            lot = result['entry_test'].get('quoted_exit', {}).get('cash_comparison')
     else:
         # In a closed market compare per 100 of capital. This is a return
         # normalization, not a tradable or suggested size.
@@ -2764,7 +2937,8 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=Non
         reference = _increment_screen(terms, result['weights'], result['currency'], amount, at,
                                       fund_asks, account=account, reference=True)
     comparison = risk_tradeoff(raw['risk_tradeoff'], terms, result['weights'], result['currency'],
-                               amount, review.get('basis'), at, fund_asks=fund_asks, reference_screen=reference)
+                               amount, review.get('basis'), at, fund_asks=fund_asks,
+                               reference_screen=reference, cash_comparison=lot)
     comparison['unit_only'] = not cases
     review['risk_tradeoff'] = comparison
     return reference
@@ -2773,6 +2947,8 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=Non
 def risk_text(study):
     r = study['comparison']
     amount, currency = study['amount'], study['currency']
+    if test := study.get('cash_comparison'):
+        return _lot_text(test)
     base, stress = r['base'], r['adverse']
     unit = '每 ' if study.get('unit_only') else '比较首批 '
     prices = '同一常规盘的美元卖一' if study.get('basis') == 'FUND_SESSION_ASK_BEFORE_COSTS' else '冻结参考价'
