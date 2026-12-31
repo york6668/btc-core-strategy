@@ -1313,6 +1313,69 @@ def _contribution_comparison(prior, current, old_ref, previous, changes):
     return comparison
 
 
+def _monthly_source_pair(previous, current):
+    """Allow review of a changed citation, never infer that its risk is unchanged."""
+    # Only genuinely comparable published alternatives. Retain the normal
+    # notice on any gap, changed switch, horizon, cash ranking or reversal.
+    if (previous.get('decision') != 'CONTINUE' or current.get('decision') != 'CONTINUE'
+            or not current.get('amount') or not current.get('planned_date')
+            or any(previous.get(k) != current.get(k) for k in ('amount', 'planned_date', 'month'))
+            or any((r.get('case_basis') or {}).get('state') != 'INTACT' for r in (previous, current))):
+        return None
+    first, second = (r.get('comparison_at_price') or {} for r in (previous, current))
+    if not first.get('branches') or first['branches'] != second.get('branches'):
+        return None
+    data = [p.get('reference_scenarios') or {} for p in (first, second)]
+    if (any(s.get('gap') or s.get('unpriced') != [] or str(s.get('covered_weight_pct')) != '100'
+            or not s.get('period') or not s.get('currency') or not s.get('cash') for s in data)
+            or any(data[0].get(k) != data[1].get(k) for k in ('period', 'currency', 'cash'))
+            or set(data[0].get('legs') or {}) != set(data[1].get('legs') or {})):
+        return None
+    details = {}
+    order = []
+    for key, result, study in zip(('before', 'after'), (previous, current), data):
+        source = result['case_basis'].get('source') or ''
+        if not source.startswith('valuation/') or source.removeprefix('valuation/') not in study.get('legs', {}):
+            return None
+        rows = study.get('by_amount') or {}
+        if (current['amount'] not in rows or '0' not in rows or not result.get('material_risk')
+                or not result['case_basis'].get('quote')):
+            return None
+        values = {}
+        for amount, scenarios in rows.items():
+            values[amount] = {}
+            for case in ('base', 'adverse'):
+                item = scenarios.get(case) or {}
+                side = item.get('vs_par')
+                if side not in ('ABOVE', 'BELOW', 'EVEN') or item.get('gross_vs_cash') is None:
+                    return None
+                values[amount][case] = side
+        order.append(values)
+        row = rows[current['amount']]
+        details[key] = {'risk': result['material_risk'], 'quote': result['case_basis'].get('quote'),
+                        'gross_vs_cash': {k: row[k].get('gross_vs_cash') for k in ('base', 'adverse')}}
+    if order[0] == order[1]:
+        return {'period': data[0]['period'], 'currency': data[0]['currency'],
+                'branches': first['branches'], **details}
+
+
+def reviewed_monthly_updates(updates, reviews, *, strict=False):
+    """One explicit judgement per exact cited pair. A stale read never removes an update."""
+    if reviews is None:
+        return updates
+    remaining = list(updates)
+    for review in reviews:
+        proof = review.get('basis')
+        matched = next((row for row in remaining if proof and
+                        (row.get('source_review') or {}).get('binding') == proof), None)
+        if not matched or not isinstance(review.get('reason'), str) or not review['reason'].strip():
+            if strict:
+                raise Conflict('compare the same dated amount, basis and risk on the current portfolio and last display')
+            continue
+        remaining.remove(matched)
+    return remaining
+
+
 def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None, compare=False):
     """Include decision changes only on request. Registration still uses the original notice contract."""
     if (not base or not portfolio or portfolio['payload']['market'] != market
@@ -1364,7 +1427,15 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None,
             row = {'member': ref, 'change': {'impact': impact, 'base_report_id': base['report_id'],
                                             'path': 'allocation.' + subject, 'before': before, 'after': after}}
             if compare and monthly:
-                row['contribution'] = _contribution_comparison(prior, result, prior_ref, previous, terms)
+                currency = member['payload']['policy'].get('currency')
+                contribution = _contribution_comparison(prior, {**result, 'currency': currency}, prior_ref, previous, terms)
+                row['contribution'] = contribution
+                if (impact == 'VALUE' and not retired_premise and not risk_explained and set(terms) == {'source'}
+                        and contribution['current'] == contribution['displayed']
+                        and (pair := _monthly_source_pair(previous, result)) and pair['currency'] == currency):
+                    row['source_review'] = {'binding': {'subject': subject, 'base_report_id': base['report_id'],
+                        'portfolio': trading_decisions.binding(portfolio), 'previous': prior_ref,
+                        'current': ref, 'source': terms['source']}, **pair}
             changes.append(row)
     return changes
 

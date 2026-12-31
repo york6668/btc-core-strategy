@@ -533,7 +533,10 @@ def _public_reading_ids(result, work, windows):
     scope = (result.get('market_cutoff'), work.get('market_binding'))
     if not scope[0]:
         return {}
+    prior = work['previous']
     fields = {'windows': windows,
+              'assessment': [work.get('valuation_review'), prior.get('assessments'), prior.get('scenario_sources'),
+                             prior.get('cross_market'), prior.get('rate_expectation')],
               'valuations': work['previous'].get('valuations'),
               'valuation_questions': (work.get('review') or {}).get('valuation_questions'),
               'driver_requests': result.get('driver_requests')}

@@ -470,6 +470,10 @@ TRADING_FIELDS = {
                                  'if_supported': TEXT, 'if_refuted': TEXT, 'unchanged_because': TEXT},
                                  ['groups', 'if_supported', 'if_refuted', 'unchanged_because'])}},
                              ['basis', 'comparisons', 'combined_effect']),
+                         'unchanged_monthly_sources': {'type': 'array', 'minItems': 1, 'items': obj({
+                             'basis': OBJECT, 'reason': TEXT}, ['basis', 'reason']),
+                             'description': 'Only reviewed source_review.binding entries with a specific explanation '
+                             'of unchanged risk, switch conditions and relative cash choice.'},
                          'reopen_spot_risk': {'type': 'boolean', 'description': 'Explicitly withdraw this run’s '
                              'unchanged finding for the same report, portfolio and market. Explain in the report reason.'},
                          'unchanged_spot_risk': obj({'base_report_id': TEXT, 'portfolio': OBJECT, 'reason': TEXT},

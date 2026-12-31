@@ -860,6 +860,10 @@
         const paths = names.filter(x=>x.startsWith(name+'.')).map(x=>x.split('.').slice(1));
         const helper = {};
         for (const path of paths) {
+          if (name === 'assess_feedback' && path.length === 1 && path[0] === 'same_monthly_reasons') {
+            helper.same_monthly_reasons = '仅对有 source_review 且实质不变的组，h.assess 传 {[binding.subject]:单组核对理由}。';
+            path[0] = 'unchanged_monthly_sources';
+          }
           if (name === 'assess_feedback' && path.length === 1 && path[0] === 'same_spot_reason') {
             helper.same_spot_reason = '仅在 f.spot_risk_comparison 需核对时才传 h.assess(标签,f,{outcome,reason,evidence,same_spot_reason})。' +
               '实收与本轮逐项比较确无实质变化时，助手按原底稿和组合绑定 unchanged_spot_risk。';
@@ -2409,6 +2413,8 @@
             'close','close_range_90d','change_30d_pct','market_vs_par_bps','below_par_days','missing_complete_through',
             'issuance_7d','issuance_90d','circulating','staked','activity_7d','activity_90d',
             'block','fees_bnb','transactions','paying_transactions','gas_used']),
+          ...(key.endsWith('.underlying') ? pick(row,['symbol','periods','regular_close','distributions']) : {}),
+          ...(row.rows ? pick(row,['start','end_exclusive']) : {}),
           ...(row.basis==='TRADED_MINUTE_BEFORE_COSTS' ?
             pick(row,['from','until','coverage_minutes','cutoff_lag_minutes','price_ratio','ranges','basis']) : {}),
           references:references[key].length
@@ -2558,11 +2564,16 @@
     // that callers did not edit a field after receiving the original view.
     const publicReads=new WeakMap(), readingKey=id('public-reading:'+pin.commit);
     const priceTerms=['basis','entry','price','source','fee_exclusive_break_even'];
+    function assessmentInputs(view) {
+      const {previous,valuation_review}=view.work;
+      return {valuation_review,...pick(previous,['assessments','scenario_sources','cross_market','rate_expectation'])};
+    }
     function publicParts(view) {
       const operating={};
       for (const [key,row] of Object.entries(view.driver_requests || {}))
         if (row?.operating_test && row.observed) operating['operating/'+key]=omit(row,priceTerms);
-      return {...operating,windows:view.windows,valuations:view.work.previous.valuations,
+      return {...operating,windows:view.windows,assessment:assessmentInputs(view),
+        valuations:view.work.previous.valuations,
         ...(view.work.previous.prior_tests ? {prior_tests:view.work.previous.prior_tests,
           valuation_facts:view.work.valuation_facts} : {}),
         valuation_questions:view.work.review?.valuation_questions,driver_requests:view.driver_requests};
@@ -2593,15 +2604,16 @@
       const ids=readingIds(view);
       // No claims about which items were read. The caller opts in only
       // after verifying this first display, including its end.
-      store(readingKey,ids);
+      store(readingKey,menu.intervals ? ids : {});
       if (!menu.intervals) return {menu,method};
       const start={menu:{...omit(menu,['next']),originals:work.originals},method,market_binding:work.market_binding,
-        windows:work.windows,valuations:work.prices.valuations,
+        assessment:assessmentInputs(view),windows:work.windows,valuations:work.prices.valuations,
         ...(work.prices.prior_tests ? {prior_tests:work.prices.prior_tests,
           valuation_facts:work.prices.valuation_facts} : {}),
         valuation_questions:work.prices.review?.valuation_questions,
         driver_requests:work.prices.driver_requests,
-        next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
+        next:'assessment.valuation_review 是取价前完整复核范围，同页列出可用的旧情景、利率与判断。核本页后直接按 menu 选补证。'+
+          '没有旧值的项目按当期事实重建。补证后以变化页为准。menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
           '原股用 i.underlyings[代币]。同分钟四项齐全才有 i.listedMinutes[代币]。名单看 listed_minutes，空表不取该项。' +
           'menu.research_pairs 已去重合并 prior_public_pairs 和现有股票代币交易对。先核覆盖和有效期，按需一次选取。仅用本轮 live_books 定价。'+
           '读全后首行 // @exec: {\"yield_time_ms\":120000,\"max_output_tokens\":32000}。若需 functions.wait，每次保留 max_tokens:32000，尤其收盘整点。const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。'+
@@ -2624,6 +2636,15 @@
       const prices={...work.prices}, result={...work,prices};
       // A rendering choice only. Never delete evidence from the worksheet.
       if (same.includes('windows')) delete result.windows;
+      if (same.includes('assessment')) {
+        for (const k of ['assessments','prior_rate_expectation']) delete result[k];
+        for (const k of ['scenario_sources','cross_market']) delete prices[k];
+        // Retain the applicable instructions, including active rebuilds.
+        // A changed price, risk or assessment reopens the whole section.
+        if (result.valuation_review)
+          result.valuation_review={...pick(result.valuation_review,['mode','required','unassessed','reviewable']),
+            read:'其余估值要求和原假设见本轮首读 assessment，内容相同。'};
+      }
       if (same.includes('valuations')) {
         delete prices.valuations;
         delete prices.expand;
@@ -2754,6 +2775,7 @@
           const withdrawn=Object.entries(view.work.review?.replace_inputs || {})
             .filter(([,terms])=>terms?.holding_case).map(([k])=>k);
           fields.current_inputs={
+            calculated:inputsNow.calculated,
             ...(view.work.valuation_review?.mode==='REBUILD' ? {
               rebuild:{withdrawn,prior_use:'仅 prior_keys 仍保留原假设用于对照。withdrawn 原持有依据已撤回，current_market 和 fields 不会补回。各自按本次事实重估。'}
             } : {}),
@@ -2766,6 +2788,8 @@
             read:'const i=h.inputs(v)。已核常规收盘 reference 用 i.closes[代码]。按最近分派分析时 holding_case.observation 用 i.distributions[代码]。'+
               '不能重复加到复权收益，也不能用收盘价本身解释持有。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
               'OPEN_RISK 分开估 adverse ≤ risk_value ≤ base。更差的叠加压力另核 adverse。若给范围，adverse=ranges.adverse.low。'+
+              'calculated 给本轮可核的计算值。原股区间、常规收盘及分派看 sheet.series 中相应的 .underlying。'+
+              '已完成公开研判用 text(await h.marketAndPersonal(标签,公开键,判断)) 依序核回执和读取个人资料。'+
               '提交前如需补核，单次 text(i.valuationInputs) 合看原假设、原股、本次有效报价和实测，用同一个 h.get(\"public\")。完整行情见 h.sheet(v)。'};
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
@@ -3120,6 +3144,11 @@
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
         ...feedbackPath(f),
+        ...(f.allocation_updates?.some(r=>r.source_review) ? {
+          monthly_review:'source_review 只标出引用切换。逐组核 before、after 的主要风险、相对留现的费前损益和 branches。'+
+            '若风险、首选、时点和改判条件实质都未变，h.assess 或 h.closeIfSilent 传 same_monthly_reasons:{[binding.subject]:具体理由}。'+
+            '风险幅度、依据或限制有实质变化时仍应报。未明确核清的组保留通知。'
+        } : {}),
         assess_spot:f.spot_risk_comparison ?
           '核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。' :
           f.spot_risk_reviewed ?
@@ -3569,7 +3598,21 @@
     async function assess(label, f, input) {
       if (!input || typeof input !== 'object' || Array.isArray(input))
         throw error('NOT_SUBMITTED','assess_feedback','请用 h.assess(标签,反馈视图,{outcome,reason,evidence})');
-      const {same_spot_reason,...body} = input;
+      const {same_spot_reason,same_monthly_reasons,...body} = input;
+      if (same_monthly_reasons !== undefined) {
+        const entries = Object.entries(same_monthly_reasons || {});
+        if (!entries.length || typeof same_monthly_reasons !== 'object' || Array.isArray(same_monthly_reasons) ||
+            body.outcome==='EVIDENCE_LIMITED' || 'unchanged_monthly_sources' in body)
+          throw error('NOT_SUBMITTED','assess_feedback','只对已核且实质不变的定投引用，用 same_monthly_reasons 逐组解释。');
+        body.unchanged_monthly_sources=entries.map(([name,reason])=>{
+          const rows=(f?.allocation_updates || []).filter(r=>r.source_review?.binding?.subject===name);
+          const basis=rows[0]?.source_review?.binding;
+          if (rows.length!==1 || !basis?.base_report_id || basis.base_report_id!==f.base_report_id ||
+              f.report_base?.report_id!==f.base_report_id || typeof reason!=='string' || !reason.trim())
+            throw error('NOT_SUBMITTED','assess_feedback','用当前实收比较的 source_review.binding.subject 和该组判断。其他变化照常评估。');
+          return {basis,reason};
+        });
+      }
       if (body.evidence_limit!=null && body.outcome!=='EVIDENCE_LIMITED')
         throw error('NOT_SUBMITTED','assess_feedback','仅 EVIDENCE_LIMITED 用 evidence_limit。能定部分先给首选，说明核实的影响。成交柱与盘口分开，不能推定首次成交或挂单时刻');
       if ((body.outcome!=='EVIDENCE_LIMITED' || same_spot_reason!==undefined || body.unchanged_spot_risk) &&
@@ -3778,6 +3821,21 @@
         if (e.state!=='NOT_SUBMITTED' || e.key!=='market' || !body?.result?.valuations ||
             (Object.hasOwn(body,'work') && body.work!==key)) throw e;
         return retainPreflight(e,'market',label,key,omit(body,['work']));
+      }
+    }
+    // A successful write is final even if the next read cannot complete.
+    // Never repeat that write or request personal data on a rejected market.
+    async function marketAndPersonal(label,key,body) {
+      const receipt=adopted(await market(label,key,body));
+      if (!receipt.market_binding) throw Error('核对本轮公开决定原回执。不要重交或提前读取个人资料。');
+      try {
+        const p=await get('personal');
+        if (!['kind','object_id','version','digest'].every(k=>p.work?.market?.[k]===receipt.market_binding[k]))
+          return {receipt,next:'个人采用的市场与本轮公开决定不同。核原绑定和本轮状态，勿重交。'};
+        return {receipt,personal:await brief(p)};
+      } catch (e) {
+        return {receipt,read_error:{state:e.state || 'UNKNOWN',reason:e.message},
+          next:'公开决定已冻结。核个人读取原状，仅恢复未完成的读取，不重交市场。'};
       }
     }
     function submitMarket(label, key, body) {
@@ -4923,7 +4981,7 @@
         throw error(e.state,e.key,'预检未保留输入，按本轮工作表核对。'+e.message);
       store(handle,digest);
       const suffix=market ? "','market')" : "')";
-      const action=market ? '核缺失字段的原件，修订 d.body，再用新标签交 h.market。' :
+      const action=market ? '核缺失字段的原件，修订 d.body，再用新标签交 h.marketAndPersonal。' :
         '核 d.focus 成员下标、持仓名和观测键，修订 d.body，再用新标签交 h.portfolio。';
       throw error(e.state,e.key,"草稿已保留。取 const d=await h.unsubmitted('"+label+suffix+
         "，先读 d.validation 和 d.missing_fields。如 d.action 为 REASSESS 按新证据重评，否则"+action+repeat+detail);
@@ -5750,7 +5808,7 @@
       return {assessment,finished:true,receipt,...(done.terminal?.daily ? {daily:done.terminal.daily} : {})};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, choices, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, hedge, portfolio, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
+      open, get, put, fields, guide, spec, sheet, choices, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, marketAndPersonal, hedge, portfolio, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
       reviewSource, offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc,

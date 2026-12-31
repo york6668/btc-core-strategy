@@ -3780,8 +3780,9 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
             evidence = [{'type': 'ENTITY', **market}]
         chosen = {'outcome': 'REPORT_REQUIRED', 'reason': plain(reason, 'why this report is due'),
                   'evidence': public_evidence(db, evidence, run=run), 'decided_at': run['known_at'], 'recorded_by': 'REPORT_FREEZE'}
-        if earlier.get('unchanged_spot_risk'):
-            chosen['unchanged_spot_risk'] = earlier['unchanged_spot_risk']
+        for key in ('unchanged_spot_risk', 'unchanged_monthly_sources'):
+            if earlier.get(key):
+                chosen[key] = earlier[key]
     if event:
         chosen['event_ref'] = event
         if purpose == 'CORRECTION' and event.startswith('trading/report/'):
@@ -4059,6 +4060,8 @@ def feedback(db, run, release, action, params):
                 before['portfolio_risk_update'] = risk
             before['allocation_updates'] = delivery.allocation_updates(
                 db, base, joint, reference(market), unchanged_spot_risk=spot_review, compare=True)
+            before['allocation_updates'] = delivery.reviewed_monthly_updates(
+                before['allocation_updates'], (edition['feedback_assessment'] or {}).get('unchanged_monthly_sources'))
             if any(item['change']['path'] == 'allocation.spot' and item['change']['impact'] == 'RISK'
                    for item in before['allocation_updates']):
                 before['spot_risk_comparison'] = delivery.spot_risk_comparison(base, joint)
@@ -5258,7 +5261,7 @@ def _current_spot_review(assessment, base, portfolio, market):
 
 
 def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_spot_risk=None, history_review=None,
-                    evidence_limit=None, reopen_spot_risk=False):
+                    evidence_limit=None, reopen_spot_risk=False, unchanged_monthly_sources=None):
     from . import trading_delivery as delivery
     snapshot = material(db, run)
     if evidence_limit is not None and outcome != 'EVIDENCE_LIMITED':
@@ -5271,6 +5274,12 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
         from .trading_decisions import interim_issue
         if issue := interim_issue({'reason': reason}):
             raise ValueError(issue)
+    if unchanged_monthly_sources is not None:
+        if (outcome == 'EVIDENCE_LIMITED' or not isinstance(unchanged_monthly_sources, list)
+                or not unchanged_monthly_sources):
+            raise ValueError('review the actual monthly comparisons and current evidence')
+        for review in unchanged_monthly_sources:
+            plain(review.get('reason'), 'why the same monthly plan, limits and risk still apply')
     if unchanged_spot_risk is not None and not snapshot.get('market_binding'):
         raise Conflict('review the adopted spot risk against the last display after freezing the market')
     refs = public_evidence(db, evidence, run=run, required=outcome != 'EVIDENCE_LIMITED' or unchanged_spot_risk is not None)
@@ -5295,6 +5304,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
     if type(reopen_spot_risk) is not bool or (reopen_spot_risk and
             (unchanged_spot_risk is not None or outcome != 'REPORT_REQUIRED')):
         raise ValueError('reopen a reviewed spot risk only for a report without an unchanged risk claim')
+    if unchanged_monthly_sources is not None and not current_binding:
+        raise Conflict('review the cited monthly sources only for the current market and portfolio')
     if (unchanged_spot_risk is not None or reopen_spot_risk) and not current_binding:
         raise Conflict('compare spot risk only for the current market and portfolio')
     if current_binding:
@@ -5313,7 +5324,9 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
                 'reason': plain(unchanged_spot_risk['reason'], 'why the displayed spot risk still applies')}
         correction = delivery.allocation_correction(db, base, joint, snapshot['market_binding'])
         outcomes = delivery.allocation_updates(db, base, joint, snapshot['market_binding'],
-                                              unchanged_spot_risk=unchanged_spot_risk)
+                                              unchanged_spot_risk=unchanged_spot_risk,
+                                              compare=bool(unchanged_monthly_sources))
+        outcomes = delivery.reviewed_monthly_updates(outcomes, unchanged_monthly_sources, strict=True)
         risk = delivery.response_update(db, target, base, joint, snapshot['market_binding'])
         if risk or outcomes:
             if outcome != 'REPORT_REQUIRED':
@@ -5379,6 +5392,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
                     constraints['separate_report'] = following
     if unchanged_spot_risk is not None:
         result['unchanged_spot_risk'] = unchanged_spot_risk
+    if unchanged_monthly_sources:
+        result['unchanged_monthly_sources'] = unchanged_monthly_sources
     if correction:
         result.update(correction_of=correction['report_id'], obligation_id=obligation['obligation_id'])
     elif derived_reason:
