@@ -475,6 +475,7 @@ def public_context(db, run):
         drivers[name]['progress'] = economic_inputs.progress(
             name, prior, drivers[name]['missing'], tests.get(name), drivers[name].get('supply_tests'), snapshot=snapshot)
     from .trading_work import live_premises
+    prior_risk = decisions.unpriced_states(current) if not binding else {}
     current, renew = live_premises(db, run, snapshot, decisions.analysis_view(current, run['known_at']))
     if review and current and originals.get('source_index', {}).get('market') == decisions.binding(current):
         rate = current['payload']['result'].get('rate_expectation')
@@ -486,7 +487,7 @@ def public_context(db, run):
     auxiliary = db.value(snapshot['auxiliary'])
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **originals,
             'derivative_observations': derivative_observations(market, auxiliary, snapshot['public_known_at']),
-            'driver_requests': drivers,
+            'driver_requests': drivers, 'prior_unpriced_states': prior_risk,
             'btc_usd_day_lows': days,
             'market_evidence': {'type': 'BLOB', 'digest': snapshot['market']},
             'fund_histories': snapshot.get('fund_histories', {}), 'bstocks': snapshot.get('bstocks'),

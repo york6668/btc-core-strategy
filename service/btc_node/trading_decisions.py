@@ -1286,7 +1286,8 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     condition_ids = {condition['id'] for condition in horizon['conditions']}
     verified = check_fields({
         'findings': lambda: public_findings(result, assessments, arguments, horizon['conditions']),
-        'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses, run['known_at'], snapshot),
+        'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses,
+                                                 run['known_at'], snapshot, previous=previous),
         'rate_expectation': lambda: (_rate_expectation(result['rate_expectation'], evidence, run['known_at'])
                                      if result.get('rate_expectation') is not None else None),
         'thesis_keys': lambda: _valuation_scope(valuations, theses, result.get('unlinked_theses', {}))
@@ -1967,15 +1968,20 @@ def unresolved_contribution(target, group, budget, unit, risk, reason, gap, oppo
     return ' '.join(parts)
 
 
-def bounded_stress(study, full, source):
+def bounded_stress_upper_pct(study, full, source):
     # Stress must actually be adverse both for the basket and for the
     # cited driver. Never value uncovered principal at zero.
     leg = next((v for v in study.get('legs', {}).values() if v['valuation'] == source), None)
     stress = study.get('by_amount', {}).get(full, {}).get('adverse', {}).get('range')
     if leg and stress:
         affected = leg.get('bounds_pct') or leg['range_pct']['adverse']
-        return Decimal(affected['high']) < 0 and Decimal(stress['high']) < 0
-    return False
+        if Decimal(affected['high']) < 0 and Decimal(stress['high']) < 0:
+            return affected['high']
+    return None
+
+
+def bounded_stress(study, full, source):
+    return bounded_stress_upper_pct(study, full, source) is not None
 
 
 def _risk_departure(selected, policy, anchor, comparison, judgement, at):
@@ -2350,7 +2356,62 @@ def check_fields(checks):
     return results
 
 
-def _market_valuations(database, valuations, condition_ids, evidence, theses, at, snapshot=None):
+_UNPRICED_STATES = frozenset(('OPEN_RISK', 'UNESTABLISHED'))
+
+
+def unpriced_states(previous):
+    """Previous classifications only. Expired evidence cannot price this round."""
+    prior = (previous or {}).get('payload', {}).get('result', {}).get('valuations') or {}
+    grouped = {}
+    for key, value in prior.items():
+        assets = value.get('assets') or [key]
+        if len(assets) == 1:
+            grouped.setdefault(assets[0], []).append(value)
+    result = {}
+    for asset, items in grouped.items():
+        if len(items) != 1:
+            continue
+        old, = items
+        state = (old.get('holding_case') or {}).get('state')
+        if state in _UNPRICED_STATES and old.get('holding_value_gap') and not old.get('holding_estimate'):
+            result[asset] = state
+    return result
+
+
+def _risk_change(item, prior, explanation):
+    # No presumption that the previous judgement was correct. The same
+    # facts can support a correction, but no terminal estimate is required
+    # to identify material business risk in either round.
+    from .trading_quality import _only_gap, _text as normalized
+    assets = item.get('assets') or []
+    old = prior.get(assets[0]) if len(assets) == 1 else None
+    case = item.get('holding_case') or {}
+    state = case.get('state')
+    if (old not in _UNPRICED_STATES or state not in _UNPRICED_STATES or old == state
+            or item.get('holding_estimate') or not item.get('holding_value_gap')):
+        if explanation is not None:
+            raise Conflict('risk_change 只比较仍未定价的同一产品在 OPEN_RISK 与 UNESTABLISHED 间的改判')
+        return
+    reason = normalized(explanation)
+    # A repeated state label, missing terminal, or a new quotation alone
+    # cannot distinguish a change in economics from a change in coverage.
+    placeholder = re.fullmatch(
+        r'(?:仅因|因为|由于|因|本轮|当前|仍|尚|暂|仅|只)*(?:'
+        r'(?:无|没有|缺|缺乏|缺少|缺失|未取得|未给出|无法确定)(?:终值|估值|定价)|'
+        r'(?:终值|终值估计|终值估值|估值|价格|定价|报价|样本)(?:仍|尚)?'
+        r'(?:不足|缺失|不明|未知|未定|变化|更新|改变|变动|不同|未建立|未取得|无法确定)|'
+        r'未定价|待定|未决|OPEN_RISK|UNESTABLISHED|N/A|NONE|NULL)', reason, re.I)
+    if (not reason or placeholder or _only_gap(explanation)
+            or reason in {normalized(row) for row in (
+                item.get('holding_value_gap'), item.get('assessment'), case.get('transmission'),
+                case.get('countercase'), item.get('price_implication'))}):
+        raise Conflict(f"{assets[0]} 上轮 {old}，本轮 {state}。两轮均缺终值。用本轮实测复核持有期重大风险。"
+                       "确需改判时另给 valuations 本项的 risk_change，指出改变依据或上轮误判及其影响。"
+                       "缺估值、仅换报价或单次样本不能独自说明风险产生或消失。")
+    item['risk_change'] = {'from': old, 'to': state, 'reason': explanation.strip()}
+
+
+def _market_valuations(database, valuations, condition_ids, evidence, theses, at, snapshot=None, *, previous=None):
     """Resolve denominators in this judgement only, independent of the order supplied by the analyst."""
     direct, relative = {}, {}
     for name, terms in valuations.items():
@@ -2362,13 +2423,29 @@ def _market_valuations(database, valuations, condition_ids, evidence, theses, at
         else:
             direct[key] = terms
 
+    prior = unpriced_states(previous)
+
     def verify(group, anchors=None):
-        return check_fields({key: lambda k=key, value=terms: _valuation(
-            database, k, value, condition_ids, evidence, theses, anchors=anchors, at=at, snapshot=snapshot)
-            for key, terms in group.items()})
+        def assess(key, raw):
+            terms = dict(raw) if isinstance(raw, dict) else raw
+            explanation = terms.pop('risk_change', None) if isinstance(terms, dict) else None
+            item = _valuation(database, key, terms, condition_ids, evidence, theses,
+                              anchors=anchors, at=at, snapshot=snapshot)
+            _risk_change(item, prior, explanation)
+            return item
+        return check_fields({key: lambda k=key, v=value: assess(k, v) for key, value in group.items()})
 
     checked = verify(direct)
-    return {**checked, **verify(relative, checked)}
+    checked.update(verify(relative, checked))
+    seen = {}
+    for key, item in checked.items():
+        if change := item.get('risk_change'):
+            from .trading_quality import _text as normalized
+            reason = normalized(change['reason'])
+            if reason in seen:
+                raise Conflict(key + ' 和 ' + seen[reason] + ' 共用 risk_change。分别核该产品实测和原改判原因')
+            seen[reason] = key
+    return checked
 
 
 def _relative_estimate(database, estimate, state, sources, anchors, at):
@@ -3100,7 +3177,7 @@ def market_inputs(database, record, *, at, state=None):
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
                                              'value_zone', 'price_implication', 'nav_comparison', 'holding_case',
                                              'holding_estimate', 'holding_value_gap', 'holding_bounds', 'value_drivers',
-                                             'reference_mark', 'planning_mark', 'historical_comparison') if key in terms}
+                                             'reference_mark', 'planning_mark', 'historical_comparison', 'risk_change') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids'] if key in checks}

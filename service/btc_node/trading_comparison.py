@@ -944,8 +944,14 @@ def planning_screen(policy, inputs, at):
     if study['unpriced'] and Decimal(full['unpriced_principal']):
         screen['unpriced_break_even_pct'] = {case: full[case]['unpriced_break_even_pct']
                                                for case in ('base', 'adverse')}
-    screen['bounded_stress_sources'] = sorted({leg['valuation'] for leg in study['legs'].values()
-                                                if dec.bounded_stress(study, key, leg['valuation'])})
+    limits = {source: high for source in sorted({leg['valuation'] for leg in study['legs'].values()})
+              if (high := dec.bounded_stress_upper_pct(study, key, source)) is not None}
+    screen['bounded_stress_sources'] = list(limits)
+    if limits:
+        # Keep the sign even for a loss smaller than display precision.
+        # A covered loss is not a prediction or a permission to change size.
+        screen['bounded_stress'] = {'budget': key, 'currency': study['currency'], 'days': study['period'],
+                                    'gross_upper': full['adverse']['range']['high'], 'leg_upper_pct': limits}
     screen['measured_risk_sources'] = sorted(measured_risk_legs(study, inputs, key).values())
     if matched := matched_risk_sources(study, inputs, key, policy.get('price_windows')):
         screen['matched_risk_sources'] = matched

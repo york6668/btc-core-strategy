@@ -792,7 +792,7 @@
     const manuals = new Map();
     async function guide(...names) {
       if (!names.length) return [...topics];
-      const requested = [...new Set(names)];
+      const requested = [...new Set(names.map(name=>name==='保护提交' ? '保护' : name))];
       const supported = name => topics.includes(name) || (typeof name === 'string' &&
         (/^原文[1-9][0-9]?$/.test(name) ||
          /^(?:主任务|策略|项目|闭环|决定|因子)\/[\p{L}\p{N}_、（） ，。-]{1,90}$/u.test(name)));
@@ -1041,6 +1041,7 @@
             !c.source.partial && c.disposition !== 'PENDING') || false}))};
       return {summary,items,recovered,gaps,pending,history};
     }
+    const personalViews=new WeakSet();
     async function get(name, params={}) {
       if (name==='source' && Array.isArray(params?.digests) && !Object.hasOwn(params,'project_macro'))
         params={...params,project_macro:true};
@@ -1072,7 +1073,10 @@
       if (name === 'personal' && params.view === 'work' && result.work?.policies &&
           !result.work.previous && usableMenu(result.changes) && (!params.key || params.key === result.changes.key))
         store(menuKey,personalSelection(result));
-      return ['public','personal'].includes(name) && params?.view === 'work' ? worksheet(result) : result;
+      const view=['public','personal'].includes(name) && params?.view==='work' ? worksheet(result) : result;
+      if (name==='personal' && params?.view==='work' && view?.work && view.changes?.key)
+        personalViews.add(view);
+      return view;
     }
     const pendingReports = new WeakMap();
     async function put(name, label, params, worksheetKey) {
@@ -1544,6 +1548,7 @@
           asks[name]=pick(row.entry,['quote','source']);
       return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
         listedMinutes:{value:listedMinutes},closes:{value:closes},distributions:{value:distributions},
+        priorUnpricedStates:{value:view.work.valuation_review?.prior_unpriced_states || {}},
         priors:{value:priors},asks:{value:asks},index:{value:index}});
     }
     // This is an index of the current public material, not a list of
@@ -1576,7 +1581,7 @@
       return {phase:'public',as_of:view.as_of,market_cutoff:view.market_cutoff,
         ...pick(view.changes,['key','expires_ms','refresh_required','expired']),
         ...(!pending ? {
-          review:{...pick(w.valuation_review,['mode','reasons','unassessed','before_freeze']),
+          review:{...pick(w.valuation_review,['mode','reasons','unassessed','before_freeze','prior_unpriced_states','risk_change']),
             reprice:Object.keys(w.valuation_review.required || {}),
             drivers:Object.keys(w.valuation_review.driver_inputs || {}),
             due:view.changes.due,rate:w.review?.rate_expectation_to_check,
@@ -1671,7 +1676,10 @@
       // These inputs belong to the frozen market, mandate and account
       // snapshot. No tradeable depth or fresh quote is assumed here.
       const base=choices(personal);
+      const changed=Object.entries(personal.work.market_inputs || {}).filter(([k,v])=>
+        k.startsWith('valuation/') && v.risk_change).map(([k,v])=>[k,v.risk_change]);
       return {key:personal.changes.key,
+        ...(changed.length ? {risk_changes:Object.fromEntries(changed)} : {}),
         ...pick(base,['operating','holdings','exposures','wallet_mark','exposure_scope']),
         observations:Object.fromEntries(Object.entries(base.observations || {}).map(([k,row])=>[k,omit(row,['proof'])])),
         exits:work.economic_exits,
@@ -1726,22 +1734,31 @@
       const holdings=Object.values(screen.holding_evidence?.observed || {});
       const sources=state=>[...new Set(holdings.filter(x=>x?.state===state && x.source).map(x=>x.source))];
       return {risk_tradeoff:screen.measured_risk_sources || [],bounded:screen.bounded_stress_sources || [],
+        ...pick(screen,['bounded_stress']),
         net_cases:sources('OPEN_RISK'),impaired:sources('IMPAIRED'),
         ...(screen.matched_risk_sources?.length ? {matched:screen.matched_risk_sources} : {})};
     }
     function monthlyEvidence(screen) {
-      if (!screen.holding_evidence?.observed) return {};
+      const limits=pick(screen,['bounded_stress']);
+      if (!screen.holding_evidence?.observed) return limits;
       const {net_cases,matched=[],impaired}=monthlyRoutes(screen);
-      return {net_cases,...(matched.length ? {matched_risk_sources:matched} : {}),...(impaired.length ? {impaired} : {})};
+      return {...limits,net_cases,...(matched.length ? {matched_risk_sources:matched} : {}),...(impaired.length ? {impaired} : {})};
     }
     const monthlyMeaning='定投风险减档按 ranking_basis 原键核三档和 branches。risk_tradeoff 仅用 drivers 或 measured_risk_sources。'+
-      'bounded_stress_sources 看整组压力上界。net_cases 用两种同周期假设，matched_risk_sources 限当期已估压力与两段不同起日 matched_start 的同窗净差。'+
+      '整组法在 bounded_stress_sources 选 ranking_basis。bounded_stress 给足额费前损益上界 gross_upper 和各项回报上界 leg_upper_pct，压力下均负。'+
+      '给出三档取舍及改判点，不交 risk_tradeoff 或 departure_basis。net_cases 用两种同周期假设，matched_risk_sources 限当期已估压力与两段不同起日 matched_start 的同窗净差。'+
       '两种净差法均给 checkpoint、正反案例和金额理由。后三法不填 risk_tradeoff。';
     function monthlyHelp(screen) {
       const {risk_tradeoff,bounded,net_cases,matched=[],impaired}=monthlyRoutes(screen), next=[];
       if (risk_tradeoff.length) next.push('单项压力用 '+risk_tradeoff.join('、')+
         '，给 comparison_at_price.risk_tradeoff={why,countercase,flip'+(screen.unpriced?.length ? ',residual' : '')+'}');
-      if (bounded.length) next.push('整组压力上界引 '+bounded.join('、')+'，不用 risk_tradeoff');
+      if (bounded.length) {
+        const b=screen.bounded_stress;
+        const detail=b ? '。同一 '+b.days+' 天压力下，足额 '+b.budget+' '+b.currency+' 费前损益上界 '+
+          b.gross_upper+' '+b.currency+'，各项回报上界见 bounded_stress.leg_upper_pct' : '';
+        next.push('整组压力上界引 '+bounded.join('、')+'，把所引原键放 comparison_at_price.ranking_basis'+detail+
+          '。两者上界均负才适用。保留三档取舍、反例及改判条件，不用 risk_tradeoff，不交 departure_basis');
+      }
       if (net_cases.length) next.push('净收益法 ranking_basis 引 OPEN_RISK 的 '+net_cases.join('、')+
         '，用有独立依据的两种假设给 cases 和同周期 checkpoint。要能比较少投避损且所引标的弱于现金、足额胜出两侧，不用 risk_tradeoff');
       if (matched.length) next.push('若有持有期压力，ranking_basis 可引 '+matched.join('、')+
@@ -2970,6 +2987,9 @@
       return result;
     }
     async function checks(options={}) {
+      // A worksheet is not a request to obtain new quotes. Even for this
+      // client's own view re-read the current account and due windows below.
+      if (personalViews.has(options) && !('quote' in options || 'recent' in options)) options={};
       // Only an explicit request may add evidence or request a price. Do
       // not shift a named review window, price unrelated baskets, or let
       // a new observation stand in for the author's feedback assessment.
@@ -2979,7 +2999,7 @@
             !/^[a-zA-Z0-9_-]{1,51}$/.test(options.quote))) ||
           (Object.hasOwn(options,'recent') && (!options.recent || typeof options.recent!=='object' ||
             Object.keys(options.recent).sort().join(',')!=='count,step_seconds,venues')))
-        throw error('NOT_SUBMITTED','feedback','普通对照用 h.checks({recent:{step_seconds,count,venues},quote:标签})。' +
+        throw error('NOT_SUBMITTED','feedback','普通对照用 h.checks()，明确要另取样或报价才用 h.checks({recent:{step_seconds,count,venues},quote:标签})。' +
           '两项均可省。指定复评用 h.btc(原起点,原终点,步长,场所)，不移动时间。');
       const observation=Object.hasOwn(options,'recent') ? await btc(options.recent) : null;
       const book=Object.hasOwn(options,'quote') ? await compare(options.quote,[],true) : null;
@@ -3518,7 +3538,7 @@
               '必填。说明本次实质变化。更正需说明原错、影响及当前安排。',
           purpose:'UPDATE 盘中更新，DAILY 完整日报，CORRECTION 更正。受限风险走单独流程。',
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
-          change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
+          change:'{base_report_id,path,before,after,impact}，无变更对照时省略。说明写 reason，不设 change_summary。',
           supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。先前投递后来核全时，以实收新底稿重评未派发稿。' +
             '选原保护风险义务时核 draft.reassessed_risks 和新条件，不沿用失效原句。',
           presentation:'可省略。突出原文用 presentation:{lead:{path,quote},additional_lead:[{path,quote}]}，附加至多两项。' +
@@ -3540,6 +3560,8 @@
       if (!a?.portfolio || !a.members || Array.isArray(a.members) ||
           !Object.hasOwn(w,'base_report_id') || w.base_report_id !== (w.report_base?.report_id ?? null))
         throw Error('use one complete feedback writing_inputs view after current adoption');
+      if (input && Object.hasOwn(input,'change_summary'))
+        throw error('NOT_SUBMITTED','preview_report','没有 change_summary。实质理由写 reason。仅无对应义务的变化更新按 w.preview.change 和 event_ref 引用实际变更。');
       let reused;
       if (input?.purpose==='UPDATE' && !Object.hasOwn(input,'reason') &&
           !['change','event_ref','supersedes'].some(k=>Object.hasOwn(input,k))) {
@@ -4729,7 +4751,7 @@
       try {
         return await submitPortfolio(label,key,body);
       } catch (e) {
-        if (e.state!=='NOT_SUBMITTED' || e.key!=='portfolio_decision' ||
+        if (e.state!=='NOT_SUBMITTED' || !['portfolio_decision','decision'].includes(e.key) ||
             !/^[A-Za-z0-9_-]{1,64}$/.test(label ?? '') || !/^[a-f0-9]{64}$/.test(key ?? '') ||
             !body?.choice || !body.spot_discipline || load(id('hourly:'+pin.run_id+':portfolio_decision:'+label)))
           throw e;
@@ -4738,7 +4760,7 @@
         try {
           // Keep the original diagnostics with this exact private input. The
           // recovery handle in functions.store contains only its digest.
-          const validation=e.validation || [e.message.replace(/^portfolio_decision NOT_SUBMITTED /,'')];
+          const validation=e.validation || [e.message.replace(/^(?:portfolio_decision|decision) NOT_SUBMITTED /,'')];
           const saved=await request('portfolio_input',{label,key,...preflightCopy(body),validation});
           digest=saved.digest;
           repeat=repeatSignal(saved);
@@ -4749,7 +4771,7 @@
         store(id('preflight:'+label),digest);
         throw error(e.state,e.key,"草稿已保留。取 const d=await h.unsubmitted('"+label+
           "')，先读 d.validation 和 d.missing_fields。如 d.action 为 REASSESS 按新证据重评，否则核 d.focus 成员下标、持仓名和观测键，修订 d.body，再用新标签交 h.portfolio。"+repeat+
-          e.message.replace(/^portfolio_decision NOT_SUBMITTED /,''));
+          e.message.replace(/^(?:portfolio_decision|decision) NOT_SUBMITTED /,''));
       }
     }
     function timingIssues(body, rules) {
@@ -4846,6 +4868,11 @@
       const delta = body.compensation, problems = issues, rankingReasons = new Map();
       for (const entry of body.decisions) {
         const r=entry.result || {}, k=entry.subject;
+        const member=w.members[k], account=member.account_basis ?? member.account?.basis;
+        // Check every affected member in the same private draft. A missing
+        // explanation must not surface only after the other checks pass.
+        if (account && (typeof r.account_effect?.assessment!=='string' || !r.account_effect.assessment.trim()))
+          problems.push(k+' 需根据本轮账户说明该选择，给 result.account_effect={assessment:说明}。版本由工作键绑定');
         if (monthly.has(k)) {
           monthlyReferences(w,entry,problems);
           monthlyChange(w,entry,reviews[k],problems,rankingReasons);

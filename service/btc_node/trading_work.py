@@ -153,6 +153,11 @@ def valuation_review(context, changes):
         if assets:
             uncovered[name] = assets
     return {'mode': 'REBUILD' if reasons else 'REVIEW', 'reasons': reasons, 'reviewable': reviewable,
+            **({'prior_unpriced_states': context['prior_unpriced_states'],
+                'risk_change': '上轮分类只供核对。仍无终值时，已观察重大经营风险但影响难定用 OPEN_RISK，'
+                               '持有机制缺依据用 UNESTABLISHED。两者切换须在该项 valuations 另给 risk_change，'
+                               '说明本次实测如何改变风险判断或为何纠正原判断。终值缺口单列，勿按缺价切换。'}
+               if context.get('prior_unpriced_states') else {}),
             **({'unassessed': uncovered,
                 'before_freeze': 'unassessed 不能仅写 reviewed。比较新的 holding_case.observation 和 transmission，'
                                  '按可核依据给估值、边界或经营检验。仍缺实证才对具体资产及原件登记 PUBLIC 研究。'
@@ -325,7 +330,10 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
                 if quote not in fields['basis']:
                     fields['basis'] = measured['day'] + ' 收盘 ' + quote + ' USDT。' + fields['basis']
             case = fields.get('holding_case')
-            if isinstance(case, dict) and 'observation' not in case:
+            if isinstance(case, dict) and ('observation' not in case or
+                    (case.get('state') == 'UNESTABLISHED' and case['observation'] is None)):
+                # Bind an available product measurement even when the causal
+                # link is uncertain. Never substitute the old holding state.
                 fields['holding_case'] = {**case, 'observation': measured['observation']}
     # Bind an omitted research quote only when the author has supplied
     # a new assessment of the exact ask. Never move a reviewed-only thesis.
@@ -578,7 +586,7 @@ def personal(context, snapshot, *, at=None):
                 k in ('assessment/BTC', 'assessment/SPX', 'assessment/NDX', 'assessment/BTCUSDT-PERP')}
     # Public condition ids alone cannot authorize a personal linkage. Expose
     # the exact valuation key, live clocks and review state used by adoption.
-    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark', 'planning_mark', 'historical_comparison', 'value_drivers')}
+    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark', 'planning_mark', 'historical_comparison', 'value_drivers', 'risk_change')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
     holding = {**select(holdings, 'open_questions', 'repair_due', 'decision_reviews', 'comparison_review', 'economic_exits', 'release_tests', 'conflict_evidence', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),
