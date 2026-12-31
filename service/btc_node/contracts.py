@@ -647,6 +647,10 @@ TRADING_FIELDS['personal'][0]['comparisons'] = {
     'items': obj({k: TRADING_FIELDS['personal'][0][k] for k in ('monthly_comparison', 'topup_comparison')})}
 PARAMETERS.update({'trading.' + action: obj({'run_ref': TEXT, **fields}, ['run_ref', *required])
                    for action, (fields, required) in TRADING_FIELDS.items()})
+# Internal response metadata from the host collector. The model-facing
+# evidence contract accepts only original source content.
+PARAMETERS['trading.evidence']['properties']['_issuer_http'] = obj(
+    {'status': {'type': 'integer'}, 'last_modified': TEXT, 'digest': TEXT}, ['status', 'last_modified'])
 PARAMETERS['trading.web_sync_status'] = obj({'match_main': TEXT, 'portfolio_reads': {'type': 'boolean'}}, [])
 PARAMETERS['trading.import_web_accounts'] = obj({'receipt': TEXT}, ['receipt'])
 PARAMETERS['trading.import_portfolio_accounts'] = obj({'receipt': TEXT}, ['receipt'])

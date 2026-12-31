@@ -8,7 +8,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from .codec import Conflict, millis, stamp, encode
+from .codec import Conflict, millis, stamp, encode, fingerprint
 from . import binance_prices, hkex_statements
 
 # Only parse supported, attributed issuer extracts. The accounting period is
@@ -511,7 +511,67 @@ def balance_stress(amounts):
     return result
 
 
-def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at, *, capital=False):
+def conditional_gets(db, run, current, requests):
+    """Offer only a validator for the exact named file. Do not import an expired valuation."""
+    from . import trading
+    if (not current or current.get('scope') != 'PUBLIC' or current.get('kind') != 'DECISION'
+            or not current.get('active') or not current.get('source_ref')):
+        return
+    wanted = {}
+    for issuer in ISSUERS:
+        driver = requests.get(issuer) or {}
+        if item := driver.get('issuer_document'):
+            wanted[issuer + ('/cash' if item.get('cash_statement') else '')] = item
+        for edition, item in driver.get('capital_documents', {}).items():
+            wanted[issuer + '/' + edition] = item
+    if not wanted:
+        return
+    prior = db.metadata(trading.material_key(current['source_ref'])) or {}
+    if (prior.get('market_binding') or {}).get('digest') != current.get('digest'):
+        return
+    values = current['payload']['result'].get('valuations') or {}
+    reader = hkex_statements.reader_revision()
+    for slot, lookup in wanted.items():
+        issuer, _, suffix = slot.partition('/')
+        ref = (prior.get('issuer_statements') or {}).get(slot)
+        if (not isinstance(ref, dict) or ref.get('type') != 'BLOB'
+                or not re.fullmatch('[a-f0-9]{64}', str(ref.get('digest', '')))
+                or ref not in (values.get(issuer) or {}).get('evidence', ())):
+            continue
+        digest = ref['digest']
+        meta = db.metadata('trading.public.' + digest) or {}
+        http = meta.get('issuer_http') or {}
+        if (meta.get('digest') != digest or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
+                or meta.get('direct_book_receipt') or meta.get('valid_until')
+                or not meta.get('known_at') or millis(meta['known_at']) > millis(run['known_at'])
+                or http.get('status') != 200 or http.get('reader') != reader or http.get('slot') != slot
+                or not hkex_statements.modification_date(http.get('last_modified'), meta['known_at'])):
+            continue
+        cap = suffix not in ('', 'cash')
+        prefix = hkex_statements.CAPITAL_SOURCE if cap else hkex_statements.SOURCE
+        try:
+            row = db.value(digest)
+            if (not isinstance(row, dict) or fingerprint(encode(row)) != digest
+                    or row.get('known_at') != meta['known_at'] or row.get('observed_at') != meta.get('observed_at')
+                    or row.get('observed_at') != row['known_at']
+                    or row.get('source') != prefix + issuer or row.get('url') != lookup['url']):
+                continue
+            doc = json.loads(row['content'])
+        except (OSError, KeyError, ValueError, TypeError):
+            continue
+        if (not isinstance(doc, dict) or doc.get('asset') != issuer
+                or not re.fullmatch('[a-f0-9]{64}', str(doc.get('pdf_sha256', '')))
+                or lookup.get('pdf_sha256', doc['pdf_sha256']) != doc['pdf_sha256']
+                or (cap and (doc.get('basis') != 'HKEX_CAPITAL_DISCLOSURE' or doc.get('edition') != suffix
+                             or doc.get('as_of') != lookup.get('as_of')))
+                or (not cap and (doc.get('period_end') != lookup.get('period_end')
+                                 or (doc.get('basis') == 'INTERIM_CASH_STATEMENT') != (suffix == 'cash')))):
+            continue
+        lookup['conditional_get'] = {'digest': digest, 'last_modified': http['last_modified']}
+
+
+def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at, *, capital=False,
+                      revalidated=None):
     from . import trading, trading_decisions, trading_valuation
     if (snapshot.get('market_binding') or asset not in ISSUERS or observed_at != retrieved_at
             or not isinstance(content, str) or len(content) > 7 + 4*((hkex_statements.CASH_LIMIT+2)//3)):
@@ -520,6 +580,23 @@ def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retri
     market = trading_decisions.current_market(db, trading.MARKET,
                                               as_of=snapshot.get('thesis_recap_at') or snapshot['public_known_at'])
     _, tests = observations(db, run, snapshot, market, requests=requests)
+    if revalidated is not None:
+        conditional_gets(db, run, market, requests)
+        candidates = (requests[asset].get('capital_documents', {}).values() if capital
+                      else [requests[asset].get('issuer_document')])
+        if (content != 'Not Modified' or not revalidated or millis(retrieved_at) < millis(snapshot['public_known_at'])
+                or not any(item and item['url'] == url and item.get('conditional_get') == revalidated
+                           for item in candidates)):
+            raise Conflict('the named HKEX disclosure or its validator changed')
+        parsed = json.loads(db.value(revalidated['digest'])['content'])
+        if not capital:
+            selected = requests[asset]['issuer_document']
+            if selected.get('cash_statement'):
+                if not _cash_match(tests[asset], parsed):
+                    raise Conflict('cash statement does not reconcile to the active results announcement')
+            elif not selected.get('primary') and not _matches(tests[asset], parsed):
+                raise Conflict('issuer totals disagree with the active disclosure')
+        return encode(parsed).decode()
     if capital:
         for edition, request in requests[asset].get('capital_documents', {}).items():
             if request['url'] == url:

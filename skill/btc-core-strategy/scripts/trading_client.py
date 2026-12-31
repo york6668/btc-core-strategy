@@ -563,7 +563,8 @@ def _interim_originals(response, params, send, key, *, cash_only=False):
     import base64
     from concurrent.futures import ThreadPoolExecutor
     from http.client import HTTPException
-    from urllib.request import HTTPRedirectHandler, build_opener
+    from urllib.error import HTTPError
+    from urllib.request import HTTPRedirectHandler, Request, build_opener
     from btc_node import hkex_statements as reports
 
     class ExactAddress(HTTPRedirectHandler):
@@ -575,15 +576,38 @@ def _interim_originals(response, params, send, key, *, cash_only=False):
             lookup = selected[asset]
             url = reports.address(lookup['url'])
             limit = reports.CASH_LIMIT if asset == 'ZHIPUB' and lookup.get('cash_statement') else reports.MAX_BYTES
-            with build_opener(ExactAddress()).open(url, timeout=10) as reply:
+            prior = lookup.get('conditional_get')
+            issuer, _, edition = asset.partition(':')
+            source = reports.CAPITAL_SOURCE if edition else reports.SOURCE
+            opener = build_opener(ExactAddress())
+            request = url
+            if prior:
+                request = Request(url, headers={'If-Modified-Since': prior['last_modified']})
+            try:
+                response = opener.open(request, timeout=10)
+            except HTTPError as exc:
+                with exc:
+                    if not prior or exc.code != 304 or exc.geturl() != url:
+                        raise
+                    if exc.headers.get_all('Last-Modified') == [prior['last_modified']]:
+                        seen = datetime.now(timezone.utc).isoformat()
+                        return asset, {'source': source + issuer, 'url': url, 'observed_at': seen,
+                                       'retrieved_at': seen, 'content': 'Not Modified',
+                                       '_issuer_http': {**prior, 'status': 304}}, None
+                # A CDN can return an older timestamp. Check the actual bytes.
+                response = opener.open(url, timeout=10)
+            with response as reply:
                 raw = reply.read(limit + 1)
                 if reply.status != 200 or reply.geturl() != url or not raw.startswith(b'%PDF-') or len(raw) > limit:
                     return asset, None, 'UNEXPECTED_ORIGINAL'
-            seen = datetime.now(timezone.utc).isoformat()
-            issuer, _, edition = asset.partition(':')
-            source = reports.CAPITAL_SOURCE if edition else reports.SOURCE
-            return asset, {'source': source + issuer, 'url': url, 'observed_at': seen, 'retrieved_at': seen,
-                           'content': 'base64:' + base64.b64encode(raw).decode('ascii')}, None
+                seen = datetime.now(timezone.utc).isoformat()
+                headers = reply.headers.get_all('Last-Modified') or []
+                modified = reports.modification_date(headers[0], seen) if len(headers) == 1 else None
+            doc = {'source': source + issuer, 'url': url, 'observed_at': seen, 'retrieved_at': seen,
+                   'content': 'base64:' + base64.b64encode(raw).decode('ascii')}
+            if modified:
+                doc['_issuer_http'] = {'status': 200, 'last_modified': modified}
+            return asset, doc, None
         except (OSError, HTTPException, ValueError) as exc:
             code = getattr(exc, 'code', None)
             return asset, None, 'HTTP_' + str(code) if code else type(exc).__name__
@@ -842,6 +866,8 @@ def request(config, run_id, arguments, stdin):
         extras.clear()
     if not isinstance(params, dict) or 'run_ref' in params or extras:
         raise ValueError('supply only the method, its parameters and the stable write identity')
+    if '_issuer_http' in params:
+        raise ValueError('only the public collector supplies disclosure response headers')
     if method in ('trading.rejected_input', 'trading.portfolio_input', 'trading.market_input'):
         if 'operation_id' in value:
             raise ValueError('local worksheet inputs have no service operation')

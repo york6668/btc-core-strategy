@@ -12,7 +12,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 import re
 
-from .codec import fingerprint, utc
+from .codec import fingerprint, fingerprint_file, utc
 
 
 SOURCE = "HKEX interim PDF "
@@ -27,6 +27,23 @@ def address(url):
     if not match or match[1] + match[2] != match[3]:
         raise ValueError("use the cited HKEX disclosure address")
     return url
+
+
+def modification_date(value, received):
+    """Only the server's exact HTTP date is a validator. It is not a reporting date."""
+    from email.utils import format_datetime, parsedate_to_datetime
+    if isinstance(value, str) and len(value) == 29:
+        try:
+            modified = parsedate_to_datetime(value)
+            if format_datetime(modified, usegmt=True) == value and modified <= utc(received):
+                return value
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return None
+
+
+def reader_revision():
+    return fingerprint_file(__file__)
 
 
 def _one(rows, field):

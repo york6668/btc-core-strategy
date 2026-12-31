@@ -462,6 +462,8 @@ def public_context(db, run):
     drivers = trading_valuation.requests(snapshot, books=originals.get('live_books', ()), frozen=frozen)
     observations, tests = economic_inputs.observations(db, run, snapshot, current,
                                                        requests=drivers if not binding else None)
+    if not binding:
+        economic_inputs.conditional_gets(db, run, current, drivers)
     for name, observed in observations.items():
         if name in tests:
             drivers[name]['operating_test'] = tests[name]
@@ -503,7 +505,7 @@ def public_context(db, run):
             'event_forecasts': snapshot.get('event_forecasts', {})}
 
 
-def register_evidence(db, run, *, source, url, observed_at, retrieved_at, content):
+def register_evidence(db, run, *, source, url, observed_at, retrieved_at, content, _issuer_http=None):
     """Preserve bytes obtained via the actual authorized public retrieval, with its clock."""
     from . import hkex_statements, network_activity
     snapshot = material(db, run)
@@ -517,11 +519,34 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     source = plain(source, 'source name')
     asset = None
     prefix = next((s for s in (hkex_statements.SOURCE, hkex_statements.CAPITAL_SOURCE) if source.startswith(s)), None)
+    revalidated = None
+    if _issuer_http is not None:
+        if (not prefix or not isinstance(_issuer_http, dict) or _issuer_http.get('status') not in (200, 304)
+                or not hkex_statements.modification_date(_issuer_http.get('last_modified'), retrieved_at)):
+            raise ValueError('invalid disclosure validator')
+        if _issuer_http['status'] == 304:
+            revalidated = {k: v for k, v in _issuer_http.items() if k != 'status'}
+        elif set(_issuer_http) != {'status', 'last_modified'}:
+            raise ValueError('HTTP 200 requires the complete disclosure')
     if prefix:
         from .economic_inputs import statement_receipt
         asset = source.removeprefix(prefix)
         content = statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at,
-                                    capital=prefix == hkex_statements.CAPITAL_SOURCE)
+                                    capital=prefix == hkex_statements.CAPITAL_SOURCE, revalidated=revalidated)
+        doc = json.loads(content)
+        slot = asset + '/cash' if doc.get('basis') == 'INTERIM_CASH_STATEMENT' else asset
+        if doc.get('basis') == 'HKEX_CAPITAL_DISCLOSURE':
+            slot = asset + '/' + doc['edition']
+        if revalidated:
+            # Keep the exact evidence object and both original clocks. The 304
+            # belongs to this collection only; it cannot advance a reporting period.
+            ref = {'type': 'BLOB', 'digest': revalidated['digest']}
+            checks = dict(snapshot.get('issuer_checks', {}))
+            checks[slot] = {**_issuer_http, 'run': identity(run['ref']), 'checked_at': stamp(retrieved_at)}
+            linked = {**snapshot.get('issuer_statements', {}), slot: ref}
+            db.metadata(material_key(run['ref']), {**snapshot, 'issuer_statements': linked,
+                                                   'issuer_checks': checks}, write=True)
+            return ref
     if len(plain(content, 'observed source content').encode()) > 2_000_000:
         raise ValueError('split source evidence exceeding 2 MB')
     evidence = {'source': source, 'url': url, 'observed_at': stamp(observed_at),
@@ -538,6 +563,8 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     metadata = {'digest': digest, 'observed_at': evidence['observed_at'],
                 'known_at': evidence['known_at'], 'provider': 'PUBLIC_SOURCE_RETRIEVAL',
                 'run': identity(run['ref'])}
+    if _issuer_http:
+        metadata['issuer_http'] = {**_issuer_http, 'slot': slot, 'reader': hkex_statements.reader_revision()}
     if content.startswith('base64:') and (parsed.hostname in ('fred.stlouisfed.org', 'www.federalreserve.gov')
                                          or url in trading_macro.RATE_ORIGINALS.values()):
         metadata['clock'] = 'RETRIEVAL_ONLY'
@@ -550,10 +577,6 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     if asset:
         # The operation authenticates the received bytes. Only the checked
         # lines and their page/period references remain in the working set.
-        doc = json.loads(content)
-        slot = asset + '/cash' if doc.get('basis') == 'INTERIM_CASH_STATEMENT' else asset
-        if doc.get('basis') == 'HKEX_CAPITAL_DISCLOSURE':
-            slot = asset + '/' + doc['edition']
         linked = {**snapshot.get('issuer_statements', {}), slot: {'type': 'BLOB', 'digest': digest}}
         db.metadata(material_key(run['ref']), {**snapshot, 'issuer_statements': linked}, write=True)
     return {'type': 'BLOB', 'digest': digest}
@@ -585,6 +608,14 @@ def source_available(db, run, digest, meta, *, snapshot=None, citations=None):
     if meta.get('provider') == 'PUBLIC_SOURCE_RETRIEVAL' and not meta.get('direct_book_receipt'):
         from .binance_prices import current_histories
         from .retention import digests
+        if http := meta.get('issuer_http'):
+            slot = http['slot']
+            check = snapshot.get('issuer_checks', {}).get(slot)
+            if (check and http.get('status') == 200 and check.get('status') == 304 and check.get('digest') == digest
+                    and check.get('run') == identity(run['ref']) and check.get('last_modified') == http['last_modified']
+                    and millis(meta['known_at']) <= millis(check['checked_at']) <= millis(run['known_at'])
+                    and snapshot.get('issuer_statements', {}).get(slot) == {'type': 'BLOB', 'digest': digest}):
+                return True
         visible = current_histories(snapshot, run['known_at'])
         if any(digest in digests(visible.get(field)) for field in
                ('holding_inputs', 'fund_histories', 'btc_usd_day_lows', 'bstocks')):
