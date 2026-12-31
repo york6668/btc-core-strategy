@@ -279,6 +279,11 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     empty_searches = Counter()
     short_exec_calls = {}; short_exec_yields = set(); pricing_cells = set()
     client_calls = {}
+    # Count requests for the same complete entry documents in one native
+    # turn. A partial display, a yield or a context reset is not a reread.
+    # This is diagnostic only. Do not keep an argument, output or original.
+    briefing_calls, repeats = set(), set()
+    briefing_turn = False
     cut_calls = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
@@ -424,7 +429,10 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                     record_errors({'exit_code': item.get('exit_code'),
                                    'isError': item.get('status') == 'failed', 'output': output},
                                   call_id, line_number, item.get('id'))
-            elif kind == 'compacted': compactions += 1
+            elif kind == 'compacted':
+                compactions += 1
+                briefing_turn = False
+                briefing_calls.clear()
             elif kind == 'response_item' and p.get('type') in ('function_call', 'custom_tool_call'):
                 active_call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
                 calls[active_call_id] = active_turn
@@ -434,6 +442,13 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                     methods = set(re.findall(r'\bawait\s+[A-Za-z_$][\w$]*\.(portfolio|deliver|pricing|btc)\s*\(', args))
                     if 'pricing' in methods:
                         pricing_cells.add(active_call_id)
+                    if '--briefing' in args and re.search(r'Object\.(?:entries|values)\(\s*\w+\.guidance\s*\)', args):
+                        briefing_calls.add(active_call_id)
+                    if briefing_turn and briefing_turn == active_turn:
+                        requests = re.findall(r'(?:\bawait\s+|[\[,(=]\s*)[\w$]+\.guide\(([^()\n]*)\)', args)
+                        if any(re.search(r'''(?:^|,)\s*["'](?:主任务|策略|项目|闭环|决定|因子)["']\s*(?:,|$)''',
+                                         q) for q in requests):
+                            repeats.add(active_call_id)
                     if methods:
                         client_calls[active_call_id] = methods
                 for key, observed in activity.items():
@@ -472,6 +487,12 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                     short_exec_yields.add(call_id)
                     if short_exec_calls[call_id]:
                         turn(short_exec_calls[call_id])['short_exec_yields'] += 1
+                if call_id in briefing_calls:
+                    briefing_calls.discard(call_id)
+                    if (call_id not in cut_calls and not exec_yielded(p.get('output')) and
+                            not output_cut(p.get('output')) and p.get('output') and
+                            'Script error:' not in str(p['output'])):
+                        briefing_turn = calls[call_id]
                 record_errors(p.get('output', ''), call_id, line_number)
     for identity, native in turns.items():
         native['repeated_errors'] = sum(max(0, count-1) for count in turn_errors.get(identity, {}).values())
@@ -480,7 +501,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     return dict(totals, model_roundtrips=len(usage) if usage else None, tool_calls=len(calls),
                 completed=complete, completed_at=completed_at, failed_or_interrupted=bool(aborted - completed),
                 error_counts=dict(errors), error_occurrences=error_occurrences, control_occurrences=control_occurrences,
-                pricing_cells=len(pricing_cells),
+                pricing_cells=len(pricing_cells), entry_guide_cells=len(repeats),
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
                 wait_calls=waits, short_wait_calls=short_waits, compactions=compactions,
                 short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields), cut_calls=len(cut_calls),
@@ -840,7 +861,8 @@ def _rework(costs):
             if stage:
                 stages.setdefault(stage.group(1) + '/' + stage.group(2), set()).add(key)
     return {'failed_calls': len(failed), 'stage_calls': {k: len(v) for k, v in sorted(stages.items())},
-            'pricing_cells': sum(cost.get('pricing_cells', 0) for cost in costs)}
+            'pricing_cells': sum(cost.get('pricing_cells', 0) for cost in costs),
+            'entry_guide_cells': sum(cost.get('entry_guide_cells', 0) for cost in costs)}
 
 
 def recent_execution(config, current):
@@ -894,6 +916,8 @@ def recent_execution(config, current):
         counts['首次等待太短，后续单元保留首行 90000。提前完成会立即返回'] += signals['short_exec_yields']
     if signals.get('cut_calls'):
         counts['存在原生输出截断。保留首行 32000，先读当前阶段合并视图，只补被截掉的必要字段'] += signals['cut_calls']
+    if rework.get('entry_guide_cells'):
+        counts['入口后又请求整份方法。入口未截断时只取缺少的章节，不重复项目、闭环和决定'] += rework['entry_guide_cells']
     if rework['pricing_cells'] > len(sample['runs']):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],

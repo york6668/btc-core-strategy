@@ -315,7 +315,7 @@ def native_entry(config):
                     '若外层返回 cell_id，functions.wait 按该单元传 max_tokens 32000，勿重做 enter。'
                     '只解析一次 JSON，核 e.run_id。已结束读 receipt_links。开始或恢复时只存 '
                     'store("pin",e.pin);store("adapter",e.adapter)。'
-                    'text(Object.values(e.guidance).join("\\n\\n")) 一次读取六份方法，正文不入 store。'
+                    'text(Object.entries(e.guidance).map(([p,s])=>"【"+p+"】\\n"+s).join("\\n\\n")) 一次读取六份方法，正文不入 store。'
                     '后续沿用上述首行并用 const h=await eval(load("adapter"))({tools,load,store}).client(load("pin"))。'}
 
 
@@ -335,7 +335,10 @@ def trading_guide(release, names):
     # A targeted reread must resolve to the very same text used at entry.
     main = {'研判与个人决定', '报告、投递和下一轮', '历史复评和本轮反馈', '自主维护'}
     for name in dict.fromkeys(names):
-        path = documents.get(name, documents['主任务'] if name in main else
+        document, qualified, heading = name.partition('/')
+        if qualified and (document not in documents or not re.fullmatch(r'[\w、（） ，。-]{1,90}', heading)):
+            raise ValueError('use a pinned document name and exact heading')
+        path = documents.get(document, documents['主任务'] if name in main else
                              release / 'service/README.md' if name == '原生投递回执'
                              else refs / 'hourly-operations.md')
         if path not in files:
@@ -346,9 +349,16 @@ def trading_guide(release, names):
             continue
         depth = 3 if name in ('市场字段', '产品估值', '周期核对', '原生投递回执',
                               '历史复评和本轮反馈', '自主维护', '个人决定的原件') else 2
+        if qualified:
+            depths = re.findall(r'(?m)^(#{2,3}) ' + re.escape(heading) + r'$', text)
+            if len(depths) != 1:
+                raise ValueError('missing or ambiguous pinned heading: ' + name)
+            depth = len(depths[0])
+        else:
+            heading = name
         # Do not include a peer or the following parent when reading a subsection.
         sections = re.split(r'(?m)(?=^#{1,' + str(depth) + r'} )', text)
-        matches = [s.strip() for s in sections if s.startswith('#' * depth + ' ' + name + '\n')]
+        matches = [s.strip() for s in sections if s.startswith('#' * depth + ' ' + heading + '\n')]
         if len(matches) != 1:
             raise ValueError('select one exact pinned heading from h.guide(): ' + name)
         selected[name] = matches[0]

@@ -4,7 +4,7 @@
 
 ## 使用统一入口
 
-项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，本轮保存 `store('pin',e.pin)` 和 `store('adapter',e.adapter)`。只展示 `Object.values(e.guidance).join("\n\n")`，取数前一次读全同版任务、Skill、项目方法、闭环、有效决定和价值因子。外层单元仍在执行时，functions.wait 用原 cell_id，max_tokens 32000。已经结束但显示截断时，用同版 h.guide 按缺项补读，六份依次名为主任务、策略、项目、闭环、决定、因子。不要重新 enter，已读不重读。
+项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，本轮保存 `store('pin',e.pin)` 和 `store('adapter',e.adapter)`。只展示 `Object.entries(e.guidance).map(([p,s])=>"【"+p+"】\n"+s).join("\n\n")`，取数前一次读全同版任务、Skill、项目方法、闭环、有效决定和价值因子。外层单元仍在执行时，functions.wait 用原 cell_id，max_tokens 32000。已经结束但显示截断时，用同版 h.guide 按缺项补读，六份依次名为主任务、策略、项目、闭环、决定、因子。不要重新 enter，已读不重读。
 
 启动后每次使用 functions.exec 都从以下两行开始，首行放在整个单元开头。短操作完成即返回。把上限改成一秒，会让正常操作反复多花一次往返。
 
@@ -13,11 +13,11 @@
 const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 ```
 
-`h.copy(对象)` 复制当前 JSON。本机单元不用 structuredClone、Buffer 或 Node。一次按需查字段 `text(await h.spec("public.btc_window","public.macro","market.condition_reviews"))`。仅需一个字段用 方法名.字段名，需全部字段才用短方法名。目录用 `await h.spec()`。混合查询中未命中的方法和字段见 unsupported，不能按猜测写入。同版原件按需 `text(await h.guide('行情核对','公开提交'))`，指定章节时 h.guide 返回一段合并文字，直接 text 输出。Object.values 会拆成逐字数组。章节名按 h.brief 返回的 topics 或 `await h.guide()` 取，账户查 `h.guide('账户与成本')`。同一问题已核资料不再展开。先读适用提交方法，不把整章、完整接口和大批原件反复输出。具体证据不足时再查对应原件和专业章节。
+`h.copy(对象)` 复制当前 JSON。本机单元不用 structuredClone、Buffer 或 Node。一次按需查字段 `text(await h.spec("public.btc_window","public.macro","market.condition_reviews"))`。仅需一个字段用 方法名.字段名，需全部字段才用短方法名。目录用 `await h.spec()`。混合查询中未命中的方法和字段见 unsupported，不能按猜测写入。同版原件按需 `text(await h.guide('行情核对','公开提交'))`，指定章节时 h.guide 返回一段合并文字，直接 text 输出。Object.values 会拆成逐字数组。章节名按 h.brief 返回的 topics 或 `await h.guide()` 取，账户查 `h.guide('账户与成本')`。先读适用提交方法。六份入口原文已读全时不要重取，局部复核用原名/二三级标题，如 h.guide('决定/存量现货和改判条件')。
 
 ## 同轮取证和等待
 
-同轮禁止网页搜索和 HTML 取证。按「公开提交」核利率，先读既有原件，需补取时随下方窗口一并选取。新取得的其他公开结构化原件用 `h.sources(标签,原件数组)`，先核返回的 view 和 evidence。组合本地预检失败且提示已保留时，取 `const d=await h.unsubmitted(原标签)`，按 d.focus 找原成员下标、补仓位置、持仓名和观测键，核 d.missing_fields，按原错只补 d.body 失败处，用新标签。不要从头重写或重取未变化的整组比较。只有收到明确业务校验退回并附恢复提示，才用 `h.draft('market'、'portfolio_decision' 或 'hedge_advice',原标签)` 取原稿核错并按新标签交修订。若返回 REASSESS，用 view 核变动，previous_input 仅供定位，按新键重新判断。绝不重发未知操作。
+同轮禁止网页搜索和 HTML 取证。按「公开提交」核利率，先读既有原件，需补取时随下方窗口一并选取。新取得的其他公开结构化原件用 `h.sources(标签,原件数组)`，先核返回的 view 和 evidence。组合本地预检失败且提示已保留时，取 `const d=await h.unsubmitted(原标签)`，若 d.action 为 REASSESS，按 d.reassess 和当前工作表复核，旧稿不可提交。否则按 d.focus 和 d.missing_fields 只补 d.body 失败项，用新标签，不重取未变比较。只有收到明确业务校验退回并附恢复提示，才用 `h.draft('market'、'portfolio_decision' 或 'hedge_advice',原标签)` 取原稿核错并按新标签交修订。若返回 REASSESS，用 view 核变动，previous_input 仅供定位，按新键重新判断。绝不重发未知操作。
 
 1. 公开阶段只用本机正式公开接口与结构化原件。港股与对应代币在同一已结束分钟均有实际成交、两组汇率均可核时，按 listed_minute 的实际区间比较。历史上市换股单位与账户能否兑付分开核。`const v=await h.open()` 先登记，再一次取证并读公开底稿，不提前或并发读后续项。先用下文 start 一次读要补的范围、原依据和方法。取证后用 changes 看报价、变更和补充资料。按需用 h.spec 补单项，首次确需全量字段才用 h.brief(v,{full:true})。公开、个人各读一次。补读取本轮原字段或 h.sheet(v) 中所需项，方法或字段截断才按名称补取。sheet 是展示，提交取原视图 v 和原键。v.sections 是可选字段名数组。menu.originals 列有效系列。用 h.inputs(v).underlyings[代币] 取已核原股。market_evidence 是单个原件，由 h.market 自动绑定。附加证据用 h.inputs(v,...所选系列).evidence 或本轮原始引用。windows 按 periods 和 sources 分组，按每个来源的 fields 逐列对应 measurements，保留独立时间、缺值与实际覆盖。
 2. 首读与 sheet、`sheet.prices` 合看，逐项核估值、经营缺口和反证。auxiliary 内 contract_observation 仅供原始合约观察。lag_hours 标时差，含 auxiliary_hours 的窗口另核 v.auxiliary_evidence，不替代独立取证、基金流或现货。expand 标注的持有假设和测算从 `v.work.previous.valuations[名称]` 读。按需取 `h.concise(v,'base')`，可核已核公开底稿、风险、情景、原件、挂牌品种报价、底层股、基金历史与资金流依据。首读主视图按有效性给 `prior_fund_flow`、`prior_fund_flow_window`、`fund_flow_basis` 和 `source_index` 的原件引用。按实际经济日、版本及可用范围比较，宏观的前次读数不当成本轮新证。需补证时在补完的同一单元读 base。完整原值在 v、v.work 和 v.writing。精确用 `await h.fields('public',v.changes.key,['source_index',['windows','4h']])`，至多 64 条路径。字段路径从原公开或个人对象根开始，也可按 `work` 和公开 `writing` 原路径取。h.fields 返回数组，各项为 {path,present,value}，按 present 核存在性。已有 v 时直接读 v.work，不要为猜字段反复取公开全文。`v.current_market` 只有引用，直接可读的判断在 `v.work.previous`。原估值只用于查证，用 h.fields 查 `['current_market','payload','result','valuations',名称]`。只取一项时不要将所有原件目录和全文同时打印。每批 1 至 16 份原件用 `h.get('source',{digests})`。缺失、截断和 detail_required 仅回相应原件。
@@ -64,7 +64,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 保护先对照 p.work.hedge.displayed 的最近实收。一般对照用 `await h.btc({step_seconds:300,count,venues})`，核 .requested 的实际起止、.venues 的覆盖与 .evidence。指定观察或复用原证据时按原起止和场所调用，未闭合先做独立事项，不等、不提前取。风险实质改变时按 hedge_options.risk_notice 随 h.hedge 交原句对比，方向相同也要独立判断。只滚动时间、价格或费用写法不构成风险变化。仅有吃单手续费参考时，scenarios 的 fees_slippage 填 null，滑点和资金费不按零补齐。
 
-先以原币可付、正常交割、同量可退出为对照，分开判断价值和执行。核 h.choices 的 operations 经营实测、期间、反证、剩余缺口和 groups 边际变化。缺某一项时用已知压力、打平门槛及放弃的上行价值比较当下方案。先写能够成立的首选。缺付款、赎回和成交数据只约束执行。权属或本金确有争议时，列具体损失和替代核查。
+先以原币可付、正常交割、同量可退出为对照，分开判断价值和执行。首次登记前在 h.choices 对照 holding_review 上次实收与本次持有依据，核 operations 经营实测、反证、缺口和 groups 边际变化。缺某一项时用已知压力、打平门槛及放弃的上行价值比较当下方案。先写能够成立的首选。缺付款、赎回和成交数据只约束执行。权属或本金确有争议时，列具体损失和替代核查。
 
 定投 price_basis 缺省自动取本组有效定价，指定时只用 price_keys 的全键，不填分析。每组用当日政策比较足额、部分、延期和当期不投。CONTINUE 可给部分或足额。规划资金为 PROJECTED 时仍要选择投资金额。测算未覆盖不能当零，按 planning_screen 的已估权重和打平要求挑战最强备选。首批补仓用原组配比独立测算，可用 h.tactical 绑定。已核风险使较少新增占优时，可用 `comparison_at_price.ranking_basis` 选本组 drivers 并给 `risk_tradeoff={why,countercase,flip,residual?}`。部分覆盖给 residual，明确未估权重达到打平要求能否改变判断。足额承受风险用 risk_acceptance。补仓新增风险足以使等价或等证据优于首批时，独立给 WAIT，recovery 中的 stance、basis 和 risk_tradeoff 另比首批，有测算档写 alternative_pct、tradeoff、staged。补仓 economics.thesis 核各项 holding_evidence，部分有依据可选 PARTIAL，全组有依据不能填 UNKNOWN。仅有费前或部分测算可省 economics.value。单项风险缺独立估值时，先核已有成本和该项回报需怎样变化才翻转整组选择。先核 entry_test.purchase_costs 的实扣费用和成本空间。over_smaller 按相同总现金比较多投入部分，余款按面值。adverse_mix_at_par_pct 仅表示压力权重达到多少会打平，无概率预测。假设同量可成交，再看增量压力与放弃上涨能否排出首选。已知持仓和真实交割不能证明当前可下单。
 

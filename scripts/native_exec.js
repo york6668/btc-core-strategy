@@ -770,7 +770,9 @@
     async function guide(...names) {
       if (!names.length) return [...topics];
       const requested = [...new Set(names)];
-      const selected = requested.filter(name=>topics.includes(name));
+      const supported = name => topics.includes(name) || (typeof name === 'string' &&
+        /^(?:主任务|策略|项目|闭环|决定|因子)\/[\p{L}\p{N}_、（） ，。-]{1,90}$/u.test(name));
+      const selected = requested.filter(supported);
       if (!selected.length) throw Error('choose an exact heading: '+topics.join(', '));
       const missing = selected.filter(name=>!manuals.has(name));
       if (missing.length) {
@@ -781,13 +783,15 @@
         const material = JSON.parse(r.output);
         for (const name of missing) {
           const heading = name === '策略' ? /^---\r?\nname: btc-core-strategy\r?\n[\s\S]*?\r?\n---\r?\n\s*# / : /^#{1,3} /;
-          if (!heading.test(material[name])) throw Error('missing original chapter: '+name);
+          if (!heading.test(material[name]) || (name.includes('/') &&
+              material[name].split('\n',1)[0].replace(/^#{2,3} /,'') !== name.split('/')[1]))
+            throw Error('missing original chapter: '+name);
           manuals.set(name,material[name]);
         }
       }
       const chapters = selected.map(name=>manuals.get(name));
       if (selected.length !== requested.length) {
-        const missing = requested.flatMap((name,i)=>topics.includes(name) ? [] : [i+1]);
+        const missing = requested.flatMap((name,i)=>supported(name) ? [] : [i+1]);
         chapters.unshift('第 '+missing.join('、')+' 项未命中，以下仅含 '+selected.join('、')+'。可选章节 '+topics.join('、'));
       }
       return chapters.join('\n\n');
@@ -1626,6 +1630,25 @@
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
           '完整选项、原件与盘口取 h.choices(p,q,monthly)。本批个人表 p 同单元 text(await h.brief(p,{stage:"portfolio"}))，无需重复找成员、观测键和复评。'};
     }
+    function holdingReview(work,draft) {
+      // The delivered edition is a point of comparison only. In particular
+      // a reprice, funding gap or changed restriction never decides a thesis.
+      const last=work?.displayed_topup, groups={};
+      if (!last?.report_id || !last.receipt_checked_at) return;
+      for (const [name,row] of Object.entries(last.groups || {})) {
+        const policy=work.policies?.[name] ?? work.coverage?.[name]?.policy;
+        const evidence=policy?.planning_screen?.holding_evidence;
+        if (policy?.kind!=='MONTHLY' || !row?.thesis || !evidence?.observed) continue;
+        const states=Object.fromEntries(Object.entries(evidence.observed).map(([k,v])=>[k,v.state]));
+        const proposed=draft?.[name]?.economics?.thesis;
+        groups[name]={displayed:row.thesis,...(proposed ? {proposed} : {}),states,
+          ...(evidence.unestablished?.length ? {unestablished:[...evidence.unestablished]} : {})};
+      }
+      if (!Object.keys(groups).length) return;
+      return {receipt_checked_at:last.receipt_checked_at,groups,
+        read:'在首次登记前核每组持有用途。displayed 只供比对上次实收。states 来自本次独立估值。' +
+          '先说需求、盈利或权利发生了什么变化，再比首批价格与等待。持有依据可以不变，新增风险、成本和可付限制各自说明。'};
+    }
     function portfolioPage(view,work) {
       // Retain one member identity and one economic comparison per row.
       // Price-dependent legs and receipts stay on the caller's pricing batch.
@@ -1647,7 +1670,7 @@
             'base_change_usd','adverse_change_usd','index_proxy','liquidation_cost_included']);
       const observations=Object.keys(spot.conflict_evidence || {});
       return {key:view.changes.key,...pick(view.changes,['expires_ms','expired','refresh_required']),
-        members:rows,...pick(work,['decision_reviews','member_review','decision_exceptions','comparison_review']),
+        members:rows,holding_review:holdingReview(view.work),...pick(work,['decision_reviews','member_review','decision_exceptions','comparison_review']),
         required:scope.required,spot_options:options,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
         ...pick(view.work,['product_evidence','previous_available','market_keys']),
@@ -1677,7 +1700,7 @@
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
-        coverage,decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','valuation_as_of','wallet_mark','balances','eligible',
+        coverage,holding_review:holdingReview(work),decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','valuation_as_of','wallet_mark','balances','eligible',
           'eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','spot_settlement']),
         next:'选组取价后核同键 updates。完整资料见 h.choices(p,q,monthly)。' +
@@ -1930,7 +1953,9 @@
         }
         groups[subject]={weights:p.inputs.weights,date:p.planned_date,unit:p.currency,budget:p.budget,
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
-          current_evidence:evidence,additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
+          current_evidence:evidence,...(w.displayed_topup?.receipt_checked_at && w.displayed_topup?.report_id &&
+            w.displayed_topup.groups?.[subject]?.thesis ? {last_displayed_thesis:w.displayed_topup.groups[subject].thesis} : {}),
+          additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
           ...pick(screen,['concentration','bounded_stress_sources']),
           entry_test:entry?.fund_asks ? omit(entry,['fund_asks']) : entry,...entryRanking(entry),first_comparison:priced.first_comparison,
           ...(entry?.fund_repricing ? {fund_scope:'reference_pct 是原估值价，session_pct 是同场美元卖一，均为整组费前百分比。order_change 比较相同历史扣款及卖费假设下，换价前后的单项承压排序。核本次选择、改判和可用渠道。'} : {}),
@@ -2280,7 +2305,7 @@
         driver_requests:work.prices.driver_requests,
         next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
           '先核覆盖、有效期和原估值。按需选报价。已读全本段时，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。' +
-          '无需取价时用当前公开工作表 v 代替 o。上段有截断用 h.brief(o) 读全。不要另印整份原表。'};
+          '无需取价时沿用 v。上段截断用 h.brief(o) 补。入口读全后不重取项目、闭环、决定。查单节用 h.guide("决定/存量现货和改判条件")。'};
       // Compact only the displayed first page. Keep the full references
       // for code using this result in the same cell, even after rendering.
       return Object.defineProperty(start,'toJSON',{value:()=>{
@@ -4172,9 +4197,18 @@
         throw Error('仅恢复本轮尚未提交的组合输入。已发起操作先查原回执。');
       const {key,body,missing_fields=[],validation=[]} = await request('portfolio_input',{label,digest});
       const view = await get('personal');
-      if (view.changes?.key !== key || view.changes.expired || view.changes.refresh_required)
+      if (view.changes?.key !== key || view.changes.expired || view.changes.refresh_required) {
+        const w=view.work || {};
+        const members=Object.fromEntries(Object.entries(w.members || {}).map(([name,m])=>{
+          const state=w.review?.[name] || {};
+          return [name,{expected_version:m.expected_version,...pick(state,['status','market_changed']),
+            ...(state.conditions?.length ? {conditions:state.conditions} : {})}];
+        }));
         return {view,previous_input:body,missing_fields,validation,original_key:key,action:'REASSESS',
-          next:'工作表已变化。仅参考原输入，按当前证据重评并用新标签。'};
+          reassess:{members,...pick(view.changes || {},['affected','reassess','expired','refresh_required','expired_inputs'])},
+          next:'工作表已变。旧稿仅见 previous_input，不提供可提交的 body。先核 reassess 和 view 的当前决定、实测与版本。' +
+            '已采纳且没有实质差异就继续复评和反馈。确需改判才用当前工作表、新依据和新标签。'};
+      }
       // Index the retained draft, never infer assessment names or member order.
       const focus={members:{},assessments:{},observations:{}};
       for (const [index,m] of (body.decisions || []).entries()) {
@@ -4207,6 +4241,11 @@
       for (const k of Object.keys(view.work?.spot?.conflict_evidence || {})) {
         const asset=k.split('.')[0];
         if (relevant.has(asset)) (focus.observations[asset] ??= []).push(k);
+      }
+      if (focus.topup) {
+        const projected=body.decisions[focus.topup.index].result.topup.groups;
+        const review=holdingReview(view.work,projected);
+        if (review) focus.holding_review=review;
       }
       if (Object.keys(deadlines).length) focus.topup_deadlines=deadlines;
       if (Object.keys(due).length) focus.review=due;
