@@ -581,6 +581,9 @@ TRADING_FIELDS = {
                   'expected_version': BUSINESS_VERSION, 'outcome': OBJECT},
                  ['scope', 'subject', 'question', 'evidence', 'expected_version', 'window']),
     'report': ({'purpose': TEXT, 'event_ref': TEXT,
+                'update_assessment_ref': {**TEXT, 'pattern': '^[a-f0-9]{64}$',
+                    'description': 'Only for reusing the assessed UPDATE reason with all its due notices. '
+                                   'Use the reference from the same writing view and keep it through freeze.'},
                 'change': {**OBJECT, 'description': 'For UPDATE without a matching obligation, bind event_ref to the '
                            'adopted decision digest. Give base_report_id, path, before from the actual display, '
                            'after from that decision and impact. Use allocation.spot for the joint holding judgement.'},

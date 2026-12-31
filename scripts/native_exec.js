@@ -1640,7 +1640,7 @@
           '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 unpriced。无需为展开同批结果重取报价。'+
           'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
-          '完整选项、原件与盘口取 h.choices(p,q,monthly)。本批个人表 p 同单元 text(await h.brief(p,{stage:"portfolio"}))，无需重复找成员、观测键和复评。'};
+          '完整选项、原件与盘口取 h.choices(p,q,monthly)。从 x.decision 合读时，portfolio 已列本批成员、观测键和复评。只读 updates 才按需另取组合页。'};
     }
     function holdingReview(work,draft) {
       // The delivered edition is a point of comparison only. In particular
@@ -2803,6 +2803,32 @@
         scope:'逐场核覆盖、原条件及应报变化。计价分开，缺行不能作零。核对后只选实际用过的原引用。' +
           (observation ? '原观察在 '+holder+'.observation。' : '') + (book ? '盘口在 '+quote+'。' : '')};
     }
+    function feedbackPath(f) {
+      // A comparison can create an obligation in assess_feedback. A blank
+      // list before that transaction is not evidence of a direct update.
+      const correction=f.allocation_correction_due || f.monthly_comparison_due;
+      const base=f.base_report_id && f.report_base?.report_id===f.base_report_id;
+      const changed=f.allocation_updates?.length || f.portfolio_risk_update || f.spot_risk_comparison?.length;
+      const blocked=f.readback_required || f.dispatch_blocked || f.pending?.length || f.reconcile?.length;
+      const due=f.daily_due || f.first_report_due || f.obligations?.length || f.due_obligation_ids?.length;
+      const result={};
+      if (correction) {
+        result.correction='先核原实收和改判点。更正给原事件、旧错及现行安排，不沿用盘中理由。';
+      } else if (base && !f.daily_due && !f.first_report_due) {
+        result.update_reason='若有实质变化，盘中稿的「本轮变化」会直接展示本次 REPORT_REQUIRED 的 reason。'+
+          '先对照最近实收写清变化、依据、当前行动和改判点。行情给发生时段，分开已结束整点与后续短窗。';
+        if (changed) {
+          result.allocation_review='先核 feedback.allocation_updates。changed_directions 按同一标的列新旧方向。'+
+            'contribution 对照 displayed 与 current，changed_terms 只列有依据的差异。source 是所引依据，'+
+            'runner_up_amount 是备选，conditional_amounts 是条件金额，都不能代替当前首选。'+
+            '评估会按实际变化登记义务，取 h.writing() 的结果选稿。';
+        } else if (!due && !blocked) {
+          result.direct_update='无已登记义务且非应发日报。确有独立新变化且评估后仍无对应义务时，'+
+            '用已采纳决定的 digest 作 event_ref，附 change {base_report_id,path,before,after,impact}。实质不变时不创建通知。';
+        }
+      }
+      return result;
+    }
     async function checks(options={}) {
       // Only an explicit request may add evidence or request a price. Do
       // not shift a named review window, price unrelated baskets, or let
@@ -2838,8 +2864,7 @@
         assess_with:'h.assess(标签,check.f,{outcome,reason,evidence})。从 check.summary.evidence 选择支持判断的原件数组。',
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
-        ...(!f.daily_due && !f.obligations?.length && f.base_report_id && !f.allocation_correction_due ?
-          {direct_update:'无已登记义务且非应发日报。确有新变化时用已采纳决定的 digest 作 event_ref，附 change {base_report_id,path,before,after,impact}。实质不变时不创建通知。'} : {}),
+        ...feedbackPath(f),
         assess_spot:f.spot_risk_comparison ?
           '核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。' :
           f.spot_risk_reviewed ?
@@ -3301,6 +3326,16 @@
     const separateInstructions='先核原会话原请求。本轮已核 REPLY_PREFIX 且另有独立责任时才按 separate_report 取 h.writing()。' +
       '只用新到期的完整 DAILY 或 changes 中仍有实质变化的 UPDATE，重审当前有效依据。原尝试和原义务不动。' +
       '只替换确未发送的旧稿。核稿和授权后按主任务用 h.deliver 核原请求、前段和末条，首次明确许可后才实际派发一次并回读。';
+    function assessedUpdate(w, ids) {
+      // The service checks the assessment and exact notices at preview and freeze.
+      const f=w?.feedback_assessment;
+      if (/^[a-f0-9]{64}$/.test(w?.update_assessment_ref || '') &&
+          w.base_report_id && w.report_base?.report_id===w.base_report_id &&
+          f?.outcome==='REPORT_REQUIRED' && typeof f.reason==='string' && f.reason.trim() &&
+          Array.isArray(ids) && ids.length && new Set(ids).size===ids.length &&
+          ids.length===w.due_obligation_ids?.length && ids.every(id=>w.due_obligation_ids.includes(id)))
+        return f.reason;
+    }
     async function writing() {
       const raw = await get('feedback',{writing_inputs:true});
       // The obligation ledger remains intact. A replaced clause cannot be
@@ -3308,12 +3343,16 @@
       const view = raw.prior_revisions && Array.isArray(raw.due_obligation_ids) ?
         {...raw,due_obligation_ids:raw.due_obligation_ids.filter(id=>
           !Object.hasOwn(raw.prior_revisions,id) || !raw.due_obligation_ids.includes(raw.prior_revisions[id]))} : raw;
+      const assessed=assessedUpdate(view,view.due_obligation_ids);
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
       return {view,summary:{...feedbackView(view,'draft'),
         ...(view.separate_report ? {next:separateInstructions} :
           view.readback_required ? {next:'既有回执未核实。此处只核资料。保留在途尝试和未派发稿，禁止启动新派发。'} : {}),
-        preview:{required:['purpose','complete','reason','assessed_at','obligation_ids'],
+        preview:{required:['purpose','complete',...(assessed ? [] : ['reason']),'assessed_at','obligation_ids'],
+          reason:assessed ?
+            '本批普通盘中 UPDATE 完整选用 due_obligation_ids，且无新事件、变更或替代稿，reason 可省，沿用本页 feedback_assessment.reason。其他稿件另写。' :
+            '必填。说明本次实质变化。更正需说明原错、影响及当前安排。',
           purpose:'UPDATE 盘中更新，DAILY 完整日报，CORRECTION 更正。受限风险走单独流程。',
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
@@ -3338,10 +3377,16 @@
       if (!a?.portfolio || !a.members || Array.isArray(a.members) ||
           !Object.hasOwn(w,'base_report_id') || w.base_report_id !== (w.report_base?.report_id ?? null))
         throw Error('use one complete feedback writing_inputs view after current adoption');
+      let reused;
+      if (input?.purpose==='UPDATE' && !Object.hasOwn(input,'reason') &&
+          !['change','event_ref','supersedes'].some(k=>Object.hasOwn(input,k))) {
+        reused=assessedUpdate(w,input.obligation_ids);
+        if (reused) input={...input,reason:reused};
+      }
       if (!['DAILY','UPDATE','CORRECTION'].includes(input?.purpose) ||
           typeof input.complete !== 'boolean' || !input.reason?.trim() ||
           !Number.isFinite(Date.parse(input.assessed_at)) || !Array.isArray(input.obligation_ids) ||
-          ['decisions','base_report_id','public_copy_id','destination'].some(k=>Object.hasOwn(input,k)))
+          ['decisions','base_report_id','public_copy_id','destination','update_assessment_ref'].some(k=>Object.hasOwn(input,k)))
         throw Error('supply purpose (UPDATE, DAILY or CORRECTION), complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
           'The writing view binds the base and decisions. Use the separate public procedure for limited risk.');
       const issues = [];
@@ -3374,6 +3419,7 @@
           new Set(decisions.map(d=>d.object_id)).size !== decisions.length)
         throw Error('missing or duplicate decision identity. Refresh the adopted writing inputs.');
       const request = {changes:{},...input,base_report_id:w.base_report_id,decisions};
+      if (reused) request.update_assessment_ref=w.update_assessment_ref;
       const draft = await get('preview_report',request);
       if (!draft?.body || draft.base_report_id !== request.base_report_id ||
           !Number.isFinite(Date.parse(draft.assessed_at)) || !/^[0-9a-f]{64}$/.test(draft.public_copy_id))

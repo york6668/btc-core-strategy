@@ -1038,8 +1038,9 @@ def _monthly_premise(result):
     priced = result.get('comparison_at_price') or result.get('unranked_comparison') or {}
     mix = priced.get('paths', {}).get('research', {}).get('assets', {})
     ranked = trading_decisions.monthly_alternatives(result)
-    return (case.get('source'), case.get('state'), (result.get('account_constraint') or {}).get('kind'),
-            bool(priced.get('gap')), ranked['runner_up_amount'], mix, ranked['conditional_amounts'])
+    return {'source': case.get('source'), 'state': case.get('state'),
+            'account_constraint': (result.get('account_constraint') or {}).get('kind'),
+            'has_gap': bool(priced.get('gap')), 'research_mix': mix, **ranked}
 
 
 def displayed_basket_terms(base, subject):
@@ -1120,7 +1121,46 @@ def _spot_change(base, portfolio, displayed, unchanged_spot_risk=None):
     return None
 
 
-def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None):
+def _spot_directions(base, portfolio):
+    """Which actual instruments changed direction, independent of the assessment grouping."""
+    def by_asset(spot):
+        return {asset: assessment for assessment in (spot.get('assessments') or {}).values()
+                for asset in assessment.get('assets', ())}
+
+    prior = by_asset(base['allocation_terms']['spot'])
+    current = by_asset(portfolio['payload']['spot_discipline'])
+    changes = {}
+    for asset in sorted(prior.keys() & current.keys()):
+        before, after = prior[asset].get('decision'), current[asset].get('decision')
+        if before and after and before != after:
+            row = current[asset]
+            changes[asset] = {'before': before, 'after': after,
+                              'basis': row.get('report_impact') or row.get('reason')}
+    return changes
+
+
+def _monthly_change(previous, current):
+    """Use the same economic comparison for detection and the author's inspection."""
+    before, after = _monthly_premise(previous), _monthly_premise(current)
+    return {key: {'before': before[key], 'after': value}
+            for key, value in after.items() if value != before[key]}
+
+
+def _contribution_comparison(prior, current, old_ref, previous, changes):
+    fields = ('planned_date', 'decision', 'amount', 'currency')
+    comparison = {'displayed': {k: prior.get(k) for k in fields},
+                  'current': {k: current.get(k) for k in fields}}
+    if previous:
+        comparison['previous_member'] = old_ref
+        if changes:
+            comparison['changed_terms'] = changes
+            if 'source' in changes or 'state' in changes:
+                comparison['current_basis'] = (current.get('case_basis') or {}).get('quote')
+    return comparison
+
+
+def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None, compare=False):
+    """Include decision changes only on request. Registration still uses the original notice contract."""
     if (not base or not portfolio or portfolio['payload']['market'] != market
             or portfolio['payload'].get('allocation_method') != trading_decisions.ALLOCATION_METHOD):
         return []
@@ -1130,7 +1170,10 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
     changes = []
     update = _spot_change(base, portfolio, displayed, unchanged_spot_risk)
     if update:
-        changes.append({'member': trading_decisions.binding(portfolio), 'change': update})
+        row = {'member': trading_decisions.binding(portfolio), 'change': update}
+        if compare and update['impact'] == 'PLAN' and (directions := _spot_directions(base, portfolio)):
+            row['changed_directions'] = directions
+        changes.append(row)
     for subject, ref in portfolio['payload']['decisions'].items():
         prior = base.get('allocation_terms', {}).get(subject)
         before = displayed.get(subject)
@@ -1151,8 +1194,9 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         previous = old['payload']['result'] if old and trading_decisions.binding(old) == prior_ref else {}
         risk_explained = bool(previous and member['payload']['policy']['kind'] in {'MONTHLY', 'POSITION'} and
                               any(result.get(k) and not previous.get(k) for k in ('risk_acceptance', 'case_basis', 'unit_assessment')))
-        value_changed = bool(previous and member['payload']['policy']['kind'] == 'MONTHLY'
-                             and _monthly_premise(previous) != _monthly_premise(result))
+        monthly = member['payload']['policy']['kind'] == 'MONTHLY'
+        terms = _monthly_change(previous, result) if previous and monthly else {}
+        value_changed = bool(terms)
         if not (changed or date_changed or retired_premise or risk_explained or value_changed):
             continue
         reader = trading_decisions.allocation_decision_text(member['payload']) or result['reason']
@@ -1163,8 +1207,11 @@ def allocation_updates(db, base, portfolio, market, *, unchanged_spot_risk=None)
         after = next((s for s in trading_report.sentences(reader) if s not in comparison), None)
         if after:
             impact = 'PLAN' if changed or date_changed else 'VALUE' if value_changed else 'RISK'
-            changes.append({'member': ref, 'change': {'impact': impact, 'base_report_id': base['report_id'],
-                            'path': 'allocation.' + subject, 'before': before, 'after': after}})
+            row = {'member': ref, 'change': {'impact': impact, 'base_report_id': base['report_id'],
+                                            'path': 'allocation.' + subject, 'before': before, 'after': after}}
+            if compare and monthly:
+                row['contribution'] = _contribution_comparison(prior, result, prior_ref, previous, terms)
+            changes.append(row)
     return changes
 
 

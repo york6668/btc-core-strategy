@@ -3673,6 +3673,41 @@ def compose_report(db, run, release, target, refs, support, complete, params, *,
     return body, document, line, base, records if support is None else {}
 
 
+def _assessment_summary(earlier):
+    """An adopted intraday reason is already reader-facing until the report is frozen."""
+    if (earlier and earlier.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in earlier
+            and not earlier.get('correction_of') and earlier.get('reason_source') != 'ALLOCATION_COMPARISON'):
+        return earlier['reason']
+
+
+def _update_assessment_ref(assessment, base_id, status):
+    """Bind a reusable first paragraph to its exact assessment and current notices."""
+    ids = status.get('due_obligation_ids')
+    if (not base_id or not _assessment_summary(assessment) or not ids or
+            any(status.get(k) for k in ('daily_due', 'first_report_due', 'dispatch_blocked',
+                                        'readback_required', 'pending', 'reconcile'))):
+        return None
+    selected = {}
+    for row in status['obligations']:
+        key = row['obligation_id']
+        if key not in ids:
+            continue
+        change = row.get('change') or {}
+        if (row.get('kind') != 'UPDATE' or row.get('status') != 'OPEN'
+                or change.get('base_report_id') != base_id
+                or change.get('impact') not in ('PLAN', 'RISK', 'VALUE') or key in selected):
+            return None
+        selected[key] = row
+    if len(selected) == len(ids):
+        return fingerprint(encode({'assessment': assessment, 'base': base_id, 'notices': selected}))
+
+
+def _check_update_assessment(expected, assessment, status, chosen, params):
+    if (not expected or expected != _update_assessment_ref(assessment, params['base_report_id'], status)
+            or chosen != set(status['due_obligation_ids']) or _assessment_summary(assessment) != params['reason']):
+        raise Conflict('盘中评估、原实收或应发范围有变化。重读本轮反馈和原义务，核变化后再预览。')
+
+
 def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, base, event, obligations, decisions):
     """Bind the author's reason for sending to the reviewed sources available at freeze time."""
     earlier = snapshot.get('feedback_assessment') or {}
@@ -3883,6 +3918,10 @@ def feedback(db, run, release, action, params):
                                                           edition.get('base_report_id'), position, prior))
             if revisions:
                 edition['prior_revisions'] = revisions
+            elif not due and not edition.get('separate_report'):
+                binding = _update_assessment_ref(edition['feedback_assessment'], edition['base_report_id'], status)
+                if binding:
+                    edition['update_assessment_ref'] = binding
             return {**edition, 'previous_display': previous_display(base), 'writing_inputs': writing_inputs(
                 market, portfolio, records, direction, prior, hedge=position, base=base)}
         # Only the adopted personal view exposes the original text for cross-run recovery.
@@ -3909,7 +3948,7 @@ def feedback(db, run, release, action, params):
             if risk := delivery.response_update(db, target, base, joint, reference(market)):
                 before['portfolio_risk_update'] = risk
             before['allocation_updates'] = delivery.allocation_updates(
-                db, base, joint, reference(market), unchanged_spot_risk=spot_review)
+                db, base, joint, reference(market), unchanged_spot_risk=spot_review, compare=True)
             if any(item['change']['path'] == 'allocation.spot' and item['change']['impact'] == 'RISK'
                    for item in before['allocation_updates']):
                 before['spot_risk_comparison'] = delivery.spot_risk_comparison(base, joint)
@@ -3927,6 +3966,9 @@ def feedback(db, run, release, action, params):
         return before
     if action in ('report', 'preview_report'):
         purpose = params.pop('purpose')
+        bound = params.pop('update_assessment_ref', None)
+        if bound is not None and (purpose != 'UPDATE' or params.keys() & {'change', 'event_ref', 'supersedes'}):
+            raise ValueError('只在同一批普通盘中变化沿用应发理由。独立事件、替代和更正需另写理由。')
         change = params.pop('change', None)
         if change is not None and purpose != 'UPDATE':
             raise ValueError('a decision comparison is for an ordinary intraday update')
@@ -3978,6 +4020,9 @@ def feedback(db, run, release, action, params):
         daily_update = False
         if purpose in ('DAILY', 'UPDATE') or (displayed_correction and obligations):
             context = delivery.context(db, destination=target, at=run['known_at'])
+            if bound is not None:
+                _check_update_assessment(bound, material(db, run).get('feedback_assessment'),
+                                         context, obligations, params)
             daily_update = purpose == 'UPDATE' and complete and context['daily_due']
             if purpose == 'DAILY' and not context['daily_due']:
                 raise Conflict('the daily feedback has a confirmed receipt already')
@@ -4085,9 +4130,7 @@ def feedback(db, run, release, action, params):
                 other_subjects = {open_notices[k]['subject'] for k in obligations if k in open_notices and not open_notices[k].get('change')}
                 earlier = material(db, run).get('feedback_assessment') or {}
                 summary = plain(params['reason'], 'what changed and why it affects this arrangement')
-                if (earlier.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in earlier
-                        and not earlier.get('correction_of') and earlier.get('reason_source') != 'ALLOCATION_COMPARISON'):
-                    summary = earlier['reason']
+                summary = _assessment_summary(earlier) or summary
                 if direction_due:
                     # Automatic hedge notices lack an explicit changed excerpt. Retain all adopted modules
                     # and show the reason once even when two repricings are covered by the same final edition.
@@ -4148,6 +4191,8 @@ def feedback(db, run, release, action, params):
         if not support:
             delivery.check_receiver_edition(delivery.receiver(db, target), document, complete)
             trading_fund_flows.check_report(db, document['public_market'], body)
+        if bound is not None and document.get('change_summary') != params['reason']:
+            raise Conflict('原评估与本次盘中首段不同。核变化后的实际依据再预览。')
         if action == 'preview_report':
             if support:
                 return {'base_report_id': document['base_report_id'], 'assessed_at': document['assessed_at'],
