@@ -370,6 +370,22 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
         if missing:
             raise Conflict(name + ' needs a new assessment including ' + ', '.join(missing))
         fields = {**_series(base), **fields}
+        # A rolling history has a new receipt even when the latest cash
+        # event has not changed. Only an inherited, reviewed observation
+        # may use the new proof. Explicit sources must stand on their own.
+        case = base.get('holding_case') or {}
+        obs = case.get('observation') or {}
+        assets = base.get('assets') or [name]
+        if ('holding_case' not in proposal and len(assets) == 1 and fields.get('assets', assets) == assets
+                and obs.get('metric') == 'amount_usd_per_share'):
+            history = (snapshot.get('fund_histories') or {}).get(assets[0]) or {}
+            source = history.get('periods_source') or history.get('source')
+            if source and source != obs.get('source'):
+                from .trading_valuation import holding_measurement
+                # Recheck fund, event date, amount and unit against the raw
+                # series before replacing the citation, never the thesis.
+                updated = holding_measurement(db, assets, {**obs, 'source': source}, snapshot, None, run['known_at'])
+                fields['holding_case'] = {**case, 'observation': updated}
         for k in ('holding_estimate', 'holding_bounds', 'holding_value_gap', 'nav_comparison', 'value_zone'):
             if fields.get(k) is None:
                 fields.pop(k, None)

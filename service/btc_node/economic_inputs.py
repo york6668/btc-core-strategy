@@ -533,10 +533,18 @@ def conditional_gets(db, run, current, requests):
     reader = hkex_statements.reader_revision()
     for slot, lookup in wanted.items():
         issuer, _, suffix = slot.partition('/')
-        ref = (prior.get('issuer_statements') or {}).get(slot)
-        if (not isinstance(ref, dict) or ref.get('type') != 'BLOB'
+        # The last assessment may have used a still-current public
+        # citation directly. In that case there is no new HTTP receipt
+        # on its worksheet. Follow the signed calculation's exact slot.
+        value = values.get(issuer) or {}
+        test = (value.get('value_drivers') or {}).get('operating_test') or {}
+        part = (test.get('statement' if not suffix else 'cash_flow') if suffix in ('', 'cash')
+                else (test.get('capital_filings') or {}).get(suffix))
+        linked = (part or {}).get('source') if value.get('assets') == [issuer] else None
+        ref = (prior.get('issuer_statements') or {}).get(slot, linked)
+        if (not isinstance(ref, dict) or ref.get('type') != 'BLOB' or (linked and ref != linked)
                 or not re.fullmatch('[a-f0-9]{64}', str(ref.get('digest', '')))
-                or ref not in (values.get(issuer) or {}).get('evidence', ())):
+                or ref not in value.get('evidence', ())):
             continue
         digest = ref['digest']
         meta = db.metadata('trading.public.' + digest) or {}

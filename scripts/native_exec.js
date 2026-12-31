@@ -799,7 +799,8 @@
     const manuals = new Map();
     async function guide(...names) {
       if (!names.length) return [...topics];
-      const requested = [...new Set(names.map(name=>name==='保护提交' ? '保护' : name))];
+      const requested = [...new Set(names.map(name=>name==='保护提交' ? '保护' :
+        name==='组合提交' ? '组合采用' : name))];
       const supported = name => topics.includes(name) || (typeof name === 'string' &&
         (/^原文[1-9][0-9]?$/.test(name) ||
          /^(?:主任务|策略|项目|闭环|决定|因子)\/[\p{L}\p{N}_、（） ，。-]{1,90}$/u.test(name)));
@@ -1655,6 +1656,11 @@
         const asset=pair.slice(0,-4);
         return !Object.hasOwn(tokens.spot_pairs || {},asset) || spot_pairs[asset]===pair;
       }));
+      const research_pairs=[...new Set([...Object.values(prior_public_pairs),...Object.values(spot_pairs)])];
+      const usd_references=[...usd].filter(symbol=>!closes.includes(symbol));
+      // Selection only. No network activity here. Keep USD underlyings and
+      // exchange pairs distinct, even when both belong to one position.
+      const research_quotes=[...research_pairs,...usd_references.map(symbol=>({symbol,currency:'USD'}))];
       return {phase:'public',as_of:view.as_of,market_cutoff:view.market_cutoff,
         ...pick(view.changes,['key','expires_ms','refresh_required','expired']),
         ...(!pending ? {
@@ -1666,12 +1672,11 @@
               pick(r,['subject','completed','due_at','review_at']))},
           intervals:publicIntervals(view),
           spot_pairs,prior_public_pairs,
-          research_pairs:[...new Set([...Object.values(prior_public_pairs),...Object.values(spot_pairs)])],
-          usd_references:[...usd].filter(symbol=>!closes.includes(symbol)),
+          research_pairs,usd_references,research_quotes,
           close_only:closes,quoted:w.live_books.map(q=>pick(q,['symbol','currency','valid_until']))
         } : {}),
         next:pending ? '先刷新本轮公开资料，再核报价。' :
-          'research_pairs 合并上次公开估值用过的交易对及本轮股票代币。按本轮需要选取，不带旧价格。美元原股及基金用 {symbol,currency:"USD"}。收盘价仅供估值。' +
+          'research_quotes 已合并 research_pairs 交易对与 usd_references 美元原股及基金。按需一次选取，排除 close_only。' +
           '目录不证明覆盖完整。取价前在本单元读一次行情核对和公开提交。若需报价，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o)) 一次核工作表和补充资料。后续取 o.view。'};
     }
     async function pricingMenu() {
@@ -2622,7 +2627,7 @@
         next:'assessment.valuation_review 是取价前完整复核范围，同页列出可用的旧情景、利率与判断。核本页后直接按 menu 选补证。'+
           '没有旧值的项目按当期事实重建。补证后以变化页为准。menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
           '原股用 i.underlyings[代币]。同分钟四项齐全才有 i.listedMinutes[代币]。名单看 listed_minutes，空表不取该项。' +
-          'menu.research_pairs 已去重合并 prior_public_pairs 和现有股票代币交易对。先核覆盖和有效期，按需一次选取。仅用本轮 live_books 定价。'+
+          'const m=h.selection(v)。m.research_quotes 合并 research_pairs 与美元原股及基金，排除 close_only。核覆盖，按需一次传给 h.offers。仅用本轮 live_books 定价。'+
           '读全后首行 // @exec: {\"yield_time_ms\":120000,\"max_output_tokens\":32000}。若需 functions.wait，每次保留 max_tokens:32000，尤其收盘整点。const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。'+
           '一次看全变动页。只列键名会漏过已压缩的补证和逐项引用。' +
           '无需取价时沿用 v。上段截断用 h.brief(o) 补。入口读全后不重取项目、闭环、决定。查单节用 h.guide("决定/存量现货和改判条件")。'};
