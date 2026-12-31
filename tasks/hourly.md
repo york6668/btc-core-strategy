@@ -54,7 +54,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 定投风险减档先读 monthly_basis。选本组有据的 ranking_basis，同组 net_cases 只列 OPEN_RISK 的候选键，drivers 只列单项压力实测。若只依据净收益法，用正反两种假设和 checkpoint，仍须比较未投部分的得失，不能为通过校验改假设。若 monthly.price_windows 存在，历史反例可用 cases[].matched_start 选起日，horizon 写对应天数，省逐项涨跌，现金收益和费用另给。合约、定投和额外补仓不借用彼此的金额或结论。尤其要比首选相对留现的基础、压力和未估腿打平净回。两项都落后仍主张投入时写明哪些证据或跨期收益足以承担该代价。branches.when 只写可观察的改判条件，金额由 amount 带出。补仓的 reason 和 economics.tradeoff 分别给首选证据和最强反例，避免把首选贴两遍。
 
-未决默认在判断到期复核，不必逐项抄时间。提前时才给 review_at。已证实的开盘或披露用 event_at 和 event_basis，不能把复核时间当作新证据。pressure_review 只重开上轮误用打平条件的比较。先读 entry_ranking 和 loss_test 的现金排序，再判断原价假设是否合适。能在正常交割下排序时直接选独立首批、条件首批或主动等待。允许有依据的小档承受暂时浮亏。压力打平只刻画情景。先按现价比较投入和留现，区分暂时波动、永久损失和错过的补偿。未追加全额与最强备选金额不同时分别核，勿以全额代替小档。未估部分原价或无回收均为假设。若保本确为本组恢复或首批条件，在 risk_tradeoff.loss_reason 或补仓未决的 exception.loss_reason 引对应金额，解释为什么连该档压力损失也不能接受，不能照抄 why。不能只因资料不全设置这个条件。
+未决默认在判断到期复核，不必逐项抄时间。提前时才给 review_at。已证实的开盘或披露用 event_at 和 event_basis，不能把复核时间当作新证据。pressure_review 重比误用打平点或漏核两侧净差的原档。先读 entry_ranking 和 loss_test 的现金排序，再判断原价假设是否合适。能在正常交割下排序时直接选独立首批、条件首批或主动等待。允许有依据的小档承受暂时浮亏。压力打平只刻画情景。先按现价比较投入和留现，区分暂时波动、永久损失和错过的补偿。未追加全额与最强备选金额不同时分别核，勿以全额代替小档。未估部分原价或无回收均为假设。若保本确为本组恢复或首批条件，在 risk_tradeoff.loss_reason 或补仓未决的 exception.loss_reason 引对应金额，解释为什么连该档压力损失也不能接受，不能照抄 why。不能只因资料不全设置这个条件。
 
 加密首批有 relative_cash.paired_moves 时，比较同一观察期两腿联动与 BTC 持平的费后净额，分清比价水平和比价变动，不能按重叠样本推概率。实际用过且仍相持才在 exception 填 matched_start 起日和独立 outcome。
 

@@ -1205,9 +1205,17 @@ def _lot_issue(name, plan, group, observations):
     measured = _quoted_exit_test(first, group['weights'], group['currency'])
     if (not measured or any(measured[k] != quote.get(k) for k in measured)
             or measured['amount'] != test.get('amount') or measured['horizon_days'] != test.get('horizon_days')
-            or set(measured['assets']) != set(test['drivers']) or _paid_loss_test(first, measured) != quote.get('loss_test')
+            or set(measured['assets']) != set(test.get('unpriced', test['drivers']))
+            or _paid_loss_test(first, measured) != quote.get('loss_test')
             or _cash_boundary(first, measured) != {k: test.get(k) for k in ('amount', 'debit', 'scenarios')}):
         return message
+    if 'unpriced' in test:
+        held = (group.get('holding_evidence') or {}).get('observed') or {}
+        if (not risk.get('cash_comparison') or not _covered_loss(first, quote, focus)
+                or test['drivers'] != {focus: held.get(focus, {}).get('source')}
+                or held[focus].get('state') != first['leg_values'][focus]['state']
+                or test['countercase'] != _peak_move(quote, Decimal(0))):
+            return message
     if risk.get('cash_comparison'):
         if (conditional or risk['cash_comparison'] != test or risk['amount'] != test['amount']
                 or risk['source'] != weight or group['decision'] != 'WAIT' or review['stance'] == 'PAUSED'
@@ -1441,6 +1449,14 @@ def exception(row, assets, at, end, *, path, entry_test=None):
                              if _text(item['conflict'].get(k))}
     if _text(item.get('outcome')):
         check['outcome'] = item['outcome'].strip()
+    test = ((entry_test or {}).get('quoted_exit') or {}).get('cash_comparison')
+    if test and check['issue'] in ('VALUE', 'CONFLICT'):
+        outcome = check.get('outcome')
+        if (not outcome or _only_gap(outcome)
+                or _text(outcome) in {_text(check[k]) for k in ('tested', 'countercase', 'flip', 'next')}
+                or not _boundary_assessed(test, outcome, check['countercase'])):
+            raise Conflict(path + ' 先用实测重排。仍冲突时在 exception.outcome 解释两侧经营依据如何翻转首批，'
+                           '与 countercase 合计写同档压力及最强反例的带符号净差，精确到分。')
     if 'loss_reason' in item:
         if not entry_test or item['issue'] not in ('VALUE', 'CONFLICT'):
             raise Conflict(path + ' 首批压力取舍限本组额外风险比较')
@@ -1735,6 +1751,35 @@ def _earlier_focus(db, record, reviews):
     return checked
 
 
+def _unweighed_lot(group):
+    # Older submissions could cite a gross rally or only a cash hurdle.
+    # Reopen the economic comparison without rewriting the old judgement.
+    ex = group.get('exception') or {}
+    if group.get('decision') != 'UNRESOLVED' or ex.get('issue') not in ('VALUE', 'CONFLICT'):
+        return
+    q = ((group.get('entry_test') or {}).get('quoted_exit') or {})
+    test = q.get('cash_comparison')
+    if not test:
+        cases = group.get('cases') or []
+        if not cases or not q.get('loss_test') or not group.get('weights'):
+            return
+        small = min(cases, key=lambda r: Decimal(r['amount']))
+        measured = _quoted_exit_test(small, group['weights'], group['currency'])
+        if (not measured or any(q.get(k) != v for k, v in measured.items())
+                or _paid_loss_test(small, measured) != q['loss_test']
+                or not any(_covered_loss(small, q, a) for a in group['weights'])):
+            return
+        boundary = _cash_boundary(small, q)
+        if not boundary:
+            return
+        test = {**boundary, 'countercase': _peak_move(q, Decimal(0))}
+    if not _boundary_assessed(test, ex.get('outcome'), ex.get('countercase')):
+        loss = Decimal(test['scenarios']['ADVERSE']['net_minus_cash'])
+        other = Decimal(test['countercase']['net_minus_cash'])
+        return (f"上轮首批 {q['amount']} {q['currency']} 缺同档压力 {loss:+.2f} 和最强反例 {other:+.2f} 的净额取舍。"
+                "按本轮实测重排，比较两侧适用依据，单列执行条件")
+
+
 def _fee_corrections(db, current, reviews):
     ref = (current.get('decisions') or {}).get('basket-topup')
     if not ref or not any(k.startswith('topup/') for k in reviews):
@@ -1752,6 +1797,9 @@ def _fee_corrections(db, current, reviews):
         if _unjustified_hurdle(group):
             checked[key] = {**reviews[key], 'pressure_review':
                             '上轮把压力打平当作首批门槛。先用当前小档核基础净差与留现，比较能承受的损失和错过的收益'}
+        if gap := _unweighed_lot(group):
+            row = checked[key]
+            checked[key] = {**row, 'pressure_review': '。'.join(filter(None, (row.get('pressure_review'), gap)))}
         if correction := _entry_correction(group):
             row = {**checked[key], 'fee_scope_correction': correction}
             # Reopen the sizing comparison without losing the original
@@ -2404,7 +2452,13 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
     quoted_driver = (cash_comparison and driver in cash_comparison['drivers'].values()
                      and cash_comparison['amount'] == quantity and cash_comparison['currency'] == currency
                      and str(cash_comparison['horizon_days']) == str(screen['period'])
-                     and set(cash_comparison['drivers']) == set(screen['unpriced']))
+                     and set(cash_comparison.get('unpriced', cash_comparison['drivers'])) == set(screen['unpriced']))
+    if quoted_driver and 'unpriced' in cash_comparison:
+        asset = next(a for a, key in cash_comparison['drivers'].items() if key == driver)
+        leg = screen['legs'].get(asset) or {}
+        if (leg.get('valuation') != driver or asset in screen['unpriced']
+                or Decimal(leg.get('gross_pct', {}).get('adverse', 0)) >= 0):
+            raise Conflict('独立压力须来自同一已估成员的本期实测，不能用未估成员缺口代替')
     if ((driver not in drivers.values() and not quoted_driver) or not terms[driver].get('assessment')
             or anchor.get('quote') != terms[driver]['assessment']):
         raise Conflict('用同档已核压力来源和原估值。无报价的补仓可核同期间下行与本组边际损失。')
@@ -2856,7 +2910,7 @@ def _boundary_assessed(study, *reasons):
 def _lot_text(test, reason=''):
     paths = test['scenarios']
     net = lambda k: Decimal(paths[k]['net_minus_cash'])
-    label = '、'.join(test['drivers'])
+    label = '、'.join(test.get('unpriced', test['drivers']))
     text = (f"首档 {test['amount']} {test['currency']}，同费率、汇率不变且 {label} 按买价退出时，"
             f"{test['horizon_days']} 天")
     if reason and _boundary_assessed(test, reason):
@@ -2885,29 +2939,91 @@ def _cash_boundary(case, quote):
     return {'amount': quote['amount'], 'debit': quote['debit'], 'scenarios': scenarios}
 
 
-def _lot_comparison(terms, weights, small, cases, quoted):
-    """Attribute a residual hurdle to observed business risk.
+def _peak_move(quoted, base):
+    moves = (quoted.get('relative_cash') or {}).get('paired_moves') or {}
+    if (moves.get('basis') == 'MATCHED_CHANGES_UNCHANGED_FX' and moves.get('rows')
+            and moves.get('currency') == quoted['currency'] and moves.get('amount') == quoted['amount']
+            and str(moves.get('horizon_days')) == str(quoted['horizon_days'])):
+        peak = max(moves['rows'], key=lambda r: Decimal(r['joint_net']))
+        if Decimal(peak['joint_net']) > max(base, 0):
+            return {'case': 'MATCHED_CHANGES', 'net_minus_cash': peak['joint_net'],
+                    'from': peak['from'], 'to': peak['to']}
 
-    A missing mark is neither a loss nor an investment view. Compare equal
-    quantities at the verified fees and show the competing positive path.
-    """
+
+def _covered_loss(case, quoted, asset):
+    # Use the loss on the priced leg only when both paths are below its own
+    # quote. A missing terminal value on the other leg cannot cause that loss.
+    legs = case['leg_values']
+    row = legs.get(asset) or {}
+    moves = ((quoted.get('relative_cash') or {}).get('paired_moves') or {}).get('rows') or []
+    return (set(legs) - set(quoted['assets']) == {asset}
+            and row.get('state') in ('OPEN_RISK', 'INTACT')
+            and row.get('currency') == quoted['currency'] and row.get('horizon_days') == quoted['horizon_days']
+            and all(row.get(k) is not None for k in ('base', 'adverse', 'entry'))
+            and Decimal(row['adverse']) <= Decimal(row['base']) < Decimal(row['entry'])
+            and quoted['loss_test']['flat_order'] == 'CASH_AHEAD'
+            and any(Decimal(r['joint_net']) < 0 for r in moves) and _peak_move(quoted, Decimal(0)) is not None)
+
+
+def _supply_sensitivity(value, net):
+    # Replay the observed change once, at unchanged aggregate balance demand.
+    # It is not a terminal estimate. Pool flows need not be sales or new float.
+    supply = ((value.get('value_drivers') or {}).get('supply_tests') or {}).get('circulation') or {}
+    if (supply.get('basis') != 'CMC_CIRCULATING_ESTIMATE' or not supply.get('source')
+            or not supply.get('end') or not supply.get('end_bnb')):
+        return
+    end = Decimal(supply['end_bnb'])
+    effects = {}
+    for days, row in (supply.get('days') or {}).items():
+        start = Decimal(row['start_bnb'])
+        if start <= 0 or end <= 0 or end - start != Decimal(row['net_change_bnb']):
+            continue
+        change = start / end - 1
+        effects[days] = {'price_change_pct': _rounded_sizing(100 * change),
+                         'net_change': _rounded_sizing(net * change)}
+    if effects:
+        return {'end': supply['end'], 'days': effects}
+
+
+def _lot_comparison(terms, weights, small, cases, quoted):
+    """Keep valuation evidence separate from the assets repriced at cost."""
     if not (quoted or {}).get('loss_test'):
         return
     assets = quoted['assets']
     drivers = {}
+    covered = None
+
+    def valuation(a):
+        matches = [(k, v) for k, v in terms.items() if k.startswith('valuation/') and v.get('assets') == [a]]
+        if len(matches) == 1:
+            key, value = matches[0]
+            evidence = value.get('holding_case') or {}
+            if (evidence.get('state') == small['leg_values'][a].get('state') and evidence.get('observation')
+                    and evidence.get('transmission') and value.get('price_implication') and value.get('assessment')):
+                return key, value
+        return None, {}
+
     for asset in assets:
-        found = [(key, v) for key, v in terms.items() if v.get('assets') == [asset] and key.startswith('valuation/')]
-        if len(found) != 1:
-            return
-        key, value = found[0]
-        evidence = value.get('holding_case') or {}
+        key, value = valuation(asset)
         operating = (value.get('value_drivers') or {}).get('operating_test') or {}
-        if (evidence.get('state') != 'OPEN_RISK' or not evidence.get('observation')
-                or not evidence.get('transmission') or not value.get('price_implication')
-                or not value.get('assessment') or not operating.get('source') or not operating.get('period_end')
-                or small['leg_values'][asset].get('state') != 'OPEN_RISK'):
+        if not key or not operating.get('source') or not operating.get('period_end'):
             return
-        drivers[asset] = key
+        if small['leg_values'][asset].get('state') == 'OPEN_RISK':
+            drivers[asset] = key
+        elif len(assets) == 1 and small['leg_values'][asset].get('state') == 'UNESTABLISHED':
+            priced = set(weights) - set(assets)
+            if len(priced) != 1 or not _covered_loss(small, quoted, (focus := next(iter(priced)))):
+                return
+            source, priced_value = valuation(focus)
+            estimate = priced_value.get('holding_estimate') or {}
+            if (not source or estimate.get('asset') != focus or not estimate.get('premise')
+                    or any(estimate.get(k) != small['leg_values'][focus].get(k)
+                           for k in ('horizon_days', 'currency', 'base', 'adverse'))):
+                return
+            drivers[focus] = source
+            covered = value
+        else:
+            return
     test = _cash_boundary(small, quoted)
     if not test:
         return
@@ -2917,18 +3033,15 @@ def _lot_comparison(terms, weights, small, cases, quoted):
     if adverse >= 0:
         return
     counter = {'case': 'BASE', 'net_minus_cash': paths['BASE']['net_minus_cash']} if base > 0 else None
-    moves = (quoted.get('relative_cash') or {}).get('paired_moves') or {}
-    if (moves.get('basis') == 'MATCHED_CHANGES_UNCHANGED_FX' and moves.get('rows')
-            and moves.get('currency') == quoted['currency'] and moves.get('amount') == quoted['amount']
-            and str(moves.get('horizon_days')) == str(quoted['horizon_days'])):
-        peak = max(moves['rows'], key=lambda r: Decimal(r['joint_net']))
-        if Decimal(peak['joint_net']) > max(base, 0):
-            counter = {'case': 'MATCHED_CHANGES', 'net_minus_cash': peak['joint_net'],
-                       'from': peak['from'], 'to': peak['to']}
+    counter = _peak_move(quoted, base) or counter
     if not counter:
         return
     result = {**test, 'currency': quoted['currency'], 'horizon_days': quoted['horizon_days'],
               'drivers': drivers, 'countercase': counter}
+    if covered:
+        result['unpriced'] = list(assets)
+        if assets == ['BNB'] and (effect := _supply_sensitivity(covered, Decimal(quoted['loss_test']['net_if_flat']))):
+            result['constant_balance'] = effect
     larger = min((r for r in cases if Decimal(r['amount']) > Decimal(small['amount'])),
                  key=lambda r: Decimal(r['amount']), default=None)
     if larger:

@@ -2083,9 +2083,15 @@
       if (!c) return {entry_ranking:compare};
       const signed=v=>(Number(v)>0?'+':'')+v;
       const more=c.larger, base=c.scenarios.BASE;
+      const effect=c.constant_balance;
+      const sensitivity=effect ? '截至 '+effect.end.slice(0,10)+'，总持币需求不变，各单独重演一次流通量变化，按首批同量净差为 '+
+        Object.entries(effect.days).map(([d,v])=>d+'天 '+signed(v.net_change)+' '+c.currency).join('、')+
+        '。不要外推，质押净流出也不能直接作卖压。' : '';
       return {entry_ranking:compare, lot_drivers:Object.values(c.drivers),
         cash_review:'首档 '+c.amount+' '+c.currency+' 实扣 '+c.debit+'。余项同价退出时基础路径最多可扣 '+base.debit_to_tie+
           ' 才打平。实扣不变则余项需相对原价净回变化 '+signed(base.unpriced_move_to_tie_pct)+'%。用经营实测衡量。'+
+          (c.unpriced ? '压力依据来自已估的 '+Object.keys(c.drivers).join('、')+'，'+c.unpriced.join('、')+
+            ' 同价只作敏感性。用当前估值、经营实测与反例各自的适用性排序。'+sensitivity : '')+
           '首档压力 '+signed(c.scenarios.ADVERSE.net_minus_cash)+'，最强反例 '+signed(c.countercase.net_minus_cash)+
           (c.countercase.from ? ' 取自 '+c.countercase.from+' 同窗联动。' : ' 取自基础情景。')+
           '用这两个带正负号的净差（可到分）和独立经济理由重排。主动等待可用 WAIT、首档 recovery.alternative_pct、'+
@@ -2094,7 +2100,7 @@
           '若愿优先承担这一档风险，持有完好、同费原价返还等条件合理且余款能供两档，'+
           '可用 UNRESOLVED 仅保留执行限制。给 recovery.basis 引 lot_drivers、recovery.quoted_first={amount,more,less,balance}。'+
           'more 和 less 引未估资产的两项 observations，balance 和组层 size_reason 分析两侧、为何不扩大金额和失效点。无 exception，不占款。' : '')+
-          '连续无进展且确实仍相持时用 exception.outcome 和 countercase 核两侧为何都足以翻转。原价退出不代表预测。'};
+          '仍相持时当轮就在 exception.outcome 和 countercase 核两侧净差及足以翻转的依据。原价退出不代表预测。'};
     }
     function referenceRiskSources(entry) {
       // Only the frozen unit study can qualify a stress comparison when
@@ -2359,7 +2365,7 @@
         price_sources:'h.pricing 可按 selection 选 baskets、funds、amounts。美元基金只放 funds。用返回的 monthly[组].evidence 或 q.funds[组].evidence 原引用，勿抄摘要。每个 UNRESOLVED 均要本项 result.gap，含补仓总项。',
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),
-        case_basis:'因投资风险未决时给 material_risk、reason、gap，case_basis 从该组 monthly_risks 选实际致因并列入 market_refs。账户约束独立取证。',
+        case_basis:'有 monthly_risks 时足额方案要给承受哪项风险的 case_basis、risk_acceptance 及改判金额。因投资风险未决给 material_risk、reason、gap。两者的 case_basis 从本组 monthly_risks 选实际致因列入 market_refs，与金额排序 ranking_basis 分开。账户约束独立取证。',
         monthly_choices:'用 h.contribution(p,组,result,monthly?.[组]) 绑定本期日期、估值和原始证据。comparisons 可用 {金额:理由}。' +
           'policy.planning_screen 的 sensitivity、full_contribution 依次为基础和压力费前变化，部分覆盖只算已估部分。' +
           'case_basis 与 comparison_at_price.ranking_basis 可用本组 valuation/名称 字符串，自动绑定完整原文。' +
@@ -3801,7 +3807,17 @@
       for (const issue of contributionCases(w.policies[k],r)) problems.push(k+' '+issue);
       if (!Array.isArray(refs)) return;
       departureReview(w,k,r,refs,problems);
-      const weights=w.policies[k].inputs.weights;
+      const policy=w.policies[k], weights=policy.inputs.weights;
+      const riskKeys=Object.keys(policy.risk_sources || {});
+      const full=r.decision==='CONTINUE' && r.amount!=null && Number(r.amount)===Number(policy.budget);
+      if (riskKeys.length && (full || (r.decision==='UNRESOLVED' && !r.account_constraint))) {
+        const basis=sourceName(r.case_basis) ?? r.case_basis?.source;
+        if (!riskKeys.includes(basis))
+          problems.push(k+' '+(full?'足额需说明承担哪项实际风险':'投资未决需说明哪项风险可翻转')+
+            '。case_basis 从 '+riskKeys.join('、')+' 选本轮依据。金额排序可另用 ranking_basis');
+        if (full && (!r.risk_acceptance?.reason?.trim?.() || !r.risk_acceptance?.switch_when?.trim?.()))
+          problems.push(k+' 足额须用 risk_acceptance 的 reason 和 switch_when 说明风险取舍与改判点');
+      }
       const valid=refs.filter(key=>typeof key==='string' && key.startsWith('valuation/') &&
         w.market_inputs[key]?.assets?.some(a=>Object.hasOwn(weights,a)));
       for (const [field,ref] of [['case_basis',r.case_basis],['ranking_basis',r.comparison_at_price?.ranking_basis]]) {
@@ -4119,6 +4135,11 @@
       if (!basket.length || basket.length!==Object.keys(g.books || {}).length ||
           !basket.every(a=>g.books[a]?.type==='BLOB' && /^(?:sha256:)?[a-f0-9]{64}$/.test(g.books[a].digest))) return [];
       const screen=policy.planning_screen;
+      if (basket.length===2 && basket.includes('BTC') && screen?.unpriced?.length===1 &&
+          screen.unpriced[0]==='BNB' && screen.holding_evidence?.unestablished?.includes('BNB')) {
+        const priced=screen.holding_evidence.observed?.BTC;
+        if (priced?.state==='INTACT' && screen.matched_risk_sources?.includes(priced.source)) return [priced.source];
+      }
       return (screen?.unpriced || []).flatMap(a=>{
         const held=screen.holding_evidence?.observed?.[a];
         return held?.state==='OPEN_RISK' && held.source && basket.includes(a) ? [held.source] : [];
@@ -4135,7 +4156,7 @@
       if (!first) return;
       return {test:m.comparison,pct:first.pct,larger:!!matched(m.comparison.larger?.amount)};
     }
-    function comparisonIssue(key,name,g,old) {
+    function comparisonIssue(key,name,g) {
       const bound=quotedComparison(key,name,g);
       if (!bound) return;
       const {test,pct,larger}=bound, r=g.recovery || {}, ex=g.exception, request=r.quoted_first;
@@ -4150,8 +4171,9 @@
         reasons=[request.balance,g.size_reason];
       } else if (risk && driver && Number(pct)===Number(r.alternative_pct)) {
         reasons=[risk.why,risk.countercase,risk.residual];
-      } else if (ex && Number(old?.without_progress)>=2 && !old.new_observation &&
-                 !old.event_at && ['VALUE','CONFLICT'].includes(ex.issue)) {
+      } else if (ex && ['VALUE','CONFLICT'].includes(ex.issue)) {
+        if (!ex.outcome?.trim?.()) return name+' 重排后仍有冲突，用独立 exception.outcome 说明哪些实测足以翻转，'+
+          '结合 countercase 给同档压力和最强反例的带符号净差';
         reasons=[ex.outcome,ex.countercase];
       }
       if (!reasons) return;
@@ -4858,7 +4880,7 @@
             problems.push(name+' PARTIAL 只适用于部分持有依据尚未建立');
           const problem=conditionalProblem(key,name,g);
           if (problem) problems.push(problem);
-          const comparison=g && comparisonIssue(key,name,g,currentReviews?.key===key && currentReviews.reviews?.['topup/'+name]);
+          const comparison=g && comparisonIssue(key,name,g);
           if (comparison) problems.push(comparison);
           testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff,g,g && quotedComparison(key,name,g));
         }
