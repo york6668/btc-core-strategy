@@ -1024,14 +1024,33 @@ def position_effect(policy):
             'MAIN' if source in MAIN_POSITION_SOURCES else source)
 
 
-def component_changes(overview, current, previous):
+def component_changes(overview, current, previous, *, missing_at=None):
     """Persist changed native slices until a later aggregate observation covers them."""
     changes = {}
     prior = previous if previous.get('view') else previous.get('last_success') or {}
     for asset, row in overview.get('assets', {}).items():
-        old_change = previous.get('quantity_changes', {}).get(asset)
+        old_change = previous.get('quantity_changes', {}).get(asset) or prior.get('quantity_changes', {}).get(asset)
+        verified = current.get('verified_wallets', {}).get(asset)
         if old_change and millis(old_change['as_of']) > millis(row['as_of']):
-            changes[asset] = old_change
+            if old_change.get('gap') != 'WALLET_BALANCE_MISSING' or not (
+                    verified and millis(verified['as_of']) >= millis(old_change['as_of'])):
+                changes[asset] = old_change
+        # A signed inventory can contradict a stale total without establishing a
+        # disposition. Keep the most recent actual measurement across re-reads.
+        if (missing_at and not verified and current.get('wallet_gaps', {}).get(asset) == 'WALLET_BALANCE_MISSING'
+                and millis(missing_at) > millis(row['as_of'])):
+            candidate = prior.get('verified_wallets', {}).get(asset) or {}
+            last_at, last_qty = row['as_of'], row['quantity']
+            if (old_change or {}).get('gap') == 'WALLET_BALANCE_MISSING':
+                if millis(old_change['previous_as_of']) > millis(last_at):
+                    last_at, last_qty = old_change['previous_as_of'], old_change['last_verified_quantity']
+            if (candidate.get('as_of') and millis(last_at) < millis(candidate['as_of']) < millis(missing_at)):
+                last_at, last_qty = candidate['as_of'], candidate['quantity']
+            changes[asset] = {'scope': 'SIGNED_WALLET_INVENTORY', 'gap': 'WALLET_BALANCE_MISSING',
+                              'as_of': missing_at, 'previous_as_of': last_at, 'last_verified_quantity': last_qty}
+            continue
+        if (changes.get(asset) or {}).get('gap') == 'WALLET_BALANCE_MISSING':
+            continue
         if not current.get('view') or not prior.get('view') or millis(prior['as_of']) <= millis(row['as_of']):
             continue
         def amounts(observation):
@@ -1089,6 +1108,17 @@ def portfolio_holding(asset, row, spot):
         # A component alone can disprove an older aggregate. It cannot establish a new total.
         minimum = sum((dec(v['quantity']) for v in components.values()), Decimal(0))
         changed |= minimum > original_total + Decimal(row.get('quantity_quantum') or '0') / 2
+    if (change and change.get('gap') == 'WALLET_BALANCE_MISSING'
+            and millis(change['as_of']) > millis(row['as_of'])
+            and (not verified or millis(change['as_of']) > millis(verified['as_of']))):
+        return {'status': 'UNRECONCILED', 'gap': change['gap'], 'quantity': None,
+                'last_verified_quantity': change['last_verified_quantity'], 'as_of': change['previous_as_of'],
+                'quantity_basis': change['gap'], 'quantity_reconciliation': {'status': change['gap']},
+                'source': 'BINANCE_ACCOUNT_AND_WEB', 'component_change': change, 'wallets': {},
+                'current_components': components, 'newer_component_change': True,
+                'wallets_reconciled_at_web_capture': reconciled, 'web_quantity': row['quantity'],
+                'valuation_as_of': row['as_of'], 'last_web_value_usd': row['value_usd'],
+                'mixed_times': True, 'quantity_changed_since_valuation': None}
     if verified and millis(verified['as_of']) >= millis(row['as_of']):
         return {'status': 'NONZERO' if dec(verified['quantity']) else 'ZERO_IN_SCOPE',
                 'source': 'BINANCE_API_READONLY', 'quantity_basis': 'VERIFIED_WALLETS',

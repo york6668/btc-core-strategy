@@ -525,9 +525,35 @@ def _account_sources(db, run, material, *, preview=False):
     return receipt, previous, scopes
 
 
-def _spot_changes(overview, spot, previous):
+def _spot_changes(web, spot, previous, *, opened, at, db=None):
+    from .binance_spot import SPOT_TOOL
     prior = (previous or {}).get('payload', {}).get('scopes', {}).get('main_spot', {})
-    return binance_ledger.component_changes(overview, spot, prior)
+    overview = web.get('overview') or {}
+    api = web.get('main_api') or {}
+    wallets = api.get('wallets') or {}
+    missing_at = None
+    if (spot.get('tool') == SPOT_TOOL and spot.get('status') == 'CURRENT'
+            and (api.get('scopes') or {}).get('spot.account', {}).get('as_of') == spot.get('as_of')
+            and wallets.get('rows') and not wallets.get('gap') and wallets.get('requested_at')
+            and wallets.get('as_of') and api.get('completed_at')
+            and millis(opened) <= millis(spot['as_of']) <= millis(wallets['requested_at'])
+            <= millis(wallets['as_of']) <= millis(api['completed_at']) <= millis(at)):
+        missing_at = wallets['as_of']
+        # The immediately preceding projection may record the gap but predate
+        # propagation to quantity_changes. Recover the last signed reading
+        # without relabelling it as the current balance or changing either record.
+        legacy = {a for a, gap in spot.get('wallet_gaps', {}).items()
+                  if gap == 'WALLET_BALANCE_MISSING' and prior.get('wallet_gaps', {}).get(a) == gap
+                  and a not in prior.get('quantity_changes', {}) and a not in prior.get('verified_wallets', {})}
+        version = (previous or {}).get('version', 0)
+        if legacy and db is not None and version > 1:
+            older = Entities(db).get('FACT_PROJECTION', OWNER, version=version - 1)
+            old = (older or {}).get('payload', {}).get('scopes', {}).get('main_spot', {})
+            if old.get('tool') == SPOT_TOOL and old.get('status') == 'CURRENT' and old.get('receipt_digest'):
+                recovered = {a: r for a, r in old.get('verified_wallets', {}).items()
+                             if a in legacy and millis(r['as_of']) < millis(prior['as_of'])}
+                prior = {**prior, 'verified_wallets': {**prior.get('verified_wallets', {}), **recovered}}
+    return binance_ledger.component_changes(overview, spot, prior, missing_at=missing_at)
 
 
 def _earn_increment(unit, web, spot, previous, src, opened):
@@ -596,7 +622,10 @@ def spot_totals_refresh(db, run, material, web, bots):
     if spot.get('tool') == SPOT_TOOL:
         spot['verified_wallets'] = components(
             web, spot, gaps=wallet_gaps, opened=material['market_review']['assessed_at'], at=run['known_at'])
-    spot['quantity_changes'] = _spot_changes(overview, spot, previous)
+        if wallet_gaps:
+            spot['wallet_gaps'] = wallet_gaps
+    spot['quantity_changes'] = _spot_changes(web, spot, previous, opened=material['market_review']['assessed_at'],
+                                              at=run['known_at'], db=db)
     current = spot if spot.get('view') else spot.get('last_success') or {}
     gaps = {}
     cut = ((web.get('main_api') or {}).get('wallets') or {}).get('as_of') or spot['as_of']
@@ -876,8 +905,6 @@ def import_snapshot(db, run, material, *, checks):
         payload['local_check'] = receipt['local_check']
     web = objects.get('FACT_PROJECTION', binance_ledger.OWNER, as_of=run['known_at'])
     if web:
-        scopes['main_spot']['quantity_changes'] = _spot_changes(
-            web['payload'].get('overview', {}), scopes['main_spot'], previous)
         payload['web_snapshot'] = reference(web)
         payload['web'] = binance_ledger.personal_view(web['payload'])
         api_origin = web['payload'].get('main_api', {}).get('origin', {})
@@ -896,6 +923,9 @@ def import_snapshot(db, run, material, *, checks):
                 scopes['main_spot']['wallet_gaps'] = wallet_gaps
         elif api_origin.get('binding') != fingerprint(run['ref'].encode()):
             payload['web'].pop('main_api', None)
+        scopes['main_spot']['quantity_changes'] = _spot_changes(
+            payload['web'], scopes['main_spot'], previous, opened=payload['account_window_start'],
+            at=run['known_at'], db=db)
         if not native_source and 'spot_open' in web['payload']:
             from .binance_spot import current_orders, merge_payments, settlement_view
             opened = current_orders(web['payload'], run['ref'], payload['account_window_start'], run['known_at'])

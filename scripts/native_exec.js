@@ -1552,6 +1552,11 @@
           options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD',
             ...(group[asset].account_print ? {comparison:pick(group[asset],['price_usd','quantity','mark_as_of',
               'base_change_usd','adverse_change_usd']),limit:'同一供应商的账户标价与公开记录同值同刻。日线不完整，只核本项经济取舍，不能当收盘确认、代币报价或可卖净额。单因日线缺值不能取消原持有判断。'} : {})});
+        for (const [source,group] of Object.entries(scope.by_unit || {}))
+          if (group[asset]) options.push({basis:'UNIT_VALUE',source,decisions:['HOLD','PREFER_REDUCTION'],
+            comparison:pick(group[asset],['price_usd','mark_as_of','base_usd','adverse_usd','base_change_usd','adverse_change_usd','quantity_gap','inventory_at']),
+            requires:'minimum_net_per_unit_usd,robustness,report_impact',
+            limit:'本轮钱包未列。若仍持有，按原品种每份标价与两档价值、费用余地先排序。给改判净额和依据，不填 release 或数量。不得写作已卖、可卖、到账或收盘确认。'});
         for (const [source,assets] of Object.entries(scope.by_thesis || {}))
           if (assets.includes(asset)) options.push({basis:'HOLDING_PURPOSE',source,only:'HOLD',requires:'robustness'});
         const exit=personal.work.spot.economic_exits?.[asset];
@@ -2118,7 +2123,9 @@
         holding_review:'每项含 assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations。' +
           'countercase 写最强反证，tradeoff 比较净退出、改用资金与放弃的收益，分别区别于改判条件和持有理由。' +
           'comparison_review.reassess 中上次跨持仓共用整套判断的项，按各自底层经营、收益来源和退出净值重评。shared_tradeoff 提示跨标的共用资金取舍。重比持有收益来源与同量减少能释放的净额，保留成立的共同依据。same_index 只共用指数冲击，各自核费用、数量及退出。' +
-          '非现货倾向减少但执行受限时用 PREFER_REDUCTION，给 release={route,quantity,minimum_net_usd}、robustness 和 report_impact，核放弃用途和最低净额。未决可省略 report_impact，由实际冲突和改判点生成。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
+          (view.work.spot?.assessment_scope?.by_unit ?
+            'by_unit 只核仍持有时的单位决策。HOLD 或 PREFER_REDUCTION 用 UNIT_VALUE、source、minimum_net_per_unit_usd、robustness、report_impact，不给 release 或数量。' : '') +
+          '其余非现货倾向减少但执行受限时用 PREFER_REDUCTION，给 release={route,quantity,minimum_net_usd}、robustness 和 report_impact，核放弃用途和最低净额。未决可省略 report_impact，由实际冲突和改判点生成。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
           'review_due 或原件变化时复核，来源见 work.spot.open_questions。' +
           (view.work.spot?.assessment_scope?.mark_limits ?
             'spot.assessment_scope.mark_limits 是本轮标价时点限制。复核相应资产窗口内标价或同指数同刻独立标价。' +
@@ -4023,16 +4030,21 @@
           if (!repeated.has(id)) repeated.set(id,{field:'持仓报告句，直接写每项影响选择的事实和后果',names:[]});
           repeated.get(id).names.push(key);
         }
-        const restricted=row.decision==='PREFER_REDUCTION';
-        if ((restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') && !text(row.robustness))
+        const unit=row.basis==='UNIT_VALUE', restricted=!unit && row.decision==='PREFER_REDUCTION';
+        const mustTest=unit || restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE';
+        if (mustTest && !text(row.robustness))
           problem('robustness 用一段非空文字说明较有利净退出、保留用途、反证和改判边界，勿填对象',key);
-        if (restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE') {
+        if (mustTest) {
           const reused=fields.find(k=>text(row.robustness) && text(row.robustness)===text(row[k]));
           if (reused) problem('robustness 重复 '+reused+'。'+(restricted ?
             '说明最低净额为什么值得放弃当前用途并承担再配置代价' :
             '即使按有利条件足额退出，仍有何理由保留或改判'),key);
         }
-        if (restricted) fields.push('report_impact');
+        if (restricted || unit) fields.push('report_impact');
+        if (unit && (!['HOLD','PREFER_REDUCTION'].includes(row.decision) || row.assets?.length!==1 ||
+            !text(row.source) || !(Number(row.minimum_net_per_unit_usd)>0) || 'quantity' in row || 'release' in row))
+          problem('UNIT_VALUE 仅限单项条件持有或倾向减持，给 source、minimum_net_per_unit_usd 正数，不给数量或 release',key);
+        if (!unit && 'minimum_net_per_unit_usd' in row) problem('每份净额条件仅用于 UNIT_VALUE',key);
         if (restricted && (row.assets?.length!==1 || !text(row.release?.route) ||
             !(Number(row.release?.quantity)>0) || !(Number(row.release?.minimum_net_usd)>0)))
           problem('仅非现货给 release={route,quantity,minimum_net_usd}，同量经济门槛不当作已到账',key);
@@ -4214,7 +4226,7 @@
       }
       const assessed = body.spot_discipline?.assessments;
       if (issues.length && (!Array.isArray(body.interactions) || body.interactions.some(e=>!e) ||
-          Object.values(assessed || {}).some(row=>!row || row.decision==='PREFER_REDUCTION' &&
+          Object.values(assessed || {}).some(row=>!row || row.basis!=='UNIT_VALUE' && row.decision==='PREFER_REDUCTION' &&
             (!row.assets?.length || !row.release))))
         throw error('NOT_SUBMITTED','portfolio_decision',issues.join('。'));
       if (Object.hasOwn(body.spot_discipline || {},'decision') || !assessed ||
@@ -4289,7 +4301,11 @@
           else if ('quote' in row && row.quote!==assessment)
             problems.push(name+' 的 quote 应为本轮完整 assessment。核对来源后可省略由原件绑定，不填价格');
         }
-        if (row.decision==='PREFER_REDUCTION') {
+        if (row.basis==='UNIT_VALUE') {
+          const unit=scope.by_unit?.[row.source]?.[row.assets?.[0]];
+          if (!unit || (row.decision==='PREFER_REDUCTION' && Number(row.minimum_net_per_unit_usd)>Number(unit.price_usd)))
+            problems.push(name+' 按 by_unit 原品种给条件首选，所需最低净额高于标价时不能据此倾向减持');
+        } else if (row.decision==='PREFER_REDUCTION') {
           const route=w.spot.sale_capacity?.[row.assets[0]]?.non_spot?.[row.release.route] ||
             (row.release.route==='earn' && w.spot.economic_exits?.[row.assets[0]]?.comparison_only);
           if (!route?.requires?.length || Number(row.release.quantity)>Number(route.wallet_units) ||
@@ -4338,7 +4354,7 @@
         const marks = scope.by_account_mark?.[issue.source];
         const asset = issue.assets?.[0];
         const mark = marks && Object.hasOwn(marks,asset) && marks[asset];
-        if (issue.decision==='PREFER_REDUCTION') {
+        if (issue.basis==='UNIT_VALUE' || issue.decision==='PREFER_REDUCTION') {
           issue.quote=value;
           continue;
         }

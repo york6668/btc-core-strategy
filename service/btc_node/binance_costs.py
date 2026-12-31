@@ -1383,16 +1383,16 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
             end = row['as_of']
             if spot and spot.get('view') and utc(spot['as_of']) > utc(end):
                 current = portfolio_holding(a, row, spot)
-                if current['quantity_changed_since_valuation']:
+                if current['quantity_changed_since_valuation'] or current.get('gap') == 'WALLET_BALANCE_MISSING':
                     if current['quantity_basis'] not in ('UPDATED_SPOT_COMPONENT', 'VERIFIED_WALLETS'):
                         result[a] = {
                             'quantity': None,
-                            'last_verified_quantity': num(qty),
-                            'quantity_as_of': end,
-                            'quantity_quantum': row.get('quantity_quantum'),
+                            'last_verified_quantity': current['last_verified_quantity'],
+                            'quantity_as_of': current['as_of'],
+                            'quantity_quantum': row.get('quantity_quantum') if current['as_of'] == end else None,
                             'known_quantity': '0',
                             'unknown_quantity': None,
-                            'gap': 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
+                            'gap': current.get('gap') or 'WALLET_CHANGE_REQUIRES_RECONCILIATION',
                             'current_components': current['current_components'],
                             'component_change': current['component_change'],
                         }

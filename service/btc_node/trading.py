@@ -697,9 +697,24 @@ def spot_claim_check(db, snapshot, refs, proposed, known_at, *, run=None, additi
                                                           reader=(run, snapshot))
                       if r['source'] in ('BTC USDT closed public window', 'BTC USDC closed public window')
                       and cutoff - 3_600_000 < millis(r['observed_at']) <= millis(known_at)} - digests
-    sources = _registered_sources(db, digests | candidates, millis(known_at), set(), after=cutoff - 3_600_000)
+    sources = list(_registered_sources(db, digests | candidates, millis(known_at), set(),
+                                       after=cutoff - 3_600_000))
     used = set()
     pairs = admitted_spot_net(cutoff // 1000, hourly, sources, used=used)
+    # An intrahour observation supplements the anchored hour. Reuse the
+    # originals once per named end without shifting any other comparison.
+    later = {}
+    for _, window, _ in claims:
+        length, _, end = (window or '').partition('@')
+        if not end:
+            continue
+        stop = millis(end)
+        if not cutoff < stop <= millis(known_at) or stop % 300000:
+            continue
+        if stop not in later:
+            later[stop] = admitted_spot_net(stop // 1000, (), sources, used=used)
+        if length in later[stop]:
+            pairs[window] = later[stop][length]
     if candidates and used.intersection(candidates):
         extra = [{'type': 'BLOB', 'digest': d} for d in sorted(used.intersection(candidates))]
         additions.extend(public_evidence(db, extra, run=run))

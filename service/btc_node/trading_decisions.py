@@ -867,7 +867,7 @@ def check_fund_periods(result):
 
 
 _PAIR_DIRECTION = re.compile(r'(?:两(?:种|个)?|双)计价(?:的)?(?:现货)?(?:主动(?:成交|流|净额)?|均|都|同时|一同|同向|同步|已|重新|转|持续|为|恢复){0,5}?'
-                             r'(?P<side>净买|净卖|转正|转负|转买|转卖|分歧|分化|一买一卖|方向相反)')
+                             r'(?P<side>净买|净卖|同买|同卖|转正|转负|转买|转卖|分歧|分化|一买一卖|方向相反)')
 _PAIR_PERIOD = re.compile(r'(?<![0-9])(?:(?P<minute>\d+|十五|五|六十|三十)(?:分钟|min|m)|'
                           r'(?P<hour>\d*|一|两|二|三|四|六|十二)小时|(?P<day>日线|全天|整日|完整日|昨日|上小时|上一小时))', re.I)
 
@@ -898,12 +898,17 @@ def _named_book_window(before, cutoff):
             return
         end = utc(cutoff).astimezone(ZoneInfo('Asia/Tokyo' if zone == 'JST' else 'UTC'))
         minutes = (60 * (h2 - h1) + m2 - m1) % 1440
-        if (end.hour, end.minute) == (h2, m2) and minutes in (60, 15, 5):
-            target = str(minutes) + 'm'
-            if spans and _named_book_window(before[:match.start()] + before[match.end():], None) != target:
-                return
-            return target
-        return
+        offset = (60 * (h2 - end.hour) + m2 - end.minute) % 1440
+        if minutes not in (60, 15, 5) or offset > 60:
+            return
+        target = str(minutes) + 'm'
+        if spans and _named_book_window(before[:match.start()] + before[match.end():], None) != target:
+            return
+        # An explicitly timed extension of this hour has its own clock.
+        # Do not reinterpret earlier corrections or a daily observation.
+        if offset:
+            return target + '@' + (end + timedelta(minutes=offset)).isoformat(timespec='seconds')
+        return target
     if re.search(r'\d+[:：]\d+|\d+[-–—到至]\d+|\d+日', before):
         return
     if not spans or spans[-1].group('hour') in ('', '一', '1'):
@@ -939,7 +944,7 @@ def spot_claims(result, cutoff=None):
                         or not (window := _named_book_window(before, cutoff))):
                     continue
                 side = match['side']
-                yield key, window, 1 if side in ('净买', '转正', '转买') else -1 if side in ('净卖', '转负', '转卖') else 0
+                yield key, window, 1 if side in ('净买', '转正', '转买', '同买') else -1 if side in ('净卖', '转负', '转卖', '同卖') else 0
 
 
 def spot_mismatches(claims, pairs):
