@@ -71,7 +71,7 @@ BTC 先分开看 cost_basis_changes（供给、隐含已实现市值与每币成
 
 常规定投按长期用途比较本期足额、有理由的部分金额、月内延期与本期不投。额外补仓须另证边际优势。先用 planning_screen 的原权重、共同期限、固定汇率费前情景检验金额，再按实际费用、等待收益和压力承受力取舍。半额仅为敏感性。部分覆盖先说明已估份额和缺项打平所需回报。未估成分保留未知。持有风险可承受时明确首选和次选。可能翻转时给出有据的当下首选、可变金额与改判条件。若仍无法排序，只将受影响部分列作未决，保留其他计划。支付、到账和未来交易日报价仅约束对应动作。
 
-足额按原政策比较各档，风险明确时写 risk_acceptance。减额或延期可以依据已核实损害、账户约束或持有期风险收益取舍。后者须说明同期限下该标的与整组实测压力损失、放弃的上行和金额依据，附 comparison_at_price.branches。没有可比整组区间时，OPEN_RISK 也可由同期限实测损失和少投的上行代价比较。按 planning_screen.increment 核边际金额、覆盖率和未估部分打平回报。adverse_mix_at_par_pct 仅是基础与压力两种情景下的打平权重，不能推断发生概率。偏离基准用 comparison_at_price.ranking_basis 选 measured_risk_sources 和 risk_tradeoff={why,countercase,flip,residual?} 给出独立理由。也可给带 checkpoint 的两边净情景。单独缺失信息不能作为偏离基准依据。
+足额按原政策比较各档，风险明确时写 risk_acceptance。减额或延期可以依据已核实损害、账户约束或持有期风险收益取舍。后者须说明同期限下该标的与整组实测压力损失、放弃的上行和金额依据，附 comparison_at_price.branches。没有可比整组区间时，OPEN_RISK 也可由同期限实测损失和少投的上行代价比较。按 planning_screen.increment 核边际金额、覆盖率和未估部分打平回报。adverse_mix_at_par_pct 仅是基础与压力两种情景下的打平权重，不能推断发生概率。偏离基准用 comparison_at_price.ranking_basis 选 measured_risk_sources 和 risk_tradeoff={why,countercase,flip,residual?} 给出独立理由。也可用净额比较，给 checkpoint 和正反两种情景，不填 risk_tradeoff。若长期依据仍成立而本期有实测压力，只在 matched_risk_sources 列出时使用这一路径。核两个不同起日 matched_start 的同窗原配比回报、少投避损与错过的收益。历史价格不推导概率或推荐金额。单独缺失信息不能作为偏离基准依据。
 
 按政策日逐组比较足额、较小金额和等待。funding_check 按日期汇总同一资金池的日期预算 scheduled 和可规划本金 capacity。COVERED 说明已核可用下限足额，PROJECTED 说明已证本金能覆盖计划，付款条件另核。两者均可形成未来金额。payment 分列原币现货、可调入额、共同资金下限及缺项。核付、赎回和换汇待办只影响对应即时路径。SHORTFALL 需要完整账本证明规划本金不足，逐组比较调整金额与等待。UNVERIFIED 仅当本金来源缺口足以改变金额时可用 FUNDING_GAP。产品风险按本组经济证据独立判断。
 
@@ -79,7 +79,7 @@ BTC 先分开看 cost_basis_changes（供给、隐含已实现市值与每币成
 
 ### 存量现货和改判条件
 
-持有、减少、退出与替代用途独立比较。核 TRX 净发行和资源需求、BFUSD 现货折溢价和信用、实际收益及各钱包权利。代币另核单位权益、估值与净退出。非现货路径只说明用途、可核上限与尚缺条件。不能把理财、机器人或合约钱包金额当现货可卖。仅在 by_thesis 列出时可用 HOLDING_PURPOSE 维持该项，给 source 和冻结 assessment 全文 quote，并在 robustness 验证即使能按有利净价退出为何仍应持有。
+持有、减少、退出与替代用途独立比较。核 TRX 净发行和资源需求、BFUSD 现货折溢价和信用、实际收益及各钱包权利。代币另核单位权益、估值与净退出。非现货路径只说明用途、可核上限与尚缺条件。不能把理财、机器人或合约钱包金额当现货可卖。by_unit 可用 UNIT_VALUE 对每份作条件判断，列最低净额与反证。区分钱包未列数量和已核持仓但无直接退出渠道。基金分配不得与已含该分配的复权回报重复计证。仅在 by_thesis 列出时可用 HOLDING_PURPOSE 维持该项，给 source 和冻结 assessment 全文 quote，并在 robustness 验证即使能按有利净价退出为何仍应持有。
 
 `h.sheet(p).hold_change_usd` 按已核数量及当前标价列持有情景的美元变化。已支持的恢复延迟和额外风险情景分别呈现。缺值和同类指数替代按原标识核对，各期限和退出费用另查 `p.work.spot.forward_scenarios`。不得把不同期限的数值直接加总。需要比较减仓时，`h.sale` 同时返回 `holding_comparison`，按同一标的、币种和数量，比较现在卖出后现金不变与继续持有到期按相同卖出费率退出的差额。正数为持有占优，负数为卖出占优。区间两端与采用值分列，采用下限时仍为下限。未来滑点、收益、汇兑和退出限制另核。无匹配估值只保留已证卖出结果与缺口，禁止推断为应卖或应持。
 

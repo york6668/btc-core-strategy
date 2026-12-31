@@ -1371,8 +1371,9 @@ def personal_context(db, run, release):
                 policy.get('planning_funds') or {}, policy['currency'], schedule['planned_date'], run['known_at'])
             policy['risk_sources'] = decisions.monthly_risk_sources(inputs, policy)
             from .trading_comparison import planning_screen
-            screen = policy['planning_screen'] = planning_screen(policy, inputs, run['known_at'])
             pair = _monthly_pair(policy, public_snapshot, reference(market), account_ref, run['known_at'])
+            terms = {**policy, 'price_windows': pair} if pair else policy
+            screen = policy['planning_screen'] = planning_screen(terms, inputs, run['known_at'])
             if pair:
                 screen['price_windows'] = {k:pair[k] for k in ('days','samples')}
             stress = residual_test(screen, policy['inputs']['weights'], public_snapshot, run['known_at'])
@@ -4103,7 +4104,8 @@ def feedback(db, run, release, action, params):
                 obligations.update(key for key, item in open_notices.items() if event == item['trigger_ref'])
             changed_notices = [open_notices[key] for key in sorted(obligations) if open_notices[key].get('change')]
         manual = params.get('decision_coverage') or {}
-        if not isinstance(manual, dict) or any(isinstance(v, dict) and 'replaces_draft' in v for v in manual.values()):
+        if not isinstance(manual, dict) or any(isinstance(v, dict) and ('replaces_draft' in v or 'reviewed_position' in v)
+                                               for v in manual.values()):
             raise ValueError('use original obligation ids and displayed excerpts. The service binds draft replacements.')
         replacement = params.get('supersedes') or {}
         renewed = {}
@@ -4123,12 +4125,23 @@ def feedback(db, run, release, action, params):
                         raise Conflict('omit coverage of the replaced risk. The exact adopted risk will be verified.')
                     changed_notices[index] = {**item, 'change': revised}
                     renewed[key] = {'replaces_draft': draft_id, 'excerpt': revised['after']}
-            if renewed:
-                params['decision_coverage'] = {**manual, **renewed}
-        changes_to_show = [item['change'] for item in changed_notices]
+        risk_quotes = []
+        if advice and not support and params.get('assessed_at') and purpose in ('UPDATE', 'DAILY'):
+            for item in changed_notices:
+                key = item['obligation_id']
+                if key in manual or key in renewed:
+                    continue
+                revised = delivery.reviewed_position(db, item, target, advice, params['assessed_at'])
+                if revised:
+                    renewed[key] = {'reviewed_position': revised}
+                    risk_quotes.extend(trading_report.sentences(revised['risk']))
+        if renewed:
+            params['decision_coverage'] = {**manual, **renewed}
+        changes_to_show = [item['change'] for item in changed_notices
+                           if 'reviewed_position' not in renewed.get(item['obligation_id'], {})]
         if change:
             changes_to_show.append(change)
-        position_quotes = [item['after'] for item in changes_to_show
+        position_quotes = risk_quotes + [item['after'] for item in changes_to_show
                            if isinstance(item, dict) and item.get('path') == 'allocation.' + trading_policy.POSITION_SUBJECT
                            and isinstance(item.get('after'), str) and item['after'].strip()]
         expected_copy = params.pop('public_copy_id', None)

@@ -2799,6 +2799,22 @@ def _check_decision_coverage(db, obligation, decisions, body, coverage, position
         visible = [trading_report.displayed_modules(document)[section].get(item, '')]
         visible.extend(lead['quote'] for lead in trading_report.lead_excerpts(document.get('presentation', {}))
                        if lead['path'] == change['path'])
+        if coverage and 'reviewed_position' in coverage:
+            _exact(coverage, 'reviewed_position', 'current risk for an unassigned alert')
+            current = trading_decisions._bound_record(Entities(db), ref, current=True)
+            key = obligation['obligation_id']
+            first = Entities(db).get('DELIVERY', key, version=1)
+            original = first['payload']
+            if frozen is not None:
+                if (key not in frozen['obligation_ids'] or frozen['destination'] != original['destination']
+                        or frozen['decision_coverage'].get(key) != coverage or not _intact_edition(db, frozen)):
+                    raise Conflict('the displayed revision needs its original sealed edition')
+                original = {**original, 'report_id': frozen['report_id']}
+            proof = _risk_revision(db, first, obligation['destination'], current, document['assessed_at'])
+            if (not proof or coverage['reviewed_position'] != proof or original != obligation
+                    or not _risk_shown(current, document, position_line, body, proof)):
+                raise Conflict('display the complete, independently reviewed position risk and current trigger')
+            return
         if coverage and 'replaces_draft' in coverage:
             _exact(coverage, 'replaces_draft excerpt', 'reassessed position risk')
             record = trading_decisions._bound_record(Entities(db), ref, current=True)
@@ -4272,6 +4288,123 @@ def reconcile_taker_notices(db, destination, base, market, at):
                  'One signed commission estimate, closed review and unchanged direction. No delivery credit.', active=False)
 
 
+def _risk_revision(db, original, destination, current, at):
+    """Carry an unassigned alert through an independently checked flat-position reprice."""
+    item = original['payload']
+    if original['version'] != 1 or not original['active'] or not _unassigned_reprice(item, destination):
+        return
+    ref, change = item['decision'], item['change']
+    if (current['object_id'] != ref['object_id'] or current['version'] <= ref['version']
+            or not change.get('before') or not change.get('after')):
+        return
+    objects = Entities(db)
+    old = trading_decisions._bound_record(objects, ref)
+    left, right = old['payload'], current['payload']
+    a, b = (trading_decisions.position_choice(p['result']) for p in (left, right))
+    policy = left['policy']
+    if (not old.get('source_ref') or not current.get('source_ref') or not policy.get('basis')
+            or any(policy.get(k) != right['policy'].get(k) for k in ('basis','position_account','position_status'))
+            or policy.get('position_account') != 'MAIN' or policy.get('position_status') != 'ABSENT'
+            or not old['known_ms'] <= millis(item['created_at']) <= current['known_ms'] <= millis(at)
+            or not trading_report.exact_passage(a.get('risk') or '', change['after'])
+            or not b.get('risk') or change['after'] in b['risk'] or direction_change(old, current) != 'SAME'
+            or a.get('decision') != 'KEEP' or b.get('decision') != 'KEEP'
+            or any(a.get(k) != b.get(k) for k in ('hedged_assets','plan_steps'))):
+        return
+    for p, choice in ((left, a), (right, b)):
+        confirmation = p['policy'].get('position_confirmation') or {}
+        trigger = (choice.get('unit_assessment') or {}).get('reassess_when')
+        if (confirmation.get('status') != 'ABSENT' or confirmation.get('source') not in trading_decisions.MAIN_POSITION_SOURCES
+                or not (p.get('account_basis') or {}).get('snapshot') or not choice.get('conditions')
+                or not trigger or not trading_report.exact_passage(choice['risk'], trigger)
+                or any(c.get('market_condition') or c.get('criterion') != trading_decisions.position_review_criterion(trigger)
+                       for c in choice['conditions'])):
+            return
+    base = _by_id(db, change['base_report_id'], REPORT)['payload']
+    prior = _confirmed_direction(db, base, destination, item['created_at'])
+    if (not prior or prior['version'] >= old['version'] or not _intact_edition(db, base)
+            or not trading_report.exact_passage(base['position_line'], change['before'])):
+        return
+    if old['source_ref'] == current['source_ref']:
+        def windows(choice):
+            return [{k: c.get(k) for k in ('review_of','review_at','observation_end','close_at')}
+                    for c in choice['conditions']]
+        def facts(p):
+            return {k:v for k,v in p['account_basis'].items() if k != 'assessment'}
+        if (old['version'] + 1 != current['version'] or left['market'] != right['market']
+                or policy != right['policy'] or facts(left) != facts(right) or windows(a) != windows(b)
+                or a['valid_until'] != b['valid_until'] or millis(a['valid_until']) <= current['known_ms']):
+            return
+        reviews = []
+    else:
+        if millis(a['valid_until']) > current['known_ms']:
+            return
+        reviews = _closed_position_windows(objects, old, at, reviewed_by=current['known_ms'])
+        if not reviews:
+            return
+    return {'original':ref, 'replacement':trading_decisions.binding(current), 'reviews':reviews,
+            'base_report_id':base['report_id'], 'risk':b['risk']}
+
+
+def reviewed_position(db, item, destination, current, at):
+    if (not _unassigned_reprice(item, destination) or current['version'] <= item['decision']['version']):
+        return
+    row = _by_id(db, item['obligation_id'], OBLIGATION)
+    if row['payload'] == item:
+        return _risk_revision(db, row, destination, current, at)
+
+
+def _risk_shown(current, document, line, body, proof):
+    explanation = document.get('position_explanation') or {}
+    quoted = trading_report.sentences(proof['risk'])
+    return (line and quoted and not document.get('limited') and document.get('purpose') in ('DAILY','UPDATE')
+            and explanation.get('decision') == proof['replacement']
+            and explanation.get('market') == document.get('public_market') == current['payload']['market']
+            and explained_position(current, explanation) == line
+            and all(trading_report.exact_passage(line, part) for part in quoted)
+            and _visible_allocation(document, trading_policy.POSITION_SUBJECT, line, body))
+
+
+def _revised_position_display(db, original, destination, at, report):
+    """Verify the adjacent display before withdrawing an alert. Never credit a send."""
+    item = original['payload']
+    doc = report['document']
+    if (report.get('support') or doc.get('base_report_id') != item['change']['base_report_id']
+            or item['obligation_id'] in report['obligation_ids'] or not _intact_edition(db, report)):
+        return
+    current = _confirmed_direction(db, report, destination, at)
+    if not current:
+        return
+    proof = _risk_revision(db, original, destination, current, doc['assessed_at'])
+    if not proof:
+        return
+    base = _by_id(db, proof['base_report_id'], REPORT)['payload']
+    a, b = base.get('publication') or {}, report.get('publication') or {}
+    receipt = publication.display(report['receipt'])
+    choice = trading_decisions.position_choice(current['payload']['result'])
+    if (not a.get('sequence') or b.get('sequence') != a['sequence'] + 1 or _receiver(base) != _receiver(report)
+            or any(not a.get(k) or a[k] != b.get(k) for k in ('owner','page_id'))
+            or not current['known_ms'] <= millis(doc['assessed_at']) <= millis(report['created_at'])
+            <= millis(receipt['completed_at']) < millis(choice['valid_until'])
+            or not _risk_shown(current, doc, report['position_line'], _restore_links(receipt['body']), proof)):
+        return
+    return {**proof, 'kind':'UNASSIGNED_RISK_REVISED_BEFORE_DISPLAY','report_id':report['report_id'],
+            'receipt_ref':receipt['record_ref'], 'checked_at':report['receipt']['checked_at']}
+
+
+def _unassigned_position_update(db, item, destination, at):
+    if not _unassigned_reprice(item, destination):
+        return
+    original = _by_id(db, item['obligation_id'], OBLIGATION)
+    base = report_base(db, destination, identity_only=True)
+    if not base or base['report_id'] == item['change']['base_report_id'] or original['payload'] != item:
+        return
+    report = _by_id(db, base['report_id'], REPORT)['payload']
+    proof = _revised_position_display(db, original, destination, at, report)
+    if proof:
+        return original, None, report, proof, []
+
+
 def _expired_position_draft(db, item, destination, at):
     """Retire a never-sent risk window, not a missed action or an uncertain delivery."""
     pending = pending_position_risk(db, item, destination)
@@ -4516,7 +4649,8 @@ def reconcile_revised_updates(db, destination, at):
         try:
             if kind == 'PLAN':
                 if item['subject'] == trading_policy.POSITION_SUBJECT:
-                    resolved = _expired_position_draft(db, item, destination, at)
+                    resolved = (_expired_position_draft(db, item, destination, at) if item.get('report_id') else
+                                _unassigned_position_update(db, item, destination, at))
                 else:
                     resolved = _partially_reverted_basket(db, item, destination, at)
             elif kind == 'DECISION' and isinstance(change.get('path'), str) and change['path'].startswith('market.'):
@@ -4530,6 +4664,7 @@ def reconcile_revised_updates(db, destination, at):
         original, draft, report, proof, allocations = resolved
         reason = {
             'BASKET_PARTLY_REVERTED_BEFORE_DISPATCH': 'Unsent basket change partly reverted and its remaining changes were displayed',
+            'UNASSIGNED_RISK_REVISED_BEFORE_DISPLAY': 'Unsent risk revised and the current risk displayed. No delivery credit.',
             'POSITION_WINDOW_REPLACED_BEFORE_DISPATCH': 'Unsent risk window ended, reviewed and replaced by a subsequent displayed hedge',
         }.get(proof.get('kind'), 'Risk revised before dispatch and independently reassessed in the next confirmed edition')
         closed = _put(db, original['object_id'], original, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
@@ -4575,6 +4710,11 @@ def withdrawal_receipt(db, pointer, destination, pin):
         if not verified or verified[3] != proof:
             raise Conflict('unverified remainder of withdrawn change')
         result['replacement_obligation'] = proof['replacement_obligation']
+    elif kind == 'UNASSIGNED_RISK_REVISED_BEFORE_DISPLAY':
+        first = Entities(db).get('DELIVERY', key, version=1)
+        if (row['version'] != 2 or item != {**first['payload'], 'status':'SUPERSEDED', 'resolution':proof}
+                or _revised_position_display(db, first, destination, pin['finished_at'], report) != proof):
+            raise Conflict('the unassigned alert lacks its independently verified replacement')
     elif (kind not in {'POSITION_WINDOW_REPLACED_BEFORE_DISPATCH', 'REVISED_BEFORE_DELIVERY'}
           or not _confirmed_edition(db, report, destination, pin['finished_at'])):
         raise Conflict('unverified replacement report')

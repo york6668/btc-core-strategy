@@ -1096,6 +1096,14 @@ def research_paragraphs(assessments, valuations):
 _INTERIM_BOUNDARY = re.compile(r'[。！？；\n]')
 _INTERIM = re.compile(r'(?<!等)(?<!不)(?<!无须)(?<!无需)(?<!并非)(?<!不是)待核(?:实|对|定|验|查|准)?'
                       r'(?!算)')
+# A completed move from a temporary status is not a pending event.
+# Remove only that old label. A second, live claim must pass on its own.
+_RESOLVED_INTERIM = re.compile(
+    r'(?:^|[，,：:])\s*(?:(?:[A-Z][A-Z0-9./_-]*\s*)?(?:存量|持仓|现货|原币退出|结论|判断)?'
+    r'|[^，,：:待]{1,24}(?<![未否若将])已)(?:本轮|当前)?(?:已|已经)?'
+    r'(?:由|从)(?:上轮|此前|原先)?[「“]?待核(?:实|对|定|验|查|准)?[」”]?(?:状态)?'
+    r'(?=(?:已)?(?:转为|改为|调整为|恢复为)[「“]?(?:继续持有|持有|维持|减持|增持|退出|已核实|已确认)'
+    r'[」”]?(?:$|[，,、：:\s]))')
 _CHECKPOINT = re.compile(
     r'(?:尚未|还未|未到|等待|等到|待(?!核)|下一?(?:个|次|份|期|场)|预计|将于|拟于|计划于|定于|直至|仍未)'
     r'[^，,。；]{0,22}?(?:开盘|收盘|开市|收市|复牌|披露|发布|公布|公告|到账|结算|回执|到期|更新|出炉|确认|报表|财报|拍卖|报送|赎回开放)'
@@ -1109,7 +1117,8 @@ _CHECKPOINT = re.compile(
 
 def interim_patterns():
     """Use these same claim boundaries for the local portfolio preflight."""
-    return {'claim': _INTERIM.pattern, 'event': _CHECKPOINT.pattern, 'split': _INTERIM_BOUNDARY.pattern}
+    return {'claim': _INTERIM.pattern, 'event': _CHECKPOINT.pattern, 'split': _INTERIM_BOUNDARY.pattern,
+            'resolved': _RESOLVED_INTERIM.pattern}
 
 
 def interim_issue(passages):
@@ -1119,7 +1128,7 @@ def interim_issue(passages):
             continue
         # Keep each independently asserted finding in its own scope.
         for claim in _INTERIM_BOUNDARY.split(value):
-            if _INTERIM.search(claim) and not _CHECKPOINT.search(claim):
+            if _INTERIM.search(_RESOLVED_INTERIM.sub(' ', claim)) and not _CHECKPOINT.search(claim):
                 affected.append(field)
                 break
     if affected:
@@ -1993,16 +2002,32 @@ def _risk_departure(selected, policy, anchor, comparison, judgement, at):
         return basis
     cases = comparison.get('cases') or []
     assets = selected[basis['source']]['assets']
-    # With partial marks a comparable independently supported set of net
-    # cases may quantify the loss avoided and the opportunity forgone.
-    if (basis['state'] == 'OPEN_RISK' and comparison.get('checkpoint') and len(cases) >= 2
-            and len({c['assumption'] for c in cases}) > 1
-            and any(Decimal(c['selected_minus'][full]['net']) > 0
-                    and any(Decimal(c['returns_pct'][a]) < Decimal(c['cash_pct'])
-                            for a in assets if a in c['returns_pct']) for c in cases)
-            and any(Decimal(c['selected_minus'][full]['net']) < 0 for c in cases)):
-        comparison['departure_basis'] = 'NET_TRADEOFF'
-        return basis
+    # A sound long-term thesis need not justify the full increment today.
+    # For an intact thesis require both a measured forward loss and two
+    # original, same-horizon joint histories with opposite net consequences.
+    matched = basis['state'] == 'INTACT'
+    if matched:
+        from .trading_comparison import matched_risk_sources
+        eligible = matched_risk_sources(study, selected, full, policy.get('price_windows'))
+        cases = [c for c in cases if (c.get('price_window') or {}).get('basis') == 'MATCHED_CHANGES_UNCHANGED_FX']
+        if basis['source'] not in eligible:
+            cases = []
+    if comparison.get('checkpoint'):
+        saved = [c for c in cases if Decimal(c['selected_minus'][full]['net']) > 0
+                 and any(Decimal(c['returns_pct'][a]) < Decimal(c['cash_pct'])
+                         for a in assets if a in c['returns_pct'])]
+        missed = [c for c in cases if Decimal(c['selected_minus'][full]['net']) < 0]
+        for down in saved:
+            for up in missed:
+                if down['assumption'] == up['assumption']:
+                    continue
+                if matched:
+                    if down['price_window']['from'] == up['price_window']['from']:
+                        continue
+                    comparison['matched_tradeoff'] = {
+                        'avoided_loss': down['price_window'], 'foregone_gain': up['price_window']}
+                comparison['departure_basis'] = 'NET_TRADEOFF'
+                return basis
     raise Conflict('a missing quote or an open question cannot cut the contribution. Show the affected holding '
                    'risk, the same-horizon loss avoided and foregone upside, or a verified account constraint')
 
@@ -2956,6 +2981,10 @@ def monthly_review_conditions(result, policy, risks, target, at):
     return conditions
 
 
+def position_review_criterion(trigger):
+    return trigger + ' 据此重估币安实际现货的净保护价值。'
+
+
 def overlay_review_conditions(result, policy, selected, subject):
     """Use a frozen economic observation to reopen the overlay's own choice."""
     unit = result.get('unit_assessment') or {}
@@ -2997,9 +3026,11 @@ def overlay_review_conditions(result, policy, selected, subject):
                                  'with that valuation in market_refs, or omit it for an independent trigger')
             value = _linked_window(value, check)
             trigger = check['criterion']
-        target = '币安实际现货的净保护价值' if short else (
-            '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向')
-        criterion = trigger + ' 据此重估' + target + '。'
+        if short:
+            criterion = position_review_criterion(trigger)
+        else:
+            target = '本月独立现货的追加价值' if policy['kind'] == 'OPPORTUNITY' else '当前合约的单位保护方向'
+            criterion = trigger + ' 据此重估' + target + '。'
         supplied = value.get('criterion', criterion)
         # A literal copy of this hedge's own trigger adds no second condition.
         if supplied != criterion and not (short and cid is None and supplied == trigger == unit.get('reassess_when')):

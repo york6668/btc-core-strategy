@@ -489,6 +489,21 @@ def _holding_fact(value):
     if case.get('state') not in ('INTACT', 'OPEN_RISK', 'IMPAIRED'):
         return
     obs = case.get('observation') or {}
+    # _fund_distribution authenticates these fields against the original
+    # series at adoption. Unlike a computed ratio its input is the ex-date.
+    if obs.get('metric') == 'amount_usd_per_share':
+        if (set(obs) != {'source', 'metric', 'value', 'unit', 'ex_date'} or obs['unit'] != 'USD_PER_SHARE'
+                or not isinstance(obs['source'], dict) or obs['source'].get('type') != 'BLOB'
+                or obs['source'] not in value.get('evidence', ()) or len(value.get('assets', ())) != 1):
+            return
+        try:
+            day = date.fromisoformat(obs['ex_date'])
+            amount = Decimal(obs['value'])
+        except (TypeError, ValueError, DecimalException):
+            return
+        if day.isoformat() == obs['ex_date'] and amount.is_finite() and amount > 0:
+            return {**obs, 'inputs': {'ex_date': obs['ex_date']}}
+        return
     if obs.get('metric') and obs.get('inputs') and obs.get('value') is not None and obs.get('unit'):
         return obs
     quote = str(obs.get('quote', '')).strip()
@@ -544,7 +559,7 @@ def conflict_evidence(market, view, at):
         obs = _holding_fact(value)
         if obs and obs.get('metric'):
             inputs = obs['inputs']
-            period = inputs.get('day') or inputs.get('chain_as_of')
+            period = inputs.get('day') or inputs.get('chain_as_of') or inputs.get('ex_date')
             add(asset, 'holding', {k: obs[k] for k in ('metric', 'value', 'inputs')}, obs['unit'], obs.get('source'), period)
         elif obs:
             add(asset, 'holding', obs['quote'], 'ORIGINAL', obs.get('source'), None)
@@ -712,6 +727,11 @@ def _conflict(check, path, assets, evidence):
     if (all(ref.endswith('.adjusted_return') for ref in refs)
             or set(refs) == {'BTC.holding', 'BTC.realized_cost'}):
         return None  # Do not count price history alone or the same derived cost twice.
+    for ref in refs:
+        amount = allowed[ref].get('value')
+        if (ref.endswith('.holding') and isinstance(amount, dict) and amount.get('metric') == 'amount_usd_per_share'
+                and ref.split('.')[0] + '.adjusted_return' in refs):
+            return None  # the same fund's return already includes distributions
     if any(ref.endswith('.closed_cash') for ref in refs) and all(
             ref.endswith(('.historical_exit_fee', '.closed_cash', '.booked_reward')) for ref in refs):
         return None  # cash received already includes the rewards and redemption fee

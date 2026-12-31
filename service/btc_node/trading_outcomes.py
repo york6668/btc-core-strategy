@@ -593,7 +593,7 @@ def _spot_questions(objects, record):
                     'condition_id': 'spot/' + asset, 'due_ms': None, 'scope': 'PER_UNIT',
                     'held_quantity': (holdings.get(asset) or {}).get('quantity'),
                     'reduction': spot.get('reductions', {}).get(asset)}
-            if choice.get('basis') == 'UNIT_VALUE':
+            if choice.get('basis') == 'UNIT_VALUE' and choice.get('execution') != 'RELEASE_REQUIRED':
                 item['gap'] = 'WALLET_BALANCE_MISSING'
                 item['held_quantity'] = None
             elif choice['decision'] == 'PREFER_REDUCTION':

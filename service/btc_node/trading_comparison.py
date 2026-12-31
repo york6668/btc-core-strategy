@@ -890,6 +890,24 @@ def measured_risk_legs(study, inputs, amount):
     return result
 
 
+def matched_risk_sources(study, inputs, amount, windows):
+    """Eligible forward loss, not a view on the likelihood of a historic return."""
+    if not windows or len(windows.get('samples', {})) < 2 or str(windows.get('days')) != str(study.get('period')):
+        return []
+    size = study.get('by_amount', {}).get(dec._amount_text(Decimal(amount)))
+    if not size or Decimal(size['adverse']['covered_change']) >= 0:
+        return []
+    sources = set()
+    for asset, leg in study.get('legs', {}).items():
+        source = inputs.get(leg['valuation']) or {}
+        case = source.get('holding_case') or {}
+        if (case.get('state') == 'INTACT' and case.get('observation') and source.get('price_implication')
+                and source.get('assets') == [asset] and 'gross_pct' in leg
+                and Decimal(leg['gross_pct']['adverse']) < 0):
+            sources.add(leg['valuation'])
+    return sorted(sources)
+
+
 def planning_screen(policy, inputs, at):
     """Small decision-facing projection. A midpoint is a sensitivity, not a suggested contribution."""
     budget = Decimal(policy['budget'])
@@ -929,6 +947,8 @@ def planning_screen(policy, inputs, at):
     screen['bounded_stress_sources'] = sorted({leg['valuation'] for leg in study['legs'].values()
                                                 if dec.bounded_stress(study, key, leg['valuation'])})
     screen['measured_risk_sources'] = sorted(measured_risk_legs(study, inputs, key).values())
+    if matched := matched_risk_sources(study, inputs, key, policy.get('price_windows')):
+        screen['matched_risk_sources'] = matched
     screen['sensitivity'] = {amount: [dec._amount_text(Decimal(row[c]['covered_change']).quantize(Decimal('0.01')))
                                       for c in ('base', 'adverse')] for amount, row in study['by_amount'].items()}
     screen['full_contribution'] = {

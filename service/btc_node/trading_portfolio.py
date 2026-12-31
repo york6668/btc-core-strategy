@@ -357,12 +357,16 @@ def _unit_mark(view, value, required, at):
         return None
     result = {**match, 'price_usd': pos['price_usd'], 'mark_as_of': pos['mark_as_of'],
               'quantity_gap': row['gap'], 'inventory_at': change['as_of'], 'liquidation_cost_included': False}
+    return _unit_values(result, estimate)
+
+
+def _unit_values(result, estimate):
     for field in ('base', 'adverse'):
         if estimate.get(field) is None:
             return None
         target = Decimal(estimate[field])
         result[field + '_usd'] = decisions._amount_text(target)
-        result[field + '_change_usd'] = decisions._amount_text(target - Decimal(pos['price_usd']))
+        result[field + '_change_usd'] = decisions._amount_text(target - Decimal(result['price_usd']))
     return result
 
 
@@ -596,6 +600,24 @@ def holding_scope(view, selected, *, at, explain=False):
                 marks = {k: v for k, v in marks.items() if k not in quoted}
                 if marks:
                     by_account_mark[source_key] = marks
+                    # A verified fund balance may lack a direct execution route.
+                    # Keep the price test symmetric without treating a close as a bid.
+                    estimate = value.get('holding_estimate') or {}
+                    asset = estimate.get('asset')
+                    mark = marks.get(asset) or {}
+                    row = holdings.get(asset) or {}
+                    capacity = view.get('sale_capacity', {}).get(asset) or {}
+                    if (value['assets'] == [asset] and estimate.get('currency') == 'USD'
+                            and mark.get('regular_close') and not mark.get('index_proxy')
+                            and (value.get('reference_mark') or {}).get('kind') == 'FUND_REGULAR'
+                            and row.get('quantity_basis') == 'VERIFIED_WALLETS' and not row.get('gap')
+                            and not row.get('newer_component_change') and row.get('quantity') == mark['quantity']
+                            and 'NO_DIRECT_SPOT_BALANCE' in capacity.get('gaps', ())):
+                        unit = _unit_values({'price_usd': mark['price_usd'], 'mark_as_of': mark['mark_as_of'],
+                                             'quantity': mark['quantity'], 'execution': 'RELEASE_REQUIRED',
+                                             'liquidation_cost_included': False}, estimate)
+                        if unit:
+                            by_unit[source_key] = {asset: unit}
     # Compare the combined carrying amount before rounding tiny balances.
     observations, total = {}, Decimal(0)
     for asset in sorted(unmatched):
@@ -712,7 +734,13 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
                 deadlines.append(prior['by'])
             lookup, test = _holding_research(asset)
             execution, reason = {}, review['reason']
-            if unit:
+            if unit and review.get('execution') == 'RELEASE_REQUIRED':
+                execution = {'execution': 'RELEASE_REQUIRED', 'preference': discipline['unit_preferences'][asset]}
+                lookup = '核对本品种签名持仓、可退出渠道与同量费后净额。常规收盘不能当作可卖价。'
+                if (holding.get('quantity') != review['comparison'].get('quantity')
+                        or 'NO_DIRECT_SPOT_BALANCE' not in view.get('sale_capacity', {}).get(asset, {}).get('gaps', ())):
+                    deadlines.append(at)
+            elif unit:
                 execution = {'execution': 'WALLET_BALANCE_MISSING', 'preference': discipline['unit_preferences'][asset]}
                 reason = '上次签名钱包未列出原持仓，重新核对余额和权益，不能据此推断清仓或到账。'
                 lookup = '先查同一代码的签名钱包和结算记录，恢复数量后重比同量净回款。'
@@ -871,7 +899,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
                 raise Conflict('test the favorable alternative separately')
             source = {'basis': 'UNIT_VALUE', 'source': review['source'], 'quote': review['quote'],
                       'minimum_net_per_unit_usd': decisions._amount_text(minimum), 'robustness': test,
-                      'comparison': mark, 'execution': 'WALLET_BALANCE_MISSING'}
+                      'comparison': mark, 'execution': mark.get('execution', 'WALLET_BALANCE_MISSING')}
         elif action != 'UNRESOLVED' and any(view['holdings'][a].get('gap') == 'WALLET_BALANCE_MISSING' for a in assets):
             raise Conflict('compare only the affected instrument by unit without assigning an unverified quantity')
         elif action == 'PREFER_REDUCTION':
@@ -944,7 +972,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             asset = review['assets'][0]
             exposure = view.get('economic_exits', {}).get(asset)
             unit = next((group[asset] for group in coverage.get('by_unit', {}).values() if asset in group), None)
-            if unit:
+            if unit and unit.get('quantity_gap'):
                 source['exit_test'] = {'per_unit': unit}
             elif exposure:
                 source['exit_test'] = exposure
@@ -982,8 +1010,13 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
     # Classify the resolved part once. No assessed action may be inferred
     # for an empty scope or extended to an unresolved instrument.
     preferences = {r['assets'][0]: r['release'] for r in normalized.values() if 'release' in r}
-    units = {r['assets'][0]: {k: r[k] for k in ('decision', 'minimum_net_per_unit_usd')}
-             for r in normalized.values() if r.get('basis') == 'UNIT_VALUE'}
+    units = {}
+    for row in normalized.values():
+        if row.get('basis') == 'UNIT_VALUE':
+            unit = {k: row[k] for k in ('decision', 'minimum_net_per_unit_usd')}
+            if row['execution'] == 'RELEASE_REQUIRED':
+                unit['execution'] = row['execution']
+            units[row['assets'][0]] = unit
     holding = required - unresolved - reduced - preferences.keys() - units.keys()
     if units:
         result['unit_preferences'] = units
@@ -1114,10 +1147,16 @@ def spot_action(discipline):
     conditional = ''
     for asset, case in sorted(units.items()):
         direction = '倾向保留' if case['decision'] == 'HOLD' else '倾向减持'
-        conditional += (f"若仍持有 {asset}，{direction}，减持须每份净回至少 "
-                        f"{case['minimum_net_per_unit_usd']} 美元。")
+        if case.get('execution') == 'RELEASE_REQUIRED':
+            conditional += (f"{asset} {direction}，须先核退出渠道，减持须每份净回至少 "
+                            f"{case['minimum_net_per_unit_usd']} 美元。")
+        else:
+            conditional += (f"若仍持有 {asset}，{direction}，减持须每份净回至少 "
+                            f"{case['minimum_net_per_unit_usd']} 美元。")
     if conditional:
-        conditional += '钱包未确认数量，未计为可卖余额或可用现金。'
+        if all(case.get('execution') != 'RELEASE_REQUIRED' for case in units.values()):
+            conditional += '钱包未确认数量，'
+        conditional += '未计为可卖余额或可用现金。'
     release += conditional
     if action == 'REDUCE':
         from .trading_report import _display_time

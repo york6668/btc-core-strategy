@@ -884,6 +884,14 @@ def attach(db, run, snapshot, current, result, refs):
             if field in gaps:
                 limits[field] = gaps.pop(field)
             facts[field] = observed
+            # The worksheet exposes the full issuer row. If the analyst
+            # chose that exact observation, keep its dates, units and value
+            # in facts and verify the literal excerpt as the holding citation.
+            case = value.get('holding_case')
+            if (assets[0] in ISSUERS and isinstance(case, dict) and len(citation) == 4
+                    and encode(case.get('observation')) == encode(observed)):
+                value = {**value, 'holding_case': {**case, 'observation': {
+                    'source': observed['source'], 'quote': observed['quote']}}}
             for ref in (observed['source'], observed.get('prior')):
                 if ref:
                     if ref not in local:

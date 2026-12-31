@@ -52,12 +52,32 @@ def _start_decision_window(state, release, day, at):
                                     'first_full_day': (day + timedelta(days=1)).isoformat(), 'required_days': 3}
 
 
-def _covers(state, day, *, include_transition=False):
+def _decision_span(state):
+    """Keep the release dates fixed. After a failed day, measure a new consecutive sequence."""
+    window = state['decision_window']
+    first = start = due = datetime.fromisoformat(window['first_full_day']).date()
+    span = timedelta(days=window['required_days'])
+    while due < start + span:
+        review = state.get('days', {}).get(due.isoformat())
+        if not review or not review.get('valid'):
+            break
+        due += timedelta(days=1)
+        if any(row['status'] in ('FAIL', 'REPLAY_ONLY') for row in review['checks'].values()):
+            start = due
+    return first, start, due, start + span
+
+
+def _covers(state, day, *, include_transition=False, collecting=False):
     for window in (state, state.get('decision_window') or {}):
         if window.get('first_full_day'):
             first = datetime.fromisoformat(window['first_full_day']).date()
             if -int(include_transition) <= (day - first).days < window['required_days']:
                 return True
+    if state.get('decision_window'):
+        first, _, due, end = _decision_span(state)
+        # At midnight, the next run starts before the prior day's audit.
+        # Preserve the boundary observations, never give them advance credit.
+        return first <= day < end or (collecting and day == end and due < end)
     return False
 
 
@@ -179,6 +199,9 @@ def review_due(state, registration_day):
     target = state.get('decision_window') or state
     if not target.get('first_full_day'):
         return None
+    if state.get('decision_window'):
+        _, _, due, end = _decision_span(state)
+        return due.isoformat() if due < end and due.isoformat() < registration_day else None
     first = datetime.fromisoformat(target['first_full_day']).date()
     for n in range(target['required_days']):
         day = (first + timedelta(days=n)).isoformat()
@@ -284,7 +307,8 @@ def inspect_run(db, *, run_ref):
     repeated = set()
     for phase in ('market', 'portfolio_decision', 'hedge_advice', 'preflight'):
         counts = rework.get(phase) or {}
-        if 2 <= counts.get('same_failure', 0) <= counts.get('attempts', 0):
+        criteria = ('same_failure', 'same_check') if phase == 'preflight' else ('same_failure',)
+        if any(2 <= counts.get(k, 0) <= counts.get('attempts', 0) for k in criteria):
             repeated.add('REPEATED_VALIDATION_' + phase.upper())
     issues.extend(sorted(repeated))
     # A repeated research failure warrants diagnosis. Market risk itself is
@@ -376,7 +400,7 @@ def observe_maintenance(db, attempt, capacity):
     if state.get('method') != METHOD or 'maintenance' not in state:
         return
     day = attempt['day']
-    if not _covers(state, datetime.fromisoformat(day).date()):
+    if not _covers(state, datetime.fromisoformat(day).date(), collecting=True):
         return
     result = attempt['result']
     state['maintenance'][day] = {
@@ -422,7 +446,7 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     if method == 'trading.open' and 'maintenance' in state and not state.get('decision_window'):
         _start_decision_window(state, pin['commit'], datetime.fromtimestamp(at / 1000, JST).date(), at)
         db.metadata('acceptance', state, write=True)
-    if not _covers(state, day, include_transition=True):
+    if not _covers(state, day, include_transition=True, collecting=True):
         return
     stages = state['runs'].setdefault(day.isoformat(), {}).setdefault(run, {})
     # The binding authenticates the pair without retaining the raw operation
@@ -869,15 +893,74 @@ def _scope(value, name, *, allow_empty=False):
     return value
 
 
-def _run_operations(db, pin, stages):
+def _limited_risk(item):
+    support = item.get('support') or {}
+    assessment = item.get('feedback_assessment') or {}
+    return (item.get('document', {}).get('limited') is True and item.get('publication')
+            and item.get('complete') is False and item.get('decisions') == []
+            and assessment.get('purpose') == 'RISK' and assessment.get('report_id') == item.get('report_id')
+            and support.get('event_ref') and support['event_ref'] == assessment.get('event_ref'))
+
+
+def _risk_delivery_scope(db, finding, progress, pin, stages):
+    # A replacement of the unattempted risk report and a new standalone
+    # risk delivery are different observations. Bind to the original freeze,
+    # even if a later failure of the same kind changed the last run.
+    if finding['issue'] != 'REPORT_NOT_CONFIRMED':
+        return False
+    for proof in progress['history'][0]['evidence']:
+        if proof.get('type') != 'OPERATION':
+            continue
+        parts = proof['operation_id'].split(':')
+        if len(parts) != 4 or parts[0] != 'hourly' or parts[2] != 'report':
+            continue
+        source = db.value(proof['digest'])
+        store = Entities(db)
+        original = store.get('DELIVERY', source['report_id'])
+        if not original:
+            raise Conflict('找不到原报告，不能确认交付修复。')
+        old = original['payload']
+        if not _limited_risk(old):
+            continue
+        if (old.get('attempt_count') != 0 or old['run_ref'] != parts[1] or source['body_hash'] != old['body_hash']
+                or old['status'] != 'SUPERSEDED' or not old.get('superseded_by')):
+            raise Conflict('原风险稿尚未核实替换。不能用无关整稿或静默轮代替。')
+        replacement = (store.get('DELIVERY', old['superseded_by']) or {}).get('payload') or {}
+        if ((replacement.get('supersedes') or {}).get('report_id') != old['report_id']
+                or replacement.get('status') != 'DELIVERED' or replacement['destination'] != old['destination']):
+            raise Conflict('先验证风险稿原替换关系和新稿实收。')
+        links = {link['report_id'] for link in pin.get('receipt_links') or ()
+                 if link.get('channel') == 'PRIVATE_PAGE' and link.get('scope') == 'CURRENT'
+                 and link.get('run_ref') == pin['run_id']}
+        if len(finding['remaining']) > 1:
+            if replacement['report_id'] not in links or replacement.get('run_ref') != pin['run_id']:
+                raise Conflict('核替换稿所属自然轮的原页回执和短通知。')
+            return False
+        from .trading import material_key
+        assessment = (db.metadata(material_key(pin['run_id'])) or {}).get('feedback_assessment') or {}
+        key = assessment.get('report_id')
+        if key not in links or key in (old['report_id'], replacement['report_id']):
+            raise Conflict('尚无新的独立风险稿实收。整稿实收和静默不能代替。')
+        item = (store.get('DELIVERY', key) or {}).get('payload') or {}
+        if (not _limited_risk(item) or item['run_ref'] != pin['run_id'] or item['status'] != 'DELIVERED'
+                or item['feedback_assessment'] != assessment or item['destination'] != old['destination']
+                or (stages and any(_receipt_gaps(pin['run_id'], pin, stages)))):
+            raise Conflict('核本人页同轮独立风险稿、原事件、派发凭据及通知。')
+        return True
+    return False
+
+
+def _run_operations(db, pin, stages, *, risk_only=False):
     """Resolve this observation's committed evidence, not a latest version or a guessed label."""
     ref = pin['run_id']
     keys = {'market', 'import_accounts', 'hedge_advice', 'portfolio_decision', 'assess_feedback',
             'review', 'report', 'begin_delivery', 'record_delivery'}
     expected = {k: stages[k]['proof'] for k in keys if (stages.get(k) or {}).get('proof')}
-    required = {'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'}
+    required = ({'market', 'assess_feedback', 'report', 'begin_delivery', 'record_delivery'} if risk_only else
+                {'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'})
     if stages and not required <= expected.keys():
-        raise Conflict('check the original market, account, adoption and feedback')
+        raise Conflict('核原市场、评估、风险稿和派发回执。' if risk_only else
+                       'check the original market, account, adoption and feedback')
     proofs, evidence = {}, []
     for row in db.rows("SELECT operation_id, request_digest, result_digest FROM operations "
                        "WHERE status='COMMITTED' AND started_ms BETWEEN %s AND %s "
@@ -986,15 +1069,23 @@ def verify_scope(db, *, run_ref, defect_index, scope, reason):
         raise Conflict('the next scope needs a distinct subsequent observation')
     if not stages and _covers(state, datetime.fromisoformat(day).date(), include_transition=True):
         raise Conflict('observation is missing from its original active window')
+    risk_only = _risk_delivery_scope(db, finding, progress, pin, stages)
+    # Verify only this delivery. Do not waive, remove or close the separate
+    # portfolio, account or incomplete-run failures in the inspection.
+    blockers = {'DELIVERY_RECEIPT_MISMATCH', 'MARKET_BINDING_MISSING', 'PORTFOLIO_BINDING_MISMATCH'}
+    if risk_only:
+        if receipt.get('outcome') != 'REPORT_REQUIRED' or not receipt['published']:
+            raise Conflict('verify the delivered limited risk notification')
+    else:
+        blockers.update({'INCOMPLETE_DECISION', 'ACCOUNT_BINDING_MISSING'})
     if ((stages and receipt.get('outcome') != stages.get('assess_feedback', {}).get('outcome'))
             or receipt.get('outcome') not in ('REPORT_REQUIRED', 'SILENT')
             or receipt['confirmed'] != receipt['published'] or receipt['visible_notices'] != receipt['published']
             or (receipt['outcome'] == 'REPORT_REQUIRED' and not receipt['published'])
-            or {'INCOMPLETE_DECISION', 'DELIVERY_RECEIPT_MISMATCH', 'MARKET_BINDING_MISSING',
-                'PORTFOLIO_BINDING_MISMATCH', 'ACCOUNT_BINDING_MISSING'} & set(receipt['errors'])):
+            or blockers & set(receipt['errors'])):
         raise Conflict('observe the actual complete feedback and applicable delivery first')
     refs = [{'type': 'OPERATION', 'operation_id': operation},
-            *_post_recurrence(db, pin, finding, progress), *_run_operations(db, pin, stages)]
+            *_post_recurrence(db, pin, finding, progress), *_run_operations(db, pin, stages, risk_only=risk_only)]
     if finding['issue'] == 'HEDGE_REVIEW_WINDOW_MISMATCH':
         refs.extend(_corrected_review(db, finding['last_run'], millis(pin['finished_at'])))
     remaining = finding['remaining'][1:]
@@ -1080,6 +1171,16 @@ def status(db):
             elif check['status'] == 'REPLAY_ONLY': replay.setdefault(day,[]).append(name)
             elif check['status'] == 'NO_OPPORTUNITY':
                 opportunities.setdefault(day,{})[name] = check['natural_gap']
+    recheck = {}
+    if state.get('decision_window'):
+        original, start, due, end = _decision_span(state)
+        if start != original:
+            dates = [(start + timedelta(days=i)).isoformat() for i in range((end-start).days)]
+            seen = dates[:(due-start).days]
+            recheck = {'after': (start-timedelta(days=1)).isoformat(), 'required_days': dates,
+                       'reviewed_without_failure': seen, 'missing_or_invalid': dates[len(seen):],
+                       'no_opportunity': {d: {k:v['natural_gap'] for k,v in state['days'][d]['checks'].items()
+                                              if v['status'] == 'NO_OPPORTUNITY'} for d in seen}}
     open_defects=[i for i,item in enumerate(state.get('defects',[])) if item and not item.get('repair')]
     partial_repairs=[{'defect_index':i,'release':item['repair_progress']['release'],
                       'verified_at':item['repair_progress']['verified_at'],
@@ -1093,6 +1194,7 @@ def status(db):
             'scope': 'LOCAL_NATURAL_ACCEPTANCE',
             'decision_window': state.get('decision_window'), 'prior_first_full_day': state['first_full_day'],
             'required_days': required, 'missing_or_invalid': missing, 'failed': failed,
+            **({'recheck': recheck} if recheck else {}),
             'replay_only': replay, 'no_opportunity': opportunities, 'release': state['release'],
             'open_defects':open_defects,'partial_repairs':partial_repairs,
             'method': state.get('method'),
