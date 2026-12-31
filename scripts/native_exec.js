@@ -2175,6 +2175,13 @@
     }
     function entryRanking(test) {
       const q=test?.quoted_exit, x=q?.loss_test;
+      if (test?.unit_only && !q && test.fee_reference) {
+        const s=test.fee_reference, best=s.historical_upside;
+        return {entry_ranking:'按历史同配比最小扣款 '+s.cash+' '+test.currency+'，买费 '+s.paid_fee+'，假设卖费相同、汇率不变。'+
+          test.period+' 天较留现基础 '+s.base+'、共同压力 '+s.adverse+'。'+
+          (best ? '最强同窗反例 '+best.from+' 至 '+best.to+' 同费回算 '+best.net+'，不作预测。' : '')+
+          '比较这两边和等待代价，按当前经济依据排序，单列执行限制。历史扣款不定首批。主动等待时程序补入同档净差，无需重写。'};
+      }
       if (!x?.flat_order) return {};
       const crossing=x.base_adverse_crossover_pct;
       const compare={
@@ -2271,7 +2278,7 @@
           ...(partial ? {mixed:'已有可用持有依据。未估腿单独处理，只能分开判断时可用 PARTIAL。'} : {}),
           ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,trade_band:priced.trade_band,
             valid_until:priced.reused_until} :
-            {no_cases:quotes.gaps?.[subject] || priced.comparison?.gaps || '未取到整组档位，核单腿和资金。参考每百单位，不能当作报价'})};
+            {no_cases:quotes.gaps?.[subject] || priced.comparison?.gaps || '未取到整组档位，核单腿和资金。试算不能当作报价'})};
         // The current entry study takes precedence. Keep one serializable
         // copy, while callers can always read the group's purchase costs.
         if (entry?.purchase_costs)
@@ -2345,7 +2352,7 @@
           'monthly.before_costs 是已估腿费前变化，' +
           'partial_minus_cash 用每个小档自己的份额和费用与留存比。loss_test 只假设未估部分原价或无回收，余腿各按基础和压力估算。' +
           'current.full_minus 是现时同费率下足额减各档，缺项只算打平门槛。drivers 可核风险，但压力损失本身不能指定行动。' +
-          'entry_test 单测首批相对不追加，unit_only 为每百单位。proceeds_test 仅覆盖有估值的腿，不能当成兑付折扣。' +
+          'entry_test 单测首批相对不追加，unit_only 的费前口径按每百单位。fee_reference 按本组最小实扣比较净差。proceeds_test 仅覆盖有估值的腿，不能当成兑付折扣。' +
           '先用 single_risk 比基准和仅一项承压。others_at_base 按列出的估值键逐项施压，其余已估腿不变。QUOTED_NET_UNPRICED_FLAT 假设未估腿原价同费率退出，其他口径费前。unpriced_move_to_par_pct 是未估腿同幅变价到整组打平，covered_change 只算已估部分。' +
           '若实测风险已使等待更好，选 WAIT 并以相应估值键作 recovery.basis，给 risk_tradeoff、首批可能占优的条件。有测算档需选实际 alternative_pct 并交 tradeoff、staged。别只追未估项。确实仍无法排序且用了此比较才给 exception.risk_source 和独立 outcome。' +
           '单项风险缺估值时看 single_risk_at_same_exit_fee。其他腿各按基础、压力情景，比较该腿模型回报与全组打平要求 return_at_par_pct。headroom_pp 是相差的百分点，无法从模型反推概率。' +
@@ -2493,7 +2500,7 @@
           'risk_tradeoff 仅用 measured_risk_sources。足额承受风险写 risk_acceptance 和条件金额。净差法可用 OPEN_RISK 或 matched_risk_sources 的两段同窗实测，核少投避损、错过收益和未估部分打平点。',
         topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。部分成员已有持有依据时可选 PARTIAL。缺完整净价而有费前或部分测算时可省 value，按实测归入 BEFORE_COSTS 或 COVERED_ONLY。' +
           '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
-          '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价按每百单位比较。未知不支持暂停。数值由系统展示一次，why 和 countercase 解释取舍。',
+          '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价先比 fee_reference 同费净差，无样本用每百单位。未知不支持暂停。数值由系统展示一次，why 和 countercase 解释取舍。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
         methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
           ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',

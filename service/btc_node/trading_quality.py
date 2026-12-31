@@ -2491,12 +2491,45 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
     return result
 
 
+def _fee_reference(screen):
+    """Compare the smallest actual same-weight debit with par cash, without quoting a lot."""
+    costs = screen.get('purchase_costs') or {}
+    sizes = costs.get('sizes') or []
+    if (not sizes or screen.get('unpriced') or screen.get('covered_weight_pct') != '100'
+            or screen.get('cash') != 'PAR' or screen.get('fx') != 'FIXED_USD_PARITY'
+            or costs.get('basis') != 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY'
+            or costs.get('period') != screen.get('period') or costs.get('currency') != screen.get('currency')
+            or not costs.get('cost_basis_id') or len({s['cash'] for s in sizes}) != len(sizes)):
+        return
+    # purchase_costs binds the actual principal and paid fees per leg to this
+    # valuation. Neither interpolate a new tier nor reapply the fee to gross cash.
+    small = min(sizes, key=lambda s: Decimal(s['cash']))
+    cash, fee = small['cash'], Decimal(small['paid_fee'])
+    if fee <= 0 or Decimal(small['principal']) + fee != Decimal(cash):
+        return
+    result = {'cash': cash, 'paid_fee': small['paid_fee'], 'cost_basis_id': costs['cost_basis_id']}
+    for key in ('base', 'adverse'):
+        case = small['scenarios'][key]
+        if abs(Decimal(case['after_buy']) - fee - Decimal(case['same_exit_fee'])) > Decimal('1e-12'):
+            return
+        result[key] = case['same_exit_fee']
+    history = costs.get('matched_returns') or {}
+    if history.get('basis') == 'ADJUSTED_LEGS_SAME_EXIT_FEE' and history.get('rows'):
+        best = max(history['rows'], key=lambda r: Decimal(r['net_vs_cash'][cash]))
+        if Decimal(best['net_vs_cash'][cash]) > max(Decimal(result['base']), 0):
+            result['historical_upside'] = {'from': best['from'], 'to': best['to'], 'net': best['net_vs_cash'][cash]}
+    return result
+
+
 def _increment_screen(terms, weights, currency, amount, at, fund_asks, *, account=None, reference=False):
     from .trading_comparison import monthly_paths, planning_scenarios
     policy = {'currency': currency, 'inputs': {'weights': weights},
               'account_view': account, 'fund_asks': fund_asks}
     paths = monthly_paths(weights, amount, {'amount': amount})
-    return planning_scenarios(policy, terms, paths, at, reference_stress=reference)
+    screen = planning_scenarios(policy, terms, paths, at, reference_stress=reference)
+    if reference and (sample := _fee_reference(screen)):
+        screen['fee_reference'] = sample
+    return screen
 
 
 def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_asks=None, reference_screen=None, cash_comparison=None):
@@ -2561,6 +2594,8 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
             answers['reference_stress'] = {'asset': asset, 'asset_period': history['asset_period']}
     if quoted_driver:
         answers['cash_comparison'] = cash_comparison
+    elif reference_screen is not None and screen.get('fee_reference'):
+        answers['fee_reference'] = screen['fee_reference']
     return {**answers, 'source': driver, 'amount': quantity, 'currency': currency,
             'basis': screen['basis'], 'period': screen['period'], 'covered_weight_pct': screen['covered_weight_pct'],
             'unpriced': screen['unpriced'], 'comparison': measured}
@@ -3147,6 +3182,7 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None, fu
             **({'fund_repricing': study['fund_repricing'], 'fund_asks': fund_asks} if 'fund_repricing' in study else {}),
             **({'single_risk': risks} if risks else {}),
             **({'purchase_costs': study['purchase_costs']} if study.get('purchase_costs') else {}),
+            **({'fee_reference': study['fee_reference']} if not small and study.get('fee_reference') else {}),
             **({'quoted_exit': quoted} if quoted else {}), **({'pct': small['pct']} if small else {})}
 
 
@@ -3169,8 +3205,8 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=Non
             result['entry_test'] = small_entry_test(result, terms, cases, at, history=history, account=account, fund_asks=fund_asks)
             lot = result['entry_test'].get('quoted_exit', {}).get('cash_comparison')
     else:
-        # In a closed market compare per 100 of capital. This is a return
-        # normalization, not a tradable or suggested size.
+        # Keep the gross unit screen independent of any historical net
+        # sensitivity. Neither gives a proposed or tradable amount.
         amount = '100'
         # Only this no-lot branch can use the matched returns from the
         # current frozen account. Share the exact study with the final test.
@@ -3182,6 +3218,35 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=Non
     comparison['unit_only'] = not cases
     review['risk_tradeoff'] = comparison
     return reference
+
+
+def _fee_text(study, explanation, prices):
+    """Retain the investor's argument. Supply only missing legs of its own signed fee test."""
+    sample, unit = study['fee_reference'], study['currency']
+    cash = sample['cash']
+    compact = re.sub(r'\s+', '', explanation).translate(str.maketrans('＋−－', '+--'))
+    # An amount from the monthly decision, a single-leg shock or a past
+    # return is not this basket's current same-fee scenario.
+    marker = re.search(r'(?<![\d.+-])' + re.escape(cash + unit)
+                       + r'(?=[^。！？]{0,12}(?:同费|相同费|同额卖费))', compact)
+    scope = ''
+    if marker and '历史' in compact[max(marker.start()-4, 0):marker.end()+12]:
+        scope = re.split(r'(?<![\d.+-])\d+(?:\.\d+)?(?:USDC|USDT|USD)|每百|费前|其他档|另一档|若改投',
+                         compact[marker.end():], maxsplit=1)[0]
+    missing = []
+    for case, label in (('base', '基础'), ('adverse', '压力')):
+        shown = f"{Decimal(sample[case]):+.2f}"
+        prefix = r'(?:^|[，。、：]|整组|共同|四腿)' if case == 'adverse' else ''
+        if not re.search(prefix + label + r'(?:情景)?(?:净差|差额|较留现)?(?:约|为)?'
+                         + re.escape(shown) + r'(?![\d.%％]|[Bb][Pp])', scope):
+            missing.append(label + ' ' + shown)
+    used = len(missing) < 2
+    rate = f"历史买费 {sample['paid_fee']} {unit}，假设卖费相同、汇率不变。试算不占款。"
+    if not missing:
+        return f"{explanation} 同档净差按{prices}和 {study['period']} 天留现比较。{rate}"
+    start = explanation + ' 同档' if used else f'按历史同配比扣款 {cash} {unit}，'
+    return (f"{start}以{prices}试算 {study['period']} 天，较留现"
+            + '、'.join(missing) + f" {unit}。{rate}")
 
 
 def risk_text(study, *, explanation=''):
@@ -3207,14 +3272,17 @@ def risk_text(study, *, explanation=''):
     base, stress = r['base'], r['adverse']
     unit = '每 ' if study.get('unit_only') else '比较首批 '
     prices = '同一常规盘的美元卖一' if study.get('basis') == 'FUND_SESSION_ASK_BEFORE_COSTS' else '冻结参考价'
-    result = (f"{unit}{amount} {currency}，按{prices}与固定汇率，"
-              f"可估部分费前基础 {Decimal(base['covered_change']):+.2f}、"
-              f"压力 {Decimal(stress['covered_change']):+.2f} {currency}。")
-    if (study.get('unit_only') and '费前' in explanation
-            and re.search(r'每\s*100\s*' + re.escape(currency), explanation)
-            and dec.displayed_scenario_pair(explanation, amount, currency,
-                                            base['covered_change'], stress['covered_change'])):
-        result = f"{explanation} 按{prices}与固定汇率计算，仅含可估值部分。"
+    if study.get('unit_only') and study.get('fee_reference'):
+        result = _fee_text(study, explanation, prices)
+    else:
+        result = (f"{unit}{amount} {currency}，按{prices}与固定汇率，"
+                  f"可估部分费前基础 {Decimal(base['covered_change']):+.2f}、"
+                  f"压力 {Decimal(stress['covered_change']):+.2f} {currency}。")
+        if (study.get('unit_only') and '费前' in explanation
+                and re.search(r'每\s*100\s*' + re.escape(currency), explanation)
+                and dec.displayed_scenario_pair(explanation, amount, currency,
+                                                base['covered_change'], stress['covered_change'])):
+            result = f"{explanation} 按{prices}与固定汇率计算，仅含可估值部分。"
     if history := study.get('reference_stress'):
         start, end = history['asset_period']
         result += f"{history['asset']} 在 {start} 至 {end} 的含分配回报为负，持有依据仍成立。"

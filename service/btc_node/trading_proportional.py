@@ -2772,6 +2772,7 @@ def required_details(plan):
         review = group['recovery']
         if (review.get('edge_pct') or review.get('conditional') or review.get('missing_exit') or _entry_boundary(group)
                 or (review.get('risk_tradeoff') or {}).get('cash_comparison')
+                or (review.get('risk_tradeoff') or {}).get('fee_reference')
                 or (group.get('research_only') or {}).get('rule_review') == 'RECONSIDER'
                 or 'IMPAIRED' in review.get('constraints', ()) or 'RANGE_CROSSES_COST' in review.get('constraints', ())):
             detail = scenario_text(group, decision_only=True)
