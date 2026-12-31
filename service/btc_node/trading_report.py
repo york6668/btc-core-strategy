@@ -387,6 +387,19 @@ def lead_excerpts(presentation):
     return [lead, *presentation.get('additional_lead', [])] if lead is not None else []
 
 
+def position_lead(document, line):
+    # Do not turn a stop, price or conditional statement in the middle
+    # of this item into an independent investment recommendation.
+    path = 'allocation.' + POSITION_SUBJECT
+    if (not line or document.get('limited') or not document.get('position_explanation')
+            or path in document.get('pending_review', ())
+            or document['modules']['allocation'].get(POSITION_SUBJECT) != line):
+        return {}
+    # A chosen prefix ends at a sentence boundary. Use the text itself
+    # across Python and JS, not a byte or character offset.
+    return {'position_lead_path': path}
+
+
 def present(document, presentation):
     """Bind this edition's display to exact excerpts without modifying its complete authored copy."""
     if presentation is None:
@@ -418,7 +431,9 @@ def present(document, presentation):
             if section == 'allocation' and item == POSITION_SUBJECT:
                 explanation = document.get('position_explanation')
                 if not explanation or not isinstance(lead['quote'], str) or not source.startswith(lead['quote']):
-                    raise Conflict('lead with the bound position direction and its applicable premise')
+                    raise Conflict('lead with the bound position direction and its applicable premise. '
+                                   '先省略 presentation 取 const v=await h.preview(w,args)，核 v.draft.position_line。'
+                                   '可摘录时用 v.positionLead(末句原文或唯一结尾)，从首句起保留方向和前提')
         quote = lead['quote']
         if not isinstance(quote, str) or not any(c.isalnum() for c in _REFERENCES.sub('', quote)):
             raise ValueError('select a substantive lead from the adopted item')

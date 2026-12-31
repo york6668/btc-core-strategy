@@ -452,7 +452,14 @@ def public_context(db, run):
     if supplements or missing:
         originals['run_originals'] = {'sources': supplements, 'unreadable_source_digests': sorted(missing)}
     from . import trading_valuation, economic_inputs
-    drivers = trading_valuation.requests(snapshot)
+    frozen = None
+    if not binding:
+        originals['live_books'] = _live_books(db, run, snapshot)
+    elif current:
+        frozen = {item['assets'][0]: item['value_drivers']
+                  for item in current['payload']['result'].get('valuations', {}).values()
+                  if item.get('value_drivers') and len(item.get('assets') or []) == 1}
+    drivers = trading_valuation.requests(snapshot, books=originals.get('live_books', ()), frozen=frozen)
     observations, tests = economic_inputs.observations(db, run, snapshot, current,
                                                        requests=drivers if not binding else None)
     for name, observed in observations.items():
@@ -475,8 +482,6 @@ def public_context(db, run):
             review['rate_evidence_clocks'] = trading_macro.rate_clocks(db, rate)
     if renew:
         review = {**(review or {}), 'replace_inputs': renew, 'status': 'NEEDS_REVIEW'}
-    if not binding:
-        originals['live_books'] = _live_books(db, run, snapshot)
     from .trading_brief import derivative_observations
     auxiliary = db.value(snapshot['auxiliary'])
     return {'as_of': snapshot['public_known_at'], 'market_cutoff': snapshot['public_cutoff'], **originals,
@@ -796,7 +801,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         proposed = result if result is not None else (current['payload']['result'] if current else None)
         if isinstance(proposed, dict):
             from .trading_valuation import check_prices
-            check_prices(snapshot, proposed.get('valuations', {}))
+            check_prices(snapshot, proposed.get('valuations', {}), books=_live_books(db, run, snapshot))
             refs = check_spot_claims(db, snapshot, refs, proposed, run['known_at'], run=run)
             session = decisions.us_session_review(proposed, snapshot.get('fund_histories', {}))
             if session:
@@ -4135,6 +4140,7 @@ def feedback(db, run, release, action, params):
                                 'deduplicated': sorted(layout.get('deduplicated', {})),
                                 'omit_budget_balance': bool(document.get('omit_budget_balance'))},
                     **({'position_line': position_line} if position_line else {}),
+                    **trading_report.position_lead(document, position_line),
                     **({'covered_position_obligations': sorted(bound_directions)} if bound_directions else {}),
                     **({'reassessed_risks': sorted(renewed)} if renewed else {}),
                     **trading_public_report.shared_sentence_context(trading_report.displayed_modules(document))}

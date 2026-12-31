@@ -151,7 +151,28 @@ def bind_fund_history(values, histories, evidence, *, at=None, snapshot=None):
     return refs
 
 
-def requests(snapshot):
+def _research_ask(snapshot, books, asset):
+    """Select only the same run's active, public USDT ask, before account pricing."""
+    symbol = asset + 'USDT'
+    if asset != 'BNB' and (snapshot.get('bstocks') or {}).get('spot_pairs', {}).get(asset) != symbol:
+        return
+    expected = (snapshot.get('latest_books') or {}).get('research/spot/' + symbol)
+    if not expected or snapshot.get('market_binding'):
+        return
+    for book in books:
+        if (book.get('symbol') != symbol or book.get('currency') not in (None, 'USDT')
+                or book.get('source') != expected or not book.get('observed_at')):
+            continue
+        try:
+            mark = book['quote']['asks'][0][0]
+            if (isinstance(mark, str) and Decimal(mark).is_finite() and Decimal(mark) > 0
+                    and millis(book['observed_at']) <= millis(book['received_at']) < millis(book['valid_until'])):
+                return mark, expected, book['observed_at'], 'PUBLIC_ASK'
+        except (KeyError, IndexError, TypeError, ArithmeticError, ValueError):
+            continue
+
+
+def requests(snapshot, *, books=(), frozen=None):
     out = {}
     for asset, fields in DRIVERS.items():
         item = snapshot.get('holding_inputs', {}).get(asset, {})
@@ -162,8 +183,18 @@ def requests(snapshot):
             fact = (snapshot.get('bstocks') or {}).get('quotes', {}).get(asset) or {}
             mark, source = fact.get('askPrice'), fact.get('evidence')
             observed, basis = fact.get('observed_at'), 'ASK_BEFORE_COSTS'
+        # A close or the opening ticker provides the initial comparison.
+        # After an actual book read, use that offer for the entire bridge.
+        if ask := _research_ask(snapshot, books, asset):
+            mark, source, observed, basis = ask
         entry = {'value': mark, 'unit': 'USDT', 'source': source, 'basis': 'REFERENCE',
                  'quote': str(mark)} if mark is not None and source else None
+        if frozen is not None and asset in frozen:
+            # Never relabel the opening ticker as the assessment's quote,
+            # nor replace it with a private or newer book after freezing.
+            entry = frozen[asset].get('entry')
+            mark, source = ((entry or {}).get(k) for k in ('value', 'source'))
+            observed, basis = frozen[asset].get('entry_observed_at'), 'FROZEN_REFERENCE'
         out[asset] = {'entry': entry, 'drivers': list(fields), 'available': sorted(item), 'currency': 'USDT',
                       **({'listed_comparison': item['listed_minute']} if item.get('listed_minute') else {}),
                       **({'gas_sample': item['gas_sample']} if item.get('gas_sample') else {}),
@@ -223,10 +254,10 @@ def product_observations(snapshot):
 
 
 
-def check_prices(snapshot, valuations):
+def check_prices(snapshot, valuations, *, books=()):
     # Prices absent from the original snapshot never become zeros. A stale
     # public reference cannot displace an available observation for the asset.
-    current = requests(snapshot)
+    current = requests(snapshot, books=books)
     for product in product_observations(snapshot):
         view = valuations.get(product) or {}
         if (not isinstance(view, dict) or view.get('assets', [product]) != [product]
@@ -244,6 +275,16 @@ def check_prices(snapshot, valuations):
                     entry.get('source') != actual['source'] or entry.get('unit') != actual['unit']
                     or dec._decimal(entry.get('value'), 'same observation') != Decimal(str(actual['value'])))):
                 raise Conflict('compare current trading.public.driver_requests.' + asset + '.entry, before investor-specific costs')
+            if current[asset]['basis'] == 'PUBLIC_ASK':
+                ref = valuation.get('reference') or {}
+                # BNB can have an additional separate USDC quote. That
+                # amount cannot be used as the input of the USDT comparison.
+                other = (snapshot.get('latest_books') or {}).get('research/spot/BNBUSDC')
+                if asset == 'BNB' and other and ref.get('source') == other:
+                    continue
+                if ref.get('source') != actual['source'] or ref.get('quote') != actual['quote']:
+                    raise Conflict(asset + ' 现价与经营反推须引用同一本轮公开卖一。按 driver_requests.' +
+                                   asset + '.entry 的 quote、source 和当次测算重核，不沿用开场价')
 
 
 def _numbers(values):
@@ -625,6 +666,10 @@ def assess(db, asset, raw, sources, valuation, at):
     if not isinstance(price, dict) or price.get('basis') != 'REFERENCE':
         raise ValueError('use the public reference before comparing executable private offers')
     _read(db, price, sources, at)
+    if price['source'].get('type') == 'BLOB':
+        meta = db.metadata('trading.public.' + price['source']['digest'].removeprefix('sha256:'))
+        if meta and meta.get('direct_book_receipt') and meta.get('observed_at'):
+            output['entry_observed_at'] = meta['observed_at']
     mark = dec._decimal(price.get('value'), 'observed price')
     # An explicitly unpriced risk premium still permits a break-even test.
     # Omission is ambiguous and must not silently select that assumption.

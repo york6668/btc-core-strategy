@@ -1303,6 +1303,7 @@
           // The service has withdrawn stale terms and unreviewable prices.
           // Read the surviving operating case and bounds before affirming it.
           return {...binding,valuation_review:w.valuation_review,valuation_facts:w.valuation_facts,
+            ...pick(previous,['prior_tests']),
             live_books:w.live_books,regular_closes:w.regular_closes,spot_pairs:view.bstocks?.spot_pairs,driver_requests:view.driver_requests,
             required_even_if_reviewed:Object.keys(view.driver_requests || {}).map(k=>'valuations.'+k+'.value_drivers'),
             review:pick(review,pricing),
@@ -1352,6 +1353,7 @@
           other_assessments:w.other_assessments,
           paths:{...(w.valuation_review?.reviewable.length ? {reviewable:'work.previous.valuations'} : {}),
                  ...(w.fund_histories ? {fund_histories:'work.fund_histories[标的] 逐日核收盘价、source 和 regular_closes。复权回报与分派另核 periods_through、periods_source，缺省时沿用 last_session、source。旧原表恢复不增加样本。'} : {}),
+                 ...(previous.prior_tests ? {prior_tests:'h.inputs(v).priors[名称] 仅为旧假设与原观测，须重新提出判断'} : {}),
                  observations:'work.valuation_facts',original_fields:['current_market','payload','result','valuations'],
                  prior_assessments:'current_market.payload.result.assessments',writing:'writing',index:'source_index'},
           writing:pick(writing,['copy_ready','public_risk_updates','legacy_review_required','market_review','condition_reviews']),
@@ -1453,7 +1455,19 @@
       const market=view.market_evidence;
       const originals={series:seriesWithEvidence,underlyings:Object.keys(underlyings),
         ...(market?.type==='BLOB' && /^[0-9a-f]{64}$/.test(market.digest) ? {market} : {})};
-      return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings}});
+      const priors={...view.work.previous.valuations}, asks={};
+      // These hypotheses survived expiry checks but require a new
+      // decision. Never add them to the list eligible for review.
+      for (const [name,old] of Object.entries(view.work.previous.prior_tests || {})) {
+        const facts=view.work.valuation_facts?.[name] || {};
+        priors[name]={...omit(facts,['observation']),...old,
+          holding_case:{...old.holding_case,...pick(facts,['observation'])}};
+      }
+      for (const [name,row] of Object.entries(view.driver_requests || {}))
+        if (row?.basis==='PUBLIC_ASK' && row.entry?.quote && row.entry?.source)
+          asks[name]=pick(row.entry,['quote','source']);
+      return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
+        priors:{value:priors},asks:{value:asks}});
     }
     // This is an index of the current public material, not a list of
     // eligible trades. A quote, a security and its token are different.
@@ -1594,7 +1608,38 @@
           '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 unpriced。无需为展开同批结果重取报价。'+
           'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
-          '完整选项、原件与盘口取 h.choices(p,q,monthly)，该视图不能作提交引用。'};
+          '完整选项、原件与盘口取 h.choices(p,q,monthly)。本批个人表 p 同单元 text(await h.brief(p,{stage:"portfolio"}))，无需重复找成员、观测键和复评。'};
+    }
+    function portfolioPage(view,work) {
+      // Retain one member identity and one economic comparison per row.
+      // Price-dependent legs and receipts stay on the caller's pricing batch.
+      const rows={}, spot=view.work.spot || {}, scope=spot.assessment_scope || {};
+      for (const [name,c] of Object.entries(work.coverage || {})) {
+        const policy=c.policy || {},screen=policy.planning_screen || {};
+        rows[name]={...pick(c,['expected_version','review','comparison','previous']),
+          ...pick(policy,['kind','planned_date','budget','currency','funding_check','risk_sources','baskets']),
+          ...pick(policy.inputs || {},['weights','purpose','constraints']),
+          ...pick(screen,['measured_risk_sources','bounded_stress_sources','increment','gap',
+            'prior_ranking','unpriced','covered_weight_pct'])};
+      }
+      const options=Object.fromEntries(Object.entries(work.spot_options || {}).map(([asset,items])=>
+        [asset,items.map(item=>omit(item,['after_release']))]));
+      const marks={};
+      for (const [source,items] of Object.entries(scope.by_account_mark || {}))
+        for (const [asset,row] of Object.entries(items))
+          (marks[source]??={})[asset]=pick(row,['quantity','price_usd','mark_as_of','quantity_as_of',
+            'base_change_usd','adverse_change_usd','index_proxy','liquidation_cost_included']);
+      const observations=Object.keys(spot.conflict_evidence || {});
+      return {key:view.changes.key,...pick(view.changes,['expires_ms','expired','refresh_required']),
+        members:rows,...pick(work,['decision_reviews','member_review','decision_exceptions','comparison_review']),
+        required:scope.required,spot_options:options,marks,
+        ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
+        ...pick(view.work,['product_evidence','previous_available','market_keys']),
+        methods:"提交结构按需合读 h.spec('portfolio_decision.decisions','portfolio_decision.reuse','portfolio_decision.compensation','portfolio_decision.interactions','portfolio_decision.spot_discipline','personal.source_history')。",
+        read:'本页核个人决定及应改判事项。members[组].previous 为原决定。before_pricing.observations 有实测键和值，同键 updates 核各档与解除限制后的净回。' +
+          '当前确有选择时写金额、最有力的备选及改判点。支付和持仓数量另核。仍未决须给本项假定可付可退后，哪两项实测如何影响净差。' +
+          '补仓例外独立核本组风险、现金与同量对照。实测键从 observations 明选。持有所得只说明存量。按 decision_reviews 的要求给本轮 outcome。' +
+          '未读前页、缺测算或工作键更新时回到 h.brief(p) 和 h.choices(p,q,monthly) 核实。'};
     }
     function personalStart(work) {
       // A first pass is enough to choose what to price and what to review.
@@ -1612,7 +1657,7 @@
       const funds=work.planning_funds || {},review={};
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
-          'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','pressure_review','joint_review','method_review_due','working_capital_review']);
+          'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','pressure_review','joint_review','method_review_due','working_capital_review','balance_review']);
       return {...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
@@ -2061,7 +2106,7 @@
         decision_exceptions:'首选、备选和变化条件优先。仅经济上仍无法排序的月供 result、补仓组或单项持仓写 exception={asset,issue:VALUE/RIGHTS/PRINCIPAL/EXPOSURE/CONFLICT,tested,countercase,flip,next,if_clear:{more,less},conflict:{more,less,balance}}。' +
           '到期复核省略 review_at。提前复核才写具体时点，另有据的开盘或披露用 event_at 和 event_basis。对照 decision_reviews。已到期或换方法仍未解决时，outcome 写本项实测结果和剩余冲突。新比较在 tested 和 conflict 内引用，不把重复观察计作第二期。' +
           '若 previous 有 release_cases，原持仓仍有价值分歧时选实际比较的 exception.release_case，更新 tested 和独立 outcome。释放净额不计可用。' +
-          'conflict 两项引用 observations 的不同本组键，至少一项属于争议标的。balance 说明为何按实测得失连小额或附条件都分不出首选。' +
+          'conflict 两项引用 observations 的不同本组键，至少一项属于争议标的。balance 说明为何按实测得失连小额或附条件都分不出首选。执行时点不能阻挡排序。反证与增加风险的理由要独立，tested 只列实际试算，别把估值两侧改写成共同的无结论。' +
           '关键标的取不到两项实证，或权属、本金、敞口本身有争议时才用 conflict={missing,alternative,balance}，给确切缺失和替代取证的实际结果。' +
           '仅持仓权属或本金争议补 conflict.ground。RIGHTS 取 TITLE、SEGREGATION、RETURN，PRINCIPAL 取 OBLIGOR、SOLVENCY、PERFORMANCE。额度、抵押、到账限制单列。' +
           '依次写本轮原件和替代算法实测、相反选择、翻转边界、下一实证及复核时间。假定可付可退出，more/less 分别给增加或保留与减少或放弃敞口如何胜出的独立经济依据，不跨组复用。旧原件不顺延。WALLET_USE 单项核用途和经济退出。spot_options 有 requires:robustness 时核对 economic_exits 的有利释放额、存量价值与损失，勿当作可赎回。',
@@ -2090,7 +2135,7 @@
           'comparison_at_price={holding_period,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
         marginal_risk:'减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
-          '仅用 measured_risk_sources 中的实测风险，比较少投部分的同周期得失，说明未估部分达到打平点是否足以改判。足额承受风险写 risk_acceptance 和条件金额。',
+          '仅用 measured_risk_sources 中的实测风险，比较少投部分的同周期得失，说明未估部分达到打平点是否足以改判。足额承受风险写 risk_acceptance 和条件金额。若仅据 OPEN_RISK 的净收益情景减档，核所引资产相对现金的损失及整组少投避损、错过收益两个方向。',
         topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。部分成员已有持有依据时可选 PARTIAL。缺完整净价而有费前或部分测算时可省 value，按实测归入 BEFORE_COSTS 或 COVERED_ONLY。' +
           '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
           '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价按每百单位比较。未知不支持暂停。',
@@ -2165,6 +2210,8 @@
     const publicReads=new WeakMap(), readingKey=id('public-reading:'+pin.commit);
     function publicParts(view) {
       return {windows:view.windows,valuations:view.work.previous.valuations,
+        ...(view.work.previous.prior_tests ? {prior_tests:view.work.previous.prior_tests,
+          valuation_facts:view.work.valuation_facts} : {}),
         valuation_questions:view.work.review?.valuation_questions,driver_requests:view.driver_requests};
     }
     function markReadings(view) {
@@ -2195,9 +2242,11 @@
       if (!menu.intervals) return {menu,method};
       const start={menu:{...omit(menu,['next']),originals:work.originals},method,market_binding:work.market_binding,
         windows:work.windows,valuations:work.prices.valuations,
+        ...(work.prices.prior_tests ? {prior_tests:work.prices.prior_tests,
+          valuation_facts:work.prices.valuation_facts} : {}),
         valuation_questions:work.prices.review?.valuation_questions,
         driver_requests:work.prices.driver_requests,
-        next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated。market 是单个原件，由 h.market 自动绑定。' +
+        next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
           '先核覆盖、有效期和原估值。按需选报价。已读全本段时，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。' +
           '无需取价时用当前公开工作表 v 代替 o。上段有截断用 h.brief(o) 读全。不要另印整份原表。'};
       // Compact only the displayed first page. Keep the full references
@@ -2219,6 +2268,10 @@
       if (same.includes('valuations')) {
         delete prices.valuations;
         delete prices.expand;
+      }
+      if (same.includes('prior_tests') && same.includes('valuation_facts')) {
+        delete prices.prior_tests;
+        delete prices.valuation_facts;
       }
       if (same.includes('valuation_questions') && prices.review)
         prices.review=omit(prices.review,['valuation_questions']);
@@ -2280,8 +2333,10 @@
           addition.checks.market_cutoff!==view.market_cutoff || !Array.isArray(addition.observations)))
         throw error('NOT_SUBMITTED','public','补充资料和当前公开工作表不一致。按最新资料重新核对。');
       const work = sheet(view);
+      if (stage==='portfolio' && !view.work.previous && !addition && !full && view.work.members)
+        return portfolioPage(view,work);
       if (stage && (full || !view.work.previous || !['start','changes'].includes(stage) || (stage==='start' && addition)))
-        throw Error('公开取价前用 h.brief(v,{stage:"start"})。确认读全后用 h.brief(o,{stage:"changes"})，其他情形直接用 h.brief。');
+        throw Error('公开取价前用 h.brief(v,{stage:"start"})。确认读全后用 h.brief(o,{stage:"changes"})，个人组合用 h.brief(p,{stage:"portfolio"})。其他情形直接用 h.brief。');
       if (stage==='start') return startMarket(view,work);
       // Only retrieve the definitions for the current phase. No writes and no
       // personal material in the public view. Keep full views available by key.
@@ -2314,6 +2369,7 @@
         const fields = full ? await spec('public.macro','public.btc_window','market.result',
           'market.thesis_reviews','market.condition_reviews') : {
           expand:"按需用 h.spec('market.result','market.thesis_reviews','market.condition_reviews','public.btc_window','public.macro')",
+          reference:'取价后从本页 v（有补充取 o.view）取 i=h.inputs(v)。i.asks[名称] 是最新公开 USDT 卖一的 {quote,source}。按它重算并在 basis 引用原值。BNB 另计 USDC 时分开比较。i.priors 仅供检验旧假设。',
           observed:'经营比较的源期间见 driver_requests[标的].progress。重复读取不增加次数。补新测算才展开原经营数据。',
           findings:'按已有事实写清当下判断。只有暂未开盘、未披露等情况用待核，并在本句写确切事件或复核时点。'
         };
@@ -2374,17 +2430,33 @@
     async function btc(start,end,step_seconds,venues) {
       // Hedge checks can run after the public worksheet is frozen. A
       // relative observation must never change an explicit review period.
-      const now=Date.now();
+      let now=Date.now();
       let window={start,end,step_seconds,venues};
       if (start && typeof start==='object') {
         if (arguments.length!==1 || Object.keys(start).sort().join(',')!=='count,step_seconds,venues')
           throw error('NOT_SUBMITTED','public','固定时段按原起止传四项参数。普通对照只给 {step_seconds,count,venues}。');
         window=recentWindow(start,now,now-now%3600000);
       }
-      if (typeof end==='string' && /(?:Z|[+-]\d\d:\d\d)$/.test(end) && Date.parse(end)>now)
-        throw error('NOT_SUBMITTED','public','指定时段未闭合，原终点 '+end+'，当前 '+new Date(now).toISOString()+
+      if (typeof end==='string' && /(?:Z|[+-]\d\d:\d\d)$/.test(end) && Date.parse(end)>now) {
+        const stop=Date.parse(end);
+        // The fixed hedge review can arrive a few seconds before close.
+        // Keep the exact requested window even if the market is frozen.
+        if (readyAtClose(window,now,15000) && Array.isArray(venues) && venues.length &&
+            new Set(venues).size===venues.length && venues.every(k=>typeof k==='string' && k.trim())) {
+          await new Promise(resolve=>setTimeout(resolve,stop-now));
+          now=Date.now();
+        }
+        if (stop>now) throw error('NOT_SUBMITTED','public','指定时段未闭合，原终点 '+end+'，当前 '+new Date(now).toISOString()+
           '。尚未取证。原终点前不要重试，先处理独立事项。非固定对照用 h.btc({step_seconds,count,venues})。');
+      }
       return get('public',{btc_window:window});
+    }
+    function readyAtClose(window,checked,maxWait) {
+      const stop=Date.parse(window.end), step=window.step_seconds*1000;
+      if (![300,3600].includes(window.step_seconds) || stop-checked>maxWait || stop%step ||
+          typeof window.start!=='string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(window.start)) return false;
+      const start=Date.parse(window.start);
+      return start>=0 && start<=checked && start%step===0 && start<stop && stop-start<=240*step;
     }
     function macroKey(query) {
       const date = day => typeof day === 'string' && /^(?!0000)\d{4}-\d{2}-\d{2}$/.test(day) &&
@@ -2463,13 +2535,10 @@
         }
         const end = window?.end;
         if (typeof end !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(end) || !(Date.parse(end) > checked)) continue;
-        const stop = Date.parse(end), start = Date.parse(window.start);
+        const stop = Date.parse(end);
         // A five-minute bar and the hourly bar can close at the same
         // instant. Wait once, without rolling or shortening either window.
-        const step = window.step_seconds * 1000;
-        if (![300,3600].includes(window.step_seconds) || stop - checked > maxWait || stop % step ||
-            typeof window.start !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(window.start) ||
-            !(0 <= start && start <= checked) || start % step || !(start < stop) || stop-start > 240*step)
+        if (!readyAtClose(window,checked,maxWait))
           throw error('NOT_SUBMITTED','public','第 ' + (i+1) + ' 段尚未闭合，本批窗口均未提交。' +
             '核验时点 ' + new Date(checked).toISOString() + '，指定终点 ' + end + '。' +
             '在此终点前不要重试。常规对照用 h.observe([{step_seconds,count,venues}])，保留指定区间。');
@@ -3110,7 +3179,9 @@
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略字段，不能传字符串。',
           supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。先前投递后来核全时，以实收新底稿重评未派发稿。' +
             '选原保护风险义务时核 draft.reassessed_risks 和新条件，不沿用失效原句。',
-          presentation:'可省略。突出原文用 presentation:{lead:{path,quote},additional_lead:[{path,quote}]}，附加至多两项。',
+          presentation:'可省略。突出原文用 presentation:{lead:{path,quote},additional_lead:[{path,quote}]}，附加至多两项。' +
+            '保护首屏从方向和前提开始，禁止单摘触发价。先省略 presentation 取 const v=await h.preview(w,args)，' +
+            '核 v.draft.position_line。有 position_lead_path 才可用 v.positionLead(末句原文或唯一结尾) 作 lead，复核最终预览。',
           public:'公开稿已冻结。原决定见 view.writing_inputs.public.findings，核 draft.display 和 draft.body。' +
             '盘中更新的 shortened 只对未改的市场段落保留结论。deduplicated 表示原文已在本稿其他位置呈现。' +
             'market_sources 和对应的 reviewed_unchanged 均在市场阶段处理。'},
@@ -3168,7 +3239,17 @@
           !Number.isFinite(Date.parse(draft.assessed_at)) || !/^[0-9a-f]{64}$/.test(draft.public_copy_id))
         throw Error('verify the preview time, original base and public copy before freezing');
       const params = copy({...request,assessed_at:draft.assessed_at,public_copy_id:draft.public_copy_id});
-      return {draft,params};
+      const result={draft,params};
+      if (draft.position_lead_path==='allocation.existing-position' && draft.position_line) {
+        const path=draft.position_lead_path, source=draft.position_line;
+        Object.defineProperty(result,'positionLead',{value:through=>{
+          const at=typeof through==='string' && through.trim() ? source.indexOf(through) : -1;
+          if (at<0 || at!==source.lastIndexOf(through))
+            throw error('NOT_SUBMITTED','preview_report','末句须在当前 draft.position_line 唯一。核完整段落，勿只取触发价。');
+          return {path,quote:source.slice(0,at+through.length)};
+        }});
+      }
+      return result;
     }
     // Register originals before composing the decision: a new receipt can
     // change the public worksheet key. Never re-key an existing decision.
@@ -3267,6 +3348,46 @@
       });
       return [...invalid].map(([why,nums])=>'情景 '+nums.join('、')+' 的 '+why);
     }
+    function netDeparture(policy,result,assets) {
+      // Only test directions that are unequivocal at display precision.
+      // The service owns the exact decimal paths and the economic decision.
+      const cases=result.comparison_at_price.cases, weights=policy.inputs?.weights || {};
+      const amount=Number(result.amount), full=Number(policy.budget);
+      if (!Array.isArray(cases) || !assets?.length || !Object.keys(weights).length ||
+          !(0<=amount && amount<full) || !Number.isFinite(full) || contributionCases(policy,result).length) return;
+      let avoided=false, missed=false;
+      const shown=[];
+      for (const c of cases) {
+        const base=Number(c.cash_pct), selected=Number(c.costs?.[amount] ?? (c.net_returns ? 0 : NaN));
+        const all=Number(c.costs?.[full] ?? (c.net_returns ? 0 : NaN));
+        let gain=all-selected, scale=Math.abs(all)+Math.abs(selected);
+        for (const [asset,weight] of Object.entries(weights)) {
+          const leg=(amount-full)*Number(weight)/10000;
+          const rate=Number(c.returns_pct[asset]);
+          gain+=leg*(rate-base);
+          scale+=Math.abs(leg)*(Math.abs(rate)+Math.abs(base));
+        }
+        if (!Number.isFinite(gain) || !Number.isFinite(scale) ||
+            Math.abs(gain)<=Math.max(1,scale)*1e-11) return;
+        let impaired=false;
+        for (const asset of assets) {
+          const raw=c.returns_pct[asset];
+          if (raw==null) continue;
+          const rate=Number(raw);
+          if (rate===base && String(raw)!==String(c.cash_pct)) return;
+          if (rate<base) impaired=true;
+        }
+        avoided ||= gain>0 && impaired;
+        missed ||= gain<0;
+        shown.push((gain>0 ? '+' : '')+Number(gain.toPrecision(6)));
+      }
+      if (avoided && missed) return;
+      const missing=[...(!avoided ? ['选定档净额更高且所引风险标的比现金差'] : []),
+        ...(!missed ? ['足额净额更高'] : [])];
+      return '按 cases 原顺序，'+amount+' 相对 '+full+' '+policy.currency+' 的净差约 '+shown.join('、')+
+        '。尚未检验到'+missing.join('和')+'。先核当下排序及同周期最强反例。'+
+        '若按独立实测风险减档，可用符合条件的 risk_tradeoff。不要为凑一正一负改假设。';
+    }
     function departureReview(w,subject,r,refs,problems) {
       const p=w.policies[subject], s=p.planning_screen, c=r.account_constraint;
       if (!s || r.decision==='UNRESOLVED') return;
@@ -3284,12 +3405,17 @@
       const key=sourceName(test.ranking_basis) ?? test.ranking_basis?.source;
       const state=w.market_inputs[key]?.holding_case?.state;
       if (!key || !state || state==='IMPAIRED' || s.bounded_stress_sources.includes(key) ||
-          test.risk_tradeoff || (state==='OPEN_RISK' && cases?.length>=2 && test.checkpoint)) return;
+          test.risk_tradeoff) return;
       // A selected subset can have a different supported interval. Only
       // reject here when all measured inputs of the group are selected.
       const names=Object.values(s.sources || {}).map(([name])=>name);
-      if (names.length && names.every(v=>refs.includes(v)))
-        problems.push(subject+' 减档缺少金额依据。用同组实测风险对照未投部分得失，给 comparison_at_price.risk_tradeoff={why,countercase,flip,未估部分另给residual}，或给有独立依据的正反净收益 cases 和 checkpoint。报价缺口不能减档');
+      if (!names.length || !names.every(v=>refs.includes(v))) return;
+      if (state==='OPEN_RISK' && cases?.length>=2 && test.checkpoint) {
+        const issue=netDeparture(p,r,w.market_inputs[key]?.assets);
+        if (issue) problems.push(subject+' '+key+' '+issue);
+        return;
+      }
+      problems.push(subject+' 减档缺少金额依据。用同组实测风险对照未投部分得失，给 comparison_at_price.risk_tradeoff={why,countercase,flip,未估部分另给residual}，或给有独立依据的正反净收益 cases 和 checkpoint。报价缺口不能减档');
     }
     function monthlyReferences(w,item,problems) {
       const k=item.subject, refs=item.market_refs, r=item.result;
@@ -3585,7 +3711,7 @@
         .map(e=>[e.subject,normalize(e.result.gap)]));
       const monthlySwitches=new Set(body.decisions.flatMap(e=>[e?.result?.comparison_at_price?.switch_when,
         e?.result?.risk_acceptance?.switch_when]).map(normalize).filter(Boolean));
-      const repeated=new Map(), outcomes=new Map(), holdTests=new Map();
+      const repeated=new Map(), reasons=new Map(), outcomes=new Map(), holdTests=new Map();
       // Look only at an action condition. A pressure figure in a calculation is not a rule.
       const requiresPar=(value,hurdle)=>String(value || '').split(/[。；;\n]/u).some(raw=>{
         const s=normalize(raw);
@@ -3744,6 +3870,20 @@
           else if ([c.more,c.less].every(id=>id.startsWith('BNB.circulating')) ||
                    [c.more,c.less].every(id=>['BNB.staking_net','BNB.pool_residual'].includes(id)))
             problem('重叠的流通记录或质押记录不构成两项独立依据。另核实际需求或付费',key);
+        }
+        if (['VALUE','CONFLICT'].includes(ex.issue) && text(c.balance)) {
+          const why=normalize(c.balance), parts=why.split(/[。；;]/u);
+          const already=[ex.outcome,ex.tested].map(normalize);
+          if (parts.some(part=>/(?:可赎支付|能否支付|到账时间|申赎通道|支付能力|结算时点|可转额度|执行条件)(?:仍|尚|还|也|暂)?(?:未核实?|待核|未知|不明|没确认|未确认|未齐)[，,、]?(?:因而|所以|故|因此|导致|仍|就|暂)*(?:无法|难以|不能|没法|不足以)(?:确认|确定|排出|比较|排序|决定|判断|选择|形成)/u.test(part) &&
+              !/不因|并非|即使|不能因|不以|不能说|不代表/u.test(part)))
+            problem('按同量可支付可退出先重排，不能用到账或交割未知作为投资未决理由',key);
+          while (parts.length>1 && parts[0] && already.some(t=>t.includes(parts[0]))) parts.shift();
+          const conclusion=normalize(parts.join('。'));
+          if (conclusion && conclusion.length<why.length && !already.includes(conclusion) &&
+              !already.some(t=>t.includes(why))) {
+            if (!reasons.has(conclusion)) reasons.set(conclusion,new Map());
+            reasons.get(conclusion).set(key,ex.asset);
+          }
         }
         for (const [field,value] of [['无法缩小的依据',c.balance],['反证',ex.countercase],['增持依据',more],['减量依据',less]]) {
           if (!text(value)) continue;
@@ -3912,6 +4052,8 @@
         issues.push(names.join('、')+' 完整复用了同一风险取舍。分别比较风险、放弃的上行与改判条件');
       for (const group of outcomes.values()) if (new Set(group.values()).size>1)
         issues.push([...group.keys()].join('、')+' 跨标的共用复核结果。outcome 按各自实测和剩余冲突填写');
+      for (const examples of reasons.values()) if (new Set(examples.values()).size>1)
+        issues.push([...examples.keys()].join('、')+' 实测不同但未决依据相同。按各自用途先选有据方向，仍相持再核翻转净额');
       for (const {field,names} of repeated.values()) if (names.length>1)
         issues.push(names.join('、')+' 共用'+field+'。按标的和用途判断备选的实际得失');
       for (const [issue,names] of gaps) issues.push(issue+'（'+names.join('、')+'）');
@@ -3972,7 +4114,7 @@
           const old=reviews['topup/'+name], policy=view.work?.policies?.[name];
           if (item.result.valid_until) deadlines[name]=item.result.valid_until;
           if (old) due[name]=pick(old,['asset','action','review_at','required_if_unresolved','joint_review',
-            'pressure_review','fee_scope_correction','working_capital_review']);
+            'pressure_review','fee_scope_correction','working_capital_review','balance_review']);
           for (const asset of Object.keys(policy?.inputs?.weights || {})) relevant.add(asset);
         }
       }

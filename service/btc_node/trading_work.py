@@ -1,6 +1,8 @@
 """Build one bounded worksheet per phase and bind explicitly reviewed edits to its exact sources."""
 from __future__ import annotations
 
+import re
+
 from . import trading_decisions as dec
 from .codec import Conflict, encode, millis
 
@@ -222,10 +224,21 @@ def public(context, changes):
     facts = {}
     for name, row in values.items():
         if name not in eligibility['reviewable']:
-            observation = (row.get('holding_case') or {}).get('observation')
+            case = row.get('holding_case') or {}
             facts[name] = {**select(row, 'assets', 'reference', 'thesis_keys'),
-                           **({'observation': observation} if observation else {})}
-    summary = {**select(prior, 'scenario_sources', 'cross_market', 'conditions', 'valid_until'),
+                           **select(case, 'observation')}
+    # REBUILD still requires new judgements. Return only the earlier
+    # operating hypotheses which survived withdrawal, outside valuation_facts.
+    # These are comparisons, never current prices or new measurements.
+    prior_tests = {}
+    if eligibility['mode'] == 'REBUILD':
+        for name, row in values.items():
+            case = row.get('holding_case') or {}
+            if case:
+                prior_tests[name] = {'holding_case': omit(case, 'observation'),
+                                     **select(row, 'holding_estimate', 'holding_bounds', 'holding_value_gap')}
+    summary = {**({'prior_tests': prior_tests} if prior_tests else {}),
+               **select(prior, 'scenario_sources', 'cross_market', 'conditions', 'valid_until'),
                'assessments': select(assessments, 'BTC', 'SPX', 'NDX', 'BTCUSDT-PERP'),
                'valuations': {k: _series(values[k]) for k in eligibility['reviewable']}}
     # Carry the exact edition and citations already read for this pass.
@@ -273,6 +286,14 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
             case = fields.get('holding_case')
             if isinstance(case, dict) and 'observation' not in case:
                 fields['holding_case'] = {**case, 'observation': measured['observation']}
+    # Bind an omitted research quote only when the author has supplied
+    # a new assessment of the exact ask. Never move a reviewed-only thesis.
+    price_input = context.get('driver_requests', {}).get(name, {})
+    offer = price_input.get('entry') or {}
+    if ('reference' not in fields and price_input.get('basis') == 'PUBLIC_ASK' and offer.get('quote')
+            and (fields.get('assets') or [name]) == [name] and isinstance(fields.get('basis'), str)
+            and re.search(r'(?<![\d.])' + re.escape(offer['quote']) + r'(?![\d.])', fields['basis'])):
+        fields['reference'] = select(offer, 'quote', 'source')
     if 'reviewed' in fields:
         dec._text(fields.pop('reviewed'), 'reviewed (text explaining why this product premise still holds)')
         if not base:

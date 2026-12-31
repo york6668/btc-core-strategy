@@ -648,6 +648,40 @@ def _unverified_claim(check, path):
     return not (conflict.get('missing') and isinstance(ground, str) and ground in PRODUCT_EVIDENCE[kind])
 
 
+def _balance_review(checks):
+    """Separate a comparison of evidence from copied findings and payment restrictions."""
+    pending, reasons = {}, {}
+    for key, check in checks.items():
+        if check.get('issue') not in ('VALUE', 'CONFLICT'):
+            continue
+        why = _text((check.get('conflict') or {}).get('balance'))
+        if not why:
+            continue
+        # Access uncertainty is not an argument against the investment.
+        # A measured fee, loss, default or actual cash constraint can matter.
+        for part in re.split(r'[。；;]', why):
+            if (re.search(r'(?:可赎支付|能否支付|到账时间|申赎通道|支付能力|结算时点|可转额度|执行条件)'
+                          r'(?:仍|尚|还|也|暂)?(?:未核实?|待核|未知|不明|没确认|未确认|未齐)'
+                          r'[，,、]?(?:因而|所以|故|因此|导致|仍|就|暂)*(?:无法|难以|不能|没法|不足以)'
+                          r'(?:确认|确定|排出|比较|排序|决定|判断|选择|形成)', part)
+                    and not re.search(r'不因|并非|即使|不能因|不以|不能说|不代表', part)):
+                reasons[key] = '先假定同量可支付、可退出，剔除执行时点后重排。仅资金到账或交割待核应保留经济首选'
+        # Only compare a nonempty conclusion following statements already
+        # given as a measurement. Equal facts alone are not a defect.
+        tested = [_text(check.get(k)) for k in ('outcome', 'tested')]
+        parts = re.split('[。；;]', why)
+        while len(parts) > 1 and parts[0] and any(parts[0] in s for s in tested):
+            parts.pop(0)
+        conclusion = _text('。'.join(parts))
+        if len(conclusion) < len(why) and conclusion and conclusion not in tested and not any(
+                why in text for text in tested):
+            pending.setdefault(conclusion, []).append(key)
+    for keys in pending.values():
+        if len({checks[k].get('asset') for k in keys}) > 1:
+            for key in keys:
+                reasons.setdefault(key, '剔除已列实测后，多项共用了未决结论。核本项哪一侧更有依据、何种净额变化才会改判')
+    return reasons
+
 def _conflict(check, path, assets, evidence):
     """Bind both sides to actual, in-scope observations or isolate a real lack of data."""
     conflict = check.get('conflict') or {}
@@ -1082,6 +1116,8 @@ def issues(portfolio, members, *, at=None, observations=None):
         errors.append('、'.join(assets) + ' 对不同持仓共用了整套反证、资金取舍和改判条件。'
                       '按各自持有依据、同量退出净额和最强替代用途复核')
     challenges = {}
+    checks = {k: row['exception'] for k, row, _ in _exception_rows(portfolio, members) if row.get('exception')}
+    errors.extend(key + ' ' + advice for key, advice in _balance_review(checks).items())
     spot = portfolio.get('spot_discipline', {})
     errors.extend(_retention_issues(spot))
     for name, item in spot.get('assessments', {}).items():
@@ -2050,6 +2086,7 @@ def changed_fee_orders(previous, screens):
 def next_reviews(previous, market, view, at, *, entry_screens=None):
     result = {}
     fee_changes = changed_fee_orders(previous, entry_screens or {})
+    rankings = _balance_review(previous.get('decision_review', {}))
     for key, check in previous.get('decision_review', {}).items():
         current = _opportunity(check, market, view, at)
         periods = check.get('periods')
@@ -2124,6 +2161,9 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                 if action in ('SCHEDULED', 'REUSE_UNLESS_CHANGED'):
                     action = 'REASSESS'
                 result[key].update({issue: check[issue], 'required_if_unresolved': 'exception.outcome'})
+        if key in rankings:
+            result[key].update(balance_review=rankings[key], required_if_unresolved='exception.outcome')
+            action = 'DIAGNOSE'
         if action in ('DIAGNOSE', 'CHANGE_METHOD'):
             result[key]['compare_again'] = (
                 '在现有持仓上，比较保留用途和同量释放净额。单列最大损失与重买成本' if key.startswith('holding/') else

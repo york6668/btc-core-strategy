@@ -537,5 +537,9 @@ def _public_reading_ids(result, work, windows):
               'valuations': work['previous'].get('valuations'),
               'valuation_questions': (work.get('review') or {}).get('valuation_questions'),
               'driver_requests': result.get('driver_requests')}
+    # Prior hypotheses and observations can be folded only when both
+    # were actually displayed together for a fresh assessment.
+    if work['previous'].get('prior_tests'):
+        fields.update(prior_tests=work['previous']['prior_tests'], valuation_facts=work.get('valuation_facts'))
     return {key: fingerprint(encode((scope, key, value)))
             for key, value in fields.items() if value is not None}
