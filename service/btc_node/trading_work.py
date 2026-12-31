@@ -166,6 +166,9 @@ def valuation_review(context, changes):
                           'return_pct 无法量化填 null，0 仅测打平。return_basis 写缺口或同期限回报依据。'
                           '其他标的完整重评须给 holding_case.observation，仍适用才引 valuation_facts[名称].observation。'
                           'holding_estimate.asset 从该项 assets 取实际标的，勿拿估值键代替。OPEN_RISK 的 risk_value、risk_basis 同放 holding_estimate。'
+                          '剩余风险按同单位同期限单独估价，adverse ≤ risk_value ≤ base。'
+                          '叠加压力若更差，说明依据。直接估值可给 ranges.adverse={low,high}，adverse 取同一 low 计损失预算，high 保留较轻情景。'
+                          '实际交易费和退出滑点另核。不得为通过校验而缩小损失。'
                           'BTC 实现成本与 BNB 单块实付直接用本轮 h.inputs 的 calculated[系列名]，不拿卖一代替。'
                           '产品内仅用 thesis_keys 引相关论点。对所有产品都无影响的论点只写 result.unlinked_theses[论点键]。rate_expectation.as_of 给带时区的实际截止时刻。'
                           '产品估值放 valuations，其他独立判断只用 assessments[名称]=正文。',

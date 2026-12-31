@@ -73,7 +73,31 @@ def _folder(root):
     return folder
 
 
-def decision_rework(root, run, *, matching=None):
+def _changed_paths(left, right, limit=8):
+    """Describe differing fields to the author only. Never include either value."""
+    fields = []
+    absent = object()
+    def visit(x, y, path):
+        if len(fields) > limit or type(x) is type(y) and x == y:
+            return
+        if isinstance(x, dict) and isinstance(y, dict):
+            for k in sorted(set(x) | set(y)):
+                name = k if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,39}', k) else '*'
+                visit(x.get(k, absent), y.get(k, absent), (path+'.' if path else '')+name)
+                if len(fields) > limit:
+                    break
+        elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+            for i,(u,v) in enumerate(zip(x,y)):
+                visit(u, v, f'{path}[{i}]')
+                if len(fields) > limit:
+                    break
+        else:
+            fields.append(path[:120] or '*')
+    visit(left, right, '')
+    return {'changed':fields[:limit], 'truncated':len(fields)>limit}
+
+
+def decision_rework(root, run, *, matching=None, compare=None):
     """Count distinct failed edits on this run before releasing its private drafts.
 
     Keep only counts by stage. A lost transport response, another worksheet,
@@ -89,6 +113,7 @@ def decision_rework(root, run, *, matching=None):
         return {}
     threads = {item['thread_id'] for item in run.get('native_contexts', ())}
     failures = {}
+    current = previous = None
     partial = False
     for path in folder.iterdir():
         name = re.fullmatch(r'(rejected|preflight)-([a-f0-9]{64})\.json', path.name)
@@ -125,11 +150,31 @@ def decision_rework(root, run, *, matching=None):
             # A draft without the exact reason contributes to cost only.
             key = (worksheet, cause or ('unclassified', label))
             failures.setdefault(phase, {}).setdefault(key, set()).add(label)
+            if compare and matching == (phase, worksheet, cause) and saved['thread'] == compare[0]:
+                # The comparison is transient. Do not open another thread's
+                # draft for editing or retain raw inputs in a terminal pin.
+                body = request.get('body' if phase == 'preflight' else 'params')
+                if not isinstance(body, dict):
+                    continue
+                if name[2] == compare[2] and label == compare[1]:
+                    current = body
+                elif label != compare[1]:
+                    observed = (path.stat().st_mtime_ns, name[2])
+                    if previous is None or observed > previous[0]:
+                        previous = (observed, body)
         except (OSError, TypeError, ValueError, KeyError, AttributeError):
             partial = True
     if matching:
         phase, worksheet, cause = matching
-        return len(failures.get(phase, {}).get((worksheet, cause), ()))
+        count = len(failures.get(phase, {}).get((worksheet, cause), ()))
+        if not compare:
+            return count
+        if count < 2 or current is None:
+            return {}
+        result = {'same_failure':count}
+        if previous and not partial:
+            result['edit_comparison'] = _changed_paths(previous[1], current)
+        return result
     summary = {phase: {'attempts': len(set().union(*edits.values())),
                        'same_failure': max(len(labels) for labels in edits.values())}
                for phase, edits in failures.items()}

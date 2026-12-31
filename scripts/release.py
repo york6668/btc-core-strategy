@@ -665,6 +665,45 @@ def terminal_receipt(result):
         termios.tcsetattr(fd, termios.TCSANOW, before)
 
 
+def day_request(config, run_id):
+    """Read or attest one prior day. No general request proxy or caller-supplied evidence."""
+    value = json.load(read_frame())
+    args = value.get('params', {})
+    day = args.get('day')
+    deciding = value.get('method') == 'acceptance.record'
+    if (not isinstance(day, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day)
+            or not ((deciding and set(args) == {'day','revision','checks'}
+                     and set(value) == {'method','params','operation_id'}
+                     and value['operation_id'] == f'acceptance:day:{run_id}:{day}')
+                    or (value.get('method') == 'acceptance.window'
+                        and set(args) == {'day'} and set(value) == {'method','params'}))):
+        raise ValueError('request one outstanding whole day')
+    release = Path(__file__).resolve().parents[1]
+    with locked(config) as root:
+        pin = read(record_path(root, 'runs', run_id))
+    if (pin.get('run_id') != run_id or pin.get('status') != 'FINISHED' or not pin.get('finished_at')
+            or pin.get('commit') != release.name):
+        return {'ok':False, 'error':'NOT_SUBMITTED', 'message':'verify the later completed run'}
+    sys.path.insert(0, str(release / 'service'))
+    from node_pipeline import day_packet
+    from btc_node.acceptance import _trigger_ms, JST
+    from datetime import datetime
+    trigger = _trigger_ms(pin, run_id, config.get('automation_id'))
+    if not trigger or day >= datetime.fromtimestamp(trigger / 1000, JST).date().isoformat():
+        return {'ok':False, 'error':'NOT_SUBMITTED', 'message':'wait for a later registration date'}
+    packet, review = day_packet(config, day, pin)
+    if not deciding:
+        return {'ok':True, 'result':packet}
+    if review['revision'] != args['revision']:
+        return {'ok':False, 'error':'NOT_SUBMITTED', 'message':'daily evidence changed, verify again'}
+    args.pop('revision')
+    args['review'] = review
+    process = subprocess.run(data_arguments(config, 'data'), input=json.dumps(value).encode(),
+                             capture_output=True, timeout=30)
+    from node_bridge import decode_node_response
+    return decode_node_response(process, value['operation_id'])
+
+
 def verify_scope_request(config, run_id):
     """One post-finish acceptance operation. No trading requests or report access."""
     value = json.load(read_frame())
@@ -761,6 +800,7 @@ def main():
         web.add_argument('--' + option, type=Path, help='matching original main-account Binance CSV or ZIP')
     web.add_argument('--status', action='store_true', help='inspect the last completed web coverage')
     web.add_argument('--resume', help='retry a previously captured receipt digest')
+    sub.add_parser('review-day', help='review one complete JST day after finish').add_argument('--run-id', required=True)
     sub.add_parser('verify-scope', help='verify one observed post-finish scope').add_argument('--run-id', required=True)
     p = sub.add_parser('trading', help='Run one closed-loop operation from an entered native run')
     p.add_argument('--run-id', required=True)
@@ -817,9 +857,10 @@ def main():
                          finance_files={name:getattr(args, name) for name in FINANCE_FILES})
         print(json.dumps(result, ensure_ascii=False))
         return 1 if 'error' in result else 0
-    if args.command == 'verify-scope':
+    if args.command in ('verify-scope','review-day'):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
-        result = verify_scope_request(config, args.run_id)
+        handler = verify_scope_request if args.command == 'verify-scope' else day_request
+        result = handler(config, args.run_id)
         terminal_receipt(result)
         return 0 if result.get('ok') else 1
     if args.command == 'trading':

@@ -17,7 +17,7 @@ CRITERIA = ('prices_history', 'regions_retests', 'forward_outcomes', 'personal_a
 METHOD = 'NATIVE_HOURLY'
 PHASES = {'trading.' + name for name in (
     'open', 'market', 'import_accounts', 'portfolio_decision', 'hedge_advice', 'assess_feedback',
-    'report', 'begin_delivery', 'record_delivery')}
+    'report', 'begin_delivery', 'record_delivery', 'review')}
 
 
 def start(db, *, release):
@@ -174,6 +174,84 @@ def _repeated_adoption(db, run_ref, stages):
     return result
 
 
+def review_due(state, registration_day):
+    """Only a later registration can review a whole day, never its own live model turn."""
+    target = state.get('decision_window') or state
+    if not target.get('first_full_day'):
+        return None
+    first = datetime.fromisoformat(target['first_full_day']).date()
+    for n in range(target['required_days']):
+        day = (first + timedelta(days=n)).isoformat()
+        if day < registration_day and not state.get('days', {}).get(day, {}).get('valid'):
+            return day
+
+
+def _market_measures(params, result):
+    public = params.get('result') or {}
+    return {'binding':identity(result['market_binding']) if result.get('market_binding') else None,
+            'references':sum(bool((v.get('reference') or {}).get('quote'))
+                             for v in (public.get('valuations') or {}).values() if isinstance(v, dict)),
+            'thesis_reviews':len(params.get('thesis_reviews') or {})}
+
+
+def _review_measures(result, proof):
+    payload = result.get('payload') or {}
+    levels = (payload.get('perp_levels') or {}).get('levels') or {}
+    compared = payload.get('benchmark_comparison') or {}
+    return {'proof':proof, 'outcome':payload.get('outcome'), 'levels':len(levels),
+            'touched':sum(bool(v.get('touch_bars')) for v in levels.values()),
+            'benchmark':compared.get('kind') if compared.get('sample_digest') else None,
+            'corrections':len(result.get('corrected_reviews') or [])}
+
+
+def _allocation_measures(result, market):
+    portfolio = result.get('payload') or {}
+    return {'consumed_market':bool(portfolio.get('market') and identity(portfolio['market']) == market.get('binding')),
+            'members':len(portfolio.get('decisions') or {}),
+            'unresolved_holdings':sorted((portfolio.get('spot_discipline') or {}).get('unresolved_assets') or [])}
+
+
+def _earlier_observations(db, runs, current):
+    """Measure pre-upgrade decisions once while the original commitments still exist.
+
+    Attach the comparison to today's first new inspection only. Never rewrite
+    a historical phase, reconstruct a lost input or retroactively grant inspection.
+    """
+    if any('earlier' in v.get('open', {}).get('inspection', {}) for v in runs.values()):
+        return None
+    prior = {ref:stages for ref,stages in runs.items() if ref != current and 'open' in stages and 'market' in stages
+             and 'portfolio_decision' in stages and 'consumed_market' not in stages['portfolio_decision']}
+    if not prior:
+        return {}
+    measured = {}
+    begin = min(v['open']['at_ms'] for v in prior.values())
+    for row in db.rows("SELECT operation_id,request_digest,result_digest FROM operations "
+                       "WHERE status='COMMITTED' AND started_ms BETWEEN %s AND %s AND "
+                       "(operation_id LIKE 'hourly:%%:market:%%' OR operation_id LIKE 'hourly:%%:review:%%' "
+                       "OR operation_id LIKE 'hourly:%%:portfolio_decision:%%') ORDER BY started_ms,operation_id",
+                       (begin, millis())):
+        parts = row['operation_id'].split(':', 3)
+        if len(parts) != 4 or parts[1] not in prior:
+            continue
+        _, ref, phase, _ = parts
+        method = 'trading.'+phase
+        proof = identity(method, ref, row['request_digest'], row['result_digest'])
+        if phase != 'review' and prior[ref].get(phase, {}).get('proof') != proof:
+            continue
+        req = db.value(row['request_digest'])
+        if req.get('method') != method or req.get('params', {}).get('run_ref') != ref:
+            continue
+        result = db.value(row['result_digest'])
+        trace = measured.setdefault(ref, {})
+        if phase == 'market':
+            trace['market'] = _market_measures(req['params'],result)
+        elif phase == 'portfolio_decision' and trace.get('market'):
+            trace['portfolio_decision'] = _allocation_measures(result,trace['market'])
+        elif phase == 'review':
+            trace.setdefault('review',[]).append(_review_measures(result,proof))
+    return {ref:v for ref,v in measured.items() if 'portfolio_decision' in v}
+
+
 def inspect_run(db, *, run_ref):
     """Post-finish check for this registered run. No dispatch or portfolio mutation."""
     from .trading import _registered_run
@@ -266,10 +344,21 @@ def inspect_run(db, *, run_ref):
                 state['defects'][index]['review_checks'] = list(dict.fromkeys(checks))
         if problem == 'REPEATED_ADOPTION' and not state['defects'][index].get('adoption_review'):
             state['defects'][index]['adoption_review'] = _repeated_adoption(db, run_ref, stages)
-    if opened:
+    # Keep a compact inspection with the original proofs. Operation bodies
+    # can expire at 00:35 before the next native registration.
+    observed = state.get('runs', {}).get(day, {}).get(run_ref, {}).get('open')
+    if observed and 'inspection' not in observed:
+        observed['inspection'] = {'errors': sorted(set(issues)), 'findings': opened,
+                                  'checked_at': stamp(), 'release': pin['commit']}
+        earlier = _earlier_observations(db, state['runs'][day], run_ref)
+        if earlier is not None:
+            observed['inspection']['earlier'] = earlier
+    if opened or observed:
         db.metadata('acceptance', state, write=True)
     pending = open_findings(db)
+    due = review_due(state, day)
     return {**result, 'errors': sorted(set(issues)), 'reassess_method': escalated, 'open_findings': pending,
+            **({'review_day': due} if due else {}),
             **({'decision_rework': rework} if rework else {}),
             'handoff': ('本轮已结束。原通知由下一次原调度核对，保留本次页面回执，不重发。'
                         if 'NOTIFICATION_UNCONFIRMED' in issues else
@@ -338,8 +427,14 @@ def observe(db, method, params, result, request_digest, result_digest, at):
     phase = method.split('.')[1]
     step = {'at_ms': at, 'proof': identity(method, run, request_digest, result_digest),
             'count': stages.get(phase, {}).get('count', 0) + 1}
-    if phase == 'portfolio_decision':
+    if phase == 'market':
+        step.update(_market_measures(params, result))
+    elif phase == 'review':
+        step['observations'] = [*stages.get(phase, {}).get('observations', []),
+                                _review_measures(result, step['proof'])]
+    elif phase == 'portfolio_decision':
         from .trading_decisions import binding
+        step.update(_allocation_measures(result, stages.get('market', {})))
         choice = (result.get('payload') or {}).get('choice') or {}
         pressure = []
         findings = check_decision(db, result.get('payload') or {}, at=stamp(datetime.fromtimestamp(at / 1000, JST)),
@@ -503,14 +598,26 @@ def window(db, *, day):
                     or millis(notice['checked_at']) > visible_through):
                 reasons.append('NOTIFICATION_UNCONFIRMED')
         runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural and complete,
-                     'registered_ms': trigger, 'finished_at': pin.get('finished_at'), 'gaps': reasons, 'stages': stages})
+                     'registered_ms': trigger, 'finished_at': pin.get('finished_at'),
+                     'active': pin.get('status') == 'ACTIVE', 'gaps': reasons, 'stages': stages})
     maintenance = state.get('maintenance', {}).get(day)
     measured = (maintenance or {}).get('capacity')
     # Trigger date and actual receipt date can differ at midnight.
     complete = sorted({entry['link'] for batch in state['runs'].values() for phases in batch.values()
                        for entry in phases.get('record_delivery', {}).get('reports', {}).values()
                        if entry.get('complete_day') == day and entry.get('link')})
+    writer = db.metadata('writer') or {}
+    change = writer.get('changed_ms')
+    transition = ({'at_ms':change, 'owner':writer.get('owner'),
+                   'adopted_after':any(r['natural'] and (r['stages'].get('portfolio_decision') or {}).get('at_ms',0)
+                                       >= change for r in runs)}
+                  if type(change) is int and millis(begin) <= change < millis(end) else None)
+    findings = [{'index': n, 'criteria': item.get('criteria', []), 'code': item.get('finding'),
+                 'repaired_at': (item.get('repair') or {}).get('verified_at')}
+                for n, item in enumerate(state.get('defects', []))
+                if item and day in item.get('affected_days', [])]
     return {'day': day, 'timezone': 'Asia/Tokyo', 'start': stamp(begin), 'end_exclusive': stamp(end),
+            'findings': findings, 'writer_change': transition,
             'runs': runs, 'maintenance': maintenance, 'complete_receipts': complete,
             'host_capacity': next(({k:v for k,v in r.items() if k!='native_logs'}
                                    for r in (db.metadata('capacity.host.daily') or []) if r['day']==day), None),
@@ -550,7 +657,129 @@ def roster(day, registered):
     return {'day': day, 'registered': len(registered), 'digest': identity(day, registered)}
 
 
-def record(db, *, day, checks):
+DAY_GAPS = {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED', 'NOTIFICATION_UNCONFIRMED'}
+OCCASIONAL = {'regions_retests', 'forward_outcomes', 'migration_recovery'}
+
+
+def daily_scope(snapshot, comparison):
+    """Expose bounded facts for the original reviewer, never an automatic PASS."""
+    from collections import Counter
+    totals, outcomes, benchmarks = Counter(), Counter(), Counter()
+    streak, longest, counts = Counter(), Counter(), Counter()
+    exceptions = []
+    last_measured = False
+    blocked = {name for f in snapshot['findings'] for name in f['criteria'] if name in CRITERIA}
+    rows = snapshot['runs']
+    expected = roster(snapshot['day'], {r['run_ref']: r['registered_ms'] for r in rows})
+    if not rows or comparison.get('native_roster') != expected:
+        blocked.update(('cli_mcp_runtime', 'report_delivery'))
+    earlier = {ref:trace for row in rows for ref,trace in
+               row['stages'].get('open', {}).get('inspection', {}).get('earlier', {}).items()}
+    for row in sorted(rows, key=lambda r: r.get('registered_ms') or 0):
+        stages = row['stages']
+        prior = earlier.get(row['run_ref'], {})
+        market = {**prior.get('market', {}), **stages.get('market', {})}
+        adopted = {**prior.get('portfolio_decision', {}), **stages.get('portfolio_decision', {})}
+        if adopted.get('consumed_market') is False:
+            blocked.add('personal_allocation')
+        inspection = stages.get('open', {}).get('inspection')
+        marks = stages.get('review', {}).get('observations', prior.get('review', []))
+        unresolved = adopted.get('unresolved_holdings', [])
+        last_measured = 'unresolved_holdings' in adopted
+        counts.update(unresolved)
+        streak = Counter({key:streak[key]+1 for key in unresolved})
+        longest |= streak
+        gaps = set(row['gaps'])
+        if gaps - DAY_GAPS:
+            blocked.add('cli_mcp_runtime')
+        if gaps & (DAY_GAPS | {'FEEDBACK_ASSESSMENT_MISSING'}):
+            blocked.add('report_delivery')
+        if 'STRESS_RULE_WITHOUT_BASIS' in gaps or 'DECISION_REVIEW_FAILED' in gaps:
+            blocked.add('personal_allocation')
+        if 'REPEATED_REVIEW_WITHOUT_PROGRESS' in gaps:
+            blocked.add('research_corrections')
+        totals.update({'market': int(bool(market)), 'accounts': int('import_accounts' in stages),
+                       'portfolio': int(bool(adopted)), 'inspected': int(bool(inspection)),
+                       'feedback': int('assess_feedback' in stages),
+                       'primary_price_references': market.get('references', 0),
+                       'thesis_reviews': market.get('thesis_reviews', 0),
+                       'market_bound': int(adopted.get('consumed_market') is True),
+                       'holding_reviews': int('unresolved_holdings' in adopted),
+                       'unresolved_holdings': len(unresolved),
+                       'reviews': len(marks), 'levels': sum(v['levels'] for v in marks),
+                       'touched': sum(v['touched'] for v in marks),
+                       'corrections': sum(v['corrections'] for v in marks),
+                       'delivered': sum(bool(v.get('link')) for v in
+                                        stages.get('record_delivery', {}).get('reports', {}).values())})
+        outcomes.update(v['outcome'] for v in marks if v.get('outcome'))
+        benchmarks.update(v['benchmark'] for v in marks if v.get('benchmark'))
+        duplicates = [key for key in ('market', 'portfolio_decision') if stages.get(key, {}).get('count', 0) > 1]
+        if duplicates:
+            blocked.add('personal_allocation')
+        if gaps or duplicates or (inspection or {}).get('errors'):
+            exceptions.append({'registered_ms': row['registered_ms'], 'gaps': sorted(gaps),
+                               'duplicates': duplicates, 'inspection_errors': (inspection or {}).get('errors')})
+    if not snapshot['complete_receipts']:
+        blocked.add('report_delivery')
+    verified = snapshot.get('maintenance') or {}
+    host = snapshot.get('host_capacity') or {}
+    if (verified.get('state') != 'COMPLETE' or verified.get('verification') != 'REFERENCES_AND_FILES_CHECKED'
+            or not verified.get('selection') or not verified.get('recovery')
+            or (verified.get('capacity') or {}).get('allocated_file_bytes_status') != 'MEASURED'
+            or host.get('growth_status') != 'COMPARABLE' or type(host.get('net_growth_bytes')) is not int):
+        blocked.add('retention_capacity')
+    change = snapshot.get('writer_change')
+    if change and (not change.get('adopted_after') or change.get('owner') != 'DOCKER'
+                   or not verified.get('recovery')):
+        blocked.add('migration_recovery')
+    needed = {'migration_recovery': change, 'regions_retests': totals['levels'], 'forward_outcomes': sum(benchmarks.values()),
+              'prices_history': totals['primary_price_references'], 'personal_allocation': totals['market_bound'],
+              'research_corrections': totals['inspected']}
+    return {'prior_measured':len(earlier), 'totals': dict(totals), 'review_outcomes': dict(outcomes), 'benchmarks': dict(benchmarks),
+            'unresolved_holding_observations': {k:{'observations':v,'longest_sequence':longest[k],
+                                                    'unresolved_at_last_observation':bool(streak[k]) if last_measured else None}
+                                                for k,v in counts.items()},
+            'writer_change': change, 'exceptions': exceptions, 'findings': snapshot['findings'], 'must_fail': sorted(blocked),
+            'no_direct_coverage': sorted(k for k, n in needed.items() if not n),
+            'criteria': list(CRITERIA), 'occasional': sorted(OCCASIONAL)}
+
+
+def daily_revision(snapshot, comparison):
+    # Unrelated operations in progress now cannot change yesterday's evidence.
+    return identity({k:v for k,v in snapshot.items() if k != 'pending_now'}, comparison)
+
+
+def _review_day(db, state, snapshot, review, checks):
+    from .trading import _registered_run
+    ref, day = review['run_ref'], snapshot['day']
+    pin = _registered_run(db, ref)
+    source = json.loads(Path(db.settings['host_node_config']).read_bytes())
+    instant = _trigger_ms(pin, ref, source.get('automation_id'))
+    registration = datetime.fromtimestamp(instant / 1000, JST).date().isoformat() if instant else ''
+    if (pin.get('status') != 'FINISHED' or not pin.get('finished_at') or pin.get('commit') != review['release']
+            or review_due(state, registration) != day or any(r.get('active') for r in snapshot['runs'])):
+        raise Conflict('use the outstanding full day from a later completed native registration')
+    comparison = review['comparison']
+    if (comparison.get('day') != day or review['revision'] != daily_revision(snapshot, comparison)
+            or not comparison.get('usage', {}).get('status')):
+        raise Conflict('verify the same daily observations and usage before recording')
+    facts = daily_scope(snapshot, comparison)
+    for name, item in checks.items():
+        if set(item) - {'status','actual_input','state_change','consumer_result','natural_gap'}:
+            raise ValueError('use only the review findings, evidence is bound by the node')
+        if name in facts['must_fail'] and item['status'] != 'FAIL':
+            raise Conflict('preserve the observed daily failure for ' + name)
+        if item['status'] == 'REPLAY_ONLY':
+            raise ValueError('a native observation is not a reviewed replay')
+        if item['status'] == 'PASS' and name in facts['no_direct_coverage']:
+            raise Conflict('missing direct daily evidence for ' + name)
+        if item['status'] == 'NO_OPPORTUNITY' and (name not in OCCASIONAL or
+                name not in facts['no_direct_coverage']):
+            raise ValueError('reserve missing opportunities for actually unobserved cases')
+    return facts
+
+
+def record(db, *, day, checks, review=None):
     state = db.metadata('acceptance')
     if not state: raise Conflict('acceptance has not started')
     snapshot = window(db, day=day)
@@ -559,15 +788,23 @@ def record(db, *, day, checks):
     if set(checks) != set(CRITERIA):
         raise ValueError('every planned acceptance criterion needs an explicit result')
     reviewed = {}
+    if review is not None:
+        _review_day(db, state, snapshot, review, checks)
+        snapshot['review'] = review
     for name, check in checks.items():
-        if check.get('status') not in {'PASS', 'FAIL', 'REPLAY_ONLY'}:
-            raise ValueError('explicit pass, failure, or replay-only coverage required')
+        if check.get('status') not in {'PASS', 'FAIL', 'REPLAY_ONLY', 'NO_OPPORTUNITY'}:
+            raise ValueError('explicit result required')
+        if check['status'] == 'NO_OPPORTUNITY' and (review is None or name not in OCCASIONAL):
+            raise ValueError('reserve missing opportunities for unobserved natural cases')
         for field in ('actual_input', 'state_change', 'consumer_result'):
             if not isinstance(check.get(field), str) or not check[field].strip():
                 raise ValueError('acceptance must explain actual input, state change and consumed result')
-        reviewed[name] = {**check, 'evidence': evidence(db, check['evidence'])}
-        if check['status'] == 'REPLAY_ONLY' and not check.get('natural_gap'):
-            raise ValueError('replay-only acceptance must name missing natural coverage')
+        refs = [] if review is not None else evidence(db, check['evidence'])
+        reviewed[name] = {**check, 'evidence': refs}
+        if check['status'] in ('REPLAY_ONLY','NO_OPPORTUNITY') and not str(check.get('natural_gap') or '').strip():
+            raise ValueError('name the missing natural coverage')
+    if review is not None and review['comparison'].get('native_roster'):
+        reviewed['cli_mcp_runtime']['native_roster'] = review['comparison']['native_roster']
     runs = snapshot['runs']
     runtime = reviewed['cli_mcp_runtime']
     if runtime['status'] == 'PASS' or reviewed['report_delivery']['status'] == 'PASS':
@@ -579,10 +816,10 @@ def record(db, *, day, checks):
         if any(y - x > 5400000 for x, y in zip(times, times[1:])):
             raise Conflict('the native schedule has an unobserved interval')
     if reviewed['cli_mcp_runtime']['status'] != 'FAIL' and (not runs or any(
-            set(row['gaps']) - {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED'} for row in runs)):
+            set(row['gaps']) - DAY_GAPS for row in runs)):
         raise Conflict('verify every observed run for this full natural day, including partial runs')
     if reviewed['report_delivery']['status'] == 'PASS' and (not runs or not snapshot['complete_receipts'] or any(
-            {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED', 'FEEDBACK_ASSESSMENT_MISSING'}.intersection(row['gaps'])
+            (DAY_GAPS | {'FEEDBACK_ASSESSMENT_MISSING'}).intersection(row['gaps'])
             for row in runs)):
         raise Conflict('an incomplete report or receipt cannot pass the delivery check')
     if reviewed['retention_capacity']['status'] == 'PASS':
@@ -594,10 +831,19 @@ def record(db, *, day, checks):
         host = snapshot.get('host_capacity') or {}
         if host.get('growth_status') != 'COMPARABLE' or type(host.get('net_growth_bytes')) is not int:
             raise Conflict('verify comparable daily host files, recovery, logs and database allocations')
+    captured = db.put_blob(encode(snapshot))
+    if review is not None:
+        for item in reviewed.values():
+            item['evidence'] = [{'type':'BLOB', 'digest':captured}]
     state['days'][day] = {'reviewed_at': stamp(), 'checks': reviewed,
-                          'snapshot_digest': db.put_blob(encode(snapshot)), 'valid': True}
+                          'snapshot_digest': captured, 'valid': True}
     db.metadata('acceptance', state, write=True)
-    return status(db)
+    result = status(db)
+    if review is not None:
+        result['recorded'] = {'day': day, 'revision': review['revision'], 'run_ref': review['run_ref'],
+                              'snapshot_digest': captured,
+                              'checks': {k:v['status'] for k,v in reviewed.items()}}
+    return result
 
 
 def defect(db, *, reason, affected_days, criteria):
@@ -821,7 +1067,7 @@ def status(db):
     window = state.get('decision_window') or state
     first = datetime.strptime(window['first_full_day'], '%Y-%m-%d').date()
     required = [(first+timedelta(days=i)).isoformat() for i in range(window['required_days'])]
-    missing, failed, replay = [], [], {}
+    missing, failed, replay, opportunities = [], [], {}, {}
     for day in required:
         review = state['days'].get(day)
         if not review or not review['valid']:
@@ -829,6 +1075,8 @@ def status(db):
         for name, check in review['checks'].items():
             if check['status'] == 'FAIL': failed.append({'day':day,'criterion':name})
             elif check['status'] == 'REPLAY_ONLY': replay.setdefault(day,[]).append(name)
+            elif check['status'] == 'NO_OPPORTUNITY':
+                opportunities.setdefault(day,{})[name] = check['natural_gap']
     open_defects=[i for i,item in enumerate(state.get('defects',[])) if item and not item.get('repair')]
     partial_repairs=[{'defect_index':i,'release':item['repair_progress']['release'],
                       'verified_at':item['repair_progress']['verified_at'],
@@ -842,7 +1090,7 @@ def status(db):
             'scope': 'LOCAL_NATURAL_ACCEPTANCE',
             'decision_window': state.get('decision_window'), 'prior_first_full_day': state['first_full_day'],
             'required_days': required, 'missing_or_invalid': missing, 'failed': failed,
-            'replay_only': replay, 'release': state['release'],
+            'replay_only': replay, 'no_opportunity': opportunities, 'release': state['release'],
             'open_defects':open_defects,'partial_repairs':partial_repairs,
             'method': state.get('method'),
             'overall_completion': 'This result covers local natural acceptance only. Source publication, node migration and cloud deployment have separate evidence and status.'}

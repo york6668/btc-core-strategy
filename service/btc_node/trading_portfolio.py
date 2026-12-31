@@ -1588,7 +1588,8 @@ def _scenario_fields(plan):
 
 
 def scenario_effects(plan):
-    return list(_scenario_fields(plan).values())
+    # The consumer needs the originating overlay as well as the text.
+    return _scenario_fields(plan)
 
 
 def _selection(record):

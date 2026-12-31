@@ -396,14 +396,23 @@ def policy_reason_gap(kind, result, subject, *, shared_funds=False):
 def joint_reason_gap(conclusion, records, *, scenarios=()):
     monthly = any(r['payload']['policy']['kind'] == 'MONTHLY' for r in records.values())
     pooled = any(shared_funding(r['payload']['policy'], r['payload'].get('account_basis')) for r in records.values())
-    for text in (conclusion, *scenarios):
+    effects = scenarios.items() if isinstance(scenarios, dict) else enumerate(scenarios)
+    extra = tuple('compensation.'+subject+'.' for subject,r in records.items()
+                  if r['payload']['policy']['kind'] == 'TOPUP')
+    for path, text in (('conclusion', conclusion), *effects):
         if monthly and payment_gate(text):
             return PLANNING_REASON
         if pooled and single_currency_funding(text):
             return SHARED_FUNDING_REASON
         clauses = re.split(r'[。；，\n]', text)
-        if monthly and any(_proposes_advance(clause) and re.search(r'组|政策日|定投|月度|预算', clause) for clause in clauses):
-            return 'explain the joint risk effect of the adopted allocations without reopening the monthly timing decision'
+        # A comparison of an earlier first purchase in the extra-cash
+        # overlay does not change the standing monthly schedule. Keep the
+        # timing check for an explicit reference to the plan or its budget.
+        topup = isinstance(path, str) and path.startswith(extra)
+        timing = r'政策日|计划日|定投|月度|预算|每月|本月|常规投入|本期额度|预支'
+        for clause in clauses:
+            if monthly and _proposes_advance(clause) and (re.search(timing, clause) or not topup and '组' in clause):
+                return f'{path} 涉及提前动用定投。按已采用的计划日说明组合影响，另辨独立补仓与定投资金'
     topups = [r['payload']['result'] for r in records.values() if r['payload']['policy']['kind'] == 'TOPUP']
     if len(topups) == 1 and (terms := topups[0].get('topup', {})).get('groups'):
         from .trading_proportional import aggregate
@@ -2611,7 +2620,9 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
             if (not adverse <= residual <= base
                     or not adverse <= Decimal(residual_range.get('low', residual)) <= residual
                     or not residual <= Decimal(residual_range.get('high', residual)) <= base):
-                raise ValueError('price an open risk explicitly inside the adverse-to-base range')
+                raise ValueError(f'OPEN_RISK 现填 {residual}。须核 {adverse} ≤ 剩余风险区间及点值 ≤ {base}。'
+                                 '剩余风险单独估价。更差的联合压力另核 adverse。直接估值可用 ranges.adverse，'
+                                 'adverse=low 计入损失预算，high 保留较轻的压力情景，premise 给依据。不得为通过校验而缩小损失。')
             item['holding_estimate'].update(risk_value=_amount_text(residual), risk_basis=_text(
                 estimate.get('risk_basis'), 'economic basis for residual value, distinct from stress'))
         if 'delayed' in estimate:

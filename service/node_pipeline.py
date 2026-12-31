@@ -200,16 +200,57 @@ def daily_usage(config, registry, window, comparison, baseline=None):
             'baseline': 'SUPPLIED' if baseline is not None else 'NOT_SUPPLIED'}
 
 
-def daily(config, day, baseline=None):
+def daily(config, day, baseline=None, *, review=False):
     registry = {}
     automation_roots(config['codex_automations_db'], config['automation_id'], registrations=registry)
     window = query(config, 'acceptance.window', {'day': day})
     comparison = compare_day(day, registry, window)
     comparison['usage'] = daily_usage(config, registry, window, comparison, baseline)
+    if review:
+        return window, comparison
     comparison['maintenance'] = window.get('maintenance')
     comparison['host_capacity'] = window.get('host_capacity')
     comparison['complete_receipts'] = len(window.get('complete_receipts', ()))
     return comparison
+
+
+def day_packet(config, day, run):
+    """Build one bounded human-readable view and its exact node evidence from the same inputs."""
+    from btc_node.acceptance import daily_scope, daily_revision
+    path = Path(config['release_root']) / 'maintenance' / 'usage-baseline.json'
+    raw = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+    window, audit = daily(config, day, json.loads(raw) if raw else None, review=True)
+    if any(row.get('active') for row in window['runs']):
+        raise ValueError('wait for the registered cross-midnight run, no daily review yet')
+    if raw:
+        audit['baseline_digest'] = hashlib.sha256(raw).hexdigest()
+    usage = audit['usage']
+    revision = daily_revision(window, audit)
+    review = {'run_ref':run['run_id'], 'release':run['commit'], 'revision':revision, 'comparison':audit}
+    def select(source, *keys):
+        return {k:source[k] for k in keys if k in source}
+    groups = {}
+    for name, row in usage.get('groups', {}).items():
+        compared = usage['comparison'][name]
+        groups[name] = {**select(row, 'completed_runs', 'model_roundtrips', 'elapsed_seconds', 'total_tokens',
+                                  'uncached_input_and_output_tokens'),
+                        'change': compared['medians']['total_tokens'],
+                        **select(compared, 'comparison_status', 'relative_target_met', 'ordinary_roundtrips')}
+    maintenance = window.get('maintenance') or {}
+    capacity = window.get('host_capacity') or {}
+    packet = {'day': day, **select(review, 'run_ref','release','revision'),
+              **select(audit, 'registered','observed','longest_interval_seconds','errors','baseline_digest'),
+              'missing_registrations_or_runs': [v for v in audit['gaps'].values()
+                                               if 'MISSING_BUSINESS_RUN' in v or 'MISSING_REGISTRATION' in v],
+              'complete_receipts': len(window['complete_receipts']),
+              **daily_scope(window, audit),
+              'maintenance': {**select(maintenance, 'state','verification','removed','selection','recovery'),
+                              **select(maintenance.get('capacity') or {}, 'allocated_file_bytes_status')},
+              'host_capacity': select(capacity, 'growth_status','net_growth_bytes','comparison_day','measured_at'),
+              'usage': {**select(usage, 'status','reason','baseline','business_runs','recurrence_signals'),
+                        'groups': groups, 'excluded': list(usage.get('excluded', {}).values()),
+                        'observed': (usage.get('observed_costs') or {}).get('all')}}
+    return packet, review
 
 
 def check(config, now):

@@ -703,6 +703,16 @@ def _draft_folder(root, run_id):
     return folder
 
 
+def _repeat(root, run, native, phase, key, cause, label, digest):
+    if cause:
+        try:
+            from run_cache import decision_rework
+            return decision_rework(root, run, matching=(phase,key,cause), compare=(native,label,digest))
+        except (ImportError, OSError, TypeError, ValueError, KeyError, RecursionError):
+            pass  # A diagnostic cannot invalidate the original editable receipt.
+    return {}
+
+
 def _rejected_input(root, run, native, request, response):
     """Keep a rejected *decision* editable until this same run finishes.
 
@@ -722,16 +732,9 @@ def _rejected_input(root, run, native, request, response):
     cause = (hashlib.sha256((response['error'] + '\n' + message).encode()).hexdigest()
              if isinstance(message, str) and message.strip() else None)
     digest = _save_work(root, run, native, 'rejected', request, rejection=cause)
-    result = {**response, 'rejected_input': digest}
-    if cause:
-        try:
-            from run_cache import decision_rework
-            count = decision_rework(root, run, matching=(method[8:], key, cause))
-            if count and count >= 2:
-                result['same_failure'] = count
-        except (ImportError, OSError, TypeError, ValueError, KeyError):
-            pass  # A diagnostic cannot invalidate the original editable receipt.
-    return result
+    label = request['operation_id'].rsplit(':',1)[1]
+    return {**response, 'rejected_input': digest,
+            **_repeat(root, run, native, method[8:], key, cause, label, digest)}
 
 
 def _save_work(root, run, native, origin, request, *, rejection=None):
@@ -795,7 +798,9 @@ def _portfolio_input(root, run, native, params):
             or body.keys() & {'operation_id', 'run_ref', 'method'}):
         raise ValueError('save only an unsubmitted portfolio on the same worksheet')
     digest = _save_work(root, run, native, 'preflight', params)
-    return {'ok': True, 'result': {'digest': digest}}
+    cause = json.dumps(sorted(validation), ensure_ascii=False) if validation else None
+    return {'ok': True, 'result': {'digest': digest,
+            **_repeat(root, run, native, 'preflight', params['key'], cause, label, digest)}}
 
 
 class FinishedRun(ValueError):

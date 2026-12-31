@@ -537,6 +537,12 @@ def _public_reading_ids(result, work, windows):
               'valuations': work['previous'].get('valuations'),
               'valuation_questions': (work.get('review') or {}).get('valuation_questions'),
               'driver_requests': result.get('driver_requests')}
+    # Quotes can change the entry while exactly the same operating
+    # observations and tests are carried forward. Bind them by instrument.
+    for name, row in (fields['driver_requests'] or {}).items():
+        if isinstance(row, dict) and row.get('operating_test') and row.get('observed'):
+            fields['operating/'+name] = {k:v for k,v in row.items() if k not in
+                                         ('basis','entry','price','source','fee_exclusive_break_even')}
     # Prior hypotheses and observations can be folded only when both
     # were actually displayed together for a fresh assessment.
     if work['previous'].get('prior_tests'):
