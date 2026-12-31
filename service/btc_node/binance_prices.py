@@ -124,7 +124,7 @@ def _regular_close(row, cutoff, received_at, zone, *, confirmed_price=None):
     return _regular_print(row, cutoff, received_at, zone, confirmed_price=confirmed_price)
 
 
-def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intraday=False):
+def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intraday=False, account_only=False):
     try:
         meta = row['meta']
         period = meta['currentTradingPeriod']['regular']
@@ -145,7 +145,7 @@ def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intr
                 or (opened.hour, opened.minute, opened.second) != (9, 30, 0)
                 or closed > opened.replace(hour=16, minute=0) or fetched < horizon):
             return None
-        delayed = False
+        delayed, volume_conflict = False, None
         if intraday:
             quote = row['indicators']['quote'][0]
             if (bar != opened or not opened <= traded <= fetched < closed
@@ -175,9 +175,14 @@ def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intr
                         or meta.get('hasPrePostMarketData') is not True
                         or traded.replace(second=0) != closed.replace(second=0)
                         or len(volume) != len(times) or type(volume[-1]) is not int or volume[-1] <= 0
-                        or type(meta.get('regularMarketVolume')) is not int
-                        or volume[-1] != meta['regularMarketVolume']):
+                        or type(meta.get('regularMarketVolume')) is not int or meta['regularMarketVolume'] <= 0):
                     return None
+                if volume[-1] != meta['regularMarketVolume']:
+                    # Never confirm this close. For a separate account match only,
+                    # require the unadjusted price as well as the regular print.
+                    if not account_only or confirmed_price is None or prices[-1] is None:
+                        return None
+                    volume_conflict = {'bar': volume[-1], 'regular': meta['regularMarketVolume']}
                 delayed = True
             # Without a declared next open, stop at the earliest possible regular
             # opening. A later receipt can establish a holiday or changed session.
@@ -198,6 +203,7 @@ def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intr
                 return None
         return {'session': str(bar.date()), 'price_usd': str(price), 'as_of': stamp(traded),
                 'received_at': stamp(fetched), 'valid_until': stamp(until),
+                **({'volume_conflict': volume_conflict} if volume_conflict else {}),
                 **({'scheduled_close': stamp(closed)} if delayed else {})}
     except ERRORS:
         return None
@@ -334,8 +340,8 @@ def matched_account_prints(db, snapshot, marks, at):
     """Value a held US listing at a matching account print, never patch the bar.
 
     The ledger and public history can carry the same provider's timestamped
-    regular price even when the last daily bar is incomplete. These are two
-    reads, not two independent sources. No execution or proxy use.
+    regular price even with an incomplete daily bar or disputed volume.
+    These are two reads from one provider. No execution or proxy use.
     """
     result = {}
     mapped = (snapshot.get('bstocks') or {}).get('underlyings') or {}
@@ -344,7 +350,8 @@ def matched_account_prints(db, snapshot, marks, at):
         asset, missing = stock.get('symbol'), stock.get('missing_close')
         quote = marks.get(asset) or {}
         listing = mapped.get(token) or {}
-        if (not missing or stock.get('regular_close') or not quote.get('price') or not asset
+        session = missing or stock.get('last_session')
+        if (not session or stock.get('regular_close') or not quote.get('price') or not asset
                 or stock.get('currency') != 'USD' or quote.get('currency') != 'USD'
                 or token == asset or listing.get('market') != 'US' or listing.get('symbol') != asset
                 or quote.get('source') != equity_mark_url(asset)):
@@ -361,17 +368,20 @@ def matched_account_prints(db, snapshot, marks, at):
             row, = json.loads(document['content'])['chart']['result']
             meta = row['meta']
             if (meta['symbol'] != asset or meta['instrumentType'] != 'EQUITY' or meta['currency'] != 'USD'
-                    or meta['exchangeTimezoneName'] != 'America/New_York'
-                    or row['indicators']['quote'][0]['close'][-1] is not None):
+                    or meta['exchangeTimezoneName'] != 'America/New_York'):
+                continue
+            last = row['indicators']['quote'][0]['close'][-1]
+            if (last is None) != bool(missing) or (not missing and last != stock.get('close_usd')):
                 continue
             printed = _regular_print(row, snapshot['public_cutoff'], clock, ZoneInfo('America/New_York'),
-                                     confirmed_price=quote['price'])
-            if (not printed or printed['session'] != missing or millis(at) >= millis(printed['valid_until'])
+                                     confirmed_price=quote['price'], account_only=True)
+            if (not printed or (not missing and not printed.get('volume_conflict'))
+                    or printed['session'] != session or millis(at) >= millis(printed['valid_until'])
                     or millis(printed['as_of']) != millis(quote['as_of'])
                     or Decimal(printed['price_usd']) != Decimal(quote['price'])):
                 continue
             result[asset] = {**printed, 'source': proof, 'basis': 'ACCOUNT_VALUE_ONLY',
-                             'bar': 'INCOMPLETE', 'same_provider': True}
+                             'bar': 'INCOMPLETE' if missing else 'VOLUME_CONFLICT', 'same_provider': True}
         except ERRORS:
             continue
     return result

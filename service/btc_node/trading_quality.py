@@ -827,6 +827,8 @@ def _joint_cases(entry):
                     'asset': asset, 'other': other, 'amount': cash, 'currency': entry['currency'],
                     'period': entry['period'], 'paid_fee': item['paid_fee'], 'base': base,
                     'alone': single, 'joint': net, 'adverse': adverse, 'cost_basis': costs['cost_basis_id']}
+                if contrast := _decline_contrast(costs, asset, other, cash):
+                    rows[asset][cash][other]['shared_declines'] = contrast
     return rows
 
 
@@ -836,6 +838,33 @@ def _method_pending(check):
     if 'method_review_due' in check:
         return bool(check['method_review_due'])
     return len(check.get('periods') or ()) >= 2 and not check.get('new_comparisons')
+
+
+def _decline_contrast(costs, asset, other, cash):
+    """Actual shared declines can leave the entire basket on either side of cash."""
+    study = costs.get('matched_returns') or {}
+    if study.get('basis') != 'ADJUSTED_LEGS_SAME_EXIT_FEE' or costs.get('period') != 90:
+        return
+    rows = {}
+    for row in study['rows']:
+        if {asset, other} <= set(row['declined']) and cash in row['net_vs_cash']:
+            net = Decimal(row['net_vs_cash'][cash])
+            if abs(net) >= Decimal('0.005'):
+                rows[row['to']] = f'{net:+.2f}'
+    if rows and min(map(Decimal, rows.values())) < 0 < max(map(Decimal, rows.values())):
+        return rows
+
+
+def _decline_assessed(trial, outcome):
+    """Match two opposite signed examples to this exact pair and debit, not percentages."""
+    examples = (trial or {}).get('shared_declines') or {}
+    if not examples or not outcome:
+        return False
+    normalized = outcome.translate(str.maketrans('＋−－', '+--'))
+    tokens = re.findall(r'(?<![\d.])[+-]\s*\d+(?:\.\d+)?(?!\d|\.\d|\s*[%％])', normalized)
+    observed = {Decimal(re.sub(r'\s+', '', t)) for t in tokens}
+    signs = {Decimal(v) < 0 for v in examples.values() if Decimal(v) in observed}
+    return len(signs) == 2
 
 
 def joint_review(check, entry, second=False):
@@ -848,6 +877,9 @@ def joint_review(check, entry, second=False):
     previous = check.get('reviewed_joint') or {}
     if previous:
         current = rows.get(previous['amount'], {}).get(previous['other'])
+        if (current and current.get('shared_declines') and not previous.get('shared_declines')
+                and 'shared_declines' not in check.get('used_comparisons', ())):
+            return {k: sorted(v) for k, v in rows.items()}
         if current and current['cost_basis'] == previous['cost_basis'] and all(
                 (Decimal(current[k]) > 0, Decimal(current[k]) < 0) ==
                 (Decimal(previous[k]) > 0, Decimal(previous[k]) < 0) for k in ('base','alone','joint','adverse')):
@@ -972,6 +1004,77 @@ def _unmeasured_cost_interval(group):
         return '当前没有同量实付成本区间。历史实扣只是敏感性。在同样正常返还和固定成本下，先比较经济得失，再单列执行限制'
 
 
+_LOT_MONEY = r'(\d{1,12}\.\d{2,8})(?![\d%％])'
+_FLAT_PAIR = re.compile(r'(?:持平|平值|原价退出|同价退出|平价退出)(?:时|后)?(?:整组|整批)?'
+                        r'基础(?:净差)?约?([+\-−])' + _LOT_MONEY + r'(?:USDC|USDT)?[、，,/]压力(?:净差)?约?([+\-−])' + _LOT_MONEY)
+_EXIT_PAIR = re.compile(r'基础(?:打平)?(?:需|要)?(?:合计)?净回(?:至少|约|需)?' + _LOT_MONEY +
+                        r'(?:USDC|USDT)?[、，,/]压力(?:需)?(?:净回)?约?' + _LOT_MONEY)
+
+
+def _quoted_claim(group, trial):
+    """Only compare an explicit current lot or its paired scenarios, never an independent risk discount."""
+    first, unit = Decimal(trial['amount']), trial['currency']
+    sizes = {Decimal(c['amount']) for c in group.get('cases', []) if c.get('amount')} | {first}
+    flat = (trial.get('loss_test') or {}).get('changes') or {}
+    need = trial.get('required_net_exit') or {}
+    ex = group.get('exception') or {}
+    passages = [group.get(k) for k in ('reason', 'reconsider_when')]
+    for item in (ex, ex.get('if_clear'), ex.get('conflict'), group.get('recovery')):
+        if isinstance(item, dict):
+            passages.extend(v for v in item.values() if isinstance(v, str))
+
+    def wrong(numbers, amounts):
+        # Allow ordinary rounding at the precision of the statement.
+        return any(value is not None and abs(Decimal(raw) - Decimal(value)) >
+                   Decimal(5).scaleb(Decimal(raw).as_tuple().exponent - 1) + Decimal('0.0000005')
+                   for raw, value in zip(numbers, amounts))
+
+    lot = re.compile(r'(?<![\d.,+\-−])' + _LOT_MONEY + re.escape(unit) + r'(?:现价|原配比)?(首档|首批|档|试算)?')
+    for sentence in dict.fromkeys(_text(s) for s in passages if isinstance(s, str)):
+        for clause in re.split(r'[。！？\n]', sentence):
+            if re.search(r'前轮|上轮|此前|上次|原先|历史|昨日|旧档|旧价|原报价|假设另|若改|计划日|定投', clause):
+                continue
+            mentions_first = False
+            for match in lot.finditer(clause):
+                before = clause[:match.start()]
+                amount = Decimal(match[1])
+                marked = (match[2] or '').startswith('首') or before.endswith(('首批', '首档', '第一档'))
+                if not marked and not match[2]:
+                    continue
+                if amount not in ({first} if marked else sizes):
+                    return f'档位 {amount} {unit}'
+                mentions_first |= amount == first
+            if not mentions_first or re.search(r'相邻|次档|第二档|另档|安全边际|折让|缓冲|另计|额外成本|未计费', clause):
+                continue
+            for pick in _FLAT_PAIR.finditer(clause):
+                values = [(pick[k] + pick[k + 1]).replace('−', '-') for k in (1, 3)]
+                if wrong(values, (flat.get(k, {}).get('if_flat') for k in ('BASE', 'ADVERSE'))):
+                    return '未估腿同价退出时的整批净差'
+            for pick in _EXIT_PAIR.finditer(clause):
+                if wrong(pick.groups(), (need.get(k) for k in ('BASE', 'ADVERSE'))):
+                    return '打平所需的净回款'
+
+
+def _quoted_scope_issue(group):
+    trial = (group.get('entry_test') or {}).get('quoted_exit') or {}
+    if not trial.get('amount') or not trial.get('currency') or trial.get('basis') != 'SAME_VERIFIED_RATE_AND_FX':
+        return
+    if not (field := _quoted_claim(group, trial)):
+        return
+    flat = (trial.get('loss_test') or {}).get('changes') or {}
+    need = trial.get('required_net_exit') or {}
+    correction = f"首批试算的{field}与本次盘口不符。首档 {trial['amount']} {trial['currency']}"
+    if all(k in need and flat.get(k, {}).get('if_flat') for k in ('BASE', 'ADVERSE')):
+        correction += (f"。未估腿同价退出时，整批相对留存基础 {Decimal(flat['BASE']['if_flat']):+.2f}、"
+                       f"压力 {Decimal(flat['ADVERSE']['if_flat']):+.2f}，对应打平需净回 "
+                       f"{Decimal(need['BASE']):.2f}、{Decimal(need['ADVERSE']):.2f} {trial['currency']}")
+    return correction + '。按最新盘口重评收益、压力和条件分支，勿只换档位数字'
+
+
+def _entry_correction(group):
+    return _quoted_scope_issue(group) or fee_scope_issue(group) or _unmeasured_cost_interval(group)
+
+
 def fee_scope_issue(group):
     """Catch a historical net residual used verbatim as the all-in hurdle.
 
@@ -1074,7 +1177,7 @@ def issues(portfolio, members, *, at=None, observations=None):
             for name, group in data.get('topup', {}).get('groups', {}).items():
                 if missed := missed_exit_evidence(group):
                     errors.append('、'.join(missed) + ' 已有场内交易资料，按本组原件重核退出。兑换和赎回分别判断')
-                if correction := fee_scope_issue(group) or _unmeasured_cost_interval(group):
+                if correction := _entry_correction(group):
                     errors.append(name + ' ' + correction)
                 recovery = group.get('recovery') or {}
                 conditional = recovery.get('conditional') or {}
@@ -1577,7 +1680,7 @@ def _fee_corrections(db, current, reviews):
         if _unjustified_hurdle(group):
             checked[key] = {**reviews[key], 'pressure_review':
                             '上轮把压力打平当作首批门槛。先用当前小档核基础净差与留现，比较能承受的损失和错过的收益'}
-        if correction := fee_scope_issue(group) or _unmeasured_cost_interval(group):
+        if correction := _entry_correction(group):
             row = {**checked[key], 'fee_scope_correction': correction}
             # Reopen the sizing comparison without losing the original
             # question, test history, review dates or period count.
@@ -1905,7 +2008,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if key.startswith('topup/'):
             # This is one joint test for this basket, regardless of which
             # leg remains the focus of the next review.
-            seen.update({'paired_moves', 'two_leg_exit', 'single_risk'} & set(prior_review.get('used_comparisons', ())))
+            seen.update({'paired_moves', 'two_leg_exit', 'single_risk', 'shared_declines'} & set(prior_review.get('used_comparisons', ())))
             if ex.get('single_risk_ref'):
                 from .codec import identity
                 entry = row.get('entry_test') or {}
@@ -1932,6 +2035,8 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 used.add('single_risk_at_same_exit_fee')
             if joint:
                 used.add('paired_net')
+                if _decline_assessed(joint, outcome):
+                    used.add('shared_declines')
             if ex.get('two_leg_exit_ref'):
                 used.add('two_leg_exit')
             if ex.get('paired_moves_ref'):
@@ -1997,6 +2102,9 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 errors.append(key + ' 在正常返还和同档固定费用下重排首批与等待。按实测风险主动等待可用 WAIT 和 '
                               'risk_tradeoff，倾向有条件首批可核 reference_cash。仍相持才填 exception.risk_cash、'
                               'paired_with 和独立 outcome，说明单项与联动压力如何改变取舍')
+            elif joint.get('shared_declines') and 'shared_declines' not in seen and not _decline_assessed(joint, outcome):
+                errors.append(key + ' 相同两项下跌时整组有过相反结果。先重排首批与留现，缺实际费用单列。'
+                              '仍相持时在 outcome 引用 shared_declines 同档各一笔带正负号的净差，解释其余持仓的抵消与失效')
         # A new session or an edited "next" is not an analytical method.
         method_due = bool(second or (prior_review and _method_pending(prior_review)))
         method_changed = advanced
@@ -2144,6 +2252,12 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
             joint = joint_review(check, screen, second=bool(fresh and periods))
             if joint:
                 result[key].update(joint_review=joint, required_if_unresolved='exception.outcome')
+                if 'shared_declines' not in check.get('used_comparisons', ()):
+                    cases = _joint_cases(screen)[check['asset']]
+                    contrasts = {cash: {peer: t['shared_declines'] for peer, t in peers.items()
+                                        if t.get('shared_declines')} for cash, peers in cases.items()}
+                    if any(contrasts.values()):
+                        result[key]['shared_declines'] = {c: v for c, v in contrasts.items() if v}
                 action = 'CHANGE_METHOD'
         if _method_pending(check) and action not in ('SCHEDULED', 'CHANGE_METHOD'):
             result[key]['method_review_due'] = True
@@ -2593,7 +2707,7 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None, fu
     policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']},
               'account_view': account, 'fund_asks': fund_asks}
     paths = monthly_paths(result['weights'], amount, {'amount': amount})
-    study = planning_scenarios(policy, terms, paths, at)
+    study = planning_scenarios(policy, terms, paths, at, reference_stress=small is None)
     quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
     if quoted and (changes := _paid_loss_test(small, quoted)):
         quoted['loss_test'] = changes

@@ -122,23 +122,28 @@ def _open_risk_test(asset, legs, principal, fee):
     return rows
 
 
-def _isolated_costs(samples, study, weights):
-    """Stress one open risk using actual leg principals at each all-in debit.
+def _isolated_costs(samples, study, weights, drivers):
+    """Stress one leg using actual principals at each all-in debit.
 
     Cash retained under a smaller choice stays at par. Do not interpolate a
     fee, blend two schedules at one debit, or compare dissimilar allocations.
     """
     from .codec import identity
     from .trading_decisions import _amount_text as amount
-    if (not samples or len({key[0] for key in samples}) != len(samples)
-            or not any(v.get('single_risk_at_same_exit_fee') for v in samples.values())):
+    drivers = sorted(set(drivers).intersection(weights))
+    if not drivers:
         return {}
     rows, paired, terms = {}, {}, []
+    distinct = len({key[0] for key in samples}) == len(samples)
     for (cash, charges), item in sorted(samples.items()):
         fees = dict(charges)
         principal = {a: cash * Decimal(str(w)) / 100 - fees[a] for a, w in weights.items()}
         terms.append((item['cash'], {a: amount(fees[a]) for a in sorted(fees)}))
-        for asset in item.get('single_risk_at_same_exit_fee', {}):
+        item['single_risk_at_same_exit_fee'] = {
+            a: _open_risk_test(a, study['legs'], principal, sum(fees.values())) for a in drivers}
+        if not distinct:
+            continue
+        for asset in drivers:
             # Gross percentages are the original unrounded legs of this
             # same study. Never subtract the displayed, rounded thresholds.
             net = sum(paid * Decimal(study['legs'][a]['gross_pct']['adverse' if a == asset else 'base']) / 100
@@ -162,12 +167,61 @@ def _isolated_costs(samples, study, weights):
                     shifts[other] = amount(net + move)
             if shifts:
                 paired.setdefault(asset, {})[item['cash']] = shifts
+    if not distinct:
+        return {}
     return {'isolated_net': rows, **({'paired_net': paired} if paired else {}), 'cost_basis_id': identity(
         study.get('basis'), study['currency'], study['period'], terms,
         {a: [amount(Decimal(str(w))), study['legs'][a].get('valuation')] for a, w in weights.items()})}
 
 
-def purchase_costs(account, weights, study, at, *, open_risks=()):
+def _common_returns(histories, weights, samples, at):
+    """Replay each historical debit on identical completed intervals across every leg."""
+    from datetime import date
+    from .codec import utc
+    from .trading_decisions import _amount_text as amount
+    if (not histories or histories.keys() != weights.keys() or len(weights) < 2
+            or len(samples) != len({cash for cash, _ in samples})):
+        return {}
+    changes, sources = {}, {}
+    for asset, history in histories.items():
+        if (not history or history.get('metric') != 'adjusted_return' or history.get('unit') != 'PERCENT'
+                or not history.get('periods') or not history.get('source')):
+            return {}
+        if not isinstance(history['periods'], list) or not all(isinstance(r, dict) for r in history['periods']):
+            return {}
+        latest = history['periods'][0]
+        if (history.get('period') != [latest.get('from'), latest.get('to')]
+                or (history.get('value') or {}).get('total_return_pct') != latest.get('total_return_pct')
+                or history['source'] in sources.values()):
+            return {}
+        seen, end = {}, utc(at).date()
+        for row in history['periods']:
+            try:
+                first, last = date.fromisoformat(row['from']), date.fromisoformat(row['to'])
+                pct = Decimal(str(row['total_return_pct']))
+            except (InvalidOperation, TypeError, KeyError, ValueError):
+                return {}
+            if last > end or not 90 <= (last - first).days <= 97 or not pct.is_finite() or pct <= -100:
+                return {}
+            seen[row['from'], row['to']] = pct
+            end = first
+        changes[asset], sources[asset] = seen, history['source']
+    periods = sorted(set.intersection(*(set(s) for s in changes.values())), reverse=True)
+    if len(periods) < 2:
+        return {}
+    rows = []
+    for dates in periods:
+        net = {}
+        for (cash, charges), item in sorted(samples.items()):
+            fees = dict(charges)
+            gain = sum((cash * Decimal(str(w)) / 100 - fees[a]) * changes[a][dates] / 100 for a, w in weights.items())
+            net[item['cash']] = amount(gain - 2 * sum(fees.values()))
+        rows.append({'from': dates[0], 'to': dates[1], 'declined': sorted(a for a in changes if changes[a][dates] < 0),
+                     'net_vs_cash': net})
+    return {'matched_returns': {'basis': 'ADJUSTED_LEGS_SAME_EXIT_FEE', 'sources': sources, 'rows': rows}}
+
+
+def purchase_costs(account, weights, study, at, *, open_risks=(), histories=None, stress_candidates=()):
     """Reprice actual all-in allocations with the frozen scenario returns.
 
     Keep only a complete, same-weight, same-settlement-currency basket. A
@@ -225,18 +279,27 @@ def purchase_costs(account, weights, study, at, *, open_risks=()):
             samples[key] = {'cash': amount(cash), 'principal': amount(cash - buy),
                             'paid_fee': amount(buy), 'observations': 0,
                             'last': charge['through'], 'scenarios': scenarios}
-            if open_risks:
-                samples[key]['single_risk_at_same_exit_fee'] = {
-                    asset: _open_risk_test(asset, legs, principal, buy)
-                    for asset in sorted(open_risks) if asset in principal}
         sample = samples[key]
         sample['observations'] += 1
         sample['last'] = max(sample['last'], charge['through'], key=millis)
     if samples:
         sizes = [samples[k] for k in sorted(samples)]
         _entry_sensitivity(sizes)
+        observed = _common_returns(histories, weights, samples, at) if study['period'] == 90 else {}
+        drivers = set(open_risks)
+        if not drivers and observed and stress_candidates:
+            # At a reference entry an intact thesis can still lose money. Use
+            # only actual declines at the latest *common* horizon to choose
+            # which legs to stress. The shocks themselves remain those of
+            # the independent holding analysis, not the historical losses.
+            last = observed['matched_returns']['rows'][0]
+            drivers = set(last['declined']).intersection(stress_candidates)
+            if drivers:
+                observed['stress_from_declines'] = {'asset_period': [last['from'], last['to']],
+                                                     'assets': sorted(drivers)}
+        contrasts = _isolated_costs(samples, study, weights, drivers)
         return {'basis': 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY', 'currency': study['currency'],
-                'period': study['period'], 'sizes': sizes, **_isolated_costs(samples, study, weights)}
+                'period': study['period'], 'sizes': sizes, **contrasts, **observed}
 
 
 def observations(policy, basket, at, books=None):

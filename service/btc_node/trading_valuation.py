@@ -97,7 +97,10 @@ def _historical_comparison(asset, history, snapshot, at):
     paid = [x for x in history.get('distributions', ()) if period['from'] < x['ex_date'] <= end]
     if paid:
         data['last_distribution'] = max(paid, key=lambda x: x['ex_date'])
+    # The same completed, adjusted series can test common basket moves
+    # without fetching again or adding distributions a second time.
     return {'source': history.get('periods_source') or history['source'], 'metric': 'adjusted_return', 'unit': 'PERCENT',
+            **({'periods': history['periods']} if len(history['periods']) > 1 else {}),
             'period': [period['from'], end], 'value': data}
 
 

@@ -689,9 +689,9 @@ def _planning_leg(source, value, asset, at):
     return leg
 
 
-def planning_scenarios(policy, inputs, paths, at):
+def planning_scenarios(policy, inputs, paths, at, *, reference_stress=False):
     """Keep the public estimate and reprice the private choice as one basket."""
-    reference = _scenarios(policy, inputs, paths, at)
+    reference = _scenarios(policy, inputs, paths, at, reference_stress=reference_stress)
     asks = policy.get('fund_asks')
     weights = policy['inputs']['weights']
     if not asks or asks.keys() != weights.keys() or policy.get('currency') not in ('USD', 'USDC', 'USDT'):
@@ -710,7 +710,8 @@ def planning_scenarios(policy, inputs, paths, at):
                 mark['observed_ms'] < old.get('observed_ms', 0) or millis(at) >= millis(mark['valid_until'])):
             return reference
         terms[key] = {**value, 'planning_mark': mark}
-    live = _scenarios(policy, terms, paths, at, basis='FUND_SESSION_ASK_BEFORE_COSTS')
+    live = _scenarios(policy, terms, paths, at, basis='FUND_SESSION_ASK_BEFORE_COSTS',
+                      reference_stress=reference_stress)
     if live.get('gap') or live.get('unpriced') or live.get('covered_weight_pct') != '100':
         return reference
     # Separate the effect of changing the price from the effects of fees
@@ -734,7 +735,7 @@ def planning_scenarios(policy, inputs, paths, at):
     return {**live, 'fund_repricing': change}
 
 
-def _scenarios(policy, inputs, paths, at, *, basis='FROZEN_REFERENCE_BEFORE_COSTS'):
+def _scenarios(policy, inputs, paths, at, *, basis='FROZEN_REFERENCE_BEFORE_COSTS', reference_stress=False):
     """Reference sensitivities before fees. No plan-date book, cash yield or probability is implied."""
     weights = policy['inputs']['weights']
     unit = policy['currency']
@@ -791,7 +792,18 @@ def _scenarios(policy, inputs, paths, at, *, basis='FROZEN_REFERENCE_BEFORE_COST
     open_risks = {asset for asset, leg in known.items()
                   if (inputs[leg['valuation']].get('holding_case') or {}).get('state') == 'OPEN_RISK'
                   and 'risk_value' not in leg.get('gross_pct', {})}
-    if check := purchase_costs(policy.get('account_view'), weights, result, at, open_risks=open_risks):
+    histories = {asset: inputs[leg['valuation']].get('historical_comparison') for asset, leg in known.items()
+                 if inputs[leg['valuation']].get('assets') == [asset]}
+    candidates = set()
+    if reference_stress and not open_risks:
+        for asset, leg in known.items():
+            source = inputs[leg['valuation']]
+            holding = source.get('holding_case') or {}
+            if (holding.get('state') == 'INTACT' and holding.get('observation') and source.get('price_implication')
+                    and 'gross_pct' in leg and Decimal(leg['gross_pct']['adverse']) < 0):
+                candidates.add(asset)
+    if check := purchase_costs(policy.get('account_view'), weights, result, at, open_risks=open_risks,
+                               histories=histories, stress_candidates=candidates):
         result['purchase_costs'] = check
     return result
 
@@ -867,10 +879,12 @@ def measured_risk_legs(study, inputs, amount):
     if not size or Decimal(size['adverse']['covered_change']) >= 0:
         return {}
     result = {}
+    history = (study.get('purchase_costs') or {}).get('stress_from_declines') or {}
     for asset, leg in study.get('legs', {}).items():
         source = inputs.get(leg['valuation']) or {}
         case = source.get('holding_case') or {}
-        if (case.get('state') == 'OPEN_RISK' and case.get('observation') and source.get('price_implication')
+        stress = case.get('state') == 'INTACT' and asset in history.get('assets', ())
+        if ((case.get('state') == 'OPEN_RISK' or stress) and case.get('observation') and source.get('price_implication')
                 and 'gross_pct' in leg and Decimal(leg['gross_pct']['adverse']) < 0):
             result[asset] = leg['valuation']
     return result
