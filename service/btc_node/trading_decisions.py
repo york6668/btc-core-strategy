@@ -1640,6 +1640,41 @@ def _bind_monthly_spot(comparison, view):
     comparison['current_spot'] = view
 
 
+def displayed_scenario_pair(text, amount, unit, base, stress, *, historical=None):
+    """Only recognize a fully labelled, signed pair on the one stated principal.
+
+    This is a rendering check, never evidence for a choice. Multiple lots,
+    percentages, unsigned levels and opposing estimates need the full table.
+    """
+    text = re.sub(r'\s+', '', text).translate(str.maketrans('＋−－', '+--'))
+    if not text or not amount or not unit:
+        return False
+    currency = re.escape(unit)
+    principal = _amount_text(Decimal(amount))
+    sized = re.escape(principal) + (r'0*' if '.' in principal else r'(?:\.0+)?')
+    marker = re.search(r'(?<![\d.+-])' + sized + currency + r'(?![A-Z])', text)
+    if not marker or re.search(r'其他档|另一档|更大|加倍|翻倍|另投|大档|每股|每份|若改投', text):
+        return False
+    # A second principal before the payoffs makes the attribution ambiguous.
+    signed = r'[+-]\d+\.\d{2,}(?![\d.%％]|[Bb][Pp])'
+    money = r'(?:' + currency + r')?(?![A-Za-z])'
+    values = list(re.finditer(signed + money, text))
+    if len(values) != (3 if historical is not None else 2):
+        return False
+    principals = re.findall(r'(?<![\d.+-])\d+(?:\.\d+)?(?:USDC|USDT|USD)(?![A-Z])', text[:values[-1].start()])
+    if len(principals) != 1 or values[0].start() < marker.end():
+        return False
+
+    def shown(label, expected, start):
+        results = list(re.finditer(label + r'(' + signed + ')' + money, text[start:]))
+        return (len(results) == 1 and Decimal(results[0][1]) != 0
+                and results[0][1] == f'{Decimal(expected):+.2f}')
+
+    return (shown(r'基础(?:情景)?(?:净差|差额)?(?:约|为)?', base, marker.end())
+            and shown(r'压力(?:情景)?(?:净差|差额)?(?:约|为)?', stress, marker.end())
+            and (historical is None or shown(r'历史[^。！？；\d+-]{0,14}反例(?:同档)?', historical, marker.end())))
+
+
 def _monthly_rationale(policy, judgement, reason):
     """Use the actual runner-up, direction, cash return and fees of the frozen decision."""
     comparison = judgement['comparison_at_price']
@@ -1738,14 +1773,46 @@ def allocation_decision_text(payload, *, base=None):
     return monthly_decision_text(choice)
 
 
+def monthly_explanation(choice):
+    """Present the same comparison once. Do not edit the adopted rationale."""
+    reason = choice['reason']
+    comparison = choice.get('comparison_at_price') or {}
+    study = comparison.get('risk_tradeoff') or {}
+    why, unit = study.get('why'), study.get('currency')
+    runner = choice.get('runner_up_amount')
+    if (choice.get('amount') != '0' or not runner or not why or not unit or reason.count(why) != 1
+            or re.search('相对|少投|差额|留现|费后|净差', why)):
+        return reason
+    # The observed profit of investing and the cost of skipping are
+    # opposite signs of one comparison only at the same horizon and cost.
+    tests = {c['report_as']: c for c in comparison.get('cases', []) if c.get('report_as')}
+    if tests.keys() != {'BASE','STRESS'}:
+        return reason
+    for case in tests.values():
+        if (case.get('price_window') or case.get('net_returns') or case.get('cash_pct') is None
+                or Decimal(case['cash_pct']) or any(Decimal((case.get('costs') or {}).get(k,'1')) for k in ('0',runner))
+                or (case.get('selected_minus') or {}).get(runner,{}).get('net') is None):
+            return reason
+    base, stress = (-Decimal(tests[k]['selected_minus'][runner]['net']) for k in ('BASE','STRESS'))
+    if not displayed_scenario_pair(why, runner, unit, base, stress):
+        return reason
+    # Remove only the exact generated sentence, never an authored passage.
+    generated = _monthly_rationale({'currency': unit}, choice, '')
+    if not generated or reason.count(generated) != 1 or reason.index(generated) < reason.index(why) + len(why):
+        return reason
+    scope = '，仅计可估值部分' if comparison.get('gap') else ''
+    return reason.replace(generated, '', 1).replace(why, f'以下是投入相对留现的费前差额{scope}。' + why, 1)
+
+
 def monthly_decision_text(choice):
     if 'planned_date' in choice:
         comparison = choice.get('comparison_at_price') or {}
         research = comparison.get('paths', {}).get('research')
+        reason = monthly_explanation(choice)
         if not research:
-            return choice['reason']
+            return reason
         amount = _amount_text(sum(Decimal(x) for x in research['assets'].values()))
-        text = choice['reason'] + ' 仅作对照，改配后合计 ' + amount + '，' + comparison['research_reason']
+        text = reason + ' 仅作对照，改配后合计 ' + amount + '，' + comparison['research_reason']
         spot = comparison.get('current_spot', {})
         change = spot.get('full_minus', {}).get('research', {})
         if change.get('net_quantity'):

@@ -47,7 +47,12 @@ def checked_real_yield(db, observation, at):
         raise ValueError('use the exact FRED source and its original receipt time')
     query = original_query(original)
     measured = real_yield(project(original, query), source, meta['known_at'])
-    if not measured or observation != measured:
+    # The author must cite the receipt and its exact reading. The unit
+    # and both clocks are deterministic metadata from that same receipt.
+    # Never repair a supplied mismatch or select another observation.
+    if (not measured or not {'metric', 'source', 'value'} <= observation.keys()
+            or not observation.keys() <= measured.keys()
+            or any(value != measured[key] for key, value in observation.items())):
         raise ValueError('核原件 real_yield 的 DFII10 数值、单位、实际日期和取得时点。不要用请求结束日补缺')
     return measured
 

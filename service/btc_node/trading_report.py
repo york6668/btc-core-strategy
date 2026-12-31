@@ -469,14 +469,21 @@ def terminal_amount_action(condition, unit):
         r'(?P<value>\d+(?:,\d{3})*(?:\.\d+)?)\s*' + re.escape(unit) + '$', condition)
 
 
-def allocation_repetitions(document):
+def allocation_repetitions(document, *, members=()):
     """Inspect only visible allocation lines. Do not compare different groups or the lead."""
-    from .trading_proportional import action_text
+    from .trading_decisions import monthly_explanation
+    from .trading_proportional import _basket_explanation, action_text
+    from .trading_quality import risk_text
+    choices = {m['subject']: m['result'] for m in members if m.get('subject') and m.get('result')}
     allocation = displayed_modules(document)['allocation']
     issues = []
     for item, term in document.get('allocation_terms', {}).items():
         text = allocation.get(item, '')
+        choice = choices.get(item) or {}
         if term.get('kind') == 'MONTHLY' and (unit := term.get('currency')):
+            if (choice.get('reason') and choice['reason'] in text
+                    and monthly_explanation(choice) != choice['reason']):
+                issues.append(f'allocation.{item} 同期投入与留现的同笔费前差额正反各列一次')
             for match in re.finditer(r'[，,]\s*改为\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*'
                                      + re.escape(unit) + r'(?=[。！？\n]|$)', text):
                 action = terminal_amount_action(text[:match.start()].rstrip(), unit)
@@ -494,7 +501,14 @@ def allocation_repetitions(document):
             continue
         markers.sort()
         for (start, group), (end, _) in zip(markers, markers[1:] + [(len(text), None)]):
-            units = [line.strip() for line in sentences(text[start:end])]
+            passage = text[start:end]
+            row = ((choice.get('topup') or {}).get('groups') or {}).get(group) or {}
+            risk = (row.get('recovery') or {}).get('risk_tradeoff')
+            if risk and risk_text(risk) in passage:
+                reason = _basket_explanation(row)
+                if reason in passage and risk_text(risk, explanation=reason).startswith(reason + ' '):
+                    issues.append(f'allocation.{item}.{group} 已在本组理由说明的同档测算重复出现')
+            units = [line.strip() for line in sentences(passage)]
             if any(units[i:i+n] == units[i+n:i+2*n]
                    for i in range(len(units)) for n in range(1, (len(units)-i)//2 + 1)):
                 issues.append(f'allocation.{item}.{group} 同一补仓理由连续出现')

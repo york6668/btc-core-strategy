@@ -1347,7 +1347,11 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             if link.get('channel') == 'PRIVATE_PAGE':
                 published = Entities(db).get('DELIVERY', link['report_id'])['payload']
                 if published.get('run_ref') == run_ref and published.get('document'):
-                    copy_issues.extend(allocation_repetitions(published['document']))
+                    # Only the members frozen into this exact published text.
+                    # A later plan can have different payoffs for the same amount.
+                    members = (db.value(row['digest'])['payload'] for row in published.get('decisions', ())
+                               if row.get('kind') == 'PLAN' and row.get('object_id') != trading_portfolio.OBJECT_ID)
+                    copy_issues.extend(allocation_repetitions(published['document'], members=members))
         if copy_issues:
             errors.append('REPORT_COPY_REPEATED')
     page_notices = [delivery.publication.notification(db, item['report_id']) for item in receipt['receipt_links']

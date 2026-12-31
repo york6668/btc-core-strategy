@@ -670,7 +670,7 @@
       if (!/^[a-z_]+$/.test(method) || !params || Array.isArray(params) || typeof params !== 'object')
         throw Error('supply the short method name and a parameter object');
       const daily = method==='day_window' || method==='day_record';
-      const read = readable.includes(method) || ['rejected_input','portfolio_input','day_window'].includes(method);
+      const read = readable.includes(method) || ['rejected_input','portfolio_input','market_input','day_window'].includes(method);
       if (read ? label !== undefined : !/^[a-zA-Z0-9_-]{1,64}$/.test(label ?? ''))
         throw Error(read ? 'no write identity on reads' : 'stable operation label required');
       const verifying = method === 'verify_scope';
@@ -1590,7 +1590,22 @@
       return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
         listedMinutes:{value:listedMinutes},closes:{value:closes},distributions:{value:distributions},
         priorUnpricedStates:{value:view.work.valuation_review?.prior_unpriced_states || {}},
-        priors:{value:priors},asks:{value:asks},index:{value:index}});
+        priors:{value:priors},asks:{value:asks},index:{value:index},
+        // One optional read of the valuation originals. Use the same
+        // filtered premises and verified quotes as the direct accessors.
+        valuationInputs:{get:()=>{
+          if (series.length) return inputs(view).valuationInputs;
+          const w=view.work;
+          const sources=w.run_originals?.sources || [];
+          return {key:view.changes?.key,market_cutoff:view.market_cutoff,
+            review:pick(w.valuation_review || {},['mode','reviewable','products','reuse_gaps_with_review']),
+            current:{calculated,closes,distributions,asks,underlyings,listed_minutes:originals.listed_minutes,
+              books:w.live_books,series:seriesWithEvidence,market:originals.market,
+              rate_expectation_to_check:w.review?.rate_expectation_to_check,
+              sources:sources.map(x=>pick(x,['source','digest','observed_at','known_at']))},
+            priors,assessments:w.previous.assessments,previous_rate:w.previous.rate_expectation,
+            read:'priors 只作原假设对照。是否能沿用逐项核 review。不适用的附加 evidence 省略，不传 undefined。缺失的必要依据另补。宏观计价按原时点，不能用当前利率代替。'};
+        }}});
     }
     // This is an index of the current public material, not a list of
     // eligible trades. A quote, a security and its token are different.
@@ -1917,7 +1932,7 @@
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
           'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','pressure_review','joint_review','shared_declines','method_review_due','working_capital_review','balance_review']);
-      return {read:'同一批只读一次。首读含 before_pricing、方法和字段。合读用 32000 输出预算。核明工作键后，按需选组、金额、保护和近期窗口。'+
+      return {read:'首读取个人材料的单元保留 32000 输出预算。若 before_pricing 截断，仅补 (await h.brief(p)).before_pricing，原键已有 x.before 时直接用它。核明工作键后，按需选组、金额、保护和近期窗口。'+
           'const x=await h.pricing(标签,s.key,所选项);const page=x.reading;text(page);if(page.portfolio)text((await h.reviews(x.p)).summary)。'+
           '有 next 按指引续读组合与外部意见，避免重取报价。所有原项在 x.decision。',
         ...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
@@ -2172,10 +2187,10 @@
           '首档压力 '+signed(c.scenarios.ADVERSE.net_minus_cash)+'，最强反例 '+signed(c.countercase.net_minus_cash)+
           (c.countercase.from ? ' 取自 '+c.countercase.from+' 同窗联动。' : ' 取自基础情景。')+
           '用这两个带正负号的净差（可到分）和独立经济理由重排。主动等待可用 WAIT、首档 recovery.alternative_pct、'+
-          'basis 引 lot_drivers、risk_tradeoff 的 why、countercase、residual、flip。'+
+          'basis 引 lot_drivers、risk_tradeoff 的 why、countercase、residual、flip。将上述正负净差与打平依据放 residual，why 和 countercase 分析原因，不抄算式。'+
           (more && Number(base.net_minus_cash)>0 && Number(more.scenarios.ADVERSE.net_minus_cash)<Number(c.scenarios.ADVERSE.net_minus_cash) ?
           '若愿优先承担这一档风险，持有完好、同费原价返还等条件合理且余款能供两档，'+
-          '可用 UNRESOLVED 仅保留执行限制。给 recovery.basis 引 lot_drivers、recovery.quoted_first={amount,more,less,balance}。'+
+          '首选 ADD 和条件金额单独保留，未能确认执行时仅组层执行金额用 UNRESOLVED。给 recovery.basis 引 lot_drivers、recovery.quoted_first={amount,more,less,balance}。'+
           'more 和 less 引未估资产的两项 observations，balance 和组层 size_reason 分析两侧、为何不扩大金额和失效点。无 exception，不占款。' : '')+
           '仍相持时当轮就在 exception.outcome 和 countercase 核两侧净差及足以翻转的依据。原价退出不代表预测。'};
     }
@@ -2435,7 +2450,7 @@
           'countercase 写最强反证，tradeoff 比较净退出、改用资金与放弃的收益，分别区别于改判条件和持有理由。' +
           'comparison_review.reassess 中上次跨持仓共用整套判断的项，按各自底层经营、收益来源和退出净值重评。shared_tradeoff 提示跨标的共用资金取舍。重比持有收益来源与同量减少能释放的净额，保留成立的共同依据。same_index 只共用指数冲击，各自核费用、数量及退出。' +
           (view.work.spot?.assessment_scope?.by_unit ?
-            'by_unit 区分未确认余额与已核余额但退出受限。HOLD 或 PREFER_REDUCTION 用 UNIT_VALUE、source、minimum_net_per_unit_usd、robustness、report_impact，不给 release 或数量。' : '') +
+            'by_unit 区分未确认余额与已核余额但退出受限。同一事件、同一影响的多项可共同署名写同一句 report_impact，逐项判断和门槛分开。HOLD 或 PREFER_REDUCTION 用 UNIT_VALUE、source、minimum_net_per_unit_usd、robustness、report_impact，不给 release 或数量。' : '') +
           '其余非现货倾向减少但执行受限时用 PREFER_REDUCTION，给 release={route,quantity,minimum_net_usd}、robustness 和 report_impact，核放弃用途和最低净额。未决可省略 report_impact，由实际冲突和改判点生成。index_proxy 仅共用同指数变动率，须分别核两份盘中同刻标价或同日收盘。' +
           'review_due 或原件变化时复核，来源见 work.spot.open_questions。' +
           (view.work.spot?.assessment_scope?.mark_limits ?
@@ -2458,7 +2473,7 @@
           'risk_tradeoff 仅用 measured_risk_sources。足额承受风险写 risk_acceptance 和条件金额。净差法可用 OPEN_RISK 或 matched_risk_sources 的两段同窗实测，核少投避损、错过收益和未估部分打平点。',
         topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。部分成员已有持有依据时可选 PARTIAL。缺完整净价而有费前或部分测算时可省 value，按实测归入 BEFORE_COSTS 或 COVERED_ONLY。' +
           '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
-          '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价按每百单位比较。未知不支持暂停。',
+          '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价按每百单位比较。未知不支持暂停。数值由系统展示一次，why 和 countercase 解释取舍。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
         methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
           ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',
@@ -2575,7 +2590,7 @@
         next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
           '原股用 i.underlyings[代币]。同分钟四项齐全才有 i.listedMinutes[代币]。名单看 listed_minutes，空表不取该项。' +
           'menu.research_pairs 已去重合并 prior_public_pairs 和现有股票代币交易对。先核覆盖和有效期，按需一次选取。仅用本轮 live_books 定价。'+
-          '读全本段后用 90000 毫秒和 32000 输出预算，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。'+
+          '读全后首行 // @exec: {\"yield_time_ms\":120000,\"max_output_tokens\":32000}。若需 functions.wait，每次保留 max_tokens:32000，尤其收盘整点。const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。'+
           '一次看全变动页。只列键名会漏过已压缩的补证和逐项引用。' +
           '无需取价时沿用 v。上段截断用 h.brief(o) 补。入口读全后不重取项目、闭环、决定。查单节用 h.guide("决定/存量现货和改判条件")。'};
       // Compact only the displayed first page. Keep the full references
@@ -2737,7 +2752,7 @@
             read:'const i=h.inputs(v)。已核常规收盘 reference 用 i.closes[代码]。按最近分派分析时 holding_case.observation 用 i.distributions[代码]。'+
               '不能重复加到复权收益，也不能用收盘价本身解释持有。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
               'OPEN_RISK 分开估 adverse ≤ risk_value ≤ base。更差的叠加压力另核 adverse。若给范围，adverse=ranges.adverse.low。'+
-              '核原价 i.asks、原假设 i.priors、计算值 i.calculated 和 sheet.valuation_review；完整行情见 h.sheet(v)。'};
+              '提交前如需补核，单次 text(i.valuationInputs) 合看原假设、原股、本次有效报价和实测，用同一个 h.get(\"public\")。完整行情见 h.sheet(v)。'};
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
           ...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
@@ -3741,7 +3756,16 @@
         throw Error('check the current public worksheet and registered originals before adoption. Do not resubmit');
       return {view,evidence};
     }
-    function market(label, key, body) {
+    async function market(label, key, body) {
+      try {
+        return await submitMarket(label,key,body);
+      } catch (e) {
+        if (e.state!=='NOT_SUBMITTED' || e.key!=='market' || !body?.result?.valuations ||
+            (Object.hasOwn(body,'work') && body.work!==key)) throw e;
+        return retainPreflight(e,'market',label,key,omit(body,['work']));
+      }
+    }
+    function submitMarket(label, key, body) {
       if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
       for (const [i,ref] of (body.evidence || []).entries()) {
         if (!['BLOB','OBSERVATION','ENTITY'].includes(ref?.type))
@@ -4772,8 +4796,23 @@
       const draft=copyFields(body,[]);
       return {body:draft,...(missing_fields.length ? {missing_fields} : {})};
     }
-    async function unsubmitted(label) {
+    async function unsubmitted(label,stage) {
+      const market = load(id('market-draft:'+label));
       const digest = load(id('preflight:'+label));
+      if (stage===undefined && market && digest)
+        throw Error('同名草稿分别使用 h.unsubmitted(标签,"market") 和 h.unsubmitted(标签,"portfolio")。');
+      if (stage==='market' || (stage===undefined && market)) {
+        if (!market || load(id('hourly:'+pin.run_id+':market:'+label)))
+          throw Error('仅恢复本轮尚未提交的市场输入。已发起操作先查原回执。');
+        const {key,body,missing_fields=[],validation=[]} = await request('market_input',{label,digest:market});
+        const view=await get('public');
+        if (view.changes?.key!==key || view.changes.expired || view.changes.refresh_required || view.market_binding)
+          return {view,previous_input:body,missing_fields,validation,original_key:key,action:'REASSESS',
+            next:'先核市场是否已冻结。未冻结时按当前工作表和新增证据重评，旧稿只用于定位原问题。'};
+        return {view,key,body,missing_fields,validation,
+          review:'逐项核 missing_fields 和 validation。由 h.inputs(view) 核实证据，不能用空值填补。'};
+      }
+      if (stage!==undefined && stage!=='portfolio') throw Error('choose market or portfolio');
       if (!digest || load(id('hourly:'+pin.run_id+':portfolio_decision:'+label)))
         throw Error('仅恢复本轮尚未提交的组合输入。已发起操作先查原回执。');
       const {key,body,missing_fields=[],validation=[]} = await request('portfolio_input',{label,digest});
@@ -4844,27 +4883,35 @@
         return await submitPortfolio(label,key,body);
       } catch (e) {
         if (e.state!=='NOT_SUBMITTED' || !['portfolio_decision','decision'].includes(e.key) ||
-            !/^[A-Za-z0-9_-]{1,64}$/.test(label ?? '') || !/^[a-f0-9]{64}$/.test(key ?? '') ||
-            !body?.choice || !body.spot_discipline || load(id('hourly:'+pin.run_id+':portfolio_decision:'+label)))
-          throw e;
-        store(id('preflight:'+label),null);
-        let digest, repeat='';
-        try {
-          // Keep the original diagnostics with this exact private input. The
-          // recovery handle in functions.store contains only its digest.
-          const validation=e.validation || [e.message.replace(/^(?:portfolio_decision|decision) NOT_SUBMITTED /,'')];
-          const saved=await request('portfolio_input',{label,key,...preflightCopy(body),validation});
-          digest=saved.digest;
-          repeat=repeatSignal(saved);
-        } catch (_) { /* the original preflight failure remains authoritative */ }
-        if (!/^[a-f0-9]{64}$/.test(digest ?? '')) {
-          throw error(e.state,e.key,'预检未保留输入，按本轮工作表核对。'+e.message);
-        }
-        store(id('preflight:'+label),digest);
-        throw error(e.state,e.key,"草稿已保留。取 const d=await h.unsubmitted('"+label+
-          "')，先读 d.validation 和 d.missing_fields。如 d.action 为 REASSESS 按新证据重评，否则核 d.focus 成员下标、持仓名和观测键，修订 d.body，再用新标签交 h.portfolio。"+repeat+
-          e.message.replace(/^(?:portfolio_decision|decision) NOT_SUBMITTED /,''));
+            !body?.choice || !body.spot_discipline) throw e;
+        return retainPreflight(e,'portfolio',label,key,body);
       }
+    }
+    async function retainPreflight(e,stage,label,key,body) {
+      const market=stage==='market';
+      const method=market ? 'market' : 'portfolio_decision';
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(label ?? '') || !/^[a-f0-9]{64}$/.test(key ?? '') ||
+          load(id('hourly:'+pin.run_id+':'+method+':'+label))) throw e;
+      const handle=id((market ? 'market-draft:' : 'preflight:')+label);
+      store(handle,null);
+      let digest, repeat='';
+      const detail=e.message.replace(/^(?:portfolio_decision|decision|market) NOT_SUBMITTED /,'');
+      try {
+        // Private run-work holds the entire editable input. The client
+        // stores only the digest, bound to the original stage and label.
+        const validation=e.validation || [detail];
+        const saved=await request(stage+'_input',{label,key,...preflightCopy(body),validation});
+        digest=saved.digest;
+        repeat=repeatSignal(saved);
+      } catch (_) { /* the original preflight failure remains authoritative */ }
+      if (!/^[a-f0-9]{64}$/.test(digest ?? ''))
+        throw error(e.state,e.key,'预检未保留输入，按本轮工作表核对。'+e.message);
+      store(handle,digest);
+      const suffix=market ? "','market')" : "')";
+      const action=market ? '核缺失字段的原件，修订 d.body，再用新标签交 h.market。' :
+        '核 d.focus 成员下标、持仓名和观测键，修订 d.body，再用新标签交 h.portfolio。';
+      throw error(e.state,e.key,"草稿已保留。取 const d=await h.unsubmitted('"+label+suffix+
+        "，先读 d.validation 和 d.missing_fields。如 d.action 为 REASSESS 按新证据重评，否则"+action+repeat+detail);
     }
     function timingIssues(body, rules) {
       if (!rules) return [];

@@ -774,30 +774,36 @@ def _read_work(root, run, native, origin, digest):
     return item['input']
 
 
-def _portfolio_input(root, run, native, params):
+def _preflight_input(root, run, native, params, *, market=False):
     """Private run-work only. No operation, service dispatch or adoption receipt."""
     label = params.get('label')
     if not native or not re.fullmatch('[A-Za-z0-9_-]{1,64}', label or ''):
         raise ValueError('use the native preflight label')
     if set(params) == {'label', 'digest'} and re.fullmatch('[0-9a-f]{64}', params['digest'] or ''):
         saved = _read_work(root, run, native, 'preflight', params['digest'])
-        if saved['label'] != label:
-            raise ValueError('use the same preflight label')
+        if saved['label'] != label or (saved.get('stage') == 'market') != market:
+            raise ValueError('use the same preflight stage and label')
         return {'ok': True, 'result': {k: saved[k] for k in ('key', 'body', 'missing_fields', 'validation') if k in saved}}
     body = params.get('body')
     missing = params.get('missing_fields', [])
     validation = params.get('validation', [])
+    if market:
+        valid = (isinstance(body, dict) and isinstance(body.get('result'), dict)
+                 and isinstance(body['result'].get('valuations'), dict)
+                 and not body.keys() & {'work', 'decisions', 'spot_discipline', 'choice'})
+    else:
+        valid = (isinstance(body, dict) and isinstance(body.get('decisions'), list)
+                 and isinstance(body.get('spot_discipline'), dict) and isinstance(body.get('choice'), dict))
     if (set(params) - {'missing_fields', 'validation'} != {'label', 'key', 'body'}
             or not isinstance(validation, list) or not all(isinstance(v, str) and v.strip() for v in validation)
             or not isinstance(missing, list)
             or any(not isinstance(path, list) or not path or not all(isinstance(k, str) and k for k in path)
                    for path in missing)
             or not re.fullmatch('[0-9a-f]{64}', params['key'] or '')
-            or not isinstance(body, dict) or not isinstance(body.get('decisions'), list)
-            or not isinstance(body.get('spot_discipline'), dict) or not isinstance(body.get('choice'), dict)
-            or body.keys() & {'operation_id', 'run_ref', 'method'}):
-        raise ValueError('save only an unsubmitted portfolio on the same worksheet')
-    digest = _save_work(root, run, native, 'preflight', params)
+            or not valid or body.keys() & {'operation_id', 'run_ref', 'method'}):
+        raise ValueError('save only an unsubmitted decision on its own worksheet')
+    draft = {**params, 'stage': 'market'} if market else params
+    digest = _save_work(root, run, native, 'preflight', draft)
     cause = json.dumps(sorted(validation), ensure_ascii=False) if validation else None
     return {'ok': True, 'result': {'digest': digest,
             **_repeat(root, run, native, 'preflight', params['key'], cause, label, digest)}}
@@ -836,11 +842,11 @@ def request(config, run_id, arguments, stdin):
         extras.clear()
     if not isinstance(params, dict) or 'run_ref' in params or extras:
         raise ValueError('supply only the method, its parameters and the stable write identity')
-    if method in ('trading.rejected_input', 'trading.portfolio_input'):
+    if method in ('trading.rejected_input', 'trading.portfolio_input', 'trading.market_input'):
         if 'operation_id' in value:
             raise ValueError('local worksheet inputs have no service operation')
-        if method == 'trading.portfolio_input':
-            return _portfolio_input(root, run, native, params)
+        if method in ('trading.portfolio_input', 'trading.market_input'):
+            return _preflight_input(root, run, native, params, market=method == 'trading.market_input')
         return _read_rejected(root, run, native, params)
 
     if method == 'trading.record_delivery':

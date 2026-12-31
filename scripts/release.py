@@ -331,20 +331,30 @@ def hourly_documents(release):
 def method_pages(guidance):
     """Partition static pinned text on line boundaries, independently of live diagnostics."""
     pages, page, size = [], [], 0
+    # Entry may have only the default 10k output budget, including
+    # diagnostics and the native status. Subsequent cells request 32k
+    # and print a single page. Keep boundaries identical on a reread.
+    first, later = 30000, 112000
     for path, body in guidance.items():
         document = '【' + path + '】\n' + body + '\n'
-        # The first cell includes recent diagnostics and can have a smaller
-        # output budget. Later cells contain just one requested original.
-        # Keep the current task and skill together, then whole documents
-        # whenever they fit. A longer document can still split on a line.
-        if page and size + len(document.encode('utf-8')) > (55000 if not pages else 82000):
+        if page and size + len(document.encode('utf-8')) > (first if not pages else later):
             pages.append(''.join(page))
             page, size = [], 0
         for line in document.splitlines(keepends=True):
             length = len(line.encode('utf-8'))
-            if page and size + length > (55000 if not pages else 82000):
-                pages.append(''.join(page))
-                page, size = [], 0
+            if page and size + length > (first if not pages else later):
+                # Keep a trailing section heading with its first paragraph.
+                cut = len(page)
+                while cut and not page[cut-1].strip():
+                    cut -= 1
+                if cut > 1 and page[cut-1].startswith('## ') and sum(
+                        len(s.encode('utf-8')) for s in page[cut-1:]) + length <= later:
+                    cut -= 1
+                else:
+                    cut = len(page)
+                pages.append(''.join(page[:cut]))
+                page = page[cut:]
+                size = sum(len(s.encode('utf-8')) for s in page)
             page.append(line)
             size += length
     if page:

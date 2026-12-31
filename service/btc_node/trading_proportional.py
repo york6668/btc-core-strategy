@@ -2785,7 +2785,10 @@ def scenario_text(group, *, decision_only=False):
         lines = []
         if group['recovery'].get('risk_tradeoff'):
             from .trading_quality import risk_text
-            lines.append(risk_text(group['recovery']['risk_tradeoff']))
+            # A standalone historical outcome always needs its own figures.
+            # The decision copy can bind a complete pair already in the reason.
+            lines.append(risk_text(group['recovery']['risk_tradeoff'],
+                                   explanation=_basket_explanation(group) if decision_only else ''))
         if reason := ((group.get('exception') or {}).get('loss_reason') or
                       (group['recovery'].get('risk_tradeoff') or {}).get('loss_reason')):
             lines.append(reason)
@@ -2960,10 +2963,14 @@ def summary(choice):
     for key, row in plan['groups'].items():
         explanation = _basket_explanation(row)
         trigger = row['reconsider_when']
-        paragraph = action_text(group_actions[key]) + '。' + explanation
         detail = scenario_text(row, decision_only=True)
-        if detail and not exact_passage(explanation,detail):
-            paragraph += ' ' + detail
+        paragraph = action_text(group_actions[key]) + '。'
+        if detail.startswith(explanation + ' '):
+            paragraph += detail
+        else:
+            paragraph += explanation
+            if detail and not exact_passage(explanation,detail):
+                paragraph += ' ' + detail
         # A group may already explain exactly what evidence would change its
         # assessment. A substring, another group's text or a trial cannot
         # substitute for this group's full condition.

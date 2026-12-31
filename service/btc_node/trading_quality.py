@@ -3172,10 +3172,25 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=Non
     return reference
 
 
-def risk_text(study):
+def risk_text(study, *, explanation=''):
     r = study['comparison']
     amount, currency = study['amount'], study['currency']
     if test := study.get('cash_comparison'):
+        other = test['countercase']
+        historical = other['net_minus_cash'] if other['case'] == 'MATCHED_CHANGES' else None
+        cases = test['scenarios']
+        if (explanation and '首档' in explanation and re.search('同价|原价|买价', explanation)
+                and not re.search('费前|毛利|单项压力|单腿压力', explanation)
+                and dec.displayed_scenario_pair(explanation, test['amount'], test['currency'],
+                    cases['BASE']['net_minus_cash'], cases['ADVERSE']['net_minus_cash'], historical=historical)):
+            # Keep the complete reason and the opposing case in the required
+            # passage. Supply the missing scope, without restating the payoffs.
+            label = '、'.join(test.get('unpriced', test['drivers']))
+            detail = (f"以上为首档相对留现的 {test['horizon_days']} 天净差，假设 {label} 按买价退出，"
+                      "费率和汇率不变。")
+            if historical is not None:
+                detail += f"历史反例取 {other['from']} 至 {other['to']} 的共同变动。"
+            return explanation + ' ' + detail
         return _lot_text(test)
     base, stress = r['base'], r['adverse']
     unit = '每 ' if study.get('unit_only') else '比较首批 '
@@ -3183,6 +3198,11 @@ def risk_text(study):
     result = (f"{unit}{amount} {currency}，按{prices}与固定汇率，"
               f"可估部分费前基础 {Decimal(base['covered_change']):+.2f}、"
               f"压力 {Decimal(stress['covered_change']):+.2f} {currency}。")
+    if (study.get('unit_only') and '费前' in explanation
+            and re.search(r'每\s*100\s*' + re.escape(currency), explanation)
+            and dec.displayed_scenario_pair(explanation, amount, currency,
+                                            base['covered_change'], stress['covered_change'])):
+        result = f"{explanation} 按{prices}与固定汇率计算，仅含可估值部分。"
     if history := study.get('reference_stress'):
         start, end = history['asset_period']
         result += f"{history['asset']} 在 {start} 至 {end} 的含分配回报为负，持有依据仍成立。"

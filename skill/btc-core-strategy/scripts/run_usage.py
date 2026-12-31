@@ -296,9 +296,9 @@ def _entry_page(output):
             yield value
 
     body = '\n'.join(texts(output))
-    # Allow earlier 66 kB first pages and larger single-document follow-ups.
+    # Allow earlier 66 kB first pages and bounded 112 kB follow-ups.
     size = len(body.encode('utf-8'))
-    if size > 87000 or 'Script error:' in body or output_cut(output):
+    if size > 117000 or 'Script error:' in body or output_cut(output):
         return
     headers = re.findall(r'(?m)^## 入口原文 第([1-9][0-9]?)/([1-9][0-9]?)页\r?$', body)
     if len(headers) == 1:
