@@ -665,6 +665,26 @@ def terminal_receipt(result):
         termios.tcsetattr(fd, termios.TCSANOW, before)
 
 
+def verify_scope_request(config, run_id):
+    """One post-finish acceptance operation. No trading requests or report access."""
+    value = json.load(read_frame())
+    args = value.get('params', {})
+    index = args.get('defect_index')
+    if (set(value) != {'method', 'params', 'operation_id'} or value['method'] != 'acceptance.verify_scope'
+            or set(args) != {'run_ref', 'defect_index', 'scope', 'reason'} or type(index) is not int or index < 0
+            or args['run_ref'] != run_id or value['operation_id'] != f'acceptance:scope:{run_id}:{index}'):
+        raise ValueError('one original completed observation and one outstanding review required')
+    with locked(config) as root:
+        record = read(record_path(root, 'runs', run_id))
+        if (record.get('run_id') != run_id or record.get('status') != 'FINISHED'
+                or record.get('commit') != Path(__file__).resolve().parents[1].name):
+            return {'ok': False, 'error': 'NOT_SUBMITTED', 'message': 'verify the original completed run'}
+    process = subprocess.run(data_arguments(config, 'data'), input=json.dumps(value).encode(),
+                             capture_output=True, timeout=25)
+    from node_bridge import decode_node_response
+    return decode_node_response(process, value['operation_id'])
+
+
 def trading_request(config, run_id, *, terminal=False):
     from trading_client import FinishedRun, request
     stream = read_frame() if terminal else sys.stdin.buffer
@@ -741,6 +761,7 @@ def main():
         web.add_argument('--' + option, type=Path, help='matching original main-account Binance CSV or ZIP')
     web.add_argument('--status', action='store_true', help='inspect the last completed web coverage')
     web.add_argument('--resume', help='retry a previously captured receipt digest')
+    sub.add_parser('verify-scope', help='verify one observed post-finish scope').add_argument('--run-id', required=True)
     p = sub.add_parser('trading', help='Run one closed-loop operation from an entered native run')
     p.add_argument('--run-id', required=True)
     p.add_argument('--terminal', action='store_true', help='accept one request via native terminal without echo')
@@ -796,6 +817,11 @@ def main():
                          finance_files={name:getattr(args, name) for name in FINANCE_FILES})
         print(json.dumps(result, ensure_ascii=False))
         return 1 if 'error' in result else 0
+    if args.command == 'verify-scope':
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
+        result = verify_scope_request(config, args.run_id)
+        terminal_receipt(result)
+        return 0 if result.get('ok') else 1
     if args.command == 'trading':
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/btc-core-strategy/scripts'))
         result = trading_request(config, args.run_id, terminal=args.terminal)

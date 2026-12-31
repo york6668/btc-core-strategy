@@ -90,3 +90,8 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 ### 自主维护
 
 结束前核个人工作表 repair_due。按 review_checks 逐项定位原决定的失败条件或停滞对象，按 remaining 核剩余业务验证。结束时用 `const {state,terminal,notification,output}=await h.finish();text({state,terminal,notification,...(!terminal?.action||terminal.cleanup==='CLEANUP_FAILED'||terminal.unlinked?{output}:{})})` 一次核原终态、报告与通知状态。terminal 是校验过本轮身份的原回执摘要，已含 notice_states。inspection.withdrawals 逐项给出本轮撤回的原提醒、依据和替代稿回读。SUPERSEDED 只算撤回，替代稿不重复计送达。已核对的条目按剩余验收条件处理，勿反查正文或重读源码。CHECK_ORIGINAL 只查原登记与回执，不重发。FINISHED 后不再进入工作表或调用 h.get。原摘要未读全才用 h.finished()。ACCEPTED 表示受理，原消息可见性由下次原任务自动核对。近期执行统计供定位重复退回和无效等待，不据此跳过关键判断或改变投资方向。需补取、复算、重评或更正时由本任务直接处理，不等用户指出。当前轮还在进行时回到出错环节修正，独立项继续。已结束只核原结果，不重开。明确程序缺陷在已有工程授权内查本机核心源码，保留原输入和有效数据，修正根因并隔离复验。按原发布流程提交、验证发布物、同步原依赖和安装。安装需避开在途轮次，不能混版。实际采用和后续业务验收分别核，原 acceptance.repair 按范围保留未完成项。检查失败核原操作编号，不得据此重发或重跑交易。不另建调度、模型服务、代理队列或任务中心。
+
+
+### 结束后按原回执复验
+
+已经 FINISHED 时，只有维护核验可以继续，不能进入新工作表。依据 terminal.inspection.open_findings（静默结束用 receipt.inspection.open_findings）和自己已逐项核过的实际结果处理。对 remaining 非空且本轮确实覆盖其首项的缺陷，同一单元按顺序逐个调用 `text(await h.verify(编号,remaining首项原文,本轮实际依据及与原错的对照))`，直接读 complete、remaining 和 evidence_count。只记已核过的范围，列仍缺的结果。服务核原登记、版本、终态、实际采用、反馈和送达，引用同轮原操作。已受理不等于通知可见。若重复采用或无进展在阶段验收后复发，先核一次恢复，再核后续独立原轮。每个问题本轮只核一项。已完成、原问题再现、未覆盖、尚缺回执或仍须后续观察的一律不交。未返回明确结果核 acceptance:scope:原run_id:编号 和 acceptance.status，不重交。无须反复查接口、源码或维护文档。新问题定位和代码修复、尚未分项或有特殊证据的核验仍按原维护方法和 acceptance.repair 处理。

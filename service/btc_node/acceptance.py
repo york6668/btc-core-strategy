@@ -620,6 +620,145 @@ def _scope(value, name, *, allow_empty=False):
     return value
 
 
+def _run_operations(db, pin, stages):
+    """Resolve this observation's committed evidence, not a latest version or a guessed label."""
+    ref = pin['run_id']
+    keys = {'market', 'import_accounts', 'hedge_advice', 'portfolio_decision', 'assess_feedback',
+            'review', 'report', 'begin_delivery', 'record_delivery'}
+    expected = {k: stages[k]['proof'] for k in keys if (stages.get(k) or {}).get('proof')}
+    required = {'market', 'import_accounts', 'portfolio_decision', 'assess_feedback'}
+    if stages and not required <= expected.keys():
+        raise Conflict('check the original market, account, adoption and feedback')
+    proofs, evidence = {}, []
+    for row in db.rows("SELECT operation_id, request_digest, result_digest FROM operations "
+                       "WHERE status='COMMITTED' AND started_ms BETWEEN %s AND %s "
+                       "AND (operation_id LIKE %s OR operation_id LIKE 'trading-accounts:%%') ORDER BY started_ms",
+                       (millis(pin['started_at']), millis(pin['finished_at']), 'hourly:' + ref + ':%')):
+        request = db.value(row['request_digest'])
+        method = request.get('method', '')
+        phase = method.removeprefix('trading.')
+        if (not method.startswith('trading.') or phase not in keys or
+                request.get('params', {}).get('run_ref') != ref):
+            continue
+        proofs.setdefault(phase, set()).add(identity(method, ref, row['request_digest'], row['result_digest']))
+        evidence.append({'type': 'OPERATION', 'operation_id': row['operation_id']})
+    if not required <= proofs.keys() or any(proof not in proofs.get(k, ()) for k, proof in expected.items()):
+        raise Conflict('original stage proof does not match the committed operation')
+    return evidence
+
+
+def _post_recurrence(db, pin, finding, progress):
+    """A prior success before another repeat cannot establish sustained recovery."""
+    if (len(finding['remaining']) != 1 or finding['issue'] not in
+            {'REPEATED_ADOPTION', 'REPEATED_REVIEW_WITHOUT_PROGRESS'}):
+        return []
+    from .trading import _registered_run
+    failure = _registered_run(db, finding['last_run'])
+    failed = millis(failure['finished_at'])
+    if millis(progress['verified_at']) >= failed:
+        return []
+    for row in db.rows("SELECT operation_id, result_digest FROM operations WHERE status='COMMITTED' "
+                       "AND operation_id LIKE %s AND started_ms BETWEEN %s AND %s ORDER BY started_ms DESC",
+                       ('acceptance:finished:%', failed, millis(pin['started_at']) - 1)):
+        seen = db.value(row['result_digest'])
+        if (row['operation_id'] != 'acceptance:finished:' + str(seen.get('run_ref'))
+                or seen.get('run_ref') in (pin['run_id'], finding['last_run'])
+                or seen.get('outcome') not in ('REPORT_REQUIRED', 'SILENT')
+                or {'INCOMPLETE_DECISION', finding['issue']} & set(seen['errors'])
+                or finding not in seen.get('open_findings', ())):
+            continue
+        other = _registered_run(db, seen['run_ref'])
+        if failed < millis(other['started_at']) <= millis(other['finished_at']) < millis(pin['started_at']):
+            return [{'type': 'OPERATION', 'operation_id': row['operation_id']}]
+    raise Conflict('本轮只能证明复发后的首次恢复。保留原检查，后续独立自然轮再验。')
+
+
+def _corrected_review(db, prior, cutoff):
+    """Absence of a fresh failure is not evidence that the original was amended."""
+    from . import trading_decisions, trading_hedge
+    if any(trading_hedge.review_conflicts(db, prior)):
+        raise Conflict('original trade window still has an unresolved contradiction')
+    refs = []
+    objects = Entities(db)
+    for row in db.rows("SELECT result_digest FROM operations WHERE status='COMMITTED' AND operation_id LIKE %s",
+                       ('hourly:' + prior + ':review:%',)):
+        original = db.value(row['result_digest'])
+        if original.get('kind') != 'REVIEW' or original.get('source_ref') != prior:
+            continue
+        current = objects.get('REVIEW', original['object_id'])
+        fix = current and current['payload'].get('trade_correction')
+        if (fix and fix.get('issue') == 'TRADE_SWITCH_CONTRADICTION'
+                and fix.get('original') == trading_decisions.binding(original)
+                and current['recorded_ms'] <= cutoff and current['payload'].get('perp_levels')):
+            refs.append({'type': 'ENTITY', 'kind': 'REVIEW', 'object_id': current['object_id'],
+                         'version': current['version']})
+    if not refs:
+        raise Conflict('核原复评的实际更正，缺失原记录不能证明修复。')
+    return refs
+
+
+def verify_scope(db, *, run_ref, defect_index, scope, reason):
+    """Attach one independently assessed, pre-existing scope to a finished natural run.
+
+    The caller supplies the actual finding and analysis. This narrow path cannot
+    create criteria, mark all gaps fixed or advance a second time on one run.
+    """
+    from . import trading
+    if (type(defect_index) is not int or defect_index < 0 or not isinstance(scope, str)
+            or not isinstance(reason, str) or not reason.strip() or reason.strip() == scope):
+        raise ValueError('identify one outstanding check and explain the observed result')
+    pin = trading._registered_run(db, run_ref)
+    config = json.loads(Path(db.settings['host_node_config']).read_bytes())
+    trigger = _trigger_ms(pin, run_ref, config.get('automation_id'))
+    root = Path(db.settings['release_root']).resolve()
+    if (not trigger or pin.get('status') != 'FINISHED' or not pin.get('finished_at')
+            or millis(pin['finished_at']) < millis(pin['started_at']) or not pin.get('commit')
+            or (root.parent / 'current').resolve() != root / pin['commit']):
+        raise Conflict('verify the original finished trigger on its installed release')
+    operation = 'acceptance:finished:' + run_ref
+    entry = db.one("SELECT request_digest,result_digest FROM operations WHERE operation_id=%s AND status='COMMITTED'",
+                   (operation,))
+    if not entry or db.value(entry['request_digest']) != {
+            'method': 'acceptance.inspect_run', 'params': {'run_ref': run_ref}}:
+        raise Conflict('read the original post-finish inspection first')
+    receipt = db.value(entry['result_digest'])
+    state = db.metadata('acceptance') or {}
+    day = datetime.fromtimestamp(trigger / 1000, JST).date().isoformat()
+    stages = state.get('runs', {}).get(day, {}).get(run_ref, {})
+    finding = next((x for x in open_findings(db) if x['index'] == defect_index), None)
+    if (not finding or finding not in receipt.get('open_findings', ()) or not finding['remaining']
+            or finding['remaining'][0] != scope or finding.get('last_run') == run_ref
+            or finding['issue'] in receipt['errors'] or receipt.get('run_ref') != run_ref
+            or receipt.get('release') != pin['commit'] or state.get('method') != METHOD):
+        raise Conflict('scope is no longer first, was absent at finish or failed again')
+    item = state['defects'][defect_index]
+    progress = item['repair_progress']
+    if millis(progress['verified_at']) >= millis(pin['started_at']):
+        raise Conflict('the next scope needs a distinct subsequent observation')
+    if not stages and _covers(state, datetime.fromisoformat(day).date(), include_transition=True):
+        raise Conflict('observation is missing from its original active window')
+    if ((stages and receipt.get('outcome') != stages.get('assess_feedback', {}).get('outcome'))
+            or receipt.get('outcome') not in ('REPORT_REQUIRED', 'SILENT')
+            or receipt['confirmed'] != receipt['published'] or receipt['visible_notices'] != receipt['published']
+            or (receipt['outcome'] == 'REPORT_REQUIRED' and not receipt['published'])
+            or {'INCOMPLETE_DECISION', 'DELIVERY_RECEIPT_MISMATCH', 'MARKET_BINDING_MISSING',
+                'PORTFOLIO_BINDING_MISMATCH', 'ACCOUNT_BINDING_MISSING'} & set(receipt['errors'])):
+        raise Conflict('observe the actual complete feedback and applicable delivery first')
+    refs = [{'type': 'OPERATION', 'operation_id': operation},
+            *_post_recurrence(db, pin, finding, progress), *_run_operations(db, pin, stages)]
+    if finding['issue'] == 'HEDGE_REVIEW_WINDOW_MISMATCH':
+        refs.extend(_corrected_review(db, finding['last_run'], millis(pin['finished_at'])))
+    remaining = finding['remaining'][1:]
+    result = repair(db, defect_index=defect_index, release=pin['commit'], reason=reason,
+                    evidence_refs=refs, preserve_window=True, verified_scope=[scope], remaining_scope=remaining)
+    saved = db.metadata('acceptance')['defects'][defect_index]['repair_progress' if remaining else 'repair']
+    if (saved['remaining_scope'] != remaining or saved['history'][-1]['verified_scope'] != [scope]
+            or (defect_index in result['open_defects']) != bool(remaining)):
+        raise Conflict('review the original acceptance result')
+    return {'run_ref': run_ref, 'release': pin['commit'], 'defect_index': defect_index, 'scope': scope,
+            'remaining': remaining, 'evidence_count': len(saved['evidence']), 'complete': not remaining}
+
+
 def repair(db, *, defect_index, release, reason, evidence_refs, preserve_window=False,
            verified_scope=None, remaining_scope=None):
     """Record evidenced repair against the original defect without losing gaps.

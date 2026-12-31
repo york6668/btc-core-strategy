@@ -82,6 +82,8 @@ PARAMETERS = {
     'acceptance.window': obj({'day':TEXT}, ['day']),
     'acceptance.record': obj({'day':TEXT,'checks':{'type':'object','description':'All nine criteria: status PASS/FAIL/REPLAY_ONLY, actual_input, state_change, consumer_result, stored evidence refs and any natural_gap. Include cli_mcp_runtime.native_roster from node_pipeline --day for a runtime or delivery pass.'}}, ['day','checks']),
     'acceptance.defect': obj({'reason':TEXT,'affected_days':{'type':'array','items':TEXT},'criteria':{'type':'array','items':TEXT}}, ['reason','affected_days','criteria']),
+    'acceptance.verify_scope': obj({'run_ref':TEXT,'defect_index':VERSION,'scope':TEXT,'reason':TEXT},
+                                   ['run_ref','defect_index','scope','reason']),
     'acceptance.repair': obj({'defect_index':VERSION,'release':TEXT,'reason':TEXT,
         'evidence_refs':{'type':'array','minItems':1,'items':{'type':'object'}},
         'preserve_window':{'type':'boolean','description':'Retain the original observation window. Required when recording verified and remaining scope under one defect.'},

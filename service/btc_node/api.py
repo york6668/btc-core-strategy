@@ -17,7 +17,7 @@ READS = {'status', 'object.get', 'object.list', 'object.history', 'conditions.du
          'acceptance.window', 'acceptance.status', 'failure.get', 'failure.list', 'model.deep.status', 'model.defect.check',
          'task.status', 'schedule.status', 'schedule.window'} | trading.READS
 WRITES = {'object.put', 'review.resolve', 'prices.register', 'prices.ingest', 'prices.repair_seller_references', 'prices.repair_seller_knowledge',
-          'evidence.put', 'market.freeze', 'facts.project', 'acceptance.start', 'acceptance.inspect_run', 'acceptance.record', 'acceptance.defect', 'acceptance.repair', 'failure.resolve',
+          'evidence.put', 'market.freeze', 'facts.project', 'acceptance.start', 'acceptance.inspect_run', 'acceptance.record', 'acceptance.defect', 'acceptance.repair', 'acceptance.verify_scope', 'failure.resolve',
           'model.deep.claim', 'model.deep.finish', 'model.deep.reconcile', 'model.defect.open', 'model.defect.resolve',
           'task.submit', 'task.assess', 'task.start', 'task.finish', 'task.reconcile', 'task.repair',
           'schedule.tick', 'schedule.claim'} | trading.WRITES

@@ -649,10 +649,13 @@
       const read = readable.includes(method) || ['rejected_input','portfolio_input'].includes(method);
       if (read ? label !== undefined : !/^[a-zA-Z0-9_-]{1,64}$/.test(label ?? ''))
         throw Error(read ? 'no write identity on reads' : 'stable operation label required');
-      const operation = read ? null : 'hourly:' + pin.run_id + ':' + method + ':' + label;
-      if (finished()) throw error('NOT_SUBMITTED',method,
+      const verifying = method === 'verify_scope';
+      const operation = read ? null : verifying ? 'acceptance:scope:' + pin.run_id + ':' + label :
+        'hourly:' + pin.run_id + ':' + method + ':' + label;
+      if (verifying && !finished()) throw error('NOT_SUBMITTED',method,'先核原结束回执。');
+      if (!verifying && finished()) throw error('NOT_SUBMITTED',method,
         '本轮已结束。用 h.finished() 核结束摘要，通知可见性由下一次原调度查原消息。');
-      const value = {method:'trading.' + method, params};
+      const value = {method:verifying ? 'acceptance.verify_scope' : 'trading.' + method, params};
       if (!read && method !== 'open') value.operation_id = operation;
       if (worksheetKey) value.worksheet_key = worksheetKey;
       const frame = JSON.stringify(value, (k,v) => {
@@ -675,7 +678,8 @@
       saveState('STARTING');
       let raw;
       try {
-        raw = await tools.exec_command({cmd:'exec ' + command, workdir:pin.project_dir,
+        const program = verifying ? [...argv,'verify-scope','--run-id',pin.run_id].map(quote).join(' ') : command;
+        raw = await tools.exec_command({cmd:'exec ' + program, workdir:pin.project_dir,
           login:false, tty:true, yield_time_ms:250, max_output_tokens:100});
         if (!raw?.output && raw?.session_id) {
           raw = await tools.write_stdin({session_id:raw.session_id, chars:'',
@@ -5007,6 +5011,19 @@
         return 0;
       return Math.max(0,started+75000-now);
     }
+    async function verify(index, scope, reason) {
+      // This only records an independently reviewed, named scope. It cannot
+      // acquire data, restart an hourly run or change delivery.
+      if (!finished() || !Number.isSafeInteger(index) || index < 0 ||
+          ![scope,reason].every(x=>typeof x==='string' && x.trim()) || reason.trim()===scope)
+        throw error('NOT_SUBMITTED','verify','结束后逐项给缺陷编号、原核验项和实际理由。');
+      const reply=await request('verify_scope',{run_ref:pin.run_id,defect_index:index,scope,reason},String(index));
+      if (reply?.run_ref!==pin.run_id || reply.release!==pin.commit || reply.defect_index!==index ||
+          reply.scope!==scope || !Array.isArray(reply.remaining) || reply.remaining.includes(scope) ||
+          reply.complete!==(reply.remaining.length===0) || !Number.isSafeInteger(reply.evidence_count) || reply.evidence_count<2)
+        throw error('UNKNOWN','acceptance:scope:'+pin.run_id+':'+index,'核原验收记录，勿重交。');
+      return pick(reply,['defect_index','scope','remaining','complete','evidence_count']);
+    }
     async function finish() {
       const remembered=load(noticeKey), attempt=remembered?.attempt_id ?? remembered;
       let notification;
@@ -5046,6 +5063,8 @@
           const summary={...terminal,inspection:pick(inspection,['errors','handoff','outcome','open_findings',
             'reassess_method','decision_rework','withdrawals','operation_id']),receipt_links_status:receipt.receipt_links_status,
             unlinked:receipt.unlinked_report_ids?.length,cleanup:receipt.host_cache?.state};
+          if (inspection.open_findings?.some(x=>x.remaining?.length))
+            summary.verify='本轮结束后只核已实际覆盖的首项。逐项 await h.verify(编号,remaining[0],原错和本轮核验依据)，未覆盖保留。';
           return {...result,terminal:summary,...(notification ? {notification} : {})};
         }
       }
@@ -5135,7 +5154,7 @@
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc,
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
-      closeIfSilent, closeIfBlocked, finish, finished
+      closeIfSilent, closeIfBlocked, finish, finished, verify
     };
   }
   return {client, submit, poll, run, reads, changes, cloudReviews, reconcilePage, verifyReceiver, read:key => copy(load(prefix + key) ?? null)};
