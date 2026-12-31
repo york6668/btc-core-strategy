@@ -124,6 +124,8 @@ MiniMax 和智谱先读 `driver_requests[名称].operating_test.statement`。当
 
 公开入口 bstocks 给出币安五项代币化证券的逐项 USDT 买卖报价、原始时点、缺项及 evidence。以 underlyings 中每种币安现货产品的代币标识为 valuation.assets，核对美股或港股底层、交易时段、企业披露与可比时点汇率，分清代币现价与底层现金盘。按每项可用依据冻结持有期判断及未定风险，报价缺失仅限制对应产品。
 
+基金收盘仅用于定价。历史复权回报由原行情计算，已含分配，只供历史对照。持有依据另核发行人、除息或经济原件。黄金的机会成本可用 FRED 回执的 real_yield 原对象作为 holding_case.observation，引用该回执 evidence。按 inputs.day、known_at 和数值说明传导，不把实际利率等同于黄金需求。
+
 当 trading.public 的 fund_price_review 点到黄金基金，优先核真实市价与基金净值各自的估值时刻。在该产品的 valuation.nav_comparison 给 market_at、nav_at，或用 null 表示不据此估算溢价。修正旧 assessment 和 price_implication 中关于买侧成本的错误推论。黄金分散情景可单独测算。黄金等载体的两次定价时点不同，只能报告各自的价格。把不同时点的收盘和净值当作今天入场的溢价，会虚增买入成本。
 
 判断区间位置是否变化时，先将前次可比报价、本轮报价及期间已核实的触价记录放回当时适用的同一区间，区分价格变化、跨界与边界调整。行情只支持两个时点均在区间内时，保留原位置判断，只更新报价、时点及其实际影响。

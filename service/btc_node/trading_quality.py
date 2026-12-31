@@ -2293,28 +2293,36 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
     return result
 
 
-def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_asks=None):
+def _increment_screen(terms, weights, currency, amount, at, fund_asks, *, account=None, reference=False):
+    from .trading_comparison import monthly_paths, planning_scenarios
+    policy = {'currency': currency, 'inputs': {'weights': weights},
+              'account_view': account, 'fund_asks': fund_asks}
+    paths = monthly_paths(weights, amount, {'amount': amount})
+    return planning_scenarios(policy, terms, paths, at, reference_stress=reference)
+
+
+def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_asks=None, reference_screen=None):
     """A voluntary exposure comparison, never permission to purchase or proof of a net loss.
 
     Test marginal capital using common-horizon estimates and matched marks. If a leg is
     missing, show the return *required* for that part, not an assumed zero.
     """
-    from .trading_comparison import measured_risk_legs, monthly_paths, planning_scenarios
+    from .trading_comparison import measured_risk_legs
     if not isinstance(raw, dict) or not isinstance(anchor, dict):
         raise ValueError('risk_tradeoff requires a frozen valuation and a comparison of the marginal exposure')
-    policy = {'currency': currency, 'inputs': {'weights': weights}, 'fund_asks': fund_asks}
     quantity = dec._amount_text(Decimal(amount))
     if Decimal(quantity) <= 0:
         raise ValueError('compare a positive amount of incremental risk')
-    paths = monthly_paths(weights, quantity, {'amount': quantity})
-    screen = planning_scenarios(policy, terms, paths, at)
+    screen = reference_screen if reference_screen is not None else _increment_screen(
+        terms, weights, currency, quantity, at, fund_asks)
     driver = anchor['source']
     measured = screen.get('by_amount', {}).get(quantity)
     if not measured or Decimal(measured['adverse']['covered_change']) >= 0:
         raise Conflict('test the actual marginal exposure on one horizon, with a loss in the covered stress case')
-    if (driver not in measured_risk_legs(screen, terms, quantity).values()
-            or not terms[driver].get('assessment') or anchor.get('quote') != terms[driver]['assessment']):
-        raise Conflict('cite one priced constituent with an observed OPEN_RISK and a measured adverse loss')
+    drivers = measured_risk_legs(screen, terms, quantity)
+    if (driver not in drivers.values() or not terms[driver].get('assessment')
+            or anchor.get('quote') != terms[driver]['assessment']):
+        raise Conflict('用同档已核压力来源和原估值。无报价的补仓可核同期间下行与本组边际损失。')
     # A risk preference is the author's decision under these numbers, not an
     # automatic trigger based on a ratio or an invented probability.
     answers = {k: dec._text(raw.get(k), 'risk_tradeoff.' + k) for k in
@@ -2333,6 +2341,11 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
     arguments = [_text(x) for x in (*answers.values(), anchor['quote'])]
     if not all(arguments) or len(set(arguments)) != len(arguments):
         raise Conflict('区分风险、首批反证、翻转条件和原估值。未估部分和保本要求如适用，各给独立理由')
+    history = (screen.get('purchase_costs') or {}).get('stress_from_declines')
+    if history and reference_screen is not None:
+        asset = next(a for a, source in drivers.items() if source == driver)
+        if asset in history['assets']:
+            answers['reference_stress'] = {'asset': asset, 'asset_period': history['asset_period']}
     return {**answers, 'source': driver, 'amount': quantity, 'currency': currency,
             'basis': screen['basis'], 'period': screen['period'], 'covered_weight_pct': screen['covered_weight_pct'],
             'unpriced': screen['unpriced'], 'comparison': measured}
@@ -2700,14 +2713,12 @@ def _single_risk(study, terms, amount, case, quoted):
     return {'basis': basis, 'base': result(base), 'others_at_base': alternatives}
 
 
-def small_entry_test(result, terms, cases, at, *, history=None, account=None, fund_asks=None):
-    from .trading_comparison import monthly_paths, planning_scenarios, marginal_test
+def small_entry_test(result, terms, cases, at, *, history=None, account=None, fund_asks=None, reference_screen=None):
+    from .trading_comparison import marginal_test
     small = min(cases, key=lambda c: Decimal(c['amount'])) if cases else None
     amount = small['amount'] if small else '100'
-    policy = {'currency': result['currency'], 'inputs': {'weights': result['weights']},
-              'account_view': account, 'fund_asks': fund_asks}
-    paths = monthly_paths(result['weights'], amount, {'amount': amount})
-    study = planning_scenarios(policy, terms, paths, at, reference_stress=small is None)
+    study = reference_screen if small is None and reference_screen is not None else _increment_screen(
+        terms, result['weights'], result['currency'], amount, at, fund_asks, account=account, reference=small is None)
     quoted = _quoted_exit_test(small, result['weights'], result['currency']) if small else None
     if quoted and (changes := _paid_loss_test(small, quoted)):
         quoted['loss_test'] = changes
@@ -2729,7 +2740,7 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None, fu
             **({'quoted_exit': quoted} if quoted else {}), **({'pct': small['pct']} if small else {})}
 
 
-def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None):
+def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None, account=None):
     """Match the alternative to a tested small lot, or show unit economics only."""
     raw = row['recovery']
     if 'risk_tradeoff' not in raw:
@@ -2737,6 +2748,7 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None):
     review = result['recovery']
     if result['decision'] != 'WAIT' or review['stance'] not in ('WAIT_PRICE', 'WAIT_EVIDENCE', 'REVALUE'):
         raise Conflict('a risk comparison can support a deliberate wait, not a purchase, pause or unresolved direction')
+    reference = None
     if cases:
         pct = dec._decimal(raw.get('alternative_pct'), 'competing small tranche')
         candidate = next((c for c in cases if Decimal(c['pct']) == pct), None)
@@ -2747,10 +2759,15 @@ def topup_tradeoff(row, result, terms, cases, at, *, fund_asks=None):
         # In a closed market compare per 100 of capital. This is a return
         # normalization, not a tradable or suggested size.
         amount = '100'
+        # Only this no-lot branch can use the matched returns from the
+        # current frozen account. Share the exact study with the final test.
+        reference = _increment_screen(terms, result['weights'], result['currency'], amount, at,
+                                      fund_asks, account=account, reference=True)
     comparison = risk_tradeoff(raw['risk_tradeoff'], terms, result['weights'], result['currency'],
-                               amount, review.get('basis'), at, fund_asks=fund_asks)
+                               amount, review.get('basis'), at, fund_asks=fund_asks, reference_screen=reference)
     comparison['unit_only'] = not cases
     review['risk_tradeoff'] = comparison
+    return reference
 
 
 def risk_text(study):
@@ -2762,6 +2779,9 @@ def risk_text(study):
     result = (f"{unit}{amount} {currency}，按{prices}与固定汇率，"
               f"可估部分费前基础 {Decimal(base['covered_change']):+.2f}、"
               f"压力 {Decimal(stress['covered_change']):+.2f} {currency}。")
+    if history := study.get('reference_stress'):
+        start, end = history['asset_period']
+        result += f"{history['asset']} 在 {start} 至 {end} 的含分配回报为负，持有依据仍成立。"
     if study['unpriced']:
         result += ('、'.join(study['unpriced']) + ' 合计在压力情景下需回报 '
                    + f"{Decimal(stress['unpriced_break_even_pct']):+.2f}% 才能让整组打平。")

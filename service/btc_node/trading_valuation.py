@@ -555,6 +555,28 @@ def holding_measurement(db, assets, observation, snapshot, raw_drivers, at):
     if len(assets) != 1 or not snapshot:
         return
     asset = assets[0]
+    if observation.get('metric') == 'DFII10':
+        if asset not in ('GLD', 'XAUT'):
+            raise Conflict('以实际利率核黄金的持有机会成本，其他标的另核投资依据')
+        from .trading_macro import checked_real_yield
+        return checked_real_yield(db, observation, at)
+    history = (snapshot.get('fund_histories') or {}).get(asset)
+    if history and set(observation) == {'source', 'quote'}:
+        # The price for entering a fund is not evidence of a distribution,
+        # of gold demand or of a change in the cost of holding it.
+        raw = str(observation['quote']).strip().replace(',', '')
+        if re.fullmatch(r'[+-]?\d+(?:\.\d+)?%?', raw):
+            number = Decimal(raw.rstrip('%'))
+            closes = (history.get('close_usd'), (history.get('regular_close') or {}).get('price_usd'))
+            if (observation['source'] == history.get('source')
+                    and any(price is not None and number == Decimal(str(price)) for price in closes)):
+                raise Conflict('基金收盘仅用于比价。持有依据引用除息记录、发行人原件或黄金的 FRED real_yield，说明传导')
+            period = (history.get('periods') or [{}])[0]
+            if (observation['source'] == (history.get('periods_source') or history.get('source'))
+                    and period.get('total_return_pct') is not None
+                    and number == Decimal(str(period['total_return_pct']))):
+                raise Conflict('复权回报已按同窗核算为 historical_comparison，不是原文逐字引用。'
+                               '请引独立持有事实。黄金可核 FRED 原件的 real_yield')
     if asset == 'BTC':
         series, metric, currency = 'realized_cost', 'implied_realized_price_usd', 'USD_PER_BTC'
     elif asset == 'BNB':

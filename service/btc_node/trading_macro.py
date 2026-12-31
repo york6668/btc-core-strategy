@@ -21,6 +21,37 @@ RATE_ORIGINALS = {
 }
 
 
+def real_yield(projection, source, known_at):
+    """Only the last published observation of this series in the selected receipt."""
+    day = (projection.get('last_reported') or {}).get('DFII10')
+    value = ((projection.get('series') or {}).get('DFII10') or {}).get(day)
+    if day and value is not None and projection.get('status') in ('OBSERVED', 'PARTIAL_COVERAGE'):
+        return {'metric': 'DFII10', 'unit': 'PERCENT', 'value': value, 'source': source,
+                'inputs': {'day': day, 'known_at': known_at}}
+
+
+def checked_real_yield(db, observation, at):
+    source = observation.get('source') or {}
+    digest = str(source.get('digest', '')).removeprefix('sha256:')
+    if (source.get('type') != 'BLOB' or set(source) != {'type', 'digest'}
+            or not re.fullmatch('[0-9a-f]{64}', digest)):
+        raise ValueError('cite the registered real yield receipt')
+    meta = db.metadata('trading.public.' + digest) or {}
+    if (meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest
+            or not meta.get('known_at') or millis(meta['known_at']) > millis(at)):
+        raise ValueError('use real yields known by the market assessment')
+    original = db.value(digest)
+    if (not isinstance(original, dict) or original.get('source') != 'FRED direct original'
+            or any(not meta.get(k) or original.get(k) != meta[k] for k in ('observed_at', 'known_at'))
+            or millis(meta['observed_at']) > millis(meta['known_at'])):
+        raise ValueError('use the exact FRED source and its original receipt time')
+    query = original_query(original)
+    measured = real_yield(project(original, query), source, meta['known_at'])
+    if not measured or observation != measured:
+        raise ValueError('核原件 real_yield 的 DFII10 数值、单位、实际日期和取得时点。不要用请求结束日补缺')
+    return measured
+
+
 def check_rate_quote(db, terms):
     """Do not turn a later settlement, release or receipt into an earlier known price."""
     future = terms.get('fed_funds') if isinstance(terms, dict) else None

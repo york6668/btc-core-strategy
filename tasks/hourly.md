@@ -4,7 +4,7 @@
 
 ## 使用统一入口
 
-项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing`，已结束复用原结果。解析完整 JSON，本轮保存 `store('pin',e.pin)` 和 `store('adapter',e.adapter)`。只展示 `Object.entries(e.guidance).map(([p,s])=>"【"+p+"】\n"+s).join("\n\n")`，取数前一次读全同版任务、Skill、项目方法、闭环、有效决定和价值因子。外层单元仍在执行时，functions.wait 用原 cell_id，max_tokens 32000。已经结束但显示截断时，用同版 h.guide 按缺项补读，六份依次名为主任务、策略、项目、闭环、决定、因子。不要重新 enter，已读不重读。
+项目内先用 `btc-core status` 核在途与 native_entry。仅按实际登记身份 `enter --run-id … --briefing --paged`，已结束复用原结果。解析完整 JSON，本轮保存 `store('pin',e.pin)` 和 `store('adapter',e.adapter)`。只输出 `Object.values(e.guidance).join("\n\n")`。每页核首尾和页码，按页末原文编号在下一单元单独输出。一次读全同版六份方法再取数。外层单元仍在执行时，functions.wait 用原 cell_id，max_tokens 32000。已经结束但显示截断时，用同版 h.guide 按缺项补读，六份依次名为主任务、策略、项目、闭环、决定、因子。不要重新 enter，已读不重读。
 
 启动后每次使用 functions.exec 都从以下两行开始，首行放在整个单元开头。短操作完成即返回。把上限改成一秒，会让正常操作反复多花一次往返。
 
@@ -30,7 +30,7 @@ const h=await eval(load('adapter'))({tools,load,store}).client(load('pin'))
 
 普通轮以下列八步为一轮，每步将取数、定向核验与下一步已具备条件的读取合在一次 functions.exec 内按顺序 await。中位目标为 14 次。若常规步骤已经展示同一组原件、字段或方法，不为确认结构重新打印。按新信息和实际异常补足取证、独立研判和必要复核。
 
-1. 主入口顺序核 status 和 enter，读全同版方法。一次取 e.pin、e.adapter 和 Object.values(e.guidance)，核原生身份与既有终态。已含主任务、策略、项目、闭环、决定、因子六份原文。六份方法在本次完整读完后即已满足启动读取，不为确认章节再取目录或相同全文。确需回看局部时按 h.guide 的原章节名选研判与个人决定、报告、投递和下一轮、历史复评和本轮反馈、自主维护，勿为查一个字段重读六份方法。
+1. 主入口顺序核 status 和 enter，读全同版方法。一次取 e.pin、e.adapter 和首段，核原生身份与既有终态。后续只取同版原文指定页。六份方法在本次完整读完后即已满足启动读取，不为确认章节再取目录或相同全文。确需回看局部时按 h.guide 的原章节名选研判与个人决定、报告、投递和下一轮、历史复评和本轮反馈、自主维护，勿为查一个字段重读六份方法。
 2. `const v=await h.open();text(await h.brief(v,{stage:'start'}))`。一次读原估值、经营试算、窗口、估值问题和三章方法，含市场字段。按 menu 核行情截止、intervals、review、待补利率和有效报价。spot_pairs 为股票代币，usd_references 为原股或基金，close_only 仅供估值。受影响项和确需的接口字段同次取。读到 next 后，下一单元合并取价和补证。未补取时以当前 v 代替 o。
 3. `const o=await h.offers(标签,报价请求,窗口数组,宏观原项);text(await h.brief(o,{stage:'changes'}))`。仅补证时将 h.offers 换为 h.observe(窗口数组,宏观原项)。完整首读后才用 changes。同一轮同一截止的相同部分见 already_read。截断或无法确认已读时用 h.brief(o) 重读。用 o.view 继续，本次 supplement 给窗口、盘口缺口和宏观原件，报价见 sheet.live_books，原件索引和基金明细见 o.checks。不再另印 prices 或 h.sheet。普通行情对照按 intervals 选 {step_seconds,count,venues}，已固定的复评保留原时点。已读 supplement.macro.originals 时直接使用其中的原表、日期、缺列和回执。确需复核其他原件时，h.get('source',{digests}) 对宏观文件按原请求解析，其余内容原样读。单份原始文件用 {digest}，批量原文件可选 project_macro:false，不把二进制编码展开为模型输入。FRED 按 1 至 20 项 series 数组及起止日 start、end，FOMC 传 date，EFFR 或 CME_FED_FUNDS 只传 source。宏观原项可省。报价请求数组可直接选 spot_pairs 的完整 USDT 或 USDC 交易对，或传 {symbol}。美元原股与基金用 {symbol,currency:"USD"}。每段的 venues 从 intervals.venues 选取。本轮未取得的原件不循环重试。后续单元用 `v=await h.get('public')`，跨整点先刷新未冻结输入。
    核 valuation_review.required、unassessed、driver_inputs、funds_without_prior_valuation 和到期条件。按 before_freeze 落实新观察或缺口研究，未出结果不妨碍独立判断。已有独立历史却缺本品种估值的基金，结合报价、分配和底层价值重新判断。普通变价只重估受影响项。按需用 `const {readings,evidence}=h.inputs(v,"BTC.bitstamp_1h","BNB.supply_tests")` 取 series 中有原件的已选系列，自动去重。核源时间。BTC 实现成本与 BNB 单块实付属于计算值。采用其中一项时，给 holding_case.observation 传本轮 h.inputs(v,系列名).calculated[系列名]。价格 reference 仍用报价原句。核对利率时区，不重复取同一原件。在受影响的产品中用 thesis_keys 列论点键。仅所有产品均不受影响的论点，才单列 result.unlinked_theses[论点键]。

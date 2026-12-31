@@ -249,6 +249,27 @@ def output_cut(value):
         r'^Warning: truncated output \(original token count: [0-9]+\)(?:\s|$)', value))
 
 
+def _entry_page(output):
+    """Observe a bounded, labeled result. A full log alone does not prove model visibility."""
+    def texts(value):
+        if isinstance(value, list):
+            for item in value:
+                yield from texts(item)
+        elif isinstance(value, dict) and value.get('type') in ('text', 'output_text', 'input_text'):
+            yield from texts(value.get('text'))
+        elif isinstance(value, str):
+            yield value
+
+    body = '\n'.join(texts(output))
+    if len(body.encode('utf-8')) > 38000 or 'Script error:' in body:
+        return
+    headers = re.findall(r'(?m)^## 入口原文 第([1-9][0-9]?)/([1-9][0-9]?)页\r?$', body)
+    if len(headers) == 1:
+        i, count = headers[0]
+        if int(i) <= int(count) and re.search(rf'(?m)^【第{i}/{count}页结束】', body):
+            return int(i), int(count)
+
+
 def _activity(name, args):
     """Tool activity describes work performed, never proof of actual receipt."""
     return {
@@ -279,11 +300,10 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
     empty_searches = Counter()
     short_exec_calls = {}; short_exec_yields = set(); pricing_cells = set()
     client_calls = {}
-    # Count requests for the same complete entry documents in one native
-    # turn. A partial display, a yield or a context reset is not a reread.
-    # This is diagnostic only. Do not keep an argument, output or original.
+    # Only count full-document requests after every pinned page was
+    # emitted in this turn. Keep no arguments, file text or output.
     briefing_calls, repeats = set(), set()
-    briefing_turn = False
+    entry_pages = {}
     cut_calls = set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
@@ -431,7 +451,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                                   call_id, line_number, item.get('id'))
             elif kind == 'compacted':
                 compactions += 1
-                briefing_turn = False
+                entry_pages.clear()
                 briefing_calls.clear()
             elif kind == 'response_item' and p.get('type') in ('function_call', 'custom_tool_call'):
                 active_call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
@@ -442,13 +462,15 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                     methods = set(re.findall(r'\bawait\s+[A-Za-z_$][\w$]*\.(portfolio|deliver|pricing|btc)\s*\(', args))
                     if 'pricing' in methods:
                         pricing_cells.add(active_call_id)
-                    if '--briefing' in args and re.search(r'Object\.(?:entries|values)\(\s*\w+\.guidance\s*\)', args):
+                    requests = re.findall(r'(?:\bawait\s+|[\[,(=]\s*)[\w$]+\.guide\(([^()\n]*)\)', args)
+                    if ('--briefing' in args or
+                            any(re.search(r'''["']原文[1-9][0-9]?["']''', q) for q in requests)):
                         briefing_calls.add(active_call_id)
-                    if briefing_turn and briefing_turn == active_turn:
-                        requests = re.findall(r'(?:\bawait\s+|[\[,(=]\s*)[\w$]+\.guide\(([^()\n]*)\)', args)
-                        if any(re.search(r'''(?:^|,)\s*["'](?:主任务|策略|项目|闭环|决定|因子)["']\s*(?:,|$)''',
-                                         q) for q in requests):
-                            repeats.add(active_call_id)
+                    seen = entry_pages.get(active_turn)
+                    if seen and len(seen[1]) == seen[0] and any(
+                            re.search(r'''(?:^|,)\s*["'](?:主任务|策略|项目|闭环|决定|因子)["']\s*(?:,|$)''',
+                                      q) for q in requests):
+                        repeats.add(active_call_id)
                     if methods:
                         client_calls[active_call_id] = methods
                 for key, observed in activity.items():
@@ -489,10 +511,13 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                         turn(short_exec_calls[call_id])['short_exec_yields'] += 1
                 if call_id in briefing_calls:
                     briefing_calls.discard(call_id)
-                    if (call_id not in cut_calls and not exec_yielded(p.get('output')) and
-                            not output_cut(p.get('output')) and p.get('output') and
-                            'Script error:' not in str(p['output'])):
-                        briefing_turn = calls[call_id]
+                    turn_id = calls[call_id]
+                    if (turn_id and turn_id == active_turn and call_id not in cut_calls
+                            and not exec_yielded(p.get('output')) and (page := _entry_page(p.get('output')))):
+                        number, total = page
+                        if entry_pages.get(turn_id, (None,))[0] != total:
+                            entry_pages[turn_id] = (total, set())
+                        entry_pages[turn_id][1].add(number)
                 record_errors(p.get('output', ''), call_id, line_number)
     for identity, native in turns.items():
         native['repeated_errors'] = sum(max(0, count-1) for count in turn_errors.get(identity, {}).values())
@@ -917,7 +942,7 @@ def recent_execution(config, current):
     if signals.get('cut_calls'):
         counts['存在原生输出截断。保留首行 32000，先读当前阶段合并视图，只补被截掉的必要字段'] += signals['cut_calls']
     if rework.get('entry_guide_cells'):
-        counts['入口后又请求整份方法。入口未截断时只取缺少的章节，不重复项目、闭环和决定'] += rework['entry_guide_cells']
+        counts['原文各页已输出后又请求全文。先核实际可见的缺页和缺段，按需取对应原文'] += rework['entry_guide_cells']
     if rework['pricing_cells'] > len(sample['runs']):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],

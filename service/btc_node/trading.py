@@ -2758,8 +2758,11 @@ def _macro_receipt(run, digest, meta, original, query):
             or any(meta.get(k) != original.get(k) for k in ('observed_at', 'known_at'))
             or not millis(original['observed_at']) <= millis(original['known_at']) <= millis(run['known_at'])):
         raise ValueError('select the public macro original available by this cutoff')
-    return {'evidence': {'type': 'BLOB', 'digest': digest}, 'retrieved_at': original['known_at'],
-            'requested': query, **trading_macro.project(original, query)}
+    receipt = {'evidence': {'type': 'BLOB', 'digest': digest}, 'retrieved_at': original['known_at'],
+               'requested': query, **trading_macro.project(original, query)}
+    if measured := trading_macro.real_yield(receipt, receipt['evidence'], original['known_at']):
+        receipt['real_yield'] = measured
+    return receipt
 
 
 def invoke(db, method, params):

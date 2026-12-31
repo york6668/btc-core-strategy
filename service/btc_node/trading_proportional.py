@@ -1924,7 +1924,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             access = product_checks(db, row.get('access'), at, assets=basket['weights'],
                                     executable=action == 'BUY', observations=history)
             from .trading_quality import topup_tradeoff
-            topup_tradeoff(row, result, terms, cases, at, fund_asks=policy.get('fund_asks', {}).get(group))
+            reference_screen = topup_tradeoff(row, result, terms, cases, at, account=policy.get('account_view'),
+                                               fund_asks=policy.get('fund_asks', {}).get(group))
             trading_recovery.validate_sizes(db, row, result, terms, cases, pct, sizing_base, at,
                                             access=access, cash=cash)
             _retain_partial_comparison(result, cases)
@@ -2001,6 +2002,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             result['holding_evidence'] = holding_evidence(basket['weights'], terms)
             if action != 'BUY':
                 result['entry_test'] = small_entry_test(result, terms, cases, at, history=relative,
+                                                        reference_screen=reference_screen,
                                                         account=policy.get('account_view'),
                                                         fund_asks=policy.get('fund_asks', {}).get(group))
             trading_recovery.comparison_coverage(result, cases)

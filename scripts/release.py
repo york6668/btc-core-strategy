@@ -308,14 +308,15 @@ def native_entry(config):
         return None
     run_id = scope['root_thread_id']
     return {'run_id': run_id, 'automation_id': scope['automation_id'],
-            'next': 'enter --run-id ' + run_id + ' --briefing',
+            'next': 'enter --run-id ' + run_id + ' --briefing --paged',
             'read': '已核本轮原生登记。直接按 next 进入，项目路径和同版方法均由入口返回，勿按启动目录推断。'
                     '首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
                     '内层 yield_time_ms 30000、max_output_tokens 38000。会话未完成只取原会话完整输出。'
                     '若外层返回 cell_id，functions.wait 按该单元传 max_tokens 32000，勿重做 enter。'
                     '只解析一次 JSON，核 e.run_id。已结束读 receipt_links。开始或恢复时只存 '
                     'store("pin",e.pin);store("adapter",e.adapter)。'
-                    'text(Object.entries(e.guidance).map(([p,s])=>"【"+p+"】\\n"+s).join("\\n\\n")) 一次读取六份方法，正文不入 store。'
+                    '只输出 text(Object.values(e.guidance).join("\\n\\n"))。按首尾页码逐段读完六份原文。'
+                    '一次工具日志完整不保证模型看到中间内容。方法正文不入 store。'
                     '后续沿用上述首行并用 const h=await eval(load("adapter"))({tools,load,store}).client(load("pin"))。'}
 
 
@@ -327,6 +328,32 @@ def hourly_documents(release):
             '决定': refs / 'effective-decisions.md', '因子': project / '价值因子.md'}
 
 
+def method_pages(guidance):
+    """Partition static pinned text on line boundaries, independently of live diagnostics."""
+    pages, page, size = [], [], 0
+    for path, body in guidance.items():
+        for line in ('【' + path + '】\n' + body + '\n').splitlines(keepends=True):
+            length = len(line.encode('utf-8'))
+            if page and size + length > 33000:
+                pages.append(''.join(page))
+                page, size = [], 0
+            page.append(line)
+            size += length
+    if page:
+        pages.append(''.join(page))
+    return pages
+
+
+def method_page(pages, number):
+    if not 1 <= number <= len(pages):
+        raise ValueError('choose one of the pinned method pages')
+    index = f'{number}/{len(pages)}'
+    next_read = (f"下一单元只输出 text(await h.guide('原文{number + 1}'))。"
+                 if number < len(pages) else '六份原文至此结束。按需核缺页，已读全直接取数。')
+    return (f'## 入口原文 第{index}页\n{pages[number-1]}'
+            f'【第{index}页结束】{next_read}')
+
+
 def trading_guide(release, names):
     """Return only the requested original sections from this fixed release."""
     refs = release / 'skill/btc-core-strategy/references'
@@ -334,7 +361,14 @@ def trading_guide(release, names):
     files, selected = {}, {}
     # A targeted reread must resolve to the very same text used at entry.
     main = {'研判与个人决定', '报告、投递和下一轮', '历史复评和本轮反馈', '自主维护'}
+    pages = None
     for name in dict.fromkeys(names):
+        if page := re.fullmatch(r'原文([1-9][0-9]?)', name):
+            if pages is None:
+                pages = method_pages({str(p.relative_to(release)): p.read_text(encoding='utf-8')
+                                      for p in documents.values()})
+            selected[name] = method_page(pages, int(page[1]))
+            continue
         document, qualified, heading = name.partition('/')
         if qualified and (document not in documents or not re.fullmatch(r'[\w、（） ，。-]{1,90}', heading)):
             raise ValueError('use a pinned document name and exact heading')
@@ -381,13 +415,16 @@ def native_adapter(result):
     return loader.rstrip() + '(' + json.dumps(meta) + ')'
 
 
-def briefing(result, config=None):
+def briefing(result, config=None, *, paged=False):
     """Hand over the actual pinned methods; never interpret their Markdown."""
     if result['entry_action'] == 'RETURN_FINISHED_RUN':
         return result
     release = Path(result['release'])
     paths = list(hourly_documents(release).values())
     guidance = {str(p.relative_to(release)): p.read_text(encoding='utf-8') for p in paths}
+    # A resumed run may use an earlier client without the page selector.
+    if paged and release.resolve() == Path(__file__).resolve().parents[1]:
+        guidance = {'原文1': method_page(method_pages(guidance), 1)}
     if config and config.get('codex_automations_db') and result.get('native_contexts'):
         import sqlite3
         from run_usage import recent_execution
@@ -666,6 +703,7 @@ def main():
     p = sub.add_parser('activate'); p.add_argument('commit')
     p = sub.add_parser('enter'); p.add_argument('--run-id', required=True); p.add_argument('--resume-context')
     p.add_argument('--briefing', action='store_true', help='include pinned hourly methods and native adapter')
+    p.add_argument('--paged', action='store_true', help='show the first page of pinned methods and the next lookup')
     p = sub.add_parser('bind-context'); p.add_argument('--run-id', required=True); p.add_argument('--context', required=True)
     p = sub.add_parser('finish'); p.add_argument('--run-id', required=True)
     for name in ('cache-preview', 'cache-apply'):
@@ -772,8 +810,8 @@ def main():
         result = activate(config, args.commit)
     elif args.command == 'enter':
         result = enter(config, args.run_id, args.resume_context)
-        if args.briefing:
-            result = briefing(result, config)
+        if args.briefing or args.paged:
+            result = briefing(result, config, paged=args.paged)
     elif args.command == 'bind-context':
         result = bind(config, args.run_id, args.context)
     elif args.command == 'finish':

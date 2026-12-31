@@ -771,7 +771,8 @@
       if (!names.length) return [...topics];
       const requested = [...new Set(names)];
       const supported = name => topics.includes(name) || (typeof name === 'string' &&
-        /^(?:主任务|策略|项目|闭环|决定|因子)\/[\p{L}\p{N}_、（） ，。-]{1,90}$/u.test(name));
+        (/^原文[1-9][0-9]?$/.test(name) ||
+         /^(?:主任务|策略|项目|闭环|决定|因子)\/[\p{L}\p{N}_、（） ，。-]{1,90}$/u.test(name)));
       const selected = requested.filter(supported);
       if (!selected.length) throw Error('choose an exact heading: '+topics.join(', '));
       const missing = selected.filter(name=>!manuals.has(name));
@@ -786,6 +787,11 @@
           if (!heading.test(material[name]) || (name.includes('/') &&
               material[name].split('\n',1)[0].replace(/^#{2,3} /,'') !== name.split('/')[1]))
             throw Error('missing original chapter: '+name);
+          if (/^原文/.test(name)) {
+            const page=material[name].match(/^## 入口原文 第([0-9]+)\/([0-9]+)页\n/);
+            if (!page || name!=='原文'+page[1] || !material[name].includes('【第'+page[1]+'/'+page[2]+'页结束】'))
+              throw Error('incomplete pinned page: '+name);
+          }
           manuals.set(name,material[name]);
         }
       }
@@ -1933,6 +1939,12 @@
       if (!compare) return {};
       return {entry_ranking:compare};
     }
+    function referenceRiskSources(entry) {
+      // Only the frozen unit study can qualify a stress comparison when
+      // the monthly screen has no impaired or open-risk holding.
+      if (!entry?.unit_only || !entry.purchase_costs?.stress_from_declines?.assets?.length) return [];
+      return Object.keys(entry.single_risk?.others_at_base || {});
+    }
     function choices(personal,quotes={},monthly={}) {
       const w=personal?.work, terms=w?.market_inputs;
       if (!w || w.previous || !terms) throw Error('核当前个人工作表');
@@ -1945,6 +1957,7 @@
         const keys=Object.keys(p.inputs.weights);
         const entry=priced.entry_test || quotes.fund_screens?.[subject]?.entry || w.entry_screens?.[subject];
         const riskTest=(entry?.purchase_costs?.sizes || []).some(r=>r.single_risk_at_same_exit_fee);
+        const referenceDrivers=referenceRiskSources(entry);
         for (const [key,value] of Object.entries(terms)) {
           if (!key.startsWith('valuation/') || !value.value_drivers || !value.assets?.some(a=>keys.includes(a))) continue;
           const d=value.value_drivers;
@@ -1956,6 +1969,8 @@
           current_evidence:evidence,...(w.displayed_topup?.receipt_checked_at && w.displayed_topup?.report_id &&
             w.displayed_topup.groups?.[subject]?.thesis ? {last_displayed_thesis:w.displayed_topup.groups[subject].thesis} : {}),
           additional:screen.increment || screen.gap,drivers:screen.measured_risk_sources,
+          ...(referenceDrivers.length ? {reference_drivers:referenceDrivers,
+            reference_scope:'仅无档补仓。持有仍成立时，比较同期下行、当前整组压力与错过收益。愿主动留现可在 recovery.basis 引此处原估值并给 risk_tradeoff。倾向条件首批见 reference_cash。不能以缺报价或曾下跌直接决定。'} : {}),
           ...pick(screen,['concentration','bounded_stress_sources']),
           entry_test:entry?.fund_asks ? omit(entry,['fund_asks']) : entry,...entryRanking(entry),first_comparison:priced.first_comparison,
           ...(entry?.fund_repricing ? {fund_scope:'reference_pct 是原估值价，session_pct 是同场美元卖一，均为整组费前百分比。order_change 比较相同历史扣款及卖费假设下，换价前后的单项承压排序。核本次选择、改判和可用渠道。'} : {}),
@@ -1973,8 +1988,7 @@
             'joint_review 只列基础为正且联动转负的对照。正常返还仍无法排序时用 exception.risk_cash 和 paired_with 选择已核金额与第二项，outcome 说明变化和权衡。'} : {}),
           ...(riskTest ? {risk_review:'已有实扣费用和单项打平边界。先核正常结算时首批和等待能否排序。仍未决且用过该测试，exception.risk_cash 填唯一历史档 cash，outcome 说明实际作用。不能据此认定今天可成交。'} : {}),
           ...(priced.sizing_basis ? {sizing_basis:priced.sizing_basis,comparison_base:priced.comparison_base} : {}),
-          ...(!priced.entry_test?.purchase_costs && !w.entry_screens?.[subject]?.purchase_costs &&
-              screen.purchase_costs ? {purchase_costs:screen.purchase_costs} : {}),
+          ...(!entry?.purchase_costs && screen.purchase_costs ? {purchase_costs:screen.purchase_costs} : {}),
           product:accessView(priced.product_observations || w.product_observations?.[subject]),
           ...(screen.residual_test ? {residual_test:screen.residual_test} : {}),
           prior_ranking:priorMonthly(w,subject),monthly:comparisonView(monthly[subject],screen),
@@ -1984,6 +1998,10 @@
           ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,trade_band:priced.trade_band,
             valid_until:priced.reused_until} :
             {no_cases:quotes.gaps?.[subject] || priced.comparison?.gaps || '未取到整组档位，核单腿和资金。参考每百单位，不能当作报价'})};
+        // The current entry study takes precedence. Keep one serializable
+        // copy, while callers can always read the group's purchase costs.
+        if (entry?.purchase_costs)
+          Object.defineProperty(groups[subject],'purchase_costs',{value:entry.purchase_costs});
       }
       const spot=w.spot || {};
       const holdings=Object.fromEntries(Object.entries(spot.forward_scenarios || {}).map(([asset,rows])=>[asset,
@@ -2061,7 +2079,7 @@
           'first_comparison 是同样资金等不到触发时的对照。covered_only 仍留未估腿现金，不能拆组下单。' +
           'unpriced_stress 的 whole 含存量。increment 只算首批相对不加仓，已估腿承压、汇率和卖费固定。' +
           'change_at_par_pct 是其余腿从当前标记价同幅变动至增量打平的百分比，不能按存量亏损决定首批。' +
-          'purchase_costs 按历史同配比扣款。固定本金 principal，before_fees 是费前增益，正数才有全部费用打平空间。after_buy 或 other_cost_limit 已扣买入费，same_exit_fee 又假设扣同额卖费。两者只剩额外费用空间。负数为缺口。本金变须重算。' +
+          'groups[组].purchase_costs?.sizes 取历史同配比实扣，已在 entry_test 展示时不再复印。固定本金 principal，before_fees 是费前增益，正数才有全部费用打平空间。after_buy 或 other_cost_limit 已扣买入费，same_exit_fee 又假设扣同额卖费。两者只剩额外费用空间。负数为缺口。本金变须重算。' +
           'over_smaller 只比历史同权两档的增量，余款按面值。adverse_mix_at_par_pct 为压力打平权重，不是概率。' +
           'par_after_same_exit_fee 固定汇率、买卖费和期限。各腿买价同幅变 price_move_pct 或到期价值同幅变 value_move_pct 时与现金打平。两者分开算。历史金额和费用不作当前报价。' +
           '无法排序时分别检验原持仓的净退出与新增首批的压力，if_clear、反证、conflict.balance 各自给出两边可能胜出的实测范围，不能用共同缺口代替。' +
@@ -2567,6 +2585,8 @@
           rate_clocks:review.rate_evidence_clocks ?? null,
           gaps:Object.fromEntries(Object.entries(originals).filter(([,r])=>r.status!=='OBSERVED')
             .map(([key,r])=>[key,pick(r,['status','reason','next'])])),
+          ...(Object.values(originals).some(r=>r.real_yield) ? {
+            gold:'黄金机会成本可用本次 FRED 原件 real_yield 作 holding_case.observation。核经济日和利率传导，另查需求。收盘用于定价，复权回报是已算出的历史对照，不是原文引句。'} : {}),
           timing:'按各自原件核取得及适用时点。有效利率不代替期货报价，后取资料不反填估价日。'},
         writing:pick(view.writing || {},['previous_public','public_risk_updates','copy_ready'])};
     }
@@ -4371,12 +4391,22 @@
           monthlyReferences(w,entry,problems);
           monthlyChange(w,entry,reviews[k],problems,rankingReasons);
         }
-        const testRisk=(key,source,trade)=>{
+        const testRisk=(key,source,trade,group)=>{
           if (!trade) return;
           const screen=w.policies?.[key]?.planning_screen;
           if (!screen) return;
-          if (!screen.measured_risk_sources?.includes(sourceName(source) ?? source?.source))
-            problems.push(key+' 增量压力比较需用该组实测来源 '+(screen.measured_risk_sources || []).join('、'));
+          const refs=group?.decision==='WAIT' && !group.sizes?.length && !group.basket_comparison ?
+            referenceRiskSources(w.entry_screens?.[key]) : [];
+          const eligible=[...(screen.measured_risk_sources || []),...refs];
+          if (!eligible.includes(sourceName(source) ?? source?.source)) {
+            const support=eligible.length ? '增量压力比较需用该组实测来源 '+eligible.join('、') :
+              !group && screen.bounded_stress_sources?.length ?
+                '定投的压力上界已有依据 '+screen.bounded_stress_sources.join('、')+'。适用时用 ranking_basis 和 branches 对照三档，不填单项 risk_tradeoff' :
+              !group && Object.values(screen.holding_evidence?.observed || {}).some(v=>v.state==='OPEN_RISK') ?
+                '定投缺单项压力值。仍有 OPEN_RISK 时核 ranking_basis、同期限 checkpoint、branches 和有独立依据的两组 cases。少投相对足额净差需有正反两侧，不用 risk_tradeoff' :
+                '本组没有对应的单项压力实测。按当前证据重比首选、最强备选和改判点。不得凭未知减额或等待';
+            problems.push(key+' '+support);
+          }
           if (screen.unpriced?.length && !trade.residual?.trim?.())
             problems.push(key+' 补充 risk_tradeoff.residual，核 '+screen.unpriced.join('、')+' 达到打平点能否改判');
         };
@@ -4390,7 +4420,7 @@
             problems.push(name+' PARTIAL 只适用于部分持有依据尚未建立');
           const problem=conditionalProblem(key,name,g);
           if (problem) problems.push(problem);
-          testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff);
+          testRisk(name,g?.recovery?.basis,g?.recovery?.risk_tradeoff,g);
         }
       }
       if (!delta || Array.isArray(delta) || Object.keys(delta).some(s=>!overlays.includes(s)))
