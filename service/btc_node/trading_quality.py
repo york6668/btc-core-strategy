@@ -962,7 +962,8 @@ def _only_gap(text):
         r'(?:费用|成交|报价|费率|手续费|成本|到账|返还|入账|账户|资金|余额|证据|信息|数据|执行条件|条件|权限|付款|赎回|披露|市场|状态|价格|开盘|通道|净额|估值|资料|[及和与、])*(?:仍|尚|暂|还)?'
         r'(?:未知|不足|待核|不明|不清楚|不确定|无法核实|未核实|未确认|未取得|缺失|未披露|不全|未齐|未开盘|休市|UNKNOWN)|'
         r'(?:没有|缺少|无法核实|尚无|未取得)(?:实际|当前|确切|真实)?(?:报价|费用|证据|数据|费率|到账|披露|估值|信息))'
-        r'(?:[，,。]|因此|所以|先|暂|建议|本期|本轮|当前|决定|只能|选择|等待|等候|暂停|观望|保留现金|不补仓|不投|不加仓|减档|不追加|待核)*',
+        r'(?:[，,。]|因此|所以|故|先|暂|建议|本期|本轮|当前|决定|只能|选择|等待|等候|暂停|观望|保留现金|'
+        r'不补仓|不投|不加仓|减档|不追加|待核|延期|延后|推迟|暂缓|跳过|定投|投入)*',
         claim, re.I))
 
 
@@ -1339,6 +1340,22 @@ def issues(portfolio, members, *, at=None, observations=None):
         errors.append('、'.join(assets) + ' 对不同持仓共用了整套反证、资金取舍和改判条件。'
                       '按各自持有依据、同量退出净额和最强替代用途复核')
     challenges = {}
+    for subject, data in decisions.items():
+        study = data.get('comparison_at_price') or data.get('unranked_comparison') or {}
+        timing = study.get('timing')
+        if timing is None:
+            # Earlier approvals remain readable. The next live assessment
+            # requires the time comparison before reusing those members.
+            continue
+        reason = _text(timing.get('reason'))
+        if _only_gap(reason):
+            errors.append(subject + ' 不能仅因未知条件选择延期或不投。比较计划日与本月剩余时间能消除的风险及错过参与的代价')
+        elif reason:
+            challenges.setdefault(('定投时点取舍', reason), []).append('monthly/' + subject)
+        if (timing.get('window', {}).get('planned_date') != data.get('planned_date')
+                or (data.get('decision') == 'DEFER') != bool(timing.get('review_at'))
+                or timing.get('defer_until') != data.get('defer_until')):
+            errors.append(subject + ' 定投时点与原计划、延期或复评不符')
     checks = {k: row['exception'] for k, row, _ in _exception_rows(portfolio, members) if row.get('exception')}
     errors.extend(key + ' ' + advice for key, advice in _balance_review(checks).items())
     spot = portfolio.get('spot_discipline', {})

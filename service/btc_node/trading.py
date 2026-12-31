@@ -1368,6 +1368,7 @@ def personal_context(db, run, release):
         if policy['kind'] == 'MONTHLY':
             schedule = decisions.contribution_schedule(policy, run['known_at'], records[subject], run_ref=run['ref'])
             policy.update(schedule)
+            policy['in_month_window'] = decisions.in_month_window(policy, schedule, run['known_at'])
             policy['funding_check'] = decisions.contribution_funding(
                 policy.get('planning_funds') or {}, policy['currency'], schedule['planned_date'], run['known_at'])
             policy['risk_sources'] = decisions.monthly_risk_sources(inputs, policy)
@@ -1690,6 +1691,10 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
             and (not result.get('comparisons') or (result['decision'] == 'UNRESOLVED'
                                                    and not result.get('unranked_comparison')))):
         return {**state, 'status': 'NEEDS_REVIEW', 'review_monthly_alternatives': True}
+    if not frozen_display and record['source_ref'] != run['ref'] and policy['kind'] == 'MONTHLY':
+        study = result.get('comparison_at_price') or result.get('unranked_comparison') or {}
+        if not (study.get('timing') or {}).get('reason'):
+            return {**state, 'status': 'NEEDS_REVIEW', 'review_remaining_month_opportunity': True}
     if (not frozen_display and (result.get('material_risk') or result.get('risk_acceptance'))
             and result['decision'] != 'UNRESOLVED'):
         required = {'runner_up_amount', 'comparison_at_price'}

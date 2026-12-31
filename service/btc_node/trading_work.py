@@ -539,10 +539,10 @@ def _previous(record):
         # Expose the reasoning for reappraisal, not old executable quotes.
         previous['comparisons'] = result['comparisons']
         previous['unranked_comparison'] = select(result['unranked_comparison'], 'holding_period', 'horizon',
-                                                 'switch_when', 'gap', 'partial_gap', 'branches')
+                                                 'switch_when', 'gap', 'partial_gap', 'branches', 'timing')
     if result.get('comparison_at_price'):
         previous['comparison_at_price'] = select(result['comparison_at_price'], 'holding_period', 'horizon',
-                                                  'switch_when', 'branches', 'checkpoint')
+                                                  'switch_when', 'branches', 'checkpoint', 'timing')
         previous['runner_up_amount'] = result.get('runner_up_amount')
         previous['currency'] = (payload.get('policy') or {}).get('currency')
     return previous

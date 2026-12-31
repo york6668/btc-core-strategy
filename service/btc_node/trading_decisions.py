@@ -350,13 +350,15 @@ def payment_gate(text):
 def policy_reason_gap(kind, result, subject, *, shared_funds=False):
     """Check the author's own claims; public quotes and historical receipts retain their original wording."""
     claims = [result.get(k, '') for k in ('reason', 'risk', 'opportunity_cost', 'material_risk', 'amount_basis',
-                                          'month_close_reason', 'gap')]
+                                          'month_close_reason', 'timing_reason', 'gap')]
     acceptance = result.get('risk_acceptance')
     if isinstance(acceptance, dict):
         claims.extend(acceptance.values())
     comparison = result.get('comparison_at_price') or result.get('unranked_comparison')
     if isinstance(comparison, dict):
         claims.extend(comparison.get(k, '') for k in ('switch_when', 'gap', 'partial_gap', 'research_reason'))
+        if isinstance(comparison.get('timing'), dict):
+            claims.append(comparison['timing'].get('reason', ''))
     alternatives = result.get('comparisons')
     if isinstance(alternatives, list):
         claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
@@ -1475,6 +1477,9 @@ def _monthly_reason(policy, choice, rationale):
     group = '／'.join(policy['inputs']['weights'])
     action = {'DEFER': '暂缓该期定投', 'SKIP': '跳过该期定投', 'CONTINUE': '按本轮计划投入'}[choice['decision']]
     unit = policy['currency']
+    if choice['decision'] == 'SKIP':
+        # The rendered action already supplies this exact standalone statement.
+        rationale = re.sub(r'^(?:本期|当期)(?:不投|不投入|不定投|不参与定投)。\s*(?=\S)', '', rationale)
     deadline = '，复评期限 ' + choice['defer_until'] if choice.get('defer_until') else ''
     constraint = choice.get('account_constraint')
     if constraint and Decimal(choice['amount']) < Decimal(policy['budget']):
@@ -1796,6 +1801,54 @@ def contribution_schedule(policy, at, previous=None, *, run_ref=None):
     return {'planned_date': anchor.isoformat()}
 
 
+def in_month_window(policy, schedule, at):
+    """Remaining calendar dates for this contribution, never a presumed market session."""
+    zone = ZoneInfo(policy['calendar'])
+    target = date.fromisoformat(schedule['planned_date'])
+    last = target.replace(day=monthrange(target.year, target.month)[1])
+    deadline = schedule.get('deferred_until')
+    if deadline:
+        last = min(last, utc(deadline).astimezone(zone).date())
+    first = max(target, utc(at).astimezone(zone).date())
+    return {'calendar': policy['calendar'], 'planned_date': target.isoformat(),
+            'last_date': last.isoformat(), 'later_dates': max(0, (last - first).days),
+            **({'prior_deadline': deadline} if deadline else {})}
+
+
+def _timing_comparison(policy, schedule, at, result, choice):
+    """Zero units now can preserve this month's option or close it. Keep price paths unique."""
+    action = choice['decision']
+    reason = _text(result.get('timing_reason'), 'result.timing_reason 需比较计划日投入、月内延期复评与本期不投，说明可改变排序的事实及等待代价')
+    window = in_month_window(policy, schedule, at)
+    # Gross exposure at the delayed review, relative to keeping the same
+    # cash at par. This is a sensitivity, never a forecast or a hurdle.
+    amounts = [row['amount'] for row in choice['comparisons'] if Decimal(row['amount']) > 0]
+    timing = {'window': window, 'reason': reason, 'currency': policy['currency'],
+              'gross_per_pct_vs_cash': {n: _amount_text(Decimal(n) / 100) for n in amounts}}
+    if action == 'DEFER':
+        end = utc(choice['defer_until'])
+        zone = ZoneInfo(policy['calendar'])
+        target = date.fromisoformat(choice['planned_date'])
+        start = datetime(target.year, target.month, target.day, tzinfo=zone)
+        if end <= start:
+            raise ValueError('defer_until must leave time to review this contribution on or after the plan date')
+        # Before the plan date a short-lived market assessment must be
+        # revisited before expiry. Such a check never discharges the
+        # actual in-month review if the deferral is still preferred then.
+        expiry = utc(choice['valid_until'])
+        dates = [utc(c['review_at']) for c in choice['conditions']]
+        reviews = [d for d in dates if utc(at) < d <= min(end, expiry)]
+        pending = [d for d in reviews if start <= d and d.astimezone(zone).date() < _next_month(target)]
+        rolling = utc(at) < expiry < start
+        if not pending and not (rolling and reviews):
+            raise ValueError('DEFER 须在计划日或之后、本月内且不晚于 defer_until 留有真实复评，判断提前到期时先在有效期内复核')
+        timing.update(defer_until=choice['defer_until'], review_at=min(pending or reviews).isoformat(),
+                      review_stage='BEFORE_PLAN' if rolling else 'IN_MONTH')
+    elif result.get('defer_until') is not None:
+        raise ValueError('only an adopted DEFER may reserve an in-month deferral deadline')
+    return timing
+
+
 def planned_date(policy, at, previous=None):
     return contribution_schedule(policy, at, previous)['planned_date']
 
@@ -2109,6 +2162,17 @@ def _monthly_switch_text(choice, unit):
 
 def scheduled_contribution(database, result, judgement, policy, selected, run, previous):
     schedule = contribution_schedule(policy, run['known_at'], previous, run_ref=run['ref'])
+    _scheduled_amount(database, result, judgement, policy, selected, run, previous, schedule)
+    comparison = judgement.get('comparison_at_price') or judgement['unranked_comparison']
+    timing = _timing_comparison(policy, schedule, run['known_at'], result, judgement)
+    comparison['timing'] = timing
+    if judgement['decision'] in ('DEFER', 'SKIP') and timing['reason'].rstrip('。') not in judgement['reason']:
+        judgement['reason'] = judgement['reason'].rstrip('。') + '。' + timing['reason']
+    if timing.get('review_stage') == 'BEFORE_PLAN':
+        judgement['reason'] = judgement['reason'].rstrip('。') + '。计划日前先复核，届时再确认是否仍需延期。'
+
+
+def _scheduled_amount(database, result, judgement, policy, selected, run, previous, schedule):
     target = schedule['planned_date']
     if result.get('planned_date') != target:
         raise Conflict('assess the contribution for the policy date ' + target)
@@ -2213,7 +2277,8 @@ def scheduled_contribution(database, result, judgement, policy, selected, run, p
     judgement['material_risk'] = risk
     _monthly(result, judgement, Decimal(budget))
     if choice == 'SKIP':
-        judgement['month_close_reason'] = _text(result.get('month_close_reason'), 'why skip the scheduled contribution')
+        judgement['month_close_reason'] = _text(result.get('month_close_reason', result.get('timing_reason')),
+                                                'why skip the scheduled contribution instead of deferring it')
     if choice == 'DEFER':
         end = utc(_text(result.get('defer_until'), 'deadline of this scheduled risk exception'))
         zone = ZoneInfo(policy['calendar'])

@@ -1822,7 +1822,7 @@
       for (const [name,c] of Object.entries(work.coverage || {})) {
         const policy=c.policy || {},screen=policy.planning_screen || {};
         rows[name]={...pick(c,['expected_version','review','comparison','previous']),
-          ...pick(policy,['kind','planned_date','budget','currency','funding_check','risk_sources','baskets']),
+          ...pick(policy,['kind','planned_date','budget','currency','funding_check','risk_sources','baskets','in_month_window']),
           ...pick(policy.inputs || {},['weights','purpose','constraints']),
           ...monthlyEvidence(screen),
           ...pick(screen,['measured_risk_sources','bounded_stress_sources','increment','gap',
@@ -1907,7 +1907,7 @@
       const coverage={};
       for (const [name,c] of Object.entries(work.coverage || {})) {
         const p=c.policy || {},screen=p.planning_screen || {};
-        coverage[name]={...pick(p,['kind','budget','currency','planned_date','funding_check']),
+        coverage[name]={...pick(p,['kind','budget','currency','planned_date','funding_check','in_month_window']),
           weights:p.inputs?.weights,review:c.review,drivers:screen.measured_risk_sources,...monthlyEvidence(screen),
           ...(screen.bounded_stress_sources ? {bounded_stress_sources:screen.bounded_stress_sources} : {}),
           extra:screen.increment || screen.gap,
@@ -2205,6 +2205,7 @@
             'minimum_terminal_value','return_basis','return_status','progress','listed_comparison','gas_sample','supply_tests','funding_hurdle']);
         }
         groups[subject]={weights:p.inputs.weights,date:p.planned_date,unit:p.currency,budget:p.budget,
+          in_month_window:p.in_month_window,
           planning:p.funding_check?.status,execution:p.funding_check?.payment?.status,
           current_evidence:evidence,...(w.displayed_topup?.receipt_checked_at && w.displayed_topup?.report_id &&
             w.displayed_topup.groups?.[subject]?.thesis ? {last_displayed_thesis:w.displayed_topup.groups[subject].thesis} : {}),
@@ -2447,7 +2448,9 @@
         monthly_choices:'用 h.contribution(p,组,result,monthly?.[组]) 绑定本期日期、估值和原始证据。comparisons 可用 {金额:理由}。' +
           'policy.planning_screen 的 sensitivity、full_contribution 依次为基础和压力费前变化，部分覆盖只算已估部分。' +
           'case_basis 与 comparison_at_price.ranking_basis 可用本组 valuation/名称 字符串，自动绑定完整原文。' +
-          '先比较本期零、合理部分、足额与延期，能排序给当期金额、runner_up_amount 和改判点。部分给 amount_basis，SKIP 给 month_close_reason，DEFER 给 defer_until。未来盘口与补仓折价缺口不能削减定投。' +
+          '比较本期零、合理部分与足额，能排序给当期金额、runner_up_amount 和改判点。部分给 amount_basis。未来盘口与补仓折价缺口不能削减定投。'+
+          '每组结果单给 timing_reason，按 in_month_window 比较计划日、延期和跳过。用组内事实说明月内再等能否改变排序及等待成本。'+
+          '零额只列一次。SKIP 的 timing_reason 可兼作 month_close_reason。DEFER 给 defer_until。判断先于计划日到期则先在有效期内复核，否则给计划日起月内真实复评。' +
           'cases 中 returns_pct 以组内全部资产为键给同期收益百分数，cash_pct 单列。费用用逐档 costs，或收益已扣费时 net_returns=true 并省略 costs。' +
           'comparison_at_price={holding_period,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
@@ -4352,6 +4355,7 @@
         gaps.get(issue).push(key);
       };
       const normalize=s=>text(s) ? s.replace(/\s+/g,'').replace(/[。；，,.]+$/g,'') : '';
+      const timingReasons=new Map();
       const monthlyGaps=new Map(body.decisions.filter(e=>e?.result?.comparison_at_price)
         .map(e=>[e.subject,normalize(e.result.gap)]));
       const monthlySwitches=new Set(body.decisions.flatMap(e=>[e?.result?.comparison_at_price?.switch_when,
@@ -4371,7 +4375,7 @@
       const onlyGap=value=>{
         const s=normalize(value).replace(/(?<![A-Za-z])(?:[￥¥$])?\d[\d,]*(?:\.\d+)?(?:USDC|USDT|USD|U|美元|元)?(?:这|该)?档?/gi,'')
           .replace(/^[、及和与/／，,的:：()（）]+|[、及和与/／，,的:：()（）]+$/gu,'');
-        return !s || /^(?:(?:仅因|由于|因为|因|当前|本轮|实际|同量|仍|尚|暂|真实)*(?:费用|成交|报价|费率|成本|到账|资金|证据|信息|数据|执行条件|条件|权限|付款|披露|价格|通道|估值)*(?:未知|不足|待核|不明|未确认|未取得|未披露|未开盘|休市|UNKNOWN))(?:[，,。]|因此|所以|建议|等待|暂停|不投|减档|不追加)*$/i.test(s);
+        return !s || /^(?:(?:仅因|由于|因为|因|当前|本轮|实际|同量|仍|尚|暂|真实)*(?:费用|成交|报价|费率|成本|到账|资金|证据|信息|数据|执行条件|条件|权限|付款|披露|价格|通道|估值)*(?:未知|不足|待核|不明|未确认|未取得|未披露|未开盘|休市|UNKNOWN))(?:[，,。]|因此|所以|故|建议|本期|等待|暂停|不投|减档|不追加|延期|延后|推迟|暂缓|跳过|定投|投入)*$/i.test(s);
       };
       const checkLoss=(key,source,cash,field)=>{
         const why=normalize(source?.loss_reason);
@@ -4634,6 +4638,18 @@
         if (member?.evidence?.some(r=>r?.type==='BLOB' && !/^(sha256:)?[a-f0-9]{64}$/.test(r.digest || '')))
           problem('取原始 evidence 的完整 digest，不抄显示摘要',group);
         if (!result?.planned_date) continue;
+        const window=context.policies?.[group]?.in_month_window;
+        if (window && !text(result.timing_reason))
+          problem('每组给 result.timing_reason，说明计划日到当月底有无足以改变排序的事实，比较延期复评、按期投入与本期不投的代价',group);
+        if (text(result.timing_reason)) {
+          const timing=normalize(result.timing_reason);
+          if (onlyGap(timing)) problem('未知条件不能直接决定延期或跳过。用 timing_reason 比较月内机会的价值及等待代价',group);
+          else if (timingReasons.has(timing))
+            problem('月内取舍与 '+timingReasons.get(timing)+' 相同。按各自成分和实测风险比较延期价值',group);
+          else timingReasons.set(timing,group);
+        }
+        if (window && result.decision!=='DEFER' && result.defer_until!=null)
+          problem('只有选 DEFER 才给 defer_until。其他选择在 timing_reason 比较延期的影响',group);
         if (!text(comparison?.holding_period)) problem('缺 comparison_at_price.holding_period',group);
         if (!text(result.opportunity_cost)) problem('用 opportunity_cost 说明延期取得信息的价值和错过反弹的代价',group);
         const rows = result.comparisons;
@@ -4653,10 +4669,10 @@
           if (!text(comparison?.gap) && (!text(comparison?.checkpoint) ||
               !Array.isArray(comparison.cases) || comparison.cases.length<2))
             problem('comparison_at_price 需计划日后的 checkpoint 及至少两项可比 cases，确有缺口用该对象内的 gap 明确缺什么和如何核实',group);
-          if (result.decision==='SKIP' && !text(result.month_close_reason))
-            problem('当期不投须给 month_close_reason，解释为何不在本期投入',group);
+          if (result.decision==='SKIP' && !text(result.month_close_reason) && !text(result.timing_reason))
+            problem('当期不投用 timing_reason 解释为何不值得延到本月稍后投入',group);
           if (result.decision==='DEFER' && !text(result.defer_until))
-            problem('延期须给 defer_until 和期限内的复核条件',group);
+            problem('延期须给 defer_until 和真实复评。有效期早于计划日先复核，届时重评延期',group);
           if (!branches?.length && (result.risk_acceptance || (result.material_risk && !result.account_constraint &&
               ['INTACT','OPEN_RISK'].includes(comparison?.ranking_basis?.state))))
             problem('风险能改变金额时在 comparison_at_price.branches 列出可观察条件及另一档金额',group);
