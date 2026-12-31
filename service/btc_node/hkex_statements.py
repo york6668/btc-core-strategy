@@ -1,4 +1,4 @@
-"""Read the actual HKEX interim reports behind active issuer citations.
+"""Read HKEX financial statements, capital disclosures and monthly returns.
 
 Keep evidenced statement lines and their period. These calculations are
 historical stress tests, never projected collections, dilution or token rights.
@@ -16,6 +16,7 @@ from .codec import fingerprint, utc
 
 
 SOURCE = "HKEX interim PDF "
+CAPITAL_SOURCE = "HKEX capital PDF "
 MAX_BYTES = 4 * 1024 * 1024
 ADDRESS = re.compile(r"https://www1\.hkexnews\.hk/listedco/listconews/sehk/(\d{4})/(\d{4})/(\d{8})\d{5}\.pdf")
 MONEY = r"(?:\(?(?:[1-9]\d{0,2}(?:,\d{3})+|\d+)\)?|–)"
@@ -585,3 +586,144 @@ def extract(asset, url, period, content, received):
         result["financing"] = funding
         result["rows"].extend(proof)
     return {**result, "pdf_sha256": fingerprint(raw)}
+
+
+# Public editions, independent of account holdings. These are as-of disclosures:
+# neither the last monthly return nor a mandate is a current share register.
+CAPITAL_REPORTS = {
+    'MINIMAXB': {
+        'share_capital': ('2026-11-30', 'https://www1.hkexnews.hk/listedco/listconews/sehk/2026/1203/2026120301068.pdf'),
+    },
+    'ZHIPUB': {
+        'bond_terms': ('2026-09-13', 'https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0913/2026091300025.pdf'),
+        'completion': ('2026-09-18', 'https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0918/2026091800399.pdf'),
+        'share_capital': ('2026-11-30', 'https://www1.hkexnews.hk/listedco/listconews/sehk/2026/1204/2026120401151.pdf'),
+        'awards': ('2026-12-18', 'https://www1.hkexnews.hk/listedco/listconews/sehk/2026/1218/2026121801705.pdf'),
+    },
+}
+
+
+def capital_editions(asset, at):
+    from datetime import datetime
+    for key, (day, url) in CAPITAL_REPORTS.get(asset, {}).items():
+        # The path supplies no public release time. Never backdate a filing.
+        posted = datetime.strptime(ADDRESS.fullmatch(address(url))[3], '%Y%m%d').date()
+        if date.fromisoformat(day) <= posted < utc(at).date():
+            yield key, (day, url)
+
+
+def extract_capital(asset, edition, url, content, received):
+    """Reconcile the named event independently from the financial reporting period."""
+    selected = dict(capital_editions(asset, received)).get(edition)
+    if not selected or selected[1] != url:
+        raise ValueError('check the capital disclosure issuer, date and URL')
+    raw, pages = _pages(content, MAX_BYTES)
+    text = {p: ' '.join(t.split()) for p, t in pages.items()}
+    anchors = []
+    number = r'([1-9]\d{0,2}(?:,\d{3})*(?:\.\d+)?)'
+
+    def field(key, page, pattern):
+        m = _one(list(re.finditer(pattern, text.get(page, ''))), key)
+        anchors.append({'field': key, 'page': page, 'line': m[0]})
+        return tuple(Decimal(v.replace(',', '')) for v in m.groups())
+
+    def require(ok):
+        if not ok:
+            raise ValueError('inconsistent HKEX issued shares, proceeds or debt terms')
+
+    def shares(x):
+        require(x > 0 and x == int(x))
+        return int(x)
+
+    def outstanding(page, label, prefix, suffix):
+        opening, total, closing, end = field(label, page, prefix + number + ' 0 ' + number +
+                                            suffix + number + ' 0 ' + number + r'(?![\d,])')
+        require(opening == total == closing == end)
+        return shares(closing)
+
+    day = selected[0]
+    if asset == 'MINIMAXB':
+        field('issuer', 1, r'For the month ended: 30 November 2026 Status: New Submission .*?'
+              r'Name of Issuer: MiniMax Group Inc\. Date Submitted: 03 December 2026')
+        field('stock', 2, r'WVR ordinary shares Type of shares A Listed on the Exchange \(Note 1\) Yes '
+              r'Stock code \(if listed\) 00100')
+        stake = [outstanding(2, 'issued_' + c, 'WVR ordinary shares Type of shares ' + c +
+                            r' Listed .{1,280}?Balance at close of preceding month ',
+                            r' Increase / decrease \(-\) Balance at close of the month ') for c in 'AB']
+        par, balance, extra, price = field('convertible', 5,
+            r'Zero Coupon Guaranteed Convertible Bonds Due 2027 HKD ' + number + ' ' + number +
+            ' 0 0 ' + number + r' Type of the Convertibles Bond/Notes .{0,150}?Subscription/Conversion price HKD ' + number)
+        require(par == balance and shares(extra) == int(par / price))
+        ceiling, = field('options', 3, r'Post-IPO Share Incentive Plan 0 0 0 0 ' + number +
+                         ' General Meeting approval date')
+        values = {'class_a': stake[0], 'class_b': stake[1], 'issued': sum(stake),
+                  'principal_hkd': str(par), 'conversion_hkd': str(price), 'potential_shares': shares(extra),
+                  'option_capacity_not_outstanding': shares(ceiling)}
+    elif edition == 'share_capital':
+        field('issuer', 1, r'Z\.AI Co\., Ltd\..{0,44}?Stock code: 02513 .*?Submission date: 04 December 2026 '
+              r'Monthly balance of November 2026 .*?Type of shares Class H Stock code \(if listed\) 02513')
+        field('class', 5, 'Other type Unlisted Shares .*?Listed on the exchange No Description Unlisted Shares')
+        listed, unlisted = [outstanding(p, key, 'Opening balance ', ' Closing balance ')
+                            for p, key in ((2, 'issued_h'), (6, 'unlisted'))]
+        par, balance = field('bond', 3, r'U\.S\. Dollar Settled Zero Coupon Convertible Bonds Due 2027 .{0,90}?'
+                             r'Principal amount\(RMB\) Opening balance ' + number + ' Closing balance ' + number)
+        price, extra = field('potential', 3, 'Subscription / Conversion price ' + number +
+                             r' HKD Number of shares .*?as at close of the month ' + number + r' Share\(s\)')
+        unvested, = field('unvested', 4, 'As of 30 November 2026, there were awards in respect of ' + number +
+                          ' H shares granted but remained unvested')
+        require(par == balance)
+        values = {'h_shares': listed, 'unlisted': unlisted, 'issued': listed + unlisted, 'principal_rmb': str(par),
+                  'conversion_hkd': str(price), 'potential_shares': shares(extra), 'unvested': shares(unvested)}
+    else:
+        field('issuer', 1, r'Z\.AI Co\., Ltd\..{0,180}?\(Stock Code: 2513\)')
+        signoff = {'bond_terms': 31, 'completion': 4, 'awards': 8}[edition]
+        field('date', signoff, 'Hong Kong, ' + date.fromisoformat(day).strftime('%B %d, %Y'))
+        if edition == 'bond_terms':
+            par, pct = field('maturity', 13, 'Issuer: The Company Principal amount: RMB' + number +
+                             ' Maturity Date: September 16, 2027 Issue Price: ' + number +
+                             '% Interest: The Bonds are zero coupon')
+            field('settlement', 15, r'Redemption at Maturity: Unless previously redeemed, converted .{0,250}?'
+                  r'redeem each Bond at the U\.S\. Dollar Equivalent of its principal amount on the Maturity Date')
+            field('equivalent', 31, '“U.S. Dollar Equivalent” in respect of a Renminbi-denominated amount '
+                  'due under the Bonds, the U.S. dollars amount converted from the relevant Renminbi amount')
+            values = {'principal_rmb': str(par), 'issue_pct': str(pct), 'due': '2027-09-16',
+                      'repayment': 'USD_EQUIVALENT_OF_RMB_PRINCIPAL'}
+        elif edition == 'completion':
+            field('issue', 1, 'COMPLETION OF PLACING OF NEW H SHARES .*?COMPLETION OF THE ISSUE OF RMB'
+                  r'20\.14 BILLION U\.S\. DOLLAR SETTLED ZERO COUPON CONVERTIBLE BONDS DUE 2027')
+            count, price = field('placement', 2, 'completion of the Placing took place on September 16, 2026'
+                                 r'.{0,56}?An aggregate of ' + number + r' new H Shares, .{1,240}?successfully '
+                                 r'allotted and issued by the Company at the Placing Price of HK\$' + number)
+            gross, net = field('placement_net', 2, r'gross proceeds from the Placing are approximately HK\$' + number +
+                               r' million, and the net proceeds .{0,120}?from the Placing are approximately HK\$' +
+                               number + ' million')
+            amount, = field('debt', 2, 'issue of the Bonds in an aggregate principal amount of RMB' + number +
+                            ' billion was completed on September 18, 2026')
+            usd, gross_hk, usd_net, net_hk = field('bond_proceeds', 2,
+                r'gross proceeds from the issue of the Bonds are approximately US\$' + number +
+                r' million \(equivalent to approximately HK\$' + number + r' million\), and the net proceeds '
+                r'.{0,160}?from the issue of the Bonds are approximately US\$' + number +
+                r' million \(equivalent to approximately HK\$' + number + r' million\)')
+            strike, = field('initial_price', 3, r'at the initial Conversion Price of HK\$' + number +
+                            r' \(subject to adjustments\).*?assuming that except')
+            extra, = field('bondholders', 3, 'Bondholders – – – – ' + number)
+            before, after, full = field('share_totals', 3,
+                r' Total ' + number + r' 100\.00% ' + number + r' 100\.00% ' + number + r' 100\.00%')
+            require(before + count == after and after + extra == full and count * price == gross * 1000000
+                    and 0 < net <= gross and 0 < net_hk <= gross_hk and 0 < usd_net <= usd
+                    and abs(gross_hk / usd - net_hk / usd_net) < Decimal('.0001'))
+            values = {'placing_date': '2026-09-16', 'new_h': shares(count), 'before': shares(before),
+                      'placement_hkd': str(price), 'placement_net_hkd': str(net * 1000000), 'issued': shares(after),
+                      'principal_rmb': str(amount * 1000000000), 'conversion_hkd': str(strike),
+                      'bond_net_usd': str(usd_net * 1000000), 'bond_gross_usd': str(usd * 1000000),
+                      'bond_net_hkd': str(net_hk * 1000000), 'bond_gross_hkd': str(gross_hk * 1000000),
+                      'potential_shares': shares(extra), 'if_converted': shares(full)}
+        else:
+            award, = field('awards', 1, r'on December 18, 2026, the Company granted Awards underlying a total of ' +
+                           number + ' H Shares under the 2026 Share Award Scheme, subject to acceptance by the Grantees')
+            count, = field('grant', 1, 'Total Number of H Shares underlying the Awards: ' + number + ' H Shares')
+            field('settlement', 5, r'new/existing H Shares underlying an Award')
+            require(award == count)
+            values = {'subject_to_acceptance': shares(award), 'settlement': 'NEW_OR_EXISTING_H_SHARES'}
+    return {'basis': 'HKEX_CAPITAL_DISCLOSURE', 'edition': edition, 'asset': asset, 'as_of': day,
+            'pdf_sha256': fingerprint(raw), 'rows': anchors, 'amounts': values}

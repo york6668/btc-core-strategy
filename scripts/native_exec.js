@@ -1935,7 +1935,8 @@
             ...(r.funding_hurdle ? {funding_hurdle:r.funding_hurdle} : {}),
             current:pick(r.operating_test || {},['basis','unit','period_end','change_pct','cash_improvement_as_pct_of_reported_revenue',
               'uncovered_at_zero_cost_of_sales','balance_margin_at_same_revenue_pct','balance_stress',
-              'cash_flow','cash_gap','working_capital_stress','working_capital_gap','post_period','statement_gap'])}])),
+              'cash_flow','cash_gap','working_capital_stress','working_capital_gap','capital_update','capital_gaps',
+              ...(!r.operating_test?.capital_update ? ['post_period'] : []),'statement_gap'])}])),
         ...pick(quotes,['gaps','without_cases','funds','hedge_options','product_evidence']),
         ...(Object.values(due).some(r=>r.working_capital_review) ? {capital_scope:
           'working_capital_stress 只重算同一披露期。MiniMax 看应收预付不再占款、所有余额不变两种假设下的经营现金，均不含设备和融资。智谱有 cash_flow 时用原表净经营现金和含受限存款的购建支付，受限现金只扣一次，另比含配售和不含配售的静态消耗。余额变动不能当回款，收购相关资本增加不能当现金流。分别重评留存、减量和首批，仍相持时在 outcome 说明本项实际取舍。'} : {}),
@@ -1982,7 +1983,7 @@
           '额度或到账未齐可给有据 HOLD 或 PREFER_REDUCTION。确有本金或权属损失才给 conflict.ground 及翻转边界，见 h.sheet(p).decision_exceptions。' +
           'BNB circulating 是流通估计，不另扣销毁。pool_changes 已扣首区块奖励与佣金的 residual_bnb 仍含罚没等，不能直接判买卖。' +
           'one_block 仅本区块执行费，不等于长期持有需求。TRX 的 network 比较非重叠日均，活跃地址不等于付费用户。' +
-          'post_period 是期后已完成融资。期末静态压力需重算，分别核净款、稀释、偿债及转股。融资不作经营回款或当前余额。' +
+          'capital_update 用月报已发股本，分开比较还本与初始全部转股。智谱两次融资各按披露比例估算，未归属或待接受奖励另列。post_period 只到首笔配售。融资不作经营回款或当前余额。' +
           '列名 listed 给同分钟一枚比一股的费前价格区间，历史换股单位不证明现行比例、权利或可兑换。' +
           '完整经营原件取 .operations，完整档取 q.detail(组)，约束和写法见 h.sheet(p)。'};
       // Keep direct lookup available without printing the same lot twice.
@@ -3663,7 +3664,7 @@
             const id=normalize(ex.outcome);
             if (!id || used.includes(id))
               problem((old.fee_scope_correction || old.pressure_review || (old.working_capital_review ?
-                '核原表 cash_flow 或 working_capital_stress，按持仓或补仓用途重比经营压力和回收价值' : '复核 fee_change 各金额相对留现金的排序'))+
+                '核本次新增的原表现金或股本，按持仓或补仓用途重比经营压力和回收价值' : '复核 fee_change 各金额相对留现金的排序'))+
                 '。仍不能排序时，给独立 exception.outcome 说明对本次取舍的影响和翻转点',key);
             else record(id);
           }

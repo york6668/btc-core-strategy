@@ -555,6 +555,9 @@ def _interim_originals(response, params, send, key, *, cash_only=False):
     if cash_only:
         selected = {a: d for a, d in selected.items() if d.get('cash_statement')}
         window = None
+    else:
+        selected.update({a + ':' + k: row for a, d in drivers.items()
+                         for k, row in d.get('capital_documents', {}).items()})
     if not selected and not window:
         return response
     import base64
@@ -577,7 +580,9 @@ def _interim_originals(response, params, send, key, *, cash_only=False):
                 if reply.status != 200 or reply.geturl() != url or not raw.startswith(b'%PDF-') or len(raw) > limit:
                     return asset, None, 'UNEXPECTED_ORIGINAL'
             seen = datetime.now(timezone.utc).isoformat()
-            return asset, {'source': reports.SOURCE + asset, 'url': url, 'observed_at': seen, 'retrieved_at': seen,
+            issuer, _, edition = asset.partition(':')
+            source = reports.CAPITAL_SOURCE if edition else reports.SOURCE
+            return asset, {'source': source + issuer, 'url': url, 'observed_at': seen, 'retrieved_at': seen,
                            'content': 'base64:' + base64.b64encode(raw).decode('ascii')}, None
         except (OSError, HTTPException, ValueError) as exc:
             code = getattr(exc, 'code', None)
@@ -612,8 +617,13 @@ def _interim_originals(response, params, send, key, *, cash_only=False):
         if not response['ok'] or 'refresh_of' in response['result']:
             return response
         for asset, ref in registered.items():
-            view = response['result']['driver_requests'][asset]
-            if asset == 'BNB':
+            issuer, _, edition = asset.partition(':')
+            view = response['result']['driver_requests'][issuer]
+            if edition:
+                filings = (view.get('operating_test') or {}).get('capital_filings') or {}
+                if filings.get(edition, {}).get('source') != ref:
+                    gaps[asset] = 'CHECK_CAPITAL_DISCLOSURE'
+            elif asset == 'BNB':
                 if view.get('supply_tests', {}).get('pools', {}).get('source') != ref:
                     gaps[asset] = 'CHECK_DISTRIBUTION'
             else:

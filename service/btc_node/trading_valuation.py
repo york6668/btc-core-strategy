@@ -328,7 +328,7 @@ def _cash_hurdle(asset, drivers, price, at):
             or post.get('basis') != 'AFTER_PLACEMENT_STATIC_SENSITIVITY'
             or not op.get('period_end') or not fx.get('minute_end') or not translation.get('minute_end')):
         return
-    from .economic_inputs import financing_stress
+    from .economic_inputs import capital_stress, financing_stress
     basis = 'ISSUED_CLASS_A_AND_B' if asset == 'MINIMAXB' else 'APPROX_JUNE_CAPITAL_OVER_PAR_PLUS_PLACING'
     if (post.get('share_basis') != basis or post != financing_stress(statement, statement['financing'], translation)
             or any(not v.get('source') or not v.get('known_at') or (at and millis(v['known_at']) > millis(at))
@@ -355,9 +355,23 @@ def _cash_hurdle(asset, drivers, price, at):
             or min(factor, sales, shares, *usd, *hkd) <= 0
             or usd[0] > usd[1] or hkd[0] > hkd[1]):
         return
-    # Use the issuer's report ratio for the RMB scenario, never a live
-    # cross rate. Cash, debt and leases are taken only once.
-    if asset == 'MINIMAXB':
+    # Price each share count with its corresponding cash path. The RMB
+    # rate is an issuer illustration, not a live exchange rate. A known
+    # discrepancy must not silently restore an older issued-share count.
+    revised = op.get('capital_update')
+    if revised:
+        if revised != capital_stress(asset, op, at):
+            return
+        counts = {'reserve_principal': revised['issued'], 'initial_full_conversion': revised['if_converted']}
+        proceeds_key = 'incremental_net_hkd' if asset == 'MINIMAXB' else 'july_and_september_net_thousand_rmb'
+        paths = {k: (Decimal(n), Decimal(revised[k][proceeds_key])) for k, n in counts.items()}
+        if asset == 'ZHIPUB':
+            if not flow:
+                return
+            rmb = Decimal(revised['september_report_ratio_rmb_per_hkd'])
+    elif op.get('capital_filings') or op.get('capital_gaps'):
+        return
+    elif asset == 'MINIMAXB':
         paths = {k: (shares + Decimal(post[k]['additional_shares']), Decimal(post[k]['incremental_net_hkd']))
                  for k in ('reserve_principal', 'initial_full_conversion')}
     else:
@@ -373,12 +387,13 @@ def _cash_hurdle(asset, drivers, price, at):
                 if asset == 'MINIMAXB':
                     residual = equity - cash - proceeds / (1000 * h)
                 else:
-                    residual = (equity * h - proceeds / 1000) * rmb - cash
+                    residual = equity * h * rmb - cash - (proceeds if revised else proceeds * rmb / 1000)
                 gap.append(residual)
         cases[key] = {'above_cash_thousands': [show(min(gap)), show(max(gap))],
                       'over_half_year_sales': [show(min(gap) / sales), show(max(gap) / sales)]}
     return {'basis': 'HISTORICAL_UNIT_STATIC_CASH', 'price_usdt': show(price),
-            'shares_per_token': show(factor), 'share_basis': post['share_basis'],
+            'shares_per_token': show(factor), 'share_basis': revised['basis'] if revised else post['share_basis'],
+            **({'shares_as_of': revised['as_of']} if revised else {}),
             'unit': unit, 'sales': show(sales), 'period_end': op['period_end'],
             **({'excluded_restricted_cash': flow['restricted_cash']} if flow else {}),
             'fx_minute_end': fx['minute_end'], 'cases': cases}

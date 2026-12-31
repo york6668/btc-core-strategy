@@ -248,7 +248,7 @@ def _fee_prices(doc, prices, price_ref, test, cutoff):
 def operating_sources(test):
     fx = (test.get('post_period') or {}).get('translation') or {}
     return tuple(row for row in (test, test.get('fee_prices'), test.get('statement'), test.get('cash_flow'),
-                                  fx, fx.get('token_fx')) if row)
+                                  fx, fx.get('token_fx'), *(test.get('capital_filings') or {}).values()) if row)
 
 
 def _fees_test(db, run, snapshot):
@@ -511,7 +511,7 @@ def balance_stress(amounts):
     return result
 
 
-def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at):
+def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at, *, capital=False):
     from . import trading, trading_decisions, trading_valuation
     if (snapshot.get('market_binding') or asset not in ISSUERS or observed_at != retrieved_at
             or not isinstance(content, str) or len(content) > 7 + 4*((hkex_statements.CASH_LIMIT+2)//3)):
@@ -520,6 +520,11 @@ def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retri
     market = trading_decisions.current_market(db, trading.MARKET,
                                               as_of=snapshot.get('thesis_recap_at') or snapshot['public_known_at'])
     _, tests = observations(db, run, snapshot, market, requests=requests)
+    if capital:
+        for edition, request in requests[asset].get('capital_documents', {}).items():
+            if request['url'] == url:
+                return encode(hkex_statements.extract_capital(asset, edition, url, content, retrieved_at)).decode()
+        raise Conflict('check the requested capital disclosure and existing receipts')
     selected = requests[asset].get('issuer_document')
     if selected and selected.get('cash_statement') and selected['url'] == url:
         parsed = hkex_statements.extract_cash(asset, url, selected, content, retrieved_at)
@@ -586,7 +591,9 @@ def progress(asset, prior, gaps, test, supply=None, *, snapshot=None):
     # Corrected coverage of the same filing can reverse a cash stress test.
     # Compare source terms, never a rolling FX mark or a repeat parsing date.
     def financing(row):
-        return ((row or {}).get('statement') or {}).get('financing')
+        row = row or {}
+        return ((row.get('statement') or {}).get('financing'),
+                {k: v['amounts'] for k, v in row.get('capital_filings', {}).items()})
     funding_change = financing(test) != financing(prior.get('operating_test'))
     def movement(row):
         row = row or {}
@@ -800,11 +807,15 @@ def observations(db, run, snapshot, current, additions=None, *, requests=None):
         sources = [term for name, term in [*previous.items(), *(additions or {}).items()]
                    if isinstance(term, dict) and asset in term.get('assets', [name])]
         originals = {encode(r): r for v in sources for r in v.get('evidence', ()) if isinstance(r, dict)}
-        for slot in (asset, asset + '/cash'):
+        capital = []
+        for slot in (asset, asset + '/cash', *(asset + '/' + k for k in hkex_statements.CAPITAL_REPORTS[asset])):
             if captured := snapshot.get('issuer_statements', {}).get(slot):
                 originals[encode(captured)] = captured
         for ref in originals.values():
             doc = _original(db, run, snapshot, ref)
+            if doc and doc.get('source') == hkex_statements.CAPITAL_SOURCE + asset:
+                capital.append((ref, doc))
+                continue
             if doc and doc.get('source') == hkex_statements.SOURCE + asset:
                 editions.append((ref, doc))
                 continue
@@ -839,6 +850,8 @@ def observations(db, run, snapshot, current, additions=None, *, requests=None):
                 tests[asset] = {**rows[0], 'source': margin['source'], 'known_at': margin['known_at']}
                 fx = snapshot.get('holding_inputs', {}).get(asset, {}).get('financing_fx')
                 _link_statement(asset, tests[asset], originals_by_id[encode(margin['source'])], editions, requests, fx)
+        if asset in tests or (requests is not None and requests[asset].get('issuer_document')):
+            _capital_reports(asset, tests.get(asset), capital, requests, run['known_at'])
     return series, tests
 
 
@@ -910,3 +923,120 @@ def attach(db, run, snapshot, current, result, refs):
         terms[key] = {**value, 'evidence': local,
                       'value_drivers': {**raw, 'facts': facts, 'gaps': gaps, 'limitations': limits}}
     return {**result, 'valuations': terms}, evidence
+
+
+def _capital_reports(asset, test, originals, requests, at):
+    """Keep the operating period fixed. An issue, a monthly return and a grant are distinct events."""
+    if test and test.get('period_end') != '2026-06-30':
+        return
+    selected = dict(hkex_statements.capital_editions(asset, at))
+    found, gaps = {}, {}
+    for edition, (day, url) in selected.items():
+        versions = []
+        for ref, row in originals:
+            doc = json.loads(row['content'])
+            if doc.get('edition') != edition:
+                continue
+            if (row.get('url') != url or doc.get('basis') != 'HKEX_CAPITAL_DISCLOSURE'
+                    or doc.get('asset') != asset or doc.get('as_of') != day or not doc.get('rows')
+                    or (day, url) != dict(hkex_statements.capital_editions(asset, row['known_at'])).get(edition)):
+                gaps[edition] = 'CHECK_EDITION'
+                break
+            versions.append((ref, row, doc))
+        if edition in gaps:
+            continue
+        if not versions:
+            if requests is not None:
+                requests[asset].setdefault('capital_documents', {})[edition] = {'url': url, 'as_of': day}
+            gaps[edition] = 'MISSING_ORIGINAL'
+            continue
+        if len({d['pdf_sha256'] for _, _, d in versions}) != 1:
+            gaps[edition] = 'CHECK_ORIGINALS'
+            continue
+        ref, row, doc = max(versions, key=lambda x: millis(x[1]['known_at']))
+        found[edition] = {'source': ref, 'known_at': row['known_at'], 'as_of': day,
+                          'pages': sorted({r['page'] for r in doc['rows']}), 'amounts': doc['amounts']}
+    if not test:
+        return
+    if found:
+        test['capital_filings'] = found
+        if update := capital_stress(asset, test, at):
+            test['capital_update'] = update
+        elif 'share_capital' in found:
+            gaps['comparison'] = 'RECONCILE_FINANCING_AND_SHARES'
+    if gaps:
+        test['capital_gaps'] = gaps
+
+
+def capital_stress(asset, test, at):
+    """Reconcile July financing to November shares without counting debt or conversion twice."""
+    from .trading_decisions import _amount_text as num
+    filings = test.get('capital_filings') or {}
+    post = test.get('post_period') or {}
+    if (not post or test.get('period_end') != '2026-06-30' or 'share_capital' not in filings
+            or (at and millis(test['statement']['known_at']) > millis(at))):
+        return
+    for name, filing in filings.items():
+        day, _ = hkex_statements.CAPITAL_REPORTS[asset][name]
+        if (not filing.get('source') or not filing.get('known_at') or filing['as_of'] != day
+                or (at and millis(filing['known_at']) > millis(at))
+                or name not in dict(hkex_statements.capital_editions(asset, filing['known_at']))):
+            return
+    month = filings['share_capital']
+    amounts = month['amounts']
+    issued, extra = amounts['issued'], amounts['potential_shares']
+    full = issued + extra
+    if min(issued, extra) <= 0:
+        return
+    result = {'basis': 'MONTHLY_ISSUED_AND_INITIAL_CONVERSION', 'as_of': month['as_of'],
+              'issued': issued, 'conversion_hkd': amounts['conversion_hkd'],
+              'if_converted': full, 'extra_if_converted': extra,
+              'conversion_dilution_pct': num(100 * Decimal(extra) / full)}
+    july = Decimal(post['post_shares'])
+    if asset == 'MINIMAXB':
+        principal = Decimal(amounts['principal_hkd'])
+        if (issued != amounts['class_a'] + amounts['class_b'] or issued < july
+                or principal != Decimal(post['convertible_principal_hkd'])
+                or Decimal(amounts['conversion_hkd']) != Decimal(post['initial_conversion_hkd'])
+                or extra != int(principal / Decimal(amounts['conversion_hkd']))):
+            return
+        # Additional listed shares do not establish additional cash receipts.
+        result.update(issued_change_since_placing=int(issued - july), principal_hkd=amounts['principal_hkd'],
+                      option_capacity_not_outstanding=amounts['option_capacity_not_outstanding'])
+        for path, shares in [('reserve_principal', issued), ('initial_full_conversion', full)]:
+            net = Decimal(post[path]['incremental_net_hkd'])
+            result[path] = {'incremental_net_hkd': num(net), 'net_hkd_per_share': num(net / shares)}
+        return result
+    if not {'bond_terms', 'completion'} <= filings.keys():
+        return
+    terms, issue = (filings[k]['amounts'] for k in ('bond_terms', 'completion'))
+    principal = Decimal(terms['principal_rmb'])
+    # June capital was disclosed to thousands of RMB at RMB 0.10 par.
+    if (issued != amounts['unlisted'] + amounts['h_shares'] or issued != issue['issued']
+            or abs(july - issue['before']) > 5000 or issue['before'] + issue['new_h'] != issued
+            or extra != issue['potential_shares'] or full != issue['if_converted']
+            or Decimal(amounts['conversion_hkd']) != Decimal(issue['conversion_hkd'])
+            or principal != Decimal(issue['principal_rmb']) or principal != Decimal(amounts['principal_rmb'])):
+        return
+    # Gross proceeds include the issue premium. Infer a scenario exchange
+    # ratio only. The US dollar settlement at maturity is not known today.
+    rate = principal * Decimal(terms['issue_pct']) / (100 * Decimal(issue['bond_gross_hkd']))
+    proceeds = Decimal(issue['placement_net_hkd']) + Decimal(issue['bond_net_hkd'])
+    net = Decimal(post['estimated_thousand_rmb_at_report_ratio']) + proceeds * rate / 1000
+    result.update(principal_rmb=terms['principal_rmb'], issue_pct=terms['issue_pct'], due=terms['due'],
+                  repayment=terms['repayment'], placement_net_hkd=issue['placement_net_hkd'],
+                  bond_net_hkd=issue['bond_net_hkd'], september_report_ratio_rmb_per_hkd=num(rate),
+                  september_placing_dilution_pct=num(Decimal(issue['new_h']) * 100 / issued),
+                  unvested_at_month_end=amounts['unvested'])
+    if 'awards' in filings:
+        result['subsequent_grant'] = {'as_of': filings['awards']['as_of'], **filings['awards']['amounts']}
+    flow = test.get('cash_flow') or {}
+    for path, delta, shares in [('reserve_principal', net - principal / 1000, issued),
+                                ('initial_full_conversion', net, full)]:
+        case = {'july_and_september_net_thousand_rmb': num(delta),
+                'net_rmb_per_share': num(1000 * delta / shares)}
+        if flow and flow['operating_and_asset_use'] > 0 and (not at or millis(flow['known_at']) <= millis(at)):
+            cash = Decimal(flow['after_debt_and_leases']) + delta
+            case['months_from_period_end_at_same_use'] = num(6 * max(0, cash) / flow['operating_and_asset_use'])
+        result[path] = case
+    return result

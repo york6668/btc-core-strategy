@@ -422,6 +422,12 @@ _ISSUER_MOVEMENTS = {
                'computing_payable': 'computing_payable_change'},
 }
 _CASH_FIELDS = ('net_operating_cash', 'asset_payments_including_deposits', 'cash_equivalents', 'restricted_cash')
+_CAPITAL_FIELDS = {
+    'issued': ('share_capital', 'SHARES'), 'potential_shares': ('share_capital', 'SHARES'),
+    'conversion_hkd': ('share_capital', 'HKD_PER_SHARE'), 'principal_rmb': ('share_capital', 'RMB'),
+    'principal_hkd': ('share_capital', 'HKD'), 'unvested': ('share_capital', 'SHARES'),
+    'placement_net_hkd': ('completion', 'HKD'), 'bond_net_hkd': ('completion', 'HKD'),
+    'subject_to_acceptance': ('awards', 'SHARES'), 'issue_pct': ('bond_terms', 'PERCENT')}
 _ISSUER_FIELDS = ('cash', 'bank_debt', 'operating_outflow', 'receivables_net_change', 'revenue', 'adjusted_net_loss')
 
 
@@ -437,8 +443,13 @@ def _capital_review(market, assets, at):
         cash = op.get('cash_flow') or {}
         if cash.get('known_at') and millis(cash['known_at']) <= millis(at):
             test = cash
-        if ((drivers.get('progress') or {}).get('working_capital_changed') and test.get('basis')
-                and statement.get('known_at') and millis(statement['known_at']) <= millis(at)):
+        progress = drivers.get('progress') or {}
+        if not statement.get('known_at') or millis(statement['known_at']) > millis(at):
+            continue
+        if (progress.get('financing_changed') and op.get('capital_update') and op.get('capital_filings')
+                and all(millis(r['known_at']) <= millis(at) for r in op['capital_filings'].values())):
+            review[asset] = op['capital_update']['basis']
+        elif progress.get('working_capital_changed') and test.get('basis'):
             review[asset] = test['basis']
     return review
 
@@ -451,7 +462,8 @@ def issuer_evidence_issues(portfolio, valuations, at):
         for name in ('more', 'less'):
             field = (check.get('conflict') or {}).get(name) or ''
             asset, _, code = field.partition('.')
-            if asset in _ISSUER_MOVEMENTS and (code in _ISSUER_FIELDS + _CASH_FIELDS or code in _ISSUER_MOVEMENTS[asset].values()):
+            if asset in _ISSUER_MOVEMENTS and (code in _ISSUER_FIELDS + _CASH_FIELDS or code in _CAPITAL_FIELDS
+                                                or code in _ISSUER_MOVEMENTS[asset].values()):
                 chosen[key, field] = observed.get(field)
     if not chosen:
         return []
@@ -464,6 +476,8 @@ def issuer_evidence_issues(portfolio, valuations, at):
         value = _source(market, asset)
         op = (value.get('value_drivers') or {}).get('operating_test') or {}
         original = op.get('cash_flow') if code in _CASH_FIELDS else op if code in op else op.get('statement')
+        if code in _CAPITAL_FIELDS:
+            original = (op.get('capital_filings') or {}).get(_CAPITAL_FIELDS[code][0])
         source = (original or {}).get('source')
         if not proof or actual.get(field, {}).get('proof') != proof or not source or source not in value.get('evidence', ()):
             errors.append(key + ' ' + field + ' 复核采用的原件与出具该数值的经营摘要或财报原表不一致。按原期间与单位重新绑定')
@@ -576,6 +590,10 @@ def conflict_evidence(market, view, at):
                 and millis(cash['known_at']) <= millis(at)):
             for field in _CASH_FIELDS:
                 add(asset, field, cash.get(field), op.get('unit'), cash.get('source'), day)
+        for field, (name, unit) in _CAPITAL_FIELDS.items():
+            filing = (op.get('capital_filings') or {}).get(name)
+            if filing and day < filing['as_of'] <= utc(at).date().isoformat() and millis(filing['known_at']) <= millis(at):
+                add(asset, field, filing['amounts'].get(field), unit, filing['source'], filing['as_of'])
         for field in _ISSUER_FIELDS:
             if field in op:
                 add(asset, field, op[field], op.get('unit'), op.get('source'), day)
@@ -1355,6 +1373,10 @@ def _observed_basis(asset, market, view, at):
         cash = op.get('cash_flow') or {}
         if cash.get('known_at') and millis(cash['known_at']) <= millis(at):
             data['cash_statement'] = {k: cash[k] for k in _CASH_FIELDS if k in cash}
+        filings = {k: [v['as_of'], v['amounts']] for k, v in op.get('capital_filings', {}).items()
+                   if millis(v['known_at']) <= millis(at)}
+        if filings:
+            data['capital_filings'] = filings
         if movement := statement.get('working_capital'):
             data['issuer_movements'] = movement
             data['working_capital_stress'] = op.get('working_capital_stress')
@@ -1445,6 +1467,7 @@ def _used_comparisons(bound, asset):
               'historical_exit_fee': 'settled_exit', 'closed_cash': 'net_receipts',
               'issuance_90d_net_over_stock_pct': 'net_issuance'}
     groups.update({k: 'cash_statement' for k in _CASH_FIELDS})
+    groups.update({k: 'capital_structure' for k in _CAPITAL_FIELDS})
     groups.update({code: 'working_capital' for code in _ISSUER_MOVEMENTS.get(asset, {}).values()})
     return {label for field, label in groups.items() if asset + '.' + field in bound}
 
@@ -1912,7 +1935,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if sizing_due and sizing:
             outcomes.setdefault(_text(sizing), {})[key] = ex['asset']
         if capital and (not outcome or outcome in repeated):
-            errors.append(key + ' ' + '、'.join(capital) + ' 已补到原表的现金或营运资金对照。按现有敞口和本次用途重排，'
+            errors.append(key + ' ' + '、'.join(capital) + ' 已补到现金、营运资金或股本变化。按现有敞口和本次用途重排，'
                           '仍冲突用独立 exception.outcome 说明对排序的影响及改判点。原期复算不增加经营期')
         if prior_review.get('pressure_review') and (not outcome or outcome in repeated):
             errors.append(key + ' ' + prior_review['pressure_review'] + '。仍相持时在 exception.outcome 写实际取舍及改判点')

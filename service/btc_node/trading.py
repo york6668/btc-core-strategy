@@ -510,10 +510,12 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
         raise ValueError('evidence timing must preserve observation, retrieval and recording order')
     source = plain(source, 'source name')
     asset = None
-    if source.startswith(hkex_statements.SOURCE):
+    prefix = next((s for s in (hkex_statements.SOURCE, hkex_statements.CAPITAL_SOURCE) if source.startswith(s)), None)
+    if prefix:
         from .economic_inputs import statement_receipt
-        asset = source.removeprefix(hkex_statements.SOURCE)
-        content = statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at)
+        asset = source.removeprefix(prefix)
+        content = statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at,
+                                    capital=prefix == hkex_statements.CAPITAL_SOURCE)
     if len(plain(content, 'observed source content').encode()) > 2_000_000:
         raise ValueError('split source evidence exceeding 2 MB')
     evidence = {'source': source, 'url': url, 'observed_at': stamp(observed_at),
@@ -542,7 +544,10 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     if asset:
         # The operation authenticates the received bytes. Only the checked
         # lines and their page/period references remain in the working set.
-        slot = asset + '/cash' if json.loads(content).get('basis') == 'INTERIM_CASH_STATEMENT' else asset
+        doc = json.loads(content)
+        slot = asset + '/cash' if doc.get('basis') == 'INTERIM_CASH_STATEMENT' else asset
+        if doc.get('basis') == 'HKEX_CAPITAL_DISCLOSURE':
+            slot = asset + '/' + doc['edition']
         linked = {**snapshot.get('issuer_statements', {}), slot: {'type': 'BLOB', 'digest': digest}}
         db.metadata(material_key(run['ref']), {**snapshot, 'issuer_statements': linked}, write=True)
     return {'type': 'BLOB', 'digest': digest}
