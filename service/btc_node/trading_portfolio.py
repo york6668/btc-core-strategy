@@ -397,6 +397,30 @@ def _observed_holding_case(value):
                 and (observed.get('quote') or _holding_fact(value)))
 
 
+def _intraday_unit(view, value, asset, pos, at):
+    """Keep both observations. A ledger mark is not the public bid."""
+    from .binance_prices import equity_mark_url
+    book = view.get('unit_quotes', {}).get(asset)
+    if not book or not at:
+        return None
+    mark = view.get('valuation_marks', {}).get(asset) or {}
+    start = view['account_window_start']
+    try:
+        if (mark.get('currency') != 'USD' or mark.get('source') != equity_mark_url(asset)
+                or pos.get('mark_source') != mark['source']
+                or Decimal(mark['price']) != Decimal(pos['price_usd']) or Decimal(mark['price']) <= 0
+                or millis(mark['as_of']) != millis(pos['mark_as_of'])
+                or not millis(book['open']) <= millis(book['as_of']) <= millis(book['received_at']) <= millis(start)
+                or not millis(start) <= millis(mark['as_of']) <= millis(mark['received_at']) <= millis(at)
+                or millis(at) >= millis(book['valid_until'])
+                or book['source'] != (value.get('reference') or {}).get('source')
+                or book['source'] not in value['evidence']):
+            return None
+        return {'regular_quote': book, 'account_received_at': mark['received_at']}
+    except (ValueError, KeyError, TypeError, ArithmeticError):
+        return None
+
+
 def _unit_mark(view, value, required, at):
     """Keep the unit comparison when a signed inventory no longer confirms the quantity."""
     from .trading_entry import expired_value
@@ -409,7 +433,8 @@ def _unit_mark(view, value, required, at):
     session = (view.get('regular_closes') or {}).get(asset) or (view.get('matched_account_prints') or {}).get(asset)
     change = row.get('component_change') or {}
     case = value.get('holding_case') or {}
-    if (not session or not change.get('as_of') or not view.get('account_window_start')
+    if (not change.get('as_of') or not view.get('account_window_start') or not at
+            or millis(change['as_of']) > millis(at)
             or change.get('scope') != 'SIGNED_WALLET_INVENTORY' or change.get('gap') != row['gap']
             or pos.get('gap') != row['gap'] or pos.get('quantity') is not None
             or (pos.get('quality') or {}).get('valuation', {}).get('status') != 'OBSERVED'
@@ -418,7 +443,8 @@ def _unit_mark(view, value, required, at):
             or not _observed_holding_case(value) or estimate.get('currency') != 'USD'
             or millis(change['as_of']) < millis(view['account_window_start'])):
         return None
-    match = _session_mark(view, asset, session, pos, change['as_of'], at)
+    match = (_session_mark(view, asset, session, pos, change['as_of'], at) if session
+             else _intraday_unit(view, value, asset, pos, at))
     if not match or any(expired_value(estimate, point) for point in (at, pos['mark_as_of'])):
         return None
     result = {**match, 'price_usd': pos['price_usd'], 'mark_as_of': pos['mark_as_of'],
@@ -1039,6 +1065,9 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             exposure = view.get('economic_exits', {}).get(asset)
             unit = next((group[asset] for group in coverage.get('by_unit', {}).values() if asset in group), None)
             if unit and unit.get('quantity_gap'):
+                if source['exception']['issue'] == 'EXPOSURE':
+                    raise Conflict(asset + ' 缺份额仅限制数量。按 by_unit 给 UNIT_VALUE、每份净回门槛与条件方向。'
+                                   '若持有价值和释放价值仍无法排序，给真实经济分歧及两侧依据')
                 source['exit_test'] = {'per_unit': unit}
             elif exposure:
                 source['exit_test'] = exposure

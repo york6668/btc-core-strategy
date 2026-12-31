@@ -1723,12 +1723,16 @@
         for (const [source,group] of Object.entries(scope.by_unit || {}))
           if (group[asset]) options.push({basis:'UNIT_VALUE',source,decisions:['HOLD','PREFER_REDUCTION'],
             comparison:pick(group[asset],['price_usd','mark_as_of','base_usd','adverse_usd','base_change_usd','adverse_change_usd','quantity_gap','inventory_at','execution','quantity']),
+            ...(group[asset].regular_quote ? {regular_quote:pick(group[asset].regular_quote,
+              ['as_of','bid_usd','ask_usd','valid_until'])} : {}),
             ...(group[asset].account_print ? {account_print:pick(group[asset].account_print,
               ['bar','same_provider','volume_conflict','session'])} : {}),
             requires:'minimum_net_per_unit_usd,robustness,report_impact',
             limit:group[asset].execution==='RELEASE_REQUIRED' ?
               '已核数量，无直接退出渠道。按本基金两档价值与每份净额门槛比较持有或倾向减持。不填 release 或数量，不能把收盘当作可卖。' :
-              '本轮钱包未列。若仍持有，按原品种每份标价与两档价值、费用余地先排序。给改判净额和依据，不填 release 或数量。不得写作已卖、可卖、到账或收盘确认。'});
+              '本轮钱包未列。若仍持有，按原品种每份标价与两档价值、费用余地先排序。给改判净额和依据，不填 release 或数量。' +
+              (group[asset].regular_quote ? '盘中公开买卖价与账户标价分时取样。核价差能否翻转，不推算份额或实际净回。' : '') +
+              '不得写作已卖、可卖、到账或收盘确认。'});
         for (const [source,assets] of Object.entries(scope.by_thesis || {}))
           if (assets.includes(asset)) options.push({basis:'HOLDING_PURPOSE',source,only:'HOLD',requires:'robustness'});
         const exit=personal.work.spot.economic_exits?.[asset];
@@ -5157,6 +5161,9 @@
           else if ('quote' in row && row.quote!==assessment)
             problems.push(name+' 的 quote 应为本轮完整 assessment。核对来源后可省略由原件绑定，不填价格');
         }
+        if (row.decision==='UNRESOLVED' && row.exception?.issue==='EXPOSURE' &&
+            Object.values(scope.by_unit || {}).some(group=>group[row.assets?.[0]]?.quantity_gap))
+          problems.push(name+' 可按 by_unit 比较，份额缺失只限执行。用 UNIT_VALUE 给条件方向和净额门槛，真实价值分歧另核');
         if (row.basis==='UNIT_VALUE') {
           const unit=scope.by_unit?.[row.source]?.[row.assets?.[0]];
           if (!unit || (row.decision==='PREFER_REDUCTION' && Number(row.minimum_net_per_unit_usd)>Number(unit.price_usd)))

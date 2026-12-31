@@ -1145,6 +1145,60 @@ def save_hedge_advice(db, run, release, *, public_review_basis=None, **proposal)
     return advice
 
 
+def _unit_quotes(db, run, snapshot, view):
+    """Recover the frozen public comparison for an unquantified listed security.
+
+    A same-session bid is evidence for a sensitivity test, not a private
+    exit or permission to value an old wallet balance.
+    """
+    from .trading_entry import ask
+    books = snapshot.get('latest_books') or {}
+    wanted = {a: books['research/equity/' + a] for a, row in view.get('holdings', {}).items()
+              if row.get('gap') == 'WALLET_BALANCE_MISSING' and row.get('quantity') is None
+              and a not in view.get('regular_closes', {}) and a not in view.get('matched_account_prints', {})
+              and 'research/equity/' + a in books}
+    if not wanted:
+        return {}
+    frozen = db.value(snapshot['market_binding']['digest'])
+    result = {}
+    for value in frozen['payload']['result']['valuations'].values():
+        asset = (value.get('holding_estimate') or {}).get('asset')
+        source = wanted.get(asset)
+        ref = value.get('reference') or {}
+        if (not source or value.get('assets') != [asset] or source.get('type') != 'BLOB'
+                or ref.get('source') != source or source not in value.get('evidence', ())):
+            continue
+        try:
+            digest = source['digest'].removeprefix('sha256:')
+            meta = db.metadata('trading.public.' + digest) or {}
+            if (meta.get('digest') != digest or meta.get('run') != identity(run['ref'])
+                    or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('execution_basis')):
+                continue
+            original = db.value(digest)
+            quote = original['content']
+            data = json.loads(quote)['data']
+            at = run['known_at']
+            raw = {'asset': asset, 'source': source, 'currency': 'USD', 'quote': quote, 'price': data['ap']}
+            proof = ask(db, raw, value, asset, at, 0)
+            receipt = meta['direct_book_receipt']
+            session = receipt['regular_session']
+            bid, offer = Decimal(str(data['bp'])), Decimal(str(data['ap']))
+            if (not proof.get('session_verified') or receipt.get('received_at') != original['known_at']
+                    or not 0 < bid <= offer or Decimal(str(data['bs'])) <= 0
+                    or not proof['observed_ms'] <= millis(receipt['received_at']) <= millis(at)):
+                continue
+            end = min(millis(meta['valid_until']), millis(session['close']), proof['observed_ms'] + 900_000)
+            if millis(at) >= end:
+                continue
+            result[asset] = {'source': source, 'bid_usd': str(bid), 'ask_usd': str(offer),
+                             'open': session['open'], 'as_of': stamp(datetime.fromtimestamp(
+                                 proof['observed_ms'] / 1000, timezone.utc)), 'received_at': receipt['received_at'],
+                             'valid_until': stamp(datetime.fromtimestamp(end / 1000, timezone.utc))}
+        except (ArithmeticError, ValueError, KeyError, TypeError, Conflict):
+            continue
+    return result
+
+
 def portfolio_holdings(db, account_ref, *, run, snapshots=None):
     from . import binance_prices
     if not account_ref:
@@ -1163,6 +1217,8 @@ def portfolio_holdings(db, account_ref, *, run, snapshots=None):
                                if k in closes or k in view.get('holdings', {}) or k == 'USDT'}
     if marks := binance_prices.matched_account_prints(db, snapshot, view['valuation_marks'], run['known_at']):
         view['matched_account_prints'] = marks
+    if units := _unit_quotes(db, run, snapshot, view):
+        view['unit_quotes'] = units
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
     from .trading_quality import economic_exits
     view['economic_exits'] = economic_exits(view, snapshot, run['known_at'], account=account)

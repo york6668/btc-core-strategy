@@ -1438,6 +1438,9 @@ def issues(portfolio, members, *, at=None, observations=None):
             if (key.startswith('holding/') and check.get('issue') == 'EXPOSURE'
                     and (row.get('exit_test') or {}).get('quantity')):
                 errors.append(key + ' 已核数量或两份签名数量折算同一美分，重评共同数量。单列对账和执行限制')
+            if (key.startswith('holding/') and check.get('issue') == 'EXPOSURE'
+                    and ((row.get('exit_test') or {}).get('per_unit') or {}).get('quantity_gap')):
+                errors.append(key + ' 已有每份价格、基础和压力价值。份额缺失单列，按单位经济依据重评条件方向')
             if key.startswith('holding/') and not row.get('exit_test'):
                 errors.append(key + ' 缺同量有利退出与持有的比较或实际覆盖缺口')
             if key.startswith('holding/') and 'decision_review' in portfolio:
@@ -2428,6 +2431,13 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                 and (view.get('economic_exits') or {}).get(check['asset'], {}).get('quantity')):
             result[key]['reassess'] = '原数量问题已有可比范围，按共同数量重评持有与释放，保留账户差异'
             if action == 'REUSE_UNLESS_CHANGED':
+                action = 'REASSESS'
+        elif (key.startswith('holding/') and check['issue'] == 'EXPOSURE'
+              and any((group.get(check['asset']) or {}).get('quantity_gap')
+                      for group in (view.get('assessment_scope') or {}).get('by_unit', {}).values())):
+            result[key]['reassess'] = ('已取得每份价格和两档价值。按 by_unit 重排持有与倾向减量，'
+                                       '以净额门槛表达条件，不沿用份额未核的未决，不计可卖数量')
+            if action in ('REUSE_UNLESS_CHANGED', 'SCHEDULED'):
                 action = 'REASSESS'
         elif invalid := holding_conflicts(check, market):
             result[key]['reassess'] = ('、'.join(invalid) + ' 仅为报价或已不适用。先根据估值、实际需求、同量成本与承受力'
