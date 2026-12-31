@@ -1104,6 +1104,8 @@ def portfolio_holdings(db, account_ref, *, run, snapshots=None):
     view['sale_capacity'] = trading_portfolio.sale_capacity(view, account, risk, run['known_at'])
     view['valuation_marks'] = {k: v for k, v in account.get('valuation_marks', {}).items()
                                if k in closes or k in view.get('holdings', {}) or k == 'USDT'}
+    if marks := binance_prices.matched_account_prints(db, snapshot, view['valuation_marks'], run['known_at']):
+        view['matched_account_prints'] = marks
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}
     from .trading_quality import economic_exits
     view['economic_exits'] = economic_exits(view, snapshot, run['known_at'], account=account)
@@ -1902,6 +1904,7 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     from . import trading_quality
     prior_review = trading_quality.review_input(db, previous)
     if 'basket-topup' in reuse and prior_review.get('decision_review'):
+        from . import trading_proportional
         screens = trading_proportional.entry_screens(scope['basket-topup'], market_inputs, run['known_at'])
         changes = trading_quality.changed_fee_orders(prior_review, screens)
         for key, check in prior_review['decision_review'].items():

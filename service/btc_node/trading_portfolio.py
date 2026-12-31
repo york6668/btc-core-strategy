@@ -257,7 +257,10 @@ def _observed_position(view, asset, *, session=None, at=None, size_only=False, c
                 or not millis(session['as_of']) == millis(mark['as_of']) == millis(pos['mark_as_of'])
                 or not price == Decimal(mark.get('price') or '0') == Decimal(session['price_usd'])):
             return None
-        result['regular_close'] = {**session, 'account_received_at': mark['received_at']}
+        key = 'account_print' if session.get('basis') == 'ACCOUNT_VALUE_ONLY' else 'regular_close'
+        if key == 'account_print' and pos.get('mark_source') != mark['source']:
+            return None
+        result[key] = {**session, 'account_received_at': mark['received_at']}
     elif size_only and at:
         if max(utc(pos['mark_as_of']), utc(row['as_of'])) > utc(at):
             return None
@@ -316,7 +319,8 @@ def _holding_mark(view, value, required, at, *, clock_gaps=None):
             or observed['source'] not in value.get('evidence', ())):
         return None
     sessions = view.get('regular_closes', {})
-    pos = _observed_position(view, asset, session=sessions.get(asset), at=at, clock_gaps=clock_gaps)
+    session = sessions.get(asset) or (view.get('matched_account_prints') or {}).get(asset)
+    pos = _observed_position(view, asset, session=session, at=at, clock_gaps=clock_gaps)
     if not pos or any(expired_value(estimate, point) for point in (at, pos['mark_as_of'], pos['quantity_as_of'])):
         return None
     fx = view['risk_account'].get('valuation_fx', {})
@@ -335,6 +339,10 @@ def _holding_mark(view, value, required, at, *, clock_gaps=None):
         pos[name + '_change_usd'] = scenario['change_usd']
     pos['liquidation_cost_included'] = False
     marks = {asset: pos}
+    if 'account_print' in pos:
+        # Compare only this exact holding. Do not propagate a missing
+        # regular close to the token, a peer or an execution condition.
+        return marks
     # Share a return shock only. Both prices come from the two instruments,
     # at a common verified close or the same observed intraday instant.
     peers = next((g for g in trading_accounts.COMMON_EXPOSURES.values() if asset in g), ())
@@ -1517,7 +1525,7 @@ def save(database, *, market, records, assessed, run, expected_version):
     payload = {'market': market_ref, 'decisions': refs, **assessed}
     payload['evaluation'] = evaluation(objects, payload, run['known_at'], spot=True)
     until = min((mark[key]['valid_until'] for item in payload.get('spot_discipline', {}).get('assessments', {}).values()
-                 for mark in item.get('account_mark', {}).values() for key in ('regular_close', 'proxy_close') if key in mark),
+                 for mark in item.get('account_mark', {}).values() for key in ('regular_close', 'proxy_close', 'account_print') if key in mark),
                 default=None, key=millis)
     sales = [effect['sale'] for effect in payload.get('spot_discipline', {}).get('effects', {}).values()]
     if sales:

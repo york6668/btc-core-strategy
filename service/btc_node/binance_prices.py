@@ -229,6 +229,43 @@ def _closing_print(row):
     return identity(*(meta[k] for k in keys), times[-1], opened, high, low, volume)
 
 
+def _confirmed_periods(symbol, row, proof, original, source, session):
+    """Use a whole original adjusted series, never infer it from a raw closing price.
+
+    A repeated chart can null out the last close and adjusted close together.
+    Confirm the dates, all preceding bars, corporate actions and adjustment
+    factors. Compare adjusted prices to half a unit of the reported return
+    precision (0.0001 percentage point). Never splice the two series.
+    """
+    dates = row['timestamp']
+    if (not dates or dates != original['timestamp'] or dates != sorted(set(dates))
+            or row.get('events') != original.get('events')):
+        return {}
+    latest, old = (v['indicators']['quote'][0] for v in (row, original))
+    for k in ('close', 'open', 'high', 'low', 'volume'):
+        if (len(latest[k]) != len(dates) or len(old[k]) != len(dates)
+                or latest[k][:-1] != old[k][:-1]):
+            return {}
+    now, earlier = (v['indicators']['adjclose'][0]['adjclose'] for v in (row, original))
+    if (len(now) != len(dates) or len(earlier) != len(dates) or now[-1] is not None
+            or latest['close'][-1] is not None
+            or not all(type(p) in (int, float) and 0 < p < float('inf') for p in (earlier[-1], old['close'][-1]))):
+        return {}
+    for left, right in zip(now[:-1], earlier[:-1]):
+        if left is None and right is None:
+            continue
+        if (not all(type(x) in (int, float) and 0 < x < float('inf') for x in (left, right))
+                or abs(left / right - 1) > 0.0000005):
+            return {}
+    saved = fund_observations(symbol, {'retrieved_at': proof['known_at'], 'content': proof['content']},
+                              proof['known_at'])
+    if (not saved.get('regular_close') or not saved['periods'] or saved['last_session'] != session
+            or saved['periods'][0]['to'] != session or saved.get('periods_through')):
+        return {}
+    return {'periods_source': source, 'periods_through': session,
+            'periods': saved['periods'], 'distributions': saved['distributions']}
+
+
 def bind_regular_close(db, symbol, receipt, cutoff, facts, source):
     """Keep one verified public close until the next open. Only a missing field can use it."""
     close = facts.get('regular_close')
@@ -282,8 +319,62 @@ def bind_regular_close(db, symbol, receipt, cutoff, facts, source):
         return facts
     confirmed.update(confirmed_source=prior['source'], confirmed_at=prior['received_at'],
                      valid_until=min(prior['valid_until'], confirmed['valid_until'], key=millis))
-    return {**facts, 'regular_close': confirmed, 'last_session': confirmed['session'],
+    periods = {}
+    if symbol in PUBLIC_FUNDS and facts.get('periods_through'):
+        try:
+            periods = _confirmed_periods(symbol, row, proof, original, prior['source'], confirmed['session'])
+        except ERRORS:
+            # The matched close is useful even if the return was revised.
+            pass
+    return {**facts, **periods, 'regular_close': confirmed, 'last_session': confirmed['session'],
             'close_usd': float(confirmed['price_usd'])}
+
+
+def matched_account_prints(db, snapshot, marks, at):
+    """Value a held US listing at a matching account print, never patch the bar.
+
+    The ledger and public history can carry the same provider's timestamped
+    regular price even when the last daily bar is incomplete. These are two
+    reads, not two independent sources. No execution or proxy use.
+    """
+    result = {}
+    mapped = (snapshot.get('bstocks') or {}).get('underlyings') or {}
+    for token, data in snapshot.get('holding_inputs', {}).items():
+        stock = data.get('underlying') or {}
+        asset, missing = stock.get('symbol'), stock.get('missing_close')
+        quote = marks.get(asset) or {}
+        listing = mapped.get(token) or {}
+        if (not missing or stock.get('regular_close') or not quote.get('price') or not asset
+                or stock.get('currency') != 'USD' or quote.get('currency') != 'USD'
+                or token == asset or listing.get('market') != 'US' or listing.get('symbol') != asset
+                or quote.get('source') != equity_mark_url(asset)):
+            continue
+        try:
+            proof = stock['source']
+            if proof['type'] != 'BLOB':
+                continue
+            document = db.value(proof['digest'])
+            clock = document['known_at']
+            if (document['url'] != fund_url(asset) or document['observed_at'] != clock
+                    or not millis(snapshot['public_cutoff']) <= millis(clock) <= millis(at)):
+                continue
+            row, = json.loads(document['content'])['chart']['result']
+            meta = row['meta']
+            if (meta['symbol'] != asset or meta['instrumentType'] != 'EQUITY' or meta['currency'] != 'USD'
+                    or meta['exchangeTimezoneName'] != 'America/New_York'
+                    or row['indicators']['quote'][0]['close'][-1] is not None):
+                continue
+            printed = _regular_print(row, snapshot['public_cutoff'], clock, ZoneInfo('America/New_York'),
+                                     confirmed_price=quote['price'])
+            if (not printed or printed['session'] != missing or millis(at) >= millis(printed['valid_until'])
+                    or millis(printed['as_of']) != millis(quote['as_of'])
+                    or Decimal(printed['price_usd']) != Decimal(quote['price'])):
+                continue
+            result[asset] = {**printed, 'source': proof, 'basis': 'ACCOUNT_VALUE_ONLY',
+                             'bar': 'INCOMPLETE', 'same_provider': True}
+        except ERRORS:
+            continue
+    return result
 
 
 def regular_closes(snapshot, at):

@@ -1338,7 +1338,7 @@
           // Completed fund history and an independently quoted regular
           // close can have different dates. Never synthesize one from the other.
           ...(w.fund_histories ? {fund_histories:Object.fromEntries(Object.entries(w.fund_histories)
-            .map(([symbol,row])=>[symbol,row && pick(row,['last_session','close_usd','source'])]))} : {}),
+            .map(([symbol,row])=>[symbol,row && pick(row,['last_session','close_usd','source','periods_through','periods_source'])]))} : {}),
           replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
           assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
           ...(w.research_paragraphs?.length ? {findings_review:'上期多句观察在 '+w.research_paragraphs.join('、')+
@@ -1351,7 +1351,7 @@
           valuation_keys:[...Object.keys(previous.valuations),...Object.keys(w.valuation_facts || {})],
           other_assessments:w.other_assessments,
           paths:{...(w.valuation_review?.reviewable.length ? {reviewable:'work.previous.valuations'} : {}),
-                 ...(w.fund_histories ? {fund_histories:'work.fund_histories[标的] 直接取 last_session、close_usd、source。与 regular_closes 逐日核对。'} : {}),
+                 ...(w.fund_histories ? {fund_histories:'work.fund_histories[标的] 逐日核收盘价、source 和 regular_closes。复权回报与分派另核 periods_through、periods_source，缺省时沿用 last_session、source。旧原表恢复不增加样本。'} : {}),
                  observations:'work.valuation_facts',original_fields:['current_market','payload','result','valuations'],
                  prior_assessments:'current_market.payload.result.assessments',writing:'writing',index:'source_index'},
           writing:pick(writing,['copy_ready','public_risk_updates','legacy_review_required','market_review','condition_reviews']),
@@ -1444,7 +1444,16 @@
         if (row?.source && row[metric] && (name!=='BNB.gas_sample' || row.finality))
           calculated[name]={source:row.source,metric,value:row[metric]};
       }
-      return {readings,references,evidence,...(Object.keys(calculated).length ? {calculated} : {})};
+      const result = {readings,references,evidence,...(Object.keys(calculated).length ? {calculated} : {})};
+      // Keep market_evidence as the single original receipt on the wire.
+      // Do not add it to the author's chosen supplementary citations.
+      const seriesWithEvidence=Object.keys(readings).filter(k=>references[k].length);
+      const underlyings=Object.fromEntries(seriesWithEvidence.filter(k=>k.endsWith('.underlying'))
+        .map(k=>[k.slice(0,-'.underlying'.length),readings[k]]));
+      const market=view.market_evidence;
+      const originals={series:seriesWithEvidence,underlyings:Object.keys(underlyings),
+        ...(market?.type==='BLOB' && /^[0-9a-f]{64}$/.test(market.digest) ? {market} : {})};
+      return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings}});
     }
     // This is an index of the current public material, not a list of
     // eligible trades. A quote, a security and its token are different.
@@ -1526,7 +1535,9 @@
         const eligible=marks.filter(([,group])=>Object.hasOwn(group,asset));
         eligible.sort(([,a],[,b])=>Number(!!a[asset].index_proxy)-Number(!!b[asset].index_proxy));
         for (const [source,group] of eligible)
-          options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD'});
+          options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD',
+            ...(group[asset].account_print ? {comparison:pick(group[asset],['price_usd','quantity','mark_as_of',
+              'base_change_usd','adverse_change_usd']),limit:'同一供应商的账户标价与公开记录同值同刻。日线不完整，只核本项经济取舍，不能当收盘确认、代币报价或可卖净额。单因日线缺值不能取消原持有判断。'} : {})});
         for (const [source,assets] of Object.entries(scope.by_thesis || {}))
           if (assets.includes(asset)) options.push({basis:'HOLDING_PURPOSE',source,only:'HOLD',requires:'robustness'});
         const exit=personal.work.spot.economic_exits?.[asset];
@@ -1579,7 +1590,7 @@
         ...omit(c,['operating','holdings','exposures','wallet_mark','exposure_scope','observations','exits',
           'options','wallet_review','reserve_review']),
         options,after_release,
-        read:'与同键 before_pricing 合读。groups[组].monthly 给每档 allocation、每腿 reference.legs 的费前回报与计价、before_costs 和 increment_tests。'+
+        read:'与同键 before_pricing 合读。groups[组].monthly 给每档 allocation、每腿 reference.legs 的 gross_pct.base 是终值相对买价的费前回报，mark_vs_base_pct 是价格相对终值的溢折价。两者分母不同。另看 before_costs 和 increment_tests。'+
           '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 unpriced。无需为展开同批结果重取报价。'+
           'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
@@ -1631,6 +1642,9 @@
         [amount,row && pick(row,['assets','cash'])]));
       const legs=Object.fromEntries(Object.entries(scenario.legs || {}).map(([name,row])=>[name,{
         ...pick(row,['period','gross_pct','range_pct','value_unit']),
+        ...(row.mark?.price && Number.isFinite(Number(row.gross_pct?.base)) &&
+             row.gross_pct.base!=null && Number(row.gross_pct.base)>-100 ?
+          {mark_vs_base_pct:(-100*Number(row.gross_pct.base)/(100+Number(row.gross_pct.base))).toFixed(4)} : {}),
         ...(row.mark ? {mark:pick(row.mark,['kind','currency','observed_ms','price'])} : {})
       }]));
       return {amounts:Object.keys(allocation),period:scenario.period || screen.period,
@@ -1860,6 +1874,8 @@
           entry_test:entry?.fund_asks ? omit(entry,['fund_asks']) : entry,...entryRanking(entry),first_comparison:priced.first_comparison,
           ...(entry?.fund_repricing ? {fund_scope:'reference_pct 是原估值价，session_pct 是同场美元卖一，均为整组费前百分比。order_change 比较相同历史扣款及卖费假设下，换价前后的单项承压排序。核本次选择、改判和可用渠道。'} : {}),
           ...(entry?.single_risk ? {single_risk_review:singleRiskReview(entry.single_risk)} : {}),
+          ...(entry?.quoted_exit?.relative_cash?.paired_moves ? {matched:'relative_cash.paired_moves 按相同档位、费率和稳定币基差不变，比较历史同窗 BTC 与 BNB/BTC 同动的净差 joint_net、BTC 不变仅比值动的 if_btc_flat、BTC 打平涨跌幅 btc_to_tie_pct。与固定 BTC 终值、历史比值绝对水平两种假设分别判断。' +
+            'by_filter 按原 filters 顺序。样本重叠，空组无匹配，不是概率。核主导风险、现有敞口和等待代价。仍相持且实际用过该法才给 exception.matched_start=所选行的 from 和独立 outcome。'} : {}),
           ...(entry?.quoted_exit?.two_leg_exit ? {pair_review:'two_leg_exit 只看同批两项缺估值资产。change_if_both_flat 是二者原价退出后整批相对留现金的净差。return_at_par_pct 是另一项原价或无回收时，本项相对买价打平所需的涨跌幅。先检验小额与等待的取舍。仍无法排序且用过才给 exception.pair_cash=quoted_exit.amount 和独立 outcome，勿按概率或新经营期间计。'} : {}),
           ...(entry?.purchase_costs?.isolated_net ? {cost_scope:'isolated_net 按同配比历史扣款，假设卖出再付同额费用。只让该项承压，其他维持基础。change_vs_cash 对照留现金，over_smaller 对照次低档留余款。都不能直接当作当前报价或下单条件。'} : {}),
           ...(entry?.purchase_costs?.paired_net ? {joint_risk:'paired_net[风险标的][历史扣款][另一标的] 与 isolated_net 同档同费。同量正常返还，分别只让该项和再加另一项承压，其他按基础。正数是相对现金多得，负数是少得。不是相关系数或实测成本区间。' +
@@ -1993,7 +2009,7 @@
         const pricing = concise(view,'prices');
         const prices = Object.fromEntries(Object.entries(pricing).filter(([k,v]) =>
           !Object.hasOwn(main,k) || JSON.stringify(main[k]) !== JSON.stringify(v)));
-        const {readings,references} = inputs(view);
+        const {readings,references,originals} = inputs(view);
         const series = Object.fromEntries(Object.entries(readings).map(([key,row])=>[key,{
           ...pick(row,['as_of','observed_at','retrieved_at','day','end_date','date','last_session',
             'chain_as_of','after_market_cutoff','pair','step_seconds','complete','missing_times','rows',
@@ -2013,9 +2029,10 @@
         if (main.valuation_review && prices.driver_requests && !Object.hasOwn(main.valuation_review,'driver_requests'))
           main.valuation_review=Object.defineProperty({...main.valuation_review},'driver_requests',
             {value:prices.driver_requests});
-        return {...main,intervals,prices,series,...(quotes ? {public_quotes:omit(quotes,
+        const publicSheet={...main,intervals,prices,series,...(quotes ? {public_quotes:omit(quotes,
           ['as_of','market_cutoff','key','expires_ms','refresh_required','expired','spot_pairs','quoted','review','intervals'])} : {}),
-          select_sources:"h.inputs(view, ...selectedSeries).evidence"};
+          select_sources:'const i=h.inputs(v)。i.originals.market 是单个原件，自动绑定。i.underlyings 仅列已核原股，i.calculated 给可重算值。附加证据用 h.inputs(v,...所选系列).evidence'};
+        return Object.defineProperty(publicSheet,'originals',{value:originals});
       }
       const {members,policies,review,spot_comparisons,linked_conditions,...shared} = main;
       const subjects = new Set([members,policies,review,spot_comparisons].flatMap(rows=>Object.keys(rows || {})));
@@ -2175,11 +2192,12 @@
       // after verifying this first display, including its end.
       store(readingKey,ids);
       if (!menu.intervals) return {menu,method};
-      const start={menu:omit(menu,['next']),method,market_binding:work.market_binding,
+      const start={menu:{...omit(menu,['next']),originals:work.originals},method,market_binding:work.market_binding,
         windows:work.windows,valuations:work.prices.valuations,
         valuation_questions:work.prices.review?.valuation_questions,
         driver_requests:work.prices.driver_requests,
-        next:'先核覆盖、有效期和原估值。按需选报价。已读全本段时，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。' +
+        next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated。market 是单个原件，由 h.market 自动绑定。' +
+          '先核覆盖、有效期和原估值。按需选报价。已读全本段时，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。' +
           '无需取价时用当前公开工作表 v 代替 o。上段有截断用 h.brief(o) 读全。不要另印整份原表。'};
       // Compact only the displayed first page. Keep the full references
       // for code using this result in the same cell, even after rendering.
@@ -3656,6 +3674,8 @@
             '。到期复核省略 review_at，有据的实际事件另填 event_at 和 event_basis',key);
         if (ex.event_at!=null && (!validTime(ex.event_at) || !text(ex.event_basis)))
           problem('仅确切开盘或披露等未来事件可填 event_at，附独立依据 event_basis。已到期直接复核',key);
+        if (!path.startsWith('topup/') && Object.hasOwn(ex,'matched_start'))
+          problem('matched_start 只核对同量试算的加密首批。月投和存量各核本用途的取舍',key);
         if (ex.issue==='EXPOSURE' && path.startsWith('holding/') && context.economic?.[ex.asset]?.quantity)
           problem('已有共同数量或已核实数量，先重评同量持有和退出，别用可售数量不足代替经济判断',key);
         if (old && !old.fee_change && !old.fee_scope_correction && !old.pressure_review && !old.working_capital_review && (ex.asset!==old.asset || ex.issue!==old.issue) &&
@@ -3732,12 +3752,14 @@
         }
       };
       const riskCases=new Map();
-      const checkRisk=(study,key)=>{
+      const checkRisk=(study,key,basis)=>{
         if (!study) return;
         const fields=['why','countercase','flip'].map(k=>normalize(study[k]));
-        if (fields.some(k=>!k) || new Set(fields).size!==3)
-          problem('risk_tradeoff 含不同的 why、countercase、flip，部分估值另比较 residual',key);
-        else if (onlyGap(fields[0]))
+        const args=fields.concat(['loss_reason','residual'].filter(k=>Object.hasOwn(study,k)).map(k=>normalize(study[k])));
+        if (normalize(basis?.quote)) args.push(normalize(basis.quote));
+        if (args.some(k=>!k) || new Set(args).size!==args.length)
+          problem('risk_tradeoff 区分 why、countercase、flip 和原估值。residual、loss_reason 如适用，各给独立理由',key);
+        else if (onlyGap(fields[0]) || (Object.hasOwn(study,'loss_reason') && onlyGap(study.loss_reason)))
           problem('未知本身不能排风险顺序。核增量损失、替代用途和错失收益',key);
         else {
           const signature=JSON.stringify(fields);
@@ -3752,7 +3774,7 @@
         const group = member?.subject || 'decisions['+i+']';
         if (result?.planned_date || (result && Object.hasOwn(result,'comparison_at_price'))) {
           checkException(result,group,'monthly/'+group,result.valid_until);
-          checkRisk(comparison?.risk_tradeoff,group);
+          checkRisk(comparison?.risk_tradeoff,group,comparison?.ranking_basis);
           if (comparison?.risk_tradeoff && result.amount!=null && Array.isArray(comparison.branches)) {
             const sizes=comparison.branches.filter(b=>Number(b?.amount)>Number(result.amount) &&
               requiresPar(b?.when)).map(b=>b.amount);
@@ -3778,8 +3800,13 @@
             checkException(group,name+' 补仓','topup/'+name,result.valid_until);
           if (group?.decision==='UNRESOLVED' && text(group.gap) && monthlyGaps.get(name)===normalize(group.gap))
             problem('补仓重复定投缺口，比较小额首批、等价、等证据三者的边际得失',name);
-          checkRisk(recovery.risk_tradeoff,name+' 补仓');
+          checkRisk(recovery.risk_tradeoff,name+' 补仓',recovery.basis);
           const ex=group.exception, quoted=context.quoted?.[name], risk=recovery.risk_tradeoff;
+          if (ex && Object.hasOwn(ex,'matched_start') &&
+              (!['BTC','BNB'].includes(ex.asset) || !['VALUE','CONFLICT'].includes(ex.issue) || !text(ex.outcome) ||
+               Object.hasOwn(ex,'risk_cash') || Object.hasOwn(ex,'pair_cash') ||
+               (quoted && !quoted.matched?.includes(ex.matched_start))))
+            problem('matched_start 仅用于同档 BTC 与 BNB 联动历史的 from，另用 outcome 说明实际改变',name+' 补仓');
           if ((['VALUE','CONFLICT'].includes(ex?.issue) || risk) &&
               [ex?.flip,ex?.if_clear?.more,ex?.if_clear?.less,risk?.flip,recovery.reconsider_when].some(s=>requiresPar(s,quoted?.hurdle)))
             checkLoss(name+' 补仓',ex || risk,ex && quoted?.amount ? [quoted.amount] : [],ex?'exception':'recovery.risk_tradeoff');
@@ -4530,7 +4557,8 @@
         currentReviews.quoted={};
         for (const [name,group] of Object.entries(q.groups || {})) {
           const lot=group.entry_test?.quoted_exit;
-          if (lot) currentReviews.quoted[name]={amount:lot.amount,hurdle:lot.required_net_exit?.ADVERSE};
+          if (lot) currentReviews.quoted[name]={amount:lot.amount,hurdle:lot.required_net_exit?.ADVERSE,
+            matched:lot.relative_cash?.paired_moves?.rows.map(x=>x.from)};
         }
       }
       for (const [key,row] of Object.entries(q.funds || {})) {

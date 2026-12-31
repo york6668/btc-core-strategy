@@ -923,6 +923,8 @@ def _compare_relative_history(db, result, cases, market, run_ref):
             result['relative_history'] = {k: series[k] for k in
                                           ('current', 'horizon_days', 'direction_checks', 'sources', 'fee_history')
                                           if k in series}
+    if 'relative_history' in result:
+        return series
 
 
 def _retain_partial_comparison(group, cases):
@@ -1117,7 +1119,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
             raise Conflict('use the same fees for preview and adoption')
         compare_entries(request, cases, funds, basket, terms, cash, at, books, fees, offer,
                         group=group, basis=policy.get('basis'), previous=previous)
-        _compare_relative_history(db, result, cases, market, run_ref)
+        relative = _compare_relative_history(db, result, cases, market, run_ref)
         result['loss_comparison'] = trading_recovery.loss_comparison(cases, request)
         for case in cases:
             case['conditional_requirements'] = trading_recovery.conditional_requirements(case, result['loss_comparison'])
@@ -1130,7 +1132,7 @@ def preview(db, policy, selected, market, previous, at, request, run_ref):
             case['value_comparison'] = levels
     if recovery:
         from .trading_quality import small_entry_test
-        result['entry_test'] = small_entry_test(basket, terms, cases, at, history=result.get('relative_history'),
+        result['entry_test'] = small_entry_test(basket, terms, cases, at, history=relative,
                                                 account=policy.get('account_view'),
                                                 fund_asks=policy.get('fund_asks', {}).get(group))
         result['value_support'] = value_support(cases, result['entry_test'])
@@ -1907,7 +1909,7 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                           comparison_base=sizing_cash['base'])
             compare_entries(row, cases, funds, basket, terms, sizing_cash, at, books, fees, offer,
                             group=group, basis=policy.get('basis'), previous=previous)
-            _compare_relative_history(db, result, cases, market, run_ref)
+            relative = _compare_relative_history(db, result, cases, market, run_ref)
             from .trading_valuation import compare_offer
             for case in cases:
                 levels = compare_offer(terms, case)
@@ -1998,7 +2000,8 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
             from .trading_quality import conditional_preference, exception, small_entry_test
             result['holding_evidence'] = holding_evidence(basket['weights'], terms)
             if action != 'BUY':
-                result['entry_test'] = small_entry_test(result, terms, cases, at, account=policy.get('account_view'),
+                result['entry_test'] = small_entry_test(result, terms, cases, at, history=relative,
+                                                        account=policy.get('account_view'),
                                                         fund_asks=policy.get('fund_asks', {}).get(group))
             trading_recovery.comparison_coverage(result, cases)
             reference_entry(row, result, terms, cases, cash)

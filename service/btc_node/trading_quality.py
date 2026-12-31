@@ -6,7 +6,7 @@ checks keep a missing observation from silently becoming the recommendation.
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 import re
 
 from .codec import Conflict, millis, utc
@@ -964,6 +964,48 @@ def fee_scope_issue(group):
                         f'不能直接用 {threshold} 作全成本界线。按当前本金、费用与风险重比首批和留现')
 
 
+def _mark_return_issues(data):
+    """Check explicit entry-vs-terminal statements against the same dated leg.
+
+    Never grade an unqualified forecast, a different horizon, an entry band
+    or a cost estimate as if it were a quoted gross return.
+    """
+    comparison = data.get('comparison_at_price') or {}
+    legs = (comparison.get('reference_scenarios') or {}).get('legs') or {}
+    line = re.sub(r'\s+', '', data.get('reason') or '')
+    for asset, leg in legs.items():
+        mark = leg.get('mark') or {}
+        raw = (leg.get('gross_pct') or {}).get('base')
+        days = leg.get('period')
+        if (raw is None or mark.get('kind') != 'PUBLIC_ASK' or not mark.get('price')
+                or not str(days).isdigit() or not mark.get('currency')):
+            continue
+        gross = Decimal(raw)
+        if not gross.is_finite() or gross <= -100:
+            continue
+        premium = -100 * gross / (100 + gross)
+        # Only an explicit reciprocal error is unambiguous. Rounding to a
+        # whole percentage point may put both answers in the same bucket.
+        pattern = (r'(?<![A-Za-z0-9])' + re.escape(asset) + '(?:' + re.escape(mark['currency']) + ')?'
+                   r'(?:买价|卖一|买入价)(?:为)?(?P<price>\d[\d,]*(?:\.\d+)?)?(?P<side>高于|低于|对应)'
+                   + str(days) + r'(?:天|日)基(?:础|准)(?:终值|价值|估值)?(?P<ret>毛回报?|费前回报)?'
+                   r'(?:约为?|为)?(?P<value>[+\-−]?\d+(?:\.\d{1,6})?)[%％]')
+        for match in re.finditer(pattern, line):
+            price, side, ret, value = match.group('price', 'side', 'ret', 'value')
+            if (price and Decimal(price.replace(',', '')) != Decimal(mark['price'])) or bool(ret) != (side == '对应'):
+                continue
+            claim = Decimal(value.replace('−', '-'))
+            if side == '低于':
+                claim = -abs(claim)
+            correct, inverse = (gross, premium) if ret else (premium, gross)
+            tolerance = Decimal(5).scaleb(claim.as_tuple().exponent - 1)
+            if abs(claim - correct) > tolerance and abs(abs(claim) - abs(inverse)) <= tolerance:
+                yield (f"{asset} 的 {days} 天基础计价分母有误。卖一 {mark['price']} {mark['currency']}，"
+                       f"价格相对终值 {premium:+.2f}%，终值相对买价的费前回报 {gross:+.2f}%。"
+                       "按本组原档和固定汇率核算，另核实际费用及选择")
+                break
+
+
 def issues(portfolio, members, *, at=None, observations=None):
     """Also read earlier methods without treating their sequence numbers as acceptance."""
     errors = [asset + ' 同轮已核全量在现货且可用，不能仍按小额现货或解除抵押推导选择。重核同量退出成本及持有价值'
@@ -972,6 +1014,7 @@ def issues(portfolio, members, *, at=None, observations=None):
     for subject, payload in members.items():
         data = payload['result']
         if payload['policy']['kind'] == 'MONTHLY':
+            errors.extend(_mark_return_issues(data))
             decisions[subject] = data
             risk_choices['monthly/' + subject] = data.get('comparison_at_price') or {}
         elif payload['policy']['kind'] == 'TOPUP':
@@ -1193,6 +1236,16 @@ def exception(row, assets, at, end, *, path, entry_test=None):
                            '独立说明其余保持基准时为何两边仍有可能胜出，不用压力损失代替选择')
         from .codec import identity
         check.update(risk_source=driver, single_risk_ref=identity(entry_test['increment'], entry_test['period'], trial))
+    if 'matched_start' in item:
+        trial = (((entry_test or {}).get('quoted_exit') or {}).get('relative_cash') or {}).get('paired_moves') or {}
+        start = item['matched_start']
+        path_row = next((r for r in trial.get('rows', ()) if r['from'] == start), None)
+        if (check['issue'] not in ('VALUE','CONFLICT') or check['asset'] not in ('BTC','BNB')
+                or not path_row or not check.get('outcome') or 'pair_cash' in item or 'risk_cash' in item
+                or _text(check['outcome']) in {_text(check[k]) for k in ('tested','flip','countercase','next')}):
+            raise Conflict(path + ' matched_start 须指向本组同量联动测算的一项起日，另写 outcome 说明联动和单腿的差别如何改变取舍')
+        from .codec import identity
+        check.update(matched_start=start, paired_moves_ref=identity(trial))
     if 'pair_cash' in item:
         quoted = (entry_test or {}).get('quoted_exit') or {}
         pair = quoted.get('two_leg_exit') or {}
@@ -1793,7 +1846,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if key.startswith('topup/'):
             # This is one joint test for this basket, regardless of which
             # leg remains the focus of the next review.
-            seen.update({'two_leg_exit', 'single_risk'} & set(prior_review.get('used_comparisons', ())))
+            seen.update({'paired_moves', 'two_leg_exit', 'single_risk'} & set(prior_review.get('used_comparisons', ())))
             if ex.get('single_risk_ref'):
                 from .codec import identity
                 entry = row.get('entry_test') or {}
@@ -1801,6 +1854,13 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 if (ex.get('risk_source') not in single.get('others_at_base', {}) or ex['single_risk_ref'] !=
                         identity(entry.get('increment'), entry.get('period'), single)):
                     raise Conflict(key + ' 复核的单项风险须与本组首批、期限和原情景相同')
+            if ex.get('paired_moves_ref'):
+                from .codec import identity
+                q = (row.get('entry_test') or {}).get('quoted_exit') or {}
+                moves = (q.get('relative_cash') or {}).get('paired_moves')
+                if (not moves or identity(moves) != ex['paired_moves_ref']
+                        or ex.get('matched_start') not in {r['from'] for r in moves.get('rows', ())}):
+                    raise Conflict(key + ' 联动比较必须使用本组同一金额和同一段原始期间')
             if ex.get('two_leg_exit_ref'):
                 from .codec import identity
                 trial = (row.get('entry_test') or {}).get('quoted_exit')
@@ -1815,6 +1875,8 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
                 used.add('paired_net')
             if ex.get('two_leg_exit_ref'):
                 used.add('two_leg_exit')
+            if ex.get('paired_moves_ref'):
+                used.add('paired_moves')
             if ex.get('single_risk_ref'):
                 used.add('single_risk')
         # Credit only the new test actually selected, with a distinct
@@ -1977,7 +2039,7 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
         result[key] = {k: check[k] for k in ('asset', 'issue', 'tested', 'flip', 'next', 'review_at',
                                              'outcome', 'event_at', 'event_basis', 'without_progress',
                                              'used_comparisons', 'new_comparisons', 'awaiting_outcome',
-                                             'risk_cash', 'single_risk_at_same_exit_fee', 'pair_cash', 'risk_source',
+                                             'risk_cash', 'single_risk_at_same_exit_fee', 'pair_cash', 'risk_source', 'matched_start',
                                              'last_release_orders')
                        if k in check}
         if check.get('reviewed_increment') and check.get('reviewed_size_tradeoff'):
@@ -2084,13 +2146,16 @@ def risk_tradeoff(raw, terms, weights, currency, amount, anchor, at, *, fund_ask
         answers['loss_reason'] = dec._text(raw['loss_reason'], 'why the measured loss at this size is unacceptable')
     if _only_gap(answers['why']):
         raise Conflict('未核实的条件本身不能决定风险取舍。按已核增量损失、替代用途和错过的收益重比')
-    if len({_text(x) for x in (*answers.values(), anchor['quote'])}) != 4:
-        raise Conflict('distinguish the cost of risk, the strongest upside for a small entry and when that wins')
+    if 'loss_reason' in answers and _only_gap(answers['loss_reason']):
+        raise Conflict('不能因条件未知要求保本。以本档承压或永久损失解释为何不接受')
     if screen['unpriced']:
         answers['residual'] = dec._text(raw.get('residual'),
             'compare the unpriced share at its break-even return, and explain why the measured risk still dominates')
-        if _text(answers['residual']) in {_text(v) for v in (answers['why'], answers['countercase'], answers['flip'])}:
-            raise Conflict('test whether the unpriced component could overcome the measured drawback')
+    # Optional fields add independent evidence. Counting a fixed number of
+    # unique strings accepted copied reasons and rejected complete ones.
+    arguments = [_text(x) for x in (*answers.values(), anchor['quote'])]
+    if not all(arguments) or len(set(arguments)) != len(arguments):
+        raise Conflict('区分风险、首批反证、翻转条件和原估值。未估部分和保本要求如适用，各给独立理由')
     return {**answers, 'source': driver, 'amount': quantity, 'currency': currency,
             'basis': screen['basis'], 'period': screen['period'], 'covered_weight_pct': screen['covered_weight_pct'],
             'unpriced': screen['unpriced'], 'comparison': measured}
@@ -2139,10 +2204,13 @@ def _quoted_exit_test(case, weights, unit):
             'funding_conditions': gaps.get('funding', []), 'required_net_exit': required}
 
 
-def _flat_exits(case, quoted):
+def _flat_exits(case, quoted, *, all_legs=False):
     """Return net proceeds at the paid prices only for verified proportional fees."""
     from .trading_recovery import _entry_debit, exit_cost
-    assets, unit = quoted['assets'], quoted['currency']
+    # For a whole-lot sensitivity all prices use the fill currency. A
+    # fundamental forecast may be denominated in a different currency.
+    assets = sorted(case['fills']) if all_legs else quoted['assets']
+    unit = quoted['currency']
     terms, charges = case.get('exit_terms') or {}, case.get('charges') or {}
     if (not assets or len(set(assets)) != len(assets) or unit not in ('USDC', 'USDT')
             or not quoted.get('horizon_days') or not charges.get('trade_debit')
@@ -2151,6 +2219,7 @@ def _flat_exits(case, quoted):
             or charges.get('funding_unit') != unit or charges.get('conversion')):
         return
     flat = {}
+    total = Decimal(0)
     for a in assets:
         fill = (case.get('fills') or {}).get(a) or {}
         leg = (case.get('leg_values') or {}).get(a) or {}
@@ -2158,7 +2227,8 @@ def _flat_exits(case, quoted):
         receipt = (charges.get('received_fees') or {}).get(a)
         if (not fill.get('covered') or not fill.get('quantity') or not fill.get('notional')
                 or not leg.get('net_quantity') or not leg.get('entry') or not fill.get('vwap')
-                or any(x.get('currency') != unit for x in (leg, fill, term))
+                or any(x.get('currency') != unit for x in (fill, term))
+                or (leg.get('currency') != unit and not (all_legs and leg.get('currency') == 'USD'))
                 or (charges.get('fees_by_asset') or {}).get(a) is None
                 or Decimal(charges['fees_by_asset'][a]) < 0
                 or term.get('rate_pct') is None or not 0 <= Decimal(term['rate_pct']) < 100
@@ -2177,16 +2247,20 @@ def _flat_exits(case, quoted):
                 or Decimal(receipt['fee_quantity']) + Decimal(receipt['net_quantity']) != Decimal(fill['quantity'])):
             return
         paid, net = _entry_debit(charges, a, fill)
-        entry = Decimal(leg['entry'])
+        total += paid
+        entry = Decimal(fill['vwap'] if all_legs else leg['entry'])
         gross = entry * net
         if (paid <= 0 or min(net, entry) <= 0 or net > Decimal(fill['quantity'])
                 or net != Decimal(leg['net_quantity']) or entry != Decimal(fill['vwap'])
+                or (all_legs and abs(Decimal(fill['quantity'])*entry-Decimal(fill['notional'])) > Decimal('1e-12'))
                 or gross != Decimal(case['attribution']['principal'][a])):
             return
         flat[a] = gross - exit_cost(terms, {a: gross})
         if flat[a] <= 0:
             return
 
+    if all_legs and total != Decimal(quoted['debit']):
+        return
     return flat
 
 
@@ -2246,6 +2320,82 @@ def _two_exit_test(case, quoted):
                                       'peer_no_recovery': needed(target, a)}
                                   for a, other in (assets, assets[::-1])}}
     return {'net_if_flat': {a: dec._amount_text(x) for a, x in flat.items()}, 'scenarios': scenarios}
+
+
+def _paired_moves(case, quoted, history):
+    """Replay aligned *changes* at the lot's paid quotes, never a forecast.
+
+    This varies BTC and BNB/BTC together. The fixed BTC terminal value and
+    historical BNB/BTC *level* in relative_cash answer a different question.
+    Assume unchanged stablecoin basis. No pooling across overlapping filters.
+    """
+    try:
+        return _aligned_changes(case, quoted, history)
+    except (KeyError, ValueError, AttributeError, TypeError, DecimalException):
+        # An incomplete historical series cannot stand in for matched lots.
+        return
+
+
+def _aligned_changes(case, quoted, history):
+    unit = quoted.get('currency')
+    pair = {'BTC', 'BNB'}
+    fills = case.get('fills') or {}
+    legs = case.get('leg_values') or {}
+    fees = case.get('charges') or {}
+    terms = case.get('exit_terms') or {}
+    src = history.get('sources') or []
+    days = history.get('horizon_days')
+    checks = history.get('direction_checks') or []
+    by_date = history.get('windows') or []
+    current = (history.get('current') or {}).get('from')
+    if (not current or not by_date or not checks or not days or quoted.get('horizon_days') != days
+            or days != case.get('horizon_days') or not case.get('depth_covers_size')
+            or set(fills) != pair or set(terms) != pair or set(legs) != pair
+            or not quoted.get('loss_test') or not fees.get('received_fees')
+            or any(s.get('type') != 'BLOB' or not s.get('digest') for s in src)
+            or len({s['digest'] for s in src}) != len(src) or len(src) < 2):
+        return
+    # At a verified proportional exit rate the paid net varies linearly.
+    flat = _flat_exits(case, quoted, all_legs=True)
+    if not flat:
+        return
+    debit = Decimal(quoted['debit'])
+    # A row can enter several direction filters. Use each dated pair once.
+    if any(check.get('count') != len(set(check.get('starts', ())))
+           or check.get('count') != len(check.get('starts', ())) for check in checks):
+        return
+    starts = {k for check in checks for k in check['starts']}
+    windows = {w['from']: w for w in by_date}
+    if not starts or not starts <= windows.keys() or len(windows) != len(by_date):
+        return
+    def display(d):
+        return dec._amount_text(d.quantize(Decimal('0.000001')))
+
+    observations = []
+    last_end = None
+    for start in sorted(starts):
+        period = windows[start]
+        end = period['to']
+        if ((date.fromisoformat(end) - date.fromisoformat(start)).days != days
+                or date.fromisoformat(end) > date.fromisoformat(current) or (last_end and start < last_end)):
+            return
+        last_end = end
+        b0, b1, r0, r1 = [Decimal(period[k]) for k in
+            ('btc_start_usdt','btc_end_usdt','start_btc_per_bnb','end_btc_per_bnb')]
+        if not all(v.is_finite() and v > 0 for v in (b0,b1,r0,r1)):
+            return
+        btc, relative = b1 / b0, r1 / r0
+        net_at_flat_btc = flat['BTC'] + flat['BNB'] * relative
+        if net_at_flat_btc <= 0:
+            return
+        observations.append({'from': start, 'to': end,
+            'btc_pct': display((btc-1)*100), 'ratio_pct': display((relative-1)*100),
+            'btc_to_tie_pct': display((debit/net_at_flat_btc-1)*100),
+            'if_btc_flat': display(net_at_flat_btc-debit),
+            'joint_net': display(net_at_flat_btc*btc-debit)})
+    return {'basis': 'MATCHED_CHANGES_UNCHANGED_FX', 'currency':unit, 'amount':quoted['amount'],
+            'horizon_days':days, 'rows':observations,
+            'by_filter':[c['starts'] for c in checks]}
 
 
 def _relative_cash_test(case, history, scenarios):
@@ -2392,6 +2542,8 @@ def small_entry_test(result, terms, cases, at, *, history=None, account=None, fu
                                          small['attribution']['missing_exit_break_even'])
         if comparison:
             quoted['relative_cash'] = comparison
+            if history and (moves := _paired_moves(small, quoted, history)):
+                comparison['paired_moves'] = moves
     risks = _single_risk(study, terms, amount, small, quoted)
     return {**marginal_test(study, amount), 'unit_only': not small,
             **({'fund_repricing': study['fund_repricing'], 'fund_asks': fund_asks} if 'fund_repricing' in study else {}),

@@ -175,7 +175,7 @@ def _fund_history_review(histories, valuations):
     for symbol, history in histories.items():
         if symbol in individual or not history.get('source'):
             continue
-        row = select(history, 'last_session', 'source', 'close_usd')
+        row = select(history, 'last_session', 'source', 'close_usd', 'periods_source', 'periods_through')
         pending[symbol] = row
         periods = windows(history)
         row['periods'] = len(periods)
@@ -186,7 +186,8 @@ def _fund_history_review(histories, valuations):
                 if peer not in individual or peer not in histories:
                     continue
                 other = histories[peer]
-                if not other.get('source') or other['source'] == history['source']:
+                source = other.get('periods_source') or other.get('source')
+                if not source or source == (history.get('periods_source') or history['source']):
                     continue
                 compared = windows(other)
                 dates = sorted(periods.keys() & compared.keys())
@@ -194,7 +195,7 @@ def _fund_history_review(histories, valuations):
                     continue
                 spread = [periods[date] - compared[date] for date in dates]
                 row.setdefault('history_comparison', {})[peer] = {
-                    'index': index, 'source': other['source'], 'matched_periods': len(dates),
+                    'index': index, 'source': source, 'matched_periods': len(dates),
                     'from': dates[0][0], 'to': dates[-1][1],
                     'own_minus_peer_pp': {'min': str(min(spread)), 'max': str(max(spread)),
                                           'latest': str(spread[-1])}}
