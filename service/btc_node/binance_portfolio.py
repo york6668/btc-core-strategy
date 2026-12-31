@@ -215,6 +215,13 @@ def query_bytes(source, pairs=(), *, extension=None, history_pairs=(), days=1, p
             if fingerprint(encode(plan)) != ACCOUNT_PROFILE:
                 raise Conflict('unrecognized original main account profile')
         elif 'equity_symbols' in extra:
+            # Project two additional scalars from the existing signed position
+            # response. Old releases and the two older readers retain their plans.
+            if 'flexible_income' in extra:
+                income = extra['flexible_income']
+                if income != ['latestAnnualPercentageRate', 'yesterdayRealTimeRewards']:
+                    raise Conflict('invalid flexible income fields')
+                plan['columns']['flexible'].extend(income)
             tickers = extra['equity_symbols']
             if (not isinstance(tickers, list) or not 1 <= len(tickers) <= 8
                     or any(not isinstance(t, str) or not re.fullmatch('[A-Z][A-Z0-9.-]{0,15}', t) for t in tickers)

@@ -255,6 +255,42 @@ def _redemption_use(mark, qty, wallets, costs, at):
     return terms
 
 
+def _flexible_income(view, account, asset, earn, mark, at, movement):
+    """Keep the signed product snapshot separate from both wallet totals and postings."""
+    start = account.get('account_window_start')
+    api = (account.get('web') or {}).get('main_api') or {}
+    report = api.get('flexible') or {}
+    stamp = report.get('as_of')
+    if (not start or start != view.get('account_window_start') or api.get('source') != 'BINANCE_API_READONLY'
+            or report.get('gap') or not stamp or stamp != (earn.get('as_of') or earn.get('product_at'))
+            or not report.get('requested_at') or not earn.get('product_units')
+            or not millis(start) <= millis(report['requested_at']) <= millis(stamp) <= millis(at)):
+        return
+    products = {key: row for key, row in (report.get('rows') or {}).items()
+                if row['asset'] == asset and Decimal(row['quantity']) > 0}
+    if sum(Decimal(row['quantity']) for row in products.values()) != Decimal(earn['product_units']):
+        return
+    observations = {}
+    for key, row in products.items():
+        income = row.get('income') or {}
+        if not income:
+            continue
+        entry = observations[key] = {'product_units': row['quantity']}
+        if 'yesterday_units' in income:
+            entry['yesterday_units'] = income['yesterday_units']
+        if 'latest_apr' in income:
+            rate = Decimal(income['latest_apr'])
+            entry['latest_apr_pct'] = dec._amount_text(100 * rate)
+            if movement:
+                # Scale only this product to the price test's duration at
+                # constant units, APR and mark, with no tiers or compounding.
+                days = movement['days']
+                simple = Decimal(row['quantity']) * rate * days / 365
+                entry['if_apr_held'] = {'days': days, 'simple_usd_at_mark': dec._amount_text(simple * mark)}
+    if observations:
+        return {'as_of': stamp, 'products': observations}
+
+
 def economic_exits(view, snapshot, at, *, account=None):
     """Mark an existing exposure and an explicit competing use, not a sale receipt.
 
@@ -327,6 +363,10 @@ def economic_exits(view, snapshot, at, *, account=None):
         movement = price_stress(snapshot, asset, at)
         if movement:
             base['stress'] = _retention_stress(movement, qty, mark, base, costs, asset)
+        if account and wallets.get('earn'):
+            income = _flexible_income(view, account, asset, wallets['earn'], mark, at, movement)
+            if income:
+                base['flexible_income'] = income
         inputs = snapshot.get('holding_inputs', {}).get(asset, {})
         series = inputs.get(asset + 'USDT') or {}
         if (asset not in ('BFUSD', 'TRX') or not series.get('day') or

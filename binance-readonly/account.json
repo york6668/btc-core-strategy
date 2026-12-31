@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "flexible_income": ["latestAnnualPercentageRate", "yesterdayRealTimeRewards"],
   "equity_symbols": ["GLD", "QQQ", "SCHD", "VOO"],
   "profile_v1": ["spot.open", "COIN-M.balance"],
   "conditional_v1": ["actualOrderId", "triggerTime"],

@@ -65,9 +65,20 @@ def flexible(row):
     collateral = dec(row['collateralAmount']) if 'collateralAmount' in row else None
     if (collateral is not None and collateral > total or type(row.get('canRedeem')) is not bool):
         raise ValueError('invalid flexible position')
-    return key, {'asset': asset, 'quantity': num(total), 'can_redeem': row['canRedeem'],
-                 'collateral': num(collateral) if collateral is not None else None,
-                 'planning_limit': num(total - (collateral or ZERO)) if row['canRedeem'] else '0'}
+    product = {'asset': asset, 'quantity': num(total), 'can_redeem': row['canRedeem'],
+               'collateral': num(collateral) if collateral is not None else None,
+               'planning_limit': num(total - (collateral or ZERO)) if row['canRedeem'] else '0'}
+    # Missing or malformed optional yield data cannot invalidate a balance.
+    for field, name in (('latestAnnualPercentageRate', 'latest_apr'),
+                        ('yesterdayRealTimeRewards', 'yesterday_units')):
+        if field not in row:
+            continue
+        raw = row[field]
+        if isinstance(raw, str) and re.fullmatch(r'[0-9]{1,20}(?:\.[0-9]{1,24})?', raw):
+            product.setdefault('income', {})[name] = num(Decimal(raw))
+        else:
+            product.setdefault('income_invalid', []).append(name)
+    return key, product
 
 
 def redemption(row, end):

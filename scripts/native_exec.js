@@ -2309,6 +2309,7 @@
           '首次决定先核 wallet_review 的当前数量、用途和各钱包时刻。ZERO_IN_SCOPE 限本次覆盖，不代表成交。已核数量和未核赎回净值分开。' +
           'wallet_fact 全量在现货可用时，用 spot_sales 的同量净回款对比保留，不能沿用旧抵押或小额余额。试算不代表成交或兑付。' +
           'wallet_tests 按钱包比较同量参考净值，planning_ceiling 已含在理财钱包内，未扣赎回成本。receipts 是历史入账。' +
+          'flexible_income 分产品列昨日实时奖励和最新年化百分比。用 if_apr_held 对比同天数价格压力，仅按当前产品数量、利率和参考价不变的单利试算，不能加回余额或代替入账。' +
           'RWUSD 先按可划转、正常偿付比较同量净回收与保留抵押用途。at_previous_rates_usdc 只作情景，超出旧规模单列。' +
           'settled.closed_cash 用原实付和实收按发生时汇率比较。已含份额派息和赎回费，按真实到账日。separate_rewards 是另付代币的原账估值，不能再入账。ACT/365 单利打平率与抹平优势的回款折损只检验旧期，不能代入新持仓。' +
           '额度或到账未齐可给有据 HOLD 或 PREFER_REDUCTION。确有本金或权属损失才给 conflict.ground 及翻转边界，见 h.sheet(p).decision_exceptions。' +
