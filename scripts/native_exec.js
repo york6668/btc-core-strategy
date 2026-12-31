@@ -1115,6 +1115,7 @@
         currentReviews = {key:result.changes.key, reviews:copy(result.work?.spot?.decision_reviews || {}),
           evidence:result.work?.spot?.conflict_evidence, policies:result.work?.policies,
           sameIndex:result.work?.spot?.comparison_review?.same_index,
+          exitTests:result.work?.spot?.assessment_scope?.exit_test,
           economic:result.work?.spot?.economic_exits, marketEnd:result.work?.market_valid_until};
       if (name === 'personal' && params.view === 'work' && result.work?.policies &&
           !result.work.previous && usableMenu(result.changes) && (!params.key || params.key === result.changes.key))
@@ -2518,9 +2519,8 @@
         reference_cash:'没有当前档位时，先看历史同配比最小实扣档与更大档。若持有逻辑完整、原风险单独承压有正余量、联动转负，且续批有条件覆盖，经济上仍愿优先首批，才用 UNRESOLVED 加 recovery.reference_cash={amount,asset,paired_with}。' +
           'basis 取这项原估值，给独立 size_reason、path_gap、gap、等待代价与改判条件。不占款，不与 conditional_pct 或 exception 同填。',
         open_orders:'work.planning_funds.spot_settlement.open',
-        prior_topup_sources:Object.fromEntries(Object.entries(view.work.prior_topup?.groups || {})
-          .map(([key,row])=>[key,row.decisive_source ?? null])),
-        member_review:'定投用 prior_ranking 核同一计划日的最强备选和条件档。首选不变但备选金额或条件金额变化时，核原条件去留和证据，在 member_reviews 用 REVISE 说明经济理由。用本次各组 recovery.basis.source 对照 prior_topup_sources，换关键产品或改变条款时在 member_reviews 说明。不能仅记 REPRICE。复用只用 CONTINUE、READY 或 UNRESOLVED。'};
+        prior_topup_sources:view.work.prior_topup_sources || {},
+        member_review:'定投用 prior_ranking 核同一计划日的最强备选和条件档。首选不变但备选金额或条件金额变化时，核原条件去留和证据，在 member_reviews 用 REVISE 说明经济理由。用本次各组 recovery.basis.source 对照 prior_topup_sources，换关键产品时仅对实际改变的成员复核 REVISE 并说明依据。确实不能排序才留 UNRESOLVED。历史来源只用于对照。复用只用 CONTINUE、READY 或 UNRESOLVED。'};
     }
     // Only project the reading copy. Keep timestamps as keys and retain
     // nulls, the exact source mapping and every venue-specific column.
@@ -4846,11 +4846,13 @@
           repeated.get(id).names.push(key);
         }
         const unit=row.basis==='UNIT_VALUE', restricted=!unit && row.decision==='PREFER_REDUCTION';
-        const mustTest=unit || restricted || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE';
+        const exposed=!('basis' in row) && ['REDUCE','HOLD'].includes(row.decision) && Array.isArray(row.assets) &&
+          row.assets.some(a=>context.exitTests?.[row.source]?.includes(a));
+        const mustTest=unit || restricted || exposed || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE';
         if (mustTest && !text(row.robustness))
           problem('robustness 用一段非空文字说明较有利净退出、保留用途、反证和改判边界，勿填对象',key);
         if (mustTest) {
-          const reused=fields.find(k=>text(row.robustness) && text(row.robustness)===text(row[k]));
+          const reused=fields.find(k=>text(row.robustness) && normalize(row.robustness)===normalize(row[k]));
           if (reused) problem('robustness 重复 '+reused+'。'+(restricted ?
             '说明最低净额为什么值得放弃当前用途并承担再配置代价' :
             '即使按有利条件足额退出，仍有何理由保留或改判'),key);
@@ -4866,6 +4868,8 @@
         if (!restricted && row.release) problem('release 仅用于 PREFER_REDUCTION',key);
         const missing=fields.filter(k=>!text(row[k]));
         if (missing.length) problem('持仓缺 '+missing.join('、'),key);
+        if (text(row.countercase) && normalize(row.tradeoff)===normalize(row.countercase))
+          problem('countercase 写足以动摇首选的最强反证，tradeoff 单独核同量退出的净额、资金去向和放弃的用途，勿改写同一理由',key);
         for (const [a,b] of [['countercase','reconsider_when'],['tradeoff','reason']]) {
           if (text(row[a]) && text(row[a]) === text(row[b])) problem(a+' 重复使用 '+b,key);
         }
@@ -5149,6 +5153,12 @@
         };
         testRisk(k,r.comparison_at_price?.ranking_basis,r.comparison_at_price?.risk_tradeoff);
         for (const [name,g] of Object.entries(r.topup?.groups || {})) {
+          const source=g?.recovery?.basis?.source, previous=w.prior_topup_sources?.[name];
+          const relation=reviews[k]?.relation;
+          if (w.policies?.[k]?.kind==='TOPUP' && previous && typeof source==='string' && source!==previous &&
+              w.market_keys?.includes(source) && ['CONTINUE','READY','REPRICE'].includes(relation))
+            problems.push(k+' 的 '+name+' 决定性产品从 '+previous+' 变为 '+source+'，'+relation+
+              ' 不适用。按本组经济依据复核 REVISE，确实无法排序才留 UNRESOLVED。定投各组分别判断');
           const s=w.policies?.[name]?.planning_screen?.holding_evidence;
           if (s && g?.economics?.thesis==='UNKNOWN' && Object.keys(s.observed).length)
             problems.push(name+' 已有 '+Object.keys(s.observed).join('、')+' 的持有依据，分别判断，不得整组 UNKNOWN。'+
@@ -5200,9 +5210,6 @@
         if (row.basis==='WALLET_USE' && (row.source || row.quote || !['HOLD','PREFER_REDUCTION'].includes(row.decision) ||
             row.assets?.length!==1 || !w.spot.economic_exits?.[row.assets[0]]?.observation))
           problems.push(name+' 的 WALLET_USE 仅适用于有实测用途的单项持仓，不填 source 或 quote');
-        if (['REDUCE','HOLD'].includes(row.decision) && row.assets?.some(a=>scope.exit_test?.[row.source]?.includes(a)) &&
-            !row.robustness?.trim?.())
-          problems.push(name+' 用 robustness 说明较有利的净退出、已核持仓风险和保留价值如何改变选择');
         if (row.basis==='ACCOUNT_MARK' || 'index_proxy' in row) {
           const asset=row.assets?.[0], mark=scope.by_account_mark?.[row.source]?.[asset];
           if (row.assets?.length!==1 || row.decision!=='HOLD' || row.basis!=='ACCOUNT_MARK' ||

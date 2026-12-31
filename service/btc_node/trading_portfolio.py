@@ -856,7 +856,7 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
     return result
 
 
-def _holding_arguments(reviews):
+def _holding_arguments(reviews, exit_tests=None):
     """Return all missing comparisons together, before pricing or recording any member."""
     required = ('reason', 'countercase', 'alternative', 'tradeoff', 'reconsider_when', 'limitations')
     problems, arguments = {}, {}
@@ -871,10 +871,15 @@ def _holding_arguments(reviews):
             missing.append('report_impact')
         if missing:
             problems.setdefault('缺 ' + ', '.join(missing), []).append(name)
-        for a, b in (('countercase', 'reconsider_when'), ('tradeoff', 'reason')):
+        for a, b in (('countercase', 'reconsider_when'), ('tradeoff', 'reason'), ('tradeoff', 'countercase')):
             if a in fields and fields[a] == fields.get(b):
                 problems.setdefault(a + ' 复用了 ' + b, []).append(name)
-        if row.get('decision') == 'PREFER_REDUCTION' or row.get('basis') in ('WALLET_USE', 'HOLDING_PURPOSE'):
+        source, assets = row.get('source'), row.get('assets')
+        exposed = (row.get('decision') in ('HOLD', 'REDUCE') and 'basis' not in row
+                   and isinstance(source, str) and isinstance(assets, list)
+                   and any(a in (exit_tests or {}).get(source, ()) for a in assets if isinstance(a, str)))
+        if (exposed or row.get('decision') == 'PREFER_REDUCTION'
+                or row.get('basis') in ('WALLET_USE', 'HOLDING_PURPOSE', 'UNIT_VALUE')):
             why = row.get('robustness')
             if not isinstance(why, str) or not why.strip():
                 problems.setdefault('缺独立的 robustness', []).append(name)
@@ -937,11 +942,11 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
     if not isinstance(reviews, dict):
         raise ValueError('spot_discipline.assessments must be an object keyed by assessment name. '
                          'Give assets and compare holding and reduction even for HOLD')
-    arguments = _holding_arguments(reviews)
     from .trading_quality import release_orders
     challenged = {asset for asset in release_tests or {}
                   if 'CASH_AHEAD' in release_orders(release_tests, asset).values()}
     coverage = holding_scope(view, selected, at=at)
+    arguments = _holding_arguments(reviews, coverage.get('exit_test'))
     required = set(coverage['required'])
     reviewed, unresolved = set(), set()
     normalized = {}
@@ -1316,7 +1321,19 @@ def _choice(record):
     return choice
 
 
-def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews):
+def prior_topup_sources(portfolio, scope):
+    """Identify the last adopted comparison, never an executable quote or spendable amount."""
+    payload = (portfolio or {}).get('payload') or {}
+    subject = 'basket-topup'
+    if subject not in scope or subject not in (payload.get('decisions') or {}):
+        return {}
+    review = (payload.get('member_reviews') or {}).get(subject) or {}
+    groups = (review.get('current_choice') or {}).get('groups') or {}
+    return {name: row['decisive_source'] for name, row in groups.items()
+            if name in scope and row.get('decisive_source')}
+
+
+def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews, *, spot=None, view=None, at=None):
     """Report independent, repairable input errors before adopting the first member.
 
     Leave the final quantity, account and normalized terms checks with adoption.
@@ -1349,7 +1366,8 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews):
             if missing:
                 issues.append(subject + ' UNRESOLVED: ' + ', '.join(missing))
         review = reviews.get(subject) if isinstance(reviews, dict) else None
-        if (policy['kind'] != 'TOPUP' or not isinstance(review, dict) or review.get('relation') != 'REPRICE'
+        if (policy['kind'] != 'TOPUP' or not isinstance(review, dict)
+                or review.get('relation') not in ('CONTINUE', 'READY', 'REPRICE')
                 or not isinstance(result.get('topup'), dict) or not prior_refs.get(subject)):
             continue
         previous = prior_refs[subject]
@@ -1369,9 +1387,19 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews):
             if old and isinstance(source, str) and old != source and source in inputs:
                 changes.append(f'{group} {old} -> {source}')
         if changes:
-            issues.append(subject + ' 决定性产品变化，核 REVISE 或 UNRESOLVED 并说明原因，不能只写 REPRICE。'
-                          + '，'.join(changes))
+            issues.append(subject + ' 决定性产品变化，' + '，'.join(changes) + '。' + review['relation']
+                          + ' 不适用，说明本组改判的经济依据，用 REVISE。确实无法排序才用 UNRESOLVED。'
+                          '未变的定投组按各自的比较复核。')
     if issues:
+        # A member mismatch must not hide an independent holding defect. On success
+        # holding_discipline runs these checks once with the same frozen inputs.
+        assessments = spot.get('assessments') if isinstance(spot, dict) else None
+        if isinstance(assessments, dict) and view is not None:
+            exits = holding_scope(view, inputs, at=at).get('exit_test')
+            try:
+                _holding_arguments(assessments, exits)
+            except ValueError as exc:
+                issues.append(str(exc))
         raise ValueError(' | '.join(issues))
 
 
@@ -1471,7 +1499,12 @@ def compare_members(database, prior_refs, records, reuse, reviews):
             if subject in reuse and relation not in ('CONTINUE', 'READY', 'UNRESOLVED'):
                 raise ValueError('a new or revised arrangement requires a newly assessed decision')
             if relation in ('CONTINUE', 'READY') and prior_choice != current_choice:
-                raise ValueError('changed action, amount, month or established price terms need a revised assessment')
+                missing = object()
+                different = sorted(k for k in prior_choice.keys() | current_choice.keys()
+                                   if prior_choice.get(k, missing) != current_choice.get(k, missing))
+                raise ValueError(subject + ' changed ' + ', '.join(different) + '. ' + relation
+                                 + ' requires unchanged terms. Review this member separately with REVISE'
+                                 ' or, if the choice cannot be ranked, UNRESOLVED')
             if relation == 'REPRICE':
                 different = [key for key in ('decision', 'amount', 'currency', 'month', 'planned_date', 'defer_until',
                                               'cover_timing', 'conditional_actions', 'plan_steps', 'groups', 'payment')

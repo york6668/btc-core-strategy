@@ -1611,6 +1611,7 @@ def personal_context(db, run, release):
                                  if account_ref else None),
             'portfolio': (decisions.analysis_view(usable_plan, run['known_at']) if usable_plan else
                           reference(portfolio) if portfolio else None),
+            'prior_topup_sources': trading_portfolio.prior_topup_sources(portfolio, scope),
             'cloud_reviews': reviews,
             **({'assistant_review_receipt': receipt} if receipt else {}),
             'scenario_review': scenario_review,
@@ -2012,12 +2013,13 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     reviews = {} if member_reviews is None else member_reviews
     trading_decisions.require_economic_reason([conclusion, choice, primary, alternatives, interactions, compensation, reviews],
                                               measured=any(p.get('account_view') for p in scope.values()))
-    trading_portfolio.check_member_inputs(db, scope, submitted, market_inputs, prior_refs, member_reviews)
     input_reviews = {}
     holdings = portfolio_holdings(db, account_ref, run=run, snapshots=snapshots)
     if holdings.get('risk_account'):
         assessed['account_statement'] = trading_accounts.account_statement(holdings['risk_account']['cost_account'])
     holdings['market_end'] = frozen['payload']['result']['valid_until']
+    trading_portfolio.check_member_inputs(db, scope, submitted, market_inputs, prior_refs, member_reviews,
+                                          spot=spot_discipline, view=holdings, at=run['known_at'])
     from .trading_comparison import release_depth
     snapshot = material(db, run) if account_ref else {}
     _bind_fund_asks(db, run, snapshot, market, account_ref, scope, market_inputs)

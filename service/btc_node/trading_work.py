@@ -600,7 +600,8 @@ def personal(context, snapshot, *, at=None):
             topup = policy['prior_topup']
             groups = {**omit(topup, 'groups'), 'groups': {
                 name: {**select(value, 'decision', 'amount', 'reason', 'watch', 'economics', 'order'),
-                       'decisive_source': ((value.get('recovery') or {}).get('basis') or {}).get('source')}
+                       'decisive_source': ((value['recovery'].get('basis') or {}).get('source')
+                                           if (value.get('recovery') or {}).get('assessment') else None)}
                 for name, value in topup.get('groups', {}).items()}}
     hedge = context['hedge_advice']
     advice = dict(hedge)
@@ -638,6 +639,7 @@ def personal(context, snapshot, *, at=None):
             'account': select(account, 'reference', 'scopes', 'evidence_checks', 'account_window_start',
                               'position_owner', 'trading_bots_refresh', 'valuation_marks'),
             'cost_account': omit(costs, 'positions'), 'review': context['review'],
+            'prior_topup_sources': context.get('prior_topup_sources', {}),
             'previous_choice': (portfolio or {}).get('payload', {}).get('choice'),
             'displayed_topup': context.get('displayed_topup'),
             **({'product_evidence': PRODUCT_EVIDENCE} if any(p.get('kind') == 'TOPUP' for p in policy_set.values()) else {}),
