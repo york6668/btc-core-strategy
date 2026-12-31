@@ -909,9 +909,67 @@ def _edition_correction(db, base, portfolio, market):
     return missing_monthly_comparison(db, base, portfolio, market)
 
 
+def _spot_timing_correction(db, base):
+    """Recheck a claimed *first* alignment against its exact earlier closed interval."""
+    from datetime import timedelta
+    from . import trading
+    text = base.get('correction_reason') or ''
+    if not base.get('corrects') or base.get('corrects') != base.get('base_report_id') or 'JST' not in text:
+        return
+    compact = re.sub(r'\s+', '', text)
+    claim = re.search(r'(?<!\d)(\d{1,2})[:：](\d\d)(?:JST)?(?:之|以)?后(?:的)?'
+                      r'(?:短窗|最后)?(?:5分钟|五分钟)?才(?:首次|出现|开始)?(?:双计价|两计价)?'
+                      r'(?:同向|共同|同步|均)(净买|净卖|转正|转负)?', compact)
+    if not claim or 'USDC' not in compact or 'USDT' not in compact or 'UTC' in compact:
+        return
+    source = Entities(db).get('DELIVERY', base['corrects'])
+    if not source:
+        return
+    report = source['payload']
+    if (report.get('status') != 'DELIVERED' or report.get('text_match') not in MATCHED_DISPLAYS
+            or not report.get('run_ref')):
+        return
+    snap = db.metadata(trading.material_key(report['run_ref'])) or {}
+    review = snap.get('market_review') or {}
+    market = (report.get('document') or {}).get('public_market')
+    if (not market or market != review.get('public_market') or market != snap.get('market_binding')
+            or not snap.get('public_cutoff') or not review.get('assessed_at') or not review.get('evidence')):
+        return
+    end = utc(snap['public_cutoff']).astimezone(DAY)
+    if (int(claim[1]), int(claim[2])) != (end.hour, end.minute):
+        return
+    # Do not import a later price, another run's source, or an unbound retrieval.
+    verdict = db.value(market['digest'])['payload']['result']
+    _, pairs = trading.spot_claim_check(db, snap, review['evidence'], verdict, review['assessed_at'])
+    if not all(key in pairs for key in ('60m', '5m')):
+        return
+    hour, last = ([Decimal(pairs[key][q]) for q in ('USDT', 'USDC')] for key in ('60m', '5m'))
+    if (last[0] * last[1] <= 0 or hour[0] * hour[1] >= 0
+            or (claim[3] and (claim[3] in ('净买', '转正')) != (last[0] > 0))):
+        return
+    start, short = end - timedelta(hours=1), end - timedelta(minutes=5)
+    # A bare clock can refer to another day. Require the actual full hour
+    # beside the correction, not a time mentioned elsewhere in the note.
+    named = rf'(?<!\d)0?{start.hour}(?::00)?[–—至到-]0?{end.hour}(?::00)?JST'
+    if end.minute or not re.search(named, re.split(r'[。；]', compact[:claim.start()])[-1]):
+        return
+    direction = '净买' if last[0] > 0 else '净卖'
+    return {'report_id': base['report_id'], 'subjects': [], 'policy_scope': True, 'spot_timing': True,
+            'reason': f'上一版把两种计价同向的时间写晚了。{short:%m月%d日 %H:%M}–{end:%H:%M} JST '
+                      f'已同为{direction}，主动净额分别为 {last[0]:+,.2f} USDT、{last[1]:+,.2f} USDC。'
+                      f'{start:%H:%M}–{end:%H:%M} JST 整小时仍一买一卖。短窗不能代表整小时。'}
+
+
 def allocation_correction(db, base, portfolio, market):
     due = _edition_correction(db, base, portfolio, market)
-    if due or not base or not portfolio or portfolio['payload']['market'] != market:
+    if not base or not portfolio or portfolio['payload']['market'] != market:
+        return due
+    if base.get('public_market') != market and (timing := _spot_timing_correction(db, base)):
+        if not due:
+            return timing
+        if due.get('report_id') == timing['report_id']:
+            return {**due, 'spot_timing': True, 'reason': timing['reason'] + due['reason']}
+    if due:
         return due
     prior_id = base.get('base_report_id')
     if (not base.get('account_assessed_members') or not isinstance(prior_id, str) or not prior_id.startswith(REPORT)
@@ -2550,6 +2608,18 @@ def attempt_review(db, *, destination, run_ref, attempt):
         receipt = report['receipt']
         if receipt['attempt_id'] != sent['attempt_id']:
             raise Conflict('the final receipt belongs to a different attempt')
+        if report.get('publication'):
+            notice = publication.notification(db, report['report_id'])
+            # Only the notification for this exact private page revision
+            # can establish visibility. An empty queue establishes nothing.
+            if (notice and notice.get('attempt_id') == sent['attempt_id']
+                    and notice.get('report_id') == report['report_id'] and notice.get('run_ref') == run_ref
+                    and notice.get('receiver') == sent.get('destination')
+                    and notice.get('page_ref') == (receipt.get('page') or {}).get('record_ref')
+                    and (notice['state'] != 'VISIBLE' or (notice.get('message_ref') and notice.get('checked_at')
+                         and db.metadata('trading.notice.message.' + identity(
+                             notice['receiver']['thread_id'], notice['message_ref'])) == report['report_id']))):
+                result['notification'] = {k: notice[k] for k in ('state', 'checked_at', 'message_ref', 'page_ref') if k in notice}
         return {**result, 'checked_at': receipt['checked_at'], 'completed_at': publication.display(receipt)['completed_at'],
                 'receipt_link': receipt_link(report, run_ref, destination), 'text_match': report['text_match']}
     if not row['active'] or state not in ('SENDING', 'UNKNOWN', 'CORRECTION_REQUIRED'):

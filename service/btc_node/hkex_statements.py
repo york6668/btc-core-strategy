@@ -237,6 +237,8 @@ def _tables(asset, year, pages):
         revenue = item(summary, "Revenue", suffix=yoy)
         gross = item(summary, "Gross profit", suffix=yoy)
         loss = -item(summary, "Adjusted net loss for the period", suffix=yoy)
+        prior_sales = item(summary, "Revenue", "revenue_prior", compare=True, suffix=yoy)
+        prior_gross = item(summary, "Gross profit", "gross_profit_prior", compare=True, suffix=yoy)
         flow = f"For the six months ended June 30, {columns}"
         sales = select(flow, "RMB in thousands", "Cloud-based deployment", "On-premise deployment")
         margins = select(flow, "Gross profit (RMB’000)", "Cloud-based deployment", "On-premise deployment")
@@ -299,6 +301,7 @@ def _tables(asset, year, pages):
         days = (date(year, 7, 1) - date(year, 1, 1)).days
         extra = {
             "cloud_revenue": cloud,
+            **({"prior_margin_pct": _ratio(100 * prior_gross, prior_sales)} if prior_sales > 0 else {}),
             "on_premise_revenue": private,
             "open_platform_api_revenue": open_api,
             "cloud_gross_profit": cloud_profit,
@@ -430,16 +433,109 @@ def _reported_capex(year, pages):
             "field": "reported_capex", "page": n, "line": m[0]}
 
 
-def extract(asset, url, period, content, received):
+
+# The issuer's later interim report includes the cash statement and note 14.
+# Keep the results announcement as a separate, independently checked source.
+CASH_LIMIT = 24 * 1024 * 1024  # below the existing 36 MiB RPC after base64
+# Discovery only. Historical filings are not hourly quotes or evidence of
+# current issuer economics. Check the edition and reconcile the actual PDF
+# again on a cold start. A newer live disclosure always takes precedence.
+INTERIM_REPORTS = {
+    "MINIMAXB": ("https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0930/2026093002173.pdf", "2026-06-30"),
+    "ZHIPUB": ("https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0831/2026083101539.pdf", "2026-06-30"),
+}
+
+# Only follow the verified PDF pair for an active results announcement.
+# Neither a webpage nor a different period can supply the cash statement.
+CASH_REPORTS = {
+    INTERIM_REPORTS["ZHIPUB"]:
+        "https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0924/2026092401583.pdf",
+}
+
+
+def _cash_rows(pages, year):
+    """Tie both columns and the movement in cash to the issuer's note. Signed RMB thousands."""
+    joined = {n: " ".join(v.split()) for n, v in pages.items()}
+    if (f"Interim Report {year}" not in joined[1] or "Z.AI Co., Ltd." not in joined[1]
+            or not any("Stock Code 2513" in s for s in joined.values())):
+        raise ValueError("check the full interim report and issuer")
+    title = f"For the six months ended 30 June {year}"
+    cols = f"Six months ended 30 June {year} {year-1} Note RMB’000 RMB’000"
+
+    def select(*parts):
+        return _one([n for n, s in joined.items() if all(a in s for a in parts)], parts[-1])
+
+    op = select(title, cols, "Interim Condensed Consolidated Cash Flow Statement", "Net cash used in operating")
+    fin = select(title, cols, "Interim Condensed Consolidated Cash Flow Statement", "Net increase in cash")
+    report = select(title, cols, "Interim Consolidated Statement of Profit or Loss", "Gross profit 3(b)")
+    note = select("14 Cash at bank and on hand", f"30 June 31 December {year} {year-1} RMB’000 RMB’000",
+                  "Less: restricted cash")
+    proof, values = [], {}
+
+    def read(page, key, label):
+        pattern = re.escape(label) + r" (" + MONEY + ") (" + MONEY + r")(?![\d,])"
+        m = _one(list(re.finditer(pattern, joined[page])), key)
+        proof.append({"field": key, "page": page, "line": m[0]})
+        values[key] = [_money(t) for t in m.groups()]
+
+    read(report, "revenue", "Revenue 3")
+    read(report, "gross_profit", "Gross profit 3(b)")
+    read(op, "before_tax", "Cash used in operations")
+    read(op, "tax_paid", "Tax paid")
+    read(op, "net_operating", "Net cash used in operating activities")
+    read(op, "asset_payments", "Payments for the purchases of property, plant and equipment, "
+         "including restricted cash placed for acquisition of assets")
+    read(op, "intangibles", "Payments for the purchases of intangible assets")
+    read(op, "disposal", "Proceeds from disposal of property, plant and equipment and intangible assets")
+    read(op, "associates", "Payments for capital injections of associates")
+    read(op, "acquisition", "Payment for the acquisition of a subsidiary, net of cash acquired 20")
+    read(op, "other_investing", "Cash flows from other investing activities")
+    read(op, "net_investing", "Net cash used in investing activities")
+    read(fin, "net_financing", "Net cash generated from financing activities")
+    read(fin, "net_increase", "Net increase in cash and cash equivalents")
+    read(fin, "opening", "Cash and cash equivalents at the beginning of the period 14")
+    read(fin, "fx", "Effect of foreign exchange rate changes")
+    read(fin, "closing", "Cash and cash equivalents at the end of the period 14")
+    read(note, "cash", "Cash at bank and on hand in the consolidated statement of financial position")
+    read(note, "restricted", "Less: restricted cash (Note)")
+    read(note, "equivalents", "Cash and cash equivalents in the condensed consolidated statement of cash flows")
+    for i in (0, 1):
+        a = {k: v[i] for k, v in values.items()}
+        if (a["before_tax"] + a["tax_paid"] != a["net_operating"]
+                or sum(a[k] for k in ("asset_payments", "intangibles", "disposal", "associates",
+                                      "acquisition", "other_investing")) != a["net_investing"]
+                or a["net_operating"] + a["net_investing"] + a["net_financing"] != a["net_increase"]
+                or a["opening"] + a["net_increase"] + a["fx"] != a["closing"]
+                or a["cash"] + a["restricted"] != a["equivalents"]
+                or a["restricted"] > 0 or a["equivalents"] != values["closing" if i == 0 else "opening"][0]):
+            raise ValueError("interim cash statement does not reconcile")
+    return {k: v[0] for k, v in values.items()}, proof
+
+
+def extract_cash(asset, url, request, content, received):
+    period = date.fromisoformat(request["period_end"])
+    day = ADDRESS.fullmatch(address(url))[3]
+    issued = date(int(day[:4]), int(day[4:6]), int(day[6:]))
+    if (asset != "ZHIPUB" or (period.month, period.day) != (6, 30)
+            or not period < issued <= utc(received).date()
+            or CASH_REPORTS.get((request["announcement"], request["period_end"])) != url
+            or day < ADDRESS.fullmatch(address(request["announcement"]))[3]):
+        raise ValueError("check interim cash disclosure edition and date")
+    raw, pages = _pages(content, CASH_LIMIT)
+    amounts, rows = _cash_rows(pages, period.year)
+    return {"asset": asset, "period_end": period.isoformat(), "period_start": f"{period.year}-01-01",
+            "unit": "RMB_THOUSANDS", "basis": "INTERIM_CASH_STATEMENT", "rows": rows,
+            "pdf_sha256": fingerprint(raw), "amounts": amounts}
+
+
+def _pages(content, maximum):
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
 
-    address(url)
-    end = date.fromisoformat(period)
-    if (end.month, end.day) != (6, 30) or end > utc(received).date() or not content.startswith("base64:"):
-        raise ValueError("use the original interim report available at the cutoff")
+    if not content.startswith('base64:'):
+        raise ValueError('expected PDF bytes')
     raw = base64.b64decode(content[7:], validate=True)
-    if not raw.startswith(b"%PDF-") or len(raw) > MAX_BYTES:
+    if not raw.startswith(b"%PDF-") or len(raw) > maximum:
         raise ValueError("check HKEX original format and length")
     try:
         reader = PdfReader(BytesIO(raw))
@@ -448,6 +544,15 @@ def extract(asset, url, period, content, received):
         pages = {n: page.extract_text() or "" for n, page in enumerate(reader.pages, 1)}
     except (PyPdfError, TypeError, IndexError, KeyError, RecursionError) as exc:
         raise ValueError("unreadable interim report") from exc
+    return raw, pages
+
+
+def extract(asset, url, period, content, received):
+    address(url)
+    end = date.fromisoformat(period)
+    if (end.month, end.day) != (6, 30) or end > utc(received).date() or not content.startswith("base64:"):
+        raise ValueError("use the original interim report available at the cutoff")
+    raw, pages = _pages(content, MAX_BYTES)
     result = _tables(asset, end.year, pages)
     try:
         bridge, evidence = _working_capital(asset, end.year, pages, result["amounts"])

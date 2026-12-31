@@ -421,6 +421,7 @@ _ISSUER_MOVEMENTS = {
                'prepaid_computing_and_others': 'prepaid_computing_and_others_change',
                'computing_payable': 'computing_payable_change'},
 }
+_CASH_FIELDS = ('net_operating_cash', 'asset_payments_including_deposits', 'cash_equivalents', 'restricted_cash')
 _ISSUER_FIELDS = ('cash', 'bank_debt', 'operating_outflow', 'receivables_net_change', 'revenue', 'adjusted_net_loss')
 
 
@@ -433,6 +434,9 @@ def _capital_review(market, assets, at):
         op = drivers.get('operating_test') or {}
         statement = op.get('statement') or {}
         test = op.get('working_capital_stress') or {}
+        cash = op.get('cash_flow') or {}
+        if cash.get('known_at') and millis(cash['known_at']) <= millis(at):
+            test = cash
         if ((drivers.get('progress') or {}).get('working_capital_changed') and test.get('basis')
                 and statement.get('known_at') and millis(statement['known_at']) <= millis(at)):
             review[asset] = test['basis']
@@ -447,7 +451,7 @@ def issuer_evidence_issues(portfolio, valuations, at):
         for name in ('more', 'less'):
             field = (check.get('conflict') or {}).get(name) or ''
             asset, _, code = field.partition('.')
-            if asset in _ISSUER_MOVEMENTS and (code in _ISSUER_FIELDS or code in _ISSUER_MOVEMENTS[asset].values()):
+            if asset in _ISSUER_MOVEMENTS and (code in _ISSUER_FIELDS + _CASH_FIELDS or code in _ISSUER_MOVEMENTS[asset].values()):
                 chosen[key, field] = observed.get(field)
     if not chosen:
         return []
@@ -459,10 +463,45 @@ def issuer_evidence_issues(portfolio, valuations, at):
         asset, _, code = field.partition('.')
         value = _source(market, asset)
         op = (value.get('value_drivers') or {}).get('operating_test') or {}
-        source = (op if code in op else op.get('statement') or {}).get('source')
+        original = op.get('cash_flow') if code in _CASH_FIELDS else op if code in op else op.get('statement')
+        source = (original or {}).get('source')
         if not proof or actual.get(field, {}).get('proof') != proof or not source or source not in value.get('evidence', ()):
             errors.append(key + ' ' + field + ' 复核采用的原件与出具该数值的经营摘要或财报原表不一致。按原期间与单位重新绑定')
     return errors
+
+
+def _holding_fact(value):
+    case = value.get('holding_case') or {}
+    if case.get('state') not in ('INTACT', 'OPEN_RISK', 'IMPAIRED'):
+        return
+    obs = case.get('observation') or {}
+    if obs.get('metric') and obs.get('inputs') and obs.get('value') is not None and obs.get('unit'):
+        return obs
+    quote = str(obs.get('quote', '')).strip()
+    reference = value.get('reference') or {}
+    if not quote or obs == reference or re.fullmatch(r'0x[0-9a-f]{32,}', quote, re.I):
+        return
+
+    def number(text):
+        match = re.fullmatch(r'(?:USD[TC]?|HKD|US\$|\$)?\s*([+-]?\d[\d,]*(?:\.\d+)?)\s*(?:USD[TC]?|HKD|美元|港元)?',
+                             str(text or ''), re.I)
+        return Decimal(match[1].replace(',', '')) if match else None
+
+    numeric = number(quote)
+    if numeric is not None and any(numeric == number(price) for price in
+                                   (reference.get('quote'), (value.get('reference_mark') or {}).get('price'),
+                                    (value.get('planning_mark') or {}).get('price'))):
+        return
+    return obs
+
+
+def holding_conflicts(check, market):
+    # The reference used to price a trade cannot be counted again as an
+    # independent reason why opposing economic alternatives are tied.
+    conflict = check.get('conflict') or {}
+    return [k for k in (conflict.get('more'), conflict.get('less'))
+            if isinstance(k, str) and k.endswith('.holding')
+            and not _holding_fact(_source(market, k.split('.')[0]))]
 
 
 def conflict_evidence(market, view, at):
@@ -488,10 +527,18 @@ def conflict_evidence(market, view, at):
         if not key.startswith('valuation/') or len(value.get('assets', ())) != 1:
             continue
         asset = value['assets'][0]
-        case = value.get('holding_case') or {}
-        obs = case.get('observation') or {}
-        if case.get('state') in ('INTACT', 'OPEN_RISK', 'IMPAIRED'):
-            add(asset, 'holding', obs.get('quote'), 'ORIGINAL', obs.get('source'), None)
+        obs = _holding_fact(value)
+        if obs and obs.get('metric'):
+            inputs = obs['inputs']
+            period = inputs.get('day') or inputs.get('chain_as_of')
+            add(asset, 'holding', {k: obs[k] for k in ('metric', 'value', 'inputs')}, obs['unit'], obs.get('source'), period)
+        elif obs:
+            add(asset, 'holding', obs['quote'], 'ORIGINAL', obs.get('source'), None)
+        comparison = value.get('historical_comparison') or {}
+        if (comparison.get('metric') in ('realized_cost', 'adjusted_return')
+                and comparison.get('source') in value.get('evidence', ())):
+            add(asset, comparison['metric'], comparison['value'], comparison['unit'],
+                comparison['source'], comparison['period'])
         drivers = value.get('value_drivers') or {}
         for name, fact in (drivers.get('facts') or {}).items():
             if fact.get('known_at') and millis(fact['known_at']) <= millis(at):
@@ -524,6 +571,11 @@ def conflict_evidence(market, view, at):
             add(asset, 'placement_dilution', issue['ownership_reduction_pct'], 'PERCENT',
                 statement['source'], issue['date'])
         original = statement.get('known_at') and millis(statement['known_at']) <= millis(at)
+        cash = op.get('cash_flow') or {}
+        if (cash.get('basis') == 'INTERIM_CASH_STATEMENT' and cash.get('known_at')
+                and millis(cash['known_at']) <= millis(at)):
+            for field in _CASH_FIELDS:
+                add(asset, field, cash.get(field), op.get('unit'), cash.get('source'), day)
         for field in _ISSUER_FIELDS:
             if field in op:
                 add(asset, field, op[field], op.get('unit'), op.get('source'), day)
@@ -605,6 +657,9 @@ def _conflict(check, path, assets, evidence):
     if (not all(_text(r) and r in allowed for r in refs) or refs[0] == refs[1]
             or not set(refs).intersection(focus)):
         return None
+    if (all(ref.endswith('.adjusted_return') for ref in refs)
+            or set(refs) == {'BTC.holding', 'BTC.realized_cost'}):
+        return None  # Do not count price history alone or the same derived cost twice.
     if any(ref.endswith('.closed_cash') for ref in refs) and all(
             ref.endswith(('.historical_exit_fee', '.closed_cash', '.booked_reward')) for ref in refs):
         return None  # cash received already includes the rewards and redemption fee
@@ -1223,6 +1278,8 @@ def _observed_basis(asset, market, view, at):
     from .codec import identity
     data = {}
     terms = _source(market, asset)
+    if history := terms.get('historical_comparison'):
+        data['historical_comparison'] = {k: history[k] for k in ('period', 'value', 'unit', 'metric')}
     drivers = terms.get('value_drivers') or {}
     for name, fact in (drivers.get('facts') or {}).items():
         if isinstance(fact, dict) and fact.get('value') is not None:
@@ -1242,6 +1299,9 @@ def _observed_basis(asset, market, view, at):
     if (statement.get('financing') and statement.get('known_at') and millis(statement['known_at']) <= millis(at)):
         data['issuer_financing'] = statement['financing']
     if statement.get('known_at') and millis(statement['known_at']) <= millis(at):
+        cash = op.get('cash_flow') or {}
+        if cash.get('known_at') and millis(cash['known_at']) <= millis(at):
+            data['cash_statement'] = {k: cash[k] for k in _CASH_FIELDS if k in cash}
         if movement := statement.get('working_capital'):
             data['issuer_movements'] = movement
             data['working_capital_stress'] = op.get('working_capital_stress')
@@ -1331,6 +1391,7 @@ def _used_comparisons(bound, asset):
               'placement_net': 'financing', 'placement_dilution': 'financing',
               'historical_exit_fee': 'settled_exit', 'closed_cash': 'net_receipts',
               'issuance_90d_net_over_stock_pct': 'net_issuance'}
+    groups.update({k: 'cash_statement' for k in _CASH_FIELDS})
     groups.update({code: 'working_capital' for code in _ISSUER_MOVEMENTS.get(asset, {}).values()})
     return {label for field, label in groups.items() if asset + '.' + field in bound}
 
@@ -1789,7 +1850,7 @@ def follow_up(portfolio, members, previous, market, view, at, *, observations=No
         if sizing_due and sizing:
             outcomes.setdefault(_text(sizing), {})[key] = ex['asset']
         if capital and (not outcome or outcome in repeated):
-            errors.append(key + ' ' + '、'.join(capital) + ' 已补到原表营运资金对照。按现有敞口和本次用途重排，'
+            errors.append(key + ' ' + '、'.join(capital) + ' 已补到原表的现金或营运资金对照。按现有敞口和本次用途重排，'
                           '仍冲突用独立 exception.outcome 说明对排序的影响及改判点。原期复算不增加经营期')
         if prior_review.get('pressure_review') and (not outcome or outcome in repeated):
             errors.append(key + ' ' + prior_review['pressure_review'] + '。仍相持时在 exception.outcome 写实际取舍及改判点')
@@ -1939,6 +2000,11 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
                 and (view.get('economic_exits') or {}).get(check['asset'], {}).get('quantity')):
             result[key]['reassess'] = '原数量问题已有可比范围，按共同数量重评持有与释放，保留账户差异'
             if action == 'REUSE_UNLESS_CHANGED':
+                action = 'REASSESS'
+        elif invalid := holding_conflicts(check, market):
+            result[key]['reassess'] = ('、'.join(invalid) + ' 仅为报价或已不适用。先根据估值、实际需求、同量成本与承受力'
+                                       '比较当下首选。仅真实经济冲突仍不可排序才保留局部未决，不能用价格本身支撑。')
+            if action in ('REUSE_UNLESS_CHANGED', 'SCHEDULED'):
                 action = 'REASSESS'
         elif not check.get('observations'):
             result[key]['reassess'] = '缺已核正反依据，本轮先重新选经济首选，不沿用旧未决'

@@ -183,7 +183,7 @@ def _spot_totals(data, stop, step):
     return out
 
 
-def admitted_spot_net(stop, hourly, originals):
+def admitted_spot_net(stop, hourly, originals, *, used=None):
     """Frozen observations only. No downloads, new receipts or inferences across gaps."""
     first = stop - 3600
     rows, plans = {}, {}
@@ -210,6 +210,7 @@ def admitted_spot_net(stop, hourly, originals):
                 continue
             _merge(rows[step][name], parts['rows'], ref, ref['known_at'], until=min(stop, end))
     out = _spot_totals(rows[300], stop, 300)
+    complete = set(out['60m'])
     hour = _spot_totals(rows[3600], stop, 3600)['60m']
     # A complete hour from twelve closed bars has the same horizon as
     # the direct hour on the other book. Never add overlapping windows.
@@ -218,7 +219,17 @@ def admitted_spot_net(stop, hourly, originals):
         if other is not None and not isclose(float(other), float(value), abs_tol=1e-6, rel_tol=1e-12):
             raise ValueError('conflicting BTC ' + key + ' active flows on the same hour. Check both originals')
         out['60m'][key] = value
-    return {span: pair for span, pair in out.items() if len(pair) == 2}
+    paired = {span: pair for span, pair in out.items() if len(pair) == 2}
+    if used is not None:
+        for step, books in rows.items():
+            for name, view in books.items():
+                earliest = min((stop - int(k[:-1]) * 60 for k in paired
+                                if ((step == 300 and (k != '60m' or name in complete))
+                                    or (step == 3600 and k == '60m' and name in hour))), default=stop)
+                for source in view['sources']:
+                    if source['source'] and any(market.timestamp(t) >= earliest for t in source['times']):
+                        used.add(source['source']['digest'])
+    return paired
 
 
 def _taker_flow(view, first, stop, step):

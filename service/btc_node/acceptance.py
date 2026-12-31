@@ -717,6 +717,12 @@ def check_decision(db, portfolio, *, at, pressure=None):
     members = {name: trading_decisions._bound_record(objects, ref)['payload']
                for name, ref in portfolio.get('decisions', {}).items()}
     findings = trading_quality.issues(portfolio, members, at=at)
+    if portfolio.get('decision_review') and portfolio.get('market'):
+        original = trading_decisions._bound_record(objects, portfolio['market'])['payload']['result']
+        market = {'valuation/' + name: item for name, item in original.get('valuations', {}).items()}
+        for path, check in portfolio['decision_review'].items():
+            for invalid in trading_quality.holding_conflicts(check, market):
+                findings.append(path + ' ' + invalid + ' 只有参考价格或缺少持有证据，不能独立支持未决')
     (pressure if pressure is not None else findings).extend(trading_quality.pressure_issues(members))
     return findings
 

@@ -124,7 +124,6 @@ def _bnb(db, run, snapshot):
 
 def _issuer_test(asset, fields, document):
     """A single-period sensitivity, never a forecast of collections or equity value."""
-    from .trading_decisions import _amount_text as amount
     margin = fields.get('gross_margin')
     if not margin:
         return None
@@ -139,6 +138,15 @@ def _issuer_test(asset, fields, document):
     loss = observed(r'(?:^|; )adjusted net loss ', r';')
     if not revenue or loss is None:
         return None
+    return _sensitivity(asset, fields, revenue, loss,
+                        observed(r'(?:^|; )net operating cash outflow ', r';'),
+                        observed(r'\bversus ', r'% prior year\b'),
+                        observed(r'; ', r'% of revenue from Open platform and API\b'))
+
+
+def _sensitivity(asset, fields, revenue, loss, outflow, earlier, mix):
+    from .trading_decisions import _amount_text as amount
+    margin = fields['gross_margin']
     gm = Decimal(margin['value'])
     # One lever at a time. Hold all items below gross profit fixed,
     # including tax and adjustments, for the same reporting interval.
@@ -150,7 +158,6 @@ def _issuer_test(asset, fields, document):
             'uncovered_at_zero_cost_of_sales': amount(max(Decimal(0), loss - revenue * (1 - gm / 100))),
             'extra_revenue_at_same_margin': amount(100 * loss / gm) if gm > 0 else None}
     if asset == 'MINIMAXB':
-        outflow = observed(r'(?:^|; )net operating cash outflow ', r';')
         purchases = fields.get('capex')
         if outflow is not None and purchases and purchases['source'] == margin['source']:
             # This is the combined cash shortfall of two reported lines.
@@ -160,8 +167,6 @@ def _issuer_test(asset, fields, document):
                         improvement_to_cover_operations_and_equipment=amount(gap),
                         cash_improvement_as_pct_of_reported_revenue=amount(gap * 100 / revenue))
     elif asset == 'ZHIPUB':
-        earlier = observed(r'\bversus ', r'% prior year\b')
-        mix = observed(r'; ', r'% of revenue from Open platform and API\b')
         if earlier is not None:
             test.update(prior_margin_pct=amount(earlier),
                         adjusted_result_at_prior_margin=amount(revenue * (earlier - gm) / 100 - loss))
@@ -242,7 +247,7 @@ def _fee_prices(doc, prices, price_ref, test, cutoff):
 
 def operating_sources(test):
     fx = (test.get('post_period') or {}).get('translation') or {}
-    return tuple(row for row in (test, test.get('fee_prices'), test.get('statement'),
+    return tuple(row for row in (test, test.get('fee_prices'), test.get('statement'), test.get('cash_flow'),
                                   fx, fx.get('token_fx')) if row)
 
 
@@ -293,6 +298,57 @@ def _matches(terms, parsed):
             and terms['unit'] == parsed['unit'])
 
 
+def _cash_match(test, doc):
+    return (doc.get('basis') == 'INTERIM_CASH_STATEMENT'
+            and doc.get('asset') == 'ZHIPUB'
+            and all(test[k] == doc[k] for k in ('period_start', 'period_end', 'unit'))
+            and all(test['statement'][k] == doc['amounts'][k] for k in ('cash', 'revenue', 'gross_profit')))
+
+
+def _cash_report(test, announcement, editions, requests):
+    """Keep the signed cash statement separate from accruals in the preliminary results."""
+    from .trading_decisions import _amount_text as num
+    found = []
+    for ref, row in editions:
+        doc = json.loads(row['content'])
+        if (doc.get('basis') == 'INTERIM_CASH_STATEMENT' and doc.get('period_end') == test['period_end']):
+            if (row.get('url') != hkex_statements.CASH_REPORTS.get((announcement, test['period_end']))
+                    or not _cash_match(test, doc)):
+                test['cash_gap'] = 'CHECK_SAME_PERIOD_CASH_TOTALS'
+                return
+            found.append((ref, row, doc))
+    if not found:
+        report = hkex_statements.CASH_REPORTS.get((announcement, test['period_end']))
+        if report and requests is not None and 'issuer_document' not in requests['ZHIPUB']:
+            requests['ZHIPUB']['issuer_document'] = {'cash_statement': True, 'url': report,
+                                                    'announcement': announcement, 'period_end': test['period_end']}
+        return
+    if len({d['pdf_sha256'] for _, _, d in found}) != 1:
+        test['cash_gap'] = 'CHECK_SAME_PERIOD_CASH_EDITIONS'
+        return
+    ref, row, doc = max(found, key=lambda v: millis(v[1]['known_at']))
+    a = doc['amounts']
+    use = -a['net_operating'] - a['asset_payments']
+    statement = test['statement']
+    # Exclude restricted cash exactly once. The operating statement already
+    # includes working capital. The asset line is a payment, not additions.
+    balance = a['equivalents'] - statement['bank_debt'] - statement['lease_liabilities']
+    check = {'net_operating_cash': a['net_operating'],
+             'asset_payments_including_deposits': a['asset_payments'],
+             'operating_and_asset_use': use, 'restricted_cash': -a['restricted'],
+             'cash_equivalents': a['equivalents'], 'after_debt_and_leases': balance,
+             'net_financing_cash': a['net_financing']}
+    if use > 0:
+        check['months_before_placement'] = num(6 * Decimal(max(0, balance)) / use)
+        if (test.get('post_period') or {}).get('estimated_thousand_rmb_at_report_ratio'):
+            placed = Decimal(test['post_period']['estimated_thousand_rmb_at_report_ratio'])
+            check['months_with_placement_at_report_ratio'] = num(6 * max(0, placed + balance) / use)
+    test['cash_flow'] = {'source': ref, 'known_at': row['known_at'], 'basis': doc['basis'],
+                         'pages': sorted({v['page'] for v in doc['rows']}), **check}
+    test['balance_stress'] = balance_stress({**statement, 'cash_less_bank_debt_and_leases': balance})
+    test['balance_stress']['basis'] = 'EXCLUDE_RESTRICTED_RESERVE_DEBT_AND_LEASES'
+
+
 def _link_statement(asset, test, original, editions, requests, fx=None):
     url = original['url']
     try:
@@ -340,6 +396,7 @@ def _link_statement(asset, test, original, editions, requests, fx=None):
     else:
         test['statement_gap'] = parsed.get('financing_gap', 'RECHECK_FINANCING_NOTE')
     if asset == 'ZHIPUB':
+        _cash_report(test, url, editions, requests)
         # The exact segment amounts supersede a rounded revenue mix. Do not
         # count the API and cloud series as two separate sources of revenue.
         days = (datetime.fromisoformat(test['period_end']) - datetime.fromisoformat(test['period_start'])).days + 1
@@ -457,24 +514,33 @@ def balance_stress(amounts):
 def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at):
     from . import trading, trading_decisions, trading_valuation
     if (snapshot.get('market_binding') or asset not in ISSUERS or observed_at != retrieved_at
-            or not isinstance(content, str) or len(content) > 7 + 4*((hkex_statements.MAX_BYTES+2)//3)):
+            or not isinstance(content, str) or len(content) > 7 + 4*((hkex_statements.CASH_LIMIT+2)//3)):
         raise ValueError('use the original issuer report in the open public phase')
     requests = trading_valuation.requests(snapshot)
     market = trading_decisions.current_market(db, trading.MARKET,
                                               as_of=snapshot.get('thesis_recap_at') or snapshot['public_known_at'])
     _, tests = observations(db, run, snapshot, market, requests=requests)
     selected = requests[asset].get('issuer_document')
-    if not selected or selected['url'] != url:
+    if selected and selected.get('cash_statement') and selected['url'] == url:
+        parsed = hkex_statements.extract_cash(asset, url, selected, content, retrieved_at)
+        if not _cash_match(tests[asset], parsed):
+            raise Conflict('cash statement does not reconcile to the active results announcement')
+        return encode(parsed).decode()
+    if not selected or selected['url'] != url or len(content) > 7 + 4*((hkex_statements.MAX_BYTES+2)//3):
         raise Conflict('select the active issuer edition and check existing receipts')
     parsed = hkex_statements.extract(asset, url, selected['period_end'], content, retrieved_at)
     if selected.get('pdf_sha256') and parsed['pdf_sha256'] != selected['pdf_sha256']:
         raise Conflict('the cited issuer PDF changed, reconcile the two originals separately')
-    if not _matches(tests[asset], parsed):
+    if selected.get('primary'):
+        if (asset != parsed['asset'] or (url, parsed['period_end']) != hkex_statements.INTERIM_REPORTS[asset]
+                or not _primary_available(asset, retrieved_at)):
+            raise Conflict('check issuer, original publication date and period')
+    elif not _matches(tests[asset], parsed):
         raise Conflict('issuer totals disagree with the active disclosure. Resolve the difference before use')
     return encode(parsed).decode()
 
 
-def progress(asset, prior, gaps, test, supply=None):
+def progress(asset, prior, gaps, test, supply=None, *, snapshot=None):
     """Count independent operating comparisons, never attempts or valuations.
 
     A new quote, a new block, a corrected edition and a rolling window that
@@ -501,8 +567,13 @@ def progress(asset, prior, gaps, test, supply=None):
         if not periods and (old := interval(prior.get('operating_test'))):
             periods.append(old)
     fresh = interval(test)
+    past = (snapshot or {}).get('issuer_periods', {}).get(asset)
     if not fresh:
         status = 'NO_VERIFIED_OBSERVATION'
+    elif not periods and fresh == (past or interval(prior.get('operating_test'))):
+        # A changed gap set or one interrupted read cannot turn the same
+        # interim period into a new independent disclosure.
+        periods, status = [fresh], 'SAME_PERIOD'
     elif not periods or fresh[0] > periods[-1][1]:
         periods = [*periods, fresh][-2:]
         status = 'NEW_PERIOD'
@@ -519,7 +590,8 @@ def progress(asset, prior, gaps, test, supply=None):
     funding_change = financing(test) != financing(prior.get('operating_test'))
     def movement(row):
         row = row or {}
-        return (row.get('statement') or {}).get('working_capital'), row.get('working_capital_stress')
+        cash = {k: v for k, v in (row.get('cash_flow') or {}).items() if k not in ('source', 'known_at', 'pages')}
+        return (row.get('statement') or {}).get('working_capital'), row.get('working_capital_stress'), cash
     capital_change = movement(test) != movement(prior.get('operating_test'))
 
     # Reconsider newly measurable supply without promoting a rolling estimate
@@ -534,7 +606,7 @@ def progress(asset, prior, gaps, test, supply=None):
             **({'financing_changed': True} if funding_change else {}),
             **({'supply_changed': True} if supply_change else {}),
             **({'working_capital_changed': True} if capital_change else {}),
-            'next_test': ('核营运资金试算覆盖变化，分开比较经营现金、融资和历史每份价值。'
+            'next_test': ('核原表现金流、受限现金或营运资金变化。经营消耗与融资分开，重比每份价值。'
                           if capital_change else '核期后配售与可转债，按每股重算原压力。分开比较净融资、还本、转股稀释和经营回款。'
                           if funding_change else
                           '核新增净锁定扣奖励、可售释放与持续用币需求。手续费金额不能替代持币需求。'
@@ -551,23 +623,53 @@ def prior_drivers(current, asset):
                  and v.get('value_drivers')), {})
 
 
-def _listed_units(db, run, snapshot, previous):
-    """Read the instrument names in an already bound multi-product notice.
+def _notice_claims(values):
+    for value in values.values():
+        terms = (value.get('holding_estimate') or {}).get('share_terms') or {}
+        rights = terms.get('rights') or {}
+        fact = (value.get('value_drivers') or {}).get('facts', {}).get('shares_per_token') or {}
+        for term in (rights, fact):
+            if not term or term.get('source') not in value.get('evidence', ()):
+                continue
+            if term is rights and terms.get('currency') != 'HKD':
+                continue
+            yield value.get('assets', ()), term, term is rights
 
-    One product may carry the original for several others. A disclosed
-    conversion unit has historical scope. It does not establish beneficial
-    ownership, segregation, fees, account eligibility or redemption today.
-    """
+
+def _historic_notice(db, run, ref):
+    """Read an immutable exchange notice only to revalidate its historical denomination."""
+    if not isinstance(ref, dict) or set(ref) != {'type', 'digest'} or ref['type'] != 'BLOB':
+        return
+    digest = ref['digest'].removeprefix('sha256:')
+    meta = db.metadata('trading.public.' + digest)
+    if (not meta or meta.get('digest') != digest or meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL'
+            or meta.get('direct_book_receipt') or meta.get('valid_until') or not meta.get('observed_at')
+            or not meta.get('known_at') or not millis(meta['observed_at']) <= millis(meta['known_at']) <= millis(run['known_at'])):
+        return
+    row = db.one('SELECT byte_length FROM blobs WHERE digest=%s', (digest,))
+    if not row or row['byte_length'] > 8192:
+        return
+    try:
+        doc = db.value(digest)
+    except FileNotFoundError:
+        return
+    if (isinstance(doc, dict) and doc.get('observed_at') == meta['observed_at']
+            and doc.get('known_at') == meta['known_at']
+            and doc.get('source') == 'Binance Exchange official bStocks listing announcement'
+            and doc.get('url') == 'https://www.binance.com/en/square/post/393847652421445'):
+        return doc
+
+
+def _listed_units(db, run, snapshot, previous, *, historical=False):
+    """One verifiable denomination is not current conversion, a fee waiver or an exit."""
     listings = (snapshot.get('bstocks') or {}).get('underlyings', {})
     output = {}
-    for valuation in previous.values():
-        terms = (valuation.get('holding_estimate') or {}).get('share_terms') or {}
-        rights = terms.get('rights') or {}
-        ref = rights.get('source')
-        if (terms.get('currency') != 'HKD' or not ref or ref not in valuation.get('evidence', ())
-                or rights.get('inverse') or rights.get('value') != '1'):
+    for assets, claim, rights in _notice_claims(previous):
+        ref = claim.get('source')
+        if (not ref or claim.get('inverse') or claim.get('value') != '1'
+                or (not rights and claim.get('basis') != 'HISTORICAL_CONVERSION_UNIT')):
             continue
-        doc = _original(db, run, snapshot, ref)
+        doc = _historic_notice(db, run, ref) if historical else _original(db, run, snapshot, ref)
         if not doc:
             continue
         url = urlsplit(doc['url'])
@@ -575,15 +677,13 @@ def _listed_units(db, run, snapshot, previous):
                 or not re.fullmatch(r'/en/(?:square/post/\d+|support/announcement/detail/[0-9a-f]{32})', url.path)
                 or 'bstocks' not in doc.get('source', '').lower()):
             continue
-        # Require the whole attributed clause, not a numeric match in a
-        # sentence about another product, ratio, fee or hypothetical event.
         parsed = re.fullmatch(
             r'([A-Za-z0-9 .(),&/-]+)\. (Conversion is 1:1 between each underlying stock and its bStocks'
             r'(?:, with zero conversion fees)?\.)', doc['content'])
-        if not parsed or parsed[2] != rights.get('quote'):
+        if not parsed or (parsed[2] if rights else parsed[0]) != claim.get('quote'):
             continue
         tickers = re.findall(r'\(([A-Z0-9]{2,28})\)', parsed[1])
-        if len(tickers) != len(set(tickers)) or not set(valuation.get('assets', ())).intersection(tickers):
+        if len(tickers) != len(set(tickers)) or not set(assets).intersection(tickers):
             continue
         for asset in ISSUERS.keys() & set(tickers):
             listing = listings.get(asset) or {}
@@ -591,11 +691,97 @@ def _listed_units(db, run, snapshot, previous):
             if (listing.get('market') != 'HK' or not re.fullmatch('[0-9]{1,5}', listing.get('symbol', ''))
                     or stock.get('symbol') != f"{int(listing['symbol']):04d}.HK" or stock.get('currency') != 'HKD'):
                 continue
+            if historical and listing['symbol'].zfill(5) != {'MINIMAXB': '00100', 'ZHIPUB': '02513'}[asset]:
+                continue
             if asset not in output or millis(doc['known_at']) > millis(output[asset]['known_at']):
                 output[asset] = {'source': ref, 'value': '1', 'unit': 'LISTED_SHARE_PER_TOKEN',
                                  'basis': 'HISTORICAL_CONVERSION_UNIT', 'quote': doc['content'],
                                  'observed_at': doc['observed_at'], 'known_at': doc['known_at']}
     return output
+
+
+def prepare_issuer_history(db, run, snapshot, prior):
+    """Remember the reporting interval, never the expired judgement or its prices.
+
+    The last decision may itself be the interrupted read. Check at most
+    its immediate predecessor. Only the named historical disclosure can be
+    admitted, with its original source clock and current listing identity.
+    """
+    from .entities import Entities
+    if not prior or not ISSUERS.keys() & snapshot.get('holding_inputs', {}).keys():
+        return
+    periods, units = {}, {}
+    for attempt in range(2):
+        if not prior or prior.get('scope') != 'PUBLIC' or prior.get('kind') != 'DECISION' or not prior.get('active'):
+            break
+        values = prior['payload']['result'].get('valuations', {})
+        for name in ISSUERS:
+            op = prior_drivers(prior, name).get('operating_test') or {}
+            if op.get('basis') == 'REPORTED_PERIOD_FIXED_OTHER_ITEMS' and op.get('period_start') and op.get('period_end'):
+                periods.setdefault(name, [op['period_start'], op['period_end']])
+        claims = list(_notice_claims(values))
+        if claims:
+            # Do not skip a changed or conflicting unit in favour of the old one.
+            if all(c.get('value') == '1' and not c.get('inverse') for _, c, _ in claims):
+                units = _listed_units(db, run, snapshot, values, historical=True)
+            break
+        if attempt == 0 and prior.get('version', 0) > 1:
+            prior = Entities(db).get('DECISION', prior['object_id'], version=prior['version'] - 1)
+        else:
+            break
+    if periods:
+        snapshot['issuer_periods'] = periods
+    for name, unit in units.items():
+        snapshot['holding_inputs'][name]['historical_unit'] = unit
+
+
+def _primary_available(asset, cutoff):
+    from .codec import utc
+    url, _ = hkex_statements.INTERIM_REPORTS[asset]
+    published = datetime.strptime(hkex_statements.ADDRESS.fullmatch(url)[3], '%Y%m%d').date()
+    # The path specifies only a date. Do not assume an intraday publication time.
+    return published < utc(cutoff).date()
+
+
+def _primary(asset, editions, requests, cutoff):
+    """Use a reconciled named PDF without depending on an analyst's excerpt."""
+    url, period = hkex_statements.INTERIM_REPORTS[asset]
+    if not _primary_available(asset, cutoff):
+        return
+    matches = []
+    for ref, row in editions:
+        doc = json.loads(row['content'])
+        if doc.get('basis') == 'INTERIM_CASH_STATEMENT':
+            continue
+        if (row['url'] != url or doc.get('asset') != asset or doc.get('period_end') != period
+                or not _primary_available(asset, row['known_at'])):
+            return
+        matches.append((ref, row, doc))
+    if not matches:
+        if requests is not None:
+            requests[asset]['issuer_document'] = {'url': url, 'period_end': period, 'primary': True}
+        return
+    if len({doc['pdf_sha256'] for _, _, doc in matches}) != 1:
+        return
+    ref, row, doc = max(matches, key=lambda m: millis(m[1]['known_at']))
+    a = doc['amounts']
+
+    def fact(column, basis, unit):
+        # Quote an exact field of the authenticated parser receipt, retaining
+        # the table rows, unit and original accounting interval behind it.
+        return {'source': ref, 'value': str(a[column]), 'unit': unit, 'basis': basis,
+                'quote': encode({column: a[column]}).decode().strip()[1:-1], 'period_start': doc['period_start'],
+                'period_end': period, 'known_at': row['known_at']}
+
+    fields = {'gross_margin': fact('gross_margin_pct', 'RECONCILED_GROSS_PROFIT_OVER_REVENUE', 'PERCENT')}
+    if asset == 'MINIMAXB':
+        fields['capex'] = fact('ppe_purchases', 'HISTORICAL_PPE_PURCHASES', doc['unit'])
+    revenue = Decimal(a['revenue'])
+    test = _sensitivity(asset, fields, revenue, Decimal(a['adjusted_net_loss']),
+                        Decimal(a['operating_outflow']) if 'operating_outflow' in a else None,
+                        Decimal(a['prior_margin_pct']) if 'prior_margin_pct' in a else None,
+                        Decimal(a['open_platform_api_revenue']) * 100 / revenue if 'open_platform_api_revenue' in a else None)
+    return row, fields, test
 
 
 def observations(db, run, snapshot, current, additions=None, *, requests=None):
@@ -607,12 +793,16 @@ def observations(db, run, snapshot, current, additions=None, *, requests=None):
     previous = (current or {}).get('payload', {}).get('result', {}).get('valuations', {})
     units = _listed_units(db, run, snapshot, previous)
     for asset in ISSUERS:
+        if unit := snapshot.get('holding_inputs', {}).get(asset, {}).get('historical_unit'):
+            units.setdefault(asset, unit)
+    for asset in ISSUERS:
         versions, statements, originals_by_id, editions = {}, {}, {}, []
         sources = [term for name, term in [*previous.items(), *(additions or {}).items()]
                    if isinstance(term, dict) and asset in term.get('assets', [name])]
         originals = {encode(r): r for v in sources for r in v.get('evidence', ()) if isinstance(r, dict)}
-        if captured := snapshot.get('issuer_statements', {}).get(asset):
-            originals[encode(captured)] = captured
+        for slot in (asset, asset + '/cash'):
+            if captured := snapshot.get('issuer_statements', {}).get(slot):
+                originals[encode(captured)] = captured
         for ref in originals.values():
             doc = _original(db, run, snapshot, ref)
             if doc and doc.get('source') == hkex_statements.SOURCE + asset:
@@ -624,6 +814,17 @@ def observations(db, run, snapshot, current, additions=None, *, requests=None):
                 statements.setdefault(fields['gross_margin']['period_end'], []).append(_issuer_test(asset, fields, doc))
             for field, datum in (fields or {}).items():
                 versions.setdefault(field, {}).setdefault(datum['period_end'], []).append(datum)
+        # A disagreement between current excerpts cannot be bypassed by
+        # selecting another source. On a missing baseline, reacquire only the
+        # named historical report for a product actually in this worksheet.
+        if not versions and (editions or asset in snapshot.get('holding_inputs', {})
+                             or asset in (snapshot.get('bstocks') or {}).get('quotes', {})):
+            if primary := _primary(asset, editions, requests, run['known_at']):
+                row, fields, test = primary
+                originals_by_id[encode(fields['gross_margin']['source'])] = row
+                statements[test['period_end']] = [test]
+                for field, datum in fields.items():
+                    versions[field] = {datum['period_end']: [datum]}
         series[asset] = {'shares_per_token': units[asset]} if asset in units else {}
         for field, periods in versions.items():
             rows = periods[max(periods)]

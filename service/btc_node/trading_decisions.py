@@ -872,7 +872,47 @@ _PAIR_PERIOD = re.compile(r'(?<![0-9])(?:(?P<minute>\d+|十五|五|六十|三十
                           r'(?P<hour>\d*|一|两|二|三|四|六|十二)小时|(?P<day>日线|全天|整日|完整日|昨日|上小时|上一小时))', re.I)
 
 
-def spot_claims(result):
+_BOOK_DIRECTION = re.compile(
+    r'(?P<first>USDT|USDC)(?:计价)?(?:现货)?(?:主动)?(?P<a>净买|净卖)(?:入|出)?'
+    r'(?:约)?[+-]?[\d,.]*(?:亿|万|千)?(?:USDT|USDC|美元)?(?:，|、|而|/|,|与|和)'
+    r'(?P<second>USDT|USDC)(?:计价)?(?:现货)?(?:主动)?(?P<b>净买|净卖)')
+_SPOT_TIME = re.compile(r'(?<!\d)(\d{1,2})(?:[:：](\d{2}))?[-–—到至](\d{1,2})(?:[:：](\d{2}))?(JST|UTC)(?![A-Z])')
+_SPOT_QUALIFIER = re.compile(r'(?:若|如果|除非|假如|一旦|假设|尚待|能否|尚未|并非|没有|并未|未见|未能|未证实|不再|需等|不能|可能|等待|误写|误称|未确认|上轮|上(?:一)?小时|此前|上一版|上版|前版|原文|原稿|原始净额|昨日|昨天|前日)[^。；]*$')
+
+
+def _named_book_window(before, cutoff):
+    # A correction can cite a different interval on the same line. Never
+    # compare it with current receipts. Do not guess a zone or a prior date.
+    if (_SPOT_QUALIFIER.search(before) or re.search(r'日线|昨日|月\d+日|周线|短窗|曾经', before)
+            or re.search(r'合约|永续|杠杆', re.split(r'[，,]', before)[-1])):
+        return
+    times = list(_SPOT_TIME.finditer(before))
+    spans = list(_PAIR_PERIOD.finditer(before))
+    if times:
+        match = times[-1]
+        if not cutoff or re.search(r'\d+[:：]\d+', before[match.end():]):
+            return
+        h1, m1, h2, m2, zone = match.groups()
+        h1, m1, h2, m2 = int(h1), int(m1 or 0), int(h2), int(m2 or 0)
+        if max(h1, h2) >= 24 or max(m1, m2) >= 60:
+            return
+        end = utc(cutoff).astimezone(ZoneInfo('Asia/Tokyo' if zone == 'JST' else 'UTC'))
+        minutes = (60 * (h2 - h1) + m2 - m1) % 1440
+        if (end.hour, end.minute) == (h2, m2) and minutes in (60, 15, 5):
+            target = str(minutes) + 'm'
+            if spans and _named_book_window(before[:match.start()] + before[match.end():], None) != target:
+                return
+            return target
+        return
+    if re.search(r'\d+[:：]\d+|\d+[-–—到至]\d+|\d+日', before):
+        return
+    if not spans or spans[-1].group('hour') in ('', '一', '1'):
+        return '60m'
+    return {'五': '5m', '5': '5m', '十五': '15m', '15': '15m',
+            '60': '60m', '六十': '60m'}.get(spans[-1].group('minute'))
+
+
+def spot_claims(result, cutoff=None):
     """Isolate current BTC spot assertions. Keep catalysts, forecasts and dated windows separate."""
     def obj(value):
         return value if isinstance(value, dict) else {}
@@ -887,23 +927,17 @@ def spot_claims(result):
         if not isinstance(message, str):
             continue
         for sentence in re.split(r'[。；！？\n]', re.sub(r'[ \t]', '', message)):
+            for match in _BOOK_DIRECTION.finditer(sentence):
+                a, b = match['first'], match['second']
+                if (a == b or re.match(r'(?:时|才|则|后再)', sentence[match.end():])
+                        or not (span := _named_book_window(sentence[:match.start()], cutoff))):
+                    continue
+                yield key, span, {a: 1 if match['a'] == '净买' else -1, b: 1 if match['b'] == '净买' else -1}
             for match in _PAIR_DIRECTION.finditer(sentence):
                 before, after = sentence[:match.start()], sentence[match.end():]
-                if (re.search(r'(?:若|如果|除非|假如|一旦|假设|尚待|能否|尚未|并非|没有|并未|未见|未能|未证实|不再|需等|不能|可能|等待|误写|误称|未确认|上轮|此前)[^。；]*$', before)
-                        or re.search(r'\d{1,2}[:：]\d{2}(?:[A-Z]{2,4})?[-–—到至]\d{1,2}[:：]\d{2}', before)
-                        or re.match(r'(?:时|才|则|后再|尚未|未获|不足以证明同向)', after)):
+                if (re.match(r'(?:时|才|则|后再|尚未|未获|不足以证明同向)', after)
+                        or not (window := _named_book_window(before, cutoff))):
                     continue
-                units = list(_PAIR_PERIOD.finditer(before))
-                window = None
-                if units:
-                    period = units[-1]
-                    value = period.group('minute')
-                    if value in ('五', '5', '十五', '15', '60', '六十'):
-                        window = {'五': '5', '十五': '15', '六十': '60'}.get(value, value) + 'm'
-                    elif period.group('hour') in ('', '一', '1'):
-                        window = '60m'
-                    else:
-                        continue
                 side = match['side']
                 yield key, window, 1 if side in ('净买', '转正', '转买') else -1 if side in ('净卖', '转负', '转卖') else 0
 
@@ -915,7 +949,11 @@ def spot_mismatches(claims, pairs):
         if not values:
             continue
         a, b = (Decimal(values[unit]) for unit in ('USDT', 'USDC'))
-        if (a * b >= 0 if side == 0 else min(side * a, side * b) <= 0) and key not in bad:
+        if isinstance(side, dict):
+            mismatch = a * side['USDT'] <= 0 or b * side['USDC'] <= 0
+        else:
+            mismatch = a * b >= 0 if side == 0 else min(side * a, side * b) <= 0
+        if mismatch and key not in bad:
             bad.append(key)
     return bad
 
@@ -1043,7 +1081,7 @@ def research_paragraphs(assessments, valuations):
 # A closing price or a past timestamp alone does not describe a pending event.
 _INTERIM_BOUNDARY = re.compile(r'[。！？；\n]')
 _INTERIM = re.compile(r'(?<!等)(?<!不)(?<!无须)(?<!无需)(?<!并非)(?<!不是)待核(?:实|对|定|验|查|准)?'
-                      r'(?=[\s。！？；，、,.!?;）)]|$)')
+                      r'(?!算)')
 _CHECKPOINT = re.compile(
     r'(?:尚未|还未|未到|等待|等到|待(?!核)|下一?(?:个|次|份|期|场)|预计|将于|拟于|计划于|定于|直至|仍未)'
     r'[^，,。；]{0,22}?(?:开盘|收盘|开市|收市|复牌|披露|发布|公布|公告|到账|结算|回执|到期|更新|出炉|确认|报表|财报|拍卖|报送|赎回开放)'
@@ -1187,7 +1225,7 @@ def _valuation_scope(valuations, theses, unrelated):
 
 
 def adopt_market(database, *, subject, expected_version, result, evidence, run, theses=None, event_comparisons=None,
-                 fund_histories=None, previous=None):
+                 fund_histories=None, previous=None, snapshot=None):
     scenario_sources = {}
     alternatives = result.get('alternatives')
     if not isinstance(alternatives, list) or not alternatives:
@@ -1225,7 +1263,7 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
     condition_ids = {condition['id'] for condition in horizon['conditions']}
     verified = check_fields({
         'findings': lambda: public_findings(result, assessments, arguments, horizon['conditions']),
-        'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses, run['known_at']),
+        'valuations': lambda: _market_valuations(database, valuations, condition_ids, valuation_evidence, theses, run['known_at'], snapshot),
         'rate_expectation': lambda: (_rate_expectation(result['rate_expectation'], evidence, run['known_at'])
                                      if result.get('rate_expectation') is not None else None),
         'thesis_keys': lambda: _valuation_scope(valuations, theses, result.get('unlinked_theses', {}))
@@ -1263,9 +1301,9 @@ def adopt_market(database, *, subject, expected_version, result, evidence, run, 
                 asset, = item['assets']
                 prior = economic_inputs.prior_drivers(previous, asset)
                 drivers['progress'] = economic_inputs.progress(
-                    asset, prior, drivers['gaps'], drivers.get('operating_test'), drivers.get('supply_tests'))
+                    asset, prior, drivers['gaps'], drivers.get('operating_test'), drivers.get('supply_tests'), snapshot=snapshot)
         evidence = trading_valuation.bind_fund_history(verified['valuations'], fund_histories or {}, evidence,
-                                                        at=run['known_at'])
+                                                        at=run['known_at'], snapshot=snapshot)
         if verified['thesis_keys']:
             judgement['unlinked_theses'] = verified['thesis_keys']
         # Recheck the actual normalized rows before binding the thesis evidence.
@@ -1926,7 +1964,17 @@ def _monthly_switch_text(choice, unit):
         if choice['decision'] == 'UNRESOLVED':
             return '条件试算。' + '。'.join(
                 f"{b['amount']} {unit} 对应条件为{b['when'].rstrip('。，')}" for b in branches) + '。'
-        return '。'.join(f"{b['when'].rstrip('。，')}，改为 {b['amount']} {unit}" for b in branches) + '。'
+        def switch(branch):
+            condition = branch['when'].rstrip('。， ')
+            # Separate the stated trigger from an already supplied action.
+            # Strip only an exact, matching action, never a price or fee in the condition.
+            ending = re.search(r'[，,](?:提高至|降本期为|恢复至?|改为|再重比|降至|上调至|下调至)\s*'
+                               r'([\d,]+(?:\.\d+)?)\s*' + re.escape(unit) + '$', condition)
+            if ending and re.fullmatch(r'\d+(?:,\d{3})*(?:\.\d+)?', ending[1]):
+                if Decimal(ending[1].replace(',', '')) == Decimal(branch['amount']):
+                    condition = condition[:ending.start()]
+            return f"{condition}，改为 {branch['amount']} {unit}"
+        return '。'.join(switch(b) for b in branches) + '。'
     return ''
 
 
@@ -2179,7 +2227,7 @@ def check_fields(checks):
     return results
 
 
-def _market_valuations(database, valuations, condition_ids, evidence, theses, at):
+def _market_valuations(database, valuations, condition_ids, evidence, theses, at, snapshot=None):
     """Resolve denominators in this judgement only, independent of the order supplied by the analyst."""
     direct, relative = {}, {}
     for name, terms in valuations.items():
@@ -2193,7 +2241,7 @@ def _market_valuations(database, valuations, condition_ids, evidence, theses, at
 
     def verify(group, anchors=None):
         return check_fields({key: lambda k=key, value=terms: _valuation(
-            database, k, value, condition_ids, evidence, theses, anchors=anchors, at=at)
+            database, k, value, condition_ids, evidence, theses, anchors=anchors, at=at, snapshot=snapshot)
             for key, terms in group.items()})
 
     checked = verify(direct)
@@ -2379,7 +2427,7 @@ def check_risk_state(case, estimate):
                          'replace the estimate without residual terms or explain the value gap')
 
 
-def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, anchors=None, at=None):
+def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, anchors=None, at=None, snapshot=None):
     allowed = {'assessment', 'basis', 'reference', 'evidence', 'assets', 'value_zone', 'condition_ids', 'thesis_keys',
                'value_drivers',
                'price_implication', 'nav_comparison', 'holding_case', 'holding_estimate', 'holding_value_gap', 'holding_bounds'}
@@ -2437,12 +2485,19 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
             raise ValueError('assess the uncompensated economic risk over the investment horizon')
         observation = case['observation']
         if observation is not None:
-            if (not isinstance(observation, dict) or set(observation) != {'source', 'quote'}
+            if (not isinstance(observation, dict) or 'source' not in observation
                     or not isinstance(observation['source'], dict) or observation['source'] not in evidence
                     or observation['source'].get('type') not in {'BLOB', 'OBSERVATION'}):
                 raise ValueError('bind the directly observed fact to its original frozen public source')
-            quote = _text(observation['quote'], 'original observed fact supporting the holding case')
-            _quoted_observation(database, observation['source'], quote)
+            from .trading_valuation import holding_measurement
+            calculated = holding_measurement(database, item['assets'], observation, snapshot, terms.get('value_drivers'), at)
+            if calculated:
+                observation = calculated
+            elif set(observation) == {'source', 'quote'}:
+                quote = _text(observation['quote'], 'original observed fact supporting the holding case')
+                _quoted_observation(database, observation['source'], quote)
+            else:
+                raise ValueError('use an original holding observation or this product and its current h.inputs calculated value')
             if observation['source'] not in sources:
                 sources.append(observation['source'])
         elif state != 'UNESTABLISHED':
@@ -2911,7 +2966,7 @@ def market_inputs(database, record, *, at, state=None):
         value = {key: terms[key] for key in ('assessment', 'basis', 'reference', 'assets', 'evidence',
                                              'value_zone', 'price_implication', 'nav_comparison', 'holding_case',
                                              'holding_estimate', 'holding_value_gap', 'holding_bounds', 'value_drivers',
-                                             'reference_mark', 'planning_mark') if key in terms}
+                                             'reference_mark', 'planning_mark', 'historical_comparison') if key in terms}
         if 'condition_ids' in terms:
             value['conditions'] = {key: {**checks[key][0], 'review_ref': checks[key][1]}
                                    if 'evidence' in terms else checks[key][0] for key in terms['condition_ids'] if key in checks}

@@ -71,17 +71,54 @@ def reference_mark(db, valuation, at):
     return {'price': dec._amount_text(price), 'currency': currency, 'kind': kind, 'observed_ms': marked}
 
 
-def bind_fund_history(values, histories, evidence, *, at=None):
+def _historical_comparison(asset, history, snapshot, at):
+    """Service-owned measurements. A closing price alone is not a holding argument."""
+    from datetime import date
+    from .codec import utc
+    if asset == 'BTC':
+        row = (snapshot or {}).get('holding_inputs', {}).get('BTC', {}).get('realized_cost') or {}
+        fields = ('mvrv', 'price_usd', 'implied_realized_price_usd')
+        if (row.get('day') and row['day'] < utc(at).date().isoformat() and row.get('source')
+                and all(row.get(f) is not None for f in fields)):
+            return {'source': row['source'], 'period': row['day'], 'metric': 'realized_cost',
+                    'unit': 'USD_PER_BTC', 'value': {f: row[f] for f in fields}}
+        return
+    if not history.get('source') or not history.get('periods'):
+        return
+    period = history['periods'][0]
+    end = history.get('periods_through') or history.get('last_session')
+    if (not end or period.get('to') != end or not period.get('from') or period.get('total_return_pct') is None
+            or end > utc(at).date().isoformat()
+            or not 90 <= (date.fromisoformat(end) - date.fromisoformat(period['from'])).days <= 97):
+        return
+    # The adjusted return already includes distributions. The last ex-date
+    # gives context, not another cash amount to add to the historical return.
+    data = {'total_return_pct': period['total_return_pct']}
+    paid = [x for x in history.get('distributions', ()) if period['from'] < x['ex_date'] <= end]
+    if paid:
+        data['last_distribution'] = max(paid, key=lambda x: x['ex_date'])
+    return {'source': history['source'], 'metric': 'adjusted_return', 'unit': 'PERCENT',
+            'period': [period['from'], end], 'value': data}
+
+
+def bind_fund_history(values, histories, evidence, *, at=None, snapshot=None):
     """Separate the valuation anchor, current-session sensitivity and completed return series."""
     from .binance_prices import PUBLIC_FUNDS
     latest = max((row.get('missing_close') or row.get('last_session') or '' for row in histories.values()), default='')
     refs = list(evidence)
     for value in values.values():
         value.pop('planning_mark', None)
+        value.pop('historical_comparison', None)
         if len(value['assets']) != 1:
             continue
         asset = value['assets'][0]
         history = histories.get(asset) or {}
+        if at and (asset in PUBLIC_FUNDS or asset == 'BTC'):
+            if comparison := _historical_comparison(asset, history, snapshot, at):
+                value['historical_comparison'] = comparison
+                for pool in (refs, value.setdefault('evidence', [])):
+                    if comparison['source'] not in pool:
+                        pool.append(comparison['source'])
         if asset not in PUBLIC_FUNDS or not history.get('source'):
             continue
         mark = value.get('reference_mark') or {}
@@ -302,6 +339,15 @@ def _cash_hurdle(asset, drivers, price, at):
     factor = Decimal(ratio['value'])
     sales = Decimal(statement['revenue'])
     cash = Decimal(statement['cash_less_bank_debt_and_leases'])
+    flow = op.get('cash_flow') or {}
+    if flow:
+        if (asset != 'ZHIPUB' or flow.get('basis') != 'INTERIM_CASH_STATEMENT'
+                or not flow.get('source') or not flow.get('known_at') or (at and millis(flow['known_at']) > millis(at))
+                or not 0 <= flow['restricted_cash'] <= statement['cash']
+                or flow['cash_equivalents'] + flow['restricted_cash'] != statement['cash']
+                or flow['after_debt_and_leases'] != cash - flow['restricted_cash']):
+            return
+        cash = Decimal(flow['after_debt_and_leases'])
     shares = Decimal(post['post_shares'])
     usd = list(map(Decimal, fx['usd_per_usdt']))
     hkd = list(map(Decimal, fx['hkd_per_usd']))
@@ -334,6 +380,7 @@ def _cash_hurdle(asset, drivers, price, at):
     return {'basis': 'HISTORICAL_UNIT_STATIC_CASH', 'price_usdt': show(price),
             'shares_per_token': show(factor), 'share_basis': post['share_basis'],
             'unit': unit, 'sales': show(sales), 'period_end': op['period_end'],
+            **({'excluded_restricted_cash': flow['restricted_cash']} if flow else {}),
             'fx_minute_end': fx['minute_end'], 'cases': cases}
 
 
@@ -442,6 +489,54 @@ def _read(db, term, sources, at):
         if value not in [Decimal(n.replace(',', '')) for n in re.findall(r'(?<![\d.-])-?\d+(?:,\d{3})*(?:\.\d+)?(?!\d|[.,]\d)', quote)]:
             raise Conflict('numeric operating input differs from its original citation')
         dec._text(term.get('unit'), 'original measurement unit')
+
+
+def holding_measurement(db, assets, observation, snapshot, raw_drivers, at):
+    """Recognize only exact, current calculated observations. Quotes remain literal elsewhere."""
+    if len(assets) != 1 or not snapshot:
+        return
+    asset = assets[0]
+    if asset == 'BTC':
+        series, metric, currency = 'realized_cost', 'implied_realized_price_usd', 'USD_PER_BTC'
+    elif asset == 'BNB':
+        series, metric, currency = 'gas_sample', 'fees_bnb', 'BNB'
+    else:
+        return
+    row = snapshot.get('holding_inputs', {}).get(asset, {}).get(series) or {}
+    source = row.get('source')
+    if (not source or source != observation.get('source') or source.get('type') != 'BLOB'
+            or not row.get(metric) or not snapshot.get('public_cutoff')):
+        return
+    # A complete, unrounded legacy value may be normalized. Never rescue
+    # arbitrary fragments, prose, different dates or a price reference.
+    direct = set(observation) == {'source', 'quote'} and observation['quote'] == row[metric]
+    if not direct and observation.get('metric') != metric:
+        return
+    if asset == 'BTC':
+        from . import binance_prices
+        doc = db.value(source['digest'].removeprefix('sha256:'))
+        if (doc.get('source') != 'BTC realized_cost' or not millis(doc['observed_at']) <= millis(doc['known_at']) <= millis(at)):
+            raise Conflict('check the original BTC cost observation and its clock')
+        values = binance_prices.holding_observations(
+            binance_prices.holding_sources({})['BTC'], {**doc, 'retrieved_at': doc['known_at']},
+            snapshot['public_cutoff'])
+        if any(row.get(k) != values[k] for k in ('day', 'price_usd', 'mvrv', metric)):
+            raise Conflict('reconcile the USD price, MVRV and implied cost of the same closed UTC date')
+        components = {k: values[k] for k in ('day', 'price_usd', 'mvrv')}
+    else:
+        # assess() below independently replays the receipt gas, gas price and
+        # block totals against the finalized height and both bound sources.
+        if not isinstance(raw_drivers, dict) or row != raw_drivers.get('gas_sample') or not row.get('finality'):
+            raise Conflict('use the current finalized block and all gas receipts')
+        components = {k: row[k] for k in ('block', 'block_hash', 'chain_as_of', 'gas_used', 'transactions',
+                                           'paying_transactions', 'finality')}
+    calculated = {'source': source, 'metric': metric, 'value': row[metric],
+                  'unit': currency, 'inputs': components}
+    if (not direct and observation != calculated
+            and observation != {'source': source, 'metric': metric}
+            and observation != {'source': source, 'metric': metric, 'value': row[metric]}):
+        raise Conflict('use the exact observed metric, value and scope from this public snapshot')
+    return calculated
 
 
 def assess(db, asset, raw, sources, valuation, at):

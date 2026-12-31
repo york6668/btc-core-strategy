@@ -149,6 +149,7 @@ def valuation_review(context, changes):
             'directions': '逐项重估 driver_inputs。value_drivers 写判断与证据，省略自动绑定的 entry。'
                           'return_pct 无法量化填 null，0 仅测打平。return_basis 写缺口或同期限回报依据。'
                           '其他标的完整重评须给 holding_case.observation，仍适用才引 valuation_facts[名称].observation。'
+                          'BTC 实现成本与 BNB 单块实付直接用本轮 h.inputs 的 calculated[系列名]，不拿卖一代替。'
                           '产品内仅用 thesis_keys 引相关论点。对所有产品都无影响的论点只写 result.unlinked_theses[论点键]。rate_expectation.as_of 给带时区的实际截止时刻。'
                           '产品估值放 valuations，其他独立判断只用 assessments[名称]=正文。',
             **({'reviewed': 'Nonempty string per product explaining why its prior premise still holds. '
@@ -464,7 +465,7 @@ def personal(context, snapshot, *, at=None):
                 k in ('assessment/BTC', 'assessment/SPX', 'assessment/NDX', 'assessment/BTCUSDT-PERP')}
     # Public condition ids alone cannot authorize a personal linkage. Expose
     # the exact valuation key, live clocks and review state used by adoption.
-    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark', 'planning_mark', 'value_drivers')}
+    selected.update({k: {**_series(v), **select(v, 'conditions', 'thesis_refs', 'reference_mark', 'planning_mark', 'historical_comparison', 'value_drivers')}
                      for k, v in values.items() if k.startswith('valuation/')})
     account = context.get('account_snapshot') or {}
     holding = {**select(holdings, 'open_questions', 'repair_due', 'decision_reviews', 'comparison_review', 'economic_exits', 'release_tests', 'conflict_evidence', 'snapshot', 'basis', 'assets', 'native_spot', 'accounts', 'forward_scenarios', 'assessment_scope', 'sale_capacity'),

@@ -250,6 +250,8 @@ economic_exits 的 wallet_tests 以各钱包本身的数量核算。spot_free �
 
 用 `h.compare` 逐组收录当前市场的报价。`trading.personal_ready` 指定 baskets 时返回原轮原市场仍在有效期的完整现货组，沿用最先到期的那条时限。复价显式传第四个参数 true 并用新操作标签。定投用 `h.monthly(p.work,q,各组试算额)` 在同产品、同币种下使用这些回执。部分报价仅在已取得的腿生效。无报价时月度预览仍返回政策金额路径和执行缺口，实际采用须另核原件。
 
+智谱的业绩公告与同一期完整中报分别核对。cash_flow 是同一披露期的新证据。原表净经营现金已含营运资金，购建支付包含为购置资产安排的受限存款，不能把资产增加或收购对价再算一次。静态可用现金先排除受限余额并预留银行债务与租赁。比较按该期消耗速度，在配售前及按公告换算比例计入配售净额后的覆盖月数。仅作从期末起的情景，不代表当前余额、可动用日期、分部回款或存续预测。留存、减量与新增头寸分别核净回款、历史单位现金以外的价值要求和改判依据。
+
 同量退出敏感性看 holding_comparison.sensitivity。BNB 按已测 7 日、28 日各自的流通净变化重施一次，price_at_flat_demand_pct 仅给需求金额不变时的价格变化，demand_at_rebuy_pct 只算同量买回打平需要的需求变化。不把销毁或奖励再加一次。两家模型企业用历史每枚换股单位、同一分钟汇率、融资后的静态股数及现金反推价格隐含的剩余价值。over_half_year_sales 为该差额相对原半年收入的倍数，不作年度倍数或预测。MiniMax 分预留本金与按初始条款转股，智谱股数为估算，人民币只用公告比例。融资不能当作新收入、当前余额或现行兑换保障。试算不能替代同量持有与退出的判断。
 
 定投减档后，先比较同风险下不追加的部分和现价首批。h.choices 的 monthly.increment_tests 按本次候选定投金额索引。两列 covered_before_costs 依次列未追加部分和缩至首批规模的已估损益。先核现价是否改变每单位补偿，再核总损失、资金用途和等待机会。net_hurdles 只在币种、盘口、费率、期限及未估资产一致时给出。required_change_pct 用同一组非负单位净回款比较首批打平门槛相对未追加部分的变化，双项给可能范围。正值表示更难打平。费前测算、实扣档位和到账可行性各自判断。手数、时间和新增敞口都可能使选择不同。已有选择给首选和翻转条件，不能用定投减档推定等候。连续未决首次遇到同风险定投减档，对照两边金额及条件。用本组 exception.outcome 同句写 first 和 unselected 两笔实际数值，说明总损失、单位补偿或提前参与为什么允许不同取舍、何时翻转。若 outcome 已用于其他复核，可单独用 exception.size_tradeoff。首批压力或费用复述不能充当两种用途的取舍。prior_size_reason 只回顾上次差异，同条件复价不重复要求。
@@ -583,6 +585,8 @@ h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济
 h.closeIfSilent 只在已核实可以结束时选用，必要时同样交 same_spot_reason 和 history_review。它按原身份交评估，核读实际采纳、当前依赖、实收与到期项。finished 为 true 看 receipt，区分当轮实收后静默与全轮静默。false 时按 assessment 与 recheck 在同轮补齐，服务改判 REPORT_REQUIRED 就进入成稿。null 时只核原结束操作，禁止重做。其余流程用 `const done=await h.finish()` 结束。核验 `done.state` 并从 `JSON.parse(done.output)` 读取原运行的结束回执，按返回的 `receipt_links[].markdown` 区分本轮实收、早前补核、静默和未知。运行成功、正式采纳及送达分别核验。结束回执的 host_cache 仅用于本机维护。PREVIEW_FAILED 单列主机清理识别未完成，原业务已结束，不重发。不要以本轮关闭认定未解决的真实投递已成功。
 
 ## 交付提交
+
+同轮主任务实际核验时身份用本轮原生 run_id。h.deliver 已确认页面后的 h.afterDelivery(d) 汇总原尝试和待处理项，只读原页登记，核原通知可见性，不发消息。报价、资金或正文仍未核实时不能由此结束。
 
 report 写入后的原回包可直接 `h.adopted(回包)` 核待发身份与义务数。h.state 同步返回操作状态。对 PENDING 只核原稿，不能凭此发送。派发前保护条件越界，核原未派发状态，依新报价复评，重新评估反馈后用 supersedes 指向该稿。已按原生投递回执登记受理后，`const result=await h.readback('verify1',report_id,attempt_id,agent_id);text(result)`。用本轮实际主核验身份。该方法仅回读原地址，核锚点、唯一请求、完成正文与时点，匹配时按需绑定原请求并确认。遇到 pending、缺少身份、多个候选、正文差异或读取异常，按原尝试核实际状态、登记 UNKNOWN 或更正。不得重发，不用 wait_threads 等待私人 ChatGPT。
 

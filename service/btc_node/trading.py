@@ -134,7 +134,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
         # Retain independent observations, outstanding notices and verified
         # receipts. The superseded public data is no longer a usable input.
         replaced = {*value, 'auxiliary', 'fund_histories', 'holding_inputs', 'holding_input_gaps',
-                    'bstocks', 'thesis_recap_at'}
+                    'bstocks', 'issuer_periods', 'thesis_recap_at'}
         value.update({k: v for k, v in existing.items() if k not in replaced})
     from .reader_store import observations
     from v4.collector import capture
@@ -240,8 +240,10 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
             inputs['BNB']['relative_history'] = paired
         staking = inputs.get('BNB', {}).get('staking')
         before = {}
+        from .economic_inputs import prepare_issuer_history, ISSUERS
+        prior = (trading_decisions.current_market(db, MARKET, as_of=run['known_at'])
+                 if staking or ISSUERS.keys() & inputs.keys() else None)
         if staking:
-            prior = trading_decisions.current_market(db, MARKET, as_of=run['known_at'])
             before = (db.metadata(material_key(prior['source_ref'])) or {}) if prior else {}
             last = before.get('holding_inputs', {}).get('BNB', {}).get('staking')
             if (last and last.get('metric') == staking['metric'] and last.get('clock') == staking['clock']
@@ -252,6 +254,7 @@ def open_run(db, run, release, *, market, bstocks=None, fund_histories=None, hol
             from .network_activity import prepare_supply
             prepare_supply(db, run, inputs['BNB'], before.get('holding_inputs', {}).get('BNB', {}), market['cutoff'])
         value['holding_inputs'] = inputs
+        prepare_issuer_history(db, run, value, prior)
         value['holding_input_gaps'] = gaps
         db.metadata(identity_key, value, write=True)
     return {'prepared': True, **value}
@@ -463,7 +466,7 @@ def public_context(db, run):
         drivers[name]['missing'] = sorted(set(drivers[name]['drivers']) - observed.keys())
         prior = economic_inputs.prior_drivers(current, name)
         drivers[name]['progress'] = economic_inputs.progress(
-            name, prior, drivers[name]['missing'], tests.get(name), drivers[name].get('supply_tests'))
+            name, prior, drivers[name]['missing'], tests.get(name), drivers[name].get('supply_tests'), snapshot=snapshot)
     from .trading_work import live_premises
     current, renew = live_premises(db, run, snapshot, decisions.analysis_view(current, run['known_at']))
     if review and current and originals.get('source_index', {}).get('market') == decisions.binding(current):
@@ -539,7 +542,8 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
     if asset:
         # The operation authenticates the received bytes. Only the checked
         # lines and their page/period references remain in the working set.
-        linked = {**snapshot.get('issuer_statements', {}), asset: {'type': 'BLOB', 'digest': digest}}
+        slot = asset + '/cash' if json.loads(content).get('basis') == 'INTERIM_CASH_STATEMENT' else asset
+        linked = {**snapshot.get('issuer_statements', {}), slot: {'type': 'BLOB', 'digest': digest}}
         db.metadata(material_key(run['ref']), {**snapshot, 'issuer_statements': linked}, write=True)
     return {'type': 'BLOB', 'digest': digest}
 
@@ -660,9 +664,9 @@ def _assessment_binding(snapshot):
     return bound
 
 
-def spot_claim_check(db, snapshot, refs, proposed, known_at):
+def spot_claim_check(db, snapshot, refs, proposed, known_at, *, run=None, additions=None):
     from . import trading_decisions as decisions
-    claims = list(decisions.spot_claims(proposed))
+    claims = list(decisions.spot_claims(proposed, snapshot.get('public_cutoff')))
     if not claims:
         return [], {}
     # The post-run inspection can execute in a fresh service process.
@@ -674,18 +678,41 @@ def spot_claim_check(db, snapshot, refs, proposed, known_at):
     hourly = ()
     if snapshot['market'] in digests:
         hourly = _hour_rows(db.value(snapshot['market']), 'USDT', cutoff - 3_600_000, cutoff)
-    # Only references that passed public_evidence on this run. No collection or historical lookahead.
-    sources = _registered_sources(db, digests, millis(known_at), set(), after=cutoff - 3_600_000)
-    pairs = admitted_spot_net(cutoff // 1000, hourly, sources)
-    return decisions.spot_mismatches(claims, pairs), pairs
+    # A public observation can have been obtained before the worksheet
+    # changed. Only admit settled originals of this very run at freeze.
+    # Post-run inspection must rely solely on what was actually adopted.
+    candidates = set()
+    if run and additions is not None:
+        candidates = {r['digest'] for r in _run_originals(db, run['ref'], millis(known_at), set(),
+                                                          reader=(run, snapshot))
+                      if r['source'] in ('BTC USDT closed public window', 'BTC USDC closed public window')
+                      and cutoff - 3_600_000 < millis(r['observed_at']) <= millis(known_at)} - digests
+    sources = _registered_sources(db, digests | candidates, millis(known_at), set(), after=cutoff - 3_600_000)
+    used = set()
+    pairs = admitted_spot_net(cutoff // 1000, hourly, sources, used=used)
+    if candidates and used.intersection(candidates):
+        extra = [{'type': 'BLOB', 'digest': d} for d in sorted(used.intersection(candidates))]
+        additions.extend(public_evidence(db, extra, run=run))
+    problems = decisions.spot_mismatches(claims, pairs)
+    # A directional claim without a complete matched window must also
+    # be visible to the post-run audit. Never infer zero or a direction.
+    for field, span, _ in claims:
+        if (span or '60m') not in pairs:
+            gap = field + ' 缺同截止两计价 ' + (span or '60m') + ' 完整原件'
+            if gap not in problems:
+                problems.append(gap)
+    return problems, pairs
 
 
-def check_spot_claims(db, snapshot, refs, proposed, known_at):
-    bad, pairs = spot_claim_check(db, snapshot, refs, proposed, known_at)
+def check_spot_claims(db, snapshot, refs, proposed, known_at, *, run=None):
+    additions = []
+    bad, pairs = spot_claim_check(db, snapshot, refs, proposed, known_at, run=run, additions=additions)
     if bad:
         rows = '，'.join(span + ' USDT ' + p['USDT'] + ' / USDC ' + p['USDC'] for span, p in pairs.items())
-        raise Conflict('、'.join(bad) + ' 的现货主动净额方向与窗口不一致。截止 ' + snapshot['public_cutoff']
-                       + '，' + rows + '。明确本小时或最后五、十五分钟，仅改受影响的判断并重新核权衡。')
+        raise Conflict('、'.join(bad) + ' 的现货主动净额未通过窗口核验。截止 ' + snapshot['public_cutoff']
+                       + ('，' + rows if rows else '') + '。先核 h.observe 同期原件，明确本小时或最后五、十五分钟。'
+                       '缺一侧只陈述已核一侧。仅改受影响的判断并重新核权衡。')
+    return [*refs, *additions]
 
 
 def market_ready(db, run, *, evidence, market=None, expected_version=None, result=None, reason=None, notification=None,
@@ -765,7 +792,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         if isinstance(proposed, dict):
             from .trading_valuation import check_prices
             check_prices(snapshot, proposed.get('valuations', {}))
-            check_spot_claims(db, snapshot, refs, proposed, run['known_at'])
+            refs = check_spot_claims(db, snapshot, refs, proposed, run['known_at'], run=run)
             session = decisions.us_session_review(proposed, snapshot.get('fund_histories', {}))
             if session:
                 raise Conflict('Reassess ' + ', '.join(session['fields']) + ' before freezing. VOO and QQQ have '
@@ -816,7 +843,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         record = decisions.adopt_market(db, subject=MARKET, expected_version=expected_version,
                                        result=result, evidence=refs, run=run, theses=updated,
                                        event_comparisons=comparisons, previous=current,
-                                       fund_histories=snapshot.get('fund_histories'))
+                                       fund_histories=snapshot.get('fund_histories'), snapshot=snapshot)
         if reviewed and decisions.decision_state(db, record, at=run['known_at'])['status'] != 'CURRENT':
             raise Conflict('the proposed public result still needs revision after the submitted condition reviews')
     else:
@@ -1343,8 +1370,12 @@ def personal_context(db, run, release):
             visible[subject] = reference(record)
             # New account facts withdraw the prior recommendation. Keep the
             # independently adopted contingency amounts available for reappraisal.
-            if state.get('account_scope_changed'):
-                prior = trading_portfolio.ranking_reference(record, scope[subject], portfolio, run['known_at'])
+            if state.get('account_scope_changed') or millis(record['payload']['result']['valid_until']) <= as_of:
+                # compare_members still checks a change of alternatives for
+                # the same monthly plan after price expiry. Supply only the
+                # exact comparison, never the expired recommendation for reuse.
+                prior = trading_portfolio.ranking_reference(
+                    record, scope[subject], portfolio, run['known_at'], comparison_only=True)
                 if prior:
                     state['prior_ranking'] = prior
             hidden = True
@@ -1810,6 +1841,22 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         raise Conflict('the portfolio decision changed before submission')
     assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
     trading_portfolio.check_proposal(assessed, choice, scope, spot=spot_discipline)
+    passages = {}
+    for entry in decisions or ():
+        result = entry.get('result') if isinstance(entry, dict) else None
+        if not isinstance(result, dict):
+            continue
+        name = entry.get('subject', '')
+        passages[str(name) + '.reason'] = result.get('reason')
+        topup = result.get('topup')
+        if not isinstance(topup, dict) or not isinstance(topup.get('groups'), dict):
+            continue
+        for key, row in topup['groups'].items():
+            if isinstance(row, dict):
+                for field in ('gap', 'reason'):
+                    passages[f'{key}.{field}'] = row.get(field)
+    if issue := trading_decisions.interim_issue(passages):
+        raise ValueError(issue)
     differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run, db=db)
     if differences:
         assessed['cloud_reviews'] = differences
@@ -3958,7 +4005,8 @@ def feedback(db, run, release, action, params):
             document['corrects'] = event
             explanation = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
             if support is None and base and due and (
-                    due.get('planning_correction') or due.get('wallet_correction') or due.get('financing_correction')):
+                    due.get('planning_correction') or due.get('wallet_correction') or due.get('financing_correction')
+                    or due.get('spot_timing')):
                 explanation = due['reason']
             document['correction_reason'] = explanation
         if presentation is not None:

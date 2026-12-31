@@ -545,13 +545,16 @@ def _collect_public(config, release):
     return evidence
 
 
-def _interim_originals(response, params, send, key):
+def _interim_originals(response, params, send, key, *, cash_only=False):
     """Fetch only missing public filings or one bounded BSC distribution requested for the original worksheet."""
     if not response.get('ok') or params != {'view': 'work'}:
         return response
     drivers = response['result'].get('driver_requests', {})
     selected = {a: d['issuer_document'] for a, d in drivers.items() if d.get('issuer_document')}
     window = drivers.get('BNB', {}).get('pool_window')
+    if cash_only:
+        selected = {a: d for a, d in selected.items() if d.get('cash_statement')}
+        window = None
     if not selected and not window:
         return response
     import base64
@@ -566,10 +569,12 @@ def _interim_originals(response, params, send, key):
 
     def fetch(asset):
         try:
-            url = reports.address(selected[asset]['url'])
+            lookup = selected[asset]
+            url = reports.address(lookup['url'])
+            limit = reports.CASH_LIMIT if asset == 'ZHIPUB' and lookup.get('cash_statement') else reports.MAX_BYTES
             with build_opener(ExactAddress()).open(url, timeout=10) as reply:
-                raw = reply.read(reports.MAX_BYTES + 1)
-                if reply.status != 200 or reply.geturl() != url or not raw.startswith(b'%PDF-') or len(raw) > reports.MAX_BYTES:
+                raw = reply.read(limit + 1)
+                if reply.status != 200 or reply.geturl() != url or not raw.startswith(b'%PDF-') or len(raw) > limit:
                     return asset, None, 'UNEXPECTED_ORIGINAL'
             seen = datetime.now(timezone.utc).isoformat()
             return asset, {'source': reports.SOURCE + asset, 'url': url, 'observed_at': seen, 'retrieved_at': seen,
@@ -593,7 +598,8 @@ def _interim_originals(response, params, send, key):
             if error:
                 gaps[asset] = error
                 continue
-            prefix = 'bsc:' if asset == 'BNB' else 'issuer:'
+            cash = selected.get(asset, {}).get('cash_statement')
+            prefix = 'bsc:' if asset == 'BNB' else 'issuer-cash:' if cash else 'issuer:'
             saved = send('trading.evidence', original, prefix + key + ':' + asset)
             if not saved['ok']:
                 if saved.get('effect') == 'UNKNOWN' or saved.get('error') not in ('ValueError', 'Conflict'):
@@ -610,8 +616,18 @@ def _interim_originals(response, params, send, key):
             if asset == 'BNB':
                 if view.get('supply_tests', {}).get('pools', {}).get('source') != ref:
                     gaps[asset] = 'CHECK_DISTRIBUTION'
-            elif (view.get('operating_test') or {}).get('statement', {}).get('source') != ref:
-                gaps[asset] = 'CHECK_REGISTERED_EDITION'
+            else:
+                part = 'cash_flow' if selected[asset].get('cash_statement') else 'statement'
+                if (view.get('operating_test') or {}).get(part, {}).get('source') != ref:
+                    gaps[asset] = 'CHECK_REGISTERED_EDITION'
+    # A reconciled announcement may identify one additional full cash
+    # statement. Never repeat a failed request or a pool sample in this pass.
+    if (not cash_only and 'ZHIPUB' in registered and 'ZHIPUB' not in gaps
+            and not selected['ZHIPUB'].get('cash_statement')):
+        response = _interim_originals(response, params, send, key, cash_only=True)
+        if not response['ok'] or 'refresh_of' in response['result']:
+            return response
+        gaps.update(response['result'].get('issuer_gaps', {}))
     if 'BNB' in gaps:
         response['result']['driver_requests']['BNB']['pool_gap'] = gaps.pop('BNB')
     if gaps:

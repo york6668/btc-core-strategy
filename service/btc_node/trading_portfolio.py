@@ -1117,7 +1117,7 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews):
         raise ValueError(' | '.join(issues))
 
 
-def ranking_reference(record, policy, portfolio, at):
+def ranking_reference(record, policy, portfolio, at, *, comparison_only=False):
     """Recall the same plan's economic alternatives, never old funding or orders."""
     payload = record['payload']
     previous, result = payload['policy'], payload['result']
@@ -1125,14 +1125,18 @@ def ranking_reference(record, policy, portfolio, at):
             or not policy.get('planned_date') or policy['planned_date'] != result.get('planned_date')
             or not policy.get('basis') or any(policy.get(k) != previous.get(k) for k in ('basis', 'budget', 'currency'))
             or (policy.get('inputs') or {}).get('weights') != previous.get('weights')
-            or not result.get('valid_until') or millis(result['valid_until']) <= millis(at)
+            or not result.get('valid_until')
+            or (not comparison_only and millis(result['valid_until']) <= millis(at))
             or result.get('amount') is None or result.get('runner_up_amount') is None
             or not result.get('comparison_at_price') or decisions.assessment_gap(payload)
             or not portfolio or portfolio['payload'].get('decisions', {}).get(payload['subject']) != decisions.binding(record)):
         return
+    history = millis(result['valid_until']) <= millis(at)
     return {'review_only': True, 'version': record['version'], 'currency': policy['currency'],
+            **({'expired_at': result['valid_until']} if history else {}),
             'planned_date': result['planned_date'], 'decision': result['decision'], 'amount': result['amount'],
-            'runner_up_amount': result['runner_up_amount'], 'source': (result.get('case_basis') or {}).get('source'),
+            'runner_up_amount': result['runner_up_amount'],
+            **({} if history else {'source': (result.get('case_basis') or {}).get('source')}),
             'branches': [{k: b[k] for k in ('amount', 'when')}
                          for b in result['comparison_at_price'].get('branches', ())]}
 
