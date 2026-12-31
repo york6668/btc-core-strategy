@@ -2653,13 +2653,50 @@ def check_displayed_correction(db, destination, original, event):
 
 
 def spot_in_lead(document, decision, passage, body):
-    """Accept only a whole adopted spot passage in this portfolio's actual lead."""
+    """Require a complete unique sentence inside a whole adopted passage in this decision's actual lead."""
     joint = (document or {}).get('portfolio_conclusion') or {}
     return bool(decision and decision.get('kind') == 'PLAN'
                 and decision.get('object_id') == trading_portfolio.OBJECT_ID
                 and joint.get('source') == decision and passage
-                and passage in trading_report.spot_lead_passages(document)
+                and any(passage == source or trading_report.exact_passage(source, passage)
+                        for source in trading_report.spot_lead_passages(document))
                 and trading_report.portfolio_lead(joint) in body)
+
+
+def absorbed_spot_changes(db, document, notices, refs, body):
+    """Keep explicit excerpts. Only the current lead may carry an entire adopted spot change."""
+    if (document.get('purpose') not in ('DAILY', 'UPDATE') or document.get('limited')
+            or document.get('pending_review') or document.get('correction_reason')):
+        return notices
+    protected, covered = [], set()
+    for notice in notices:
+        change = notice.get('change') or {}
+        origin = notice.get('decision')
+        current = (document.get('portfolio_conclusion') or {}).get('source')
+        if (notice.get('subject') != 'spot' or change.get('path') != 'allocation.spot' or not origin
+                or current not in refs or not spot_in_lead(document, current, change.get('after'), body)):
+            protected.append(notice)
+            continue
+        if current != origin:
+            # A second adoption can change only the lead wording. Preserve the
+            # notice unless the very same run retained the entire spot decision.
+            try:
+                old = trading_portfolio.bound(Entities(db), origin)
+                new = trading_portfolio.bound(Entities(db), current)
+                if (old['object_id'] != new['object_id'] or old['version'] >= new['version']
+                        or old['source_ref'] != new['source_ref']
+                        or old['payload']['market'] != new['payload']['market']
+                        or old['payload']['spot_discipline'] != new['payload']['spot_discipline']):
+                    protected.append(notice)
+                    continue
+            except (Conflict, KeyError, FileNotFoundError, ValueError, TypeError):
+                protected.append(notice)
+                continue
+        covered.add(change['after'])
+    if covered and document.get('change_leads'):
+        document['change_leads'] = [line for line in document['change_leads']
+                                    if line['path'] != 'allocation.spot' or line['quote'] not in covered]
+    return protected
 
 
 def _check_decision_coverage(db, obligation, decisions, body, coverage, position_line=None, document=None, *, frozen=None):

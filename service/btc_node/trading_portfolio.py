@@ -316,6 +316,21 @@ def _intraday_equity_mark(view, asset, position, at):
         return None
 
 
+def exit_mark(view, asset, at):
+    """A verified reference value, never a promise of liquidation or an estimate of cost."""
+    session = (view.get('regular_closes') or {}).get(asset) or (view.get('matched_account_prints') or {}).get(asset)
+    return _observed_position(view, asset, at=at, session=session, size_only=True)
+
+
+def _observed_holding_case(value):
+    # Market adoption has already authenticated literal quotes and calculated
+    # observations. Do not require a calculated metric to masquerade as a quote.
+    from .trading_quality import _holding_fact
+    observed = (value.get('holding_case') or {}).get('observation') or {}
+    return bool(observed.get('source') and observed['source'] in value.get('evidence', ())
+                and (observed.get('quote') or _holding_fact(value)))
+
+
 def _unit_mark(view, value, required, at):
     """Keep the unit comparison when a signed inventory no longer confirms the quantity."""
     from .trading_entry import expired_value
@@ -328,15 +343,13 @@ def _unit_mark(view, value, required, at):
     session = (view.get('regular_closes') or {}).get(asset) or (view.get('matched_account_prints') or {}).get(asset)
     change = row.get('component_change') or {}
     case = value.get('holding_case') or {}
-    observed = case.get('observation') or {}
     if (not session or not change.get('as_of') or not view.get('account_window_start')
             or change.get('scope') != 'SIGNED_WALLET_INVENTORY' or change.get('gap') != row['gap']
             or pos.get('gap') != row['gap'] or pos.get('quantity') is not None
             or (pos.get('quality') or {}).get('valuation', {}).get('status') != 'OBSERVED'
             or value.get('assets') != [asset] or not value.get('assessment')
             or case.get('state') not in ('INTACT', 'OPEN_RISK', 'IMPAIRED')
-            or not observed.get('quote') or not observed.get('source')
-            or observed['source'] not in value.get('evidence', ()) or estimate.get('currency') != 'USD'
+            or not _observed_holding_case(value) or estimate.get('currency') != 'USD'
             or millis(change['as_of']) < millis(view['account_window_start'])):
         return None
     match = _session_mark(view, asset, session, pos, change['as_of'], at)
@@ -358,13 +371,11 @@ def _holding_mark(view, value, required, at, *, clock_gaps=None):
     from .trading_entry import expired_value
     from .trading_topup import held_group_change
     case = value.get('holding_case') or {}
-    observed = case.get('observation') or {}
     estimate = value.get('holding_estimate') or {}
     asset = estimate.get('asset')
     if (asset not in required or asset not in value.get('assets', ()) or not value.get('assessment')
             or case.get('state') not in ('INTACT', 'OPEN_RISK', 'IMPAIRED')
-            or not observed.get('quote') or not observed.get('source')
-            or observed['source'] not in value.get('evidence', ())):
+            or not _observed_holding_case(value)):
         return None
     sessions = view.get('regular_closes', {})
     session = sessions.get(asset) or (view.get('matched_account_prints') or {}).get(asset)
@@ -940,7 +951,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             else:
                 # Keep the measured boundary without claiming a sale or a
                 # redemption. A zero balance is not inferred from a missing mark.
-                pos = _observed_position(view, asset, at=at, size_only=True)
+                pos = exit_mark(view, asset, at)
                 source['exit_test'] = ({'quantity': pos['quantity'], 'reference_usd': pos['price_usd'],
                                         'gross_usd': decisions._amount_text(Decimal(pos['quantity']) *
                                                                            Decimal(pos['price_usd']))}

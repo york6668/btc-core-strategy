@@ -1272,7 +1272,7 @@
       if (record.kind === 'REVIEW' && payload.subject && payload.condition_id && payload.outcome &&
           (payload.outcome === 'MEASURED' ? payload.benchmark_comparison?.kind : payload.impact)) {
         return {...common,...pick(payload,['subject','condition_id','outcome','impact','revision_required',
-          'next_review_at','judgement_change','benchmark_comparison']),...pick(record,['also_reviewed'])};
+          'next_review_at','judgement_change','benchmark_comparison','perp_levels']),...pick(record,['also_reviewed','corrected_reviews'])};
       }
       if (reply.market_binding) {
         if (!['kind','object_id','version','digest'].every(k => reply.market_binding[k] === identity[k]))
@@ -1567,10 +1567,12 @@
         eligible.sort(([,a],[,b])=>Number(!!a[asset].index_proxy)-Number(!!b[asset].index_proxy));
         for (const [source,group] of eligible)
           options.push({basis:'ACCOUNT_MARK',source,...pick(group[asset],['index_proxy']),only:'HOLD',
-            ...(group[asset].account_print ? {comparison:pick(group[asset],['price_usd','quantity','mark_as_of',
-              'base_change_usd','adverse_change_usd']),limit:'同一供应商的账户标价与公开记录同值同刻。'+
+            comparison:pick(group[asset],['price_usd','quantity','mark_as_of','quantity_as_of',
+              'base_change_usd','adverse_change_usd','liquidation_cost_included']),
+            ...(group[asset].account_print ? {limit:'同一供应商的账户标价与公开记录同值同刻。'+
               (group[asset].account_print.volume_conflict ? '成交量不一致，不能采信该成交量。' : '日线不完整。')+
-              '只核本项经济取舍，不能当收盘确认、代币报价或可卖净额。'} : {})});
+              '只核本项经济取舍，不能当收盘确认、代币报价或可卖净额。'} :
+              {limit:'按同量现值与两档持有结果比较。若即使有利退出仍选持有，可用 ACCOUNT_MARK。成本缺口与执行净额另核，不据此搁置价值判断。'})});
         for (const [source,group] of Object.entries(scope.by_unit || {}))
           if (group[asset]) options.push({basis:'UNIT_VALUE',source,decisions:['HOLD','PREFER_REDUCTION'],
             comparison:pick(group[asset],['price_usd','mark_as_of','base_usd','adverse_usd','base_change_usd','adverse_change_usd','quantity_gap','inventory_at']),

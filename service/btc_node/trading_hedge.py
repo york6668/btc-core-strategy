@@ -1,9 +1,10 @@
 """Main BTC hedge. Independent market, marginal order, dispatch and outcome clocks."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from http.client import HTTPException
 from time import monotonic, sleep
 import json
+import re
 
 from . import binance_prices, trading_decisions as dec
 from .codec import Conflict, millis, stamp, utc
@@ -679,6 +680,220 @@ def traded_levels(unit, rows, until):
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         # Missing OHLC does not invalidate an independently measured drawdown.
         return
+
+
+def review_trades(db, original, condition, references, known):
+    """Reconstruct the complete bars wholly inside an adopted condition, from its own receipts."""
+    from . import trading
+    from .codec import encode, fingerprint
+    from .execution import load_methods
+    from urllib.parse import parse_qsl, urlsplit
+
+    if (original.get('kind') != 'PLAN' or original['payload'].get('subject') != dec.POSITION_SUBJECT
+            or not condition.get('observation_end')):
+        return
+    unit = original['payload']['result'].get('unit_assessment') or {}
+    step = 300_000
+    start = max(original['known_ms'], original['recorded_ms'])
+    first = (start + step - 1) // step * step
+    end = millis(condition['observation_end'])
+    if not (unit.get('decision_quote') and 0 < end - first <= 240 * step and end <= known and not end % step):
+        return
+    digests = {r['digest'].removeprefix('sha256:') for r in references
+               if r.get('type') == 'BLOB' and not r.get('relation')}
+    if not digests:
+        return
+    load_methods(trading._collector_release(db))
+    from btc_windows import _plan, _same_product
+    from market_observation import normalize
+    spec, endpoint, _ = _plan('PERP', first // 1000, end // 1000, 300)
+    rows = {}
+    for url, ref, doc in trading._registered_sources(db, digests, known, set(), after=first):
+        if (not _same_product({**ref, 'url': url}, 'PERP', 300, endpoint, first // 1000, end // 1000)
+                or fingerprint(encode(doc)) != ref['digest']):
+            continue
+        try:
+            params = dict(parse_qsl(urlsplit(url).query))
+            lo = int(params['startTime'])
+            hi = min(int(params['endTime']) + 1, millis(ref['observed_at']), end)
+            data = normalize(spec, json.loads(doc['content']), end // 1000)
+            for row in data['rows']:
+                left, right = millis(row['time']), millis(row['end'])
+                if left < max(first, lo) or right > hi or right - left != step or left % step:
+                    continue
+                if left in rows and rows[left] != row:
+                    return
+                rows[left] = row
+        except (TypeError, KeyError, ValueError, ArithmeticError, OverflowError):
+            continue
+    # Missing, conflicting or zero-volume bars cannot settle a "never" claim.
+    if len(rows) != (end - first) // step:
+        return
+    levels = traded_levels(unit, rows.values(), end)
+    if levels and levels['bars'] == len(rows):
+        return {**levels, 'start': rows[first]['time']}
+
+
+def trade_summary(test):
+    """Keep historical price prints distinct from evidence about available quotes."""
+    def at(value):
+        return utc(value).astimezone(timezone(timedelta(hours=9))).strftime('%m-%d %H:%M')
+
+    lines = [f"决定后 {at(test['start'])} 至 {at(test['last_close'])} JST，"
+             f"{test['bars']} 根完整五分钟柱的永续成交区间为 {test['low']} 至 {test['high']} USDT。"]
+    for level, row in test['levels'].items():
+        if 'SWITCH' not in row['roles']:
+            continue
+        side = '不高于' if row['test'] == 'LE' else '不低于'
+        first = f"，首次见于 {at(row['first_touch_bar_end'])} 结束的柱" if row['touch_bars'] else ''
+        lines.append(f"成交{side} {level} 的有 {row['touch_bars']} 根，收盘仍在该侧的有 {row['close_bars']} 根{first}。")
+    return ''.join(lines) + '成交不能证明当时买一、卖一或可成交量。'
+
+
+def trade_disagreement(test, text):
+    """Only a direct perpetual-price claim can contradict a measured switch.
+
+    Never interpret a lack of order-book evidence as a claim about trades.
+    No inference from other venues, different tenors or hypothetical order prices.
+    """
+    if not test:
+        return
+    number = r'(?<![0-9.,])(?:[1-9]\d{0,2}(?:,\d{3})+|\d+)(?:\.\d+)?(?![0-9.,%％‰万亿])'
+    tokyo = timezone(timedelta(hours=9))
+    start, end = (utc(test[k]).astimezone(tokyo) for k in ('start', 'last_close'))
+    for segment in re.split(r'[。；！？\n]', text):
+        if '永续' not in segment or '成交' not in segment:
+            continue
+        # Require a direct claim in this instrument and window. A price quoted
+        # for another date, market, subset or hypothetical is not a correction.
+        prefix, trade = segment.split('永续', 1)
+        if not re.match(r'^(?:合约)?(?:实际|公开)?成交', trade) or re.search(
+                r'永续|现货|假设|情景|若|个别|部分|预计|盘口|首根|最后|分时|上一|上期|决定前|开仓前|[0-9]{1,2}:[0-9]{2}', trade):
+            continue
+        label = r'(?:币安|Binance)?(?:BTC(?:USDT)?)?'
+        base = r'(?:原窗(?:口)?|本窗(?:口)?|原观察窗(?:口)?|本期|决定后)?'
+        text_scope = re.sub(r'\s+', '', prefix)
+        period = re.fullmatch(base + r'(?:(\d{4}-\d{2}-\d{2}))?(\d{1,2}):(\d{2})(?:至|到|–|—|-)'
+                              r'(\d{1,2}):(\d{2})JST[，,]?(?:闭合|完整)?' + label, text_scope)
+        if period:
+            date, h, m, h2, m2 = period.groups()
+            if (date and date != start.date().isoformat()) or start.date() != end.date():
+                continue
+            if not (0 <= int(m) < 60 and 0 <= int(m2) < 60 and int(h) < 24 and int(h2) < 24
+                    and start.hour * 60 + start.minute - 5 <= int(h) * 60 + int(m) <= start.hour * 60 + start.minute
+                    and int(h2) * 60 + int(m2) == end.hour * 60 + end.minute):
+                continue
+        elif not re.fullmatch(base + label, text_scope):
+            continue
+        for side, label in (('LE', '最低'), ('GE', '最高')):
+            match = re.search(label + r'(?:成交)?(?:价|点)?(?:为|约|是)?\s*(' + number + ')', trade)
+            if not match:
+                continue
+            claimed = Decimal(match[1].replace(',', ''))
+            for limit, row in test['levels'].items():
+                threshold = Decimal(limit)
+                if row['test'] != side or 'SWITCH' not in row['roles']:
+                    continue
+                # Reject only a disjoint range AND an explicit missed touch.
+                untouched = claimed > threshold if side == 'LE' else claimed < threshold
+                if not row['touch_bars'] or not untouched:
+                    continue
+                denied = re.search(r'成交(?:代理|价)?(?:均|并)?未(?:触及|达到?|至|越过|触达|到)' +
+                                   r'([^，。；]{1,64})', trade)
+                if denied and any(Decimal(n.replace(',', '')) == threshold
+                                  for n in re.findall(number, denied[1])):
+                    return 'TRADE_SWITCH_CONTRADICTION'
+
+
+def recorded_conditions(db, run_ref):
+    """Inspect the exact committed personal checks, never a rescanned draft or a later sample."""
+    from .entities import Entities
+    objects = Entities(db)
+    prefix = 'hourly:' + run_ref + ':review:'
+    for row in db.rows("SELECT operation_id, request_digest, result_digest FROM operations "
+                       "WHERE status='COMMITTED' AND operation_id LIKE %s ORDER BY started_ms", (prefix + '%',)):
+        if not row['operation_id'].startswith(prefix):
+            continue
+        request = db.value(row['request_digest'])
+        params = request.get('params', {})
+        if (request.get('method') != 'trading.review' or params.get('run_ref') != run_ref
+                or params.get('outcome') == 'MEASURED'
+                or (params.get('target') or {}).get('object_id') != dec.PERSONAL_PREFIX + dec.POSITION_SUBJECT):
+            continue
+        result = db.value(row['result_digest'])
+        if result.get('kind') != 'REVIEW' or result.get('source_ref') != run_ref:
+            continue
+        current = objects.get('REVIEW', result['object_id'])
+        if not current or dec.binding(current) != dec.binding(result):
+            continue
+        payload = current['payload']
+        if (params['target'] != payload['subject'] or params.get('condition_id') != payload['condition_id']
+                or params.get('notification') or current['scope'] != 'PERSONAL'):
+            continue
+        plan = dec._bound_record(objects, payload['subject'])
+        if current['object_id'] != dec._review_id(plan, payload['condition_id']):
+            continue
+        cond = next((c for c in plan['payload']['result']['conditions'] if c['id'] == payload['condition_id']), None)
+        if cond:
+            yield current, plan, cond
+
+
+def review_conflicts(db, run_ref):
+    """A later correction must not reopen a settled condition or be mistaken for a new performance sample."""
+    for check, plan, cond in recorded_conditions(db, run_ref):
+        values = review_trades(db, plan, cond, check['dependencies'], check['known_ms'])
+        if code := trade_disagreement(values, check['payload']['explanation']):
+            yield check, plan, values, code
+
+
+def reconcile_trade_reviews(db, run, successor):
+    """Correct a proven historical price error on the next review of that same protection.
+
+    The original remains addressable. The subsequent advice, observation cutoff,
+    unverified book and any independent outcome measurement are not revised.
+    """
+    from .entities import Entities
+    from . import trading
+    source = successor['source_ref']
+    if source == run['ref'] or successor['object_id'] != dec.PERSONAL_PREFIX + dec.POSITION_SUBJECT:
+        return []
+    objects = Entities(db)
+    try:
+        prior = trading._registered_run(db, source)
+        if (prior.get('run_id') != source or prior.get('status') != 'FINISHED'
+                or not prior.get('started_at') or not prior.get('finished_at')):
+            return []
+        issues = list(review_conflicts(db, source))
+    except (Conflict, KeyError, OSError, TypeError, ValueError):
+        # A missing historical receipt never prevents the current review.
+        return []
+    updates = []
+    for review, original, values, issue in issues:
+        fact = review['payload']
+        if (review['version'] != 1 or review['active'] or fact['outcome'] != 'PARTIAL' or fact['impact'] != 'KEEP'
+                or fact['revision_required'] or fact.get('next_review_at') or fact.get('benchmark_comparison')
+                or fact.get('judgement_change') or original['object_id'] != successor['object_id']
+                or original['version'] >= successor['version']
+                or original['payload']['policy']['basis'] != successor['payload']['policy']['basis']
+                or not millis(prior['started_at']) <= review['known_ms'] <= review['recorded_ms']
+                <= successor['known_ms'] <= successor['recorded_ms'] <= millis(prior['finished_at'])
+                < millis(run['known_at'])):
+            continue
+        # A disagreement over trading evidence must not change the historical
+        # investment judgement, settle the book or generate a new order.
+        explanation = ('更正原复评中永续成交未触线的说法。' + trade_summary(values)
+                       + '这要求重比保护，不代表应当开仓。实时报价仍不能由成交还原。'
+                         '原条件保持部分核实，后续保护取当时另行登记的判断。')
+        corrected = {**fact, 'perp_levels': values, 'explanation': explanation,
+                     'trade_correction': {'original': dec.binding(review), 'issue': issue,
+                                          'subsequent_advice': dec.binding(successor)}}
+        evidence = [*review['dependencies'], {'type': 'BLOB', 'digest': review['digest'],
+                                             'relation': 'ORIGINAL_REVIEW'}]
+        result = dec._save(objects, kind='REVIEW', object_id=review['object_id'], scope='PERSONAL',
+                           payload=corrected, evidence=evidence, run=run, expected_version=review['version'],
+                           reason=explanation)
+        updates.append(dec.binding(result))
+    return updates
 
 
 def reached_scenario(limits, bid, ask):

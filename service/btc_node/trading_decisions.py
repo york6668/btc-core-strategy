@@ -4031,6 +4031,14 @@ def _review_bound(database, selected, current, /, *, target, condition_id, outco
     meaning = {'subject': binding(original), 'condition_id': condition_id, 'outcome': outcome, 'impact': impact,
                'revision_required': revision_reviewed is not None, 'revision_reviewed_ms': revision_reviewed,
                'explanation': _text(explanation, 'review explanation'), 'next_review_at': next_review_at}
+    if original['kind'] == 'PLAN' and original['payload'].get('subject') == POSITION_SUBJECT:
+        from .trading_hedge import review_trades, trade_disagreement, trade_summary
+        levels = review_trades(database, original, condition, references, known)
+        if levels:
+            if trade_disagreement(levels, meaning['explanation']):
+                raise Conflict('原窗口实测与成交触线判断冲突，复评尚未登记。' + trade_summary(levels)
+                               + ' 按原证据重比保护，明确盘口及其他条件的影响。')
+            meaning['perp_levels'] = levels
     if benchmark_comparison is not None:
         if outcome == 'UNKNOWN' or not references:
             raise ValueError('a hypothetical benchmark comparison needs subsequent public evidence')

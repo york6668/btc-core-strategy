@@ -219,7 +219,7 @@ def inspect_run(db, *, run_ref):
     for problem in sorted(set(issues)):
         if problem in repeated:
             area = ['cli_mcp_runtime', 'research_corrections']
-        elif problem == 'BTC_SPOT_WINDOW_MISMATCH':
+        elif problem in {'BTC_SPOT_WINDOW_MISMATCH', 'HEDGE_REVIEW_WINDOW_MISMATCH'}:
             area = ['prices_history', 'research_corrections']
         elif problem in {'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
                        'STRESS_RULE_WITHOUT_BASIS',
@@ -252,10 +252,11 @@ def inspect_run(db, *, run_ref):
         # Keep the specific failed checks with the finding past routine
         # operation expiry. These are rule diagnostics or path names, never
         # a draft, a holding rationale or the underlying evidence body.
-        if problem in ('BTC_SPOT_WINDOW_MISMATCH', 'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
+        if problem in ('BTC_SPOT_WINDOW_MISMATCH', 'HEDGE_REVIEW_WINDOW_MISMATCH', 'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
                        'STRESS_RULE_WITHOUT_BASIS',
                        'REPEATED_REVIEW_WITHOUT_PROGRESS'):
             checks = {'BTC_SPOT_WINDOW_MISMATCH': result.get('spot_issues'),
+                      'HEDGE_REVIEW_WINDOW_MISMATCH': result.get('hedge_issues'),
                       'DECISION_REVIEW_FAILED': result.get('decision_issues'),
                       'ALTERNATIVE_REVIEW_FAILED': result.get('alternative_issues'),
                       'STRESS_RULE_WITHOUT_BASIS': result.get('pressure_issues'),
@@ -727,9 +728,29 @@ def check_decision(db, portfolio, *, at, pressure=None):
     return findings
 
 
+def missed_position_marks(db, result, snapshot, pin):
+    """Inspect only claims that a holding had no valuation on its own frozen account."""
+    from . import trading, trading_portfolio
+    spot = result.get('spot_discipline') or {}
+    candidates = {asset for row in spot.get('assessments', {}).values()
+                  if row.get('decision') == 'UNRESOLVED' and
+                  (row.get('exit_test') or {}).get('gap') == 'NO_VERIFIED_POSITION_MARK'
+                  for asset in row.get('assets', ())}
+    at = ((result.get('policy_status') or {}).get('policy_version') or {}).get('policy_cutoff')
+    account = spot.get('snapshot')
+    if (not candidates or not at or not account or account != snapshot.get('account_snapshot')
+            or result.get('market') != snapshot.get('market_binding')):
+        return []
+    view = trading.portfolio_holdings(db, account, run={'ref': pin['run_id'], 'method_version': pin['commit'],
+                                                        'known_at': at})
+    return ['holding/' + asset + ' 原快照可核同量估值。交易费用和出售限制另核，不能判作无标价'
+            for asset in sorted(candidates) if asset in view.get('holdings', {})
+            and trading_portfolio.exit_mark(view, asset, at)]
+
+
 def pipeline(db, *, run_ref, active_ref=None, inspection=None):
     """Read the last finished native run. Do not judge a new in-flight run as finished."""
-    from . import trading, trading_delivery as delivery, trading_portfolio
+    from . import trading, trading_delivery as delivery, trading_portfolio, trading_hedge
     from .entities import key
     errors = []
 
@@ -777,6 +798,7 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             if inspection is not None:
                 inspection.update(_decision_follow_up(result))
             decision_issues = check_decision(db, result, at=pin['finished_at'], pressure=pressure_issues)
+            decision_issues.extend(missed_position_marks(db, result, snapshot, pin))
             if pressure_issues:
                 errors.append('STRESS_RULE_WITHOUT_BASIS')
             if decision_issues:
@@ -790,6 +812,9 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
                 issuer_issues = issuer_evidence_issues(result, values, pin['finished_at'])
                 if issuer_issues:
                     errors.append('ISSUER_EVIDENCE_MISMATCH')
+    hedge_issues = sorted({issue for _, _, _, issue in trading_hedge.review_conflicts(db, run_ref)})
+    if hedge_issues:
+        errors.append('HEDGE_REVIEW_WINDOW_MISMATCH')
     target = trading.destination(db)
     feedback = snapshot.get('feedback_assessment') or {}
     outcome = feedback.get('outcome')
@@ -848,4 +873,5 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             **({'issuer_issues': issuer_issues} if issuer_issues else {}),
             **({'pressure_issues': pressure_issues} if pressure_issues else {}),
             **({'spot_issues': spot_issues} if spot_issues else {}),
+            **({'hedge_issues': hedge_issues} if hedge_issues else {}),
             'run_ref': run_ref, 'release': pin['commit']}

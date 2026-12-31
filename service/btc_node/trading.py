@@ -2442,6 +2442,11 @@ def review(db, run, *, target, condition_id, outcome, explanation, evidence, not
     checked = decisions.record_review(db, target=target, condition_id=condition_id, outcome=outcome,
                                      explanation=explanation, evidence=public_evidence(db, evidence, run=run, required=outcome != 'UNKNOWN'),
                                      run=run, **updates)
+    if outcome != 'MEASURED' and record['kind'] == 'PLAN' and record['payload'].get('subject') == trading_policy.POSITION_SUBJECT:
+        from .trading_hedge import reconcile_trade_reviews
+        amended = reconcile_trade_reviews(db, run, record)
+        if amended:
+            checked = {**checked, 'corrected_reviews': amended}
     if record['scope'] == 'PUBLIC' and not snapshot.get('market_binding'):
         checks = snapshot.get('independent_condition_reviews', [])
         ref = reference(checked)
@@ -4097,17 +4102,9 @@ def feedback(db, run, release, action, params):
         if support is None:
             from .trading_report_inputs import consolidate_allocation, consolidate_observations
             coverage = params.get('decision_coverage') or {}
-            protected = changed_notices
-            if purpose == 'DAILY':
-                # Retain outstanding changes even if an otherwise identical
-                # sentence is removed elsewhere. A spot action already shown
-                # verbatim in its own portfolio lead need only appear once.
-                protected = [n for n in changed_notices if not (
-                    n['subject'] == 'spot' and n['change']['path'] == 'allocation.spot'
-                    and n.get('decision') in refs
-                    and delivery.spot_in_lead(document, n['decision'], n['change']['after'], body))]
+            protected = delivery.absorbed_spot_changes(db, document, changed_notices, refs, body)
             reduced = consolidate_allocation(document, records, protected, coverage)
-            if consolidate_observations(document, protected, coverage) or reduced:
+            if consolidate_observations(document, protected, coverage) or reduced or len(protected) != len(changed_notices):
                 body = trading_report.render(document)
         bound_directions = {}
         if not support and document.get('portfolio_conclusion'):
