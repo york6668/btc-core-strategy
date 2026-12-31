@@ -2405,7 +2405,7 @@ def _late_position_base(db, item, draft, current, base_id):
 
 
 def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
-    """Re-evaluate the complete risk clause of an explicitly replaced, never-sent edition."""
+    """Re-evaluate the complete risk or rationale of a replaced, never-sent edition."""
     subject = trading_policy.POSITION_SUBJECT
     origin = item.get('decision') or {}
     change = item.get('change') or {}
@@ -2434,6 +2434,16 @@ def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
             change = _late_position_base(db, item, frozen, current, base_id)
             if not change:
                 return None
+        # Only a service-sealed substitution can carry a new rationale.
+        # Do not reinterpret a prior risk substitution or consult an
+        # inactive draft after recovery.
+        link = (frozen.get('decision_coverage') or {}).get(item['obligation_id']) or {}
+        reason = new.get('reason')
+        if (link.get('replaces_draft') == draft_id and reason and reason != new['risk']
+                and link.get('excerpt') == reason and reason == (new.get('report_focus') or {}).get('reason')
+                and change['after'] not in reason and change['base_report_id'] == item['change']['base_report_id']
+                and current['source_ref'] == frozen['run_ref'] and trading_decisions.binding(current) in frozen['decisions']):
+            return {**change, 'after': reason}
         return {**change, 'after': new['risk']}
     draft = _by_id(db, draft_id, REPORT)['payload']
     if (draft['status'] != 'PENDING' or draft.get('superseded_by') or item.get('report_id') != draft_id
@@ -2457,12 +2467,29 @@ def revised_position_risk(db, item, draft_id, current, base_id, *, frozen=None):
         return None
     prior = trading_decisions._bound_record(Entities(db), origin)
     old = trading_decisions.position_choice(prior['payload']['result'])
-    # A fragment, a price comparison or a separate warning cannot be
-    # substituted by inference. Both decisions must identify the whole risk.
-    if (old.get('risk') != change['after']
-            or not prior['payload']['policy'].get('basis')
+    if (not prior['payload']['policy'].get('basis')
             or prior['payload']['policy']['basis'] != current['payload']['policy']['basis']):
         return None
+    if old.get('risk') != change['after']:
+        # A risk notice may identify the whole explanation rather than
+        # the trigger. Only replace like with like on a same-run reprice.
+        # An excerpt, a different direction or a new account needs a review.
+        left, right = prior['payload'], current['payload']
+        reason = new.get('reason')
+        snapshot = (left.get('account_basis') or {}).get('snapshot')
+        if (position != origin or previous_base != base_id or change['base_report_id'] != base_id
+                or old.get('reason') != change['after']
+                or old.get('reason') != (old.get('report_focus') or {}).get('reason')
+                or not reason or (new.get('report_focus') or {}).get('reason') != reason
+                or change['after'] in reason or reason == new['risk']
+                or not snapshot or (right.get('account_basis') or {}).get('snapshot') != snapshot
+                or not prior.get('source_ref') or not prior['source_ref'] == current['source_ref'] == draft['run_ref']
+                or not left['market'] == right['market'] == draft['document'].get('public_market')
+                or left['policy'] != right['policy'] or old['decision'] != new['decision']
+                or direction_change(prior, current) != 'SAME' or not draft.get('position_line')
+                or change['after'] not in draft['position_line']):
+            return None
+        return {**change, 'after': reason}
     if change['base_report_id'] != base_id:
         change = _late_position_base(db, item, draft, current, base_id)
         if not change:
@@ -3060,6 +3087,10 @@ def _check_decision_coverage(db, obligation, decisions, body, coverage, position
         in_lead = (subject == 'spot' and change['path'] == 'allocation.spot'
                    and spot_in_lead(document, ref, excerpt, body))
         if change['after'] not in excerpt or not (in_lead or any(excerpt in text for text in visible)):
+            if subject == trading_policy.POSITION_SUBJECT:
+                raise Conflict('保护段未覆盖原变更。核原义务 change.after、已采用的整段理由及改判条件。'
+                               '替换未发稿须按原 report_id 给 supersedes。同轮同账户同方向重评可替换完整理由。'
+                               '片段、已发稿和方向改变须独立复核，不照抄失效原句')
             raise Conflict('show the material judgement or its reviewed excerpt in the affected report item')
         return
     if subject == trading_policy.POSITION_SUBJECT and origin and position_line and ref:
