@@ -233,6 +233,20 @@ def _fund_history_review(histories, valuations):
     return pending
 
 
+def _prior_public_pairs(values):
+    # Only the instrument and currency of a validated research ask survive.
+    # The original book, mark and valuation can all have expired by now.
+    pairs = {}
+    for name, row in values.items():
+        mark = row.get('reference_mark') or {}
+        assets = row.get('assets')
+        if (mark.get('kind') == 'PUBLIC_ASK' and mark.get('currency') in ('USDC', 'USDT')
+                and isinstance(assets, list) and len(assets) == 1 and isinstance(assets[0], str)
+                and re.fullmatch('[A-Z0-9]{1,28}', assets[0])):
+            pairs[name] = assets[0] + mark['currency']
+    return pairs
+
+
 def public(context, changes):
     current = context.get('current_market') or {}
     prior = current.get('payload', {}).get('result', {})
@@ -290,6 +304,7 @@ def public(context, changes):
                                        'unreadable_source_digests'),
                 **select(context, 'fund_flow_basis')} if active else {}),
             'valuation_review': eligibility, 'valuation_facts': facts,
+            'prior_public_pairs': _prior_public_pairs(values),
             'market_binding': dec.binding(current) if current else None,
             'other_assessments': list(omit(assessments, *summary['assessments'])),
             **select(context, 'holding_inputs', 'fund_histories', 'run_originals', 'live_books', 'regular_closes')}

@@ -4179,7 +4179,7 @@ def feedback(db, run, release, action, params):
             explanation = plain(params['reason'], 'what the original report got wrong and the corrected arrangement')
             if support is None and base and due and (
                     due.get('planning_correction') or due.get('wallet_correction') or due.get('financing_correction')
-                    or due.get('spot_timing')):
+                    or due.get('spot_timing') or due.get('rate_timing')):
                 explanation = due['reason']
             document['correction_reason'] = explanation
         if presentation is not None:

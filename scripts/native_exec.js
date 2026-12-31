@@ -1619,6 +1619,13 @@
       const pending = view.changes.expired || view.changes.refresh_required ||
         (Number.isFinite(view.changes.expires_ms) && view.changes.expires_ms <= Date.now());
       const tokens = view.bstocks || {};
+      const spot_pairs=Object.fromEntries(Object.entries(tokens.spot_pairs || {}).filter(([name,pair])=>
+        tokens.currency && pair===name+tokens.currency && /^[A-Z0-9]{3,32}$/.test(pair)));
+      const prior_public_pairs=Object.fromEntries(Object.entries(w.prior_public_pairs || {}).filter(([,pair])=>{
+        if (typeof pair!=='string' || !/^[A-Z0-9]{1,28}USD[TC]$/.test(pair)) return false;
+        const asset=pair.slice(0,-4);
+        return !Object.hasOwn(tokens.spot_pairs || {},asset) || spot_pairs[asset]===pair;
+      }));
       return {phase:'public',as_of:view.as_of,market_cutoff:view.market_cutoff,
         ...pick(view.changes,['key','expires_ms','refresh_required','expired']),
         ...(!pending ? {
@@ -1629,13 +1636,13 @@
             ...pick(w,['funds_without_prior_valuation']),active:(view.research || []).map(r=>
               pick(r,['subject','completed','due_at','review_at']))},
           intervals:publicIntervals(view),
-          spot_pairs:Object.fromEntries(Object.entries(tokens.spot_pairs || {}).filter(([name,pair])=>
-            tokens.currency && pair === name+tokens.currency && /^[A-Z0-9]{3,32}$/.test(pair))),
+          spot_pairs,prior_public_pairs,
+          research_pairs:[...new Set([...Object.values(prior_public_pairs),...Object.values(spot_pairs)])],
           usd_references:[...usd].filter(symbol=>!closes.includes(symbol)),
           close_only:closes,quoted:w.live_books.map(q=>pick(q,['symbol','currency','valid_until']))
         } : {}),
         next:pending ? '先刷新本轮公开资料，再核报价。' :
-          '按需取价。spot_pairs 的完整 USDT 或 USDC 交易对可直接放请求数组。美元原股及基金用 {symbol,currency:"USD"}。收盘价仅供估值。' +
+          'research_pairs 合并上次公开估值用过的交易对及本轮股票代币。按本轮需要选取，不带旧价格。美元原股及基金用 {symbol,currency:"USD"}。收盘价仅供估值。' +
           '目录不证明覆盖完整。取价前在本单元读一次行情核对和公开提交。若需报价，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o)) 一次核工作表和补充资料。后续取 o.view。'};
     }
     async function pricingMenu() {
@@ -1881,6 +1888,18 @@
         read:'本批价格与组合共用一个工作键。共同项按 shared 查原位置，其他差异两边保留。先读 prices.groups 的逐档损益，再与 portfolio.members 的前次决定及 portfolio.decision_reviews 逐项对照。解除限制后的退出仍见 prices.after_release。'};
     }
 
+    // Size only the reading copy. A large batch can exceed the native
+    // output allowance before the author sees either risk or review.
+    // Keep the whole comparison accessible on x.decision in both modes.
+    function pricingPage(decision) {
+      if (JSON.stringify(decision).length<=48000) return decision;
+      const {prices,shared}=decision;
+      return {prices,shared,
+        next:'组合与外部意见另读。保护核完后在同一单元取当前 p，工作键仍为 prices.key 时用 '+
+          'text({portfolio:await h.brief(p,{stage:"portfolio"}),sources:(await h.reviews(p)).summary})。'+
+          '按 shared 在 portfolio 补齐未重复显示的比较。若工作键改变，先核新事实和过期项。勿为续读再取报价。'};
+    }
+
     function personalStart(work) {
       // A first pass is enough to choose what to price and what to review.
       // Keep the agreement, restrictions, clock and hedge intact. Detailed
@@ -1899,8 +1918,8 @@
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
           'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','pressure_review','joint_review','shared_declines','method_review_due','working_capital_review','balance_review']);
       return {read:'同一批只读一次。首读含 before_pricing、方法和字段。合读用 32000 输出预算。核明工作键后，按需选组、金额、保护和近期窗口。'+
-          'const x=await h.pricing(标签,s.key,所选项);const r=await h.reviews(x.p);text({decision:x.decision,sources:r.summary})。'+
-          'x.decision 含本批价格和组合对照。若只截断尾部，在同键补缺，避免重取报价。',
+          'const x=await h.pricing(标签,s.key,所选项);const page=x.reading;text(page);if(page.portfolio)text((await h.reviews(x.p)).summary)。'+
+          '有 next 按指引续读组合与外部意见，避免重取报价。所有原项在 x.decision。',
         ...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
@@ -2552,7 +2571,8 @@
         driver_requests:work.prices.driver_requests,
         next:'menu.originals 列本次可用系列。const i=h.inputs(v) 一次取 i.underlyings[代币]、i.calculated、i.priors[名称] 原假设。REBUILD 全部重新判断。market 自动绑定。' +
           '原股用 i.underlyings[代币]。同分钟四项齐全才有 i.listedMinutes[代币]。名单看 listed_minutes，空表不取该项。' +
-          '核覆盖和有效期后按需取价。读全本段后用 90000 毫秒和 32000 输出预算，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。'+
+          'menu.research_pairs 已去重合并 prior_public_pairs 和现有股票代币交易对。先核覆盖和有效期，按需一次选取。仅用本轮 live_books 定价。'+
+          '读全本段后用 90000 毫秒和 32000 输出预算，const o=await h.offers(标签,请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。'+
           '一次看全变动页。只列键名会漏过已压缩的补证和逐项引用。' +
           '无需取价时沿用 v。上段截断用 h.brief(o) 补。入口读全后不重取项目、闭环、决定。查单节用 h.guide("决定/存量现货和改判条件")。'};
       // Compact only the displayed first page. Keep the full references
@@ -3565,6 +3585,10 @@
         {...raw,due_obligation_ids:raw.due_obligation_ids.filter(id=>
           !Object.hasOwn(raw.prior_revisions,id) || !raw.due_obligation_ids.includes(raw.prior_revisions[id]))} : raw;
       const assessed=assessedUpdate(view,view.due_obligation_ids);
+      const f=view.feedback_assessment;
+      const corrected=f?.recorded_by==='ASSESS_FEEDBACK' && f.outcome==='REPORT_REQUIRED' && f.correction_of &&
+        view.base_report_id===f.correction_of && view.report_base?.report_id===f.correction_of &&
+        Number.isFinite(Date.parse(f.decided_at)) && f.obligation_id && view.due_obligation_ids?.includes(f.obligation_id);
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
       return {view,summary:{...feedbackView(view,'draft'),
@@ -3578,6 +3602,8 @@
             view.prior_revisions && Object.keys(view.prior_revisions).length ?
               '本轮已修订，核最新条件和 due_obligation_ids，明确给 reason。原评估已准确覆盖当前选择时可明选 w.feedback_assessment.reason。' :
               '必填。说明本次实质变化。更正需说明原错、影响及当前安排。',
+          ...(corrected ? {correction:{purpose:'CORRECTION',event_ref:f.correction_of,assessed_at:f.decided_at},
+            apply:'本轮更正评估未变时可展开 ...summary.preview.correction。另给 complete、reason、obligation_ids 和 changes，核原实收、全部相关义务与本期实际变化。'} : {}),
           purpose:'UPDATE 盘中更新，DAILY 完整日报，CORRECTION 更正。受限风险走单独流程。',
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略。说明写 reason，不设 change_summary。',
@@ -4121,6 +4147,12 @@
       if (p?.kind!=='MONTHLY' || !p.planned_date || !raw?.decision)
         throw Error('use h.contribution(p,subject,result,monthly?.[subject]) with this personal worksheet');
       const {market_refs=[],evidence=[],...result}=raw;
+      // Only partial contributions use amount_basis. Do not let an
+      // inapplicable optional field hide a missing amount or scenario.
+      if (result.amount_basis===undefined &&
+          (['SKIP','DEFER'].includes(result.decision) && result.amount==='0' ||
+           result.decision==='CONTINUE' && typeof p.budget==='string' && result.amount===p.budget))
+        delete result.amount_basis;
       if (result.planned_date && result.planned_date!==p.planned_date) throw Error('changed plan date for '+subject);
       result.planned_date=p.planned_date;
       result.conditions ??= [];
@@ -4616,6 +4648,8 @@
           const monthly=context.policies?.[group], amount=Number(result.amount);
           if (monthly?.kind==='MONTHLY' && amount>0 && amount<Number(monthly.budget) && !text(result.amount_basis))
             problem('部分金额须给 result.amount_basis，解释该档相对足额及更小金额的取舍',group);
+          if (text(comparison?.gap) && Object.hasOwn(comparison,'cases') && comparison.cases===undefined)
+            problem('comparison_at_price.cases 未取到。先核报价对应档位并补可比情景。确认确实无可比数据时保留具体 gap 并省略 cases，不能提交 undefined',group);
           if (!text(comparison?.gap) && (!text(comparison?.checkpoint) ||
               !Array.isArray(comparison.cases) || comparison.cases.length<2))
             problem('comparison_at_price 需计划日后的 checkpoint 及至少两项可比 cases，确有缺口用该对象内的 gap 明确缺什么和如何核实',group);
@@ -5419,6 +5453,7 @@
         }))},
         before:{get:()=>beforePricing(p,sheet(p))},
         decision:{get:()=>pricedPortfolio(p,result.updates)},
+        reading:{get:()=>pricingPage(result.decision)},
         updates:{get:()=>{
           const view=priceUpdates(p,result.q,monthly);
           if (protect) view.protection_check=protectionComparison(observation,{

@@ -332,11 +332,17 @@ def method_pages(guidance):
     """Partition static pinned text on line boundaries, independently of live diagnostics."""
     pages, page, size = [], [], 0
     for path, body in guidance.items():
-        for line in ('【' + path + '】\n' + body + '\n').splitlines(keepends=True):
+        document = '【' + path + '】\n' + body + '\n'
+        # The first cell includes recent diagnostics and can have a smaller
+        # output budget. Later cells contain just one requested original.
+        # Keep the current task and skill together, then whole documents
+        # whenever they fit. A longer document can still split on a line.
+        if page and size + len(document.encode('utf-8')) > (55000 if not pages else 82000):
+            pages.append(''.join(page))
+            page, size = [], 0
+        for line in document.splitlines(keepends=True):
             length = len(line.encode('utf-8'))
-            # Native cells receive this text only, not the adapter source.
-            # Count encoded bytes before adding diagnostics and the tail.
-            if page and size + length > 66000:
+            if page and size + length > (55000 if not pages else 82000):
                 pages.append(''.join(page))
                 page, size = [], 0
             page.append(line)
@@ -350,7 +356,7 @@ def method_page(pages, number):
     if not 1 <= number <= len(pages):
         raise ValueError('choose one of the pinned method pages')
     index = f'{number}/{len(pages)}'
-    next_read = (f"下一单元只输出 text(await h.guide('原文{number + 1}'))。"
+    next_read = (f"下一单元首行保留 32000 输出预算，只输出 text(await h.guide('原文{number + 1}'))。"
                  if number < len(pages) else '六份原文至此结束。按需核缺页，已读全直接取数。')
     return (f'## 入口原文 第{index}页\n{pages[number-1]}'
             f'【第{index}页结束】{next_read}')

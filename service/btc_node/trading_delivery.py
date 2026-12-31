@@ -960,15 +960,128 @@ def _spot_timing_correction(db, base):
                       f'{start:%H:%M}–{end:%H:%M} JST 整小时仍一买一卖。短窗不能代表整小时。'}
 
 
+_RATE_OMISSION = '上份实收缺少当时的政策定价对现买与留存排序的影响。'
+_CORRECTION_REQUEST = '请向原目的地交付更正。'
+
+
+def _same_rate_cutoff(prior, rate):
+    """The later analysis must concern an actual price in the earlier basket."""
+    inputs = prior['payload'].get('market_inputs', {})
+    if not rate or 'rate_expectation' in inputs:
+        return False
+    cutoff = millis(rate['as_of'])
+    assets = set(prior['payload']['policy'].get('weights', ())).intersection(rate['assets'])
+    return cutoff <= prior['known_ms'] and any(
+        key.startswith('valuation/') and assets.intersection(value.get('assets', ()))
+        and (value.get('reference_mark') or {}).get('observed_ms') == cutoff
+        for key, value in inputs.items())
+
+
+def _priced_at_cutoff(db, prior, rate):
+    # A dated sensitivity, a failed lookup or a policy effective date cannot
+    # establish that an earlier decision omitted a known market price.
+    from . import trading_macro
+    if not _same_rate_cutoff(prior, rate) or not rate.get('fed_funds'):
+        return False
+    future = rate['fed_funds']
+    if not future.get('known_at') or millis(future['known_at']) > millis(rate['as_of']):
+        return False
+    try:
+        trading_macro.check_rate_quote(db, rate)
+    except ValueError:
+        return False
+    for row in trading_macro.rate_clocks(db, rate)['sources']:
+        if row['source'] not in (future['price_source'], future['effr_source']):
+            continue
+        if (row['status'] != 'RECEIVED_BY_CUTOFF'
+                or (row.get('observed_at') and millis(row['observed_at']) > millis(rate['as_of']))
+                or (row['source'] == future['price_source'] and row['observed_after_quote'])):
+            return False
+    return True
+
+
+def _rate_timing_correction(db, base):
+    """Retract a confirmed false attribution without rolling back the current decision."""
+    from . import trading_macro
+    original = base.get('corrects')
+    proof = base.get('feedback_assessment') or {}
+    claim = re.sub(r'\s+', '', base.get('correction_reason') or '')
+    if (not original or original != base.get('base_report_id') or base.get('purpose') != 'CORRECTION'
+            or proof.get('recorded_by') != 'ASSESS_FEEDBACK' or proof.get('purpose') != 'CORRECTION'
+            or proof.get('reason') != _RATE_OMISSION + _CORRECTION_REQUEST
+            or proof.get('report_id') != base.get('report_id')
+            or any(proof.get(k) != original for k in ('event_ref', 'base_report_id', 'correction_of'))
+            or not re.search(r'(?:^|[。；])(?:第\d+版|上(?:一)?(?:份|版)|前稿)(?:遗漏|漏写|漏报|缺少)'
+                             r'[^。；，]{0,48}政策(?:计价|定价)', claim)):
+        return
+    objects = Entities(db)
+    editions = []
+    for rid in (original, base['report_id']):
+        row = objects.get('DELIVERY', rid)
+        item = row and row['payload']
+        if (not item or item.get('status') != 'DELIVERED' or item.get('text_match') not in MATCHED_DISPLAYS):
+            return
+        editions.append(item)
+    first, second = editions
+    if (first['destination'] != second['destination'] or second.get('feedback_assessment') != proof
+            or second['document'].get('correction_reason') != base['correction_reason']
+            or second['document'].get('corrects') != original):
+        return
+
+    def member(edition, subject):
+        oid = trading_decisions.PERSONAL_PREFIX + subject
+        ref = next((r for r in edition['decisions'] if r['object_id'] == oid and r['kind'] == 'PLAN'), None)
+        plan = ref and objects.get('PLAN', oid, version=ref['version'])
+        if (plan and trading_decisions.binding(plan) == ref and plan['payload']['policy']['kind'] == 'MONTHLY'
+                and plan['payload']['market'] == edition['document']['public_market']):
+            return plan
+
+    affected, receipts, prior_times = [], [], []
+    for subject, terms in second['document'].get('allocation_terms', {}).items():
+        if terms.get('kind') != 'MONTHLY':
+            continue
+        before, after = member(first, subject), member(second, subject)
+        if not before or not after:
+            return
+        old, new = before['payload']['result'], after['payload']['result']
+        rate = after['payload'].get('market_inputs', {}).get('rate_expectation')
+        if (not _same_rate_cutoff(before, rate) or not new.get('comparison_at_price')
+                or old.get('decision') == 'UNRESOLVED' or not old.get('planned_date')
+                or old['planned_date'] != new.get('planned_date') or old.get('month') != new.get('month')):
+            continue
+        clocks = trading_macro.rate_clocks(db, rate)['sources']
+        if (rate.get('fed_funds') or not clocks or any(
+                row['status'] != 'LATER_RECEIPT' or millis(row['received_at']) <= before['known_ms']
+                for row in clocks)):
+            return
+        affected.append(subject)
+        receipts.extend(utc(row['received_at']) for row in clocks)
+        prior_times.append(before['known_ms'])
+    if not affected or int(min(receipts).timestamp() * 1000) <= max(prior_times):
+        return
+    first_seen = min(receipts).astimezone(DAY)
+    prior_at = datetime.fromtimestamp(max(prior_times) / 1000, DAY)
+    return {'report_id': base['report_id'], 'subjects': affected, 'policy_scope': True, 'rate_timing': True,
+            'reason': '撤回上一版对前稿遗漏政策计价的认定。'
+                      f'前稿在{prior_at:%m月%d日 %H:%M} JST作出判断，'
+                      f'上一版所引利率资料最早于{first_seen:%m月%d日 %H:%M} JST取得。'
+                      '这些资料无法还原估值时市场已计入的政策变化。本次仅纠正这项归因。'}
+
+
 def allocation_correction(db, base, portfolio, market):
     due = _edition_correction(db, base, portfolio, market)
     if not base or not portfolio or portfolio['payload']['market'] != market:
         return due
-    if base.get('public_market') != market and (timing := _spot_timing_correction(db, base)):
-        if not due:
-            return timing
-        if due.get('report_id') == timing['report_id']:
-            return {**due, 'spot_timing': True, 'reason': timing['reason'] + due['reason']}
+    if base.get('public_market') != market:
+        for check in (_spot_timing_correction, _rate_timing_correction):
+            timing = check(db, base)
+            if not timing:
+                continue
+            if not due:
+                due = timing
+            elif due.get('report_id') == timing['report_id']:
+                due = {**timing, **due, 'subjects': list(dict.fromkeys(due['subjects'] + timing['subjects'])),
+                       'reason': timing['reason'] + due['reason'].removesuffix(_CORRECTION_REQUEST)}
     if due:
         return due
     prior_id = base.get('base_report_id')
@@ -1245,8 +1358,7 @@ def missing_monthly_comparison(db, base, portfolio, market):
             continue
         if prior_result['decision'] == 'UNRESOLVED' or 'allocation.' + subject in base.get('pending_review', {}):
             continue
-        if (rate and millis(rate['as_of']) <= prior['known_ms']
-                and 'rate_expectation' not in prior['payload'].get('market_inputs', {})):
+        if _priced_at_cutoff(db, prior, rate):
             affected.append(subject)
             rate_update = True
             continue
@@ -1271,9 +1383,9 @@ def missing_monthly_comparison(db, base, portfolio, market):
                 and ' '.join(prior_result['reason'].split()) not in ' '.join(shown.split())):
             affected.append(subject)
     if affected:
-        reason = ('上份实收缺少当时的政策定价对现买与留存排序的影响。' if rate_update else
+        reason = (_RATE_OMISSION if rate_update else
                   '上份实收的月度段落缺少已核定的分批与留存取舍或本月安排。')
-        return {'report_id': base['report_id'], 'subjects': affected, 'reason': reason + '请向原目的地交付更正。'}
+        return {'report_id': base['report_id'], 'subjects': affected, 'reason': reason + _CORRECTION_REQUEST}
 
 
 def _later_display(displayed, previous):

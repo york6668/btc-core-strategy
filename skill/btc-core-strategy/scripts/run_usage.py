@@ -17,6 +17,41 @@ FIELDS = ('input_tokens', 'cached_input_tokens', 'output_tokens')
 ORDINARY_MEDIAN_TARGET = 14
 
 
+_STAGE = re.compile(
+    r'^(?:Error: )?(?:trading\.)?(public|market|portfolio_decision|decision|hedge_advice|'
+    r'assess_feedback|review|preview_report|report|personal|pricing|book_quote|feedback|'
+    r'begin_delivery|record_delivery|notification)\s+(NOT_SUBMITTED|REJECTED|UNKNOWN)\b')
+
+
+def _diagnostic(signature):
+    """Classify actual failures before clipping. Keep labels and account keys out of the summary."""
+    if signature.startswith('Error: choose an exact heading:'):
+        return 'Error: choose an exact heading'
+    stage = _STAGE.match(signature)
+    if stage and signature.startswith('Error: '):
+        method, state = stage.groups()
+        detail = signature[stage.end():].strip()
+        # A retained draft can be retried under a new label. Its exact
+        # validation, not the recovery instructions, identifies the cause.
+        if method == 'portfolio_decision' and detail.startswith('草稿已保留。取 const d=await h.unsubmitted('):
+            _, split, validation = detail.partition('交 h.portfolio。')
+            if split and validation:
+                detail = validation
+        hints = [name for name in ('same_spot_reason', 'account_effect', 'tested', 'gap',
+                                   'returns_pct', 'release_case', 'price_basis', 'case_basis', 'risk_cash',
+                                   'fund_flow', 'change_summary', '未说明待核的具体事件') if name in detail]
+        if re.search(r'NoneType.*(subscriptable|attribute|iterable)', detail):
+            hints.append('NULL_FIELD')
+        if method == 'feedback' and state == 'NOT_SUBMITTED' and 'h.checks(' in detail:
+            hints.append('CHECK_OPTIONS')
+        if method == 'portfolio_decision' and '共用' in detail:
+            hints.append('共用')
+        return ' '.join([f'trading.{method}', state, *hints, hashlib.sha256(detail.encode()).hexdigest()[:16]])
+    # Keep different subjects distinct even in a nested parser exception.
+    return re.sub(r'\bbasket-[A-Za-z0-9_-]+',
+                  lambda m: 'scope_' + hashlib.sha256(m[0].encode()).hexdigest()[:16], signature)[:220]
+
+
 def _client_rejection(item, methods, thread_id):
     """Recognize the native client envelopes that can be returned after a caught error."""
     if not methods or not thread_id:
@@ -60,7 +95,7 @@ def _client_rejection(item, methods, thread_id):
     error = re.fullmatch(r'(feedback|notification) (REJECTED|UNKNOWN|NOT_SUBMITTED) (.+)',
                          str(notice.get('reason', '')))
     if error:
-        return f'trading.{error[1]} {error[2]} ' + hashlib.sha256(error[3].encode()).hexdigest()[:16]
+        return f'trading.{error[1]} {error[2]} NOTICE_RECEIPT ' + hashlib.sha256(error[3].encode()).hexdigest()[:16]
 
 
 def execution_errors(output, *, thread_id=None, native_methods=()):
@@ -68,7 +103,7 @@ def execution_errors(output, *, thread_id=None, native_methods=()):
     found = {}
 
     def remember(signature, location, exit_code=None):
-        signature = str(signature)[:220]
+        signature = _diagnostic(str(signature))
         found.setdefault(signature, {'signature': signature, 'output_path': location, 'exit_code': exit_code})
         return True
 
@@ -261,12 +296,15 @@ def _entry_page(output):
             yield value
 
     body = '\n'.join(texts(output))
-    # Limit a 66 kB pinned page plus the native receipt and diagnostics.
-    if len(body.encode('utf-8')) > 71000 or 'Script error:' in body:
+    # Allow earlier 66 kB first pages and larger single-document follow-ups.
+    size = len(body.encode('utf-8'))
+    if size > 87000 or 'Script error:' in body or output_cut(output):
         return
     headers = re.findall(r'(?m)^## 入口原文 第([1-9][0-9]?)/([1-9][0-9]?)页\r?$', body)
     if len(headers) == 1:
         i, count = headers[0]
+        if i == '1' and size > 71000:
+            return
         if int(i) <= int(count) and re.search(rf'(?m)^【第{i}/{count}页结束】', body):
             return int(i), int(count)
 
@@ -878,10 +916,7 @@ def _rework(costs):
         for e in cost.get('error_occurrences', []):
             key = (cost.get('thread_id'), e['call_id'])
             failed.add(key)
-            stage = re.search(r'(?:^|Error: )(?:trading\.)?(public|market|portfolio_decision|hedge_advice|'
-                              r'assess_feedback|report|personal|pricing|book_quote|feedback|begin_delivery|'
-                              r'record_delivery|notification)\s+'
-                              r'(NOT_SUBMITTED|REJECTED|UNKNOWN)\b', e['signature'])
+            stage = _STAGE.match(e['signature'])
             if e['signature'].startswith('INVALID_BTC_WINDOW: '):
                 stages.setdefault('public/NOT_SUBMITTED', set()).add(key)
             if stage:
@@ -909,9 +944,15 @@ def recent_execution(config, current):
     aspects = (
         (r'read window closed|dependencies changed|stale.*(work|view)', '工作表过期。先用当前视图复评，旧原件仅作对照'),
         (r'INVALID_BTC_WINDOW', '按已闭合数据取证。指定终点未到先处理别项，到点前不再请求'),
-        (r'(?:feedback|notification) (?:REJECTED|NOT_SUBMITTED|UNKNOWN)', '已发布时只核原通知及其回执。不可重发或重写已实收正文'),
+        (r'CHECK_OPTIONS', '复评用 h.checks()。按需加 recent 或 quote。原样本从同一次返回的 p.protection_due 核对'),
+        (r'NOTICE_RECEIPT|\bnotification (?:REJECTED|NOT_SUBMITTED|UNKNOWN)', '已发布时只核原通知及其回执。不可重发或重写已实收正文'),
+        (r'\bfeedback (?:REJECTED|NOT_SUBMITTED|UNKNOWN)', '核原反馈或回执。未知先查原操作，不能推断已发、未发或重发'),
+        (r'choose an exact heading', 'h.guide 按同版标题取资料。复评提交和保护可同次读'),
+        (r'preview_report (?:REJECTED|NOT_SUBMITTED)', '先核 h.writing 的原稿和 h.preview 的允许字段，预览退回不代表已投递'),
+        (r'\bdecision NOT_SUBMITTED .*account_effect', '每项采用前核当轮账户，给 result.account_effect.assessment'),
+        (r'\breview (?:REJECTED|NOT_SUBMITTED)', '逐项对照复评目标、原样本和核验窗口，已提交先核原回执'),
         (r'Unassessed holding evidence', '提交前看 valuation_review.unassessed，核新观察和传导或落实具体研究'),
-        (r'NoneType.*(subscriptable|attribute|iterable)', '核可空的研究和原始回包，缺结果不应阻断工作表'),
+        (r'NULL_FIELD|NoneType.*(subscriptable|attribute|iterable)', '核可空的研究和原始回包，缺结果不应阻断工作表'),
         (r'fund_flow|dated fund', '资金流金额须核确切日期与原行。仅有缺口时给定性影响'),
         (r'per-asset total|returns_pct|costs for each compared', '情景收益逐资产、费用逐档。看各组 scenario_keys，净收益勿重复扣费'),
         (r'frozen spot assessment|quote 应为', '持仓依据按原估值全键绑定。quote 留给程序从原件取得'),
@@ -923,7 +964,9 @@ def recent_execution(config, current):
         (r'portfolio overlay|compensation|by_account_mark|robustness', '按组核增量情景和逐项持仓依据'),
         (r'price_basis|case_basis', '估值用全键，price_basis 不填说明。先核同组引用'),
         (r'FINISHED_RUN|use the active run|本轮已结束', '结束后用 h.finished() 核回执，后续通知核验留给原调度'),
-        (r'NOT_SUBMITTED|REJECTED', '未提交草稿用 h.unsubmitted，明确退回用 h.draft，未知先对原操作'),
+        (r'\bportfolio_decision NOT_SUBMITTED', '仅在组合预检已保留原稿时取 h.unsubmitted(原标签)，按 d.focus 与 d.validation 合并修正'),
+        (r'\bassess_feedback (?:REJECTED|NOT_SUBMITTED)', '核 h.checks 的当前证据、应发条件和评估参数，先确认已提交的反馈'),
+        (r'NOT_SUBMITTED|REJECTED', '先核原方法与字段。已登记且明确退回才取 h.draft，未知先查原操作'),
         (r'undefined|is not a function|TypeError|ReferenceError', '按同版入口用已提供的方法和字段'))
     counts = Counter()
     for signature, count in signals['errors'].items():
