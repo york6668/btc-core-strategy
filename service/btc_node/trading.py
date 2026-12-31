@@ -3048,7 +3048,10 @@ def invoke(db, method, params):
             frozen_market(db, run)
             if len(params) != 1 or not trading_accounts.run_reference(db, run):
                 raise Conflict('review private reports separately after binding the current account')
-            return report_reviews(db, destination(db), run)
+            history = report_reviews(db, destination(db), run)
+            if movements := trading_portfolio.review_movements(db, run['known_at']):
+                history['review_movements'] = movements
+            return history
         if 'performance' in params:
             if len(params) != 1:
                 raise ValueError('read the outcome summary on its own')

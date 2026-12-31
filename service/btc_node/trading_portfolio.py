@@ -92,6 +92,72 @@ def _check_activity(db, source, run, previous):
         raise Conflict('the assistant review regressed or the confirmed reply changed')
 
 
+def _review_choices(payload):
+    # Compare decisions, never changing quotes, expiry or eligibility to pay.
+    members = (payload.get('choice') or {}).get('members') or {}
+    result = {}
+    for name, row in members.items():
+        if row.get('kind') == 'MONTHLY':
+            result['monthly/' + name] = tuple(row.get(k) for k in ('decision', 'amount', 'currency', 'planned_date'))
+        elif row.get('kind') == 'TOPUP':
+            for group, item in (row.get('groups') or {}).items():
+                result['topup/' + group] = tuple(item.get(k) for k in ('decision', 'amount', 'stance'))
+    return result
+
+
+def _same_review(original, pending):
+    # The original reply id can be recovered later, without refreshing the analysis.
+    left, right = original['source'], pending['source']
+    if left != right and not (not left.get('message_id') and right.get('message_id')
+                              and {**left, 'message_id': right['message_id']} == right):
+        return False
+    return all(original.get(k) == pending.get(k) for k in (
+        'reviewed_at', 'difference', 'preference', 'disposition', 'basis', 'recheck_when'))
+
+
+def review_movements(db, at):
+    """Compare a carried opinion with the last formal allocation, not a new signal."""
+    plan = current(db)
+    if not plan or max(plan['known_ms'], plan['recorded_ms']) > millis(at):
+        return
+    payload = plan['payload']
+    pending = [row for row in payload.get('cloud_reviews', ()) if row.get('disposition') == 'PENDING'
+               and row.get('reviewed_at') and row['source'].get('run_id') and not row['source']['partial']]
+    latest = _review_choices(payload)
+    if not pending or not latest:
+        return
+    # Read the original adoption times together. A nearby version, a
+    # later copy or a missing historical body cannot stand in for it.
+    times = sorted({millis(row['reviewed_at']) for row in pending})
+    slots = ','.join(['%s'] * len(times))
+    matches = {}
+    for row in db.rows('SELECT known_ms,digest FROM entity_versions WHERE entity_key=%s AND known_ms IN ('
+                       + slots + ') AND recorded_ms<=%s AND version<=%s',
+                       (plan['entity_key'], *times, plan['recorded_ms'], plan['version'])):
+        matches.setdefault(row['known_ms'], []).append(row['digest'])
+    archived = {}
+    for when, digests in matches.items():
+        if len(digests) != 1:
+            continue
+        try:
+            prior = payload if digests[0] == plan['digest'] else db.value(digests[0])['payload']
+        except FileNotFoundError:
+            continue
+        if prior.get('cloud_reviews'):
+            archived[when] = (prior['cloud_reviews'], _review_choices(prior))
+    changes = {}
+    for opinion in pending:
+        old, before = archived.get(millis(opinion['reviewed_at']), ((), {}))
+        if not before or sum(_same_review(row, opinion) for row in old) != 1:
+            continue
+        # A missing comparison is distinct from an unchanged decision. Never
+        # map a renamed basket to another investment by an approximate name.
+        if before.keys() != latest.keys():
+            continue
+        changes[opinion['source']['run_id']] = sorted(k for k in latest if latest[k] != before[k])
+    return {'version': plan['version'], 'changes': changes}
+
+
 def cloud_reviews(previous, updates, run, *, db=None):
     """Repricing retains this run's assessment. Only open issues cross runs."""
     from .contracts import CLOUD_REVIEW
@@ -131,11 +197,11 @@ def cloud_reviews(previous, updates, run, *, db=None):
             if old and (source['channel'] != old['channel'] or completed != utc(old['completed_at'])):
                 raise Conflict('the original review identity or completion time changed')
         fields = {k: decisions._text(row[k], 'cloud review ' + k) for k in CLOUD_REVIEW['required'] if k != 'source'}
-        # The native adapter can recover a missing original message id.
-        # Resolving the source alone is not a new economic review.
-        if (old and not old['partial'] and not old.get('message_id') and source.get('message_id')
-                and source == {**old, 'message_id': source['message_id']}
-                and prior[key]['disposition'] == 'PENDING'
+        # Repeating a pending note or resolving its original reply id
+        # alone does not advance the economic review clock.
+        if (old and prior[key]['disposition'] == 'PENDING'
+                and (source == old or (not old['partial'] and not old.get('message_id') and source.get('message_id')
+                     and source == {**old, 'message_id': source['message_id']}))
                 and all(prior[key].get(k) == v for k, v in fields.items())):
             retained[key] = {**prior[key], 'source': source}
         else:

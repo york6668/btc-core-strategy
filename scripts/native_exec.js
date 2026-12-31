@@ -361,9 +361,11 @@
         return {current};
       } catch { return {gap:'DETAIL_UNAVAILABLE'}; }
     }));
-    for (const [index,channel] of requested.entries()) {
-      const {current,gap} = details[index];
-      if (gap) { gaps[channel]=gap; continue; }
+    // Read independent conversations concurrently. The newest and prior
+    // replies within one conversation still share one ordered page reader.
+    const batches=await Promise.all(requested.map(async (channel,index)=>{
+      const {current,gap} = details[index], items=[], gaps={};
+      if (gap) return {items,gaps:{[channel]:gap}};
       const origin = registered[channel];
       try {
         // Compare the newest and unresolved runs against a single read of
@@ -405,7 +407,7 @@
             if (runs.last_run?.id !== recovered.source.run_id) gaps[channel] = 'OLDER_RESULT';
             if (!items.some(i=>i.source.run_id === recovered.source.run_id))
               items.push({...recovered,source:{...recovered.source,...origin,message_id:recovered.message_id}});
-            continue;
+            return {items,gaps};
           }
         }
         const record = runs?.last_run?.id === r?.run_id ? runs?.last_run
@@ -419,7 +421,7 @@
             || !(Date.parse(record.started_at) <= Date.parse(r.completed_at)
                  && Date.parse(r.completed_at) <= Date.now())) {
           gaps[channel] = 'RESULT_UNVERIFIED';
-          continue;
+          return {items,gaps};
         }
         const source = {channel, ...origin, run_id:r.run_id, completed_at:r.completed_at, partial:r.content_truncated};
         if (runs.last_run?.id !== r.run_id) gaps[channel] = 'OLDER_RESULT';
@@ -438,12 +440,17 @@
             verified.source.completed_at===source.completed_at) {
           if (comparable(r.content_text)!==comparable(verified.text)) {
             gaps[r.run_id]='ORIGINAL_CONTENT_CONFLICT';
-            continue;
+            return {items,gaps};
           }
           source.message_id=verified.message_id;
           items.push({source,text:verified.text,message_id:verified.message_id});
         } else items.push({source,text:r.content_text});
       } catch { gaps[channel] = 'DETAIL_UNAVAILABLE'; }
+      return {items,gaps};
+    }));
+    for (const part of batches) {
+      items.push(...part.items);
+      Object.assign(gaps,part.gaps);
     }
     // Only the verified end of this same, truncated native message can
     // extend it. A different run or a matching topic cannot close a gap.
@@ -1005,6 +1012,33 @@
       store(slot,view);
       return view;
     }
+    // Pin only the source of a full original to the reading run. No text,
+    // summaries or financial judgements are saved between tool calls.
+    const reviewKey=id('review-receipts:'+pin.commit);
+    function reviewSource(runId) {
+      const hits=(load(reviewKey) || []).filter(s=>typeof runId==='string' && runId &&
+        s.run_id===runId && s.partial===false && s.task_id && s.conversation_id && s.message_id &&
+        s.channel && Date.parse(s.completed_at)<=Date.now());
+      if (hits.length!==1) throw Error('本轮没有该原运行的唯一完整来源。核原 r.items 或仅重读该来源，不能改用相近时间。');
+      return copy(hits[0]);
+    }
+    function reviewIndex(personal,history,pending,items) {
+      const compare=history?.review_movements;
+      const changes=Number.isSafeInteger(compare?.version) && compare.version===personal.work?.expected_version
+        ? compare.changes : null;
+      // The old preference can contain expired amounts. Retain it in the
+      // original opinion, never project it as the current choice.
+      return pending.map((op,i)=>{
+        const s=op.source, id=s.run_id;
+        const n=id ? items.findIndex(r=>sameReview(s,r.source) && s.partial===r.source.partial) : -1;
+        const row={prior:i,...pick(op,['reviewed_at','difference','recheck_when']),
+          ...(n>=0 ? {report:n} : {source:s})};
+        if (n>=0) Object.defineProperty(row,'source',{value:s});
+        const moved=changes && id && Object.hasOwn(changes,id) && changes[id];
+        if (Array.isArray(moved)) row.changed_since_review=moved;
+        return row;
+      });
+    }
     async function reviews(personal,channels) {
       const edition = personal?.policy_status?.policy_version?.version;
       if (!edition || !personal?.market || !personal.account_snapshot?.reference)
@@ -1014,19 +1048,24 @@
         get('personal',{review_reports:true}).catch(()=>null)]);
       const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
       const {items,gaps,recovered} = result;
-      const receiptKey=id('review-receipts:'+pin.commit);
       const checked=channels ?? Object.keys(policy.sources || {});
-      const receipts=(load(receiptKey) || []).filter(s=>!checked.includes(s.channel));
+      const receipts=(load(reviewKey) || []).filter(s=>!checked.includes(s.channel));
       for (const {source} of items) {
-        if (source.message_id && !source.partial && pending.some(r=>!r.source.partial &&
-            !r.source.message_id && sameReview(r.source,source))) receipts.push(source);
+        if (checked.includes(source.channel) && source.message_id && source.partial===false && !gaps[source.run_id] &&
+            source.task_id && source.conversation_id && source.run_id && source.completed_at)
+          receipts.push(pick(source,['channel','task_id','conversation_id','run_id','completed_at','partial','message_id']));
       }
-      store(receiptKey,receipts);
+      store(reviewKey,receipts);
       const report = history?.latest, yesterday = history?.yesterday;
       if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
       if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
       const summary = {day:history?.day, receipt:personal.assistant_review_receipt,
-        ...(channels == null ? {} : {requested_sources:[...new Set(channels)]}),gaps,pending,
+        ...(channels == null ? {} : {requested_sources:[...new Set(channels)]}),gaps,
+        pending:reviewIndex(personal,history,pending,items),
+        ...(pending.length ? {prior_scope:'prior 是 r.pending 的下标，report 指 summary.reports。旧金额和结论只供回看。'+
+          'changed_since_review 列出当时到上次正式采用间改过的定投或首批，缺字段表示无精确对照。仅核与原争议有关的实际变化，不能算作新证据。'+
+          '本轮按原问题确认采纳 ADOPT 或维持 MAINTAIN。只有能翻转判断的事实仍待证才留 PENDING 并给具体改判条件。'} : {}),
+        ...(receipts.length ? {reuse_source:'新原文在 r.fresh，原文读全后跨单元可用 h.reviewSource(run_id) 取带消息标识的原 source。仅取身份，不代表采纳。'} : {}),
         ...(history?.readback_required ? {readback_required:history.readback_required,
           verify:"本轮尚未核过的原尝试，用 attempts 对应项 a，调用 h.readback('verify1',a.report_id,a.attempt_id,agent_id)，agent_id 为实际主核验身份。" +
             '核实完整回复后重读反馈和个人资料。未决不重发。其他独立工作照常，另有新责任以 h.assess 的 separate_report 为准。'} : {}),
@@ -1039,7 +1078,9 @@
             {pending_evidence:true} : {}),
           already_reviewed:personal.work?.cloud_reviews?.some(c=>c.source.run_id === r.source.run_id &&
             !c.source.partial && c.disposition !== 'PENDING') || false}))};
-      return {summary,items,recovered,gaps,pending,history};
+      const fresh=items.filter((r,i)=>!r.source.partial && !summary.reports[i].pending_evidence &&
+        !summary.reports[i].already_reviewed);
+      return {summary,items,fresh,recovered,gaps,pending,history};
     }
     const personalViews=new WeakSet();
     async function get(name, params={}) {
@@ -5016,7 +5057,7 @@
         }
         issue.quote = value;
       }
-      body=bindReviewReceipts(body,w.cloud_reviews,load(id('review-receipts:'+pin.commit)));
+      body=bindReviewReceipts(body,w.cloud_reviews,load(reviewKey));
       return put('portfolio_decision',label,{...body,spot_discipline:spot,decisions:entries, reuse,
                  member_reviews:reviews, market:w.market, expected_version:w.expected_version},key);
     }
@@ -5596,7 +5637,7 @@
     }
     return {
       open, get, put, fields, guide, spec, sheet, choices, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, hedge, portfolio, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
-      offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
+      reviewSource, offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc,
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
