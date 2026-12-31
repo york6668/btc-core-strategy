@@ -4247,6 +4247,97 @@ def _expired_position_draft(db, item, destination, at):
     return notice, row, report, proof, []
 
 
+def _partially_reverted_basket(db, item, destination, at):
+    """Withdraw an unsent basket alert after its remaining changes were displayed."""
+    from .trading_proportional import actions, group_changes, payment_terms
+
+    subject = item['subject']
+    change = item['change']
+    ref = item['decision']
+    if (item['report_id'] is not None or item['due_at'] is not None
+            or {'scope', 'legacy', 'public_risk', 'original_obligation'} & item.keys()
+            or ref['object_id'] != trading_decisions.PERSONAL_PREFIX + subject
+            or change.get('path') != 'allocation.' + subject
+            or item['reason'] != change.get('after') or item['trigger_ref'] != ref['digest']
+            or item['obligation_id'] != _obligation_id(item)):
+        return None
+    notice = _by_id(db, item['obligation_id'], OBLIGATION)
+    if not notice['active'] or notice['version'] != 1 or notice['payload'] != item:
+        return None
+
+    objects = Entities(db)
+    original = trading_decisions._bound_record(objects, ref)
+    prior = original['payload']
+    if prior['policy']['kind'] != 'TOPUP' or prior['subject'] != subject:
+        return None
+    base_report = _by_id(db, change['base_report_id'], REPORT)['payload']
+    if (base_report['status'] != 'DELIVERED' or base_report['text_match'] != 'EXACT'
+            or not _confirmed_edition(db, base_report, destination, item['created_at'])):
+        return None
+    base = {**base_report['document'], 'report_id': base_report['report_id']}
+    terms = base.get('allocation_terms', {}).get(subject, {})
+    before = terms.get('groups')
+    if not before or not terms.get('payment') or basket_change(base, original) != change:
+        return None
+    original_plan = prior['result']['topup']
+    original_groups = actions(original_plan)
+    original_changes = group_changes(before, original_groups)
+    if before.keys() != original_groups.keys() or not original_changes:
+        return None
+
+    first = millis(item['created_at'])
+    for row in _closed_reports(db, destination):
+        if row['last_checked_ms'] < first:
+            break
+        report = db.value(row['digest'])['payload']
+        document = report['document']
+        if (row['object_id'] != report['report_id'] or report['status'] != 'DELIVERED'
+                or report['text_match'] != 'EXACT' or report['run_ref'] != original['source_ref']
+                or millis(report['created_at']) < first or document.get('limited') is not False
+                or document.get('purpose') not in ('DAILY', 'UPDATE')
+                or document.get('base_report_id') != base['report_id']
+                or item['obligation_id'] in report['obligation_ids']
+                or not allocation_shown(report, subject)
+                or not _confirmed_edition(db, report, destination, at)):
+            continue
+        successor_ref = next((r for r in report['decisions'] if r['kind'] == ref['kind']
+                              and r['object_id'] == ref['object_id'] and r['version'] > ref['version']), None)
+        if not successor_ref:
+            continue
+        successor = trading_decisions._bound_record(objects, successor_ref)
+        current = successor['payload']
+        if (successor['source_ref'] != original['source_ref'] or current['policy'] != prior['policy']
+                or current['market'] != prior['market'] or current.get('account_basis') != prior.get('account_basis')):
+            continue
+        plan = current['result']['topup']
+        groups = actions(plan)
+        remaining = group_changes(before, groups)
+        revised = group_changes(original_groups, groups)
+        if (groups.keys() != before.keys() or not remaining or remaining == original_changes
+                or payment_terms(plan) != payment_terms(original_plan)
+                or any(not fields <= original_changes.get(group, set()) or fields & revised.get(group, set())
+                       for group, fields in remaining.items())):
+            continue
+        expected = basket_change(base, successor)
+        if not expected:
+            continue
+        displayed = trading_report.displayed_modules(document)['allocation'].get(subject, '')
+        if expected['after'] not in displayed or change['after'] in displayed:
+            continue
+        for key in report['obligation_ids']:
+            replacement = _by_id(db, key, OBLIGATION)['payload']
+            if (replacement.get('status') == 'DELIVERED' and replacement.get('report_id') == report['report_id']
+                    and replacement.get('destination') == destination and replacement.get('subject') == subject
+                    and replacement.get('decision') == successor_ref and replacement.get('change') == expected):
+                receipt = report['receipt']
+                proof = {'kind': 'BASKET_PARTLY_REVERTED_BEFORE_DISPATCH', 'base_report_id': base['report_id'],
+                         'original': ref, 'replacement': successor_ref, 'replacement_obligation': key,
+                         'report_id': report['report_id'], 'receipt_ref': publication.display(receipt)['record_ref'],
+                         'checked_at': receipt['checked_at']}
+                return notice, None, report, proof, []
+    return None
+
+
 def reconcile_revised_updates(db, destination, at):
     """Resolve a withdrawn update only with both readbacks and proof for every draft member."""
     for item in _records(db, destination):
@@ -4257,7 +4348,10 @@ def reconcile_revised_updates(db, destination, at):
         kind = (item.get('decision') or {}).get('kind')
         try:
             if kind == 'PLAN':
-                resolved = _expired_position_draft(db, item, destination, at)
+                if item['subject'] == trading_policy.POSITION_SUBJECT:
+                    resolved = _expired_position_draft(db, item, destination, at)
+                else:
+                    resolved = _partially_reverted_basket(db, item, destination, at)
             elif kind == 'DECISION' and isinstance(change.get('path'), str) and change['path'].startswith('market.'):
                 resolved = _revision_coverage(db, item, destination, at)
             else:
@@ -4267,8 +4361,10 @@ def reconcile_revised_updates(db, destination, at):
         if not resolved:
             continue
         original, draft, report, proof, allocations = resolved
-        reason = ('Unsent risk window ended, reviewed and replaced by a subsequent displayed hedge'
-                  if kind == 'PLAN' else 'Risk revised before dispatch and independently reassessed in the next confirmed edition')
+        reason = {
+            'BASKET_PARTLY_REVERTED_BEFORE_DISPATCH': 'Unsent basket change partly reverted and its remaining changes were displayed',
+            'POSITION_WINDOW_REPLACED_BEFORE_DISPATCH': 'Unsent risk window ended, reviewed and replaced by a subsequent displayed hedge',
+        }.get(proof.get('kind'), 'Risk revised before dispatch and independently reassessed in the next confirmed edition')
         _put(db, original['object_id'], original, {**item, 'status': 'SUPERSEDED', 'resolution': proof}, reason, active=False)
         for row, coverage in allocations:
             _close_obligation(db, row, publication.display(report['receipt'])['completed_at'], report['report_id'], coverage=coverage)
