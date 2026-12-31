@@ -573,6 +573,74 @@ def _receipt_gaps(ref, pin, stages):
             return
 
 
+def _resolution_scope(portfolio):
+    """One economic decision per use and subject. Conditional sizes do not commit cash."""
+    members = (portfolio.get('choice') or {}).get('members') or {}
+    spot = (portfolio.get('spot_discipline') or {}).get('assessments') or {}
+    reviews = portfolio.get('decision_review')
+    if not members or not isinstance(reviews, dict):
+        return
+    outcomes = {}
+    for name, member in members.items():
+        if member.get('kind') == 'MONTHLY':
+            outcomes['monthly/' + name] = member.get('decision')
+        if member.get('kind') == 'TOPUP':
+            conditional = member.get('conditional_amounts') or {}
+            for group, item in (member.get('groups') or {}).items():
+                decision = item.get('decision')
+                outcomes['topup/' + group] = ('CONDITIONAL' if decision == 'UNRESOLVED'
+                                               and conditional.get(group) is not None else decision)
+    for item in spot.values():
+        for asset in item.get('assets', ()):
+            outcomes['holding/' + asset] = item.get('decision')
+    pending = {k for k, v in outcomes.items() if v == 'UNRESOLVED'}
+    return {'outcomes': outcomes, 'issues': {k: v.get('issue') for k, v in reviews.items()},
+            'mismatched': sorted(pending.symmetric_difference(reviews)),
+            'changed_method': sorted(k for k, v in reviews.items() if v.get('method_changed'))}
+
+
+def _bound_resolutions(db, runs):
+    """Use the exact final signature even on silent runs or when old operation payloads have expired."""
+    from .entities import key
+    from .trading_portfolio import OBJECT_ID
+    targets = {row['run_ref']: row for row in runs if row['natural']
+               and row['stages'].get('portfolio_decision', {}).get('response_source')}
+    if not targets:
+        return
+    marks = ','.join(['%s'] * len(targets))
+    for record in db.rows("SELECT version,digest,source_ref,method_version,known_ms FROM entity_versions "
+                          f"WHERE entity_key=%s AND source_ref IN ({marks}) ORDER BY version DESC",
+                          (key('PLAN', OBJECT_ID), *targets)):
+        row = targets.get(record['source_ref'])
+        if not row or record['method_version'] != row['release']:
+            continue
+        try:
+            portfolio = db.value(record['digest'])['payload']
+        except (FileNotFoundError, Conflict):
+            # This registration stays unverified, independently of its neighbours.
+            continue
+        choice = portfolio.get('choice') or {}
+        bound = {'kind': 'PLAN', 'object_id': OBJECT_ID, 'version': record['version'], 'digest': record['digest']}
+        stage = row['stages']['portfolio_decision']
+        if ('response_needed' not in choice or 'risk' not in choice or
+                identity(bound, choice['response_needed'], choice['risk']) != stage['response_source']):
+            continue
+        if scope := _resolution_scope(portfolio):
+            row['resolution'] = scope
+            if scope['issues'] and not row['stages'].get('open', {}).get('inspection'):
+                # A retrospective comparison never replaces an original inspection.
+                # Use only the decision's own members, market and knowledge time.
+                pressure = []
+                try:
+                    checks = check_decision(db, portfolio, pressure=pressure,
+                                            at=stamp(datetime.fromtimestamp(record['known_ms'] / 1000, JST)))
+                except (FileNotFoundError, Conflict):
+                    scope['recheck'] = {'unavailable': True}
+                else:
+                    scope['recheck'] = {'decision': checks, 'pressure': pressure}
+        del targets[row['run_ref']]
+
+
 def window(db, *, day):
     from .trading import _registered_run
     date = datetime.strptime(day, '%Y-%m-%d').date()
@@ -629,6 +697,7 @@ def window(db, *, day):
         runs.append({'run_ref': ref, 'release': pin.get('commit'), 'natural': natural and complete,
                      'registered_ms': trigger, 'finished_at': pin.get('finished_at'),
                      'active': pin.get('status') == 'ACTIVE', 'gaps': reasons, 'stages': stages})
+    _bound_resolutions(db, runs)
     maintenance = state.get('maintenance', {}).get(day)
     measured = (maintenance or {}).get('capacity')
     # Trigger date and actual receipt date can differ at midnight.
@@ -690,6 +759,69 @@ DAY_GAPS = {'UNVERIFIED_RECEIPTS', 'REPORT_NOT_CONFIRMED', 'NOTIFICATION_UNCONFI
 OCCASIONAL = {'regions_retests', 'forward_outcomes', 'migration_recovery'}
 
 
+def _resolution_counts(ordered):
+    """Count states, not research opportunities. A missing registration never proves recovery."""
+    from collections import Counter
+    by_use = {name: Counter(measured=0, unresolved=0, conditional=0, stalled=0)
+              for name in ('monthly', 'topup', 'holding')}
+    pending, streak, last, previous = {}, Counter(), {}, None
+    missing, mismatches, measured = [], [], 0
+    rechecked, signals, unavailable = 0, {}, []
+    for row in ordered:
+        at = row.get('registered_ms')
+        stage = row['stages'].get('portfolio_decision') or {}
+        scope = row.get('resolution') or {}
+        last = scope.get('outcomes', {})
+        if not last or not previous or not at or at - previous > 5400000:
+            streak.clear()
+        previous = at
+        if not last:
+            if stage:
+                missing.append(at)
+            continue
+        measured += 1
+        recheck = scope.get('recheck')
+        if recheck and recheck.get('unavailable'):
+            unavailable.append(at)
+        elif recheck:
+            rechecked += 1
+            for kind, entries in recheck.items():
+                for reason in entries:
+                    signals.setdefault((kind, reason), []).append(at)
+        if scope['mismatched']:
+            mismatches.append({'registered_ms': at, 'different_review_keys': scope['mismatched']})
+        streak = Counter({k: streak[k]+1 for k, v in last.items() if v == 'UNRESOLVED'})
+        for name, status in last.items():
+            counts = by_use[name.split('/', 1)[0]]
+            counts['measured'] += 1
+            if not status or status == 'UNKNOWN':
+                counts['unknown'] += 1
+                continue
+            counts['conditional'] += int(status == 'CONDITIONAL')
+            if status != 'UNRESOLVED':
+                continue
+            counts['unresolved'] += 1
+            stalled = int(name in stage.get('stalled_checks', ()))
+            counts['stalled'] += stalled
+            item = pending.setdefault(name, {'observations': 0, 'longest_sequence': 0, 'issues': {},
+                                             'stalled': 0, 'method_changes': 0})
+            item['observations'] += 1
+            item['longest_sequence'] = max(item['longest_sequence'], streak[name])
+            issue = scope['issues'].get(name) or 'MISSING_REVIEW'
+            item['issues'][issue] = item['issues'].get(issue, 0) + 1
+            item['stalled'] += stalled
+            item['method_changes'] += int(name in scope['changed_method'])
+    for name, item in pending.items():
+        item['unresolved_at_last_observation'] = (last[name] == 'UNRESOLVED'
+                                                  if last.get(name) not in (None, 'UNKNOWN') else None)
+    return {'bound_portfolios': measured, 'unverified_portfolios': missing,
+            'missing_portfolios': [r.get('registered_ms') for r in ordered if not r['stages'].get('portfolio_decision')],
+            'retrospective': {'checked': rechecked, 'unverified': unavailable,
+                              'signals': [{'kind': key[0], 'reason': key[1], 'registered_ms': times}
+                                          for key, times in sorted(signals.items())]},
+            'by_use': {k: dict(v) for k, v in by_use.items()}, 'subjects': pending, 'mismatches': mismatches}
+
+
 def daily_scope(snapshot, comparison):
     """Expose bounded facts for the original reviewer, never an automatic PASS."""
     from collections import Counter
@@ -704,7 +836,11 @@ def daily_scope(snapshot, comparison):
         blocked.update(('cli_mcp_runtime', 'report_delivery'))
     earlier = {ref:trace for row in rows for ref,trace in
                row['stages'].get('open', {}).get('inspection', {}).get('earlier', {}).items()}
-    for row in sorted(rows, key=lambda r: r.get('registered_ms') or 0):
+    ordered = sorted(rows, key=lambda r: r.get('registered_ms') or 0)
+    resolutions = _resolution_counts(ordered)
+    if resolutions['mismatches']:
+        blocked.add('personal_allocation')
+    for row in ordered:
         stages = row['stages']
         prior = earlier.get(row['run_ref'], {})
         market = {**prior.get('market', {}), **stages.get('market', {})}
@@ -713,6 +849,12 @@ def daily_scope(snapshot, comparison):
             blocked.add('personal_allocation')
         inspection = stages.get('open', {}).get('inspection')
         marks = stages.get('review', {}).get('observations', prior.get('review', []))
+        # Keep legacy activity and inspection counts distinct from a
+        # later read of the choice signed by the original registration.
+        signed_choices = row.get('resolution', {}).get('outcomes', {})
+        if any(k.startswith('holding/') for k in signed_choices):
+            adopted['unresolved_holdings'] = [k.split('/', 1)[1] for k, v in signed_choices.items()
+                                               if k.startswith('holding/') and v == 'UNRESOLVED']
         unresolved = adopted.get('unresolved_holdings', [])
         last_measured = 'unresolved_holdings' in adopted
         counts.update(unresolved)
@@ -764,7 +906,8 @@ def daily_scope(snapshot, comparison):
     needed = {'migration_recovery': change, 'regions_retests': totals['levels'], 'forward_outcomes': sum(benchmarks.values()),
               'prices_history': totals['primary_price_references'], 'personal_allocation': totals['market_bound'],
               'research_corrections': totals['inspected']}
-    return {'prior_measured':len(earlier), 'totals': dict(totals), 'review_outcomes': dict(outcomes), 'benchmarks': dict(benchmarks),
+    return {'prior_measured':len(earlier), 'totals': dict(totals), 'decision_review': resolutions,
+            'review_outcomes': dict(outcomes), 'benchmarks': dict(benchmarks),
             'unresolved_holding_observations': {k:{'observations':v,'longest_sequence':longest[k],
                                                     'unresolved_at_last_observation':bool(streak[k]) if last_measured else None}
                                                 for k,v in counts.items()},
