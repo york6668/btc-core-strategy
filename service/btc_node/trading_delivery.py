@@ -4247,10 +4247,7 @@ def _expired_position_draft(db, item, destination, at):
     return notice, row, report, proof, []
 
 
-def _partially_reverted_basket(db, item, destination, at):
-    """Withdraw an unsent basket alert after its remaining changes were displayed."""
-    from .trading_proportional import actions, group_changes, payment_terms
-
+def _unassigned_basket_notice(db, item):
     subject = item['subject']
     change = item['change']
     ref = item['decision']
@@ -4265,8 +4262,16 @@ def _partially_reverted_basket(db, item, destination, at):
     if not notice['active'] or notice['version'] != 1 or notice['payload'] != item:
         return None
 
-    objects = Entities(db)
-    original = trading_decisions._bound_record(objects, ref)
+    return notice
+
+
+def _basket_alert_basis(db, item, destination):
+    """Prove the original, unassigned alert against the actual prior edition."""
+    notice = _unassigned_basket_notice(db, item)
+    if not notice:
+        return None
+    subject, change = item['subject'], item['change']
+    original = trading_decisions._bound_record(Entities(db), item['decision'])
     prior = original['payload']
     if prior['policy']['kind'] != 'TOPUP' or prior['subject'] != subject:
         return None
@@ -4279,12 +4284,87 @@ def _partially_reverted_basket(db, item, destination, at):
     before = terms.get('groups')
     if not before or not terms.get('payment') or basket_change(base, original) != change:
         return None
+    return notice, base, original
+
+
+def _remaining_basket_change(base, original, successor):
+    """Every surviving change must still have exactly its original value."""
+    from .trading_proportional import actions, group_changes, payment_terms
+
+    prior = original['payload']
+    before = base['allocation_terms'][prior['subject']]['groups']
     original_plan = prior['result']['topup']
     original_groups = actions(original_plan)
     original_changes = group_changes(before, original_groups)
     if before.keys() != original_groups.keys() or not original_changes:
         return None
 
+    current = successor['payload']
+    if (successor['source_ref'] != original['source_ref'] or current['policy'] != prior['policy']
+            or current['market'] != prior['market'] or current.get('account_basis') != prior.get('account_basis')):
+        return None
+    plan = current['result']['topup']
+    groups = actions(plan)
+    remaining = group_changes(before, groups)
+    revised = group_changes(original_groups, groups)
+    if (groups.keys() != before.keys() or not remaining or remaining == original_changes
+            or payment_terms(plan) != payment_terms(original_plan)
+            or any(not fields <= original_changes.get(group, set()) or fields & revised.get(group, set())
+                   for group, fields in remaining.items())):
+        return None
+    return basket_change(base, successor)
+
+
+def draft_basket_revisions(db, destination, run_ref, status, base_id, records):
+    """Select the remaining part for drafting. Neither notice is discharged here."""
+    if (not base_id or status.get('pending') or status.get('reconcile') or status.get('readback_required')
+            or status.get('dispatch_blocked')):
+        return {}
+    due = set(status['due_obligation_ids'])
+    if len(due) < 2:
+        return {}
+    pairs = {}
+    for subject, successor in records.items():
+        if successor['payload']['policy']['kind'] != 'TOPUP' or successor.get('source_ref') != run_ref:
+            continue
+        items = [o for o in status['obligations'] if o.get('subject') == subject and o['obligation_id'] in due
+                 and o.get('destination') == destination and o.get('kind') == 'UPDATE' and o.get('status') == 'OPEN'
+                 and (o.get('change') or {}).get('base_report_id') == base_id]
+        if len(items) != 2:
+            continue
+        latest = trading_decisions.binding(successor)
+        candidates = [o for o in items if o.get('decision') == latest]
+        if len(candidates) != 1:
+            continue
+        new = candidates[0]
+        old = next(o for o in items if o is not new)
+        if (any(o['change'].get('impact') != 'RISK' or 'review' in o['change'] for o in items)
+                or (old.get('decision') or {}).get('version') != successor['version'] - 1):
+            continue
+        try:
+            prior = _basket_alert_basis(db, old, destination)
+            if not prior:
+                continue
+            _, base, original = prior
+            if not (original['known_ms'] <= millis(old['created_at']) <= successor['known_ms']
+                    <= millis(new['created_at'])):
+                continue
+            expected = _remaining_basket_change(base, original, successor)
+            if expected and expected == new['change'] and _unassigned_basket_notice(db, new):
+                pairs[old['obligation_id']] = new['obligation_id']
+        except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+            continue
+    return pairs
+
+
+def _partially_reverted_basket(db, item, destination, at):
+    """Withdraw an unsent basket alert after its remaining changes were displayed."""
+    basis = _basket_alert_basis(db, item, destination)
+    if not basis:
+        return None
+    notice, base, original = basis
+    subject, ref, change = item['subject'], item['decision'], item['change']
+    objects = Entities(db)
     first = millis(item['created_at'])
     for row in _closed_reports(db, destination):
         if row['last_checked_ms'] < first:
@@ -4305,20 +4385,7 @@ def _partially_reverted_basket(db, item, destination, at):
         if not successor_ref:
             continue
         successor = trading_decisions._bound_record(objects, successor_ref)
-        current = successor['payload']
-        if (successor['source_ref'] != original['source_ref'] or current['policy'] != prior['policy']
-                or current['market'] != prior['market'] or current.get('account_basis') != prior.get('account_basis')):
-            continue
-        plan = current['result']['topup']
-        groups = actions(plan)
-        remaining = group_changes(before, groups)
-        revised = group_changes(original_groups, groups)
-        if (groups.keys() != before.keys() or not remaining or remaining == original_changes
-                or payment_terms(plan) != payment_terms(original_plan)
-                or any(not fields <= original_changes.get(group, set()) or fields & revised.get(group, set())
-                       for group, fields in remaining.items())):
-            continue
-        expected = basket_change(base, successor)
+        expected = _remaining_basket_change(base, original, successor)
         if not expected:
             continue
         displayed = trading_report.displayed_modules(document)['allocation'].get(subject, '')

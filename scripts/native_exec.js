@@ -1206,7 +1206,7 @@
             'allocation_correction_due','monthly_comparison_due','first_report_due','daily_due','pending_report_ids','reconcile_report_ids']),
           notices:notices(view).filter(o=>!Object.hasOwn(view.prior_revisions || {},o.obligation_id)),
           ...(view.prior_revisions ? {prior_revisions:view.prior_revisions,
-            revision_note:'同轮保护依据已更新。按新依据选稿，旧项在原清单中保持未结，发布核实后单独处理。'} : {}),
+            revision_note:'同轮保护或补仓依据有修订。按当前项选稿，旧项保持未结，正式实收核实后单独处理。'} : {}),
           due_obligation_ids:view.due_obligation_ids,
           market:w.public?.decision,
           allocation:{...pick(allocation,['portfolio','choice','conclusion','status','unavailable_members']),
@@ -3265,7 +3265,7 @@
       const issues = [];
       const replaced = input.obligation_ids.filter(id=>Object.hasOwn(w.prior_revisions || {},id));
       if (replaced.length)
-        issues.push('保护理由已在同轮修订。核 summary.prior_revisions 后按最新决定选稿，旧项保留至实收核验');
+        issues.push('保护或补仓理由已在同轮修订。核 summary.prior_revisions 后按最新决定选稿，旧项保留至实收核验');
       if (Object.hasOwn(input,'additional_lead') || Object.hasOwn(input,'lead'))
         issues.push('首屏摘录放在 presentation 内，lead 与至多两项 additional_lead 都取 {path,quote}');
       if (Object.hasOwn(input,'change') &&
