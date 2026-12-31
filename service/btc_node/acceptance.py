@@ -240,7 +240,7 @@ def inspect_run(db, *, run_ref):
                 continue
             area = ['report_delivery']
         elif problem in {'REPORT_NOT_CONFIRMED', 'DELIVERY_RECEIPT_MISMATCH', 'DAILY_REPORT_OVERDUE',
-                         'FEEDBACK_OVERDUE'}:
+                         'FEEDBACK_OVERDUE', 'WITHDRAWAL_RECEIPT_MISMATCH'}:
             area = ['report_delivery']
         else:
             # Temporary in-flight work stays on its actual reconciliation path.
@@ -808,6 +808,16 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             n['state'] == 'BLOCKED' or n.get('run_ref') and n['run_ref'] not in (run_ref, active_ref)
             for n in delivery.publication.pending(db, target)):
         errors.append('NOTIFICATION_UNCONFIRMED')
+    withdrawals = []
+    for pointer in snapshot.get('withdrawn_updates', []):
+        try:
+            receipt_check = delivery.withdrawal_receipt(db, pointer, target, pin)
+        except (Conflict, FileNotFoundError, KeyError, TypeError, ValueError):
+            receipt_check = {'status': 'CHECK_ORIGINAL'}
+            if 'WITHDRAWAL_RECEIPT_MISMATCH' not in errors:
+                errors.append('WITHDRAWAL_RECEIPT_MISMATCH')
+        withdrawals.append({'obligation_id': pointer.get('obligation_id') if isinstance(pointer, dict) else None,
+                            **receipt_check})
     context = delivery.context(db, destination=target)
     block = context.get('dispatch_blocked')
     if block:
@@ -830,6 +840,7 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
     if (db.metadata('maintenance.attempt') or {}).get('state') == 'FAILED':
         errors.append('MAINTENANCE_FAILED')
     return {'errors': errors, 'outcome': outcome, 'confirmed': len(receipt['receipt_links']),
+            **({'withdrawals': withdrawals} if withdrawals else {}),
             'published': len(page_notices), 'visible_notices': sum(1 for row in page_notices if (row or {}).get('state') == 'VISIBLE'),
             'notice_states': [(row or {}).get('state', 'NO_RECEIPT') for row in page_notices],
             **({'decision_issues': decision_issues} if decision_issues else {}),

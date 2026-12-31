@@ -4469,6 +4469,11 @@
         throw Error('assess each work.members subject once or explicitly confirm reuse. Missing: ' + missing.join(', '));
       const monthly = new Set(Object.keys(w.members).filter(s=>w.policies?.[s]?.kind==='MONTHLY'));
       const overlays = Object.keys(w.members).filter(s=>!monthly.has(s));
+      for (const [i,edge] of body.interactions.entries()) {
+        if (!overlays.includes(edge.subject) || !Object.hasOwn(w.members,edge.depends_on))
+          issues.push('interactions['+i+'] 的 subject 仅用非定投组 '+overlays.join('、')+
+            '，depends_on 指向本次实际依赖的成员。先独立定投，再核额外投入，保护另行评估');
+      }
       if (!checked && currentReviews?.key===key) {
         for (const issue of portfolioProblems(body,currentReviews))
           if (!issues.includes(issue)) issues.push(issue);
@@ -5037,7 +5042,7 @@
           // Surface the audit and original handoff to the finishing cell.
           // A missing inspection or failed cleanup must remain visible.
           const summary={...terminal,inspection:pick(inspection,['errors','handoff','outcome','open_findings',
-            'reassess_method','decision_rework','operation_id']),receipt_links_status:receipt.receipt_links_status,
+            'reassess_method','decision_rework','withdrawals','operation_id']),receipt_links_status:receipt.receipt_links_status,
             unlinked:receipt.unlinked_report_ids?.length,cleanup:receipt.host_cache?.state};
           return {...result,terminal:summary,...(notification ? {notification} : {})};
         }

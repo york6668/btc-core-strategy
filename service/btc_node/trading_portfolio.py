@@ -1468,6 +1468,14 @@ def _choice_fields(conclusion, arguments):
     if response is not None and type(response) is not bool:
         raise ValueError('assess the need for a portfolio risk response as true, false or null and explain it in risk')
     choice = {k: decisions._text(arguments.get(k), 'joint choice ' + k).strip() for k in CHOICE_FIELDS}
+    # Only strip the renderer's identical full sentence before a new adoption.
+    # Prior decisions, historical report hashes and different judgements stay intact.
+    from .trading_report import RESPONSE_LEADS
+    lead = RESPONSE_LEADS[response]
+    while choice['risk'].startswith(lead):
+        choice['risk'] = choice['risk'][len(lead):].lstrip()
+    if not choice['risk'] or choice['risk'].startswith(tuple(RESPONSE_LEADS.values())):
+        raise ValueError('choice.risk 需给出与 response_needed 一致的实际风险依据，首句由报告生成')
     fields = {}
     for name, value in {'conclusion': conclusion.strip(), **choice}.items():
         if value in fields:

@@ -4248,6 +4248,11 @@ def _expired_position_draft(db, item, destination, at):
 
 
 def _unassigned_basket_notice(db, item):
+    notice = _by_id(db, item['obligation_id'], OBLIGATION)
+    return _original_basket_notice(notice, item)
+
+
+def _original_basket_notice(notice, item):
     subject = item['subject']
     change = item['change']
     ref = item['decision']
@@ -4258,8 +4263,7 @@ def _unassigned_basket_notice(db, item):
             or item['reason'] != change.get('after') or item['trigger_ref'] != ref['digest']
             or item['obligation_id'] != _obligation_id(item)):
         return None
-    notice = _by_id(db, item['obligation_id'], OBLIGATION)
-    if not notice['active'] or notice['version'] != 1 or notice['payload'] != item:
+    if not notice or not notice['active'] or notice['version'] != 1 or notice['payload'] != item:
         return None
 
     return notice
@@ -4267,7 +4271,10 @@ def _unassigned_basket_notice(db, item):
 
 def _basket_alert_basis(db, item, destination):
     """Prove the original, unassigned alert against the actual prior edition."""
-    notice = _unassigned_basket_notice(db, item)
+    return _basket_source(db, item, destination, _unassigned_basket_notice(db, item))
+
+
+def _basket_source(db, item, destination, notice):
     if not notice:
         return None
     subject, change = item['subject'], item['change']
@@ -4362,51 +4369,60 @@ def _partially_reverted_basket(db, item, destination, at):
     basis = _basket_alert_basis(db, item, destination)
     if not basis:
         return None
-    notice, base, original = basis
-    subject, ref, change = item['subject'], item['decision'], item['change']
-    objects = Entities(db)
     first = millis(item['created_at'])
     for row in _closed_reports(db, destination):
         if row['last_checked_ms'] < first:
             break
         report = db.value(row['digest'])['payload']
-        document = report['document']
-        if (row['object_id'] != report['report_id'] or report['status'] != 'DELIVERED'
-                or report['text_match'] != 'EXACT' or report['run_ref'] != original['source_ref']
-                or millis(report['created_at']) < first or document.get('limited') is not False
-                or document.get('purpose') not in ('DAILY', 'UPDATE')
-                or document.get('base_report_id') != base['report_id']
-                or item['obligation_id'] in report['obligation_ids']
-                or not allocation_shown(report, subject)
-                or not _confirmed_edition(db, report, destination, at)):
-            continue
-        successor_ref = next((r for r in report['decisions'] if r['kind'] == ref['kind']
-                              and r['object_id'] == ref['object_id'] and r['version'] > ref['version']), None)
-        if not successor_ref:
-            continue
-        successor = trading_decisions._bound_record(objects, successor_ref)
-        expected = _remaining_basket_change(base, original, successor)
-        if not expected:
-            continue
-        displayed = trading_report.displayed_modules(document)['allocation'].get(subject, '')
-        if expected['after'] not in displayed or change['after'] in displayed:
-            continue
-        for key in report['obligation_ids']:
-            replacement = _by_id(db, key, OBLIGATION)['payload']
-            if (replacement.get('status') == 'DELIVERED' and replacement.get('report_id') == report['report_id']
-                    and replacement.get('destination') == destination and replacement.get('subject') == subject
-                    and replacement.get('decision') == successor_ref and replacement.get('change') == expected):
-                receipt = report['receipt']
-                proof = {'kind': 'BASKET_PARTLY_REVERTED_BEFORE_DISPATCH', 'base_report_id': base['report_id'],
-                         'original': ref, 'replacement': successor_ref, 'replacement_obligation': key,
-                         'report_id': report['report_id'], 'receipt_ref': publication.display(receipt)['record_ref'],
-                         'checked_at': receipt['checked_at']}
-                return notice, None, report, proof, []
+        resolved = _basket_report_proof(db, item, destination, at, basis, row['object_id'], report)
+        if resolved:
+            return resolved
+    return None
+
+
+def _basket_report_proof(db, item, destination, at, basis, report_id, report):
+    notice, base, original = basis
+    subject, ref, change = item['subject'], item['decision'], item['change']
+    objects = Entities(db)
+    first = millis(item['created_at'])
+    document = report['document']
+    if (report_id != report['report_id'] or report['status'] != 'DELIVERED'
+            or report['text_match'] != 'EXACT' or report['run_ref'] != original['source_ref']
+            or millis(report['created_at']) < first or document.get('limited') is not False
+            or document.get('purpose') not in ('DAILY', 'UPDATE')
+            or document.get('base_report_id') != base['report_id']
+            or item['obligation_id'] in report['obligation_ids']
+            or not allocation_shown(report, subject)
+            or not _confirmed_edition(db, report, destination, at)):
+        return None
+    successor_ref = next((r for r in report['decisions'] if r['kind'] == ref['kind']
+                          and r['object_id'] == ref['object_id'] and r['version'] > ref['version']), None)
+    if not successor_ref:
+        return None
+    successor = trading_decisions._bound_record(objects, successor_ref)
+    expected = _remaining_basket_change(base, original, successor)
+    if not expected:
+        return None
+    displayed = trading_report.displayed_modules(document)['allocation'].get(subject, '')
+    if expected['after'] not in displayed or change['after'] in displayed:
+        return None
+    for key in report['obligation_ids']:
+        replacement = _by_id(db, key, OBLIGATION)['payload']
+        if (replacement.get('status') == 'DELIVERED' and replacement.get('report_id') == report['report_id']
+                and replacement.get('destination') == destination and replacement.get('subject') == subject
+                and replacement.get('decision') == successor_ref and replacement.get('change') == expected):
+            receipt = report['receipt']
+            proof = {'kind': 'BASKET_PARTLY_REVERTED_BEFORE_DISPATCH', 'base_report_id': base['report_id'],
+                     'original': ref, 'replacement': successor_ref, 'replacement_obligation': key,
+                     'report_id': report['report_id'], 'receipt_ref': publication.display(receipt)['record_ref'],
+                     'checked_at': receipt['checked_at']}
+            return notice, None, report, proof, []
     return None
 
 
 def reconcile_revised_updates(db, destination, at):
-    """Resolve a withdrawn update only with both readbacks and proof for every draft member."""
+    """Return references to withdrawals committed alongside their supporting evidence."""
+    revisions = []
     for item in _records(db, destination):
         change = item.get('change') or {}
         if (item.get('kind') != 'UPDATE' or item.get('destination') != destination or item.get('status') != 'OPEN'
@@ -4432,12 +4448,53 @@ def reconcile_revised_updates(db, destination, at):
             'BASKET_PARTLY_REVERTED_BEFORE_DISPATCH': 'Unsent basket change partly reverted and its remaining changes were displayed',
             'POSITION_WINDOW_REPLACED_BEFORE_DISPATCH': 'Unsent risk window ended, reviewed and replaced by a subsequent displayed hedge',
         }.get(proof.get('kind'), 'Risk revised before dispatch and independently reassessed in the next confirmed edition')
-        _put(db, original['object_id'], original, {**item, 'status': 'SUPERSEDED', 'resolution': proof}, reason, active=False)
+        closed = _put(db, original['object_id'], original, {**item, 'status': 'SUPERSEDED', 'resolution': proof},
+                      reason, active=False)
+        revisions.append({'obligation_id': closed['object_id'], 'version': closed['version']})
         for row, coverage in allocations:
             _close_obligation(db, row, publication.display(report['receipt'])['completed_at'], report['report_id'], coverage=coverage)
         if draft:
             value = {**draft['payload'], 'status': 'SUPERSEDED', 'superseded_by': report['report_id'], 'resolution': proof}
             _put(db, draft['object_id'], draft, value, reason, active=False, dependencies=_body_dependency(value))
+    return revisions
+
+
+def withdrawal_receipt(db, pointer, destination, pin):
+    """Read the committed withdrawal and the exact replacement. Never count a new dispatch."""
+    key = pointer['obligation_id']
+    row = _by_id(db, key, OBLIGATION)
+    item = row['payload']
+    proof = item.get('resolution') or {}
+    if (row['active'] or row['version'] != pointer['version'] or item['status'] != 'SUPERSEDED'
+            or item['obligation_id'] != key or item['kind'] != 'UPDATE' or item.get('destination') != destination
+            or not millis(pin['started_at']) <= row['known_ms'] <= row['recorded_ms'] <= millis(pin['finished_at'])):
+        raise Conflict('withdrawal binding does not match this execution')
+    kind = proof.get('kind') or proof.get('source')
+    report_id = proof['report_id']
+    edition = _by_id(db, report_id, REPORT)
+    report = edition['payload']
+    if (edition['active'] or report['report_id'] != report_id or report['status'] != 'DELIVERED'
+            or key in report['obligation_ids'] or report['receipt']['checked_at'] != proof['checked_at']
+            or publication.display(report['receipt'])['record_ref'] != proof['receipt_ref']):
+        raise Conflict('withdrawal is not linked to the original replacement receipt')
+    result = {'status': 'SUPERSEDED', 'subject': item['subject'], 'basis': kind,
+              'replacement_report': report_id, 'readback': report['text_match']}
+    if kind == 'BASKET_PARTLY_REVERTED_BEFORE_DISPATCH':
+        first = Entities(db).get('DELIVERY', key, version=1)
+        previous = first['payload']
+        if (row['version'] != 2 or previous.get('status') != 'OPEN'
+                or item != {**previous, 'status': 'SUPERSEDED', 'resolution': proof}):
+            raise Conflict('original alert changed')
+        basis = _basket_source(db, previous, destination, _original_basket_notice(first, previous))
+        verified = basis and _basket_report_proof(db, previous, destination, pin['finished_at'],
+                                                  basis, report_id, report)
+        if not verified or verified[3] != proof:
+            raise Conflict('unverified remainder of withdrawn change')
+        result['replacement_obligation'] = proof['replacement_obligation']
+    elif (kind not in {'POSITION_WINDOW_REPLACED_BEFORE_DISPATCH', 'REVISED_BEFORE_DELIVERY'}
+          or not _confirmed_edition(db, report, destination, pin['finished_at'])):
+        raise Conflict('unverified replacement report')
+    return result
 
 
 def confirmed_updates(db, destination, at, *, confirmed=None):

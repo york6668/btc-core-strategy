@@ -468,10 +468,12 @@ def _item_label(name, item):
     return ''
 
 
+RESPONSE_LEADS = {True: '当前风险需要应对。', False: '当前无需为风险另作调整。', None: '是否需要应对风险仍待核。'}
+
+
 def response_text(choice):
     """Use the author's portfolio judgement. An unchanged holding can imply any of the three."""
-    lead = {True: '当前风险需要应对。', False: '当前无需为风险另作调整。', None: '是否需要应对风险仍待核。'}
-    return lead[choice['response_needed']] + choice['risk'].strip()
+    return RESPONSE_LEADS[choice['response_needed']] + choice['risk'].strip()
 
 
 def _lead_reason(choice, document):

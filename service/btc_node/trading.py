@@ -3730,10 +3730,13 @@ def feedback(db, run, release, action, params):
         refs = snapshot.get('confirmed_reports', [])
         ref = {'report_id': result['report_id'], 'attempt_id': result['receipt']['attempt_id']}
         if not prior and ref not in refs:
-            db.metadata(material_key(run['ref']), {**snapshot, 'confirmed_reports': [*refs, ref]}, write=True)
+            snapshot = {**snapshot, 'confirmed_reports': [*refs, ref]}
+            db.metadata(material_key(run['ref']), snapshot, write=True)
         if not prior and params['action'] == 'CONFIRM':
             if result.get('document', {}).get('purpose') in {'UPDATE', 'DAILY'}:
-                delivery.reconcile_revised_updates(db, target, result['receipt']['checked_at'])
+                if closed := delivery.reconcile_revised_updates(db, target, result['receipt']['checked_at']):
+                    db.metadata(material_key(run['ref']), {**snapshot, 'withdrawn_updates': [
+                        *snapshot.get('withdrawn_updates', []), *closed]}, write=True)
                 delivery.reconcile_covered_updates(db, target, result['receipt']['checked_at'], confirmed=result)
             delivery.reconcile_direction_updates(db, target, result['receipt']['checked_at'], confirmed=result)
         return {**result, 'receipt_link': delivery.receipt_link(result, run['ref'], target),
@@ -5116,7 +5119,8 @@ def assess_feedback(db, run, release, *, outcome, reason, evidence, unchanged_sp
             if outcome != 'EVIDENCE_LIMITED':
                 raise
         else:
-            delivery.reconcile_revised_updates(db, target, run['known_at'])
+            if closed := delivery.reconcile_revised_updates(db, target, run['known_at']):
+                snapshot = {**snapshot, 'withdrawn_updates': [*snapshot.get('withdrawn_updates', []), *closed]}
             delivery.reconcile_covered_updates(db, target, run['known_at'])
             delivery.reconcile_direction_updates(db, target, run['known_at'])
     # A known correction or a new risk is still reportable when another decision lacks evidence.
