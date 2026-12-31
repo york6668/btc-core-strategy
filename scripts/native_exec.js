@@ -3043,28 +3043,50 @@
       if (labels.some(key=>key.length>64)) throw Error('use a shorter public quote label');
       const matched = (view,q) => view.work.live_books?.find(b=>b.symbol===q.symbol &&
         b.currency===q.currency && (b.levels??20)===(q.levels??20) && Date.parse(b.valid_until)>Date.now());
-      const gaps = {};
-      let wrote = false;
+      const gaps = {}, collected = {}, pending = [];
       for (const [i,q] of requests.entries()) {
         const close = q.currency === 'USD' && before.work.regular_closes?.[q.symbol];
         if (close && Date.parse(close.valid_until)>Date.now()) {
           gaps[q.symbol] = 'regular session closed. The latest close is for valuation only';
           continue;
         }
-        if (matched(before,q)) continue;
+        if (!matched(before,q)) pending.push(i);
+      }
+      // Batch only independent research books, after observing the public
+      // clock. A rejected transport is not a collection of missing quotes.
+      if (pending.length===1) {
+        const i=pending[0], q=requests[i];
         try {
-          await put('book_quote',labels[i],q);
-          wrote = true;
+          const row = await put('book_quote',labels[i],q);
+          if (row?.source?.type!=='BLOB' || !/^[a-f0-9]{64}$/.test(row.source.digest))
+            throw error('UNKNOWN','book_quote','取价回执缺原件。核原操作 '+labels[i]+'，禁止重发。');
+          collected[q.symbol] = row.source;
         } catch (err) {
           if (err.state !== 'REJECTED') throw err;
           gaps[q.symbol] = err.message;
         }
+      } else for (let i=0; i<pending.length; i+=16) {
+        const batch = pending.slice(i,i+16).map(index=>requests[index]);
+        const tag = label+'-public-'+(i/16+1);
+        const result = await put('book_quote',tag,{research_quotes:batch});
+        const books=result?.books, failed=result?.gaps;
+        if (!books || !failed || Array.isArray(books) || Array.isArray(failed) ||
+            Object.keys(books).length + Object.keys(failed).length !== batch.length ||
+            batch.some(({symbol:s})=>Object.hasOwn(books,s) === Object.hasOwn(failed,s) ||
+              (Object.hasOwn(books,s) ? books[s]?.type!=='BLOB' || !/^[a-f0-9]{64}$/.test(books[s].digest) :
+                typeof failed[s]!=='string' || !failed[s])))
+          throw error('UNKNOWN','book_quote','批量取价回执不完整。核原操作 '+tag+' 和当前公开表，禁止重发。');
+        Object.assign(collected,books);
+        Object.assign(gaps,failed);
       }
-      const view = wrote ? await get('public') : before;
+      const view = Object.keys(collected).length ? await get('public') : before;
       const books = {};
       for (const q of requests) {
         if (Object.hasOwn(gaps,q.symbol)) continue;
         const book = matched(view,q);
+        if (book && Object.hasOwn(collected,q.symbol) && (!collected[q.symbol]?.digest ||
+            book.source?.digest!==collected[q.symbol].digest))
+          throw error('UNKNOWN','book_quote','当前原件与取价回执不符。核本轮 '+q.symbol+' 的原操作和公开原件。');
         if (book) books[q.symbol] = book;
         else gaps[q.symbol] ??= 'no current offer after collection';
       }

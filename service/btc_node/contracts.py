@@ -384,6 +384,12 @@ TRADING_FIELDS = {
     'book_quote': ({'sell': {'const': True, 'type': 'boolean', 'description': 'Only to compare an existing direct spot balance, including an unvalued holding. '
                               'Bind the main account, confirm capacity, then supply symbol and sell=true.'},
                     'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
+                    'research_quotes': {'type': 'array', 'minItems': 1, 'maxItems': 16,
+                        'description': 'Public comparison before market adoption only. Request separately from other fields. '
+                                       'One original per symbol. Check gaps separately. Use currency USD for a listed '
+                                       'equity, or a complete spot pair with optional levels.',
+                        'items': obj({'symbol': TEXT, 'currency': {'type': 'string', 'enum': ['USD']},
+                                      'levels': {'type': 'integer', 'minimum': 1, 'maximum': 5000}}, ['symbol'])},
                     'funding_basket': {**TEXT, 'description': 'Only for a chosen stablecoin conversion after account binding. '
                                        'Name the active basket with the actual stablecoin symbol to include its missing '
                                        'fee in the next signed read. Omit for indicative quotes.'},

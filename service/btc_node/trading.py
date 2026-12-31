@@ -2673,6 +2673,47 @@ def _record_book(db, run, content, receipt, execution_basis, *, instrument, cont
     return evidence
 
 
+def _research_books(db, run, requests):
+    """Read independent public offers together. Only the writer registers each original."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import binance_prices as prices
+    snapshot = material(db, run)
+    if snapshot.get('market_binding') or snapshot.get('account_snapshot'):
+        raise Conflict('research quotes belong to the public stage before market adoption')
+    if not isinstance(requests, list) or not 1 <= len(requests) <= 16:
+        raise ValueError('select 1 to 16 distinct public quotes')
+    aliases = (snapshot.get('bstocks') or {}).get('spot_pairs') or {}
+    jobs = {}
+    for item in requests:
+        symbol = item.get('symbol') if isinstance(item, dict) else None
+        if (not isinstance(symbol, str) or symbol in jobs or symbol in aliases or symbol == 'BTCUSDT-PERP'):
+            raise ValueError('use each public pair or underlying once and no perpetual or token alias')
+        if item.get('currency') == 'USD':
+            if set(item) != {'symbol', 'currency'} or not re.fullmatch('[A-Z][A-Z0-9.-]{0,15}', symbol):
+                raise ValueError('use the listed symbol and USD only')
+            jobs[symbol] = ('equity/', prices.equity_book, (symbol,))
+        else:
+            levels = item.get('levels', 20)
+            if (item.keys() - {'symbol', 'levels'} or not re.fullmatch('[A-Z0-9]{3,32}', symbol)
+                    or type(levels) is not int or not 1 <= levels <= 5000):
+                raise ValueError('use a native spot pair with optional levels')
+            jobs[symbol] = ('spot/', prices.spot_book, (symbol, levels))
+    closes = prices.regular_closes(snapshot, run['known_at'])
+    gaps = {s: 'regular session closed. The latest close is for valuation only'
+            for s, (kind, _, _) in jobs.items() if kind == 'equity/' and s in closes}
+    books = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        fetches = {s: pool.submit(read, *args) for s, (_, read, args) in jobs.items() if s not in gaps}
+        for symbol, future in fetches.items():
+            try:
+                content, receipt = future.result()
+            except prices.ERRORS as exc:
+                gaps[symbol] = type(exc).__name__ + ': ' + str(exc)[:240]
+                continue
+            books[symbol] = _record_book(db, run, content, receipt, None, instrument=jobs[symbol][0] + symbol)
+    return {'books': books, 'gaps': gaps}
+
+
 def _basket_books(db, run, release, basket):
     """Request public depth only. Keep account terms and the basket out of individual source records."""
     from concurrent.futures import ThreadPoolExecutor
@@ -2982,6 +3023,10 @@ def invoke(db, method, params):
     if action == 'book_quote':
         from .binance_prices import spot_book, equity_book, perpetual_book, regular_closes
         from .trading_hedge import book
+        if 'research_quotes' in params:
+            if params.keys() != {'research_quotes'}:
+                raise ValueError('request public quotes separately from account or execution requests')
+            return _research_books(db, run, params['research_quotes'])
         if 'basket' in params:
             if params.keys() != {'basket'}:
                 raise ValueError('request a direct basket separately from individual symbols and historical comparisons')
@@ -4764,6 +4809,26 @@ def _book_display(doc):
     return {'detail_required': True}
 
 
+def _public_book_rows(db, run, snapshot, rows):
+    for row in rows:
+        request = _read_source(db, row['request_digest'], set()) or {}
+        params = request.get('params') or {}
+        if request.get('method') != 'trading.book_quote' or params.get('run_ref') != run['ref']:
+            continue
+        if params.keys() == {'run_ref', 'research_quotes'}:
+            # The operation contains references, not a second copy of each book.
+            result = _read_source(db, row['result_digest'], set()) or {}
+            for item in params['research_quotes']:
+                symbol = item['symbol']
+                source = (result.get('books') or {}).get(symbol)
+                slot = ('research/equity/' if item.get('currency') == 'USD' else 'research/spot/') + symbol
+                if (source and source == (snapshot.get('latest_books') or {}).get(slot)
+                        and symbol not in (result.get('gaps') or {})):
+                    yield item, {'source': source}
+        elif params.get('symbol') and not params.keys() - {'run_ref', 'symbol', 'currency', 'levels'}:
+            yield params, _read_source(db, row['result_digest'], set()) or {}
+
+
 def _live_books(db, run, snapshot):
     """Locate the same run's already collected public offers. No private executable quotes."""
     now = millis()
@@ -4771,17 +4836,10 @@ def _live_books(db, run, snapshot):
                    "AND operation_id LIKE %s AND finished_ms BETWEEN %s AND %s ORDER BY finished_ms DESC,operation_id",
                    ('hourly:' + run['ref'] + ':book_quote:%', now - 900000, millis(run['known_at'])))
     latest = {}
-    for row in rows:
-        request = _read_source(db, row['request_digest'], set()) or {}
-        params = request.get('params') or {}
-        symbol = params.get('symbol')
-        if (request.get('method') != 'trading.book_quote' or params.get('run_ref') != run['ref']
-                or not symbol or params.keys() - {'run_ref', 'symbol', 'currency', 'levels'}):
-            continue
-        selection = (symbol, params.get('currency'), params.get('levels'))
+    for params, doc in _public_book_rows(db, run, snapshot, rows):
+        selection = (params['symbol'], params.get('currency'), params.get('levels'))
         if selection in latest:
             continue
-        doc = _read_source(db, row['result_digest'], set()) or {}
         source = doc.get('source') or {}
         digest = source.get('digest') if source.get('type') == 'BLOB' else None
         if not digest:
@@ -4791,6 +4849,11 @@ def _live_books(db, run, snapshot):
                 or meta.get('run') != identity(run['ref']) or not meta.get('valid_until')
                 or not source_available(db, run, digest, meta, snapshot=snapshot)):
             continue
+        if 'quote' not in doc:
+            raw = _read_source(db, digest, set())
+            if not raw or raw.get('url') != meta['direct_book_receipt'].get('url'):
+                continue
+            doc = {'quote': raw['content'], 'receipt': meta['direct_book_receipt']}
         latest[selection] = {**{k: v for k, v in params.items() if k != 'run_ref'}, 'source': source,
                              'observed_at': meta['observed_at'], 'valid_until': meta['valid_until'],
                              'received_at': meta['direct_book_receipt']['received_at'], **_book_display(doc)}
