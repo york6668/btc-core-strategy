@@ -1827,6 +1827,8 @@
         ...(row.mark ? {mark:pick(row.mark,['kind','currency','observed_ms','price'])} : {})
       }]));
       return {amounts:Object.keys(allocation),period:scenario.period || screen.period,
+        ...(screen.price_windows ? {price_windows:screen.price_windows,
+          history_use:'定投可选 case.matched_start=起日，horizon 填对应天数，如 90天。固定汇率，以 BTC 和比价涨跌相乘求 BNB。省 returns_pct，另给 costs、cash_pct 和假设备注。独立核当下估值及各档净额。时间窗不给概率。'} : {}),
         ...(Object.keys(allocation).length ? {allocation} : {}),
         ...(Object.keys(legs).length ? {reference:{...pick(scenario,['basis','currency','cash','fx']),legs}} : {}),
         ...(scenario.fund_repricing ? {fund_repricing:scenario.fund_repricing,
@@ -2314,7 +2316,7 @@
           'cases 中 returns_pct 以组内全部资产为键给同期收益百分数，cash_pct 单列。费用用逐档 costs，或收益已扣费时 net_returns=true 并省略 costs。' +
           'comparison_at_price={holding_period,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
-        marginal_risk:'减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
+        marginal_risk:'条件金额填 branches.amount。when 只写可观察的改判条件。同窗价格对照仅核反例，金额首选要能解释当前价相对留现的净差和未估部分门槛。减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
           '仅用 measured_risk_sources 中的实测风险，比较少投部分的同周期得失，说明未估部分达到打平点是否足以改判。足额承受风险写 risk_acceptance 和条件金额。若仅据 OPEN_RISK 的净收益情景减档，核所引资产相对现金的损失及整组少投避损、错过收益两个方向。',
         topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 只交 thesis、value、tradeoff。部分成员已有持有依据时可选 PARTIAL。缺完整净价而有费前或部分测算时可省 value，按实测归入 BEFORE_COSTS 或 COVERED_ONLY。' +
           '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
@@ -3596,7 +3598,17 @@
         invalid.get(reason).push(i+1);
       };
       cases.forEach((row,i)=>{
-        if (!exact(row?.returns_pct,assets) || assets.some(a=>row.returns_pct[a]==null))
+        const table=policy.planning_screen?.price_windows, start=row?.matched_start;
+        if (start!=null) {
+          const sample=typeof start==='string' && Object.hasOwn(table?.samples || {},start) && table.samples[start];
+          if (!sample || row.net_returns || !new RegExp('^'+table.days+'\\s*(?:天|日|days?)$','i').test(
+              String(test.horizon || test.holding_period || '').trim()))
+            issue(i,'matched_start 取本轮 price_windows.samples 起日，horizon 用同样天数，另给 costs');
+          else if (Object.hasOwn(row,'returns_pct') && (!exact(row.returns_pct,assets) ||
+              assets.some(a=>row.returns_pct[a]==null || !Number.isFinite(Number(row.returns_pct[a])) ||
+                Math.abs(Number(row.returns_pct[a])-Number(sample.returns_pct[a]))>0.00000050001)))
+            issue(i,'同窗历史试算可省 returns_pct，不得改写同日原始涨跌');
+        } else if (!exact(row?.returns_pct,assets) || assets.some(a=>row.returns_pct[a]==null))
           issue(i,'returns_pct 按 '+assets.join('、')+' 逐资产填同期总收益率百分数，勿用金额作键，未知收益勿当零');
         if (!row?.assumption?.trim?.() || !row?.cost_basis?.trim?.() || row?.cash_pct==null)
           issue(i,'写清 assumption、同期现金收益 cash_pct 和 cost_basis');
@@ -3610,7 +3622,11 @@
     function netDeparture(policy,result,assets) {
       // Only test directions that are unequivocal at display precision.
       // The service owns the exact decimal paths and the economic decision.
-      const cases=result.comparison_at_price.cases, weights=policy.inputs?.weights || {};
+      const test=result.comparison_at_price, weights=policy.inputs?.weights || {};
+      const cases=Array.isArray(test.cases) ? test.cases.map(row=>{
+        const sample=row?.matched_start && policy.planning_screen?.price_windows?.samples?.[row.matched_start];
+        return sample ? {...row,returns_pct:sample.returns_pct} : row;
+      }) : test.cases;
       const amount=Number(result.amount), full=Number(policy.budget);
       if (!Array.isArray(cases) || !assets?.length || !Object.keys(weights).length ||
           !(0<=amount && amount<full) || !Number.isFinite(full) || contributionCases(policy,result).length) return;

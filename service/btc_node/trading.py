@@ -1321,6 +1321,13 @@ def account_readiness(db, run, release):
             'spot_fees_refresh': fees, 'valuation_products': valuation_products}
 
 
+def _monthly_pair(policy, snapshot, market, account, at):
+    if (policy.get('kind') == 'MONTHLY' and policy.get('currency') in ('USDC','USDT')
+            and set(policy.get('inputs',{}).get('weights',{})) == {'BNB','BTC'}):
+        from .trading_quality import monthly_history
+        return monthly_history(snapshot, market, account, at)
+
+
 def personal_context(db, run, release):
     from . import trading_decisions as decisions, trading_outcomes, trading_proportional
     market, inputs = frozen_market(db, run, with_inputs=True)
@@ -1365,6 +1372,9 @@ def personal_context(db, run, release):
             policy['risk_sources'] = decisions.monthly_risk_sources(inputs, policy)
             from .trading_comparison import planning_screen
             screen = policy['planning_screen'] = planning_screen(policy, inputs, run['known_at'])
+            pair = _monthly_pair(policy, public_snapshot, reference(market), account_ref, run['known_at'])
+            if pair:
+                screen['price_windows'] = {k:pair[k] for k in ('days','samples')}
             stress = residual_test(screen, policy['inputs']['weights'], public_snapshot, run['known_at'])
             if stress:
                 screen['residual_test'] = stress
@@ -1917,6 +1927,10 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     from .trading_comparison import release_depth
     snapshot = material(db, run) if account_ref else {}
     _bind_fund_asks(db, run, snapshot, market, account_ref, scope, market_inputs)
+    for name, candidate in scope.items():
+        pair = _monthly_pair(candidate, snapshot, market, account_ref, run['known_at'])
+        if pair:
+            scope[name] = {**candidate, 'price_windows':pair}
     studies = release_depth(db, run, snapshot, holdings, selected=market_inputs) if account_ref else {}
     discipline = trading_portfolio.holding_discipline(spot_discipline, holdings, market_inputs, scope,
                                                      at=run['known_at'], db=db, run=run, release_tests=studies)

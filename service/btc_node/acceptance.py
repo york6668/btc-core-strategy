@@ -318,7 +318,7 @@ def inspect_run(db, *, run_ref):
                 continue
             area = ['report_delivery']
         elif problem in {'REPORT_NOT_CONFIRMED', 'DELIVERY_RECEIPT_MISMATCH', 'DAILY_REPORT_OVERDUE',
-                         'FEEDBACK_OVERDUE', 'WITHDRAWAL_RECEIPT_MISMATCH'}:
+                         'FEEDBACK_OVERDUE', 'WITHDRAWAL_RECEIPT_MISMATCH', 'REPORT_COPY_REPEATED'}:
             area = ['report_delivery']
         else:
             # Temporary in-flight work stays on its actual reconciliation path.
@@ -331,13 +331,14 @@ def inspect_run(db, *, run_ref):
         # operation expiry. These are rule diagnostics or path names, never
         # a draft, a holding rationale or the underlying evidence body.
         if problem in ('BTC_SPOT_WINDOW_MISMATCH', 'HEDGE_REVIEW_WINDOW_MISMATCH', 'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
-                       'STRESS_RULE_WITHOUT_BASIS',
+                       'STRESS_RULE_WITHOUT_BASIS', 'REPORT_COPY_REPEATED',
                        'REPEATED_REVIEW_WITHOUT_PROGRESS'):
             checks = {'BTC_SPOT_WINDOW_MISMATCH': result.get('spot_issues'),
                       'HEDGE_REVIEW_WINDOW_MISMATCH': result.get('hedge_issues'),
                       'DECISION_REVIEW_FAILED': result.get('decision_issues'),
                       'ALTERNATIVE_REVIEW_FAILED': result.get('alternative_issues'),
                       'STRESS_RULE_WITHOUT_BASIS': result.get('pressure_issues'),
+                      'REPORT_COPY_REPEATED': result.get('copy_issues'),
                       'ISSUER_EVIDENCE_MISMATCH': result.get('issuer_issues'),
                       'REPEATED_REVIEW_WITHOUT_PROGRESS': compared.get('stalled_checks')}[problem]
             if checks:
@@ -1214,6 +1215,18 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
         errors.append('DELIVERY_RECEIPT_MISMATCH')
     if outcome == 'REPORT_REQUIRED' and feedback.get('report_id') not in {r['report_id'] for r in receipt['receipt_links']}:
         errors.append('REPORT_NOT_CONFIRMED')
+    copy_issues = []
+    if inspection is not None:
+        # The current native inspection owns newly published text. Do not
+        # reopen a past delivery during status queries or receipt recovery.
+        from .trading_report import allocation_repetitions
+        for link in receipt['receipt_links']:
+            if link.get('channel') == 'PRIVATE_PAGE':
+                published = Entities(db).get('DELIVERY', link['report_id'])['payload']
+                if published.get('run_ref') == run_ref and published.get('document'):
+                    copy_issues.extend(allocation_repetitions(published['document']))
+        if copy_issues:
+            errors.append('REPORT_COPY_REPEATED')
     page_notices = [delivery.publication.notification(db, item['report_id']) for item in receipt['receipt_links']
                     if item.get('channel') == 'PRIVATE_PAGE']
     if any(not row or row.get('state') != 'VISIBLE' for row in page_notices) or any(
@@ -1255,6 +1268,7 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             **({'withdrawals': withdrawals} if withdrawals else {}),
             'published': len(page_notices), 'visible_notices': sum(1 for row in page_notices if (row or {}).get('state') == 'VISIBLE'),
             'notice_states': [(row or {}).get('state', 'NO_RECEIPT') for row in page_notices],
+            **({'copy_issues': copy_issues} if copy_issues else {}),
             **({'decision_issues': decision_issues} if decision_issues else {}),
             **({'alternative_issues': alternative_issues} if alternative_issues else {}),
             **({'issuer_issues': issuer_issues} if issuer_issues else {}),

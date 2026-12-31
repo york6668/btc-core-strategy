@@ -1485,6 +1485,41 @@ def _return_percent(value):
     return rate
 
 
+def _dated_scenario(case, policy, horizon):
+    """Bind two gross price moves, not an expected return or a settlement price."""
+    start = case.get('matched_start')
+    table = policy.get('price_windows') or {}
+    days = table.get('days')
+    if (not days or set(policy['inputs']['weights']) != {'BNB','BTC'} or
+            policy['currency'] not in ('USDC','USDT') or case.get('net_returns') or
+            not re.fullmatch(str(days)+r'\s*(?:天|日|days?)',horizon.strip(),re.I)):
+        if start is not None:
+            raise ValueError('matched_start 须取本组同期限的已核价格。horizon 用天数和单位，按费前涨跌另给 costs')
+        return case, None
+    rates = case.get('returns_pct')
+    samples = table['samples']
+    def matches(row):
+        if not isinstance(rates,dict) or rates.keys() != row['returns_pct'].keys():
+            return False
+        return all(abs(_return_percent(rates[k])-Decimal(pct)) <= Decimal('0.0000005')
+                   for k,pct in row['returns_pct'].items())
+    if start is None:
+        # A manual case can coincide with a known pair. Describe only the
+        # numerical match, without claiming which research the author used.
+        dates = [d for d,r in samples.items() if matches(r)]
+        if len(dates)!=1:
+            return case, None
+        row = samples[dates[0]]
+        return case, {'from':dates[0], 'to':row['to'], 'days':days, 'basis':'SAME_PRICE_MOVES'}
+    if not isinstance(start,str) or start not in samples:
+        raise ValueError('matched_start 只用本轮 price_windows.samples 的起日。没有同窗记录时另给独立假设')
+    row = samples[start]
+    if 'returns_pct' in case and not matches(row):
+        raise Conflict('所给两项涨跌与 matched_start 原价格不符。同窗试算可省 returns_pct。独立假设不要标为原窗口')
+    return {**case, 'returns_pct':row['returns_pct']}, {
+        'from':start, 'to':row['to'], 'days':days, 'basis':'MATCHED_CHANGES_UNCHANGED_FX'}
+
+
 def _basket_comparison(raw, policy, judgement):
     from .trading_comparison import monthly_outcomes, monthly_paths
     if not isinstance(raw, dict):
@@ -1545,7 +1580,10 @@ def _basket_comparison(raw, policy, judgement):
         if not isinstance(case, dict):
             raise ValueError('each measured scenario needs an assumption and comparable net returns')
         assumption = _text(case.get('assumption'), 'basis and assumptions of the scenario')
-        measured = monthly_outcomes(paths, reference, case)
+        tested, period = _dated_scenario(case, policy, comparison['horizon'])
+        measured = monthly_outcomes(paths, reference, tested)
+        if period:
+            measured['price_window'] = period
         if unranked:
             if 'report_as' in case:
                 raise ValueError('report_as requires a selected and a runner-up amount')
@@ -1591,8 +1629,8 @@ def _monthly_rationale(policy, judgement, reason):
     """Use the actual runner-up, direction, cash return and fees of the frozen decision."""
     comparison = judgement['comparison_at_price']
     runner = judgement['runner_up_amount']
-    values = {case['report_as']: Decimal(case['selected_minus'][runner]['net'])
-              for case in comparison.get('cases', []) if 'report_as' in case}
+    tests = {case['report_as']:case for case in comparison.get('cases', []) if 'report_as' in case}
+    values = {k: Decimal(v['selected_minus'][runner]['net']) for k,v in tests.items()}
     if not values:
         return reason
     if values.keys() != {'BASE', 'STRESS'}:
@@ -1601,9 +1639,55 @@ def _monthly_rationale(policy, judgement, reason):
     if any('基础' in s and '压力' in s and (_monthly_amount_pair(s, unit) or '基础情景净差约' in s)
            for s in re.split(r'[。！？\n]', reason)):
         raise ValueError('remove the hand-written pair of amounts from the rationale when using report_as')
-    scope = '仅按可比部分估算，' if comparison.get('gap') else '同一持有期内，'
-    return (f"{reason} {scope}{judgement['amount']} 相对 {runner} {unit}，"
-            f"基础情景净差约 {values['BASE']:+.2f} {unit}，压力情景约 {values['STRESS']:+.2f} {unit}。")
+    def basis(case):
+        if case.get('net_returns'):
+            return '已扣费'
+        if case.get('costs') and all(Decimal(case['costs'][key]) == 0 for key in (judgement['amount'], runner)):
+            return '费前'
+        return '扣除假定费用后'
+
+    common = basis(tests['BASE']) if basis(tests['BASE']) == basis(tests['STRESS']) else ''
+
+    def outcome(k, label):
+        case = tests[k]
+        if period := case.get('price_window'):
+            label = f"{period['from']} 至 {period['to']}"
+        fee = '' if common else basis(case)
+        return f"{label} {fee}{values[k]:+.2f} {unit}"
+
+    dated = sum(bool(case.get('price_window')) for case in tests.values())
+    scope = '同一持有期内，'
+    if dated:
+        computed = all((case.get('price_window') or {}).get('basis') == 'MATCHED_CHANGES_UNCHANGED_FX'
+                       for case in tests.values())
+        scope = ('按历史涨跌、汇率不变试算，' if computed else
+                 '所标日期为涨跌相同的历史区间。按汇率不变试算，')
+    if comparison.get('gap'):
+        scope = '只比较可估值部分。' + scope
+    return (f"{reason} {scope}{judgement['amount']} 相对 {runner} {unit} 的{common}差额分别为"
+            f"{outcome('BASE', '基础情景')}、{outcome('STRESS', '压力情景')}。")
+
+
+def _current_cash_test(view, choice, full):
+    if not view:
+        return
+    selected, unit = choice['amount'], view.get('currency')
+    trial = selected if selected != '0' else choice['runner_up_amount']
+    delta = ((view.get('full_minus') or {}).get('0') if trial == full else
+             (view.get('partial_minus_cash') or {}).get(trial)) or {}
+    loss = delta.get('loss_test')
+    if not loss or not unit or not delta.get('unvalued'):
+        return
+    names = '、'.join(delta['unvalued'])
+    term = delta.get('horizon_days')
+    horizon = f"{term} 天" if term else '同一持有期'
+    words = (f"按本轮卖盘和同档买卖费率，若 {names} 原价退出，投入 {trial} {unit} 相对留现，"
+             f"{horizon}基础净差 {Decimal(loss['base']['if_flat']):+.2f}、"
+             f"压力净差 {Decimal(loss['adverse']['if_flat']):+.2f} {unit}。")
+    hurdle = delta.get('unvalued_proceeds_to_match') or {}
+    if 'base' in hurdle and Decimal(hurdle['base']) > 0:
+        words += f"基础情景下 {names} 净回款约需 {Decimal(hurdle['base']):.2f} {unit} 才打平。"
+    return words
 
 
 def basket_update(base, payload):
@@ -1980,13 +2064,13 @@ def _monthly_switch_text(choice, unit):
                 f"{b['amount']} {unit} 对应条件为{b['when'].rstrip('。，')}" for b in branches) + '。'
         def switch(branch):
             condition = branch['when'].rstrip('。， ')
-            # Separate the stated trigger from an already supplied action.
-            # Strip only an exact, matching action, never a price or fee in the condition.
-            ending = re.search(r'[，,](?:提高至|降本期为|恢复至?|改为|再重比|降至|上调至|下调至)\s*'
-                               r'([\d,]+(?:\.\d+)?)\s*' + re.escape(unit) + '$', condition)
-            if ending and re.fullmatch(r'\d+(?:,\d{3})*(?:\.\d+)?', ending[1]):
-                if Decimal(ending[1].replace(',', '')) == Decimal(branch['amount']):
-                    condition = condition[:ending.start()]
+            from .trading_report import terminal_amount_action
+            ending = terminal_amount_action(condition, unit)
+            if ending and Decimal(ending['value'].replace(',', '')) == Decimal(branch['amount']):
+                prefix = condition[:ending.start()].rstrip('，, ')
+                if prefix:
+                    action = '重比' if '比' in ending['verb'] else '改为'
+                    return f"{prefix}，{action} {branch['amount']} {unit}"
             return f"{condition}，改为 {branch['amount']} {unit}"
         return '。'.join(switch(b) for b in branches) + '。'
     return ''
@@ -3393,7 +3477,23 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
                                     _evidence(evidence, required=False),
                                     chosen=judgement.get('amount'), runner=judgement.get('runner_up_amount'))
                 _bind_monthly_spot(comparison, view)
-                if not any(c.get('report_as') for c in comparison.get('cases', ())):
+                dated = [c for c in comparison.get('cases', ()) if c.get('price_window')]
+                if dated:
+                    present = {r.get('digest','').removeprefix('sha256:') for r in evidence if r.get('type')=='BLOB'}
+                    evidence = [*evidence, *(r for r in policy['price_windows']['sources']
+                                             if r['digest'].removeprefix('sha256:') not in present)]
+                if any(c.get('report_as') for c in dated):
+                    # Historical changes and a current entry versus retaining
+                    # cash answer different questions. Keep both accountable.
+                    now = _current_cash_test(view, judgement, applied_policy['budget'])
+                    if not now and (view or {}).get('preference'):
+                        now = view['preference'].get('summary')
+                    if not now:
+                        now = planning_summary(study, applied_policy['budget'], chosen=judgement.get('amount'),
+                                               runner=judgement.get('runner_up_amount'))
+                    if now:
+                        judgement['reason'] += ' ' + now
+                elif not any(c.get('report_as') for c in comparison.get('cases', ())):
                     preference = (view or {}).get('preference') or {}
                     explanation = (preference.get('summary') or
                                    (not preference and (view or {}).get('summary')) or

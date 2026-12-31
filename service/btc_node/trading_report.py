@@ -460,6 +460,47 @@ def displayed_modules(document):
     return sections
 
 
+def terminal_amount_action(condition, unit):
+    # Only match a terminal action on this exact conditional
+    # amount. A return threshold, fee or quote is still evidence.
+    return re.search(
+        r'(?:[，,]\s*|(?<=时)|(?<=后))(?P<verb>(?:本期)?(?:提高至|降本期为|恢复至?|改为?|降至|上调至|下调至)'
+        r'|(?:则|才|再)?(?:重比|重新比较|改比|比较)(?:足额)?)\s*'
+        r'(?P<value>\d+(?:,\d{3})*(?:\.\d+)?)\s*' + re.escape(unit) + '$', condition)
+
+
+def allocation_repetitions(document):
+    """Inspect only visible allocation lines. Do not compare different groups or the lead."""
+    from .trading_proportional import action_text
+    allocation = displayed_modules(document)['allocation']
+    issues = []
+    for item, term in document.get('allocation_terms', {}).items():
+        text = allocation.get(item, '')
+        if term.get('kind') == 'MONTHLY' and (unit := term.get('currency')):
+            for match in re.finditer(r'[，,]\s*改为\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*'
+                                     + re.escape(unit) + r'(?=[。！？\n]|$)', text):
+                action = terminal_amount_action(text[:match.start()].rstrip(), unit)
+                if action and Decimal(action['value'].replace(',', '')) == Decimal(match[1].replace(',', '')):
+                    issues.append(f'allocation.{item} 同一条件重复改到同一金额')
+                    break
+        if term.get('kind') != 'TOPUP':
+            continue
+        markers = []
+        for group, row in term['groups'].items():
+            head = action_text(row) + '。'
+            if text.count(head) == 1:
+                markers.append((text.index(head), group))
+        if len(markers) != len(term['groups']):
+            continue
+        markers.sort()
+        for (start, group), (end, _) in zip(markers, markers[1:] + [(len(text), None)]):
+            units = [line.strip() for line in sentences(text[start:end])]
+            if any(units[i:i+n] == units[i+n:i+2*n]
+                   for i in range(len(units)) for n in range(1, (len(units)-i)//2 + 1)):
+                issues.append(f'allocation.{item}.{group} 同一补仓理由连续出现')
+    return issues
+
+
 def _item_label(name, item):
     if name == 'market':
         return '**' + MARKET_LABELS[item] + '**　'

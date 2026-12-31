@@ -2919,6 +2919,28 @@ def scenario_text(group, *, decision_only=False):
             f"压力情景相差 {Decimal(diff[stress]):+.2f} U。")
 
 
+def _basket_explanation(row):
+    """Join only this basket's own complete passages, in decision order."""
+    from .trading_report import exact_passage
+    explanation = row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']
+    parts = [explanation]
+    if row.get('exception'):
+        parts.append(row['exception']['flip'])
+    economics = row.get('economics') or {}
+    if economics.get('direction_basis') and economics['direction'] not in ('UNKNOWN', 'UNRESOLVED'):
+        parts[:0] = [row['reason'], economics['tradeoff']]
+    trigger = row['reconsider_when']
+    # A reason may also be the first sentence(s) of the full trade-off.
+    # Keep the larger passage intact, including the opposing argument.
+    parts = list(dict.fromkeys(parts))
+    if any(trigger.startswith(p) and exact_passage(trigger, p) for p in parts):
+        parts.append(trigger)
+    parts = list(dict.fromkeys(parts))
+    text = ' '.join(p for p in parts if not any(
+        len(other)>len(p) and exact_passage(other,p) for other in parts))
+    return text
+
+
 def summary(choice):
     plan = choice['topup']
     group_actions = actions(plan)
@@ -2936,24 +2958,20 @@ def summary(choice):
                      + ('、'.join(pending) + '的金额尚未确定，未计入合计。' if pending else ''))
     from .trading_report import exact_passage
     for key, row in plan['groups'].items():
-        explanation = row['gap'] if row['decision'] == 'UNRESOLVED' else row['reason']
-        if check := row.get('exception'):
-            explanation = ' '.join(dict.fromkeys((explanation, check['flip'])))
+        explanation = _basket_explanation(row)
         trigger = row['reconsider_when']
-        # A longer condition can begin with the whole barrier. Keep the
-        # full condition in place, including the evidence still required.
-        if trigger.startswith(explanation) and exact_passage(trigger, explanation):
-            explanation = trigger
-        economics = row.get('economics') or {}
-        if economics.get('direction_basis') and economics['direction'] not in ('UNKNOWN', 'UNRESOLVED'):
-            explanation = ' '.join(dict.fromkeys((row['reason'], economics['tradeoff'], explanation)))
-        paragraph = action_text(group_actions[key]) + '。' + explanation + scenario_text(row, decision_only=True)
+        paragraph = action_text(group_actions[key]) + '。' + explanation
+        detail = scenario_text(row, decision_only=True)
+        if detail and not exact_passage(explanation,detail):
+            paragraph += ' ' + detail
         # A group may already explain exactly what evidence would change its
         # assessment. A substring, another group's text or a trial cannot
         # substitute for this group's full condition.
         if not (exact_passage(explanation, trigger) and exact_passage(paragraph, trigger)):
             paragraph += ' ' + trigger
         lines.append(paragraph)
+    groups = lines
+    lines = []
     combined = plan.get('combined') or {}
     if 'room_after_next' in combined and sum(row['decision'] == 'BUY' for row in plan['groups'].values()) > 1:
         lines.append(f"按各组同时再补的情景，两币合计余 {Decimal(combined['room_after_next']):.2f} U。")
@@ -2961,4 +2979,4 @@ def summary(choice):
             lines.append(f"合并存量及未结风险后，两批压力情景尚余 {Decimal(combined['loss_room_usd']):.2f} USD 风险余力。")
     lines.extend(required_clauses(plan))
     lines.append(plan['retention_reason'])
-    return ' '.join(line for line in lines if line)
+    return '\n\n'.join([*groups, ' '.join(line for line in lines if line)])

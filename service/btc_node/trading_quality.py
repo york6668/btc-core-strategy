@@ -2605,23 +2605,46 @@ def _aligned_changes(case, quoted, history):
     legs = case.get('leg_values') or {}
     fees = case.get('charges') or {}
     terms = case.get('exit_terms') or {}
+    days = history.get('horizon_days')
+    if (quoted.get('horizon_days') != days or days != case.get('horizon_days') or not case.get('depth_covers_size')
+            or set(fills) != pair or set(terms) != pair or set(legs) != pair
+            or not quoted.get('loss_test') or not fees.get('received_fees')):
+        return
+    flat = _flat_exits(case, quoted, all_legs=True)
+    changes = _matched_windows(history)
+    if not flat or not changes:
+        return
+    debit = Decimal(quoted['debit'])
+    checks = history['direction_checks']
+    def display(d):
+        return dec._amount_text(d.quantize(Decimal('0.000001')))
+
+    observations = []
+    for start, end, btc, relative in changes:
+        net_at_flat_btc = flat['BTC'] + flat['BNB'] * relative
+        if net_at_flat_btc <= 0:
+            return
+        observations.append({'from': start, 'to': end,
+            'btc_pct': display((btc-1)*100), 'ratio_pct': display((relative-1)*100),
+            'btc_to_tie_pct': display((debit/net_at_flat_btc-1)*100),
+            'if_btc_flat': display(net_at_flat_btc-debit),
+            'joint_net': display(net_at_flat_btc*btc-debit)})
+    return {'basis': 'MATCHED_CHANGES_UNCHANGED_FX', 'currency':unit, 'amount':quoted['amount'],
+            'horizon_days':days, 'rows':observations,
+            'by_filter':[c['starts'] for c in checks]}
+
+
+def _matched_windows(history):
+    """Only the aligned prices are shared. Cash, costs and quantities are separate."""
     src = history.get('sources') or []
     days = history.get('horizon_days')
     checks = history.get('direction_checks') or []
     by_date = history.get('windows') or []
     current = (history.get('current') or {}).get('from')
-    if (not current or not by_date or not checks or not days or quoted.get('horizon_days') != days
-            or days != case.get('horizon_days') or not case.get('depth_covers_size')
-            or set(fills) != pair or set(terms) != pair or set(legs) != pair
-            or not quoted.get('loss_test') or not fees.get('received_fees')
+    if (not current or not by_date or not checks or type(days) is not int or days <= 0
             or any(s.get('type') != 'BLOB' or not s.get('digest') for s in src)
-            or len({s['digest'] for s in src}) != len(src) or len(src) < 2):
+            or len({s['digest'] for s in src}) != len(src) or len(src)<2):
         return
-    # At a verified proportional exit rate the paid net varies linearly.
-    flat = _flat_exits(case, quoted, all_legs=True)
-    if not flat:
-        return
-    debit = Decimal(quoted['debit'])
     # A row can enter several direction filters. Use each dated pair once.
     if any(check.get('count') != len(set(check.get('starts', ())))
            or check.get('count') != len(check.get('starts', ())) for check in checks):
@@ -2630,9 +2653,6 @@ def _aligned_changes(case, quoted, history):
     windows = {w['from']: w for w in by_date}
     if not starts or not starts <= windows.keys() or len(windows) != len(by_date):
         return
-    def display(d):
-        return dec._amount_text(d.quantize(Decimal('0.000001')))
-
     observations = []
     last_end = None
     for start in sorted(starts):
@@ -2647,17 +2667,35 @@ def _aligned_changes(case, quoted, history):
         if not all(v.is_finite() and v > 0 for v in (b0,b1,r0,r1)):
             return
         btc, relative = b1 / b0, r1 / r0
-        net_at_flat_btc = flat['BTC'] + flat['BNB'] * relative
-        if net_at_flat_btc <= 0:
+        observations.append((start,end,btc,relative))
+    return observations
+
+
+def monthly_history(snapshot, market, account, at):
+    """Unlevered paired returns for dated scenarios, without using the top-up decision."""
+    if (not account or not market or snapshot.get('account_snapshot') != account or
+            snapshot.get('market_binding') != market):
+        return
+    try:
+        series = snapshot['holding_inputs']['BNB']['relative_history']
+        if (date.fromisoformat(series['current']['from']) > utc(at).date() or
+                any(not re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}', s['digest']) for s in series['sources'])):
             return
-        observations.append({'from': start, 'to': end,
-            'btc_pct': display((btc-1)*100), 'ratio_pct': display((relative-1)*100),
-            'btc_to_tie_pct': display((debit/net_at_flat_btc-1)*100),
-            'if_btc_flat': display(net_at_flat_btc-debit),
-            'joint_net': display(net_at_flat_btc*btc-debit)})
-    return {'basis': 'MATCHED_CHANGES_UNCHANGED_FX', 'currency':unit, 'amount':quoted['amount'],
-            'horizon_days':days, 'rows':observations,
-            'by_filter':[c['starts'] for c in checks]}
+        rows = _matched_windows(series)
+        if not rows:
+            return
+        def percent(v):
+            return ((v-1)*100).quantize(Decimal('0.000001'))
+        samples = {}
+        for start, end, btc, relative in rows:
+            # Use the displayed price moves as published. Retain their
+            # product without further rounding, independently of lot fills.
+            b, r = percent(btc), percent(relative)
+            samples[start] = {'to':end, 'ratio_pct':dec._amount_text(r),
+                              'returns_pct':{'BTC':dec._amount_text(b), 'BNB':dec._amount_text(b+r+b*r/100)}}
+        return {'days':series['horizon_days'], 'samples':samples, 'sources':series['sources']}
+    except (KeyError, ValueError, AttributeError, TypeError, DecimalException):
+        return
 
 
 def _relative_cash_test(case, history, scenarios):
