@@ -29,11 +29,17 @@ def reference_mark(db, valuation, at):
         return None
     asset = assets[0]
     try:
-        price = dec._decimal(ref['quote'], 'research price')
+        # A labelled raw quote must still match the original ETF field.
+        # Do not extract arbitrary numbers from narrative or executable quotes.
+        labelled = asset in PUBLIC_FUNDS and re.fullmatch(
+            r'"regularMarketPrice"\s*:\s*((?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)', str(ref['quote']))
+        price = dec._decimal(labelled[1] if labelled else ref['quote'], 'research price')
         if price <= 0:
             return None
         url, content, received = _public_history(db, ref['source'], valuation['evidence'], millis(at))
         link = urlsplit(url)
+        if labelled and url != fund_url(asset):
+            return None
         if asset in PUBLIC_FUNDS and url == fund_url(asset):
             series, = content['chart']['result']
             meta = series['meta']
@@ -43,6 +49,8 @@ def reference_mark(db, valuation, at):
                 return None
             regular = Decimal(str(meta['regularMarketPrice']))
             if regular != price:
+                if labelled:
+                    return None
                 last = series['indicators']['quote'][0]['close'][-1]
                 tick = Decimal(1).scaleb(-meta['priceHint'])
                 if last != price or abs(price - regular) > tick / 2:
@@ -550,6 +558,95 @@ def _read(db, term, sources, at):
         dec._text(term.get('unit'), 'original measurement unit')
 
 
+def _fund_distribution(db, asset, observation, history, snapshot, at):
+    """Bind an elected cash observation to the dated event in the same adjusted series."""
+    from .binance_prices import fund_url, fund_observations
+    from .codec import utc
+    source = history.get('periods_source') or history.get('source')
+    if (not source or source.get('type') != 'BLOB' or observation.get('source') != source
+            or not history.get('distributions')):
+        raise Conflict('use a verified distribution from this fund and series')
+    digest = source['digest'].removeprefix('sha256:')
+    meta = db.metadata('trading.public.' + digest) or {}
+    if meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest:
+        raise Conflict('use the registered public series for this fund')
+    proof = db.value(digest)
+    if (proof.get('url') != fund_url(asset) or not proof.get('known_at')
+            or any(meta.get(k) != proof.get(k) for k in ('known_at','observed_at'))
+            or proof.get('observed_at') != proof['known_at'] or millis(proof['known_at']) > millis(at)):
+        raise Conflict('the fund or time of the original payment record differs')
+    original = fund_observations(asset, {**proof, 'retrieved_at':proof['known_at']}, snapshot['public_cutoff'])
+    through = history.get('periods_through') or history.get('last_session')
+    events = original.get('distributions') or []
+    if (not through or through > utc(at).date().isoformat() or not events
+            or through != (original.get('periods_through') or original.get('last_session'))
+            or events != history['distributions']):
+        raise Conflict('reconcile the distribution and the last completed day of the adjusted series')
+    latest = events[-1]
+    if (latest['ex_date'] > through or any(r['ex_date'] >= latest['ex_date'] for r in events[:-1])
+            or Decimal(str(latest['amount_usd_per_share'])) <= 0):
+        raise Conflict('use one verified ex-date and a positive cash amount per share')
+    selected = {'source': source, 'metric': 'amount_usd_per_share', 'ex_date': latest['ex_date'],
+                'value': dec._amount_text(Decimal(str(latest['amount_usd_per_share'])))}
+    calculated = {**selected, 'unit': 'USD_PER_SHARE'}
+    if observation not in (selected, calculated):
+        raise Conflict('use h.inputs(v).distributions for the same ex-date and amount per share')
+    return calculated
+
+
+def fund_price_issue(db, asset, observation, history):
+    """A literal labelled price is still a price. Restrict the check to the actual price series."""
+    if not history or not isinstance(observation, dict) or set(observation) != {'source', 'quote'}:
+        return
+    source = observation['source']
+    if not isinstance(source, dict) or source.get('type') != 'BLOB':
+        return
+    raw = str(observation['quote']).strip()
+    labelled = re.search(r'"(?:regularMarketPrice|regularMarketPreviousClose|chartPreviousClose|previousClose|close|adjclose)"\s*:', raw)
+    scalar = re.fullmatch(r'[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[Ee][+-]?\d+)?%?', raw)
+    if not labelled and not scalar:
+        return
+    entry = history.get('source')
+    periods = history.get('periods_source') or entry
+
+    def same(row):
+        return bool(row and (source == row or (isinstance(source.get('digest'), str) and
+                    source['digest'].removeprefix('sha256:') == row.get('digest','').removeprefix('sha256:'))))
+
+    number = Decimal(raw.rstrip('%').replace(',', '')) if scalar else None
+    closes = (history.get('close_usd'), (history.get('regular_close') or {}).get('price_usd'))
+    is_close = labelled or any(p is not None and number == Decimal(str(p)) for p in closes)
+    current = same(entry) or same(periods)
+    if not current and re.fullmatch(r'(?:sha256:)?[a-f0-9]{64}', str(source.get('digest'))):
+        # A previous series may be cited after the close has changed. Compare
+        # against that receipt, not an unrelated issuer or today's close.
+        from .binance_prices import fund_url
+        import json
+        digest = source['digest'].removeprefix('sha256:')
+        meta = db.metadata('trading.public.' + digest) or {}
+        if meta.get('provider') != 'PUBLIC_SOURCE_RETRIEVAL' or meta.get('digest') != digest:
+            return
+        original = db.value(digest)
+        if original.get('url') != fund_url(asset):
+            return
+        try:
+            series, = json.loads(original['content'], parse_float=Decimal)['chart']['result']
+            if series['meta']['symbol'] != asset:
+                return
+            marks = (series['meta']['regularMarketPrice'], series['indicators']['quote'][0]['close'][-1])
+            is_close = labelled or number in marks
+            current = True
+        except (ValueError, KeyError, IndexError, TypeError):
+            return
+    if current and is_close:
+        return '基金收盘仅用于比价。持有依据用发行人事实、实际除息或黄金实际利率。分派可用 h.inputs(v).distributions.' + asset
+    period = (history.get('periods') or [{}])[0]
+    if (same(periods) and period.get('total_return_pct') is not None and number is not None
+            and number == Decimal(str(period['total_return_pct']))):
+        return ('复权回报已按同窗核算为 historical_comparison，不是原文逐字引用。'
+                '请引独立持有事实。黄金可核 FRED 原件的 real_yield')
+
+
 def holding_measurement(db, assets, observation, snapshot, raw_drivers, at):
     """Recognize only exact, current calculated observations. Quotes remain literal elsewhere."""
     if len(assets) != 1 or not snapshot:
@@ -561,22 +658,10 @@ def holding_measurement(db, assets, observation, snapshot, raw_drivers, at):
         from .trading_macro import checked_real_yield
         return checked_real_yield(db, observation, at)
     history = (snapshot.get('fund_histories') or {}).get(asset)
-    if history and set(observation) == {'source', 'quote'}:
-        # The price for entering a fund is not evidence of a distribution,
-        # of gold demand or of a change in the cost of holding it.
-        raw = str(observation['quote']).strip().replace(',', '')
-        if re.fullmatch(r'[+-]?\d+(?:\.\d+)?%?', raw):
-            number = Decimal(raw.rstrip('%'))
-            closes = (history.get('close_usd'), (history.get('regular_close') or {}).get('price_usd'))
-            if (observation['source'] == history.get('source')
-                    and any(price is not None and number == Decimal(str(price)) for price in closes)):
-                raise Conflict('基金收盘仅用于比价。持有依据引用除息记录、发行人原件或黄金的 FRED real_yield，说明传导')
-            period = (history.get('periods') or [{}])[0]
-            if (observation['source'] == (history.get('periods_source') or history.get('source'))
-                    and period.get('total_return_pct') is not None
-                    and number == Decimal(str(period['total_return_pct']))):
-                raise Conflict('复权回报已按同窗核算为 historical_comparison，不是原文逐字引用。'
-                               '请引独立持有事实。黄金可核 FRED 原件的 real_yield')
+    if observation.get('metric') == 'amount_usd_per_share':
+        return _fund_distribution(db, asset, observation, history or {}, snapshot, at)
+    if issue := fund_price_issue(db, asset, observation, history):
+        raise Conflict(issue)
     if asset == 'BTC':
         series, metric, currency = 'realized_cost', 'implied_realized_price_usd', 'USD_PER_BTC'
     elif asset == 'BNB':

@@ -711,8 +711,26 @@ def _review_notice(document, path, marked):
     return note
 
 
+def _common_expiry(document, sections):
+    # Keep per-item warnings whenever the items do not share the same
+    # review state, marking time and elapsed validity window.
+    if not (document.get('limited') and document.get('event_first') and document.get('pending_before_text')):
+        return
+    paths = {name + '.' + item for name, rows in sections.items() for item in rows}
+    pending = document['pending_review']
+    if (not paths or paths != pending.keys() or set(pending.values()) != {document['assessed_at']}
+            or not all(document['judgement_times'].get(path) for path in paths)):
+        return
+    ends = {document.get('valid_until', {}).get(path) for path in paths}
+    if len(ends) == 1:
+        end, = ends
+        if end and utc(end) <= utc(document['assessed_at']):
+            return end
+
+
 def render(document):
     sections = displayed_modules(document)
+    common_end = _common_expiry(document, sections)
     moment = _display_time(document['assessed_at'])
     if document['limited']:
         heading = '公开风险更新于 ' + moment
@@ -720,7 +738,7 @@ def render(document):
         if document.get('pending_before_text'):
             if last_review:
                 heading += '。组合底稿评估于 ' + _display_time(last_review)
-            heading += '。待复评的原文仅供回顾。'
+            heading += '。' if common_end else '。待复评的原文仅供回顾。'
         elif last_review:
             heading += '。其余判断沿用 ' + _display_time(last_review) + ' 的组合评估。'
     else:
@@ -762,6 +780,10 @@ def render(document):
                 parts.append(_item_label(name, item) + lead['quote'])
             if document.get('decision_display'):
                 featured.setdefault(lead['path'], []).append(lead['quote'])
+    if common_end:
+        parts.append('**以下为上次判断，已于 ' + _display_time(common_end) + ' 全部到期。** '
+                     '六个模块仅供回顾，仓位和报价仅对应原采纳时点。当前组合需重新评估。')
+    prior_time = None
     for name, (title, items) in SECTIONS.items():
         parts.append('## ' + title)
         if name == 'allocation' and not document['limited'] and joint and joint.get('placement', 'allocation') == 'allocation':
@@ -777,7 +799,12 @@ def render(document):
                 continue
             paragraph = _item_label(name, item) + passage
             if marked:
-                if document.get('pending_before_text'):
+                if common_end:
+                    source_at = _display_time(document['judgement_times'][path])
+                    if source_at != prior_time:
+                        paragraph = '**原判断 · ' + source_at + '**　' + paragraph
+                        prior_time = source_at
+                elif document.get('pending_before_text'):
                     parts.append(_review_notice(document, path, marked))
                 elif 'judgement_times' in document:
                     source_at = document['judgement_times'].get(name + '.' + item)
@@ -904,6 +931,8 @@ def compose(base, changes, assessed_at, position_line=None, limited=False, *, me
                 'assessed_at': assessed_at, 'reviewed_at': (base or {}).get('reviewed_at') if limited else assessed_at,
                 'limited': limited, 'seeded': seeded or not limited, 'member_order': order,
                 'pending_review': pending, 'risk_updates': updates, 'judgement_times': judgement_times}
+    if limited:
+        document['event_first'] = True
     if pending:
         # Re-render previously frozen editions with their original notice placement.
         document['pending_before_text'] = True

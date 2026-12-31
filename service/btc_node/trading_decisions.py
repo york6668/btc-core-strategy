@@ -2788,6 +2788,9 @@ def _valuation(database, name, terms, condition_ids, evidence, theses=None, *, a
         item['value_zone'] = _value_zone(terms['value_zone'])
     if mark := trading_valuation.reference_mark(database, item, at):
         item['reference_mark'] = mark
+    elif (reference and len(item['assets']) == 1 and item['assets'][0] in ((snapshot or {}).get('fund_histories') or {})
+          and '"regularMarketPrice"' in reference['quote']):
+        raise Conflict('核该基金收盘字段的原件、价格和时间。可用 h.inputs(v).closes[代码]，并在 basis 保留原文价格')
     return item
 
 
@@ -3166,9 +3169,7 @@ def _flat_hedge_focus(result, judgement):
     focus = result.get('report_focus')
     if focus is None:
         focus = {'reason': judgement['reason'], 'reassess_when': judgement['risk']}
-        reason_sources = (selected,)
-    else:
-        reason_sources = (selected, judgement['reason'])
+    reason_sources = (selected, judgement['reason'])
     if (not isinstance(focus, dict) or set(focus) != {'reason', 'reassess_when'}
             or not any(exact_passage(source, focus['reason']) for source in reason_sources)
             or not exact_passage(judgement['risk'], focus['reassess_when'])):

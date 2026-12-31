@@ -69,6 +69,12 @@ def live_premises(db, run, snapshot, record):
                                                        else 'SOURCE_UNAVAILABLE')
                 if status[digest]:
                     withdrawn[key] = status[digest]
+        if 'holding_case' not in withdrawn:
+            from .trading_valuation import fund_price_issue
+            assets = row.get('assets') or [name]
+            history = (snapshot.get('fund_histories') or {}).get(assets[0]) if len(assets) == 1 else None
+            if history and fund_price_issue(db, assets[0], (row.get('holding_case') or {}).get('observation'), history):
+                withdrawn['holding_case'] = 'USE_INDEPENDENT_HOLDING_EVIDENCE'
         if not withdrawn:
             continue
         if 'holding_case' in withdrawn:
@@ -432,7 +438,8 @@ def _independent_market_checks(db, run, snapshot, body):
         case = item.get('holding_case')
         obs = case.get('observation') if isinstance(case, dict) else None
         if (isinstance(assets, list) and len(assets) == 1 and isinstance(assets[0], str)
-                and assets[0] in histories and isinstance(obs, dict) and set(obs) == {'source', 'quote'}):
+                and assets[0] in histories and isinstance(obs, dict)
+                and (set(obs) == {'source', 'quote'} or obs.get('metric') == 'amount_usd_per_share')):
             checks['valuations.' + name] = lambda a=assets, o=obs: holding_measurement(
                 db, a, o, snapshot, None, run['known_at'])
     return checks

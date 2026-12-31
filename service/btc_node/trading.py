@@ -3754,6 +3754,54 @@ def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, b
             'obligation_ids': sorted(obligations), 'decisions': decisions}
 
 
+def _unsent_risk(status, item):
+    return bool(not status.get('dispatch_blocked') and not status.get('readback_required')
+                and item.get('support') and item.get('document', {}).get('limited') and item.get('publication')
+                and item.get('receiver', item['destination']) == status.get('receiver')
+                and item['status'] == 'PENDING' and item['attempt_count'] == 0 and item['attempt'] is None
+                and not any(item.get(k) for k in (
+                    'superseded_by', 'unconfirmed', 'receipt', 'transport', 'partial_readback')))
+
+
+def _prior_risk(status, run):
+    # Only a newly adopted full review can replace this unattempted draft.
+    if len(status.get('pending', ())) != 1 or status.get('reconcile'):
+        return
+    old, = status['pending']
+    if (old['run_ref'] != run['ref'] and _unsent_risk(status, old)
+            and old['obligation_ids'] and set(old['obligation_ids']) <= set(status['due_obligation_ids'])):
+        return {k: old[k] for k in ('report_id', 'obligation_ids', 'reason', 'support', 'created_at')}
+
+
+def _risk_publication(status, run, snapshot):
+    """Return only dispatch metadata for a live, reviewed public risk edition.
+
+    Keep inherited personal text out of the unadopted view. An actual
+    attempt must still pass the original destination and publication checks.
+    """
+    assessment = snapshot.get('feedback_assessment') or {}
+    if not snapshot.get('market_binding') or assessment.get('outcome') != 'REPORT_REQUIRED':
+        return
+    pending = [p for p in status.get('pending', ()) if p['report_id'] == assessment.get('report_id')]
+    if len(pending) != 1:
+        return
+    item, = pending
+    support = item.get('support') or {}
+    if (item['run_ref'] != run['ref'] or item.get('feedback_assessment') != assessment
+            or not support.get('valid_until') or millis(support['valid_until']) <= millis(run['known_at'])
+            or not _unsent_risk(status, item)):
+        return
+    return {'receiver': status['receiver'], 'draft': {k: item[k] for k in (
+        'report_id', 'run_ref', 'status', 'attempt_count', 'attempt', 'publication', 'body_hash')}}
+
+
+def _own_display(status, snapshot):
+    last = status.get('last_delivered') or {}
+    if last.get('receipt_ref') and any(item['report_id'] == last['report_id']
+                                        for item in snapshot.get('confirmed_reports', ())):
+        return {k: last[k] for k in ('report_id', 'receipt_ref')}
+
+
 def feedback(db, run, release, action, params):
     from . import trading_delivery as delivery, trading_risk_seed
     target = destination(db)
@@ -3875,9 +3923,14 @@ def feedback(db, run, release, action, params):
                           'writing_inputs': {'allocation': {'status': 'NEEDS_ADOPTION'}}}
                 result.update({k: status[k] for k in ('dispatch_blocked', 'readback_required') if k in status})
                 if not params:
+                    # A current public risk report can be reviewed independently.
+                    # No text or dispatch grant is included in this projection.
+                    snapshot = material(db, run)
+                    if ready_risk := _risk_publication(status, run, snapshot):
+                        result['risk_publication'] = ready_risk
+                    if own_display := _own_display(status, snapshot):
+                        result['last_delivered'] = own_display
                     # A pending readback belongs to its original publication.
-                    # It needs no new portfolio decision. Withhold report text,
-                    # message text and all grants to send until the normal view.
                     result['notifications'] = [
                         {k: item[k] for k in ('report_id', 'attempt_id', 'receiver', 'page_ref',
                                              'state', 'anchor_ref', 'started_at', 'run_ref')}
@@ -3909,6 +3962,8 @@ def feedback(db, run, release, action, params):
             if following := delivery.separate_report(db, target, status, run['known_at']):
                 edition['separate_report'] = following
             edition['pending_report_ids'] = [p['report_id'] for p in status['pending']]
+            if prior_risk := _prior_risk(status, run):
+                edition['prior_risk'] = prior_risk
             edition['reconcile_report_ids'] = [p['report_id'] for p in status['reconcile']]
             portfolio = trading_portfolio.current(db)
             due = delivery.allocation_correction(db, base, portfolio, reference(market))
@@ -4026,8 +4081,9 @@ def feedback(db, run, release, action, params):
             risk_text = trading_public_report.risk_text(db, run, target, support, risk_source,
                                                         assessed_at=params['assessed_at'])
             params['changes'] = {'risks': {'conditions': risk_text}}
-            first = next(paragraph.strip() for paragraph in risk_text.split('\n\n') if paragraph.strip())
-            presentation = {'lead': {'path': 'risk_updates.' + event, 'quote': first}}
+            # Show the same verified event once. Splitting at the first
+            # paragraph repeated the entire lead again in the risks section.
+            presentation = {'lead': {'path': 'risk_updates.' + event, 'quote': risk_text.strip()}}
         obligations = set(params.pop('obligation_ids', []))
         open_notices = {}
         changed_notices = []

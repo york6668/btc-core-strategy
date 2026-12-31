@@ -1083,6 +1083,14 @@
           decisions:result.decisions.length,obligations:result.obligation_ids.length,ready_to_send:false,
           next:'只核了冻结。获准且已核稿后用 h.deliver 同一单元申请、派发和回读。h.state 只记录操作状态。'});
       }
+      if (name==='report' && !pendingReports.has(result) && result?.status==='PENDING' &&
+          typeof result.report_id==='string' && result.report_id && /^[a-f0-9]{64}$/.test(result.body_hash) &&
+          result.destination?.thread_id && Array.isArray(result.obligation_ids) && result.obligation_ids.length &&
+          Object.keys(result).length===5) {
+        // Limited risk feedback exposes only the frozen identity before adoption.
+        pendingReports.set(result,{...pick(result,['report_id','status']),obligations:result.obligation_ids.length,
+          limited:true,ready_to_send:false,next:'风险稿已冻结。核时效后沿 h.deliver 申请原页发布，组合仍须单独完成。'});
+      }
       if (name === 'receiver' && result?.action === 'BOUND') {
         const status = await syncPolicy(null,true);
         result.page = {verified_sequence:status.verified_sequence,pending:status.pending};
@@ -1202,6 +1210,11 @@
                 last_check:entry.unconfirmed?.checked_at,
                 next:'本轮用 h.readback(标签,report_id,attempt.attempt_id,本人核验身份) 核原请求一次。' +
                   '仅原地址，未决保留，不重复查询、不再派发原稿。'};
+            if (entry.document?.limited && entry.support && entry.run_ref!==pin.run_id &&
+                entry.status==='PENDING' && entry.attempt_count===0 && entry.attempt===null &&
+                !entry.transport && !entry.unconfirmed && !entry.partial_readback && !entry.superseded_by && !entry.receipt)
+              return {...pick(entry,['report_id','status','run_ref','created_at','obligation_ids','attempt_count',
+                'reason','support']),next:'旧风险稿未派发。结合本轮复评、组合和最新盘口说明当前影响，按 h.writing 的 prior_risk 核原义务。不得补发旧价。'};
             if (view.readback_required && entry.status === 'PENDING' && entry.attempt_count === 0 &&
                 entry.attempt === null && !entry.transport && !entry.unconfirmed && !entry.partial_readback &&
                 !entry.superseded_by)
@@ -1493,6 +1506,24 @@
       const index={available:active,...(active ? pick(prior,['market','unreadable_source_digests']) : {}),
         macro_sources:active ? prior.macro_sources || [] : [],
         fund_flow_sources:active ? prior.fund_flow_sources || [] : []};
+      // A close prices the exposure. The ex-date and amount come from
+      // the completed adjusted series, possibly a different receipt.
+      const distributions={}, closes={};
+      for (const [symbol,mark] of Object.entries(view.work.regular_closes || {})) {
+        if (mark?.source?.type==='BLOB' && mark.price_usd && Number(mark.price_usd)>0 &&
+            Date.parse(mark.valid_until)>Date.now())
+          closes[symbol]={source:mark.source,quote:mark.price_usd};
+      }
+      for (const [symbol,history] of Object.entries(view.work.fund_histories || {})) {
+        const events=history?.distributions, latest=events?.[events.length-1],
+          source=history?.periods_source || history?.source,
+          end=history?.periods_through || history?.last_session;
+        if (!Array.isArray(events) || !latest?.ex_date || !end || latest.ex_date>end ||
+            !(Number(latest.amount_usd_per_share)>0) || source?.type!=='BLOB' ||
+            events.slice(0,-1).some(x=>!x?.ex_date || x.ex_date>=latest.ex_date)) continue;
+        distributions[symbol]={source,metric:'amount_usd_per_share',value:String(latest.amount_usd_per_share),
+          ex_date:latest.ex_date};
+      }
       const priors={...view.work.previous.valuations}, asks={};
       // These hypotheses survived expiry checks but require a new
       // decision. Never add them to the list eligible for review.
@@ -1505,7 +1536,7 @@
         if (row?.basis==='PUBLIC_ASK' && row.entry?.quote && row.entry?.source)
           asks[name]=pick(row.entry,['quote','source']);
       return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
-        listedMinutes:{value:listedMinutes},
+        listedMinutes:{value:listedMinutes},closes:{value:closes},distributions:{value:distributions},
         priors:{value:priors},asks:{value:asks},index:{value:index}});
     }
     // This is an index of the current public material, not a list of
@@ -2586,10 +2617,20 @@
             '宏观原表和时点在 supplement.macro.originals。批量读取 digests 自动展开原表，勿重复打印压缩文件。'};
         if (stage==='changes') {
           const inputsNow=inputs(view);
-          fields.current_inputs={underlying_series:inputsNow.originals.series.filter(k=>k.endsWith('.underlying')),
+          const withdrawn=Object.entries(view.work.review?.replace_inputs || {})
+            .filter(([,terms])=>terms?.holding_case).map(([k])=>k);
+          fields.current_inputs={
+            ...(view.work.valuation_review?.mode==='REBUILD' ? {
+              rebuild:{withdrawn,prior_use:'仅 prior_keys 仍保留原假设用于对照。withdrawn 原持有依据已撤回，current_market 和 fields 不会补回。各自按本次事实重估。'}
+            } : {}),
+            closes:Object.keys(inputsNow.closes),
+            distributions:Object.fromEntries(Object.entries(inputsNow.distributions).map(([k,row])=>
+              [k,{ex_date:row.ex_date,usd_per_share:row.value}])),
+            underlying_series:inputsNow.originals.series.filter(k=>k.endsWith('.underlying')),
             listed_minutes:inputsNow.originals.listed_minutes,
             ask_keys:Object.keys(inputsNow.asks),prior_keys:Object.keys(inputsNow.priors),
-            read:'const i=h.inputs(v)。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
+            read:'const i=h.inputs(v)。已核常规收盘 reference 用 i.closes[代码]。按最近分派分析时 holding_case.observation 用 i.distributions[代码]。'+
+              '不能重复加到复权收益，也不能用收盘价本身解释持有。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
               'OPEN_RISK 分开估 adverse ≤ risk_value ≤ base。更差的叠加压力另核 adverse。若给范围，adverse=ranges.adverse.low。'+
               '核原价 i.asks、原假设 i.priors、计算值 i.calculated 和 sheet.valuation_review；完整行情见 h.sheet(v)。'};
         }
@@ -3057,14 +3098,17 @@
           typeof agent_id!=='string' || !agent_id.trim() || typeof sendNative!=='function')
         fail('use the reviewed report id, main verifier and the authorized native sender in one call');
       const f=await get('feedback');
-      const candidates=f.pending?.filter(v=>v.report_id===report_id) || [], draft=candidates[0];
-      const to=f.receiver, id=to?.thread_id;
+      const limited=!f.pending && f.risk_publication?.draft?.report_id===report_id && f.risk_publication;
+      const candidates=limited ? [limited.draft] : f.pending?.filter(v=>v.report_id===report_id) || [], draft=candidates[0];
+      const to=limited ? limited.receiver : f.receiver, id=to?.thread_id;
       const same = x=>x?.thread_id===id && Object.keys(x).length===Object.keys(to).length &&
         Object.keys(to).every(k=>Object.hasOwn(x,k) && x[k]===to[k]);
       if (typeof id!=='string' || !id.trim() || f.dispatch_blocked || candidates.length!==1 ||
           draft.run_ref!==pin.run_id || draft.status!=='PENDING' || draft.attempt_count!==0 || draft.attempt!==null ||
-          draft.transport || draft.superseded_by || draft.receipt || !same(draft.receiver || draft.destination) ||
-          typeof draft.body!=='string' || !draft.body.trim()) fail('先核本轮已冻结、未尝试的原稿及当前授权接收关系');
+          draft.transport || draft.superseded_by || draft.receipt || draft.unconfirmed || draft.partial_readback ||
+          !(limited ? /^[a-f0-9]{64}$/.test(draft.body_hash) :
+            same(draft.receiver || draft.destination) && typeof draft.body==='string' && draft.body.trim()))
+        fail('先核本轮已冻结、未尝试的原稿及当前授权接收关系。旧轮未发稿按本轮独立复评和原义务替换');
       const target=draft.publication;
       if (!target || target.title!=='资产配置与交易系统｜正式报告' || !target.sequence ||
           typeof tools.mcp__codex_apps__chatgpt_space_edit_page!=='function')
@@ -3080,7 +3124,21 @@
           grant.body_hash!==draft.body_hash || !grant.publication ||
           Object.keys(target).some(k=>grant.publication[k]!==target[k]))
         return {report_id,attempt_id,confirmed:false,ready_to_send:false,reason:'CHECK_ORIGINAL_GRANT'};
-      const confirmed=await verifyPage(label,report_id,attempt_id,agent_id,draft,true);
+      let approved=draft;
+      if (limited) {
+        // Only the just-reserved original attempt may supply the frozen
+        // body. A missing or changed reply never starts a second attempt.
+        const matchPage=p=>p && Object.keys(p).length===Object.keys(target).length &&
+          Object.keys(target).every(k=>p[k]===target[k]);
+        approved=await get('feedback',{attempt:{report_id,attempt_id}});
+        const a=approved?.attempt;
+        if (approved?.report_id!==report_id || approved?.attempt_id!==attempt_id || approved.status!=='SENDING' ||
+            a?.run_ref!==pin.run_id || a.attempt_id!==attempt_id || !same(a.destination) ||
+            a.anchor_ref!==target.page_id+'@'+sequence || !matchPage(approved.publication) || !matchPage(a.publication) ||
+            approved.body_hash!==grant.body_hash || typeof approved.body!=='string' || !approved.body.trim())
+          return {report_id,attempt_id,confirmed:false,ready_to_send:false,reason:'CHECK_ORIGINAL_ATTEMPT'};
+      }
+      const confirmed=await verifyPage(label,report_id,attempt_id,agent_id,approved,true);
       if (!confirmed.confirmed) return confirmed;
       try {
         const verified=await get('feedback',{publication_notices:true});
@@ -3374,6 +3432,8 @@
       if (!input || typeof input !== 'object' || Array.isArray(input))
         throw error('NOT_SUBMITTED','assess_feedback','请用 h.assess(标签,反馈视图,{outcome,reason,evidence})');
       const {same_spot_reason,...body} = input;
+      if (body.evidence_limit!=null && body.outcome!=='EVIDENCE_LIMITED')
+        throw error('NOT_SUBMITTED','assess_feedback','仅 EVIDENCE_LIMITED 用 evidence_limit。能定部分先给首选，说明核实的影响。成交柱与盘口分开，不能推定首次成交或挂单时刻');
       if ((body.outcome!=='EVIDENCE_LIMITED' || same_spot_reason!==undefined || body.unchanged_spot_risk) &&
           (!Array.isArray(body.evidence) || !body.evidence.length))
         throw error('NOT_SUBMITTED','assess_feedback','按本轮判断选已核依据。使用已读 h.checks() 的 check.summary.evidence 中实际采用的原件数组。');
@@ -3423,6 +3483,8 @@
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
       return {view,summary:{...feedbackView(view,'draft'),
+        ...(view.prior_risk ? {prior_risk:{...view.prior_risk,
+          next:'原风险稿未发。按本轮结论核风险是否延续、反转或已过期。在新稿明确当前影响。UPDATE 或 DAILY 选齐原义务并给 reason，预览会绑定原稿替换依据，核实后再冻结。'}} : {}),
         ...(view.separate_report ? {next:separateInstructions} :
           view.readback_required ? {next:'既有回执未核实。此处只核资料。保留在途尝试和未派发稿，禁止启动新派发。'} : {}),
         preview:{required:['purpose','complete',...(assessed ? [] : ['reason']),'assessed_at','obligation_ids'],
@@ -3470,6 +3532,16 @@
         throw Error('supply purpose (UPDATE, DAILY or CORRECTION), complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
           'The writing view binds the base and decisions. Use the separate public procedure for limited risk.');
       const issues = [];
+      const prior=w.prior_risk;
+      if (prior && input.obligation_ids.some(id=>prior.obligation_ids.includes(id))) {
+        if (!prior.obligation_ids.every(id=>input.obligation_ids.includes(id)) ||
+            (input.supersedes && input.supersedes.report_id!==prior.report_id))
+          issues.push('核 prior_risk 全部原义务及唯一原稿');
+        else if (!input.supersedes && ['UPDATE','DAILY'].includes(input.purpose) && input.reason?.trim() &&
+                 !w.dispatch_blocked && !w.readback_required && !w.separate_report && !reused &&
+                 w.pending_report_ids?.length===1 && w.pending_report_ids[0]===prior.report_id)
+          input={...input,supersedes:{report_id:prior.report_id,reason:input.reason}};
+      }
       const replaced = input.obligation_ids.filter(id=>Object.hasOwn(w.prior_revisions || {},id));
       if (replaced.length)
         issues.push('保护或补仓理由已在同轮修订。核 summary.prior_revisions 后按最新决定选稿，旧项保留至实收核验');
@@ -3818,10 +3890,10 @@
         ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。原样本 path.perp_levels 只核完整五分钟成交触价和收盘，不能证明盘口越界或持续可成交。滚动时点或换价本身不发通知。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
         ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
           reassess_when:'从 result.risk 选完整的经济改判条件。逐价监测留在 unit_assessment。'},
-          default_focus:'h.hedge 默认逐字采用本次 result.reason 和 result.risk。需要精简时显式选完整原句。'}} : {}),
+          default_focus:'缺省时服务逐字采用最终 result.reason 和 result.risk。精简才选 result.report_focus 的完整原句。'}} : {}),
         alternative:'unit_assessment.protection.alternative 从以上动作选最强备选的代码，与本次 decision 不同。'};
     }
-    function hedgeJudgement(work, result) {
+    function hedgeJudgement(work, result, refs) {
       const options = hedgeOptions(work);
       if (!options?.actions.includes(result.decision)) return result;
       const raw = result.direction_comparison, reasons = {}, issues = [];
@@ -3838,32 +3910,54 @@
       const allowed = options.actions.filter(k=>k!==result.decision);
       if (!allowed.includes(result.unit_assessment?.protection?.alternative))
         issues.push(options.alternative+' 可选 '+allowed.join('、'));
-      if (issues.length) throw error('NOT_SUBMITTED','hedge_advice',issues.join(' '));
-      // When flat, the author's complete current reason and change
-      // condition are valid source passages. Never rewrite a selection.
-      const useOriginal = options.when_KEEP && result.decision === 'KEEP' && !result.conditional_actions &&
-        !Object.hasOwn(result,'report_focus') && ['reason','risk'].every(k=>typeof result[k]==='string' && result[k].trim());
-      return {...result,direction_comparison:reasons,
-        ...(useOriginal ? {report_focus:{reason:result.reason,reassess_when:result.risk}} : {})};
+      const keys=work.market_keys || [];
+      if ((!refs?.length && !result.unit_assessment?.cycle_basis?.source) || new Set(refs).size!==refs?.length)
+        issues.push('按 work.market_keys 选互异的 market_refs');
+      for (const [i,k] of (refs || []).entries()) {
+        if (keys.includes(k)) continue;
+        const candidates=keys.filter(x=>typeof k==='string' && x.endsWith('/'+k));
+        issues.push('market_refs['+i+'] 缺对应键。按原意核 '+(candidates.join('、') || 'work.market_keys'));
+      }
+      let unit=result.unit_assessment;
+      if (unit) {
+        const source=unit.cycle_basis?.source, quote=unit.cycle_basis?.quote;
+        if (typeof source!=='string' || !keys.includes(source) || typeof quote!=='string' || !quote.trim())
+          issues.push('cycle_basis 从 work.cycle_evidence 选原始 {source,quote}，不加报告路径后缀');
+        else if (source.startsWith('thesis/') &&
+            !Object.values(work.cycle_evidence?.[source] || {}).some(item=>item.quote?.includes(quote.trim())))
+          issues.push('引所选 work.cycle_evidence 原句');
+        const roles=new Set(Array.isArray(unit.scenarios) ? unit.scenarios.map(s=>s?.role) : []);
+        if ((!roles.has('CONTINUATION') || !roles.has('REBOUND')) &&
+            !(typeof unit.protection?.gap==='string' && unit.protection.gap.trim()))
+          issues.push('unit_assessment.scenarios 各给 role 及价格，含 CONTINUATION、REBOUND。确有缺口另写 protection.gap 和影响');
+      }
+      const flat=options.when_KEEP && result.decision==='KEEP' && !result.conditional_actions;
+      let focus=result.report_focus;
+      if (unit && Object.hasOwn(unit,'report_focus')) {
+        const {report_focus:nested,...rest}=unit;
+        if (!flat || !nested || Object.hasOwn(result,'report_focus'))
+          issues.push('report_focus 仅在空仓 KEEP 时放于 result，核两处取舍后保留一份');
+        else {focus=nested;unit=rest;}
+      }
+      if (flat && focus!==undefined &&
+          (!focus || typeof focus.reason!=='string' || !focus.reason.trim() ||
+           typeof focus.reassess_when!=='string' || !focus.reassess_when.trim() ||
+           ![result.reason,reasons.KEEP].some(s=>typeof s==='string' && s.includes(focus.reason)) ||
+           typeof result.risk!=='string' || !result.risk.includes(focus.reassess_when)))
+        issues.push('result.report_focus 的原句须来自最终 reason 或 KEEP 及 risk。调整风险后同步更新，全文可省略该项');
+      if (issues.length) throw error('NOT_SUBMITTED','hedge_advice',issues.join('。'));
+      // Let the service select the final full passages when no excerpt
+      // was requested. A recovered draft must never retain a stale default.
+      return {...result,direction_comparison:reasons,...(unit ? {unit_assessment:unit} : {}),
+        ...(focus!==undefined ? {report_focus:focus} : {})};
     }
     async function hedge(label, key, item) {
       if (!key) throw Error('bind the personal work key');
       const {work:w} = await get('personal',{view:'work',key});
       const d = decision(w,w.hedge,item);
-      d.result = hedgeJudgement(w,d.result);
-      const unit = d.result.unit_assessment;
-      if (unit) {
-        const source = unit.cycle_basis?.source, quote = unit.cycle_basis?.quote;
-        if (typeof source !== 'string' || !w.market_keys.includes(source) || typeof quote !== 'string' || !quote.trim())
-          throw Error('choose a frozen {source,quote} from work.cycle_evidence. Use its source without a report field suffix');
-        if (source.startsWith('thesis/') &&
-            !Object.values(w.cycle_evidence[source] || {}).some(item => item.quote.includes(quote.trim())))
-          throw Error('use a passage in the selected work.cycle_evidence entry');
-        if (!d.market_refs.includes(source)) d.market_refs = [...d.market_refs,source];
-        const roles = new Set((unit.scenarios || []).map(s => s.role));
-        if ((!roles.has('CONTINUATION') || !roles.has('REBOUND')) && !unit.protection?.gap?.trim())
-          throw Error('price both CONTINUATION and REBOUND in unit_assessment.scenarios, or explain the missing estimate and its effect in unit_assessment.protection.gap');
-      }
+      d.result = hedgeJudgement(w,d.result,d.market_refs);
+      const source=d.result.unit_assessment?.cycle_basis?.source;
+      if (source && !d.market_refs.includes(source)) d.market_refs = [...d.market_refs,source];
       const ref = w.hedge.policy.entry_reference?.revision;
       if ('entry_reference' in d && (d.entry_reference ?? null) !== (ref ?? null))
         throw Error('contract reference changed');

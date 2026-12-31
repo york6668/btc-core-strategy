@@ -195,7 +195,7 @@ MARKET_RESULT = {
                    'Use INTACT for ordinary volatility, IMPAIRED for observed uncompensated material impairment, '
                    'OPEN_RISK for a concrete unresolved material risk, UNESTABLISHED for absent evidence (observation may be null). '
                    'A calculated holding observation may use {source,metric,value} from the same h.inputs.calculated. '
-                   'Use fund closes for pricing and adjusted returns for comparison. For gold opportunity cost, the original FRED real_yield object may be observation. '
+                   'Use fund closes only for reference and adjusted returns only for comparison. For a per-share distribution use holding_case.observation = h.inputs(v).distributions[symbol] from the original ex-date. For gold opportunity cost, the original FRED real_yield object may be observation. '
                    'Otherwise observation is an original fact, transmission explains its durability, countercase weighs the strongest opposing evidence. '
                    'Review holding_values_to_assess for missing or expired values and holding_risk_values_to_assess for current estimates missing residual value. Recheck the original evidence and countercase. Keep unsupported residuals unpriced and explain what would resolve them in the premise or reuse reason. '
                    'For BNB, MINIMAXB and ZHIPUB check driver_requests for price, observed, missing and operating_test. '

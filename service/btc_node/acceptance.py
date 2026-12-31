@@ -300,7 +300,7 @@ def inspect_run(db, *, run_ref):
         elif problem in {'BTC_SPOT_WINDOW_MISMATCH', 'HEDGE_REVIEW_WINDOW_MISMATCH'}:
             area = ['prices_history', 'research_corrections']
         elif problem in {'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
-                       'STRESS_RULE_WITHOUT_BASIS',
+                       'FUND_HOLDING_SOURCE_MISMATCH', 'FUND_REFERENCE_NOT_APPLIED', 'STRESS_RULE_WITHOUT_BASIS',
                        'PORTFOLIO_BINDING_MISMATCH',
                        'REPEATED_ADOPTION', 'REPEATED_REVIEW_WITHOUT_PROGRESS'}:
             area = ['personal_allocation', 'research_corrections']
@@ -331,7 +331,7 @@ def inspect_run(db, *, run_ref):
         # operation expiry. These are rule diagnostics or path names, never
         # a draft, a holding rationale or the underlying evidence body.
         if problem in ('BTC_SPOT_WINDOW_MISMATCH', 'HEDGE_REVIEW_WINDOW_MISMATCH', 'DECISION_REVIEW_FAILED', 'ALTERNATIVE_REVIEW_FAILED', 'ISSUER_EVIDENCE_MISMATCH',
-                       'STRESS_RULE_WITHOUT_BASIS', 'REPORT_COPY_REPEATED',
+                       'FUND_HOLDING_SOURCE_MISMATCH', 'FUND_REFERENCE_NOT_APPLIED', 'STRESS_RULE_WITHOUT_BASIS', 'REPORT_COPY_REPEATED',
                        'REPEATED_REVIEW_WITHOUT_PROGRESS'):
             checks = {'BTC_SPOT_WINDOW_MISMATCH': result.get('spot_issues'),
                       'HEDGE_REVIEW_WINDOW_MISMATCH': result.get('hedge_issues'),
@@ -339,6 +339,8 @@ def inspect_run(db, *, run_ref):
                       'ALTERNATIVE_REVIEW_FAILED': result.get('alternative_issues'),
                       'STRESS_RULE_WITHOUT_BASIS': result.get('pressure_issues'),
                       'REPORT_COPY_REPEATED': result.get('copy_issues'),
+                      'FUND_HOLDING_SOURCE_MISMATCH': result.get('fund_issues'),
+                      'FUND_REFERENCE_NOT_APPLIED': result.get('price_issues'),
                       'ISSUER_EVIDENCE_MISMATCH': result.get('issuer_issues'),
                       'REPEATED_REVIEW_WITHOUT_PROGRESS': compared.get('stalled_checks')}[problem]
             if checks:
@@ -1170,6 +1172,25 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
         spot_issues, _ = trading.spot_claim_check(db, snapshot, review['evidence'], adopted, review['assessed_at'])
         if spot_issues:
             errors.append('BTC_SPOT_WINDOW_MISMATCH')
+    fund_issues, price_issues = [], []
+    if inspection is not None and 'MARKET_BINDING_MISSING' not in errors:
+        from .trading_valuation import fund_price_issue, reference_mark
+        for row in db.value(market['digest'])['payload']['result'].get('valuations', {}).values():
+            assets = row.get('assets') or []
+            if len(assets) != 1:
+                continue
+            observation = (row.get('holding_case') or {}).get('observation')
+            history = (snapshot.get('fund_histories') or {}).get(assets[0])
+            if history and row.get('reference') and not row.get('reference_mark'):
+                mark = reference_mark(db, row, pin['finished_at'])
+                if mark and mark['kind'] == 'FUND_REGULAR':
+                    price_issues.append(assets[0])
+            if fund_price_issue(db, assets[0], observation, history):
+                fund_issues.append(assets[0])
+        if price_issues:
+            errors.append('FUND_REFERENCE_NOT_APPLIED')
+        if fund_issues:
+            errors.append('FUND_HOLDING_SOURCE_MISMATCH')
     if not exact(snapshot.get('account_snapshot')):
         errors.append('ACCOUNT_BINDING_MISSING')
     portfolio = db.one('SELECT version,method_version,digest FROM entity_versions WHERE entity_key=%s AND source_ref=%s '
@@ -1274,5 +1295,7 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             **({'issuer_issues': issuer_issues} if issuer_issues else {}),
             **({'pressure_issues': pressure_issues} if pressure_issues else {}),
             **({'spot_issues': spot_issues} if spot_issues else {}),
+            **({'fund_issues': fund_issues} if fund_issues else {}),
+            **({'price_issues': price_issues} if price_issues else {}),
             **({'hedge_issues': hedge_issues} if hedge_issues else {}),
             'run_ref': run_ref, 'release': pin['commit']}
