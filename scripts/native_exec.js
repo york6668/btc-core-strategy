@@ -2759,9 +2759,30 @@
         for (const k of Object.keys(ids)) if (k.startsWith('operating/')) delete ids[k];
       return ids;
     }
-    async function startMarket(view,work) {
+    async function startMarket(view,work,beforeClose) {
       const menu=selection(view);
       const method=await guide('行情核对','公开提交','市场字段');
+      // The pending close is optional. Before a rollover, request selection
+      // needs the available sources and the review questions, not last hour's
+      // full valuation. No part of that valuation counts as already read.
+      if (beforeClose && menu.intervals?.closing_hour) {
+        store(readingKey,{});
+        const operating=Object.fromEntries(Object.entries(view.driver_requests || {}).map(([name,row])=>
+          [name,pick(row,['basis','missing','progress'])]));
+        const {valuation_review,rate_expectation}=assessmentInputs(view);
+        return {menu:{...omit(menu,['next']),originals:work.originals},method,
+          market_binding:work.market_binding,assessment:{rate_expectation,valuation_review:pick(valuation_review,
+            ['required','products','driver_inputs','driver_gaps','product_review'])},
+          periods:work.windows?.periods,closed_hour:work.closed_hour,
+          valuation_questions:work.prices.review?.valuation_questions,operating,
+          real_yields:inputs(view).realYields,
+          next:'先选原件和窗口。完整估值、历史情景和经营试算读下一表。'+
+            '利率复核可选请求见 menu.review.rate?.macro。黄金需补实际利率时，同批传 {source:"FRED",series:["DFII10"],start,end}，按需选日期和其他系列。'+
+            '确需即将结束的小时才把 {...menu.intervals.closing_hour,venues} 加入窗口。核新截止，不提前当作闭合。'+
+            '首行 // @exec: {"yield_time_ms":120000,"max_output_tokens":32000}。'+
+            '核覆盖和缺口后 const o=await h.offers(标签,报价请求,窗口,宏观原项);text(await h.brief(o,{stage:"changes"}))。'+
+            '只补证用 h.observe。无补取用 h.brief(v,{stage:"changes"})。按当前表读全 sheet.windows、sheet.prices、估值要求及复评，再独立判断。'};
+      }
       const ids=readingIds(view);
       // No claims about which items were read. The caller opts in only
       // after verifying this first display, including its end.
@@ -2894,10 +2915,12 @@
         ...pick(view,['as_of','refreshed_from']),
         validity:pick(view.changes,['expires_ms','expired','expired_inputs','refresh_required','valuation_reset']),
         valuation_facts:w.valuation_facts,scenario_sources:w.previous.scenario_sources,
+        ...(w.fund_histories ? {fund_histories:w.fund_histories} : {}),
         ...(selected.length ? {selected:inputs(view,...selected)} : {}),
         ...(gaps.length ? {series_gaps:gaps} : {}),
         next:'核原时点和有效期。valuation_facts 是原观察，priors 是原假设。按本轮依据重新判断。'+
           'selected 只含所选已核系列。缺项看 series_gaps，不能用其他标的补位。'+
+          'fund_histories 保留各期窗口、分派与来源。复权总回报不重复加分派。常规收盘取 current.closes。'+
           '已读宏观原表按 current.sources 对照完整引用。补核其他原件限本轮实际需要。'};
       let fields;
       try { fields=(await spec('market.result','market.thesis_reviews','market.condition_reviews')).market; }
@@ -2908,7 +2931,7 @@
       return Object.defineProperty({...page,fields_next:'本批原件较长，同单元可单取本页 submission.fields，跨单元只补所需市场字段。'},
         'submission',{value:fields});
     }
-    async function brief(input,{full=false,stage,series}={}) {
+    async function brief(input,{full=false,stage,series,beforeClose=false}={}) {
       const addition = input?.checks && input.view && !input.work ? input : null;
       const view = addition?.view || input;
       if (addition && (!view.work?.previous || !addition.checks.key || addition.checks.key!==view.changes?.key ||
@@ -2926,7 +2949,7 @@
       }
       if (stage && (full || !view.work.previous || !['start','changes'].includes(stage) || (stage==='start' && addition)))
         throw Error('公开取价前用 h.brief(v,{stage:"start"})。确认读全后用 h.brief(o,{stage:"changes"})，个人组合用 h.brief(p,{stage:"portfolio"})。其他情形直接用 h.brief。');
-      if (stage==='start') return startMarket(view,work);
+      if (stage==='start') return startMarket(view,work,beforeClose===true);
       // Only retrieve the definitions for the current phase. No writes and no
       // personal material in the public view. Keep full views available by key.
       if (view.work.previous) {
@@ -2935,7 +2958,9 @@
         const prices = work.prices, scope = work.valuation_review;
         if (prices?.review?.replace_inputs && prices.review.replace_inputs===work.replace_inputs)
           prices.review=omit(prices.review,['replace_inputs']);
-        if (scope?.mode === 'REVIEW' && prices?.valuations) {
+        // marketChanges folds only a matching, previously shown valuation.
+        // A reviewable item need not have appeared on the selection page.
+        if (stage!=='changes' && scope?.mode === 'REVIEW' && prices?.valuations) {
           const revisit = new Set([...Object.keys(scope.required || {}),...Object.keys(scope.driver_inputs || {}),...Object.keys(scope.products || {}),
             ...Object.keys(prices.review?.holding_values_to_assess || {}),
             ...Object.keys(prices.review?.holding_risk_values_to_assess || {})]);
@@ -2960,7 +2985,8 @@
           expand:"按需用 h.spec('market.result','market.thesis_reviews','market.condition_reviews','public.btc_window','public.macro')",
           reference:'取价后从本页 v（有补充取 o.view）取 i=h.inputs(v)。i.asks[名称] 是最新公开 USDT 卖一的 {quote,source}。按它重算并在 basis 引用原值。BNB 另计 USDC 时分开比较。i.priors 仅供检验旧假设。',
           observed:'经营比较的源期间见 driver_requests[标的].progress。重复读取不增加次数。补新测算才展开原经营数据。',
-          findings:'按已有事实写清当下判断。只有暂未开盘、未披露等情况用待核，并在本句写确切事件或复核时点。'
+          findings:'findings.markets 中各写结论和决定性理由。assessments 另存研究观察，不能把 reason 原样赋给同名研究项。'+
+            '保留独立观察及必要的合约依据。只有暂未开盘、未披露等情况用待核，并在本句写确切事件或复核时点。'
         };
         // Preserve each original observation and its actual use window. The current
         // quote rows, valuation requirements and prior fund-flow table are on work.
