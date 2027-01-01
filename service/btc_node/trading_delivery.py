@@ -1225,23 +1225,24 @@ def basket_change(base, member):
             'before': before, 'after': after}
 
 
-def _spot_impacts(item):
-    # Group names can change between editions. Compare once per instrument.
-    return {asset: row['report_impact'] for row in item.get('assessments', {}).values()
-            if row.get('report_impact') for asset in row['assets']}
-
-
 def spot_risk_comparison(base, portfolio):
     """All changed reasons, including withdrawn ones, for a manual risk review."""
-    prior = _spot_impacts(base['allocation_terms']['spot'])
-    current = _spot_impacts(portfolio['payload']['spot_discipline'])
+    prior = trading_portfolio.spot_impacts(base['allocation_terms']['spot'])
+    spot = portfolio['payload']['spot_discipline']
+    current = trading_portfolio.spot_impacts(spot)
+    withdrawn = spot.get('withdrawn_impacts') or {}
     changes = {}
     for asset in sorted(prior.keys() | current.keys()):
         pair = prior.get(asset), current.get(asset)
         if pair[0] != pair[1]:
             changes.setdefault(pair, []).append(asset)
-    return [{'assets': assets, 'prior': before, 'current': after}
-            for (before, after), assets in changes.items()]
+    result = []
+    for (before, after), assets in changes.items():
+        row = {'assets': assets, 'prior': before, 'current': after}
+        if reasons := {a: withdrawn[a] for a in assets if a in withdrawn and not after}:
+            row['withdrawn_impacts'] = reasons
+        result.append(row)
+    return result
 
 
 def _spot_change(base, portfolio, displayed, unchanged_spot_risk=None):
@@ -1255,7 +1256,8 @@ def _spot_change(base, portfolio, displayed, unchanged_spot_risk=None):
     plan_changed = bool(spot and prior_spot and (
         any(spot.get(k) != prior_spot.get(k) for k in ('decision', 'reductions', 'unresolved_assets', 'release_preferences', 'unit_preferences', 'also_holding'))
         or sale_terms(spot) != sale_terms(prior_spot)))
-    prior_impact, current_impact = _spot_impacts(prior_spot), _spot_impacts(spot or {})
+    prior_impact = trading_portfolio.spot_impacts(prior_spot)
+    current_impact = trading_portfolio.spot_impacts(spot or {})
     risk_changed = (current_impact != prior_impact
                     and not matches_spot_risk_review(unchanged_spot_risk, base, portfolio))
     if (spot and prior_spot and displayed.get('spot') and

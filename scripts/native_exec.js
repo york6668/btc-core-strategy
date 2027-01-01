@@ -1073,11 +1073,12 @@
       // A local lookup failure must not discard verified source receipts.
       // A targeted history or source refresh needs no additional chapter.
       const policy = await syncPolicy(edition,false,true);
-      const [result, history, instructions] = await Promise.all([cloudReviews(personal,policy,channels),
+      const [result, history, instructions, schema] = await Promise.all([cloudReviews(personal,policy,channels),
         get('personal',{review_reports:true}).catch(()=>null),
         channels==null ? guide('组合取舍与填报').then(method=>({method}),()=>({
           method_gap:'未读到组合取舍与填报。采用前用 h.guide("组合取舍与填报") 核原文。保留本批已取得的回执。'
-        })) : {requested_sources:[...new Set(channels)]}]);
+        })) : {requested_sources:[...new Set(channels)]},
+        channels==null ? spec('portfolio_decision').then(d=>d.portfolio_decision,()=>null) : null]);
       const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
       const {items,gaps,recovered} = result;
       const checked=channels ?? Object.keys(policy.sources || {});
@@ -1117,15 +1118,22 @@
         report.record_ref===personal.assistant_review_receipt?.record_ref && !gaps.HOURLY);
       if (!matching && summary.latest) delete summary.latest.spot_readback;
       const reviewBatch={summary,items,fresh,recovered,gaps,pending,history};
+      // Only the first comparison needs the submission fields. Keep the
+      // existing source summary small on follow-up reads. Do not drop a
+      // receipt, a holding or a disagreement to fit the local catalog.
+      if (schema) Object.defineProperty(reviewBatch,'submission',{value:schema});
       return Object.defineProperty(reviewBatch,'reading',{get:()=>{
         const portfolio=portfolioPage(personal,sheet(personal));
-        if (!matching) {
-          return {portfolio,sources:summary,
-            read:'实收与组合对照尚未匹配。回到原报告、版本和回执，不引用相近版本。'};
-        }
-        return {portfolio,sources:summary,read:'按同一实收核 portfolio.comparison_basis.displayed。可核原句见 sources.latest.spot_readback，缺项从原回执核对。'+
+        const page={portfolio,sources:summary,read:!matching ?
+          '实收与组合对照尚未匹配。回到原报告、版本和回执，不引用相近版本。' :
+          '按同一实收核 portfolio.comparison_basis.displayed。可核原句见 sources.latest.spot_readback，缺项从原回执核对。'+
           '整笔门槛看 prior_release_conditions，每份看 prior_unit_conditions，不沿用旧数量。全文 r.history.latest.body 为字符串。'+
           '独立复核新原文看同批 r.fresh、r.recovered。未取得独立原件时保留相应限制。'};
+        if (channels!=null) return page;
+        if (!schema) return {...page,fields_gap:'本次字段目录未取得。保留本批原件，仅补 h.spec("portfolio_decision")。'};
+        if (encodeURIComponent(JSON.stringify([page,schema])).replace(/%[0-9a-f]{2}/gi,'x').length>112000)
+          return {...page,fields_next:'原件较长。同一单元可用 r.submission.fields。跨单元仅用 h.spec("portfolio_decision") 补字段，不重取其他任务或个人资料。'};
+        return {...page,submission:schema};
       }});
     }
     const personalViews=new WeakSet();
@@ -1929,9 +1937,11 @@
         required:scope.required,spot_options:options,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
         ...pick(view.work,['product_evidence','previous_available','market_keys']),
-        methods:"提交结构按需合读 h.spec('portfolio_decision.decisions','portfolio_decision.reuse','portfolio_decision.compensation','portfolio_decision.interactions','portfolio_decision.spot_discipline','personal.source_history')。",
+        methods:caseRows+'。组合字段见 r.reading.submission。result 在 decisions 各成员内。'+
+          '部分金额给 amount_basis。若依据 matched_risk_sources 选择同窗法，核同周期两个不同起日的 matched_start 与扣费净差。'+
+          '缺字段时仅取 h.spec("portfolio_decision.decisions") 或相应路径。历史原件按需核 personal.source_history。',
         read:'本页核个人决定及应改判事项。members[组].previous 为原决定。before_pricing.observations 有实测键和值，同键 updates 核各档与解除限制后的净回。' +
-          'comparison_basis 分列上次正式及实收选择。由有条件减持改持有时，原条件的变化写入 report_impact，旧门槛不证明现时可售。' +
+          'comparison_basis 分列上次正式及实收选择。继续 HOLD 时对照两侧 prior_hold_impacts，逐项保留或调整 report_impact。真正撤销才给 spot_discipline.withdrawn_impacts={资产名:撤销依据}。由有条件减持改持有时，原条件的变化写入 report_impact，旧门槛不证明现时可售。' +
           '当前确有选择时写金额、最有力的备选及改判点。支付和持仓数量另核。仍未决须给本项假定可付可退后，哪两项实测如何影响净差。' +
           '补仓例外独立核本组风险、现金与同量对照。实测键从 observations 明选。持有所得只说明存量。按 decision_reviews 的要求给本轮 outcome。' +
           '未读前页、缺测算或工作键更新时回到 h.brief(p) 和 h.choices(p,q,monthly) 核实。'};
@@ -1984,8 +1994,9 @@
       if (JSON.stringify(decision).length<=48000) return decision;
       const {prices,shared}=decision;
       return {prices,shared,
-        next:'组合与外部意见另读。保护核完后在同一单元取当前 p，工作键仍为 prices.key 时用 '+
-          'const r=await h.reviews(p);text(r.reading)。新原件看同一份 r.fresh 和 r.recovered。'+
+        next:'独立判断与保护核完再读组合和外部意见。首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
+          '在同一单元取当前 p，工作键仍为 prices.key 时用 const r=await h.reviews(p);text(r.reading)。'+
+          '本批含原实收、持仓、成员、组合方法及适用提交字段。勿叠加工作表、目录和章节。新原件按需看 r.fresh 和 r.recovered。'+
           '按 shared 在 portfolio 补齐未重复显示的比较。若工作键改变，先核新事实和过期项。勿为续读再取报价。'};
     }
 
@@ -2593,6 +2604,11 @@
           // Keep named rows and unchanged serialized originals. Code using
           // the briefing's column names can also index this exact window.
           const slots=Object.fromEntries(columns.map((name,i)=>[i,{get(){return this[name]}}]));
+          // Spreading a row must follow the same column order as row[i].
+          // The timestamp is already the row key for timed observations.
+          slots[Symbol.iterator]={value:function* () {
+            for (const name of columns) yield this[name];
+          }};
           const records=rows.map(([at,r])=>[at,Object.defineProperties({...r},slots)]);
           return Object.defineProperty({...part,rows:Object.fromEntries(records)},'fields',{value:Object.freeze(columns)});
         }
@@ -2859,7 +2875,9 @@
               '不能重复加到复权收益，也不能用收盘价本身解释持有。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
               'OPEN_RISK 分开估 adverse ≤ risk_value ≤ base。更差的叠加压力另核 adverse。若给范围，adverse=ranges.adverse.low。'+
               'calculated 给本轮可核的计算值。原股区间、常规收盘及分派看 sheet.series 中相应的 .underlying。'+
-              '已完成公开研判用 text(await h.marketAndPersonal(标签,公开键,判断)) 依序核回执和读取个人资料。'+
+              '提交市场的单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
+              '独立判断完成用 text(await h.marketAndPersonal(标签,公开键,判断)) 一次核回执和个人工作表。'+
+              '个人工作表含取价前依据和适用方法，勿另拼整份目录。原调用超时只等原 cell_id，保留相同输出预算。'+
               '提交前如需补核，单次 text(i.valuationInputs) 合看原假设、原股、本次有效报价和实测，用同一个 h.get(\"public\")。完整行情见 h.sheet(v)。'};
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
@@ -3245,7 +3263,7 @@
             '风险幅度、依据或限制有实质变化时仍应报。未明确核清的组保留通知。'
         } : {}),
         assess_spot:f.spot_risk_comparison ?
-          '核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。' :
+          '先核 prior、current 和存在的 withdrawn_impacts。撤销条件须按实际影响判断是否应报。核实本轮和实收无实质变化后，same_spot_reason 只交 h.assess(标签,f,输入)。' :
           f.spot_risk_reviewed ?
           '同轮同底稿与组合的现货风险已复核，重评其他项目时沿用。发现原判断错误用 reopen_spot_risk:true 并说明应报原因。' :
           '本次没有待核对的现货风险差异，省略 same_spot_reason。',
@@ -3965,10 +3983,11 @@
     }
     // The service compares total returns on the same assets across
     // amounts. Costs live on the cash paths, never on the asset axis.
+    const caseRows='comparison_at_price.cases 给数组 [{assumption,returns_pct 或 matched_start,cash_pct,cost_basis,costs},…]。逐项核所选档与最强备选，勿用对象代替情景行';
     function contributionCases(policy,result) {
       const test=result.comparison_at_price, cases=test?.cases;
       if (cases===undefined) return [];
-      if (!Array.isArray(cases)) return ['comparison_at_price.cases 给数组 [{assumption,returns_pct 或 matched_start,cash_pct,cost_basis,costs},…]。逐项核所选档与最强备选，勿用对象代替情景行'];
+      if (!Array.isArray(cases)) return [caseRows];
       const assets=Object.keys(policy.inputs.weights);
       const amountKeys=['0',policy.budget,result.amount,...(Array.isArray(result.comparisons) ?
         result.comparisons.map(row=>row?.amount) : [])].filter(x=>x!=null).map(x=>{

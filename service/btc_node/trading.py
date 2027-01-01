@@ -1987,6 +1987,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         target = destination(db)
     except Conflict:
         target = None
+    if not account_ref and isinstance(spot_discipline, dict) and spot_discipline.get('withdrawn_impacts'):
+        raise Conflict('缺本轮账户绑定时不能撤销原持有条件')
     if account_ref and spot_discipline:
         shown = report_base(db, target) if target else None
         basis = trading_portfolio.comparison_basis(previous, shown, scope, run)

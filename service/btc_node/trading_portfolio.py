@@ -1146,6 +1146,11 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
         raise Conflict('holding comparison omits exposures: ' + ', '.join(sorted(required - reviewed)))
     result.update(assessments=normalized, unresolved_assets=sorted(unresolved),
                   forward_scenarios=holding_scenarios(view, selected, at))
+    if raw.get('withdrawn_impacts'):
+        # Validated against the locked previous decision and display before
+        # adoption. Keep the reason out of the next set of live conditions.
+        result['withdrawn_impacts'] = {asset: decisions._text(reason, 'reason for withdrawing the prior holding condition')
+                                       for asset, reason in raw['withdrawn_impacts'].items()}
     cuts = raw.get('reductions', {})
     reduced = {a for r in normalized.values() if r['decision'] == 'REDUCE' for a in r['assets']}
     if not isinstance(cuts, dict) or reduced != cuts.keys():
@@ -1385,19 +1390,31 @@ def _spot_choices(spot):
             for asset in row['assets'] if isinstance(asset, str)}
 
 
+def spot_impacts(spot):
+    """Use the same per-asset comparison in the draft and after adoption."""
+    return {asset: row['report_impact'] for row in (spot.get('assessments') or {}).values()
+            if isinstance(row, dict) and isinstance(row.get('assets'), list)
+            and isinstance(row.get('report_impact'), str) and row['report_impact'].strip()
+            for asset in row['assets'] if isinstance(asset, str)}
+
+
 def comparison_basis(portfolio, base, scope, run):
     """Earlier choices for comparison only. Never project stale prices, orders or available cash."""
-    from .trading_report import displayed_modules
+    from .trading_report import displayed_modules, exact_passage, spot_lead_passages
     previous = (portfolio or {}).get('payload') or {}
     shown = {}
+    passages = ()
     if base and base.get('seeded') and base.get('receipt_checked_at'):
         visible = displayed_modules(base)['allocation']
         shown = {s: item for s, item in (base.get('allocation_terms') or {}).items() if visible.get(s)}
+        if ('spot' in shown and not base.get('limited')
+                and 'allocation.spot' not in (base.get('pending_review') or {})):
+            passages = (visible['spot'], *spot_lead_passages(base))
     adopted = {s: item['current_choice'] for s, item in (previous.get('member_reviews') or {}).items()
                if item.get('current_choice') and s in previous.get('decisions', {})}
     adopted['spot'] = previous.get('spot_discipline') or {}
 
-    def compact(members):
+    def compact(members, *, displayed=False):
         terms = {}
         for s, policy in scope.items():
             item = members.get(s) or {}
@@ -1410,6 +1427,12 @@ def comparison_basis(portfolio, base, scope, run):
         if members.get('spot'):
             spot = members['spot']
             terms['spot'] = _spot_choices(spot)
+            # HOLD can itself carry a release and net-proceeds condition.
+            # The displayed side can be shorter than the adopted assessment.
+            impacts = {a: text for a, text in spot_impacts(spot).items() if terms['spot'].get(a) == 'HOLD'
+                       and (not displayed or any(exact_passage(part, text) for part in passages))}
+            if impacts:
+                terms['prior_hold_impacts'] = impacts
             # These are previous conditions only, never a current balance
             # or authority to release assets from a wallet.
             exits = {asset: {k: row[k] for k in ('route', 'quantity', 'minimum_net_usd') if k in row}
@@ -1424,7 +1447,7 @@ def comparison_basis(portfolio, base, scope, run):
                 terms['prior_unit_conditions'] = units
         return terms
 
-    return {'previous': compact(adopted), 'displayed': compact(shown),
+    return {'previous': compact(adopted), 'displayed': compact(shown, displayed=True),
             'same_run': bool(portfolio and portfolio.get('source_ref') == run['ref']),
             **({'report_id': base['report_id'], 'receipt_checked_at': base['receipt_checked_at']} if shown else {})}
 
@@ -1458,20 +1481,30 @@ def check_revision_change(previous, market, records, assessed):
 
 
 def release_impact_issue(basis, spot):
-    """A switch from conditional reduction to holding must account for the former threshold."""
+    """Separate a changed direction from an unexamined removal while still holding."""
     if not isinstance(spot, dict) or not isinstance(spot.get('assessments'), dict):
         return
     required = {a for side in ('previous', 'displayed') for a, decision in basis[side].get('spot', {}).items()
                 if decision == 'PREFER_REDUCTION'}
-    missing = set()
-    for row in spot['assessments'].values():
-        if not isinstance(row, dict) or row.get('decision') != 'HOLD' or not isinstance(row.get('assets'), list):
-            continue
-        if not isinstance(row.get('report_impact'), str) or not row['report_impact'].strip():
-            missing.update(a for a in row['assets'] if isinstance(a, str) and a in required)
+    holds = {a for a, action in _spot_choices(spot).items() if action == 'HOLD'}
+    absent = holds - spot_impacts(spot).keys()
+    missing = absent & required
+    problems = []
     if missing:
-        return ('、'.join(sorted(missing)) + ' 从有条件减持改为持有。用各项 report_impact 说明原条件保留、调整或撤销的依据。'
-                '仍适用的数量和净回门槛写清适用前提，不把原数量视作当前可售额')
+        problems.append('、'.join(sorted(missing)) + ' 从有条件减持改为持有。用各项 report_impact 说明原条件保留、调整或撤销的依据。'
+                        '仍适用的数量和净回门槛写清适用前提，不把原数量视作当前可售额')
+    sides = [basis[k].get('prior_hold_impacts', {}) for k in ('previous', 'displayed')]
+    removed = (absent - required) & (sides[0].keys() | sides[1].keys())
+    reasons = spot.get('withdrawn_impacts', {})
+    if not isinstance(reasons, dict) or reasons.keys() - removed:
+        problems.append('withdrawn_impacts 只给继续持有且明确撤销原条件的资产，不能同时保留或替代转向说明')
+        reasons = {}
+    unresolved = [a for a in sorted(removed) if not isinstance(reasons.get(a), str)
+                  or not reasons[a].strip() or any(reasons[a].strip() == old.get(a) for old in sides)]
+    if unresolved:
+        problems.append('、'.join(unresolved) + ' 继续持有却漏了前版或实收的条件。核 comparison_basis 两侧 prior_hold_impacts。'
+                        '仍适用或有调整时逐项给 report_impact，真正撤销才在 spot_discipline.withdrawn_impacts 按资产说明依据')
+    return '。'.join(problems) or None
 
 
 def draft_comparison(work, body):
@@ -1557,6 +1590,9 @@ def draft_comparison(work, body):
     spot = body.get('spot_discipline') or {}
     if isinstance(spot, dict) and isinstance(spot.get('assessments'), dict):
         compare('spot', {side: basis[side].get('spot') for side in ('previous', 'displayed')}, _spot_choices(spot))
+        impacts = spot_impacts(spot)
+        prior = {side: basis[side].get('prior_hold_impacts', {}) for side in ('previous', 'displayed')}
+        compare('hold_impacts', prior, {a: impacts.get(a) for a in _spot_choices(spot)})
         if issue := release_impact_issue(basis, spot):
             checks.append(issue)
     return {'validation': checks, 'differences': changes}

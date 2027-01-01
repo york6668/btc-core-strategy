@@ -570,7 +570,7 @@ h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济
 
 同一期比较要区分首选与备选。h.choices(p,q,monthly) 中 prior_ranking 给同一计划日、同币种上次首选、最强备选和条件档。账户变化使旧建议失效时，review_only 仅供逐档重评，不可用于执行、占款或沿用。用本轮市场和账户重算各档，逐项核实原改判条件。首选未变而最强备选或条件金额改变时，在 member_reviews 对应组用 REVISE 分别写明变动的条件金额、新次选金额及原因。保留仍有效的条件，说明哪个新事实或哪项复算改变了取舍。价格改变可以改变排序，须解释经济作用。不要仅为避免退回照搬原档位。条件先后、同额的多种触发方式或金额书写不同不会单独改变金额集合。定投安排、已发生的独立复核和实收仍各自核对。
 
-先核 comparison_basis 的 previous 和 displayed，以正式决定和实收显示分别作对照。核定投、补仓、持仓、保护与共同资源的改变。PREFER_REDUCTION 变为 HOLD 要逐项在 report_impact 说明保留、调整或撤销的原条件与依据，prior_release_conditions 只引用旧条件。WEAKENED 用 economics.thesis_review={source,reason} 指向本组 OPEN_RISK 并说明削弱持有用途的具体事实或前次误判。新增回报与持有理由分开。recovery.tradeoff、staged 用文字。
+先核 comparison_basis 的 previous 和 displayed，以正式决定和实收显示分别作对照。核定投、补仓、持仓、保护与共同资源的改变。PREFER_REDUCTION 变为 HOLD 要逐项在 report_impact 说明保留、调整或撤销的原条件与依据，prior_release_conditions 只引用旧条件。继续 HOLD 也要按资产核 previous 和 displayed 的 prior_hold_impacts。仍适用的条件保留原句，发生实质变化时更新 report_impact 和改判依据。确认取消且不保留现行条件时，才给 spot_discipline.withdrawn_impacts={资产名:撤销依据}，逐项写清原因。上一版的量和金额只作旧条件，不能推成当前可售。WEAKENED 用 economics.thesis_review={source,reason} 指向本组 OPEN_RISK 并说明削弱持有用途的具体事实或前次误判。新增回报与持有理由分开。recovery.tradeoff、staged 用文字。
 
 按键交 h.portfolio 时自动先核候选。只需检查分歧时调 `await h.crosscheck(key,body)` 核 validation 和 differences，不写入决定。检查通过后服务仍核当前绑定和实际依据。相同事实一轮只采用一次。核实已有采用且确有新证据或原错时，在新工作键用 revision={kind,reason,impact} 给 NEW_EVIDENCE 或 CORRECTION、具体依据、对决定或报告的影响。文案润色不另立组合，未知操作先核原结果。
 

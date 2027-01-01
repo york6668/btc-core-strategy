@@ -331,10 +331,10 @@ def hourly_documents(release):
 def method_pages(guidance):
     """Partition static pinned text on line boundaries, independently of live diagnostics."""
     pages, page, size = [], [], 0
-    # Both registered entry and guide use the declared 32k output budget.
-    # Leave room for status and diagnostics on entry. Keep the current
-    # hourly task together and avoid one oversized, mixed second page.
-    first, later = 64000, 80000
+    # Entry shares the outer tool response with registration and execution
+    # diagnostics. Its first call can still be at the host's smaller default.
+    # Later pages have the dedicated 32k budget declared on the first page.
+    first, later = 35000, 108000
     for path, body in guidance.items():
         document = '【' + path + '】\n' + body + '\n'
         if page and size + len(document.encode('utf-8')) > (first if not pages else later):
@@ -343,15 +343,17 @@ def method_pages(guidance):
         for line in document.splitlines(keepends=True):
             length = len(line.encode('utf-8'))
             if page and size + length > (first if not pages else later):
-                # Keep a trailing section heading with its first paragraph.
+                # Prefer a nearby chapter boundary to slicing the instructions
+                # in the middle of a decision. Leave short sections together.
                 cut = len(page)
-                while cut and not page[cut-1].strip():
-                    cut -= 1
-                if cut > 1 and page[cut-1].startswith('## ') and sum(
-                        len(s.encode('utf-8')) for s in page[cut-1:]) + length <= later:
-                    cut -= 1
-                else:
-                    cut = len(page)
+                tail = 0
+                for i in range(len(page)-1, 0, -1):
+                    tail += len(page[i].encode('utf-8'))
+                    if tail > size // 5 or tail + length > later:
+                        break
+                    if page[i].startswith('## '):
+                        cut = i
+                        break
                 pages.append(''.join(page[:cut]))
                 page = page[cut:]
                 size = sum(len(s.encode('utf-8')) for s in page)
@@ -366,7 +368,8 @@ def method_page(pages, number):
     if not 1 <= number <= len(pages):
         raise ValueError('choose one of the pinned method pages')
     index = f'{number}/{len(pages)}'
-    next_read = (f"下一单元首行保留 32000 输出预算，只输出 text(await h.guide('原文{number + 1}'))。"
+    next_read = ('下一单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'
+                 f"只输出 text(await h.guide('原文{number + 1}'))。"
                  if number < len(pages) else '六份原文至此结束。按需核缺页，已读全直接取数。')
     page = pages[number-1]
     titles = re.findall(r'(?m)^【([^】\n]+\.md)】$', page)
