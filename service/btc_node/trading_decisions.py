@@ -4645,6 +4645,12 @@ def _condition_check(objects, record, condition, *, at, versions):
     if last and last['outcome'] in {'UNKNOWN', 'PARTIAL'} and not last.get('next_review_at'):
         open_check = False
     window = {'observation_closed': millis(condition['observation_end']) <= now} if condition.get('observation_end') else {}
+    if (open_check and window.get('observation_closed') and origin['kind'] == 'PLAN'
+            and origin['object_id'] == PERSONAL_PREFIX + POSITION_SUBJECT):
+        from .trading_hedge import trade_window
+        # A successor can carry an older condition. Use its original decision clock.
+        if bounds := trade_window(origin, condition, now):
+            window['perp_window'] = bounds
     return {**condition, **window, 'target': binding(record), 'origin': binding(origin), 'next_review_at': deadline, 'review': last,
             'pending': open_check, 'due': open_check and deadline is not None and millis(deadline) <= now,
             'prior_due_unchecked': original_deadline is not None and original_deadline <= now and review is None,

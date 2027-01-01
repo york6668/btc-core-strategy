@@ -3506,7 +3506,12 @@
         members:p.review_targets?.length,monthly_rechecks:p.monthly_rechecks?.length,
         hedge:{version:hedge.expected_version,...pick(review,['status','new_policy_assessment',
             'policy_changed','holdings_hedge_reassessment_required','account_scope_changed','market_changed']),
-          pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at'])),
+          pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at','perp_window'])),
+          ...(pending.some(c=>c.perp_window) ? {perp_check:
+            '到期条件 c 的 w=c.perp_window 从原决定形成后的第一根完整五分钟线起。按原条件选场所，含 PERP。'+
+            '取 await h.btc(w.start,w.end,w.step_seconds,场所数组)，核逐根覆盖和缺口。成交不能证明盘口。'+
+            'current 只给版本。条件原文在 hedge.review.conditions 及 prior_check，复评按 c.target、c.id 和首读 fields.review。'+
+            '实收后的同量比较另看 protection_due。'} : {}),
           checks:pending.length ? '只按 pending 里的 target 和 id 核条件及旧项。复评用本次实际窗口的原引用。' +
             '跨单元时，已核齐的区间用 (await h.btc(start,end,step_seconds,所用场所)).evidence。核原起止和来源，勿抄 digest。' :
             '没有待核条件。current 保留原版身份用于替换，不能据此沿用旧条件。仍须独立判断当前保护。'},

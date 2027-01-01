@@ -682,6 +682,19 @@ def traded_levels(unit, rows, until):
         return
 
 
+def trade_window(original, condition, known):
+    """Closed, whole PERP bars after formation. This is neither a quote nor a receipt clock."""
+    if not condition.get('observation_end'):
+        return
+    step = 300_000
+    start = max(original['known_ms'], original['recorded_ms'])
+    first = (start + step - 1) // step * step
+    end = millis(condition['observation_end'])
+    if 0 < end - first <= 240 * step and end <= known and not end % step:
+        return {'start': datetime.fromtimestamp(first // 1000, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                'end': condition['observation_end'], 'step_seconds': step // 1000}
+
+
 def review_trades(db, original, condition, references, known):
     """Reconstruct the complete bars wholly inside an adopted condition, from its own receipts."""
     from . import trading
@@ -693,12 +706,10 @@ def review_trades(db, original, condition, references, known):
             or not condition.get('observation_end')):
         return
     unit = original['payload']['result'].get('unit_assessment') or {}
-    step = 300_000
-    start = max(original['known_ms'], original['recorded_ms'])
-    first = (start + step - 1) // step * step
-    end = millis(condition['observation_end'])
-    if not (unit.get('decision_quote') and 0 < end - first <= 240 * step and end <= known and not end % step):
+    window = trade_window(original, condition, known)
+    if not unit.get('decision_quote') or not window:
         return
+    first, end, step = millis(window['start']), millis(window['end']), window['step_seconds'] * 1000
     digests = {r['digest'].removeprefix('sha256:') for r in references
                if r.get('type') == 'BLOB' and not r.get('relation')}
     if not digests:
