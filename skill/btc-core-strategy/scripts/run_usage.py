@@ -26,6 +26,25 @@ _STAGE = re.compile(
     r'begin_delivery|record_delivery|notification)\s+(NOT_SUBMITTED|REJECTED|UNKNOWN)\b')
 
 
+_DRAFT_PROMPT = re.compile(
+    r"草稿已保留。取 const d=await h\.unsubmitted\('[A-Za-z0-9_-]{1,64}'(?:,'(market|hedge|portfolio)')?\)，"
+    r"先读 d\.validation 和 d\.missing_fields。如 d\.action 为 REASSESS 按新证据重评，否则"
+    r"(?:核 d\.focus 成员下标、持仓名和观测键，|核缺失字段的原件，|核 d\.options、原始盘口和有效期，按实测)?"
+    r"修订 d\.body，再用新标签交 h\.(marketAndPersonal|hedge|portfolio(?:AndChecks)?)。(.+)")
+_DRAFT_METHODS = {'market': ('market', 'marketAndPersonal'), 'hedge_advice': ('hedge', 'hedgeAndReviews'),
+                  'portfolio_decision': ('portfolio', 'portfolioAndChecks')}
+
+
+def _draft_validation(method, detail):
+    """Only remove a recognized retry instruction for the same decision stage."""
+    if method not in _DRAFT_METHODS or not (match := _DRAFT_PROMPT.fullmatch(detail)):
+        return
+    stage, target, validation = match.groups()
+    name, combined = _DRAFT_METHODS[method]
+    if (stage or 'portfolio') == name and target in (name, combined):
+        return validation
+
+
 def _diagnostic(signature):
     """Classify actual failures before clipping. Keep labels and account keys out of the summary."""
     if signature.startswith('Error: choose an exact heading:'):
@@ -36,10 +55,8 @@ def _diagnostic(signature):
         detail = signature[stage.end():].strip()
         # A retained draft can be retried under a new label. Its exact
         # validation, not the recovery instructions, identifies the cause.
-        if method == 'portfolio_decision' and detail.startswith('草稿已保留。取 const d=await h.unsubmitted('):
-            _, split, validation = detail.partition('交 h.portfolio。')
-            if split and validation:
-                detail = validation
+        if state == 'NOT_SUBMITTED':
+            detail = _draft_validation(method, detail) or detail
         hints = [name for name in ('same_spot_reason', 'account_effect', 'tested', 'gap',
                                    'returns_pct', 'release_case', 'price_basis', 'case_basis', 'risk_cash',
                                    'fund_flow', 'change_summary', '未说明待核的具体事件') if name in detail]
@@ -70,19 +87,12 @@ def _client_rejection(item, methods, thread_id):
                     r'Error: public NOT_SUBMITTED 指定时段未闭合，原终点 [0-9T:Z.+-]+，当前 [0-9T:Z.+-]+。'
                     r'尚未取证。原终点前不要重试，先处理独立事项。非固定对照用 h\.btc\(\{step_seconds,count,venues\}\)。', part):
                 return 'trading.public NOT_SUBMITTED INVALID_BTC_WINDOW'
-    if isinstance(item, str) and 'portfolio' in methods:
-        match = re.fullmatch(
-            r"Error: portfolio_decision NOT_SUBMITTED 草稿已保留。取 const d=await h\.unsubmitted\("
-            r"'[A-Za-z0-9_-]{1,64}'\)，先读 d\.validation 和 d\.missing_fields。"
-            r"如 d\.action 为 REASSESS 按新证据重评，否则(?:核 d\.focus 成员下标、持仓名和观测键，)?修订 d\.body，再用新标签交 h\.portfolio。(.+)", item)
-        if match:
-            # The validation can contain personal data. Keep recognizable
-            # field names only, independent of the label and the retry.
-            detail = match[1]
-            hints = [name for name in ('returns_pct', 'release_case', 'price_basis', 'case_basis',
-                                       'tested', 'gap', '共用', '未说明待核的具体事件') if name in detail]
-            return ' '.join(['trading.portfolio_decision NOT_SUBMITTED', *hints,
-                             hashlib.sha256(detail.encode()).hexdigest()[:16]])
+    if isinstance(item, str) and (error := _STAGE.match(item)):
+        method, state = error.groups()
+        if (state == 'NOT_SUBMITTED' and method in _DRAFT_METHODS and item.startswith('Error: ')
+                and any(name in methods for name in _DRAFT_METHODS[method])
+                and _draft_validation(method, item[error.end():].strip())):
+            return _diagnostic(item)
     if not isinstance(item, dict) or 'deliver' not in methods:
         return
     receipt, notice = item.get('receipt_link'), item.get('notification')
@@ -525,7 +535,9 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                 name = p.get('name', ''); args = str(p.get('input', p.get('arguments', '')))
                 activity = _activity(name, args)
                 if name.split('.')[-1] == 'exec':
-                    methods = set(re.findall(r'\bawait\s+[A-Za-z_$][\w$]*\.(portfolio|deliver|pricing|btc)\s*\(', args))
+                    methods = set(re.findall(
+                        r'\bawait\s+[A-Za-z_$][\w$]*\.(portfolio(?:AndChecks)?|hedge(?:AndReviews)?|'
+                        r'market(?:AndPersonal)?|deliver|pricing|btc)\s*\(', args))
                     if 'pricing' in methods:
                         pricing_cells.add(active_call_id)
                     requests = re.findall(r'(?:\bawait\s+|[\[,(=]\s*)[\w$]+\.guide\(([^()\n]*)\)', args)
@@ -1006,7 +1018,8 @@ def recent_execution(config, current):
         (r'portfolio overlay|compensation|by_account_mark|robustness', '按组核增量情景和逐项持仓依据'),
         (r'price_basis|case_basis', '估值用全键，price_basis 不填说明。先核同组引用'),
         (r'FINISHED_RUN|use the active run|本轮已结束', '结束后用 h.finished() 核回执，后续通知核验留给原调度'),
-        (r'\bportfolio_decision NOT_SUBMITTED', '仅在组合预检已保留原稿时取 h.unsubmitted(原标签)，按 d.focus 与 d.validation 合并修正'),
+        (r'\b(?:market|hedge_advice|portfolio_decision) NOT_SUBMITTED',
+         '预检已保留原稿时按回执取 h.unsubmitted(原标签,阶段)，核 market、hedge 或 portfolio 的 d.validation 和变动项'),
         (r'\bassess_feedback (?:REJECTED|NOT_SUBMITTED)', '核 h.checks 的当前证据、应发条件和评估参数，先确认已提交的反馈'),
         (r'NOT_SUBMITTED|REJECTED', '先核原方法与字段。已登记且明确退回才取 h.draft，未知先查原操作'),
         (r'undefined|is not a function|TypeError|ReferenceError', '按同版入口用已提供的方法和字段'))
