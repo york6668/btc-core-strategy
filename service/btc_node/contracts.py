@@ -405,6 +405,7 @@ TRADING_FIELDS = {
                                        'Name the active basket with the actual stablecoin symbol to include its missing '
                                        'fee in the next signed read. Omit for indicative quotes.'},
                     'basket': {**TEXT, 'description': 'Instead of symbol, supply one active spot_comparisons key alone. '
+                               'For complete quotes book_valid_until is the first leg expiry, subject to replacement. '
                                'Check gaps before passing topup_comparison to trading.personal.'},
                     'currency': {'type':'string','enum':['USD']}, 'comparison': OBJECT}, []),
     'open': ({'market': OBJECT, 'bstocks': OBJECT, 'fund_histories': OBJECT, 'holding_histories': OBJECT,
@@ -433,6 +434,9 @@ TRADING_FIELDS = {
     'import_accounts': ({}, []),
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({**BRIEF, 'condition': CONDITION_LOOKUP, 'followup': OBJECT,
+                  'basket_books': {**STRINGS, 'minItems': 1, 'maxItems': 16, 'description':
+                      'With view=work and its exact key only. Read existing unexpired books for selected active '
+                      'spot baskets on the same market and account. This never requests a quote.'},
                   'review_reports': {'const': True, 'type': 'boolean',
                                      'description': 'After market and account binding match the displayed report, record_ref and receipt_checked_at. A PRIVATE_PAGE proves display only, never independent assistant review.'},
                   'source_history': obj({'subject': {**TEXT, 'description': 'Current plan only. Supply host or match. '

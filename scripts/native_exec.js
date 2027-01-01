@@ -2560,7 +2560,7 @@
           price_keys:priceKeys(terms,Object.keys(terms).filter(k=>terms[k]?.assets?.some?.(a=>keys.includes(a)))),
           ...(partial ? {mixed:'已有可用持有依据。未估腿单独处理，只能分开判断时可用 PARTIAL。'} : {}),
           ...(priced.cases?.length ? {first_lot:entryView(priced),net:priced.value_support,trade_band:priced.trade_band,
-            valid_until:priced.reused_until} :
+            valid_until:priced.reused_until ?? priced.book_valid_until ?? null} :
             {no_cases:quotes.gaps?.[subject] || priced.comparison?.gaps || '未取到整组档位，核单腿和资金。试算不能当作报价'})};
         // The current entry study takes precedence. Keep one serializable
         // copy, while callers can always read the group's purchase costs.
@@ -4923,7 +4923,7 @@
             countercase:pick(first.countercase,['case','from','to']),net_minus_cash:quotedDeltas(first)}} : {}),
           ...(cost.basis==='REFERENCE' && cost.comparison?.historical_upside ? {reference:copy(pick(cost.comparison,
             ['cash','base','adverse','paid_fee','historical_upside']))} : {}),
-          ...(q?.reused_until ? {reused_until:q.reused_until} : {}),
+          ...(q?.reused_until ? {reused_until:q.reused_until} : q?.book_valid_until ? {book_valid_until:q.book_valid_until} : {}),
           ...(priced.q.gaps?.[name] ? {gap:priced.q.gaps[name]} : {})};
       }
       return {key,...pick(personal.changes,['checked_ms','expires_ms','expired','refresh_required']),
@@ -6082,7 +6082,7 @@
     async function books(label,baskets=[],protect=false,refresh=false) {
       return selectedBooks(label,baskets,protect,refresh,[],null);
     }
-    async function selectedBooks(label,baskets,protect,refresh,funds,work) {
+    async function selectedBooks(label,baskets,protect,refresh,funds,work,available) {
       // Each receipt is an independent write. Never prefetch a protection
       // quote in the market phase or let one failed basket silence others.
       if (!Array.isArray(baskets) || new Set(baskets).size !== baskets.length ||
@@ -6091,7 +6091,7 @@
       if (typeof refresh !== 'boolean' || typeof protect !== 'boolean') throw Error('use protect and refresh as booleans');
       if (!baskets.length && !protect && !funds.length && work?.spot?.snapshot)
         return {rows:{},gaps:{}};
-      const ready = await get('personal_ready',{
+      const ready = available ?? await get('personal_ready',{
         ...(baskets.length ? {baskets} : {}), ...(protect && !refresh ? {protection_book:true} : {}),
         ...(funds.length && !refresh ? {fund_groups:funds} : {})});
       if (!ready.account_snapshot) throw Error('read bound personal work before pricing execution');
@@ -6152,8 +6152,8 @@
     async function compare(label,baskets,protect=false,refresh=false) {
       return (await compareSelected(label,baskets,protect,refresh)).q;
     }
-    async function compareSelected(label,baskets,protect,refresh,work,sizes={},funds=[]) {
-      const {rows,gaps,quotes} = await selectedBooks(label,baskets,protect,refresh,funds,work);
+    async function compareSelected(label,baskets,protect,refresh,work,sizes={},funds=[],available) {
+      const {rows,gaps,quotes} = await selectedBooks(label,baskets,protect,refresh,funds,work,available);
       // A second quote can move the comparison. Keep the source calculation
       // only in this call so the author can inspect any selected component.
       const originals = new Map();
@@ -6164,7 +6164,10 @@
       if (rows['BTCUSDT-PERP']) {
         const {contract,source} = rows['BTCUSDT-PERP'];
         result.contract = {contract,source};
-        if (rows['BTCUSDT-PERP'].valid_until) result.contract.reused_until = rows['BTCUSDT-PERP'].valid_until;
+        const until=rows['BTCUSDT-PERP'].valid_until;
+        if (until) result.contract.reused_until=until;
+        else if (rows['BTCUSDT-PERP'].auto_reuse_until)
+          result.contract.auto_reuse_until=rows['BTCUSDT-PERP'].auto_reuse_until;
       }
       const active = [];
       for (const basket of baskets) {
@@ -6207,6 +6210,7 @@
           ...(c.research_only ? {research_fields:Object.keys(c.research_only)} : {})
         }));
         result.groups[basket] = {books,reused_until:rows[basket].valid_until ?? null,
+          ...(!rows[basket].valid_until && rows[basket].book_valid_until ? {book_valid_until:rows[basket].book_valid_until} : {}),
           sizing_basis:v.sizing_basis ?? null,comparison_base:v.comparison_base ?? null,
           trade_band:v.trade_band ?? null,loss_comparison:v.loss_comparison ?? null,
           value_support:v.value_support,product_observations:v.product_observations,entry_test:v.entry_test,cases};
@@ -6384,10 +6388,28 @@
         const menu = load(menuKey);
         if (usableMenu(menu) && menu.key === key) check(menu);
       }
-      const p = await get('personal',{view:'work',key});
+      // Plain spot comparisons can read existing receipts with the keyed
+      // worksheet. Keep the separate lookup after a protection window and
+      // for active refreshes and session-dependent fund quotes.
+      const combined = baskets.length>0 && !protect && !refresh && !funds.length;
+      const p = await get('personal',{view:'work',key,...(combined ? {basket_books:baskets} : {})});
+      // Keep the actual registered worksheet for checks(p) and release the
+      // temporary lookup before returning the view to the caller.
+      const basket_books=p.basket_books;
+      if (combined) delete p.basket_books;
       if (p.changes?.key !== key || p.changes.expired)
         throw error('NOT_SUBMITTED','pricing','个人依据已变，先核当前保护取样、账户和工作视图');
       check(personalSelection(p),p);
+      let available;
+      if (combined) {
+        if (!p.account_snapshot?.reference || !p.market || !basket_books || typeof basket_books!=='object' ||
+            Array.isArray(basket_books) || Object.entries(basket_books).some(([name,row])=>
+              !baskets.includes(name) || row?.basket!==name || !Number.isFinite(Date.parse(row.valid_until)) ||
+              row.topup_comparison?.basket!==name || !row.books || !Object.keys(row.books).length ||
+              bookKey(row.books)!==bookKey(row.topup_comparison.books) || Object.keys(row.gaps || {}).length))
+          throw error('UNKNOWN','personal','整组报价读取回执不全。核当前个人表及原请求，未申请新报价。');
+        available={account_snapshot:p.account_snapshot.reference,spot_groups:baskets,basket_books};
+      }
       if (options.sensitivity) {
         for (const name of selected) {
           const from=p.work.policies[name].planning_screen?.increment?.from;
@@ -6403,9 +6425,9 @@
       const w=condition?.perp_window;
       const observation=fixed ? await btc(w.start,w.end,w.step_seconds,options.condition.venues) :
         recent ? await btc(options.recent) : undefined;
-      if ((recent || fixed) && Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms<=Date.now())
-        throw error('NOT_SUBMITTED','pricing','观察期间个人工作表已到期，尚未申请报价。核原观察和新工作表后再选比较组。');
-      const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
+      if (Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms<=Date.now())
+        throw error('NOT_SUBMITTED','pricing','读取期间个人工作表已到期，尚未申请报价。核原观察和新工作表后再选比较组。');
+      const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds,available);
       if (p.work.spot && q.release_tests)
         pricedReleases.set(p.work.spot,copy(pick(q,['release_snapshot','release_tests'])));
       if (baskets.length || Object.keys(amounts).length) {

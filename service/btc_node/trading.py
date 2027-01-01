@@ -2683,6 +2683,15 @@ def import_local_futures(db, params):
     return binance_ledger.import_receipt(db, params['receipt'], resolve_local=resolve_local)
 
 
+def _book_deadline(observed):
+    return stamp(datetime.fromtimestamp(millis(observed) / 1000 + 900, timezone.utc))
+
+
+def _protection_reuse_end(observed):
+    # An automatic selection is narrower than an explicit source citation.
+    return millis(observed) + 60_000
+
+
 def _record_book(db, run, content, receipt, execution_basis, *, instrument, contract=None, policy_basis=None):
     end = receipt['received_at']
     evidence = register_evidence(db, {**run, 'known_at': end}, source='Binance native order book',
@@ -2691,7 +2700,7 @@ def _record_book(db, run, content, receipt, execution_basis, *, instrument, cont
     key = 'trading.public.' + evidence['digest']
     observed = contract['observed_at'] if contract else receipt['requested_at']
     meta = {**db.metadata(key), 'direct_book_receipt': receipt,
-            'valid_until': stamp(datetime.fromtimestamp(millis(observed) / 1000 + 900, timezone.utc))}
+            'valid_until': _book_deadline(observed)}
     if execution_basis:
         meta['execution_basis'] = execution_basis
     # Repricing in the execution phase cannot rewrite the evidence of
@@ -2820,7 +2829,7 @@ def _basket_books(db, run, release, basket):
         raise Conflict('use an active direct basket from trading.personal.spot_comparisons or quote individual symbols')
     pairs = groups[basket]['pairs']
     basis = {'market': reference(market), 'run': run['ref']}
-    books, gaps = {}, {}
+    books, gaps, requested = {}, {}, []
     # Only independent HTTPS reads may overlap. Register each original receipt on the writer thread.
     with ThreadPoolExecutor(max_workers=5) as pool:
         fetches = {a: pool.submit(binance_prices.spot_book, pair) for a, pair in pairs.items()}
@@ -2831,9 +2840,12 @@ def _basket_books(db, run, release, basket):
                 gaps[asset] = {'pair': pairs[asset], 'error': type(exc).__name__, 'reason': str(exc)[:240]}
                 continue
             books[asset] = _record_book(db, run, content, receipt, basis, instrument='spot/' + pairs[asset])
+            requested.append(receipt['requested_at'])
     result = {'basket': basket, 'books': books, 'gaps': gaps}
     if not gaps:
         result['topup_comparison'] = {'basket': basket, 'books': books}
+        if requested:
+            result['book_valid_until'] = _book_deadline(min(requested, key=millis))
     return result
 
 
@@ -3032,6 +3044,12 @@ def invoke(db, method, params):
         return binance_ledger.import_receipt(db, params['receipt'], portfolio=True)
     run, release = run_record(db, params.pop('run_ref'))
     action = method.removeprefix('trading.')
+    if action == 'personal' and 'basket_books' in params:
+        names = params['basket_books']
+        if (set(params) != {'view', 'key', 'basket_books'} or params['view'] != 'work'
+                or not isinstance(names, list) or not 1 <= len(names) <= 16
+                or not all(isinstance(k, str) and k for k in names) or len(set(names)) != len(names)):
+            raise ValueError('select distinct spot baskets on the exact personal worksheet')
     if action == 'open':
         return open_run(db, run, release, **params)
     if action == 'personal' and 'source_history' in params:
@@ -3207,7 +3225,11 @@ def invoke(db, method, params):
             route = {'basket': params['funding_basket'], 'to': target, 'source': evidence,
                      'known_at': receipt['received_at']}
             db.metadata(material_key(run['ref']), {**original, 'conversion_fee_route': route}, write=True)
-        return {'source': evidence, 'quote': content, 'receipt': receipt, **({'contract': contract} if contract else {})}
+        result = {'source': evidence, 'quote': content, 'receipt': receipt}
+        if contract:
+            end = _protection_reuse_end(contract['observed_at'])
+            result.update(contract=contract, auto_reuse_until=stamp(datetime.fromtimestamp(end / 1000, timezone.utc)))
+        return result
     if action == 'source':
         snapshot = material(db, run)
         if 'digests' in params:
@@ -3320,7 +3342,16 @@ def invoke(db, method, params):
         context = personal_context(db, run, release)
         if params:
             from . import trading_brief
-            return trading_brief.read(db, run, material(db, run), context, params, personal=True)
+            baskets = params.pop('basket_books', None)
+            view = trading_brief.read(db, run, material(db, run), context, params, personal=True)
+            if baskets:
+                # Only after validating this key. Reuse the frozen market,
+                # account and active basket set, never a previous worksheet.
+                if (not view['account_snapshot'].get('reference')
+                        or not set(baskets) <= context['spot_comparisons'].keys()):
+                    raise Conflict('select active spot baskets from the bound personal account')
+                view['basket_books'] = _current_basket_books(db, run, view['market'], baskets)
+            return view
         return context
     if action == 'personal_ready':
         ready = account_readiness(db, run, release)
@@ -4821,7 +4852,7 @@ def _current_protection_book(db, run, market, policy_basis):
         return None
     # Never automatically select a quote older than the live pricing
     # window. An explicitly cited assessment retains its original clock.
-    until = millis(meta['observed_at']) + 60_000
+    until = _protection_reuse_end(meta['observed_at'])
     if max(millis(run['known_at']), millis()) >= until:
         return None
     try:
