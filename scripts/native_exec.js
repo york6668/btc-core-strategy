@@ -1704,6 +1704,27 @@
     // Primary observations carry a single source. Comparisons such as
     // relative_history carry several. Stay within the selected worksheet
     // and keep the original order and identity of each checked reference.
+    // The service omits the old source index when its market is no longer
+    // applicable. An absent index and a checked but unusable ETF edition
+    // are different from zero fund flows.
+    function previousIndex(view) {
+      const prior=view.work.source_index;
+      const active=!!prior?.market && !view.changes?.expired && !view.changes?.expired_inputs?.length;
+      return {available:active,...(active ? pick(prior,['market','unreadable_source_digests']) : {}),
+        macro_sources:active ? prior.macro_sources || [] : [],
+        fund_flow_sources:active ? prior.fund_flow_sources || [] : []};
+    }
+    function flowScope(view,index,details=false) {
+      if (!index.available)
+        return {index_available:false,read:'前版申赎索引本轮不可用。只核本轮有效原件，不回查失效版。缺件不能视为零申赎。'};
+      const w=view.work, prior=w.previous, basis=w.fund_flow_basis;
+      const scope={index_available:true,...pick(basis || {},['next','reason','economic_date']),
+        source_count:index.fund_flow_sources.length,
+        read:'核实际经济日与更正。前版仅在 next 为 USE 时按所列日期比较。缺版不作零，现货主动净额不能代替申赎。'};
+      if (!details) return scope;
+      return {...scope,...pick(w,['fund_flow_basis']),...pick(prior,['fund_flow','fund_flow_window']),
+        ...pick(index,['market','fund_flow_sources','unreadable_source_digests'])};
+    }
     function inputs(view, ...series) {
       if (!view?.work?.previous || !view.changes?.key)
         throw Error('use the public work view for this collection');
@@ -1757,11 +1778,7 @@
         ...(market?.type==='BLOB' && /^[0-9a-f]{64}$/.test(market.digest) ? {market} : {})};
       // The previous market can expire while a public check is in progress.
       // Keep its optional index separate from this run's actual receipts.
-      const prior=view.work.source_index;
-      const active=!!prior?.market && !view.changes?.expired && !view.changes?.expired_inputs?.length;
-      const index={available:active,...(active ? pick(prior,['market','unreadable_source_digests']) : {}),
-        macro_sources:active ? prior.macro_sources || [] : [],
-        fund_flow_sources:active ? prior.fund_flow_sources || [] : []};
+      const index=previousIndex(view);
       // A close prices the exposure. The ex-date and amount come from
       // the completed adjusted series, possibly a different receipt.
       const distributions={}, closes={};
@@ -1820,6 +1837,7 @@
                 [k,pick(r || {},['target','premise','review_at'])])),
               sources:sources.map(x=>pick(x,['source','url','digest','observed_at','known_at','recorded_ms']))},
             priors,assessments:w.previous.assessments,previous_rate:w.previous.rate_expectation,
+            previous_fund_flow:flowScope(view,index,true),
             read:'current.drivers 按各项列实测范围，pending 是未核原件，不能据此判断经营转弱。经营数据和证据看同表 v.driver_requests。priors 只作原假设对照。是否能沿用逐项核 review。不适用的附加 evidence 省略，不传 undefined。缺失的必要依据另补。宏观计价按原时点，不能用当前利率代替。'};
         }}});
     }
@@ -1869,6 +1887,7 @@
             reprice:Object.keys(w.valuation_review.required || {}),
             drivers:Object.keys(w.valuation_review.driver_inputs || {}),
             due:view.changes.due,rate:w.review?.rate_expectation_to_check,
+            fund_flow:flowScope(view,previousIndex(view)),
             ...pick(w,['funds_without_prior_valuation']),active:(view.research || []).map(r=>
               pick(r,['subject','completed','due_at','review_at']))},
           intervals:publicIntervals(view),
@@ -3173,7 +3192,7 @@
           const withdrawn=Object.entries(view.work.review?.replace_inputs || {})
             .filter(([,terms])=>terms?.holding_case).map(([k])=>k);
           fields.current_inputs={
-            calculated:inputsNow.calculated,
+            calculated:inputsNow.calculated,fund_flow:flowScope(view,inputsNow.index),
             ...(view.work.valuation_review?.mode==='REBUILD' ? {
               rebuild:{withdrawn,prior_use:'仅 prior_keys 仍保留原假设用于对照。withdrawn 原持有依据已撤回，current_market 和 fields 不会补回。各自按本次事实重估。'}
             } : {}),
