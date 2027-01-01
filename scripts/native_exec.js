@@ -1090,7 +1090,21 @@
             !c.source.partial && c.disposition !== 'PENDING') || false}))};
       const fresh=items.filter((r,i)=>!r.source.partial && !summary.reports[i].pending_evidence &&
         !summary.reports[i].already_reviewed);
-      return {summary,items,fresh,recovered,gaps,pending,history};
+      const shown=personal.work?.comparison_basis?.report_id;
+      const matching=!!(shown && shown===report?.report_id && report.record_ref &&
+        report.record_ref===personal.assistant_review_receipt?.record_ref && !gaps.HOURLY);
+      if (!matching && summary.latest) delete summary.latest.spot_readback;
+      const reviewBatch={summary,items,fresh,recovered,gaps,pending,history};
+      return Object.defineProperty(reviewBatch,'reading',{get:()=>{
+        const portfolio=portfolioPage(personal,sheet(personal));
+        if (!matching) {
+          return {portfolio,sources:summary,
+            read:'实收与组合对照尚未匹配。回到原报告、版本和回执，不引用相近版本。'};
+        }
+        return {portfolio,sources:summary,read:'按同一实收核 portfolio.comparison_basis.displayed。可核原句见 sources.latest.spot_readback，缺项从原回执核对。'+
+          '整笔门槛看 prior_release_conditions，每份看 prior_unit_conditions，不沿用旧数量。全文 r.history.latest.body 为字符串。'+
+          '独立复核新原文看同批 r.fresh、r.recovered。未取得独立原件时保留相应限制。'};
+      }});
     }
     const personalViews=new WeakSet();
     async function get(name, params={}, candidate) {
@@ -1498,7 +1512,7 @@
         account:pick(w.account,['reference','account_window_start','position_owner','evidence_checks','trading_bots_refresh']),
         planning_funds:{...pick(funds,['ledger','valuation_fx','valuation_as_of','complete','total_usd','wallet_mark','balances','wallets',
           'eligible','eligible_as_of','cash_sources','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
-          'basket_values_usd','exposures']),
+          'basket_values_usd','exposures','prior_quantity_times']),
           spot_settlement:settlement && omit(settlement,['observed','coverage'])},
         prior_topup:omit(w.prior_topup || {},['groups','cash']),
         hedge:{...omit(hedge,['account','market']),account:hedge.account && {
@@ -1587,6 +1601,7 @@
         distributions[symbol]={source,metric:'amount_usd_per_share',value:String(latest.amount_usd_per_share),
           ex_date:latest.ex_date};
       }
+      const realYields=view.work.run_originals?.real_yields || [];
       const priors={...view.work.previous.valuations}, asks={};
       // These hypotheses survived expiry checks but require a new
       // decision. Never add them to the list eligible for review.
@@ -1600,6 +1615,7 @@
           asks[name]=pick(row.entry,['quote','source']);
       return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
         listedMinutes:{value:listedMinutes},closes:{value:closes},distributions:{value:distributions},
+        realYields:{value:realYields},
         priorUnpricedStates:{value:view.work.valuation_review?.prior_unpriced_states || {}},
         priors:{value:priors},asks:{value:asks},index:{value:index},
         // One optional read of the valuation originals. Use the same
@@ -1618,7 +1634,7 @@
           }));
           return {key:view.changes?.key,market_cutoff:view.market_cutoff,
             review:pick(w.valuation_review || {},['mode','reviewable','products','reuse_gaps_with_review']),
-            current:{calculated,closes,distributions,asks,underlyings,listed_minutes:originals.listed_minutes,
+            current:{calculated,closes,distributions,realYields,asks,underlyings,listed_minutes:originals.listed_minutes,
               books:w.live_books,series:seriesWithEvidence,market:originals.market,
               rate_expectation_to_check:w.review?.rate_expectation_to_check,rate_evidence_clocks:w.review?.rate_evidence_clocks,
               drivers,cycle:Object.fromEntries(Object.entries(w.cycle || {}).map(([k,r])=>
@@ -1736,7 +1752,8 @@
             requires:'minimum_net_per_unit_usd,robustness,report_impact',
             limit:group[asset].execution==='RELEASE_REQUIRED' ?
               '已核数量，无直接退出渠道。按本基金两档价值与每份净额门槛比较持有或倾向减持。不填 release 或数量，不能把收盘当作可卖。' :
-              '本轮钱包未列。若仍持有，按原品种每份标价与两档价值、费用余地先排序。给改判净额和依据，不填 release 或数量。' +
+              (group[asset].execution==='QUANTITY_UNCONFIRMED' ? '本轮未核到签名数量。历史记录只定位品种。' : '本轮钱包未列。') +
+              '若仍持有，按原品种每份标价与两档价值、费用余地先排序。给改判净额和依据，不填 release 或数量。' +
               (group[asset].regular_quote ? '盘中公开买卖价与账户标价分时取样。核价差能否翻转，不推算份额或实际净回。' : '') +
               '不得写作已卖、可卖、到账或收盘确认。'});
         for (const [source,assets] of Object.entries(scope.by_thesis || {}))
@@ -1946,7 +1963,7 @@
       const {prices,shared}=decision;
       return {prices,shared,
         next:'组合与外部意见另读。保护核完后在同一单元取当前 p，工作键仍为 prices.key 时用 '+
-          'text({portfolio:await h.brief(p,{stage:"portfolio"}),sources:(await h.reviews(p)).summary})。'+
+          'const r=await h.reviews(p);text(r.reading)。新原件看同一份 r.fresh 和 r.recovered。'+
           '按 shared 在 portfolio 补齐未重复显示的比较。若工作键改变，先核新事实和过期项。勿为续读再取报价。'};
     }
 
@@ -1975,7 +1992,7 @@
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
         coverage,holding_review:holdingReview(work),decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','valuation_as_of','wallet_mark','balances','eligible',
           'eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
-          'basket_values_usd','spot_settlement']),
+          'basket_values_usd','spot_settlement','prior_quantity_times']),
         next:monthlyMeaning+'同键只补差额，完整资料见 h.choices(p,q,monthly)。' +
           '各组补仓单独核 access 的 RIGHTS、CREDIT、EXIT。存量逐资产核净退出。按单项给最强反证及替代用途。执行受限先看 by_unit。' +
           '按需从 h.sheet(p) 展开同一份原表，可复用的原决定见 coverage[组].previous。其为空时仍核 coverage[组].review.prior_ranking 的只读条件档。独立保护到期看 protection_due.items。'};
@@ -2309,7 +2326,7 @@
       }
       const spot=w.spot || {};
       const holdings=Object.fromEntries(Object.entries(spot.forward_scenarios || {}).map(([asset,rows])=>[asset,
-        Object.fromEntries(Object.entries(rows).map(([name,row])=>[name,pick(row,['change_usd','gaps','index_proxies'])]))]));
+        Object.fromEntries(Object.entries(rows).map(([name,row])=>[name,pick(row,['change_usd','gaps','index_proxies','historical_only'])]))]));
       const due=Object.fromEntries(Object.entries(spot.decision_reviews || {}).map(([key,r])=>[key,
         r.action==='REUSE_UNLESS_CHANGED' ? pick(r,['asset','issue','action','review_at','flip','next',
           'prior_increment','prior_size_reason']) : r]));
@@ -2473,7 +2490,7 @@
       const hold_change_usd = Object.fromEntries(Object.entries(view.work.spot?.forward_scenarios || {})
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
-            pick(r,['change_usd','gaps','index_proxies']) : r.change_usd]))]));
+            pick(r,['change_usd','gaps','index_proxies','historical_only']) : r.change_usd]))]));
       return {pricing:{...personalSelection(view),order:'先核 protection_due.next_due_at，勿反复取表等整点。若有必要在 90 秒内取样且不影响当前保护和交付，用 h.protectionAt(下一时点)。已核本表后用 const s=await h.pricingMenu()。s.monthly 和 s.baskets 为组键数组。h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true}) 可同批比较，另按需选 funds 和 protect。核 h.choices(p,q,monthly)，再按需取样，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         wallet_review:walletReview(view.work.spot || {}),operating:choices(view).operations,
@@ -2808,7 +2825,8 @@
             ...(view.work.valuation_review?.mode==='REBUILD' ? {
               rebuild:{withdrawn,prior_use:'仅 prior_keys 仍保留原假设用于对照。withdrawn 原持有依据已撤回，current_market 和 fields 不会补回。各自按本次事实重估。'}
             } : {}),
-            closes:Object.keys(inputsNow.closes),
+            closes:Object.keys(inputsNow.closes),realYields:inputsNow.realYields,
+            gold:'i.closes.GLD 只给 reference。按经济日及取得时间选 i.realYields 中的 DFII10 原件给黄金机会成本，核独立需求。空表先补证，不能用收盘、分派或别的利率替代实际利率。',
             distributions:Object.fromEntries(Object.entries(inputsNow.distributions).map(([k,row])=>
               [k,{ex_date:row.ex_date,usd_per_share:row.value}])),
             underlying_series:inputsNow.originals.series.filter(k=>k.endsWith('.underlying')),
@@ -3156,6 +3174,7 @@
       }
       return result;
     }
+    const feedbackTiming=new WeakMap();
     async function checks(options={}) {
       // A worksheet is not a request to obtain new quotes. Even for this
       // client's own view re-read the current account and due windows below.
@@ -3186,12 +3205,14 @@
           checked={state:'CHECK_ORIGINAL_NOTICE',report_id:started.report_id,reason:String(err.message).slice(0,96)};
         }
       }
+      if (p.work.report_timing) feedbackTiming.set(f,p.work.report_timing);
       const summary = {review_scope:reviewScope(p),
         notifications:(f.notifications || []).map(n=>pick(n,['report_id','page_ref','state'])),
         ...(checked ? {notification_check:checked} : {}),
         ...pick(f,['dispatch_blocked','readback_required','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids']),
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
-        assess_with:'h.assess(标签,check.f,{outcome,reason,evidence})。从 check.summary.evidence 选择支持判断的原件数组。',
+        assess_with:'h.assess(标签,check.f,{outcome,reason,evidence})。从 check.summary.evidence 选择支持判断的原件数组。'+
+          'REPORT_REQUIRED 的 reason 将对本人显示。判断待核要在本句给出具体复核事件。退出受限写明哪一步无法执行、会影响哪项安排。',
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
         ...feedbackPath(f),
@@ -3650,6 +3671,10 @@
       if (!input || typeof input !== 'object' || Array.isArray(input))
         throw error('NOT_SUBMITTED','assess_feedback','请用 h.assess(标签,反馈视图,{outcome,reason,evidence})');
       const {same_spot_reason,same_monthly_reasons,...body} = input;
+      if (body.outcome==='REPORT_REQUIRED' && feedbackTiming.has(f)) {
+        const issues=passageTiming({reason:body.reason},feedbackTiming.get(f));
+        if (issues.length) throw error('NOT_SUBMITTED','assess_feedback',issues.join('。'));
+      }
       if (same_monthly_reasons !== undefined) {
         const entries = Object.entries(same_monthly_reasons || {});
         if (!entries.length || typeof same_monthly_reasons !== 'object' || Array.isArray(same_monthly_reasons) ||
@@ -5085,8 +5110,6 @@
     }
     function timingIssues(body, rules) {
       if (!rules) return [];
-      const claim=new RegExp(rules.claim,'u'), event=new RegExp(rules.event,'u'), split=new RegExp(rules.split,'u');
-      const resolved=rules.resolved && new RegExp(rules.resolved,'gu');
       const fields={conclusion:body.conclusion,'spot_discipline.reason':body.spot_discipline?.reason};
       for (const name of rules.choices) fields['choice.'+name]=body.choice?.[name];
       for (const [name,item] of Object.entries(body.spot_discipline?.assessments || {}))
@@ -5096,6 +5119,11 @@
         for (const [name,row] of Object.entries(entry.result?.topup?.groups || {}))
           for (const key of ['gap','reason']) fields[name+'.'+key]=row?.[key];
       }
+      return passageTiming(fields,rules);
+    }
+    function passageTiming(fields,rules) {
+      const claim=new RegExp(rules.claim,'u'), event=new RegExp(rules.event,'u'), split=new RegExp(rules.split,'u');
+      const resolved=rules.resolved && new RegExp(rules.resolved,'gu');
       const invalid=Object.keys(fields).filter(k=>typeof fields[k]==='string' &&
         fields[k].split(split).some(p=>claim.test(resolved ? p.replace(resolved,' ') : p) && !event.test(p)));
       return invalid.map(k=>k+' 未说明待核的具体事件。核已有事实、替代估算和当前决定。仅真实临时状态注明开盘、披露或有据复核时点，不能只换词');

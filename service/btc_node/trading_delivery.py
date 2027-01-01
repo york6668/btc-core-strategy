@@ -2115,6 +2115,27 @@ def _displayed_member(db, report, decision_id):
     return shown
 
 
+def _spot_readback(report):
+    """Quote only the visible condition and holding passage of this exact confirmed edition."""
+    doc = report.get('document') or {}
+    if (report.get('status') != 'DELIVERED' or not report.get('receipt') or not doc.get('modules')
+            or doc.get('limited') or 'allocation.spot' in (doc.get('pending_review') or {})
+            or not allocation_shown(report, 'spot')):
+        return {}
+    body = _restore_links(publication.display(report['receipt'])['body'])
+    section = trading_report.displayed_modules(doc)['allocation']['spot']
+    visible = {'section': section} if section in body else {}
+    terms = displayed_spot_terms(doc, report)
+    if terms.get('kind') == 'SPOT' and (terms.get('release_preferences') or terms.get('unit_preferences')):
+        try:
+            action = trading_portfolio.spot_action(terms)
+        except (KeyError, ValueError, Conflict):
+            return visible
+        if action and action in body and action not in visible.get('section', ''):
+            visible['condition'] = action
+    return visible
+
+
 def report_reviews(db, destination, run):
     """Latest actual reply and the prior Japan day's last comparable edition."""
     from datetime import timedelta
@@ -2162,7 +2183,8 @@ def report_reviews(db, destination, run):
     row = _by_id(db, source['report_id'], REPORT)
     if row['recorded_ms'] > millis(now):
         return result
-    latest = edition(row['payload'])
+    current_report = row['payload']
+    latest = edition(current_report)
     if latest is None:
         return result
     result['latest'] = latest
@@ -2189,6 +2211,8 @@ def report_reviews(db, destination, run):
         current = latest['terms']
         result['changes'] = {k: {'before': prior.get(k), 'after': current.get(k)}
                              for k in sorted(prior.keys() | current.keys()) if prior.get(k) != current.get(k)}
+    if shown := _spot_readback(current_report):
+        latest['spot_readback'] = shown
     return result
 
 

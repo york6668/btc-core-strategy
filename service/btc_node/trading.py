@@ -448,9 +448,13 @@ def public_context(db, run):
     originals = (_source_index(db, current, snapshot, reader=(run, snapshot), flow_tables=flow_tables)
                  if not binding and current and Entities(db).available(current) else {})
     missing = set()
-    supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing, reader=(run, snapshot))
+    rates = []
+    supplements = _run_originals(db, run['ref'], millis(run['known_at']), missing, reader=(run, snapshot),
+                                 rates=rates)
     if supplements or missing:
         originals['run_originals'] = {'sources': supplements, 'unreadable_source_digests': sorted(missing)}
+        if rates:
+            originals['run_originals']['real_yields'] = sorted(rates, key=lambda r: millis(r['inputs']['known_at']))
     from . import trading_valuation, economic_inputs
     frozen = None
     if not binding:
@@ -4880,7 +4884,7 @@ def _live_books(db, run, snapshot):
     return list(latest.values())
 
 
-def _run_originals(db, run_ref, until, missing, *, admitted=None, reader=None):
+def _run_originals(db, run_ref, until, missing, *, admitted=None, reader=None, rates=None):
     """Locate existing native receipts by exact operation and run. Retrieval is distinct from adoption."""
     key = fingerprint(run_ref.encode())
     receipts = db.rows("SELECT operation_id,request_digest,result_digest,finished_ms FROM operations "
@@ -4916,6 +4920,19 @@ def _run_originals(db, run_ref, until, missing, *, admitted=None, reader=None):
         if millis(ref['known_at']) > row['finished_ms']:
             missing.add(ref['digest'])
             continue
+        if rates is not None and reader and doc['source'] == 'FRED direct original':
+            # Use the original already authenticated for this public view.
+            # On an hourly refresh the prior worksheet key can change, but the
+            # exact receipt, economic day and retrieval time do not.
+            try:
+                query = trading_macro.original_query(doc)
+                if query and 'DFII10' in query.get('series', ()):
+                    observation = trading_macro.real_yield(trading_macro.project(doc, query),
+                                                            {'type': 'BLOB', 'digest': ref['digest']}, ref['known_at'])
+                    if observation:
+                        rates.append(observation)
+            except (KeyError, ValueError, TypeError):
+                pass  # Keep the source visible for inspection. Do not infer a rate.
         result.append({**ref, 'url': url, 'source': doc['source'], 'recorded_ms': row['finished_ms']})
     return sorted(result, key=lambda r: (r['recorded_ms'], r['digest']))
 

@@ -231,7 +231,9 @@ def held_exposure(holding):
 def holding_scenarios(view, selected, at):
     from .trading_entry import expired_value
     from .trading_topup import held_group_change
-    positions = view.get('risk_account', {}).get('cost_account', {}).get('positions', {})
+    cost = view.get('risk_account', {}).get('cost_account', {})
+    positions = cost.get('positions', {})
+    prior = trading_accounts.prior_quantity_times(cost, view.get('account_window_start'))
     estimates = {valuation['holding_estimate']['asset']: valuation['holding_estimate']
                  for source, valuation in selected.items()
                  if source.startswith('valuation/') and valuation.get('holding_estimate')
@@ -249,7 +251,9 @@ def holding_scenarios(view, selected, at):
         group = {a: r if a == asset else {**r, 'quantity': '0'} for a, r in group.items()}
         fx = view.get('risk_account', {}).get('valuation_fx', {})
         scenarios = ['base', 'adverse', *(k for k in ('delayed', 'risk_value') if estimate.get(k) is not None)]
-        result[asset] = {name: held_group_change(group, estimates, horizon, fx, estimate.get('horizon_days'), name)
+        limits = {asset: prior[asset]} if asset in prior else {}
+        result[asset] = {name: held_group_change(group, estimates, horizon, fx, estimate.get('horizon_days'), name,
+                                                 prior=limits)
                          for name in scenarios}
     return result
 
@@ -421,34 +425,67 @@ def _intraday_unit(view, value, asset, pos, at):
         return None
 
 
+def _prior_unit_close(view, value, asset, pos, measured, at):
+    """A prior inventory can identify the instrument. Both prices must come from this review."""
+    close = (view.get('regular_closes') or {}).get(asset)
+    if (not close or not close.get('source') or not close.get('confirmed_at') or not close.get('confirmed_source')
+            or close['source'] != (value.get('reference') or {}).get('source')
+            or close['source'] not in value.get('evidence', ())
+            or not millis(close['as_of']) <= millis(close['confirmed_at']) <= millis(view['account_window_start'])):
+        return None
+    frozen = value.get('reference_mark')
+    if frozen and (frozen.get('kind') != 'FUND_REGULAR' or frozen.get('currency') != 'USD'
+                   or frozen.get('observed_ms') != millis(close['as_of'])
+                   or Decimal(frozen.get('price') or '0') != Decimal(close['price_usd'])):
+        return None
+    return _session_mark(view, asset, close, pos, measured, at)
+
+
 def _unit_mark(view, value, required, at):
-    """Keep the unit comparison when a signed inventory no longer confirms the quantity."""
+    """Assess one security without borrowing an earlier quantity, exit route or proceeds."""
     from .trading_entry import expired_value
     estimate = value.get('holding_estimate') or {}
     asset = estimate.get('asset')
     row = view.get('holdings', {}).get(asset) or {}
-    if row.get('gap') != 'WALLET_BALANCE_MISSING' or row.get('quantity') is not None or asset not in required:
+    if asset not in required or not view.get('account_window_start') or not at:
         return None
     pos = view.get('risk_account', {}).get('cost_account', {}).get('positions', {}).get(asset) or {}
-    session = (view.get('regular_closes') or {}).get(asset) or (view.get('matched_account_prints') or {}).get(asset)
-    change = row.get('component_change') or {}
+    if row.get('gap') == 'WALLET_BALANCE_MISSING':
+        change = row.get('component_change') or {}
+        if (row.get('quantity') is not None or pos.get('quantity') is not None or pos.get('gap') != row['gap']
+                or change.get('scope') != 'SIGNED_WALLET_INVENTORY' or change.get('gap') != row['gap']):
+            return None
+        measured = change.get('as_of')
+    elif (row.get('quantity_basis') == 'WEB_AGGREGATE' and not row.get('gap')
+          and (pos.get('quality') or {}).get('quantity', {}).get('status') == 'OBSERVED'
+          and not row.get('newer_component_change') and row.get('as_of') == pos.get('quantity_as_of')
+          and row.get('quantity') == pos.get('quantity') and Decimal(row.get('quantity') or '0') > 0):
+        measured = row.get('as_of')
+    else:
+        return None
     case = value.get('holding_case') or {}
-    if (not change.get('as_of') or not view.get('account_window_start') or not at
-            or millis(change['as_of']) > millis(at)
-            or change.get('scope') != 'SIGNED_WALLET_INVENTORY' or change.get('gap') != row['gap']
-            or pos.get('gap') != row['gap'] or pos.get('quantity') is not None
+    if (not measured or millis(measured) > millis(at)
             or (pos.get('quality') or {}).get('valuation', {}).get('status') != 'OBSERVED'
             or value.get('assets') != [asset] or not value.get('assessment')
             or case.get('state') not in ('INTACT', 'OPEN_RISK', 'IMPAIRED')
-            or not _observed_holding_case(value) or estimate.get('currency') != 'USD'
-            or millis(change['as_of']) < millis(view['account_window_start'])):
+            or not _observed_holding_case(value) or estimate.get('currency') != 'USD'):
         return None
-    match = (_session_mark(view, asset, session, pos, change['as_of'], at) if session
-             else _intraday_unit(view, value, asset, pos, at))
+    prior = millis(measured) < millis(view['account_window_start'])
+    if prior:
+        match = _prior_unit_close(view, value, asset, pos, measured, at)
+    elif row.get('gap') == 'WALLET_BALANCE_MISSING':
+        session = (view.get('regular_closes') or {}).get(asset) or (view.get('matched_account_prints') or {}).get(asset)
+        match = (_session_mark(view, asset, session, pos, measured, at) if session
+                 else _intraday_unit(view, value, asset, pos, at))
+    else:
+        return None
     if not match or any(expired_value(estimate, point) for point in (at, pos['mark_as_of'])):
         return None
     result = {**match, 'price_usd': pos['price_usd'], 'mark_as_of': pos['mark_as_of'],
-              'quantity_gap': row['gap'], 'inventory_at': change['as_of'], 'liquidation_cost_included': False}
+              'quantity_gap': row.get('gap') or 'WEB_AGGREGATE', 'inventory_at': measured,
+              'liquidation_cost_included': False}
+    if prior:
+        result['execution'] = 'QUANTITY_UNCONFIRMED'
     return _unit_values(result, estimate)
 
 
@@ -667,7 +704,7 @@ def holding_scope(view, selected, *, at, explain=False):
         direct = covered.intersection(value.get('assets', ()))
         closed = covered.intersection(view.get('regular_closes', {}))
         missing = {a for a in direct if holdings[a].get('gap') == 'WALLET_BALANCE_MISSING'}
-        if missing and (unit := _unit_mark(view, value, required, at)):
+        if (missing or direct & closed) and (unit := _unit_mark(view, value, required, at)):
             by_unit[source_key] = {value['holding_estimate']['asset']: unit}
         quoted = direct - closed - missing if value.get('reference') and value.get('assessment') else set()
         if quoted:
@@ -833,10 +870,16 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
                         or 'NO_DIRECT_SPOT_BALANCE' not in view.get('sale_capacity', {}).get(asset, {}).get('gaps', ())):
                     deadlines.append(at)
             elif unit:
-                execution = {'execution': 'WALLET_BALANCE_MISSING', 'preference': discipline['unit_preferences'][asset]}
-                reason = '上次签名钱包未列出原持仓，重新核对余额和权益，不能据此推断清仓或到账。'
+                gap = review.get('execution', 'WALLET_BALANCE_MISSING')
+                execution = {'execution': gap, 'preference': discipline['unit_preferences'][asset]}
+                reason = ('本轮缺少该品种的签名数量。历史记录只用于识别品种，不能推算持有量、清仓或到账。'
+                          if gap == 'QUANTITY_UNCONFIRMED' else
+                          '上次签名钱包未列出原持仓，重新核对余额和权益，不能据此推断清仓或到账。')
                 lookup = '先查同一代码的签名钱包和结算记录，恢复数量后重比同量净回款。'
-                if holding.get('quantity') is not None:
+                if (holding.get('quantity_basis') == 'VERIFIED_WALLETS' and not holding.get('gap')
+                        and not holding.get('newer_component_change') and holding.get('quantity') is not None
+                        and view.get('account_window_start') and holding.get('as_of')
+                        and millis(view['account_window_start']) <= millis(holding['as_of']) <= millis(at)):
                     execution['execution'] = 'QUANTITY_RESTORED'
                     reason = '本轮已有余额，重新按核实数量评估，不能沿用上轮单位假设。'
                     deadlines.append(at)
@@ -997,7 +1040,10 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             source = {'basis': 'UNIT_VALUE', 'source': review['source'], 'quote': review['quote'],
                       'minimum_net_per_unit_usd': decisions._amount_text(minimum), 'robustness': test,
                       'comparison': mark, 'execution': mark.get('execution', 'WALLET_BALANCE_MISSING')}
-        elif action != 'UNRESOLVED' and any(view['holdings'][a].get('gap') == 'WALLET_BALANCE_MISSING' for a in assets):
+        elif action != 'UNRESOLVED' and any(
+                view['holdings'][a].get('gap') == 'WALLET_BALANCE_MISSING' or
+                any((group.get(a) or {}).get('quantity_gap') for group in coverage.get('by_unit', {}).values())
+                for a in assets):
             raise Conflict('compare only the affected instrument by unit without assigning an unverified quantity')
         elif action == 'PREFER_REDUCTION':
             source = _release_preference(review, view, valuation, fields, at)
@@ -1114,7 +1160,7 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
     for row in normalized.values():
         if row.get('basis') == 'UNIT_VALUE':
             unit = {k: row[k] for k in ('decision', 'minimum_net_per_unit_usd')}
-            if row['execution'] == 'RELEASE_REQUIRED':
+            if row['execution'] in ('RELEASE_REQUIRED', 'QUANTITY_UNCONFIRMED'):
                 unit['execution'] = row['execution']
             units[row['assets'][0]] = unit
     holding = required - unresolved - reduced - preferences.keys() - units.keys()
@@ -1371,6 +1417,11 @@ def comparison_basis(portfolio, base, scope, run):
                      if terms['spot'].get(asset) == 'PREFER_REDUCTION'}
             if exits:
                 terms['prior_release_conditions'] = exits
+            units = {asset: {k: row[k] for k in ('decision', 'minimum_net_per_unit_usd', 'execution') if k in row}
+                     for asset, row in (spot.get('unit_preferences') or {}).items()
+                     if row.get('minimum_net_per_unit_usd') and row.get('decision') == terms['spot'].get(asset)}
+            if units:
+                terms['prior_unit_conditions'] = units
         return terms
 
     return {'previous': compact(adopted), 'displayed': compact(shown),

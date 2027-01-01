@@ -628,7 +628,7 @@ def _spot_questions(objects, record):
                     'held_quantity': (holdings.get(asset) or {}).get('quantity'),
                     'reduction': spot.get('reductions', {}).get(asset)}
             if choice.get('basis') == 'UNIT_VALUE' and choice.get('execution') != 'RELEASE_REQUIRED':
-                item['gap'] = 'WALLET_BALANCE_MISSING'
+                item['gap'] = choice.get('execution', 'WALLET_BALANCE_MISSING')
                 item['held_quantity'] = None
             elif choice['decision'] == 'PREFER_REDUCTION':
                 # Review release through the live holding question. It is

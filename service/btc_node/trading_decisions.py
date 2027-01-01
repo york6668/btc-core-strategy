@@ -2011,7 +2011,8 @@ def concentration_paths(policy, requested, amounts):
         return
     current = funds.get('wallet_mark')
     # A partial refresh must never manufacture a whole-account percentage.
-    if not current and exposure.get('distinct_wallet_times'):
+    if not current and (exposure.get('distinct_wallet_times') or
+                        any(a in funds.get('prior_quantity_times', {}) for a in exposure['assets'])):
         return
     unit = policy['currency']
     total = (current or funds).get('total_usd')

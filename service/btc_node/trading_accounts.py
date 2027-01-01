@@ -1752,6 +1752,16 @@ def wallet_valuation(payload, funds, at):
                              if (pair := dollar_mark(a, marks)) and pair[0] > 0}}
 
 
+def prior_quantity_times(cost, opened):
+    """Separate dated quantities from observations made in the bound account window."""
+    if not opened:
+        return {}
+    start = millis(opened)
+    return {a: row.get('quantity_as_of') for a, row in cost.get('positions', {}).items()
+            if a not in STABLECOINS and row.get('quantity') is not None
+            and (not row.get('quantity_as_of') or millis(row['quantity_as_of']) < start)}
+
+
 def planning_funds(payload, baskets, schedule=None):
     """Plan from the account projection pinned in Docker, with distinct valuation and wallet times."""
     latest = payload.get('web', {}).get('overview') or {}
@@ -1860,11 +1870,13 @@ def planning_funds(payload, baskets, schedule=None):
     # and a newer partial valuation. The dated basket value remains available.
     cost = payload.get('cost_account') or {'method':'MOVING_WEIGHTED_AVERAGE','status':'UNKNOWN','positions':{},
                                              'known_unrealized_usd':None,'account_unrealized_usd':None}
+    prior = prior_quantity_times(cost, payload.get('account_window_start'))
     from .binance_costs import dollar_mark
     marks=payload.get('valuation_marks',{})
     fx={unit:{'price_usd':number(mark[0]),'as_of':mark[1]} for unit in set(scheduled) | set(STABLECOINS)
         if (mark:=dollar_mark(unit,marks))}
     return {'ledger': payload.get('web_snapshot'), 'cost_account':cost,'valuation_fx':fx, 'valuation_as_of': overview.get('as_of'),
+            **({'prior_quantity_times': prior} if prior else {}),
             'complete': overview.get('total_usd') is not None, 'total_usd': overview.get('total_usd'),
             'balances': balances, 'wallets': wallets, 'eligible': eligible, 'eligible_as_of': observed_at,
             'cash_sources': cash_sources, 'pool': pool, 'spot_fees': web.get('spot_fees', {}),
@@ -2185,7 +2197,8 @@ def member_view(payload, ref, subject, policy, *, opened_at=None, at=None):
         view['planning_funds'] = funds
         stable['planning_funds'] = {k: funds[k] for k in
                                     ('complete', 'total_usd', 'pool', 'balances', 'eligible', 'monthly', 'basket_values_usd', 'floating_pnl_usd',
-                                     'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events', 'cost_account') if k in funds}
+                                     'funding_coverage', 'exposures', 'scheduled_dates', 'cash_events', 'cost_account',
+                                     'prior_quantity_times') if k in funds}
         if 'wallet_mark' in funds:
             stable['planning_funds']['wallet_mark'] = {k: funds['wallet_mark'][k]
                                                         for k in ('basis', 'asset_count', 'total_usd', 'usd_per_unit')}

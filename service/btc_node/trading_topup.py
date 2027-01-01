@@ -110,10 +110,11 @@ def cash_forecast(funds, outstanding, amount, at, *, planning=False):
     return rows
 
 
-def held_group_change(group, estimates, horizon, fx, days=None, scenario='adverse'):
+def held_group_change(group, estimates, horizon, fx, days=None, scenario='adverse', *, prior=None):
     """Forward price exposure is independent of historical acquisition costs."""
     from .trading_accounts import COMMON_EXPOSURES
     total, covered, gaps, proxies, changes = Decimal(0), [], [], {}, {}
+    dated = {}
     def terminal(asset):
         estimate = estimates.get(asset, {})
         unit = estimate.get('currency')
@@ -123,7 +124,7 @@ def held_group_change(group, estimates, horizon, fx, days=None, scenario='advers
         return Decimal(estimate[scenario]) * Decimal(rate) if horizon and matched and rate and scenario in estimate else None
     for asset, row in group.items():
         quantity, mark = row.get('quantity'), row.get('price_usd')
-        if quantity is not None and not Decimal(quantity):
+        if quantity is not None and not Decimal(quantity) and asset not in (prior or {}):
             continue
         value = terminal(asset)
         if value is None and mark:
@@ -139,12 +140,19 @@ def held_group_change(group, estimates, horizon, fx, days=None, scenario='advers
             gaps.append(asset)
             continue
         change = Decimal(quantity) * (value - Decimal(mark))
+        if prior and asset in prior:
+            gaps.append(asset)
+            if prior[asset] and row.get('mark_as_of') and Decimal(quantity) > 0:
+                dated[asset] = {'quantity_as_of': prior[asset], 'mark_as_of': row['mark_as_of'],
+                                'change_if_unchanged_usd': decisions._amount_text(change)}
+            continue
         changes[asset] = decisions._amount_text(change)
         total += change
         covered.append(asset)
     return {'known_change_usd': decisions._amount_text(total) if covered or not gaps else None,
             'change_usd': decisions._amount_text(total) if not gaps else None,
             'covered_assets': covered, 'change_by_asset_usd': changes, 'gaps': gaps, 'index_proxies': proxies,
+            **({'historical_only': dated} if dated else {}),
             'basis': 'CURRENT_QUANTITY_AND_MARK', 'scenario': scenario, 'horizon': horizon,
             'liquidation_cost_included': False}
 
@@ -357,8 +365,12 @@ def compare_sizes(funds, basket, tranche, terms, outstanding, at, assumptions, *
         net_before_cash = (Decimal(comparison['net_advantage_pct']) + Decimal(comparison['cash_return_pct'])) / 100
     estimates = {v['holding_estimate']['asset']: v['holding_estimate'] for v in terms.values()
                  if v.get('holding_estimate') and not (recovery and trading_entry.expired_value(v['holding_estimate'], at))}
-    existing_downside, held_gaps, proxies = held_group_downside(group, estimates, horizon, funds.get('valuation_fx', {}), days)
-    forward = held_group_change(group, estimates, horizon, funds.get('valuation_fx', {}), days)
+    # A historical cost still belongs to the dated statement. It cannot
+    # establish a current downside, spending limit or shared loss budget.
+    prior = funds.get('prior_quantity_times') or {}
+    current_group = {a: {**row, 'quantity': None} if a in prior else row for a, row in group.items()}
+    existing_downside, held_gaps, proxies = held_group_downside(current_group, estimates, horizon, funds.get('valuation_fx', {}), days)
+    forward = held_group_change(group, estimates, horizon, funds.get('valuation_fx', {}), days, prior=prior)
     scenarios = []
     for amount in amounts:
         additional = max(Decimal(0), amount - settled)

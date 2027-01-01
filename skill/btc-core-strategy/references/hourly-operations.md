@@ -124,7 +124,7 @@ MiniMax 和智谱先读 `driver_requests[名称].operating_test.statement`。当
 
 公开入口 bstocks 给出币安五项代币化证券的逐项 USDT 买卖报价、原始时点、缺项及 evidence。以 underlyings 中每种币安现货产品的代币标识为 valuation.assets，核对美股或港股底层、交易时段、企业披露与可比时点汇率，分清代币现价与底层现金盘。按每项可用依据冻结持有期判断及未定风险，报价缺失仅限制对应产品。
 
-基金收盘仅用于定价。历史复权回报由原行情计算，已含分配，只供历史对照。持有依据另核发行人、除息或经济原件。黄金的机会成本可用 FRED 回执的 real_yield 原对象作为 holding_case.observation，引用该回执 evidence。按 inputs.day、known_at 和数值说明传导，不把实际利率等同于黄金需求。
+基金收盘仅用于定价。历史复权回报由原行情计算，已含分配，只供历史对照。持有依据另核发行人、除息或经济原件。黄金机会成本按本轮 h.inputs(v).realYields 核 FRED 已登记的 DFII10。按 inputs.day、inputs.known_at 和数值选用真实观察作为 holding_case.observation，引用同一 source。收益率的经济日、取得时点和实际需求分别判断。重复取得同一经济日不增加观察次数。FRED 的 excluded_after 按原件取得时的纽约日期排除未来行，affected_series 指受影响的列。其他列按各自 last_reported 使用。
 
 当 trading.public 的 fund_price_review 点到黄金基金，优先核真实市价与基金净值各自的估值时刻。在该产品的 valuation.nav_comparison 给 market_at、nav_at，或用 null 表示不据此估算溢价。修正旧 assessment 和 price_implication 中关于买侧成本的错误推论。黄金分散情景可单独测算。黄金等载体的两次定价时点不同，只能报告各自的价格。把不同时点的收盘和净值当作今天入场的溢价，会虚增买入成本。
 

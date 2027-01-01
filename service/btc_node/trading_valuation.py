@@ -639,7 +639,11 @@ def fund_price_issue(db, asset, observation, history):
         except (ValueError, KeyError, IndexError, TypeError):
             return
     if current and is_close:
-        return '基金收盘仅用于比价。持有依据用发行人事实、实际除息或黄金实际利率。分派可用 h.inputs(v).distributions.' + asset
+        if asset == 'GLD':
+            return ('基金收盘仅用于比价。核黄金持有依据时从 h.inputs(v).realYields 选实际利率原件，'
+                    '核经济日、取得时间与需求。没有原件时补取 DFII10 或独立事实，不引用收盘。')
+        return ('基金收盘仅用于比价。持有依据用发行人事实或实际除息。核实有分派才用 h.inputs(v).distributions.'
+                + asset)
     period = (history.get('periods') or [{}])[0]
     if (same(periods) and period.get('total_return_pct') is not None and number is not None
             and number == Decimal(str(period['total_return_pct']))):

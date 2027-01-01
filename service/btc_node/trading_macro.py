@@ -98,7 +98,7 @@ def rate_clocks(db, prior):
 def _day(value):
     if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d\d-\d\d', value):
         raise ValueError('use YYYY-MM-DD')
-    return datetime.strptime(value, '%Y-%m-%d').date()
+    return datetime.fromisoformat(value).date()
 
 
 def endpoint(query):
@@ -136,7 +136,7 @@ def _exports(data):
 def _series(data, query, known):
     latest = utc(known).astimezone(ZoneInfo('America/New_York')).date()
     rows = {code: {} for code in query['series']}
-    found = set()
+    found, later = set(), set()
     for text in _exports(data):
         reader = csv.reader(StringIO(text), strict=True)
         keys = next(reader, [])
@@ -153,14 +153,21 @@ def _series(data, query, known):
             if not query['start'] <= row[0] <= query['end']:
                 continue  # Some ZIP members carry a longer history.
             if day > latest:
-                raise ValueError('future economic date')
+                # Some series include scheduled effective dates. They neither
+                # establish a current rate nor invalidate earlier observations
+                # in another table of the very same receipt.
+                later.update(keys[1:])
+                continue
             for code, value in zip(keys[1:], row[1:]):
                 if row[0] in rows[code] or (value not in ('', '.') and not re.fullmatch(r'-?\d+(?:\.\d+)?', value)):
                     raise ValueError('ambiguous FRED observation')
                 rows[code][row[0]] = value if value not in ('', '.') else None
+    if later and not any(v is not None for series in rows.values() for v in series.values()):
+        raise ValueError('no observation by the receipt date')
     missing = [k for k, values in rows.items() if values.get(query['end']) is None]
     return {'status': 'PARTIAL_COVERAGE' if missing else 'OBSERVED', 'series': rows,
             'not_reported_at_end': missing, 'missing_columns': sorted(rows.keys() - found),
+            **({'excluded_after': latest.isoformat(), 'affected_series': sorted(later)} if later else {}),
             'last_reported': {k: max((d for d, v in values.items() if v is not None), default=None)
                               for k, values in rows.items()}}
 
