@@ -139,6 +139,29 @@ def _completed_stages(db, run_ref):
     return stages
 
 
+def _is_protection_reassessment(previous, current):
+    before, after = previous['payload'], current['payload']
+    revision = after.get('revision') or {}
+    previous_ref = {key: previous.get(key) for key in ('kind', 'object_id', 'version', 'digest')}
+    if (revision.get('kind') != 'NEW_EVIDENCE' or not previous_ref['digest']
+            or revision.get('previous') != previous_ref
+            or before['market'] != after['market'] or before['decisions'] != after['decisions']):
+        return False
+    old_review, new_review = before.get('protection_review') or {}, after.get('protection_review') or {}
+    old_hedge, new_hedge = old_review.get('decision') or {}, new_review.get('decision') or {}
+    old_choice, new_choice = before.get('choice') or {}, after.get('choice') or {}
+    return (old_review.get('status') == new_review.get('status') == 'CURRENT'
+            and old_hedge.get('kind') == new_hedge.get('kind') == 'PLAN'
+            and old_hedge.get('object_id') == new_hedge.get('object_id') == 'trading/personal/existing-position'
+            and isinstance(old_hedge.get('version'), int) and isinstance(new_hedge.get('version'), int)
+            and old_hedge['version'] < new_hedge['version']
+            and bool(old_hedge.get('digest') and new_hedge.get('digest'))
+            and old_hedge['digest'] != new_hedge['digest']
+            and old_choice.get('response_needed') is not new_choice.get('response_needed')
+            and isinstance(new_choice.get('response_needed'), bool)
+            and bool(new_choice.get('risk')) and old_choice.get('risk') != new_choice['risk'])
+
+
 def _repeated_adoption(db, run_ref, stages):
     """Compare this trigger before routine expiry. Retain scope and evidence fingerprints only."""
     result = {}
@@ -151,7 +174,8 @@ def _repeated_adoption(db, run_ref, stages):
         rows = db.rows("SELECT operation_id,request_digest,result_digest FROM operations "
                        "WHERE operation_id LIKE %s AND status='COMMITTED' ORDER BY started_ms,finished_ms,operation_id",
                        (prefix + '%',))
-        chain, prior, changed, fields = [], None, set(), set()
+        chain, prior, prior_record, changed, fields = [], None, None, set(), set()
+        protection_reassessments = 0
         for row in rows:
             if not row['operation_id'].startswith(prefix):
                 continue
@@ -171,6 +195,8 @@ def _repeated_adoption(db, run_ref, stages):
                     continue
             chain.append(identity(req['method'], run_ref, row['request_digest'], row['result_digest']))
             if prior is not None:
+                if phase == 'portfolio_decision' and _is_protection_reassessment(prior_record, item):
+                    protection_reassessments += 1
                 for key in ('market', 'decisions', 'choice', 'spot_discipline', 'decision_review',
                             'member_reviews', 'evaluation', 'primary', 'alternatives', 'interactions',
                             'compensation', 'conclusion', 'result', 'policy_status', 'revision', 'protection_review'):
@@ -179,7 +205,7 @@ def _repeated_adoption(db, run_ref, stages):
                 for k in ('reason', 'risk', 'alternative', 'opportunity_cost', 'switch_when', 'response_needed'):
                     if (prior.get('choice') or {}).get(k) != (now.get('choice') or {}).get(k):
                         fields.add(k)
-            prior = now
+            prior, prior_record = now, item
         # A missing or retired operation cannot prove two decisions were equivalent.
         if len(chain) != count or (stage.get('proof') and chain[-1] != stage['proof']):
             result[phase] = {'count': count, 'matched': len(chain), 'comparison': 'CHECK_ORIGINAL'}
@@ -188,6 +214,7 @@ def _repeated_adoption(db, run_ref, stages):
                   'changed': sorted(changed)}
         if phase == 'portfolio_decision':
             detail['choice_fields'] = sorted(fields)
+            detail['protection_reassessments'] = protection_reassessments
             detail['comparison'] = ('MARKET_CHANGED' if 'market' in changed else
                                     'MEMBERS_CHANGED' if 'decisions' in changed else 'SAME_MARKET_AND_MEMBERS')
         result[phase] = detail
@@ -299,7 +326,10 @@ def inspect_run(db, *, run_ref):
     issues = list(result.get('errors', []))
     if not {'market', 'portfolio_decision', 'assess_feedback'} <= stages.keys():
         issues.append('INCOMPLETE_DECISION')
-    if any(stages.get(phase, {}).get('count', 0) > 1 for phase in ('market', 'portfolio_decision')):
+    adoption_review = _repeated_adoption(db, run_ref, stages)
+    portfolio_adoption = adoption_review.get('portfolio_decision', {})
+    if ('market' in adoption_review or
+            portfolio_adoption.get('count', 1) - 1 > portfolio_adoption.get('protection_reassessments', 0)):
         issues.append('REPEATED_ADOPTION')
     # Rejections never become adopted operations. The pinned host counts
     # only distinct edits with the same on-sheet refusal before cleanup.
@@ -372,7 +402,7 @@ def inspect_run(db, *, run_ref):
             if checks:
                 state['defects'][index]['review_checks'] = list(dict.fromkeys(checks))
         if problem == 'REPEATED_ADOPTION' and not state['defects'][index].get('adoption_review'):
-            state['defects'][index]['adoption_review'] = _repeated_adoption(db, run_ref, stages)
+            state['defects'][index]['adoption_review'] = adoption_review
     # Keep a compact inspection with the original proofs. Operation bodies
     # can expire at 00:35 before the next native registration.
     observed = state.get('runs', {}).get(day, {}).get(run_ref, {}).get('open')
