@@ -1671,12 +1671,27 @@
         (horizon ? '核后续 ' + horizon + ' 期逐日生效的预算。' : '核各期已登记预算。') +
         'COVERED 和 PROJECTED 均可规划金额。payment 仅说明支付，原币到账不限制未来定投。不追踪建议是否执行。';
       if (part === 'funds') return {...binding,funding_rule,planning_funds:funds,prior_topup:w.prior_topup};
-      if (part === 'positions') return {...binding,hedge,market_valid_until:w.market_valid_until,
-        market_keys:w.market_keys,cycle_evidence:w.cycle_evidence,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
-        previous_available:w.previous_available,spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity','holdings','forward_scenarios']),
-        protection_due:view.protection_due};
+      if (part === 'positions' || part === 'protection') {
+        const basis={...binding,hedge,market_valid_until:w.market_valid_until,
+          market_keys:w.market_keys,cycle_evidence:w.cycle_evidence,perpetual_close:w.market_inputs?.['quote/BTCUSDT-PERP'],
+          previous_available:w.previous_available};
+        if (part === 'positions') return {...basis,
+          spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity','holdings','forward_scenarios']),
+          protection_due:view.protection_due};
+        // A review may move the personal key. Show the new comparison
+        // without another spot table, quote request or review submission.
+        const scope=reviewScope(view), menu=personalSelection(view);
+        const current=usableMenu({...view.changes,next_due_at:menu.next_due_at}) &&
+          Date.parse(w.market_valid_until)>Date.now() && matchesDecision(w.market,view.market) &&
+          matchesDecision(w.market,hedge.market);
+        return {...basis,market:w.market,...pick(view.changes,['checked_ms','expired','refresh_required']),
+          protection_due:view.protection_due,review_scope:scope.hedge,hedge_options:hedgeOptions(w),
+          ...(current ? {pricing:menu} : {}),
+          read:current ? '核 hedge 的原条件、复评、账户与实收。protection_due 单核同量观察。perpetual_close 仅为冻结收盘，现时盘口另核。' :
+            '市场绑定、期限或到期状态待核。只对照原记录，先核当前个人表和原复评回执，不重交。'};
+      }
       if (part === 'portfolio' && w.members) return portfolioPage(view,sheet(view));
-      if (part !== 'main') throw Error('personal parts: main, positions, funds, prices, scenarios, portfolio');
+      if (part !== 'main') throw Error('personal parts: main, positions, protection, funds, prices, scenarios, portfolio');
       const inputs = Object.entries(w.market_inputs || {});
       const refresh = hedge.account?.futures_refresh;
       const current = refresh && {...pick(refresh,['instrument','leg','confirmed_as_of','confirmed_status','coverage',
@@ -1701,7 +1716,7 @@
         prior_topup:omit(w.prior_topup || {},['groups','cash']),
         hedge:{...omit(hedge,['account','market']),account:hedge.account && {
           ...omit(hedge.account,['futures_refresh','native_spot','assets']),futures_refresh:current}},
-        spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity']),sections:view.sections,parts:['positions','funds','prices','scenarios'],followup_fields:Object.keys(w)};
+        spot:pick(spot,['basis','assets','native_spot','assessment_scope','sale_capacity']),sections:view.sections,parts:['positions','protection','funds','prices','scenarios'],followup_fields:Object.keys(w)};
     }
     // Combine the two public projections without repeating the same inputs.
     // Personal displays include the actual checks that constrain reuse. The
@@ -3562,6 +3577,9 @@
       const hedge = p.work.hedge || {}, review = hedge.review || {};
       const pending = pendingHedge(review);
       return {condition_due:p.changes?.due,
+        ...(pending.length || p.protection_due?.due ? {
+          after_review:'逐项核原回执。最后一项保护复评确认后，同单元 text(h.concise(await h.get("personal"),"protection")) 核新键、原条件及可选动作。缺件或未明只核原操作。'
+        } : {}),
         members:p.review_targets?.length,monthly_rechecks:p.monthly_rechecks?.length,
         hedge:{version:hedge.expected_version,...pick(review,['status','new_policy_assessment',
             'policy_changed','holdings_hedge_reassessment_required','account_scope_changed','market_changed']),
