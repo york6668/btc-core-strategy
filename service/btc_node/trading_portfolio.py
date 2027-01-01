@@ -158,12 +158,34 @@ def review_movements(db, at):
     return {'version': plan['version'], 'changes': changes}
 
 
+def closed_review_sources(previous, reviews):
+    """Remember the last completed native comparison per channel, without carrying old opinions."""
+    old = (previous or {}).get('payload', {})
+    sources = {s['channel']: s for s in old.get('closed_review_sources', ())}
+    for rows in (old.get('cloud_reviews', ()), reviews):
+        for row in rows:
+            source = row['source']
+            if (source.get('partial') is not False or not all(source.get(k) for k in
+                    ('run_id', 'message_id', 'completed_at', 'task_id', 'conversation_id'))):
+                continue
+            channel = source['channel']
+            prior = sources.get(channel)
+            if prior and utc(source['completed_at']) < utc(prior['completed_at']):
+                continue
+            if row['disposition'] in ('ADOPT', 'MAINTAIN'):
+                sources[channel] = source
+            elif prior and prior['run_id'] == source['run_id']:
+                del sources[channel]
+    return list(sources.values())
+
+
 def cloud_reviews(previous, updates, run, *, db=None):
     """Repricing retains this run's assessment. Only open issues cross runs."""
     from .contracts import CLOUD_REVIEW
     at = run['known_at']
     same_run = previous and previous['source_ref'] == run['ref']
     rows = previous['payload'].get('cloud_reviews', ()) if previous else ()
+    closed = {s['run_id']: s for s in (previous or {}).get('payload', {}).get('closed_review_sources', ())}
     prior = {_review_identity(row['source']): row for row in rows}
     retained = {key: row for key, row in prior.items() if same_run or row['disposition'] == 'PENDING'}
     seen = set()
@@ -173,10 +195,10 @@ def cloud_reviews(previous, updates, run, *, db=None):
         if key in seen or (key[0] == 'run' and key[1] != source['run_id']):
             raise ValueError('use each original cloud result once')
         seen.add(key)
-        old = prior[key]['source'] if key in prior else None
+        old = prior[key]['source'] if key in prior else closed.get(source.get('run_id'))
         if old and source['partial'] and not old['partial']:
             raise Conflict('retain the previously verified full review under its original identity')
-        if old and prior[key]['disposition'] == 'PENDING' and source['partial'] and row['disposition'] != 'PENDING':
+        if key in prior and prior[key]['disposition'] == 'PENDING' and source['partial'] and row['disposition'] != 'PENDING':
             raise Conflict('a truncated original cannot close a pending review')
         if key[0] == 'activity':
             _check_activity(db, source, run, old)
@@ -190,7 +212,7 @@ def cloud_reviews(previous, updates, run, *, db=None):
                     or (old and any(k in old and old[k] != source[k] for k in expected))):
                 raise Conflict('review the registered native task and original conversation together')
             if old and old.get('message_id') and source.get('message_id') != old['message_id']:
-                raise Conflict('the original message for a pending assessment changed')
+                raise Conflict('the original message for a prior assessment changed')
             completed = utc(source['completed_at'])
             if completed > utc(at):
                 raise Conflict('the cited review was not available at this decision time')
@@ -199,7 +221,7 @@ def cloud_reviews(previous, updates, run, *, db=None):
         fields = {k: decisions._text(row[k], 'cloud review ' + k) for k in CLOUD_REVIEW['required'] if k != 'source'}
         # Repeating a pending note or resolving its original reply id
         # alone does not advance the economic review clock.
-        if (old and prior[key]['disposition'] == 'PENDING'
+        if (key in prior and prior[key]['disposition'] == 'PENDING'
                 and (source == old or (not old['partial'] and not old.get('message_id') and source.get('message_id')
                      and source == {**old, 'message_id': source['message_id']}))
                 and all(prior[key].get(k) == v for k, v in fields.items())):

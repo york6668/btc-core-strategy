@@ -1619,6 +1619,8 @@ def personal_context(db, run, release):
             'prior_topup_sources': trading_portfolio.prior_topup_sources(portfolio, scope),
             'comparison_basis': trading_portfolio.comparison_basis(portfolio, base, scope, run),
             'cloud_reviews': reviews,
+            **({'closed_review_sources': portfolio['payload']['closed_review_sources']}
+               if portfolio and portfolio['payload'].get('closed_review_sources') else {}),
             **({'assistant_review_receipt': receipt} if receipt else {}),
             'scenario_review': scenario_review,
             'protection_due': trading_outcomes.due_protection(db, run) if account_ref else None,
@@ -2019,6 +2021,8 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run, db=db)
     if differences:
         assessed['cloud_reviews'] = differences
+    if closed := trading_portfolio.closed_review_sources(previous, differences):
+        assessed['closed_review_sources'] = closed
     submitted = {proposal['subject']: proposal for proposal in decisions}
     if (len(submitted) != len(decisions) or submitted.keys() & reuse.keys()
             or submitted.keys() | reuse.keys() != scope.keys()):

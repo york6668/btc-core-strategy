@@ -550,8 +550,9 @@ TRADING_FIELDS = {
                           'impact': {**TEXT, 'description': 'Which decision or report needs revision, and why.'}},
                          ['kind', 'reason', 'impact']),
          'cloud_reviews': {'type': 'array', 'items': CLOUD_REVIEW,
-                           'description': 'Material differences only. Cite the original result once. Give the independent '
-                           'choice, verified evidence, limits, impact and reversal condition. No raw messages or account data.'},
+                           'description': 'Compare each newly verified original once. Give the independent choice, '
+                           'verified evidence, limits, impact and reversal condition. For MAINTAIN, name the point '
+                           'checked even when there is no material difference. No raw messages or account data.'},
          'conclusion': {**TEXT, 'description': 'One short reader-facing preferred action. Verified member amounts and dates are bound by the service.'},
          'choice': obj({**{k: TEXT for k in ('reason', 'alternative', 'opportunity_cost', 'switch_when')},
                         'risk': {**TEXT, 'description': 'Decisive risk, actual portfolio impact and why a response '
