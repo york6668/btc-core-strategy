@@ -1717,6 +1717,16 @@ def _member_facts(policy, result, inputs):
     return list(dict.fromkeys(problems)), facts
 
 
+def _monthly_coverage_issue(policy, result, gap):
+    if not gap or result.get('decision') in (None, 'UNRESOLVED') or result.get('account_constraint'):
+        return
+    try:
+        if not decisions.standing_contribution(policy, result):
+            return gap
+    except ValueError as exc:
+        return str(exc)
+
+
 def draft_comparison(work, body, *, matched_moves=None):
     """Pure comparison on the keyed private worksheet. No decision, feedback or notice is created."""
     from .trading_proportional import draft_limits, group_changes, thesis_issue
@@ -1762,6 +1772,9 @@ def draft_comparison(work, body, *, matched_moves=None):
         sides = {side: basis[side].get(name, {}) for side in ('previous', 'displayed')}
         if policy['kind'] == 'MONTHLY':
             compare(name, sides, result)
+            gap = (work.get('members') or {}).get(name, {}).get('valuation_gap')
+            if issue := _monthly_coverage_issue(policy, result, gap):
+                checks.append(name + ' ' + issue)
             if issue := decisions.policy_reason_gap('MONTHLY', result, name):
                 checks.append(name + ' ' + issue)
             comparison = result.get('comparison_at_price')
@@ -1838,6 +1851,11 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews, *, sp
             continue
         problems, _ = _member_facts(policy, result, inputs)
         issues.extend(subject + ' ' + message for message in problems)
+        if policy['kind'] == 'MONTHLY' and at:
+            selected = decisions.basket_valuations(inputs, policy)
+            gap = decisions.spot_coverage_gap(subject, policy, selected, at=at)
+            if issue := _monthly_coverage_issue(policy, result, gap):
+                issues.append(subject + ' ' + issue)
         if 'evidence' in proposal:
             try:
                 decisions._evidence(proposal['evidence'], required=False)

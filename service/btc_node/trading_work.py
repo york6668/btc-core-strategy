@@ -611,6 +611,11 @@ def personal(context, snapshot, *, at=None):
         members[subject] = {'subject': subject, 'expected_version': row['version'] if row else 0,
                             'policy_basis': policy['basis'], 'account_basis': (policy.get('account_view') or {}).get('basis'),
                             'previous': _previous(row)}
+        if policy['kind'] == 'MONTHLY' and at:
+            # No evidence list survives _series. Resolve the scope on the full frozen inputs.
+            selected = dec.basket_valuations(context['market_inputs'], policy)
+            if gap := dec.spot_coverage_gap(subject, policy, selected, at=at):
+                members[subject]['valuation_gap'] = gap
         plans[subject] = omit(policy, 'planning_funds', 'account_view', 'prior_topup', 'fund_asks')
         if policy.get('planning_funds'):
             view = omit(policy['planning_funds'], 'cost_account')

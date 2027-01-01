@@ -3376,6 +3376,11 @@ def covers_spot_policy(subject, policy, selected, *, choice, at):
     if policy['kind'] == 'MONTHLY' and choice == 'UNRESOLVED':
         # The gap and available inputs are saved on this member. No amount is ranked.
         return True
+    return not spot_coverage_gap(subject, policy, selected, at=at, participating=choice == 'PARTICIPATE')
+
+
+def spot_coverage_gap(subject, policy, selected, *, at, participating=False):
+    """Check the original valuation evidence, before the private worksheet omits it."""
     scoped = {key: value for key, value in selected.items() if key.startswith('valuation/') and value
               and value.get('evidence') and 'reference' in value}
     covered = {asset for value in scoped.values() for asset in value['assets']}
@@ -3387,19 +3392,28 @@ def covers_spot_policy(subject, policy, selected, *, choice, at):
     elif policy['kind'] == 'OPPORTUNITY' and subject == 'independent-opportunity':
         # The original separately budgeted BTC policy predates an explicit asset field.
         required.add('BTC')
-    if choice == 'PARTICIPATE' or policy['kind'] == 'MONTHLY':
+    if missing := required - covered:
+        return '缺本组有原件的估值。核 ' + '、'.join(sorted(missing)) + ' 的冻结标的、来源和参考价字段'
+    if not covered:
+        return '本组没有可核原件的产品估值'
+    if participating or policy['kind'] == 'MONTHLY':
         relevant = required or covered
         measured = {asset for value in scoped.values() if value['reference'] for asset in value['assets']}
         if not measured.intersection(relevant):
             if policy['kind'] != 'MONTHLY':
-                return False
+                return '缺本标的的价格依据，定投参考价不能作为加仓报价'
             from .trading_comparison import _planning_leg
             # A verified planning price supports a future contribution, but not an entry quote.
             if not any(len(value['assets']) == 1 and (asset := value['assets'][0]) in relevant
                        and isinstance(_planning_leg(key, value, asset, at), dict)
                        for key, value in scoped.items()):
-                return False
-    return bool(covered) and required <= covered
+                return '定投缺可比价格。核本组冻结参考价，或同品种的规划价格、有效估值和可比币种。不能借用其他组的价格'
+    return None
+
+
+def standing_contribution(policy, result):
+    return (policy['kind'] == 'MONTHLY' and result.get('decision') == 'CONTINUE'
+            and _decimal(result.get('amount'), 'contribution') == Decimal(policy['budget']))
 
 
 def market_inputs(database, record, *, at, state=None):
@@ -3831,8 +3845,7 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
     if kind == 'MONTHLY' and rate and set(policy.get('inputs', {}).get('weights', ())).intersection(rate['assets']):
         selected['rate_expectation'] = rate
     choice = result.get('decision')
-    standing = (kind == 'MONTHLY' and choice == 'CONTINUE'
-                and _decimal(result.get('amount'), 'contribution') == Decimal(policy['budget']))
+    standing = standing_contribution(policy, result)
     if kind == 'MONTHLY':
         selected.update(basket_valuations(inputs, policy))
         risks = monthly_holding_risks(inputs, policy)
