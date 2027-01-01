@@ -933,7 +933,7 @@
             '现货委托取 p.work.planning_funds.spot_settlement.open。可卖量取 p.work.spot.sale_capacity。' :
             name === 'portfolio_decision' && unknown.some(k=>k==='result' || k==='topup') ?
               '组合顶层用 choice、decisions、spot_discipline 等。组内决定在 decisions[].result，补仓在对应成员的 result.topup.groups。'+
-              '查同页 submission.fields.decisions 或 h.spec("portfolio_decision.decisions")。保护另查 hedge_advice.result。' :
+              '查同页 submission.fields.decisions 或 h.spec("portfolio_decision.decisions")。组装取 h.assembly(p) 或同批 x.assembly。保护另查 hedge_advice.result。' :
             name === 'personal_ready' && unknown.includes('redemption') ?
               '规划资金看 p.work.planning_funds，赎回用途、历史到款和限制取 p.work.spot.economic_exits[资产]。就绪查询只核已取报价。' :
               '只使用 available 列出的字段。';
@@ -974,6 +974,8 @@
         const valid = selected.filter(k=>methods.includes(k));
         const help = Object.hasOwn(unknown,'decision_review') ?
           '用 h.sheet(p).decision_reviews 取原复核要求，decision_exceptions 取写法。例外随对应决定的 exception 一起提交。' :
+          Object.hasOwn(unknown,'plan') ?
+          '没有 plan.result。定投和补仓在 portfolio_decision.decisions 的成员 result 内。按同批 x.assembly 核入参和凭据。' :
           Object.keys(unknown).some(name=>/protection|hedge/.test(name)) ?
           '保护取样用 book_quote.comparison，到期评估用 review.benchmark_comparison，当前保护判断用 hedge_advice.result。' :
           '用 h.spec() 取当前可用方法。';
@@ -1164,6 +1166,7 @@
       const localGaps={...(!matching ? {latest:'CHECK_RECEIPT'} : {}),
         ...(!yesterday ? {yesterday:'PRIOR_DAY_UNAVAILABLE'} : {})};
       let summary = {day:history?.day, receipt:personal.assistant_review_receipt,
+        ...(channels==null ? {assembly:'查成员入参用 h.assembly(p)。已有本批取价 x 时直接用 x.assembly，含金额档、费用口径、估值键与凭据。勿为查用法重取报价。'} : {}),
         ...instructions,gaps,...(Object.keys(localGaps).length ? {local_gaps:localGaps} : {}),
         pending:reviewIndex(personal,history,pending,items),
         ...(pending.length ? {prior_scope:'prior 是 r.pending 的下标，report 指 summary.reports。旧金额和结论只供回看。'+
@@ -2420,6 +2423,9 @@
       if (!entry?.unit_only || !entry.purchase_costs?.stress_from_declines?.assets?.length) return [];
       return Object.keys(entry.single_risk?.others_at_base || {});
     }
+    function groupEntry(work,quotes,subject) {
+      return quotes.groups?.[subject]?.entry_test || quotes.fund_screens?.[subject]?.entry || work.entry_screens?.[subject];
+    }
     function choices(personal,quotes={},monthly={}) {
       const w=personal?.work, terms=w?.market_inputs;
       if (!w || w.previous || !terms) throw Error('核当前个人工作表');
@@ -2430,7 +2436,7 @@
         const evidence=screen.holding_evidence;
         const partial=evidence?.unestablished?.length && Object.keys(evidence.observed).length;
         const keys=Object.keys(p.inputs.weights);
-        const entry=priced.entry_test || quotes.fund_screens?.[subject]?.entry || w.entry_screens?.[subject];
+        const entry=groupEntry(w,quotes,subject);
         const costs=entry?.purchase_costs || screen.purchase_costs;
         const riskTest=(entry?.purchase_costs?.sizes || []).some(r=>r.single_risk_at_same_exit_fee);
         const referenceDrivers=referenceRiskSources(entry);
@@ -4655,6 +4661,48 @@
           item.report_as===(labels[i]==='BASE' ? 'BASE' : 'STRESS')))) return study;
       return {...study,cases:entries.map(([,item])=>item)};
     }
+    function contributionRefs(work,policy) {
+      return Object.entries(work.market_inputs).filter(([k,v])=>k.startsWith('valuation/') &&
+        v.assets?.some(a=>Object.hasOwn(policy.inputs.weights,a))).map(([k])=>k);
+    }
+    // Use exactly the same group membership as contribution(). The
+    // worksheet alone has no new quote. Only the original pricing result
+    // can add the measured paths, costs and evidence for its own batch.
+    function memberAssembly(personal,priced,originalKey) {
+      const w=personal?.work, key=personal?.changes?.key;
+      if (!key || w?.previous || !w?.policies || !w.members || !personal.market || !personal.account_snapshot?.reference)
+        throw Error('先核市场冻结和同轮账户，再用 h.assembly(p)。已有本批取价时直接读 x.assembly。');
+      if (priced && (priced.p!==personal || originalKey!==key))
+        throw Error('按同批个人工作表核组装依据，工作键变动后重新比较。');
+      const groups={}, topup={};
+      for (const name of Object.keys(w.members)) {
+        const policy=w.policies[name];
+        if (policy?.kind==='TOPUP') topup[name]=Object.keys(policy.baskets || {});
+        if (policy?.kind!=='MONTHLY') continue;
+        const market_refs=contributionRefs(w,policy);
+        const row=groups[name]={...pick(policy,['planned_date','currency']),market_refs,
+          basis:market_refs.filter(k=>typeof w.market_inputs[k].assessment==='string' && w.market_inputs[k].assessment.trim())};
+        if (!priced) continue;
+        const m=priced.monthly[name], q=priced.q.groups?.[name];
+        row.monthly=!m ? {selected:false} : m.gap ? {gap:m.gap} :
+          {amounts:Object.keys(m.policy_paths || {}),...(m.evidence ? {evidence:copy(m.evidence)} : {})};
+        row.tactical={sizes:(q?.cases || []).map(c=>c.pct),
+          books:Object.keys(q?.books || {}),partial_books:Object.keys(q?.partial_books || {}),
+          entry_cost_basis:entryCosts({entry_test:groupEntry(w,priced.q,name)}).basis,
+          ...(q?.reused_until ? {reused_until:q.reused_until} : {}),
+          ...(priced.q.gaps?.[name] ? {gap:priced.q.gaps[name]} : {})};
+      }
+      return {key,...pick(personal.changes,['checked_ms','expires_ms','expired','refresh_required']),
+        ...(Number.isSafeInteger(personal.changes.expires_ms) && personal.changes.expires_ms<=Date.now() ? {expired:true} : {}),groups,topup,
+        pricing:'s=await h.pricingMenu()，按需 x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true})。'+
+          'x.p 是本批个人表，x.q 和 x.monthly 已含所选比较。无需另调 books、compare 或 monthly。'+
+          (priced ? '先核有效期及 x.updates.groups[组]。补仓费用看 h.entryCosts(x.updates.groups[组])，REFERENCE 只作历史参照。' : '本页仅列当前工作表，未取价。'),
+        contribution:'h.contribution(x.p,组,定投判断,x.monthly[组]) → decisions 的一个完整成员。传判断本身，绑定计划日、market_refs 和已取凭据。涉及 case_basis 或 comparison_at_price.ranking_basis 时，从本组 basis 明选。',
+        tactical:'h.tactical(x.p,组,本组补仓判断,x.q) → 对应补仓成员的 result.topup.groups[组]。'+
+          'recovery.basis 从本组 basis 明选，补仓成员另列实际 market_refs。sizes 只选已测档，partial_books 不代表整组可买。',
+        submit:'核定投、补仓、存量、保护及相互影响后用 h.portfolioAndChecks(标签,x.p.changes.key,组合)。先核 receipt 再看 summary。'+
+          '组装不提交。成员字段见 submission.fields.decisions，缺项再用 h.spec("portfolio_decision.decisions")。'};
+    }
     function contribution(view,subject,raw,pricing) {
       const w=view?.work, p=w?.policies?.[subject];
       if (p?.kind!=='MONTHLY' || !p.planned_date || !raw?.decision)
@@ -4674,8 +4722,7 @@
       if (typeof result.account_effect==='string') result.account_effect={assessment:result.account_effect};
       if (typeof result.risk_acceptance==='string')
         result.risk_acceptance={reason:result.risk_acceptance,switch_when:result.comparison_at_price?.switch_when};
-      const refs=Object.entries(w.market_inputs).filter(([k,v])=>k.startsWith('valuation/') &&
-        v.assets?.some(a=>Object.hasOwn(p.inputs.weights,a))).map(([k])=>k);
+      const refs=contributionRefs(w,p);
       const anchor = value => {
         const name=sourceName(value);
         if (name===undefined) return value;
@@ -6062,6 +6109,7 @@
       // Same call and same checked worksheet. Never persist the briefing,
       // price or decision body in the menu or the conversation store.
       return Object.defineProperties(result,{
+        assembly:{get:()=>memberAssembly(p,result,key)},
         first:{get:()=>Object.fromEntries(Object.entries(q.groups || {}).flatMap(([name,g])=>{
           const lot=firstQuote(g);
           return lot ? [[name,lot]] : [];
@@ -6289,7 +6337,7 @@
     }
     return {
       open, get, put, fields, guide, spec, sheet, choices, entryCosts, crosscheck, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, marketAndPersonal, hedge, hedgeAndReviews, portfolio, portfolioAndChecks, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
-      reviewSource, offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
+      assembly:personal=>memberAssembly(personal), reviewSource, offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc,
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
