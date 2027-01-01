@@ -22,7 +22,7 @@ SERVICE_SOURCES = ('api.py', 'contracts.py', 'execution.py', 'mcp.py', 'business
                    'failures.py', 'acceptance.py', 'fact_views.py', 'trading.py', 'trading_accounts.py', 'binance_ledger.py',
                    'binance_portfolio.py', 'binance_spot.py', 'binance_costs.py', 'binance_prices.py', 'listed_minutes.py', 'network_activity.py', 'trading_decisions.py',
                    'trading_delivery.py', 'trading_policy.py', 'trading_entry.py', 'trading_topup.py', 'trading_proportional.py', 'trading_recovery.py', 'trading_comparison.py', 'trading_portfolio.py', 'trading_theses.py',
-                   'trading_hedge.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
+                   'trading_hedge.py', 'trading_horizon.py', 'trading_outcomes.py', 'trading_report.py', 'trading_report_inputs.py',
                    'trading_public_report.py', 'trading_risk_seed.py', 'economic_inputs.py', 'hkex_statements.py',
                    'trading_valuation.py', 'trading_access.py', 'trading_quality.py', 'trading_publication.py', 'trading_brief.py', 'trading_work.py',
                    'market_events.py', 'trading_forecasts.py', 'trading_fund_flows.py', 'trading_macro.py')

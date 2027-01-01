@@ -469,6 +469,7 @@ def _hedge_path(db, run, samples, refs, result):
 def hedge_history(db, run, request):
     """Read-only public market observations, anchored locally after the independent market freeze."""
     from .trading import register_evidence
+    from . import trading_horizon
     objects = Entities(db)
     record = dec._bound_record(objects, request['target'])
     if record['kind'] != 'PLAN' or record['payload'].get('subject') != dec.POSITION_SUBJECT:
@@ -495,21 +496,54 @@ def hedge_history(db, run, request):
     entered = millis(samples['entry']['at'])
     if entered >= min(entry_end, millis(samples['exit']['at'])):
         raise Conflict('no distinct opening and closing observations in the original window')
-    funding = None
+    report = (objects.get('DELIVERY', anchor['report_id'])['payload'] if anchor.get('report_id') else None)
+    samples['depth'] = depth = trading_hedge.comparison_books(record, report, start, entry_end)
+    edge = trading_horizon.closing_book(db, anchor, dec.binding(record), condition['id'], end, known)
+    entry_book = None
+    if edge and 'quote' in edge:
+        quote = edge['quote']
+        source = register_evidence(db, run, source='Binance BTCUSDT perpetual book at protection horizon',
+                                   url=edge['receipt']['url'], observed_at=quote['observed_at'],
+                                   retrieved_at=quote['received_at'], content=edge['content'])
+        refs.append(source)
+        depth.pop('exit_gap', None)
+        depth['horizon'] = {'quote': quote, 'source': source, 'requested_at': edge['receipt']['requested_at'],
+                            'before_due_ms': end - millis(quote['observed_at'])}
+        if _hedge_quote_review(record, report)['status'] == 'IN_RANGE':
+            read = report['hedge_readback']['quote']
+            if start <= millis(read['observed_at']) <= millis(read['received_at']) < entry_end:
+                entry_book = read
+        if not entry_book:
+            depth['same_size'] = {'gap': 'NO_IN_RANGE_DELIVERED_BOOK'}
+    elif edge:
+        depth['exit_gap'] = edge['gap']
+    funding = funding_rows = None
+    # Preserve the public-trade proxy's original interval. The delivered
+    # book may have a different timestamp and therefore different settlements.
+    since = min(entered, millis(entry_book['observed_at'])) if entry_book else entered
     try:
-        rows, content, receipt = _history('fundingRate', entered, end)
-        if len(rows) < 1000 and all(r['symbol'] == 'BTCUSDT' and entered < r['fundingTime'] <= end
-                                    and r.get('markPrice') and Decimal(r['markPrice']) > 0 for r in rows):
-            funding = dec._amount_text(sum((Decimal(r['markPrice']) * Decimal(r['fundingRate']) for r in rows), Decimal(0)))
+        rows, content, receipt = _history('fundingRate', since, end)
+        if (len(rows) < 1000 and all(r['symbol'] == 'BTCUSDT' and type(r['fundingTime']) is int
+                                    and since <= r['fundingTime'] <= end and r.get('markPrice')
+                                    and Decimal(r['markPrice']).is_finite() and Decimal(r['markPrice']) > 0
+                                    and Decimal(r['fundingRate']).is_finite() for r in rows)
+                and len({r['fundingTime'] for r in rows}) == len(rows)):
             refs.append(register_evidence(db, {**run, 'known_at': receipt['received_at']},
                 source='Binance BTCUSDT funding history through original cutoff', url=receipt['url'],
                 observed_at=timestamp(end), retrieved_at=receipt['received_at'], content=content))
+            funding_rows = rows
+            funding = dec._amount_text(sum((Decimal(r['markPrice']) * Decimal(r['fundingRate'])
+                                           for r in rows if r['fundingTime'] > entered), Decimal(0)))
     except binance_prices.ERRORS:
         # Funding unavailable is distinct from an observed empty interval.
         pass
+    if entry_book:
+        try:
+            depth['same_size'] = trading_horizon.compare(record, depth, entry_book, edge['quote'], funding_rows, samples)
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            # A legacy receipt without size fields cannot erase the original price comparison.
+            depth['same_size'] = {'gap': 'UNVERIFIED_BOOK_TERMS'}
     samples['spot'] = _paired_spot(db, run, samples, refs, start, entry_end, end)
-    report = (objects.get('DELIVERY', anchor['report_id'])['payload'] if anchor.get('report_id') else None)
-    samples['depth'] = trading_hedge.comparison_books(record, report, start, entry_end)
     try:
         samples['path'] = _hedge_path(db, run, samples, refs, result)
     except (ValueError, ArithmeticError, HTTPException):
@@ -1195,6 +1229,12 @@ def _coverage(items, identities, results, known):
         view = results.get(key) or {}
         if kind == 'HEDGE':
             summary['quote_review_counts'][item['quote_review']['status']] += 1
+            if view:
+                depth = (view.get('samples') or {}).get('depth') or {}
+                pair = depth.get('same_size') or {}
+                reason = ('SAME_SIZE_BEFORE_SLIPPAGE' if 'net_before_unobserved_slippage_usdt' in pair
+                          else pair.get('gap') or depth.get('exit_gap') or depth.get('gap') or 'NO_PAIRED_BOOKS')
+                summary.setdefault('book_comparison_counts', Counter())[reason] += 1
         if status in ('PRICE_PROXY', 'INCOMPLETE_COSTS') and view:
             _indicator_metrics(summary, item, view)
         if status != 'MEASURED':
@@ -1246,6 +1286,8 @@ def _coverage(items, identities, results, known):
         summary['separate_reviews'] = dict(summary['separate_reviews'])
         if 'quote_review_counts' in summary:
             summary['quote_review_counts'] = dict(summary['quote_review_counts'])
+        if 'book_comparison_counts' in summary:
+            summary['book_comparison_counts'] = dict(summary['book_comparison_counts'])
         for field in ('metrics', 'proxy_metrics', 'in_range_proxy_metrics'):
             if field not in summary:
                 continue
@@ -1346,7 +1388,7 @@ def performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fal
 
 
 def _performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=False, timing=None,
-                 open_only=False, closed=None):
+                 open_only=False, closed=None, book_windows=None):
     from .trading import destination
     since, until, known = millis(from_at), millis(to_at or at), millis(at)
     if not since < until <= known or type(limit) is not int or not 1 <= limit <= 100:
@@ -1462,6 +1504,10 @@ def _performance(db, at, *, from_at, to_at=None, kind=None, limit=12, grouped=Fa
         if replaced := _replaced_at(replacements, item['target'], reports[item['report_id']]):
             item['replaced_before_readback_at'] = replaced
         item['status'] = _status(item, results.get(_key(item)), known)
+        if (book_windows is not None and item['status'] == 'NOT_DUE' and item['kind'] == 'HEDGE'
+                and item['timing'] == 'PROTECTION' and item['quote_review']['status'] == 'IN_RANGE'):
+            from .trading_horizon import include_window
+            include_window(book_windows, item, reports[item['report_id']])
         totals = counts[item['kind']]
         totals[item['status']] += 1
         if item['status'] in ('MEASURED', 'DUE_UNASSESSED', 'INCOMPLETE_COSTS', 'PRICE_PROXY',

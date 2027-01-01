@@ -114,7 +114,7 @@ def call(path, request):
         return json.loads(response)
 
 
-def handle_stream(settings, rfile, wfile):
+def handle_stream(settings, rfile, wfile, *, books=None):
     """Keep request evidence on stderr without serializing user input."""
     try:
         raw = rfile.readline(MAX_REQUEST + 1)
@@ -140,10 +140,17 @@ def handle_stream(settings, rfile, wfile):
     with RequestTrace(method) as trace:
         response = answer(settings, request)
         trace.outcome = 'OK' if response['ok'] else 'APP_ERROR'
+        if (books is not None and response['ok'] and
+                (method == 'core.recover' or (method == 'trading.record_delivery'
+                 and request.get('params', {}).get('action') == 'CONFIRM'))):
+            # Read committed enrollments even if the caller loses the reply.
+            books.changed.set()
         wfile.write(encode(response))
 
 
 def serve(settings):
+    from .trading_horizon import HorizonBooks
+    books = HorizonBooks(settings)
     path = Path(settings['socket'])
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -157,10 +164,13 @@ def serve(settings):
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             self.request.settimeout(600)
-            handle_stream(settings, self.rfile, self.wfile)
+            handle_stream(settings, self.rfile, self.wfile, books=books)
 
     class Server(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
+
+        def service_actions(self):
+            books.observe()
 
     with Server(str(path), Handler) as server:
         path.chmod(0o660)

@@ -621,6 +621,11 @@ class Scope:
             elif n.startswith(('trading.public.', 'trading.hedge_sample.')) and HASH.fullmatch(suffix):
                 if suffix not in self.blobs:
                     continue
+            elif n.startswith('trading.horizon-book.'):
+                # The review carries its own bound evidence. No later request
+                # may use this transient market observation past its window.
+                if db.value(row['digest'])['close_ms'] <= self.at:
+                    continue
             elif n.startswith('trading.regular-close.'):
                 if millis(db.value(row['digest'])['valid_until']) <= self.at:
                     continue
