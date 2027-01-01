@@ -1915,13 +1915,15 @@
               {limit:'按同量现值与两档持有结果比较。若即使有利退出仍选持有，可用 ACCOUNT_MARK。成本缺口与执行净额另核，不据此搁置价值判断。'})});
         for (const [source,group] of Object.entries(scope.by_unit || {}))
           if (group[asset]) options.push({basis:'UNIT_VALUE',source,decisions:['HOLD','PREFER_REDUCTION'],
-            comparison:pick(group[asset],['price_usd','mark_as_of','base_usd','adverse_usd','base_change_usd','adverse_change_usd','quantity_gap','inventory_at','execution','quantity']),
+            comparison:pick(group[asset],['price_usd','mark_as_of','base_usd','adverse_usd','base_change_usd','adverse_change_usd','quantity_gap','inventory_at','execution','quantity','conditional_only','price_gap','horizon']),
             ...(group[asset].regular_quote ? {regular_quote:pick(group[asset].regular_quote,
               ['as_of','bid_usd','ask_usd','valid_until'])} : {}),
             ...(group[asset].account_print ? {account_print:pick(group[asset].account_print,
               ['bar','same_provider','volume_conflict','session'])} : {}),
             requires:'minimum_net_per_unit_usd,robustness,report_impact',
-            limit:group[asset].execution==='RELEASE_REQUIRED' ?
+            limit:group[asset].conditional_only ?
+              '签名数量和当期标价均缺。若仍持有，按两档持有价值与最低净回款比较条件方向，分别说明差额、费用与改判点。不得沿用历史价格、推断已达门槛或填写数量和 release。' :
+              group[asset].execution==='RELEASE_REQUIRED' ?
               '已核数量，无直接退出渠道。按本基金两档价值与每份净额门槛比较持有或倾向减持。不填 release 或数量，不能把收盘当作可卖。' :
               (group[asset].execution==='QUANTITY_UNCONFIRMED' ? '本轮未核到签名数量。历史记录只定位品种。' : '本轮钱包未列。') +
               '若仍持有，按原品种每份标价与两档价值、费用余地先排序。给改判净额和依据，不填 release 或数量。' +
@@ -2052,7 +2054,7 @@
       if (net_cases.length) next.push('净收益法 ranking_basis 引 OPEN_RISK 的 '+net_cases.join('、')+
         '，用有独立依据的两种假设给 cases 和同周期 checkpoint。要能比较少投避损且所引标的弱于现金、足额胜出两侧，不用 risk_tradeoff');
       if (matched.length) next.push('若有持有期压力，ranking_basis 可引 '+matched.join('、')+
-        '，给 checkpoint 和两个不同起日 matched_start。核整组少投避损与放弃收益两侧，说明未估部分的打平要求和取舍。不填 risk_tradeoff');
+        '，给 checkpoint 和两个不同起日 matched_start。分别写清整组少投避损与放弃收益的不同假设 assumption，说明未估部分的打平要求和取舍。不填 risk_tradeoff');
       if (impaired.length) next.push('持有逻辑受损仅核 '+impaired.join('、'));
       return (next.length ? '按原件重比三档和条件金额 branches。'+next.join('。')+'。' :
         '本组暂无上述风险实证，核定投本身的收益、限制和替代用途。')+'不能仅凭报价缺口减档或为凑结果改假设';
@@ -4390,7 +4392,7 @@
       });
       return [...invalid].map(([why,nums])=>'情景 '+nums.join('、')+' 的 '+why);
     }
-    function netDeparture(policy,result,assets) {
+    function netDeparture(policy,result,assets,matched) {
       // Only test directions that are unequivocal at display precision.
       // The service owns the exact decimal paths and the economic decision.
       const test=result.comparison_at_price, weights=policy.inputs?.weights || {};
@@ -4401,9 +4403,10 @@
       const amount=Number(result.amount), full=Number(policy.budget);
       if (!Array.isArray(cases) || !assets?.length || !Object.keys(weights).length ||
           !(0<=amount && amount<full) || !Number.isFinite(full) || contributionCases(policy,result).length) return;
-      let avoided=false, missed=false;
+      const avoided=[], missed=[];
       const shown=[];
       for (const c of cases) {
+        if (matched && !c.matched_start) continue;
         const base=Number(c.cash_pct), selected=Number(c.costs?.[amount] ?? (c.net_returns ? 0 : NaN));
         const all=Number(c.costs?.[full] ?? (c.net_returns ? 0 : NaN));
         let gain=all-selected, scale=Math.abs(all)+Math.abs(selected);
@@ -4423,14 +4426,19 @@
           if (rate===base && String(raw)!==String(c.cash_pct)) return;
           if (rate<base) impaired=true;
         }
-        avoided ||= gain>0 && impaired;
-        missed ||= gain<0;
+        if (gain>0 && impaired) avoided.push(c);
+        if (gain<0) missed.push(c);
         shown.push((gain>0 ? '+' : '')+Number(gain.toPrecision(6)));
       }
-      if (avoided && missed) return;
-      const missing=[...(!avoided ? ['选定档净额更高且所引风险标的比现金差'] : []),
-        ...(!missed ? ['足额净额更高'] : [])];
-      return '按 cases 原顺序，'+amount+' 相对 '+full+' '+policy.currency+' 的净差约 '+shown.join('、')+
+      if (avoided.length && missed.length) {
+        if (avoided.some(down=>missed.some(up=>down.assumption.trim()!==up.assumption.trim() &&
+            (!matched || down.matched_start!==up.matched_start)))) return;
+        return '少投避损与足额胜出需分别给出有依据的不同假设 cases[].assumption'+
+          (matched ? '，两侧还需不同的实测起日 matched_start' : '')+'。请核原情景和金额排序，不能只换措辞';
+      }
+      const missing=[...(!avoided.length ? ['选定档净额更高且所引风险标的比现金差'] : []),
+        ...(!missed.length ? ['足额净额更高'] : [])];
+      return (matched ? '仅按同窗实测 cases 顺序，' : '按 cases 原顺序，')+amount+' 相对 '+full+' '+policy.currency+' 的净差约 '+shown.join('、')+
         '。尚未检验到'+missing.join('和')+'。先核当下排序及同周期最强反例。'+
         monthlyHelp(policy.planning_screen);
     }
@@ -4466,7 +4474,7 @@
         return;
       }
       if ((state==='OPEN_RISK' || matched) && cases?.length>=2 && test.checkpoint) {
-        const issue=netDeparture(p,r,w.market_inputs[key]?.assets);
+        const issue=netDeparture(p,r,w.market_inputs[key]?.assets,matched);
         if (issue) problems.push(subject+' '+key+' '+issue);
         return;
       }
@@ -5848,7 +5856,8 @@
             problems.push(name+' 当前 by_unit 无该来源和资产的有效比较。'+(expired ?
               '估值 '+expired+' 已于 '+estimate[expired]+' 到期。' : '')+
               '按 h.spotOptions(p) 核同品种、同盘证据和可用路径，不能沿用失效的每份门槛');
-          } else if (row.decision==='PREFER_REDUCTION' && Number(row.minimum_net_per_unit_usd)>Number(unit.price_usd))
+          } else if (!unit.conditional_only && row.decision==='PREFER_REDUCTION' &&
+                     Number(row.minimum_net_per_unit_usd)>Number(unit.price_usd))
             problems.push(name+' 所需最低净额 '+row.minimum_net_per_unit_usd+' 高于每份标价 '+unit.price_usd+
               ' USD，不能据此倾向减持。重比留存和退出，勿按标价倒填门槛');
         } else if (row.decision==='PREFER_REDUCTION') {

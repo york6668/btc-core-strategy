@@ -132,6 +132,16 @@ def _regular_close(row, cutoff, received_at, zone, *, confirmed_price=None):
 
 def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intraday=False,
                    account_only=False, comparison_only=False):
+    observed = _session_observation(row, cutoff, received_at, zone, confirmed_price=confirmed_price,
+                                    intraday=intraday, account_only=account_only, comparison_only=comparison_only)
+    if observed and utc(received_at) < utc(observed['valid_until']):
+        return observed
+    return None
+
+
+def _session_observation(row, cutoff, received_at, zone, *, confirmed_price=None, intraday=False,
+                         account_only=False, comparison_only=False):
+    """Authenticate a dated observation. Only _regular_print admits it as a live reference."""
     try:
         meta = row['meta']
         period = meta['currentTradingPeriod']['regular']
@@ -196,8 +206,6 @@ def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intr
             until = opened + timedelta(days=1)
             while until.weekday() > 4:
                 until += timedelta(days=1)
-        if fetched >= until:
-            return None
         price = Decimal(str(meta['regularMarketPrice']))
         last = Decimal(str(confirmed_price if prices[-1] is None else prices[-1]))
         tick = Decimal(1).scaleb(-meta['priceHint'])
@@ -343,7 +351,7 @@ def bind_regular_close(db, symbol, receipt, cutoff, facts, source):
             'close_usd': float(confirmed['price_usd'])}
 
 
-def matched_account_prints(db, snapshot, marks, at):
+def matched_account_prints(db, snapshot, marks, at, *, historical_sources=None):
     """Value a held US listing at a matching account print, never patch the bar.
 
     The ledger and public history can carry the same provider's timestamped
@@ -380,12 +388,19 @@ def matched_account_prints(db, snapshot, marks, at):
             last = row['indicators']['quote'][0]['close'][-1]
             if (last is None) != bool(missing) or (not missing and last != stock.get('close_usd')):
                 continue
-            printed = _regular_print(row, snapshot['public_cutoff'], clock, ZoneInfo('America/New_York'),
-                                     confirmed_price=quote['price'], account_only=True)
-            if (not printed or (not missing and not printed.get('volume_conflict'))
-                    or printed['session'] != session or millis(at) >= millis(printed['valid_until'])
+            printed = _session_observation(row, snapshot['public_cutoff'], clock, ZoneInfo('America/New_York'),
+                                           confirmed_price=quote['price'], account_only=True)
+            if (not printed or printed['session'] != session
                     or millis(printed['as_of']) != millis(quote['as_of'])
                     or Decimal(printed['price_usd']) != Decimal(quote['price'])):
+                continue
+            if millis(at) >= millis(printed['valid_until']):
+                # Both original prices identify the same instrument. Export only
+                # its source, never an expired mark, volume or execution price.
+                if historical_sources is not None and not missing:
+                    historical_sources[asset] = proof
+                continue
+            if not missing and not printed.get('volume_conflict'):
                 continue
             result[asset] = {**printed, 'source': proof, 'basis': 'ACCOUNT_VALUE_ONLY',
                              'bar': 'INCOMPLETE' if missing else 'VOLUME_CONFLICT', 'same_provider': True}

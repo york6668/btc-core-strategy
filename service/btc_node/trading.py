@@ -1233,8 +1233,12 @@ def portfolio_holdings(db, account_ref, *, run, snapshots=None):
     view['sale_capacity'] = trading_portfolio.sale_capacity(view, account, risk, run['known_at'])
     view['valuation_marks'] = {k: v for k, v in account.get('valuation_marks', {}).items()
                                if k in closes or k in view.get('holdings', {}) or k == 'USDT'}
-    if marks := binance_prices.matched_account_prints(db, snapshot, view['valuation_marks'], run['known_at']):
+    historical = {}
+    if marks := binance_prices.matched_account_prints(db, snapshot, view['valuation_marks'], run['known_at'],
+                                                     historical_sources=historical):
         view['matched_account_prints'] = marks
+    if historical:
+        view['historical_unit_sources'] = historical
     if units := _unit_quotes(db, run, snapshot, view):
         view['unit_quotes'] = units
     view['risk_account'] = {k: risk[k] for k in ('total_usd', 'valuation_as_of', 'valuation_fx', 'exposures', 'cost_account', 'pool')}

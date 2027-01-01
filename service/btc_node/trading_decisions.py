@@ -2270,6 +2270,9 @@ def _risk_departure(selected, policy, anchor, comparison, judgement, at):
                         'avoided_loss': down['price_window'], 'foregone_gain': up['price_window']}
                 comparison['departure_basis'] = 'NET_TRADEOFF'
                 return basis
+        if saved and missed:
+            raise Conflict('loss avoided and foregone upside require different supported cases[].assumption'
+                           + (' and distinct matched_start dates on opposite sides' if matched else ''))
     raise Conflict('a missing quote or an open question cannot cut the contribution. Show the affected holding '
                    'risk, the same-horizon loss avoided and foregone upside, or a verified account constraint')
 

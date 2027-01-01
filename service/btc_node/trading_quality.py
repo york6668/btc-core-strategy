@@ -2435,7 +2435,7 @@ def next_reviews(previous, market, view, at, *, entry_screens=None):
         elif (key.startswith('holding/') and check['issue'] == 'EXPOSURE'
               and any((group.get(check['asset']) or {}).get('quantity_gap')
                       for group in (view.get('assessment_scope') or {}).get('by_unit', {}).values())):
-            result[key]['reassess'] = ('已取得每份价格和两档价值。按 by_unit 重排持有与倾向减量，'
+            result[key]['reassess'] = ('已有每份两档价值。按 by_unit 重排持有与倾向减量，缺当期标价只作条件比较。'
                                        '以净额门槛表达条件，不沿用份额未核的未决，不计可卖数量')
             if action in ('REUSE_UNLESS_CHANGED', 'SCHEDULED'):
                 action = 'REASSESS'

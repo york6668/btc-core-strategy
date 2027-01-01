@@ -464,6 +464,26 @@ def _prior_unit_close(view, value, asset, pos, measured, at):
     return _session_mark(view, asset, close, pos, measured, at)
 
 
+def _conditional_unit(view, value, asset, pos, measured, at):
+    """Only a forward comparison at an authored net threshold. No current price or exit."""
+    from .trading_entry import expired_value
+    proof = (view.get('historical_unit_sources') or {}).get(asset)
+    observed = value['holding_case']['observation']
+    estimate = value['holding_estimate']
+    mark = view.get('valuation_marks', {}).get(asset) or {}
+    if (not proof or proof != (value.get('reference') or {}).get('source')
+            or proof not in value.get('evidence', ()) or proof == observed.get('source')
+            or not estimate.get('horizon') or not estimate.get('premise') or expired_value(estimate, at)
+            or not mark.get('received_at') or not mark.get('as_of')
+            or not millis(view['account_window_start']) <= millis(mark['received_at']) <= millis(at)
+            or mark.get('source') != pos.get('mark_source') or mark.get('price') != pos.get('price_usd')
+            or not pos.get('mark_as_of') or millis(mark['as_of']) != millis(pos['mark_as_of'])):
+        return None
+    return _unit_values({'conditional_only': True, 'price_gap': 'NO_CURRENT_MARK',
+                         'quantity_gap': 'WALLET_BALANCE_MISSING', 'inventory_at': measured,
+                         'horizon': estimate['horizon'], 'liquidation_cost_included': False}, estimate)
+
+
 def _unit_mark(view, value, required, at):
     """Assess one security without borrowing an earlier quantity, exit route or proceeds."""
     from .trading_entry import expired_value
@@ -500,6 +520,8 @@ def _unit_mark(view, value, required, at):
         session = (view.get('regular_closes') or {}).get(asset) or (view.get('matched_account_prints') or {}).get(asset)
         match = (_session_mark(view, asset, session, pos, measured, at) if session
                  else _intraday_unit(view, value, asset, pos, at))
+        if not session and not (view.get('unit_quotes') or {}).get(asset):
+            return _conditional_unit(view, value, asset, pos, measured, at)
     else:
         return None
     if not match or any(expired_value(estimate, point) for point in (at, pos['mark_as_of'])):
@@ -518,7 +540,8 @@ def _unit_values(result, estimate):
             return None
         target = Decimal(estimate[field])
         result[field + '_usd'] = decisions._amount_text(target)
-        result[field + '_change_usd'] = decisions._amount_text(target - Decimal(result['price_usd']))
+        if not result.get('conditional_only'):
+            result[field + '_change_usd'] = decisions._amount_text(target - Decimal(result['price_usd']))
     return result
 
 
@@ -899,6 +922,9 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
                           if gap == 'QUANTITY_UNCONFIRMED' else
                           '上次签名钱包未列出原持仓，重新核对余额和权益，不能据此推断清仓或到账。')
                 lookup = '先查同一代码的签名钱包和结算记录，恢复数量后重比同量净回款。'
+                if (review.get('comparison') or {}).get('conditional_only'):
+                    reason += '当时也缺当期标价，净额门槛只表示条件。'
+                    lookup += '另核本品种新报价与实际退出费。'
                 if (holding.get('quantity_basis') == 'VERIFIED_WALLETS' and not holding.get('gap')
                         and not holding.get('newer_component_change') and holding.get('quantity') is not None
                         and view.get('account_window_start') and holding.get('as_of')
@@ -1055,8 +1081,12 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
                     or 'quantity' in review or not review.get('report_impact')):
                 raise Conflict('use one by_unit exposure with its own evidence, no sale or quantity, and report the impact')
             minimum = decisions._decimal(review.get('minimum_net_per_unit_usd'), 'minimum net per unit in USD')
-            if minimum <= 0 or (action == 'PREFER_REDUCTION' and minimum > Decimal(mark['price_usd'])):
+            if minimum <= 0 or (action == 'PREFER_REDUCTION' and not mark.get('conditional_only')
+                                and minimum > Decimal(mark['price_usd'])):
                 raise Conflict('give a positive unit threshold. A higher required net cannot support reduction at this mark')
+            if mark.get('conditional_only'):
+                mark = {**mark, **{'net_minus_' + k: decisions._amount_text(minimum - Decimal(mark[k]))
+                                   for k in ('base_usd', 'adverse_usd')}}
             test = decisions._text(review.get('robustness'), 'test both unit values, release costs and the opposite choice')
             if test in fields.values():
                 raise Conflict('test the favorable alternative separately')
@@ -1188,6 +1218,8 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
     for row in normalized.values():
         if row.get('basis') == 'UNIT_VALUE':
             unit = {k: row[k] for k in ('decision', 'minimum_net_per_unit_usd')}
+            if row['comparison'].get('conditional_only'):
+                unit['price_gap'] = row['comparison']['price_gap']
             if row['execution'] in ('RELEASE_REQUIRED', 'QUANTITY_UNCONFIRMED'):
                 unit['execution'] = row['execution']
             units[row['assets'][0]] = unit
@@ -1324,6 +1356,11 @@ def spot_action(discipline):
         if case.get('execution') == 'RELEASE_REQUIRED':
             conditional += (f"{asset} {direction}，须先核退出渠道，减持须每份净回至少 "
                             f"{case['minimum_net_per_unit_usd']} 美元。")
+        elif case.get('price_gap') == 'NO_CURRENT_MARK':
+            choice = ('倾向保留，达到门槛后再评估减持' if case['decision'] == 'HOLD' else
+                      '仅在达到门槛后才倾向减持')
+            conditional += (f"若仍持有 {asset}，{choice}。每份扣费后须净回至少 "
+                            f"{case['minimum_net_per_unit_usd']} 美元，当前报价与净回款尚未核实。")
         else:
             conditional += (f"若仍持有 {asset}，{direction}，减持须每份净回至少 "
                             f"{case['minimum_net_per_unit_usd']} 美元。")
@@ -1463,7 +1500,7 @@ def comparison_basis(portfolio, base, scope, run):
                      if terms['spot'].get(asset) == 'PREFER_REDUCTION'}
             if exits:
                 terms['prior_release_conditions'] = exits
-            units = {asset: {k: row[k] for k in ('decision', 'minimum_net_per_unit_usd', 'execution') if k in row}
+            units = {asset: {k: row[k] for k in ('decision', 'minimum_net_per_unit_usd', 'execution', 'price_gap') if k in row}
                      for asset, row in (spot.get('unit_preferences') or {}).items()
                      if row.get('minimum_net_per_unit_usd') and row.get('decision') == terms['spot'].get(asset)}
             if units:
