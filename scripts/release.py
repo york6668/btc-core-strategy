@@ -841,15 +841,22 @@ def main():
         if not args.names:
             print(json.dumps(sorted(native_specs)))
             return 0
-        unknown = set(args.names) - native_specs.keys()
-        if unknown:
-            matches = {k: [n for n, (fields, _) in native_specs.items() if k in fields] for k in sorted(unknown)}
-            print(json.dumps({'unknown': matches, 'methods': sorted(native_specs)}))
-            return 2
         specs = {}
         for name in dict.fromkeys(args.names):
+            if name not in native_specs:
+                continue
             fields, required = native_specs[name]
             specs[name] = {'required': required, 'fields': fields}
+        unknown = set(args.names) - native_specs.keys()
+        if unknown:
+            # Report the miss as before. Return the other requested methods in
+            # this same pinned lookup, never resolve an ambiguous field as a method.
+            matches = {k: [n for n, (fields, _) in native_specs.items() if k in fields] for k in sorted(unknown)}
+            result = {'unknown': matches, 'methods': sorted(native_specs)}
+            if specs:
+                result['definitions'] = specs
+            print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+            return 2
         print(json.dumps(specs, ensure_ascii=False, separators=(',', ':')))
         return 0
     if args.command in {'data', 'mcp'}:

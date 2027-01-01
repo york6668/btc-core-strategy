@@ -968,11 +968,14 @@
       const r = await tools.exec_command({cmd:[...argv,'trading-fields',...selected].map(quote).join(' '),
         workdir:pin.project_dir, login:false, yield_time_ms:30000, max_output_tokens:60000});
       if (r.exit_code === 2 && r.output?.startsWith('{"unknown":')) {
-        const {unknown,methods} = JSON.parse(r.output);
+        const {unknown,methods,definitions:found} = JSON.parse(r.output);
         if (!Array.isArray(methods) || !unknown || typeof unknown!=='object' || Array.isArray(unknown))
           throw Error('invalid pinned field catalog');
         const valid = selected.filter(k=>methods.includes(k));
-        const help = Object.hasOwn(unknown,'decision_review') ?
+        const help = Object.hasOwn(unknown,'source_history') ?
+          'source_history 仅是公开原件查询字段。按所在阶段查 public.source_history 或 personal.source_history。'+
+          '核组合与成员，按当前个人键一次 h.fields("personal",p.changes.key,[["portfolio","payload"],["current",成员标识,"payload","result"]])，再核两者版本和本轮身份。' :
+          Object.hasOwn(unknown,'decision_review') ?
           '用 h.sheet(p).decision_reviews 取原复核要求，decision_exceptions 取写法。例外随对应决定的 exception 一起提交。' :
           Object.hasOwn(unknown,'plan') ?
           '没有 plan.result。定投和补仓在 portfolio_decision.decisions 的成员 result 内。按同批 x.assembly 核入参和凭据。' :
@@ -985,7 +988,10 @@
         if (!retry || valid.length===selected.length ||
             selected.some(k=>methods.includes(k)===Object.hasOwn(unknown,k)))
           throw Error('inconsistent pinned field catalog');
-        const accepted = valid.length ? await readSpecs(valid,false) : {};
+        if (found!==undefined && (!found || typeof found!=='object' || Array.isArray(found) ||
+            Object.keys(found).length!==valid.length || valid.some(k=>!Object.hasOwn(found,k) || !found[k]?.fields)))
+          throw Error('inconsistent partial field catalog');
+        const accepted = found ?? (valid.length ? await readSpecs(valid,false) : {});
         return {...accepted,unsupported:{unknown,methods,help}};
       }
       if (r.output?.startsWith('Warning: truncated output'))
@@ -1788,7 +1794,7 @@
               rate_expectation_to_check:w.review?.rate_expectation_to_check,rate_evidence_clocks:w.review?.rate_evidence_clocks,
               drivers,cycle:Object.fromEntries(Object.entries(w.cycle || {}).map(([k,r])=>
                 [k,pick(r || {},['target','premise','review_at'])])),
-              sources:sources.map(x=>pick(x,['source','url','digest','observed_at','known_at']))},
+              sources:sources.map(x=>pick(x,['source','url','digest','observed_at','known_at','recorded_ms']))},
             priors,assessments:w.previous.assessments,previous_rate:w.previous.rate_expectation,
             read:'current.drivers 按各项列实测范围，pending 是未核原件，不能据此判断经营转弱。经营数据和证据看同表 v.driver_requests。priors 只作原假设对照。是否能沿用逐项核 review。不适用的附加 evidence 省略，不传 undefined。缺失的必要依据另补。宏观计价按原时点，不能用当前利率代替。'};
         }}});
@@ -2990,11 +2996,17 @@
       const page={...i.valuationInputs,
         ...pick(view,['as_of','refreshed_from']),
         validity:pick(view.changes,['expires_ms','expired','expired_inputs','refresh_required','valuation_reset']),
+        ...pick(view,['closed_hour','btc_usd_day_lows','auxiliary_evidence','review_targets']),
+        contracts:Object.fromEntries(Object.entries(view.auxiliary || {}).filter(([,row])=>row?.contract_observation)
+          .map(([symbol,row])=>[symbol,row.contract_observation])),
+        ...pick(w.run_originals || {},['unreadable_source_digests']),
+        previous_valid_until:w.previous.valid_until,
         valuation_facts:w.valuation_facts,scenario_sources:w.previous.scenario_sources,
         ...(w.fund_histories ? {fund_histories:w.fund_histories} : {}),
         ...(selected.length ? {selected:inputs(view,...selected)} : {}),
         ...(gaps.length ? {series_gaps:gaps} : {}),
-        next:'核原时点和有效期。valuation_facts 是原观察，priors 是原假设。按本轮依据重新判断。'+
+        next:'previous_valid_until 是前版截止。本轮看 validity、closed_hour 和原件时点。valuation_facts 是原观察，priors 是原假设。'+
+          'contracts 只列辅助表有合约观察的标的，按 end_exclusive_utc、lag_hours 和适用性核对。缺项不推定为零，必要时补核 derivative_observations。'+
           'selected 只含所选已核系列。缺项看 series_gaps，不能用其他标的补位。'+
           'fund_histories 保留各期窗口、分派与来源。复权总回报不重复加分派。常规收盘取 current.closes。'+
           '已读宏观原表按 current.sources 对照完整引用。补核其他原件限本轮实际需要。'};
@@ -3096,7 +3108,8 @@
               '独立判断完成用 text(await h.marketAndPersonal(标签,公开键,判断)) 一次核回执和个人工作表。'+
               '个人工作表含取价前依据和适用方法，勿另拼整份目录。原调用超时只等原 cell_id，保留相同输出预算。'+
               '估值和市场字段均需补核时，在同一单元 const v=await h.get("public");text(await h.brief(v,{stage:"valuation"}))。'+
-              '可传 series 数组并读指定系列原值。直接看 valuation_facts、current、priors、submission.fields，勿先分次打印键名。资料齐全直接提交。'};
+              '可传 series 数组并读指定系列原值。整页已给 current.sources 原件索引与摘要、current.books、current.asks、fund_histories、contracts、btc_usd_day_lows 和 submission.fields。'+
+              '按需读原件正文，勿另起单元重取相同索引。资料齐全直接提交。'};
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
           ...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
