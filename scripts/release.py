@@ -719,7 +719,11 @@ def day_request(config, run_id):
     if not deciding:
         return {'ok':True, 'result':packet}
     if review['revision'] != args['revision']:
-        return {'ok':False, 'error':'NOT_SUBMITTED', 'message':'daily evidence changed, verify again'}
+        # This check runs before the only service write below. Do not grant
+        # this disposition to a service rejection or an ambiguous write.
+        return {'ok': False, 'error': 'DAILY_EVIDENCE_CHANGED', 'effect': 'NOT_SUBMITTED',
+                'operation_id': value['operation_id'], 'stale_revision': args['revision'],
+                'message': '日审依据已变，未发起登记。用 h.day() 读新版本，重核九项后再签署。'}
     args.pop('revision')
     args['review'] = review
     process = subprocess.run(data_arguments(config, 'data'), input=json.dumps(value).encode(),

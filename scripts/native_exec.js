@@ -724,7 +724,15 @@
         if (!read) store(id(key), {state,session_id,...(digest ? {rejected_input:digest} : {})});
       };
       const prior = !read && load(id(key));
-      if (prior) throw error(prior.state, key, 'reconcile the original receipt, never resubmit');
+      // Only the pinned review-day preflight can attest that it did not
+      // call the service. Require a new authoritative read of that day.
+      if (prior) {
+        const fresh = method==='day_record' && prior.state==='NOT_SUBMITTED' &&
+          /^[a-f0-9]{64}$/.test(prior.stale_revision) && prior.stale_revision!==params.revision &&
+          load(dailyKey)?.revision===params.revision && load(dailyKey)?.day===params.day;
+        if (!fresh) throw error(prior.state, key, prior.stale_revision ?
+          '本版未登记。用 h.day() 读变更后的日审，逐项复核。' : 'reconcile the original receipt, never resubmit');
+      }
       // Direct writes also respect the verified originals. Never mask a
       // prior operation's status or apply this check to independent risk.
       if (method==='portfolio_decision') {
@@ -806,6 +814,12 @@
         throw error('UNKNOWN', key, reading + ', check native session ' + session_id + ' and original operation');
       }
       if (!packet.ok) {
+        if (method==='day_record' && packet.error==='DAILY_EVIDENCE_CHANGED' &&
+            packet.effect==='NOT_SUBMITTED' && packet.operation_id===key && packet.stale_revision===params.revision) {
+          store(id(key),{state:'NOT_SUBMITTED',stale_revision:params.revision});
+          store(dailyKey,null);
+          throw error('NOT_SUBMITTED',key,packet.message);
+        }
         const state = packet.effect === 'UNKNOWN' ? 'UNKNOWN' :
           ((read || packet.error==='FINISHED_RUN') && packet.effect === 'NOT_SUBMITTED' ? 'NOT_SUBMITTED' : 'REJECTED');
         const draft = state === 'REJECTED' && worksheetKey && packet.rejected_input;
@@ -6310,14 +6324,15 @@
           !/^[a-f0-9]{64}$/.test(item.revision) || item.criteria?.length!==9 ||
           !Array.isArray(item.must_fail) || !Array.isArray(item.no_direct_coverage))
         throw error('NOT_SUBMITTED','day','核原登记日期和业务窗口。');
-      store(dailyKey,pick(item,['day','revision','criteria','must_fail','no_direct_coverage','occasional']));
+      store(dailyKey,{...pick(item,['day','revision','criteria','must_fail','no_direct_coverage','occasional']),
+        open:(item.findings || []).filter(f=>!f.repaired_at).map(f=>f.index)});
       return item;
     }
     async function recordDay(checks) {
       const item=load(dailyKey);
       if (!item?.day || item.day!==finished()?.review_day || !checks ||
           Object.keys(checks).length!==item.criteria.length)
-        throw error('NOT_SUBMITTED','day','先按本轮日检查核齐九项。');
+        throw error('NOT_SUBMITTED','day','先用 h.day() 核当前日审依据，按九项逐一评定。');
       for (const key of item.criteria) {
         const c=checks[key], missing=c?.status==='NO_OPPORTUNITY';
         if (!c || !['FAIL','PASS','NO_OPPORTUNITY'].includes(c.status) ||
@@ -6354,7 +6369,15 @@
         store(finishedKey,{...last,verified:{...last.verified,
           [index]:{...checked,remaining_count:reply.remaining.length}}});
       }
-      return pick(reply,['defect_index','scope','remaining','complete','evidence_count']);
+      const result=pick(reply,['defect_index','scope','remaining','complete','evidence_count']);
+      // A completed repair changes repaired_at in the affected day's
+      // evidence. Keep the original failure. Never rebind old checks.
+      const window=load(dailyKey);
+      if (reply.complete && window?.open?.includes(index)) {
+        store(dailyKey,null);
+        result.recheck_day=window.day;
+      }
+      return result;
     }
     async function finish() {
       const remembered=load(noticeKey), attempt=remembered?.attempt_id ?? remembered;
@@ -6412,7 +6435,8 @@
           }
           if (inspection.open_findings?.some(x=>x.remaining?.length))
             summary.verify='从这份回执核首项原文。h.finished() 只留 remaining_count，不含 remaining。先跳过 deferred_scopes 中的编号。'+
-              '其余只核本轮实际覆盖的首项，恢复后须独立观察。在下一单元对各项分别 try {text(await h.verify(编号,首项原文,原错和本轮核验依据))} catch(e){text(String(e))}。';
+              '其余只核本轮实际覆盖的首项，恢复后须独立观察。在下一单元对各项分别 try {text(await h.verify(编号,首项原文,原错和本轮核验依据))} catch(e){text(String(e))}。'+
+              (terminal.review_day ? '若返回 recheck_day，核完各项后同单元 text(await h.day())。读新依据后再逐项评定。' : '');
           return {...result,terminal:summary,...(notification ? {notification} : {})};
         }
       }
