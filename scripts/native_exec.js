@@ -1197,7 +1197,7 @@
       const localGaps={...(!matching ? {latest:'CHECK_RECEIPT'} : {}),
         ...(!yesterday ? {yesterday:'PRIOR_DAY_UNAVAILABLE'} : {})};
       let summary = {day:history?.day, receipt:personal.assistant_review_receipt,
-        ...(channels==null ? {assembly:'查成员入参用 h.assembly(p)。已有本批取价 x 时直接用 x.assembly，含金额档、费用口径、估值键与凭据。勿为查用法重取报价。'} : {}),
+        ...(channels==null ? {assembly:'查入参用 h.assembly(p)。已有本批价用 x.assembly。已经核当前存量，仍缺整组金额和费用时，取价一次输出 text(x.groupComparison)，合看整组、费用、排序依据和档位。勿为查字段重取报价。'} : {}),
         ...instructions,gaps,...(Object.keys(localGaps).length ? {local_gaps:localGaps} : {}),
         pending:reviewIndex(personal,history,pending,items),
         ...(pending.length ? {prior_scope:'prior 是 r.pending 的下标，report 指 summary.reports。旧金额和结论只供回看。'+
@@ -5001,7 +5001,7 @@
             'SAME_TAKER_RATE 只是假设退出费率，逐情景写 costs 和依据，净回报已扣的不重复扣。'+
             '补仓另看 h.entryCosts(x.updates.groups[组])，REFERENCE 只作历史参照。' : '本页仅列当前工作表，未取价。'),
         contribution:'h.contribution(x.p,组,定投判断,x.monthly[组]) → decisions 的一个完整成员。绑定计划日、market_refs 和已取凭据。部分金额给 amount_basis，比较更小金额和足额。'+
-          'comparison_at_price.checkpoint 用带时区的 ISO 时刻，按本组 calendar 晚于计划日。case_basis 看本组同名风险键。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
+          'comparison_at_price.checkpoint 用带时区的 ISO 时刻，按本组 calendar 晚于计划日。case_basis 从本组同名候选中选一个全键，勿交列表。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
         tactical:'h.tactical(x.p,组,本组补仓判断,x.q) → 对应补仓成员的 result.topup.groups[组]。'+
           '按实际方法选 recovery.basis，补仓成员另列实际 market_refs。sizes 只选已测档，partial_books 不代表整组可买。'+
           '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。'+
@@ -5037,7 +5037,14 @@
           throw error('NOT_SUBMITTED','contribution','选本组已核估值全键作为依据 '+name);
         return {source:name,quote:w.market_inputs[name].assessment};
       };
-      if (result.case_basis!=null) result.case_basis=anchor(result.case_basis);
+      if (result.case_basis!=null) {
+        // A single explicitly supplied group key is unambiguous. Never
+        // select among alternatives or replace an author's quotation.
+        const chosen=result.case_basis;
+        const one=Array.isArray(chosen) && chosen.length===1 && typeof chosen[0]==='string' &&
+          chosen[0].startsWith('valuation/') && refs.includes(chosen[0]);
+        result.case_basis=anchor(one ? chosen[0] : chosen);
+      }
       const study=namedCases(result.comparison_at_price);
       if (study!==result.comparison_at_price) result.comparison_at_price=study;
       if (sourceName(study?.ranking_basis)!==undefined)
@@ -5049,6 +5056,22 @@
     // Keep only the last measured constraints per basket in this client.
     // Direct portfolio submissions often copy the quoted rows by value.
     const pricedSizing = new Map(), boundSizing = new WeakMap(), spotSummaries = new Map();
+    // Read the full monthly alternatives and the terms needed to build
+    // each member together. Nothing is stored, repriced or selected here.
+    function groupComparison(priced) {
+      const a=priced.assembly, u=priced.updates;
+      const lots=Object.fromEntries(Object.entries(priced.q.groups || {}).map(([name,q])=>
+        [name,(q.cases || []).map(row=>pick(row,['pct','amount']))]));
+      return {...pick(a,['key','checked_ms','expires_ms','expired','refresh_required']),
+        ...pick(u,['groups','binding','monthly_basis','payment_scope','increment_scope','product_scope',
+          'product_evidence','gaps','without_cases','funds','protection_check','spot_sales','after_release']),
+        ...pick(priced.p.work,['previous_available','prior_topup_sources']),
+        assets:priced.p.work.spot?.assessment_scope?.required,terms:a.groups,topup:a.topup,lots,
+        read:'同组核 groups 的定投和补仓、terms 的 ranking 和 monthly.current 分腿费用、lots 的已测档。'+
+          '定投半额对留现看 monthly.partial_minus_cash，缺价看 gap。补仓用 h.entryCosts(本组)，历史参照不当现价。'+
+          '存量、保护决定另核。同批卖出或解除限制有测算时看 spot_sales 和 after_release，变化补 x.p 和 x.updates。采用前核工作键和逐腿时效，勿以此页替代复核。'};
+    }
+
     function entryCosts(group) {
       if (!group || typeof group!=='object' || !Object.hasOwn(group,'entry_test'))
         throw Error('用 h.entryCosts(h.choices(p,x.q,x.monthly).groups[组名]) 取该组当期比较或历史参照');
@@ -6549,6 +6572,7 @@
       // price or decision body in the menu or the conversation store.
       return Object.defineProperties(result,{
         assembly:{get:()=>memberAssembly(p,result,key)},
+        groupComparison:{get:()=>groupComparison(result)},
         first:{get:()=>Object.fromEntries(Object.entries(q.groups || {}).flatMap(([name,g])=>{
           const lot=firstQuote(g);
           return lot ? [[name,lot]] : [];
