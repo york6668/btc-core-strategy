@@ -603,8 +603,16 @@ def _interim_originals(response, params, send, key, *, cash_only=False):
                 seen = datetime.now(timezone.utc).isoformat()
                 headers = reply.headers.get_all('Last-Modified') or []
                 modified = reports.modification_date(headers[0], seen) if len(headers) == 1 else None
-            doc = {'source': source + issuer, 'url': url, 'observed_at': seen, 'retrieved_at': seen,
-                   'content': 'base64:' + base64.b64encode(raw).decode('ascii')}
+            doc = {'source': source + issuer, 'url': url, 'observed_at': seen, 'retrieved_at': seen}
+            # Some endpoints reply with the full PDF even for an unchanged
+            # validator. Hash the actual bounded response before base64/IPC.
+            # Never infer equality from a date or turn this into a 304.
+            if prior and modified and modified == prior['last_modified'] and lookup.get('checked_pdf_sha256'):
+                observed = hashlib.sha256(raw).hexdigest()
+                if observed == lookup['checked_pdf_sha256']:
+                    return asset, {**doc, 'content': 'sha256:' + observed,
+                                   '_issuer_http': {**prior, 'status': 200}}, None
+            doc['content'] = 'base64:' + base64.b64encode(raw).decode('ascii')
             if modified:
                 doc['_issuer_http'] = {'status': 200, 'last_modified': modified}
             return asset, doc, None

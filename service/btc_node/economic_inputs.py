@@ -576,6 +576,9 @@ def conditional_gets(db, run, current, requests):
                                  or (doc.get('basis') == 'INTERIM_CASH_STATEMENT') != (suffix == 'cash')))):
             continue
         lookup['conditional_get'] = {'digest': digest, 'last_modified': http['last_modified']}
+        # Keep the validated PDF separate from the digest of its parsed
+        # receipt. An old reader can still use the unmodified HTTP validator.
+        lookup['checked_pdf_sha256'] = doc['pdf_sha256']
 
 
 def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retrieved_at, *, capital=False,
@@ -592,11 +595,18 @@ def statement_receipt(db, run, snapshot, asset, url, content, observed_at, retri
         conditional_gets(db, run, market, requests)
         candidates = (requests[asset].get('capital_documents', {}).values() if capital
                       else [requests[asset].get('issuer_document')])
-        if (content != 'Not Modified' or not revalidated or millis(retrieved_at) < millis(snapshot['public_known_at'])
-                or not any(item and item['url'] == url and item.get('conditional_get') == revalidated
-                           for item in candidates)):
+        validator = {k: v for k, v in revalidated.items() if k != 'status'}
+        matched = next((item for item in candidates if item and item['url'] == url
+                        and item.get('conditional_get') == validator), None)
+        if (not matched or millis(retrieved_at) < millis(snapshot['public_known_at'])
+                or not ((revalidated.get('status') == 304 and content == 'Not Modified')
+                        or (revalidated.get('status') == 200 and matched.get('checked_pdf_sha256')
+                            and content == 'sha256:' + matched['checked_pdf_sha256']))):
             raise Conflict('the named HKEX disclosure or its validator changed')
-        parsed = json.loads(db.value(revalidated['digest'])['content'])
+        original = db.value(revalidated['digest'])
+        if millis(original['known_at']) > millis(retrieved_at):
+            raise Conflict('the disclosure was not yet known at the time of revalidation')
+        parsed = json.loads(original['content'])
         if not capital:
             selected = requests[asset]['issuer_document']
             if selected.get('cash_statement'):

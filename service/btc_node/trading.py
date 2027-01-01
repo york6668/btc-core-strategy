@@ -528,8 +528,8 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
         if (not prefix or not isinstance(_issuer_http, dict) or _issuer_http.get('status') not in (200, 304)
                 or not hkex_statements.modification_date(_issuer_http.get('last_modified'), retrieved_at)):
             raise ValueError('invalid disclosure validator')
-        if _issuer_http['status'] == 304:
-            revalidated = {k: v for k, v in _issuer_http.items() if k != 'status'}
+        if _issuer_http['status'] == 304 or 'digest' in _issuer_http:
+            revalidated = _issuer_http
         elif set(_issuer_http) != {'status', 'last_modified'}:
             raise ValueError('HTTP 200 requires the complete disclosure')
     if prefix:
@@ -542,11 +542,13 @@ def register_evidence(db, run, *, source, url, observed_at, retrieved_at, conten
         if doc.get('basis') == 'HKEX_CAPITAL_DISCLOSURE':
             slot = asset + '/' + doc['edition']
         if revalidated:
-            # Keep the exact evidence object and both original clocks. The 304
-            # belongs to this collection only; it cannot advance a reporting period.
+            # Keep the exact evidence and both original clocks. A conditional
+            # 304 or a byte-identical 200 is not a new reporting period.
             ref = {'type': 'BLOB', 'digest': revalidated['digest']}
             checks = dict(snapshot.get('issuer_checks', {}))
             checks[slot] = {**_issuer_http, 'run': identity(run['ref']), 'checked_at': stamp(retrieved_at)}
+            if _issuer_http['status'] == 200:
+                checks[slot]['pdf_sha256'] = doc['pdf_sha256']
             linked = {**snapshot.get('issuer_statements', {}), slot: ref}
             db.metadata(material_key(run['ref']), {**snapshot, 'issuer_statements': linked,
                                                    'issuer_checks': checks}, write=True)
@@ -615,11 +617,15 @@ def source_available(db, run, digest, meta, *, snapshot=None, citations=None):
         if http := meta.get('issuer_http'):
             slot = http['slot']
             check = snapshot.get('issuer_checks', {}).get(slot)
-            if (check and http.get('status') == 200 and check.get('status') == 304 and check.get('digest') == digest
+            if (check and http.get('status') == 200 and check.get('digest') == digest
                     and check.get('run') == identity(run['ref']) and check.get('last_modified') == http['last_modified']
                     and millis(meta['known_at']) <= millis(check['checked_at']) <= millis(run['known_at'])
                     and snapshot.get('issuer_statements', {}).get(slot) == {'type': 'BLOB', 'digest': digest}):
-                return True
+                if check.get('status') == 304:
+                    return True
+                if (check.get('status') == 200 and check.get('pdf_sha256')
+                        and check['pdf_sha256'] == json.loads(db.value(digest)['content']).get('pdf_sha256')):
+                    return True
         visible = current_histories(snapshot, run['known_at'])
         if any(digest in digests(visible.get(field)) for field in
                ('holding_inputs', 'fund_histories', 'btc_usd_day_lows', 'bstocks')):
