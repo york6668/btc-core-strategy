@@ -3506,12 +3506,29 @@ def _cover_terms(database, result, selected, at, instrument, currency):
     return {'cover_timing': timing, 'value_zone': {**values, 'basis': basis}}
 
 
-def hedge_input_issues(result, *, at):
+def hedge_input_issues(result, *, at, native_draft=False):
     """Check independent fields together. No price selection or inferred cost."""
     unit = result.get('unit_assessment')
     if not isinstance(unit, dict):
         return ['unit_assessment 需给保护期限、成本、情景依据及改判条件']
     issues = []
+    extras = unit.keys() - {'horizon', 'cycle_basis', 'reassess_when', 'costs',
+                            'scenarios', 'protection', 'decision_quote', 'quote_gap', 'switch_prices'}
+    if native_draft:
+        # The native adapter validates a nested KEEP excerpt and moves it to
+        # result.report_focus before submission. Never accept it on the wire.
+        extras.discard('report_focus')
+    if extras:
+        detail = 'unit_assessment 不接受字段 ' + '、'.join(sorted(extras))
+        if 'basis_sensitivity' in extras:
+            detail += '。基差敏感度由服务按同窗情景计算，在 btc_sensitivity.scenarios 核对'
+        if extras & {'basis', 'research_price', 'current_price'}:
+            detail += '。研究价按冻结的合约收盘绑定，决策价按本轮盘口另核'
+        issues.append(detail)
+    if 'cycle_basis' not in unit:
+        issues.append('unit_assessment.cycle_basis 需独立的周期依据及原句')
+    if bool(unit.get('decision_quote')) == bool(unit.get('quote_gap')):
+        issues.append('unit_assessment 需本轮合约盘口 decision_quote 或明确的 quote_gap，二选一')
     terms = unit.get('protection')
     if not isinstance(terms, dict):
         terms = {}
@@ -3693,11 +3710,6 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
         unit = result.get('unit_assessment')
         if issues := hedge_input_issues(result, at=millis(at)):
             raise ValueError('。'.join(issues))
-        if (not isinstance(unit, dict) or not {'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
-                or unit.keys() - {'horizon', 'cycle_basis', 'reassess_when', 'costs',
-                                  'scenarios', 'protection', 'decision_quote', 'quote_gap', 'switch_prices'}):
-            raise ValueError('supply horizon, cycle_basis, costs and reassess_when. '
-                             'The service binds basis and research price from the frozen perpetual close')
         contract = policy['inputs']['position']
         instrument = contract.get('instrument') or 'BTCUSDT'
         currency = contract.get('currency') or 'USDT'
@@ -3725,8 +3737,6 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                                         'horizon': horizon,
                                         'cycle_basis': cycle, 'reassess_when': trigger,
                                         'costs': _text(unit['costs'], 'funding, fees and slippage over the stated horizon')}
-        if bool(unit.get('decision_quote')) == bool(unit.get('quote_gap')):
-            raise ValueError('supply decision_quote from this run’s BTCUSDT-PERP book or a concrete quote_gap')
         if unit.get('decision_quote'):
             quote = trading_hedge.decision_quote(database, unit['decision_quote'], market, run_ref, at,
                                                    policy_basis=policy['basis'])

@@ -1797,6 +1797,17 @@
         distributions[symbol]={source,metric:'amount_usd_per_share',value:String(latest.amount_usd_per_share),
           ex_date:latest.ex_date};
       }
+      // A previous scenario is keyed by its role, not by the thesis.
+      // Offer only the source and its original words. The author chooses
+      // the path and its pricing implication, including after a revision.
+      const premises=Object.fromEntries(Object.entries(view.work.cycle || {}).flatMap(([key,row])=>{
+        if (row?.target?.kind!=='HYPOTHESIS' || row.target.object_id!=='trading/cycle/'+key) return [];
+        const fields=['claim','driver','alternative'].flatMap(field=>{
+          const quote=row.premise?.[field];
+          return typeof quote==='string' && quote.trim() ? [[field,{source:'thesis/'+key+'/'+field,quote}]] : [];
+        });
+        return fields.length ? [[key,Object.fromEntries(fields)]] : [];
+      }));
       const realYields=view.work.run_originals?.real_yields || [];
       const priors={...view.work.previous.valuations}, asks={};
       // These hypotheses survived expiry checks but require a new
@@ -1811,7 +1822,7 @@
           asks[name]=pick(row.entry,['quote','source']);
       return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
         listedMinutes:{value:listedMinutes},closes:{value:closes},distributions:{value:distributions},
-        realYields:{value:realYields},
+        realYields:{value:realYields},premises:{value:premises},
         priorUnpricedStates:{value:view.work.valuation_review?.prior_unpriced_states || {}},
         priors:{value:priors},asks:{value:asks},books:{value:view.work.live_books},index:{value:index},
         // One optional read of the valuation originals. Use the same
@@ -3099,6 +3110,7 @@
         ...(selected.length ? {selected:inputs(view,...selected)} : {}),
         ...(gaps.length ? {series_gaps:gaps} : {}),
         next:'估值截止取 v.market_cutoff，公开键取 v.changes.key。previous_valid_until 是前版截止，按本轮依据另定有效期。'+
+          'scenario_sources 按 primary、alternative/序号列前版情景。当前论点看 current.cycle[键].premise。用 h.inputs(v).premises[键][字段] 取原引文，另写 implication。'+
           'valuation_facts 是原观察，priors 是原假设。每项临时待核在同句给实际事件或有据的复核时点。'+
           'contracts 只列辅助表有合约观察的标的，按 end_exclusive_utc、lag_hours 和适用性核对。缺项不推定为零，必要时补核 derivative_observations。'+
           'selected 只含所选已核系列。缺项看 series_gaps，不能用其他标的补位。'+
@@ -3212,6 +3224,7 @@
             ask_keys:Object.keys(inputsNow.asks),prior_keys:Object.keys(inputsNow.priors),
             read:'const i=h.inputs(v)。已核常规收盘 reference 用 i.closes[代码]。按最近分派分析时 holding_case.observation 用 i.distributions[代码]。'+
               '不能重复加到复权收益，也不能用收盘价本身解释持有。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
+              '论点原句选 i.premises[论点键][字段]，字段为 claim、driver 或 alternative。加上本次 implication。前版情景按路径排列。'+
               'OPEN_RISK 分开估 adverse ≤ risk_value ≤ base。更差的叠加压力另核 adverse。若给范围，adverse=ranges.adverse.low。'+
               '原股 historical_price 有成交量分歧，只用于该日原股比价。用原股的 source 和 price_usd 作 reference，不能作已核收盘、成交或代币报价。'+
               'calculated 给本轮可核的计算值。原股区间、常规收盘及分派看 sheet.series 中相应的 .underlying。'+
@@ -4706,7 +4719,7 @@
         scenario_costs:'unit_assessment.horizon 写期限理由，costs 用一段文字说明成本及缺口。protection.until 必须是带时区的未来 ISO 时刻。'+
           'unit_assessment.scenarios 与 unit_assessment.protection 同级，逐条给 {case,role,exit_price,funding,fees_slippage,spot_change,spot_sale_cost}。'+
           'case 是名称，role 选 CONTINUATION、REBOUND、RETEST。仅 RETEST 可省 exit_price，沿用 recent_low。'+
-          '每 BTC 双边费和滑点不全时 fees_slippage 填 null，服务另算吃单费参考。其余未知也显式填 null。',
+          '每 BTC 双边费和滑点不全时 fees_slippage 填 null，服务另算吃单费参考。其余未知也显式填 null。basis_sensitivity 是服务计算结果，不填入判断。',
         ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。原样本 path.perp_levels 只核完整五分钟成交触价和收盘，不能证明盘口越界或持续可成交。滚动时点或换价本身不发通知。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
         ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
           reassess_when:'从 result.risk 选完整的经济改判条件。逐价监测留在 unit_assessment。'},

@@ -882,7 +882,7 @@ def _review_candidate(view, candidate):
     actions = (view['work'].get('hedge') or {}).get('directions') or ()
     if result.get('decision') not in actions:
         return {'validation': []}
-    return {'validation': hedge_input_issues(result, at=view['changes']['checked_ms'])}
+    return {'validation': hedge_input_issues(result, at=view['changes']['checked_ms'], native_draft=True)}
 
 
 def request(config, run_id, arguments, stdin):
