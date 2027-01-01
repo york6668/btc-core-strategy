@@ -344,21 +344,9 @@ def _selection(db, root, attempt):
     return path
 
 
-def _recoverable(db, root, attempt):
-    from . import backup
-    path = root / ('live-' + attempt['generation'])
-    if not path.exists():
-        backup.create(db, path)
-    verified = backup.verify(path)
-    if verified['created_ms'] < attempt['preview']['at_ms']:
-        raise Conflict('recovery data predates this selection')
-    _save(db, attempt, 'VERIFIED_RECOVERY', recovery=verified['database_sha256'])
-    return path
-
-
 def daily(db):
     """Reclaim only our own expired inputs. Never adopt a manual or legacy preview."""
-    from . import collection
+    from . import backup, collection
     from .deep_gate import check_scope
     from .retention import active_runs
     now = datetime.now(JST)
@@ -394,15 +382,26 @@ def daily(db):
         raise Conflict('invalid recovery generation')
     if 'result' not in attempt:
         path = _selection(db, root, attempt)
-        if not attempt.get('recovery'):
-            _save(db, attempt, 'RECOVERY')
-            _recoverable(db, root, attempt)
         recoverable = root / ('live-' + attempt['generation'])
-        _save(db, attempt, 'DELETE')
+        expected = attempt.get('recovery')
+        if not expected:
+            _save(db, attempt, 'RECOVERY')
+            if not recoverable.exists():
+                expected = backup.create(db, recoverable)['database_sha256']
+
+        def verified(digest, created):
+            if created < attempt['preview']['at_ms']:
+                raise Conflict('recovery data predates this selection')
+            if not attempt.get('recovery'):
+                _save(db, attempt, 'VERIFIED_RECOVERY', recovery=digest)
+            _save(db, attempt, 'DELETE')
+
+        # Every entry, including an interrupted deletion, verifies the entire
+        # recovery inside apply. A recorded digest never replaces this check.
         # The digest seals this worker's original plan. Current live usage
         # and each batch's writer epoch still determine eligibility.
         result = collection.apply(db, path, approved_digest=attempt['preview']['manifest_sha256'],
-                                  recovery=recoverable, recovery_digest=attempt['recovery'])
+                                  recovery=recoverable, recovery_digest=expected, on_verified=verified)
         _save(db, attempt, 'VERIFY', result=result)
     checkpoint(force=True)
     result = attempt['result']

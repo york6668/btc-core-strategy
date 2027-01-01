@@ -540,7 +540,7 @@ def _apply(db, scope, stream, recovery, selection):
     raise Conflict('expiration selection has no terminal record')
 
 
-def apply(db, path, *, approved_digest, recovery, recovery_digest=None):
+def apply(db, path, *, approved_digest, recovery, recovery_digest=None, on_verified=None):
     """Local administration only. Always intersect the approved set with fresh uses."""
     path = Path(path)
     if (not HASH.fullmatch(approved_digest or '') or path.is_symlink()
@@ -556,6 +556,10 @@ def apply(db, path, *, approved_digest, recovery, recovery_digest=None):
                     or recovered.get('database') != header['database']
                     or header['at_ms'] > recovered['created_ms']):
                 raise Conflict('need verified recovery data for the original selection')
+            # The daily worker records the verified generation here. Keep the
+            # same content lock through its fresh scope and all collection.
+            if on_verified is not None:
+                on_verified(recovered['database_sha256'], recovered['created_ms'])
             with backup.snapshot(db) as scope:
                 if scope.db.one("SELECT 1 FROM operations WHERE status<>'COMMITTED' LIMIT 1"):
                     raise Conflict('an unresolved operation prevents expiration')
