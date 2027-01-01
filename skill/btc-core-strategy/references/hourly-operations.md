@@ -592,7 +592,9 @@ h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济
 
 先读 `check.summary.review_scope`。condition_due 是当前经济条件到期未核总数，hedge.pending 是其中仍待观察的独立保护条件及原时点。protection.due 只计实收效果。只按当前明确列出的任务和它们承接的原条件复评。旧建议的时间已到不单独生成任务，不按旧编号或旧轮聊天另找待办。交付与纠错义务另核。
 
-经济条件的原始行情引用取 h.btc 或 h.observe 返回的对应窗口 evidence。跨单元已核齐的窗口，按原起止、周期和实际采用的场所重读 h.btc，核对应行、缺口与原引用。仅核到部分时保留缺口，不为补编号重采。用原 target、condition_id、判断、影响、解释和证据交 review。不得手抄或补齐摘要。无现货风险对照时省略 same_spot_reason。
+经济条件的原始行情引用取 h.btc 或 h.observe 返回的对应窗口 evidence。跨单元已核齐的窗口，按原起止、周期和实际采用的场所重读 h.btc，核对应行、缺口与原引用。仅核到部分时保留缺口，不为补编号重采。不得手抄或补齐摘要。无现货风险对照时省略 same_spot_reason。
+
+原条件用 `h.put('review',标签,{target:c.target,condition_id:c.id,outcome,impact,explanation,evidence})`。逐项按原标准评支持 SUPPORTED、部分支持 PARTIAL、证伪 REFUTED、条件未触发 NOT_TRIGGERED 或证据不足 UNKNOWN。维持用 KEEP，改判用 REVISE 并给 judgement_change，UNKNOWN 只能 KEEP。仍开放的 PARTIAL、NOT_TRIGGERED 或 UNKNOWN 可给当前复评之后、原 close_at 之前的 next_review_at。MEASURED 单独计量实收或决定效果，不处理原条件。
 
 对 `p.protection_due.items` 中核验窗口仍有效的到期项，用 `const item=await h.sample(原项);text(item.sample)`。标签取原项的 sample_label，与原条件、时间和实收绑定。有同轮原样本直接读，无样本才取。后续用 h.checks 查同一项的 sample，按原目标、条件、实收、起止核对。作者评估后用 `await h.measured(标签,item,解释)` 提交，再核原窗口。sample_gap 表示已取样但凭据待核，不能另取同一份。
 

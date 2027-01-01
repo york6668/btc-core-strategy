@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import trading_fund_flows
 from .codec import Conflict, encode, identity, millis, utc
+from .contracts import CONDITION_OUTCOMES
 from .entities import Entities, key as entity_key
 from .trading_accounts import MAIN_POSITION_SOURCES, STABLECOINS
 from .trading_policy import POSITION_SUBJECT
@@ -35,7 +36,7 @@ CHOICES = {
     'TOPUP': {'WAIT', 'BUY', 'UNRESOLVED'},
     'POSITION': POSITION_ACTIONS | {'INCREASE', 'HEDGE', 'NO_POSITION', 'UNRESOLVED'},
 }
-OUTCOMES = {'SUPPORTED', 'PARTIAL', 'REFUTED', 'NOT_TRIGGERED', 'UNKNOWN'}
+OUTCOMES = frozenset(CONDITION_OUTCOMES)
 
 
 def _text(value, label):
@@ -4533,8 +4534,14 @@ def _review_bound(database, selected, current, /, *, target, condition_id, outco
         return _save(objects, kind='REVIEW', object_id=object_id, scope='PERSONAL', payload=payload,
                      evidence=_benchmark_refs(selected, comparison, refs), run=run, reason=payload['explanation'],
                      expected_version=previous['version'] if previous else 0)
-    if condition is None or outcome not in OUTCOMES or impact not in {'KEEP', 'REVISE'}:
-        raise ValueError('review must address an original condition and its effect')
+    if condition is None:
+        raise ValueError('review.target and condition_id must identify the same original condition')
+    if not isinstance(outcome, str) or outcome not in OUTCOMES:
+        raise ValueError('review.outcome must be one of ' + ', '.join(CONDITION_OUTCOMES)
+                         + '. Check the original threshold, supporting evidence and remaining uncertainty. '
+                         'MEASURED records the separate personal benchmark only.')
+    if impact not in ('KEEP', 'REVISE'):
+        raise ValueError('review.impact must be KEEP or REVISE')
     if outcome == 'UNKNOWN' and impact != 'KEEP':
         raise ValueError('missing evidence cannot revise the original judgement by itself')
     if judgement_change is not None and impact != 'REVISE':

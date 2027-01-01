@@ -300,7 +300,7 @@ def public(context, changes):
     if not active and review and 'rate_evidence_clocks' in review:
         review = omit(review, 'rate_evidence_clocks')
     separate = list(dec.research_paragraphs(summary['assessments'], {}))
-    return {'previous': summary, 'cycle': cycle, 'review': review,
+    return {'previous': summary, 'cycle': cycle, 'review': review, 'report_timing': dec.interim_patterns(),
             **({'research_paragraphs': separate} if separate else {}),
             **({'source_index': select(index, 'market', 'macro_sources', 'fund_flow_sources',
                                        'unreadable_source_digests'),

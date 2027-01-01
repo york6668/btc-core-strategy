@@ -6,6 +6,7 @@ def obj(properties, required=()):
 
 
 TEXT = {'type': 'string', 'minLength': 1}
+CONDITION_OUTCOMES = ('SUPPORTED', 'PARTIAL', 'REFUTED', 'NOT_TRIGGERED', 'UNKNOWN')
 BRIEF = {'view': {'type': 'string', 'enum': ['brief', 'work']}, 'key': TEXT,
          'paths': {'type': 'array', 'minItems': 1, 'maxItems': 64,
                    'description': 'Exact paths from the full context, work or public writing. '
@@ -519,7 +520,8 @@ TRADING_FIELDS = {
                     'Submit individually evidenced '
                     'public reviews with a new result or KEEP reviews with the exact reused market. '
                     'Each has target, condition_id, outcome, explanation, evidence and optional impact, judgement_change '
-                    'or next_review_at. Reviews are applied before adoption and share its transaction.'},
+                    'or next_review_at. Outcome must be one of ' + ', '.join(CONDITION_OUTCOMES) +
+                    '. Reviews are applied before adoption and share its transaction.'},
                 'forecast_comparisons': {'type': 'object', 'description': 'Per market slug give conclusion, reason, '
                     'same_information and optional probability and evidence. Supply its original forecast reference '
                     'to revise on new evidence without taking a quote.'},
@@ -586,7 +588,12 @@ TRADING_FIELDS = {
                    'In h.portfolio supply a list of confirmed subjects or omit for full reassessment.'}},
         ['expected_version', 'market', 'conclusion', 'choice', 'primary', 'alternatives', 'interactions', 'compensation', 'decisions', 'reuse', 'spot_discipline'],
     ),
-    'review': ({'target': OBJECT, 'condition_id': TEXT, 'outcome': TEXT, 'explanation': TEXT, 'evidence': OBJECTS,
+    'review': ({'target': OBJECT, 'condition_id': TEXT,
+                'outcome': {'type': 'string', 'enum': [*CONDITION_OUTCOMES, 'MEASURED'],
+                            'description': 'Use NOT_TRIGGERED for a trigger that did not occur, PARTIAL for mixed '
+                                           'evidence, UNKNOWN for insufficient evidence (KEEP only). MEASURED is a '
+                                           'separate personal benchmark_comparison and does not settle the condition.'},
+                'explanation': TEXT, 'evidence': OBJECTS,
                 'also_due': {**OBJECTS, 'description': 'Optional exact monthly targets from the same check’s also_due. '
                              'Only for one later observation with an identical KEEP assessment. Each origin retains '
                              'its own review. For an open assessment supply a common next_review_at.'},

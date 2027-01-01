@@ -672,7 +672,7 @@
     function error(state, key, detail) {
       // Preserve the unit the validator actually rejected. A sentence
       // inside its explanation is not a second, independent error.
-      const checks=state==='NOT_SUBMITTED' && ['portfolio_decision','hedge_advice'].includes(key) && Array.isArray(detail);
+      const checks=state==='NOT_SUBMITTED' && ['market','portfolio_decision','hedge_advice'].includes(key) && Array.isArray(detail);
       const problem = Error(key + ' ' + state + (detail ? ' ' + (checks ? detail.join('。') : detail) : ''));
       if (checks) problem.validation=detail;
       problem.state = state;
@@ -735,6 +735,10 @@
       }
       // Direct writes also respect the verified originals. Never mask a
       // prior operation's status or apply this check to independent risk.
+      if (method==='market' && params.result && publicTiming?.key && publicTiming.key===params.work) {
+        const issues=publicTimingIssues(params.result,publicTiming.rules);
+        if (issues.length) throw error('NOT_SUBMITTED',method,issues);
+      }
       if (method==='portfolio_decision') {
         const missing=reviewProblems(params,null,load(dueKey));
         if (missing.length) throw error('NOT_SUBMITTED',method,missing);
@@ -1014,7 +1018,7 @@
         throw Error('unable to read the pinned field definitions. Check the original command status');
       return JSON.parse(r.output);
     }
-    let opening;
+    let opening, publicTiming;
     // The worksheet and the rendered sheet describe one read. Resolve the
     // displayed fields back to those same objects, without serializing another
     // copy or overriding a field returned by the service.
@@ -1026,6 +1030,9 @@
           Object.defineProperty(row,name,{get:()=>source[key]});
       };
       if (w.previous) {
+        // Same client and work key only. Direct submissions without a local
+        // read still receive the full service validation.
+        publicTiming=w.report_timing && {key:view.changes?.key,rules:copy(w.report_timing)};
         for (const name of ['live_books','regular_closes','source_index','run_originals','fund_flow_basis','fund_histories'])
           link(view,name,w,name);
         for (const name of ['fund_flow','fund_flow_window','rate_expectation']) {
@@ -3052,7 +3059,8 @@
         ...(w.fund_histories ? {fund_histories:w.fund_histories} : {}),
         ...(selected.length ? {selected:inputs(view,...selected)} : {}),
         ...(gaps.length ? {series_gaps:gaps} : {}),
-        next:'previous_valid_until 是前版截止。本轮看 validity、closed_hour 和原件时点。valuation_facts 是原观察，priors 是原假设。'+
+        next:'估值截止取 v.market_cutoff，公开键取 v.changes.key。previous_valid_until 是前版截止，按本轮依据另定有效期。'+
+          'valuation_facts 是原观察，priors 是原假设。每项临时待核在同句给实际事件或有据的复核时点。'+
           'contracts 只列辅助表有合约观察的标的，按 end_exclusive_utc、lag_hours 和适用性核对。缺项不推定为零，必要时补核 derivative_observations。'+
           'selected 只含所选已核系列。缺项看 series_gaps，不能用其他标的补位。'+
           'fund_histories 保留各期窗口、分派与来源。复权总回报不重复加分派。常规收盘取 current.closes。'+
@@ -5650,6 +5658,32 @@
       throw error(e.state,e.key,"草稿已保留。取 const d=await h.unsubmitted('"+label+suffix+
         "，先读 d.validation 和 d.missing_fields。如 d.action 为 REASSESS 按新证据重评，否则"+action+repeat+detail);
     }
+    function publicTimingIssues(result,rules) {
+      // Check only authored reader passages, without treating an original
+      // quote, research note or unselected risk as a new claim.
+      const f=result.findings;
+      if (!f) return [];
+      const fields={};
+      const pair=(name,a,b)=>{
+        if (typeof a==='string' && typeof b==='string') fields[name]=a.trim()+' '+b.trim();
+      };
+      for (const name of ['BTC','SPX','NDX']) {
+        const row=f.markets?.[name];
+        pair('findings.markets.'+name,row?.conclusion,row?.reason);
+      }
+      pair('findings.crosscheck',f.crosscheck?.conclusion,f.crosscheck?.reason);
+      pair('findings.opportunities',f.opportunities?.conclusion,f.opportunities?.tradeoff);
+      if (Array.isArray(f.risks)) {
+        const selected=f.risks.some(r=>r && Object.hasOwn(r,'report'));
+        f.risks.forEach((r,i)=>{
+          if (!selected || r?.report===true) pair('findings.risks['+i+']',r?.condition,r?.consequence);
+        });
+      }
+      const implication=x=>typeof x==='string' ? x.trim() : typeof x?.implication==='string' ? x.implication.trim() : null;
+      fields.primary=implication(result.primary);
+      if (Array.isArray(result.alternatives)) result.alternatives.forEach((v,i)=>{fields['alternatives['+i+']']=implication(v);});
+      return passageTiming(fields,rules);
+    }
     function timingIssues(body, rules) {
       if (!rules) return [];
       const fields={conclusion:body.conclusion,'spot_discipline.reason':body.spot_discipline?.reason};
@@ -5664,7 +5698,9 @@
       return passageTiming(fields,rules);
     }
     function passageTiming(fields,rules) {
-      const claim=new RegExp(rules.claim,'u'), event=new RegExp(rules.event,'u'), split=new RegExp(rules.split,'u');
+      // Python's decimal class includes full-width dates and clock digits.
+      const event=new RegExp(rules.event.replaceAll('\\d','\\p{Decimal_Number}'),'u');
+      const claim=new RegExp(rules.claim,'u'), split=new RegExp(rules.split,'u');
       const resolved=rules.resolved && new RegExp(rules.resolved,'gu');
       const invalid=Object.keys(fields).filter(k=>typeof fields[k]==='string' &&
         fields[k].split(split).some(p=>claim.test(resolved ? p.replace(resolved,' ') : p) && !event.test(p)));
