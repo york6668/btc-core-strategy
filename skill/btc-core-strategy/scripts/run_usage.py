@@ -297,18 +297,27 @@ def output_cut(value):
         r'^Warning: truncated output \(original token count: [0-9]+\)(?:\s|$)', value))
 
 
+def _tool_texts(value):
+    if isinstance(value, list):
+        for item in value:
+            yield from _tool_texts(item)
+    elif isinstance(value, dict) and value.get('type') in ('text', 'output_text', 'input_text'):
+        yield from _tool_texts(value.get('text'))
+    elif isinstance(value, str):
+        yield value
+
+
+# A string check on a helper may only return a boolean. Count a source
+# display once per cell, and only if an actual helper header was returned.
+_HELPERS = (r'pricing(?:Menu)?|contribution|tactical|books|compare|monthly|choices|entryCosts|'
+            r'hedge(?:AndReviews)?|portfolio(?:AndChecks)?|preview')
+_HELPER_LOOKUP = re.compile(rf'\b(?:h|helper)(?:\.(?:{_HELPERS})|\[[\w$]+\])\.toString\(\s*\)')
+_HELPER_HEADER = re.compile(rf'\bfunction (?:{_HELPERS})\(')
+
+
 def _entry_page(output):
     """Observe a bounded, labeled result. A full log alone does not prove model visibility."""
-    def texts(value):
-        if isinstance(value, list):
-            for item in value:
-                yield from texts(item)
-        elif isinstance(value, dict) and value.get('type') in ('text', 'output_text', 'input_text'):
-            yield from texts(value.get('text'))
-        elif isinstance(value, str):
-            yield value
-
-    body = '\n'.join(texts(output))
+    body = '\n'.join(_tool_texts(output))
     # Allow earlier 66 kB first pages and bounded 112 kB follow-ups.
     size = len(body.encode('utf-8'))
     if size > 117000 or 'Script error:' in body or output_cut(output):
@@ -374,6 +383,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
     # Only count full-document requests after every pinned page was
     # emitted in this turn. Keep no arguments, file text or output.
     briefing_calls, repeats = set(), set()
+    helper_lookups, source_displays = set(), set()
     entry_pages = {}
     cut_calls = set()
     active_call_id = None
@@ -540,6 +550,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                         r'market(?:AndPersonal)?|deliver|pricing|btc)\s*\(', args))
                     if 'pricing' in methods:
                         pricing_cells.add(active_call_id)
+                    if '.toString(' in args and _HELPER_LOOKUP.search(args):
+                        helper_lookups.add(active_call_id)
                     requests = re.findall(r'(?:\bawait\s+|[\[,(=]\s*)[\w$]+\.guide\(([^()\n]*)\)', args)
                     if ('--briefing' in args or
                             any(re.search(r'''["']原文[1-9][0-9]?["']''', q) for q in requests)):
@@ -592,6 +604,9 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                     short_exec_yields.add(call_id)
                     if short_exec_calls[call_id]:
                         turn(short_exec_calls[call_id])['short_exec_yields'] += 1
+                if call_id in helper_lookups and any(
+                        _HELPER_HEADER.search(t) for t in _tool_texts(p.get('output'))):
+                    source_displays.add(call_id)
                 if call_id in briefing_calls:
                     briefing_calls.discard(call_id)
                     turn_id = calls[call_id]
@@ -619,6 +634,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                 completed=complete, completed_at=completed_at, failed_or_interrupted=bool(aborted - completed),
                 error_counts=dict(errors), error_occurrences=error_occurrences, control_occurrences=control_occurrences,
                 pricing_cells=len(pricing_cells), entry_guide_cells=len(repeats),
+                helper_source_cells=len(source_displays),
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
                 wait_calls=waits, short_wait_calls=short_waits, compactions=compactions, **diagnostics(waits),
                 short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields), cut_calls=len(cut_calls),
@@ -979,7 +995,8 @@ def _rework(costs):
                 stages.setdefault(stage.group(1) + '/' + stage.group(2), set()).add(key)
     return {'failed_calls': len(failed), 'stage_calls': {k: len(v) for k, v in sorted(stages.items())},
             'pricing_cells': sum(cost.get('pricing_cells', 0) for cost in costs),
-            'entry_guide_cells': sum(cost.get('entry_guide_cells', 0) for cost in costs)}
+            'entry_guide_cells': sum(cost.get('entry_guide_cells', 0) for cost in costs),
+            'helper_source_cells': sum(cost.get('helper_source_cells', 0) for cost in costs)}
 
 
 def recent_execution(config, current):
@@ -1004,6 +1021,8 @@ def recent_execution(config, current):
         (r'NOTICE_RECEIPT|\bnotification (?:REJECTED|NOT_SUBMITTED|UNKNOWN)', '已发布时只核原通知及其回执。不可重发或重写已实收正文'),
         (r'\bfeedback (?:REJECTED|NOT_SUBMITTED|UNKNOWN)', '核原反馈或回执。未知先查原操作，不能推断已发、未发或重发'),
         (r'choose an exact heading', 'h.guide 按同版标题取资料。复评提交和保护可同次读'),
+        (r'Error: h\.get reads |Error: .*subject_history', '先核工作表的原条件和目标，h.spec() 列可用方法。没有按标的回放个人历史的读接口'),
+        (r'^SyntaxError:', '脚本未解析时先核原单元和操作记录，仅修正未执行的调用'),
         (r'preview_report (?:REJECTED|NOT_SUBMITTED)', '先核 h.writing 的原稿和 h.preview 的允许字段，预览退回不代表已投递'),
         (r'\bdecision NOT_SUBMITTED .*account_effect', '每项采用前核当轮账户，给 result.account_effect.assessment'),
         (r'\breview (?:REJECTED|NOT_SUBMITTED)', '逐项对照复评目标、原样本和核验窗口，已提交先核原回执'),
@@ -1047,6 +1066,8 @@ def recent_execution(config, current):
         counts['存在原生输出截断。保留首行 32000，先读当前阶段合并视图，只补被截掉的必要字段'] += signals['cut_calls']
     if rework.get('entry_guide_cells'):
         counts['原文各页已输出后又请求整页或整份文件。核实际可见的缺段，按需补读'] += rework['entry_guide_cells']
+    if rework.get('helper_source_cells'):
+        counts['曾输出辅助函数源码。按个人表 sheet.methods 及组合 submission 查调用和字段，不必逐个展开实现'] += rework['helper_source_cells']
     if rework['pricing_cells'] > len(sample['runs']):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],

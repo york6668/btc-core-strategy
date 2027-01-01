@@ -1183,6 +1183,9 @@
       }
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
         "Read an existing public source with h.get('source',{digest})");
+      if (name === 'subject_history')
+        throw Error('没有 subject_history 读接口，未请求历史。保护复评直接核本轮 p.work.hedge.review.conditions 的 target、id、观察区间和原复评。'+
+          '上次实收另看 hedge.displayed。personal.source_history 仅按来源定位当前决定引用的公开原件。');
       if (name === 'feedback' && params && Object.hasOwn(params,'view'))
         throw error('NOT_SUBMITTED','feedback',"no view parameter. Use h.checks() for the current work and " +
           "feedback. After adoption h.concise(await h.get('feedback',{writing_inputs:true}),'base') " +
@@ -2641,6 +2644,12 @@
           '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价先比 fee_reference 同费净差，无样本用每百单位。未知不支持暂停。数值由系统展示一次，why 和 countercase 解释取舍。',
         account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
         methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
+          pricing:'const s=await h.pricingMenu(), x=await h.pricing(标签,s.key,所选项)。同批 x.p、x.q、x.monthly 已绑定。'+
+            'x.updates.groups[组] 给当期费用依据、比较和金额档。已有本批时无需另调 books 或 monthly。',
+          members:'h.contribution(x.p,组,定投判断,x.monthly[组]) 返回 decisions 成员。'+
+            'h.tactical(x.p,组,补仓判断,x.q) 返回补仓成员 result.topup.groups[组]。两者均不提交。',
+          submit:'采用前核 submission.fields 和交叉影响。h.portfolioAndChecks(标签,当前键,组合) 先核草稿再采用，返回 receipt 与 summary 或后续核查项。'+
+            'h.state(方法,原标签) 只查原调用状态，不能替代正式回执。',
           ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',
             measured:'h.measured(标签,item,解释) → review.benchmark_comparison'} : {})},
         conditional_pct:'先读每个金额的 conditional_requirements。blocked_by 非空时保留比较，不能作为条件金额。',
@@ -4352,6 +4361,11 @@
       if (!actions?.length) return;
       const flat = actions.length === 2 && actions.includes('KEEP') && actions.includes('INCREASE');
       return {actions,conditions:'独立保护条件给 id、review_at、observation_end、close_at。已有持有依据时省 review_of 与 criterion，由原件绑定。仅关联原市场条件时给其确切 market_condition 和所属依据。',
+        ...(work.hedge.review?.conditions?.length ? {review:'按 p.work.hedge.review.conditions 逐项取 target、id、原条件及观察起止。'+
+          '先核 due、pending 和已记复评。上次展示看 hedge.displayed。缺原项时不从相邻决定推断。'} : {}),
+        quote:'用本批 q=x.q。单独比较才用 const q=await h.compare(标签,[],true)。'+
+          '有 q.contract 才读 q.contract.contract 的 bidPrice、askPrice、bidQty、askQty 和 observed_at。decision_quote 引 q.contract.source。'+
+          '缺项核 q.gaps，未知不填零。到期或已触价按原条件重评。',
         direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
         evidence:'一般对照用 h.btc({step_seconds:300,count,venues})，看 .requested 和 .venues。指定观察按原起止用 h.btc(start,end,step_seconds,venues)，终点前不请求。只交采用项的 .evidence，work.evidence 自动并入。',
         scenario_costs:'unit_assessment.horizon 写期限理由，costs 用一段文字说明成本及缺口。protection.until 必须是带时区的未来 ISO 时刻。'+
