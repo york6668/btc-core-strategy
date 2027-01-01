@@ -140,6 +140,11 @@ def decision_rework(root, run, *, matching=None, compare=None):
                 messages = request.get('validation') or []
                 if not isinstance(messages, list) or not all(isinstance(s, str) and s.strip() for s in messages):
                     raise ValueError('expected whole validation messages')
+                # A successful, editable comparison is work, not a rejected
+                # submission. Failed comparisons retain every diagnostic.
+                if (request.get('preview') is True and request.get('stage') == 'portfolio'
+                        and not messages and not request.get('missing_fields')):
+                    continue
                 cause = json.dumps(sorted(messages), ensure_ascii=False) if messages else None
             else:
                 phase = request['method'].removeprefix('trading.')

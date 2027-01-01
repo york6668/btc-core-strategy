@@ -1,6 +1,7 @@
 """The joint decision and the specific exposures its choices depend on."""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -1529,12 +1530,114 @@ def release_impact_issue(basis, spot):
     return '。'.join(problems) or None
 
 
+def _operating_scope(policy, inputs):
+    """Scope statements to what was measured on these legs of this frozen market."""
+    weights = (policy.get('inputs') or {}).get('weights') or {}
+    observed = {}
+    for key, item in inputs.items():
+        if not key.startswith('valuation/') or not isinstance(item, dict):
+            continue
+        if not any(asset in weights for asset in item.get('assets', ())):
+            continue
+        driver = item.get('value_drivers') or {}
+        test = driver.get('operating_test') or {}
+        fees = test.get('fee_prices') or {}
+        unit = fees.get('unit')
+        gaps = driver.get('gaps') or {}
+        if test.get('basis') == 'BSC_DOLLAR_FEES_ONLY' and unit == 'BNB_EQUIVALENT_PER_DAY':
+            observed[key] = {'unit': unit, 'basis': test['basis'],
+                             'period': [test.get('period_start'), test.get('period_end')],
+                             'change_pct': {k: v['change_pct'] for k, v in fees.items()
+                                            if k.startswith('vs_previous_') and isinstance(v, dict) and 'change_pct' in v},
+                             'meaning': '网络费用按日价折为 BNB 等值。区块实付量另看 gas_sample，费率另须分母'}
+        elif test.get('basis') == 'REPORTED_PERIOD_FIXED_OTHER_ITEMS':
+            missing = [k for k in gaps if k == 'collections' or k.endswith('_collections')]
+            if not missing:
+                continue
+            cash = test.get('cash_flow') or {}
+            observed[key] = {'missing': missing, 'period': [test.get('period_start'), test.get('period_end')],
+                             'unit': test.get('unit'),
+                             'measured': {k: test.get(k, cash.get(k)) for k in (
+                                 'operating_outflow', 'equipment_purchases', 'revenue', 'net_operating_cash',
+                                 'asset_payments_including_deposits') if k in test or k in cash},
+                             'financing_as_of': (test.get('capital_update') or {}).get('as_of'),
+                             'meaning': '收入、经营现金消耗和期后融资分开。客户实际收现改善仍需同口径数据'}
+    return observed
+
+
+def _member_facts(policy, result, inputs):
+    """Use the same evidence limits for the editable copy and the service pre-write check."""
+    problems, facts = [], {}
+    if policy['kind'] == 'MONTHLY':
+        facts = _operating_scope(policy, inputs)
+        if not facts:
+            return problems, facts
+        # Distinguish a claim about receipts from an explicit condition, a gap
+        # or a cash-flow projection. Do not infer the customer's payments.
+        reason = result.get('reason')
+        clauses = re.split(r'[，。；！？,;\n]', re.sub(r'[ \t]+', '', reason)) if isinstance(reason, str) else []
+        if any(v.get('unit') == 'BNB_EQUIVALENT_PER_DAY' for v in facts.values()):
+            if any(re.search(r'BNB(?:链上|网络)?费率(?:等值|折算)|(?:网络|链上)费率(?:等值|折算成BNB)', c)
+                   and not re.search(r'并非|不能|不可|不代表|误称|不是|未将', c) for c in clauses):
+                problems.append('reason 把网络费用折算量写成费率。核 operating_test.fee_prices 的单位及单块实付量，费率另须分母')
+        missing = [key for key, scope in facts.items() if scope.get('missing')]
+        if missing:
+            subjects = [re.escape(k.partition('/')[2]) for k in missing]
+            if len(missing) > 1:
+                subjects.extend(['两家(?:模型)?公司', '两家模型', '两模型', '模型公司', '两家企业', '模型业务'])
+            assertion = re.compile(r'(?:' + '|'.join(subjects) + r').{0,10}?'
+                                   r'(?:实收|回款|收现|现金收款)(?:已经|同比|环比|持续|明显|实际|已|的){0,3}'
+                                   r'(?:改善|增加|增长|转好)', re.I)
+            for clause in clauses:
+                match = assertion.search(clause)
+                if (match and not re.search(r'若|如能|如果|假设|等待|有待|仍需核|是否|有望|预计|可能|不确定|尚无|未|无从|不能|没有|不足以证明|难以|无法|需证明|须证明|误称|待证',
+                                            clause[:match.end()])
+                        and not re.search(r'待核|待证|待验|需核|需验|需证|须核|假设|未证|未核|未获|未确认|未验证|不能确认|没有依据|不确定|无实测|才考虑|才可|仍是条件',
+                                          clause[match.end():])):
+                    problems.append('reason 所称实收改善缺原件。' + '、'.join(missing)
+                                    + ' 仍缺客户回款实测。区分经营现金、融资与客户收现，明确假设和可核的变化')
+                    break
+    elif policy['kind'] == 'TOPUP':
+        topup = result.get('topup')
+        groups = topup.get('groups') if isinstance(topup, dict) else None
+        for name, row in (groups if isinstance(groups, dict) else {}).items():
+            if not isinstance(row, dict):
+                continue
+            basket = (policy.get('baskets') or {}).get(name) or {}
+            weights, books = basket.get('weights') or {}, row.get('books') or {}
+            if not weights or not isinstance(books, dict):
+                continue
+            # These are submitted references, not proof of execution, validity
+            # or capacity. Their contents and expiry are checked separately.
+            quoted = [k for k in weights if isinstance(books.get(k), dict)
+                      and books[k].get('type') == 'BLOB' and books[k].get('digest')]
+            facts[name] = {'legs': list(weights), 'quoted': quoted, 'missing': [k for k in weights if k not in quoted]}
+            if len(quoted) != len(weights):
+                continue
+            recovery = row.get('recovery') or {}
+            for note in (row.get('reconsider_when'), recovery.get('reconsider_when') if isinstance(recovery, dict) else None):
+                if not isinstance(note, str) or re.search(r'不同来源|第二来源|另一市场|独立于|交叉验证|另一交易所|第二家|跨市场', note):
+                    continue
+                for clause in re.split(r'[，。；！？\n]', re.sub(r'\s+', '', note)):
+                    match = re.search(r'([一二三四五六七八九\d]+)(?:个|条|腿|项)已核(?:价格|报价|盘口)'
+                                      r'(?:与|和|加|及)第([一二三四五六七八九\d]+)(?:个|条|腿|项)(?:独立)?(?:报价|价格|盘口)', clause)
+                    if not match or re.search(r'上轮|原先|此前', clause):
+                        continue
+                    numbers = {v: str(i) for i, v in enumerate('零一二三四五六七八九')}
+                    a, b = (numbers.get(n, n) for n in match.groups())
+                    if (a, b) == (str(len(quoted) - 1), str(len(quoted))):
+                        problems.append(f'{name} reconsider_when 本次已引用全部 {len(quoted)} 腿报价。'
+                                        '核实际同量成本、下一窗口和退出条件。另需独立报价时写清不同来源及用途')
+                        break
+    return list(dict.fromkeys(problems)), facts
+
+
 def draft_comparison(work, body, *, matched_moves=None):
     """Pure comparison on the keyed private worksheet. No decision, feedback or notice is created."""
     from .trading_proportional import draft_limits, group_changes, thesis_issue
     from .trading_quality import historical_countercase_issue
     basis = work['comparison_basis']
-    checks, changes = [], {}
+    checks, changes, member_evidence = [], {}, {}
     spot_pairs = []
     if problem := revision_issue(basis['same_run'], body.get('revision')):
         checks.append(problem)
@@ -1567,6 +1670,10 @@ def draft_comparison(work, body, *, matched_moves=None):
         policy = policies.get(name) if isinstance(name, str) else None
         if not policy:
             continue
+        problems, facts = _member_facts(policy, result, work.get('market_inputs') or {})
+        checks.extend(name + ' ' + message for message in problems)
+        if facts:
+            member_evidence[name] = facts
         sides = {side: basis[side].get(name, {}) for side in ('previous', 'displayed')}
         if policy['kind'] == 'MONTHLY':
             compare(name, sides, result)
@@ -1629,6 +1736,7 @@ def draft_comparison(work, body, *, matched_moves=None):
         if issue := release_impact_issue(basis, spot):
             checks.append(issue)
     return {'validation': checks, 'differences': changes,
+            **({'member_evidence': member_evidence} if member_evidence else {}),
             **({'manual_spot_pairs': spot_pairs} if spot_pairs else {})}
 
 
@@ -1643,6 +1751,8 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews, *, sp
         policy, result = scope[subject], proposal.get('result')
         if not isinstance(result, dict):
             continue
+        problems, _ = _member_facts(policy, result, inputs)
+        issues.extend(subject + ' ' + message for message in problems)
         if 'evidence' in proposal:
             try:
                 decisions._evidence(proposal['evidence'], required=False)

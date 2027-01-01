@@ -1240,6 +1240,8 @@
     }
     const personalViews=new WeakSet();
     async function get(name, params={}, candidate) {
+      if (name==='quote_basket')
+        throw Error('未请求报价。先核同批 x.q.groups[组].books 和 x.updates.groups。确需新报价才用 h.pricing(新标签,当前个人键,所选项)。');
       if (name==='source' && Array.isArray(params?.digests) && !Object.hasOwn(params,'project_macro'))
         params={...params,project_macro:true};
       if (name==='book_quote' && params?.symbol==='BTCUSDT-PERP' && Object.hasOwn(params,'symbol') &&
@@ -2076,7 +2078,7 @@
         read:'本页核个人决定及应改判事项。members[组].previous 为原决定。before_pricing.observations 有实测键和值，同键 updates 核各档与解除限制后的净回。' +
           'comparison_basis 分列上次正式及实收选择。继续 HOLD 时对照两侧 prior_hold_impacts，逐项保留或调整 report_impact。真正撤销才给 spot_discipline.withdrawn_impacts={资产名:撤销依据}。由有条件减持改持有时，原条件的变化写入 report_impact，旧门槛不证明现时可售。' +
           '当前确有选择时写金额、最有力的备选及改判点。支付和持仓数量另核。仍未决须给本项假定可付可退后，哪两项实测如何影响净差。' +
-          '交叉核实后 text(await h.portfolioAndChecks(标签,当前个人键,组合))。先核 receipt，再读 summary 或 next。已采用勿重交。'+
+          '先 text(await h.crosscheck(当前个人键,组合,草稿标签)) 核拟写入理由和依据。用 h.unsubmitted 取未变稿修完后 h.portfolioAndChecks(新标签,d.key,d.body)。先核 receipt，再读 summary 或 next。已采用勿重交。'+
           '补仓例外独立核本组风险、现金与同量对照。实测键从 observations 明选。持有所得只说明存量。按 decision_reviews 的要求给本轮 outcome。' +
           '未读前页、缺测算或工作键更新时回到 h.brief(p) 和 h.choices(p,q,monthly) 核实。'};
     }
@@ -2733,7 +2735,7 @@
             'x.updates.groups[组] 给当期费用依据、比较和金额档。已有本批时无需另调 books 或 monthly。',
           members:'h.contribution(x.p,组,定投判断,x.monthly[组]) 返回 decisions 成员。'+
             'h.tactical(x.p,组,补仓判断,x.q) 返回补仓成员 result.topup.groups[组]。两者均不提交。',
-          submit:'采用前核 submission.fields 和交叉影响。h.portfolioAndChecks(标签,当前键,组合) 先核草稿再采用，返回 receipt 与 summary 或后续核查项。'+
+          submit:'采用前核 submission.fields。先 h.crosscheck(当前键,组合,草稿标签) 核逐项证据及差异。修订后 h.portfolioAndChecks(新标签,d.key,d.body) 核 receipt 和 summary。'+
             'h.state(方法,原标签) 只查原调用状态，不能替代正式回执。',
           ...(view.protection_due?.items?.length ? {sample:'h.sample(item) → book_quote.comparison',
             measured:'h.measured(标签,item,解释) → review.benchmark_comparison'} : {})},
@@ -3482,7 +3484,7 @@
       const summary = {review_scope:reviewScope(p),
         notifications:(f.notifications || []).map(n=>pick(n,['report_id','page_ref','state'])),
         ...(checked ? {notification_check:checked} : {}),
-        ...pick(f,['dispatch_blocked','readback_required','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids']),
+        ...pick(f,['dispatch_blocked','readback_required','receiver','receiver_generation','first_report_due','daily_due','due_obligation_ids','assessment_recheck']),
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
         assess_with:'h.assess(标签,check.f,{outcome,reason,evidence})。从 check.summary.evidence 选择支持判断的原件数组。'+
           'REPORT_REQUIRED 的 reason 将对本人显示。判断待核要在本句给出具体复核事件。退出受限写明哪一步无法执行、会影响哪项安排。',
@@ -4024,6 +4026,7 @@
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
       return {view,summary:{...feedbackView(view,'draft'),
+        ...pick(view,['assessment_recheck']),
         ...(view.prior_risk ? {prior_risk:{...view.prior_risk,
           next:'原风险稿未发。按本轮结论核风险是否延续、反转或已过期。在新稿明确当前影响。UPDATE 或 DAILY 选齐原义务并给 reason，预览会绑定原稿替换依据，核实后再冻结。'}} : {}),
         ...(view.separate_report ? {next:separateInstructions} :
@@ -4064,6 +4067,8 @@
     // Preview has no write, freeze, send or acknowledgement side effects.
     async function preview(w, input) {
       const source = w?.writing_inputs, a = source?.allocation;
+      if (w?.assessment_recheck && ['UPDATE','DAILY'].includes(input?.purpose))
+        throw error('NOT_SUBMITTED','preview_report',w.assessment_recheck);
       if (!a?.portfolio || !a.members || Array.isArray(a.members) ||
           !Object.hasOwn(w,'base_report_id') || w.base_report_id !== (w.report_base?.report_id ?? null))
         throw Error('use one complete feedback writing_inputs view after current adoption');
@@ -4081,8 +4086,9 @@
           typeof input.complete !== 'boolean' || !input.reason?.trim() ||
           !Number.isFinite(Date.parse(input.assessed_at)) || !Array.isArray(input.obligation_ids) ||
           ['decisions','base_report_id','public_copy_id','destination','update_assessment_ref'].some(k=>Object.hasOwn(input,k)))
-        throw Error('supply purpose (UPDATE, DAILY or CORRECTION), complete, reason, assessed_at and selected obligation_ids from ordinary feedback. '+
-          'The writing view binds the base and decisions. Use the separate public procedure for limited risk.');
+        throw Error('从同一版 const {view:w,summary}=await h.writing() 核 summary.preview.required。'+
+          '传 purpose (UPDATE、DAILY 或 CORRECTION)、complete、reason、实际研判截止 assessed_at 和选定的 obligation_ids。'+
+          '由写作页绑定底稿和决定。独立风险走原公开流程。');
       const issues = [];
       const prior=w.prior_risk;
       if (prior && input.obligation_ids.some(id=>prior.obligation_ids.includes(id))) {
@@ -4313,8 +4319,13 @@
         if (!invalid.has(reason)) invalid.set(reason,[]);
         invalid.get(reason).push(i+1);
       };
+      const period=x=>typeof x==='string' ? x.trim().replace(/^(\d+)\s*(?:天|日|days?)$/i,'$1天') : null;
       cases.forEach((row,i)=>{
         const table=policy.planning_screen?.price_windows, start=row?.matched_start;
+        if (row && ((Object.hasOwn(row,'horizon') && period(row.horizon)!==period(test.horizon ?? test.holding_period)) ||
+            (Object.hasOwn(row,'holding_period') && period(row.holding_period)!==period(test.holding_period))))
+          issue(i,'单项与共同期限不同。将各项按同一持有期重核，统一在 comparison_at_price.horizon 写收益期限，'+
+            (start!=null && table?.days ? '本轮价格窗口为 '+table.days+' 天。' : '持有安排写 comparison_at_price.holding_period。'));
         if (start!=null) {
           const sample=typeof start==='string' && Object.hasOwn(table?.samples || {},start) && table.samples[start];
           if (!sample || row.net_returns || !new RegExp('^'+table.days+'\\s*(?:天|日|days?)$','i').test(
@@ -4770,7 +4781,7 @@
           '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。'+
           'MATCHED_CHANGES 是独立历史区间，BASE 是基础情景。reference.historical_upside 是历史扣款同费回算的最强反例，侧重近期时另比两者。均不证明未来收益。',
         holding:'逐项独立写 countercase 最强反证、tradeoff 同量退出净额和资金用途的取舍、robustness 在有利退出下的改判边界。不能共用一句。',
-        submit:'核定投、补仓、存量、保护及相互影响后用 h.portfolioAndChecks(标签,x.p.changes.key,组合)。先核 receipt 再看 summary。'+
+        submit:'先 text(await h.crosscheck(x.p.changes.key,组合,草稿标签))。核定投、补仓、存量、保护和相互影响。h.unsubmitted 取未变草稿修完后 h.portfolioAndChecks(新标签,d.key,d.body)。'+
           '组装不提交。成员字段见 submission.fields.decisions，缺项再用 h.spec("portfolio_decision.decisions")。'};
     }
     function contribution(view,subject,raw,pricing) {
@@ -5582,12 +5593,52 @@
         fields[k].split(split).some(p=>claim.test(resolved ? p.replace(resolved,' ') : p) && !event.test(p)));
       return invalid.map(k=>k+' 未说明待核的具体事件。核已有事实、替代估算和当前决定。仅真实临时状态注明开盘、披露或有据复核时点，不能只换词');
     }
-    async function crosscheck(key,body) {
-      try {return await submitPortfolio(null,key,body,true);}
+    function portfolioReview(body,checked,w) {
+      const members=body.decisions.map(({subject,result:r={}})=>{
+        const groups=Object.entries(r.topup?.groups || {}).map(([name,g])=>({
+          name,...pick(g || {},['decision','reason','gap','reconsider_when']),
+          ...pick(g?.recovery || {},['stance','risk_tradeoff']),
+          ...(g?.recovery?.reconsider_when && g.recovery.reconsider_when!==g.reconsider_when ?
+            {recovery_when:g.recovery.reconsider_when} : {})}));
+        return {subject,...pick(r,['decision','amount','runner_up_amount','reason','opportunity_cost','valid_until']),
+          ...pick(r.comparison_at_price || {},['horizon','gap','switch_when']),
+          ...(groups.length ? {groups} : {}),
+          ...pick(body.member_reviews?.[subject] || {},['relation']),
+          ...(body.member_reviews?.[subject]?.reason && body.member_reviews[subject].reason!==r.reason ?
+            {review_reason:body.member_reviews[subject].reason} : {}),
+          ...(checked.member_evidence?.[subject] ? {evidence:checked.member_evidence[subject]} : {})};
+      });
+      const spot=body.spot_discipline;
+      return {market_version:w.market?.version,previous_version:w.expected_version,
+        ...pick(body,['revision','conclusion','choice','interactions']),members,
+        reuse:(body.reuse || []).map(subject=>({subject,...pick(body.member_reviews?.[subject] || {},['relation','reason'])})),
+        holdings:{reason:spot.reason,...pick(spot,['withdrawn_impacts']),
+          assessments:Object.fromEntries(Object.entries(spot.assessments).map(([k,row])=>[k,
+            pick(row || {},['assets','decision','reason','report_impact','reconsider_when'])]))},
+        protection:{...pick(w.hedge?.current || {},['version']),...pick(w.hedge?.review || {},['status','conditions','market_changed'])}};
+    }
+    async function crosscheck(key,body,label) {
+      const handle=id('preflight:'+label);
+      if (label!==undefined && (typeof label!=='string' || !/^[A-Za-z0-9_-]{1,64}$/.test(label) ||
+          !/^[a-f0-9]{64}$/.test(key || '') || load(handle) ||
+          load(id('hourly:'+pin.run_id+':portfolio_decision:'+label))))
+        throw Error('交叉复核用本轮个人键与未用过的草稿标签。原草稿用 h.unsubmitted 查，已发起先核原结果。');
+      let result;
+      try {result=await submitPortfolio(label,key,body,true);}
       catch(e) {
         if (e.state!=='NOT_SUBMITTED' || !['portfolio_decision','decision'].includes(e.key)) throw e;
-        return {validation:e.validation || [e.message],differences:null};
+        result={validation:e.validation || [e.message],differences:null};
       }
+      if (label===undefined) return result;
+      if (!body?.choice || !body.spot_discipline) return {...result,adopted:false,state:'INCOMPLETE'};
+      const draft=preflightCopy(body);
+      const validation=[...result.validation,...(draft.missing_fields || []).map(path=>path.join('.')+' 未赋值，先核真实缺口')];
+      const saved=await request('portfolio_input',{label,key,...draft,validation,preview:true});
+      if (!/^[a-f0-9]{64}$/.test(saved?.digest || '')) throw Error('未确认草稿已保存。未发起采用。');
+      store(handle,saved.digest);
+      return {...result,validation,state:'DRAFT',adopted:false,label,
+        next:repeatSignal(saved)+"核理由、单位、时点、最强备选和相互影响。const d=await h.unsubmitted('"+label+
+          "','portfolio')。REASSESS 按新版重评。键未变则在 d.body 改完并复核，确认后用新标签 h.portfolioAndChecks(新标签,d.key,d.body)。"};
     }
     async function submitPortfolio(label,key,body,inspect=false) {
       if (!key || !Array.isArray(body?.decisions))
@@ -5772,7 +5823,8 @@
           }
         }
       }
-      if (inspect) return {validation:[...new Set(problems)],differences:crosscheck.differences};
+      if (inspect) return {validation:[...new Set(problems)],differences:crosscheck.differences,
+        ...(label ? {review:portfolioReview(body,crosscheck,w)} : {})};
       if (problems.length) throw error('NOT_SUBMITTED','portfolio_decision',[...new Set(problems)]);
       const entries = body.decisions.map(item => decision(w,w.members[item.subject],item));
       for (const subject of confirmed) {

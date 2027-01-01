@@ -839,7 +839,8 @@ def _preflight_input(root, run, native, params, *, stage):
     else:
         valid = (isinstance(body, dict) and isinstance(body.get('decisions'), list)
                  and isinstance(body.get('spot_discipline'), dict) and isinstance(body.get('choice'), dict))
-    if (set(params) - {'missing_fields', 'validation'} != {'label', 'key', 'body'}
+    if (set(params) - {'missing_fields', 'validation', 'preview'} != {'label', 'key', 'body'}
+            or ('preview' in params and (params['preview'] is not True or stage != 'portfolio'))
             or not isinstance(validation, list) or not all(isinstance(v, str) and v.strip() for v in validation)
             or not isinstance(missing, list)
             or any(not isinstance(path, list) or not path or not all(isinstance(k, str) and k for k in path)
@@ -849,6 +850,8 @@ def _preflight_input(root, run, native, params, *, stage):
         raise ValueError('save only an unsubmitted decision on its own worksheet')
     draft = {**params, 'stage': stage}
     digest = _save_work(root, run, native, 'preflight', draft)
+    if params.get('preview') and not validation and not missing:
+        return {'ok': True, 'result': {'digest': digest}}
     cause = json.dumps(sorted(validation), ensure_ascii=False) if validation else None
     return {'ok': True, 'result': {'digest': digest,
             **_repeat(root, run, native, 'preflight', (stage, params['key']), cause, label, digest)}}

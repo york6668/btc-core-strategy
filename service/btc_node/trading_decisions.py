@@ -1643,10 +1643,17 @@ def _basket_comparison(raw, policy, judgement):
         comparison['gap'] = _text(raw['gap'], 'missing comparison evidence and what would close it')
     if len(cases) < 2 and not comparison.get('gap'):
         raise ValueError('test the cost of waiting and the risk of investing or identify the missing comparison evidence in gap')
+    def period_key(value):
+        if isinstance(value, str):
+            return re.sub(r'^(\d+)\s*(?:天|日|days?)$', r'\1天', value.strip(), flags=re.I)
+
     reported = set()
     for case in cases:
         if not isinstance(case, dict):
             raise ValueError('each measured scenario needs an assumption and comparable net returns')
+        if any(period_key(case[key]) != period_key(comparison[key]) for key in case.keys() & {'horizon', 'holding_period'}):
+            raise ValueError('各收益情景须以同一期间比较。持有安排填 comparison_at_price.holding_period，'
+                             '收益期限统一填 comparison_at_price.horizon，不能在 cases 内另设期限')
         assumption = _text(case.get('assumption'), 'basis and assumptions of the scenario')
         tested, period = _dated_scenario(case, policy, comparison['horizon'])
         measured = monthly_outcomes(paths, reference, tested)

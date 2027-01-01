@@ -3931,9 +3931,35 @@ def _check_update_assessment(expected, assessment, status, chosen, params):
         raise Conflict('盘中评估、原实收或应发范围有变化。重读本轮反馈和原义务，核变化后再预览。')
 
 
+def _scoped_feedback(assessment, base, portfolio, *, require_current=False):
+    """A reason for keeping a displayed risk or source is scoped to one exact pair."""
+    if not assessment:
+        return assessment
+
+    def current(row):
+        return bool(base and portfolio and row.get('base_report_id') == base['report_id']
+                    and row.get('portfolio') == portfolio)
+
+    chosen = dict(assessment)
+    if 'unchanged_spot_risk' in chosen and not current(chosen['unchanged_spot_risk']):
+        del chosen['unchanged_spot_risk']
+    if 'unchanged_monthly_sources' in chosen:
+        rows = chosen.pop('unchanged_monthly_sources')
+        kept = [row for row in rows if current(row.get('basis') or {})]
+        if kept:
+            chosen['unchanged_monthly_sources'] = kept
+    if (require_current and portfolio and chosen != assessment
+            and assessment.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in assessment):
+        raise Conflict('采用组合或实收底稿已变。用 h.checks() 核新版现货风险和定投依据，'
+                       '再用 h.assess 复评应发范围和理由。不要重交组合或沿用旧复核。')
+    return chosen
+
+
 def report_feedback_assessment(db, run, snapshot, *, reason, purpose, support, base, event, obligations, decisions):
     """Bind the author's reason for sending to the reviewed sources available at freeze time."""
-    earlier = snapshot.get('feedback_assessment') or {}
+    portfolio = next((ref for ref in decisions if ref['object_id'] == trading_portfolio.OBJECT_ID), None)
+    earlier = _scoped_feedback(snapshot.get('feedback_assessment'), base, portfolio,
+                               require_current=purpose in ('UPDATE', 'DAILY')) or {}
     if earlier.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in earlier:
         chosen = {**earlier, 'recorded_by': 'ASSESS_FEEDBACK'}
     else:
@@ -4160,6 +4186,11 @@ def feedback(db, run, release, action, params):
                    'base_report_id': base['report_id'] if base else None, 'report_base': base,
                    'feedback_assessment': material(db, run).get('feedback_assessment'),
                    'legacy_public_digests': trading_public_report.legacy_digests(base)}
+        if not params or set(params) == {'writing_inputs'}:
+            prior = edition['feedback_assessment']
+            if (prior and prior.get('outcome') == 'REPORT_REQUIRED' and 'report_id' not in prior
+                    and _scoped_feedback(prior, base, reference(joint)) != prior):
+                edition['assessment_recheck'] = '原复核的组合或底稿已变。先核 h.checks() 的最新差异并用 h.assess 复评，再取 h.writing()。'
         if params.pop('writing_inputs', False):
             if params:
                 raise ValueError('request the report writing inputs separately from prior decision displays')
@@ -4175,7 +4206,7 @@ def feedback(db, run, release, action, params):
             if prior_risk := _prior_risk(status, run):
                 edition['prior_risk'] = prior_risk
             edition['reconcile_report_ids'] = [p['report_id'] for p in status['reconcile']]
-            portfolio = trading_portfolio.current(db)
+            portfolio = joint
             due = delivery.allocation_correction(db, base, portfolio, reference(market))
             if due:
                 edition['allocation_correction_due' if due.get('policy_scope') else 'monthly_comparison_due'] = due
@@ -4197,7 +4228,7 @@ def feedback(db, run, release, action, params):
                                                           edition.get('base_report_id'), position, prior))
             if revisions:
                 edition['prior_revisions'] = revisions
-            elif not due and not edition.get('separate_report'):
+            elif not due and not edition.get('separate_report') and not edition.get('assessment_recheck'):
                 binding = _update_assessment_ref(edition['feedback_assessment'], edition['base_report_id'], status)
                 if binding:
                     edition['update_assessment_ref'] = binding
@@ -4378,6 +4409,9 @@ def feedback(db, run, release, action, params):
                                 and expected_copy != document['public_copy_id']):
             raise Conflict('preview the current public copy, then submit its public_copy_id')
         document['purpose'] = purpose
+        if action == 'preview_report' and purpose in ('UPDATE', 'DAILY'):
+            cited = next((ref for ref in refs if ref['object_id'] == trading_portfolio.OBJECT_ID), None)
+            _scoped_feedback(material(db, run).get('feedback_assessment'), base, cited, require_current=True)
         due = None
         if support is None and base and purpose != 'RISK':
             due = delivery.allocation_correction(db, base, trading_portfolio.current(db), document['public_market'])
