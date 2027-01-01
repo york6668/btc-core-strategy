@@ -1782,7 +1782,8 @@ def draft_comparison(work, body, *, matched_moves=None):
             gap = (work.get('members') or {}).get(name, {}).get('valuation_gap')
             if issue := _monthly_coverage_issue(policy, result, gap):
                 checks.append(name + ' ' + issue)
-            if issue := decisions.policy_reason_gap('MONTHLY', result, name):
+            if issue := decisions.policy_reason_gap(
+                    'MONTHLY', result, name, shared_funds=decisions.shared_funding(policy, policy.get('account_view'))):
                 checks.append(name + ' ' + issue)
             comparison = result.get('comparison_at_price')
             # The host only has the worksheet. The pricing client must

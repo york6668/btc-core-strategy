@@ -3628,6 +3628,8 @@ def validate_report_decisions(db, run, release, refs, *, complete=False, whole_l
                 record['payload']['policy'].get('review_focus') != trading_decisions.SHORT_REVIEW):
             raise Conflict('use the independent holdings-based hedge assessment')
         if state['status'] not in {'CURRENT', 'UNRESOLVED'}:
+            if reviewed_states is not None and state.get('reassess_policy_reason'):
+                reviewed_states[subject] = {**state, 'policy_issue': trading_decisions.stored_policy_issue(record['payload'])}
             from .business_versions import display
             edition = display(db, record['kind'], record['object_id'], record['version'])
             raise Conflict(f'reassess {subject} {edition} ({state["status"]}) against its actual evidence before reporting it')
@@ -4229,10 +4231,10 @@ def feedback(db, run, release, action, params):
             joint = trading_portfolio.current(db)
             ready = (trading_portfolio.effective(joint, run['known_at'])
                      and joint['payload']['market'] == reference(market))
+            reviewed_states = {}
             if ready:
                 refs = [reference(market), reference(joint), *joint['payload']['decisions'].values()]
                 try:
-                    reviewed_states = {}
                     validate_report_decisions(db, run, release, refs, whole_layout=True, reviewed_states=reviewed_states)
                 except ValueError:
                     ready = False
@@ -4247,6 +4249,14 @@ def feedback(db, run, release, action, params):
                           'pending_report_ids': [item['report_id'] for item in status.get('pending', ())],
                           'reconcile_report_ids': [item['report_id'] for item in status['reconcile']],
                           'writing_inputs': {'allocation': {'status': 'NEEDS_ADOPTION'}}}
+                # Expose only a failed member of this exact decision. Neither a
+                # draft nor the earlier destination copy is available here.
+                for subject, state in reviewed_states.items():
+                    if state['status'] not in {'CURRENT', 'UNRESOLVED'}:
+                        result['writing_inputs']['allocation']['review_required'] = {
+                            'portfolio': reference(joint), 'subject': subject, 'status': state['status'],
+                            **({'policy_issue': state['policy_issue']} if state.get('policy_issue') else {})}
+                        break
                 result.update({k: status[k] for k in ('dispatch_blocked', 'readback_required') if k in status})
                 if not params:
                     # A current public risk report can be reviewed independently.

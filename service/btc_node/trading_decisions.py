@@ -355,15 +355,25 @@ def policy_reason_gap(kind, result, subject, *, shared_funds=False):
     acceptance = result.get('risk_acceptance')
     if isinstance(acceptance, dict):
         claims.extend(acceptance.values())
+    passages, issues = {}, []
     comparison = result.get('comparison_at_price') or result.get('unranked_comparison')
     if isinstance(comparison, dict):
         claims.extend(comparison.get(k, '') for k in ('switch_when', 'gap', 'partial_gap', 'research_reason'))
         if isinstance(comparison.get('timing'), dict):
             claims.append(comparison['timing'].get('reason', ''))
         if kind == 'MONTHLY' and isinstance(comparison.get('risk_tradeoff'), dict):
-            tradeoff = comparison['risk_tradeoff']
             # Monthly adoption adds these authored passages to the stored rationale.
-            claims.extend(tradeoff.get(k, '') for k in ('why', 'countercase', 'loss_reason'))
+            name = 'comparison_at_price' if result.get('comparison_at_price') else 'unranked_comparison'
+            for key in ('why', 'countercase', 'loss_reason'):
+                text = comparison['risk_tradeoff'].get(key)
+                if isinstance(text, str):
+                    passages[f'{name}.risk_tradeoff.{key}'] = text
+            claims.extend(passages.values())
+
+    def locate(test, message):
+        fields = [path for path, text in passages.items() if test(text)]
+        return ', '.join(fields) + ' ' + message if fields else message
+
     alternatives = result.get('comparisons')
     if isinstance(alternatives, list):
         claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
@@ -379,7 +389,7 @@ def policy_reason_gap(kind, result, subject, *, shared_funds=False):
         claims.extend(condition.get('market_condition') for condition in (result.get('conditions') or ())
                       if isinstance(condition, dict))
         if any(single_currency_funding(text) for text in claims):
-            return SHARED_FUNDING_REASON
+            issues.append(locate(single_currency_funding, SHARED_FUNDING_REASON))
     if kind == 'OPPORTUNITY' and isinstance(result.get('incremental_value'), dict):
         terms = result['incremental_value']
         parts = (terms.get('at_price'), terms.get('concentration'), result.get('opportunity_cost'), terms.get('switch_when'))
@@ -387,10 +397,14 @@ def policy_reason_gap(kind, result, subject, *, shared_funds=False):
         if (isinstance(reason, str) and all(isinstance(part, str) and part.strip() for part in parts)
                 and reason.strip() == ' '.join(dict.fromkeys(part.strip() for part in parts))):
             return 'adopt the decisive reason for this opportunity from the comparison of buying and waiting'
-    if kind == 'MONTHLY' and any(payment_gate(c) for c in claims):
-        return PLANNING_REASON
-    if kind == 'MONTHLY' and any(_proposes_advance(c) for c in claims if isinstance(c, str)):
-        return 'assess the scheduled amount and its holding-period risk; an early purchase of the monthly budget is outside this policy'
+    if kind == 'MONTHLY':
+        if any(payment_gate(c) for c in claims):
+            issues.append(locate(payment_gate, PLANNING_REASON))
+        if any(_proposes_advance(c) for c in claims if isinstance(c, str)):
+            issues.append(locate(_proposes_advance, 'assess the scheduled amount and its holding-period risk; '
+                                 'an early purchase of the monthly budget is outside this policy'))
+    if issues:
+        return ' '.join(issues)
     if kind == 'POSITION' and subject == POSITION_SUBJECT and result.get('decision') != 'REDUCE':
         unit = result.get('unit_assessment')
         if isinstance(unit, dict):
@@ -443,6 +457,12 @@ def check_joint_reason(conclusion, records, *, scenarios=()):
         raise ValueError(gap)
 
 
+def stored_policy_issue(payload):
+    policy = payload['policy']
+    return policy_reason_gap(policy['kind'], payload['result'], payload.get('subject'),
+                             shared_funds=shared_funding(policy, payload.get('account_basis')))
+
+
 def assessment_gap(payload):
     if payload.get('subject') == POSITION_SUBJECT and payload['policy'].get('review_focus') != SHORT_REVIEW:
         return 'holdings_hedge_reassessment_required'
@@ -471,8 +491,7 @@ def assessment_gap(payload):
     if account_premise(result, measured=bool(payload.get('account_basis')),
                        allow_position_scope=payload.get('policy', {}).get('review_focus') == SHORT_REVIEW):
         return 'execution_premise_to_retire'
-    if policy_reason_gap(payload['policy']['kind'], result, payload.get('subject'),
-                         shared_funds=shared_funding(payload['policy'], payload.get('account_basis'))):
+    if stored_policy_issue(payload):
         return 'reassess_policy_reason'
     if payload.get('subject') == POSITION_SUBJECT and result['decision'] not in {'UNRESOLVED', 'NO_POSITION'} and not result.get('unit_assessment'):
         return 'unit_contract_assessment_required'
@@ -4055,12 +4074,15 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
                                            'holdings': {a: account_view['holdings'][a] for a in account_view['assets']}}}
     in_position = judgement.get('conditional_actions', {}).get('PRESENT')
     evidence_required = choice != 'UNRESOLVED' or (in_position is not None and in_position['decision'] != 'UNRESOLVED')
+    payload = {'subject': subject, 'allocation_method': ALLOCATION_METHOD,
+               **({'scenario_cost_display': 'ASSUMPTIONS'} if subject == POSITION_SUBJECT else {}),
+               'market': binding(public), 'policy': applied_policy, **account_basis,
+               'market_inputs': selected, 'result': judgement}
+    # Check the actual assembled rationale against the same rule as report readiness.
+    if kind == 'MONTHLY' and (issue := stored_policy_issue(payload)):
+        raise ValueError(subject + ' ' + issue)
     return _save(objects, kind='PLAN', object_id=_object_id(PERSONAL_PREFIX, subject), scope='PERSONAL',
-                 payload={'subject': subject, 'allocation_method': ALLOCATION_METHOD,
-                          **({'scenario_cost_display': 'ASSUMPTIONS'} if subject == POSITION_SUBJECT else {}),
-                          'market': binding(public), 'policy': applied_policy, **account_basis,
-                          'market_inputs': selected,
-                          'result': judgement},
+                 payload=payload,
                  evidence=[{'type': 'BLOB', 'digest': public['digest'], 'relation': 'FROZEN_MARKET_BASIS'},
                            *([{'type': 'BLOB', 'digest': account_view['snapshot']['digest'], 'relation': 'ACCOUNT_SCOPE_AT_ADOPTION'}]
                              if account_view else []),

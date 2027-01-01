@@ -1447,6 +1447,15 @@
         ...pick(o.change || {},['path','impact'])
       }));
     }
+    function allocationBlock(view) {
+      const a=view?.writing_inputs?.allocation;
+      if (a?.status!=='NEEDS_ADOPTION') return;
+      if (view.readback_required) return '先按原请求回读，未核实前勿重发。';
+      const row=a.review_required;
+      return row ? row.subject+' '+row.status+'。'+(row.policy_issue ? row.policy_issue+'。' : '')+
+        '在同轮个人表 p.work.review[成员] 核原决定与失效依据，勿重交原组合。确需修订时先复核，再核最新反馈。' :
+        '整稿尚无可用组合。用 h.checks() 核原采用回执、市场和个人表，未核实前勿重交。';
+    }
     function feedbackView(view, part) {
       // Retain all outstanding states, correction scopes and actual receipt
       // text. Do not print the same complete frozen base a second time.
@@ -1504,11 +1513,11 @@
             revision_note:'同轮保护或补仓依据有修订。按当前项选稿，旧项保持未结，正式实收核实后单独处理。'} : {}),
           due_obligation_ids:view.due_obligation_ids,
           market:w.public?.decision,
-          allocation:{...pick(allocation,['portfolio','choice','conclusion','status','unavailable_members']),
+          allocation:{...pick(allocation,['portfolio','choice','conclusion','status','unavailable_members','review_required']),
             members,spot:spot && {...pick(spot,['decision','reason','reductions','unresolved_assets']),impacts}},
           hedge:hedge && pick(hedge,['source','decision','direction','reason','display_reason','previous_display',
             'position_status','position_confirmation','gap','valid_until','conditional_actions','cover_timing','value_zone']),
-          generated:allocation.generated,check:'verify wording and coverage in the preview before freezing'};
+          generated:allocation.generated,check:allocationBlock(view) || 'verify wording and coverage in the preview before freezing'};
       }
       if (part === 'base') return {...pick(view,['base_report_id','previous_display']),
         public:w.public,module_sources:w.module_sources};
@@ -4208,6 +4217,10 @@
       const view = raw.prior_revisions && Array.isArray(raw.due_obligation_ids) ?
         {...raw,due_obligation_ids:raw.due_obligation_ids.filter(id=>
           !Object.hasOwn(raw.prior_revisions,id) || !raw.due_obligation_ids.includes(raw.prior_revisions[id]))} : raw;
+      if (view.writing_inputs?.allocation?.status==='NEEDS_ADOPTION') {
+        const {check:next,...draft}=feedbackView(view,'draft');
+        return {view,summary:{...draft,next}};
+      }
       const assessed=assessedUpdate(view,view.due_obligation_ids);
       const f=view.feedback_assessment;
       const corrected=f?.recorded_by==='ASSESS_FEEDBACK' && f.outcome==='REPORT_REQUIRED' && f.correction_of &&
@@ -4259,6 +4272,8 @@
       const source = w?.writing_inputs, a = source?.allocation;
       if (w?.assessment_recheck && ['UPDATE','DAILY'].includes(input?.purpose))
         throw error('NOT_SUBMITTED','preview_report',w.assessment_recheck);
+      const blocked=allocationBlock(w);
+      if (blocked) throw error('NOT_SUBMITTED','preview_report',blocked);
       if (!a?.portfolio || !a.members || Array.isArray(a.members) ||
           !Object.hasOwn(w,'base_report_id') || w.base_report_id !== (w.report_base?.report_id ?? null))
         throw Error('use one complete feedback writing_inputs view after current adoption');
@@ -4442,9 +4457,15 @@
             !matchesDecision(receipt.market,p.work?.market) ||
             (protection ? !matchesDecision(receipt.identity,p.work?.hedge?.current) ||
                  !['CURRENT','UNRESOLVED'].includes(p.work?.hedge?.review?.status) :
-              !p.work?.comparison_basis?.same_run || !matchesDecision(receipt.identity,p.portfolio) ||
-              !matchesDecision(receipt.identity,check.f?.portfolio_binding)))
+              !p.work?.comparison_basis?.same_run || !matchesDecision(receipt.identity,p.portfolio)))
           return {receipt,next:'已采用，后续资料与本轮采用尚未核齐。勿重交。'+resume};
+        if (check && !matchesDecision(receipt.identity,check.f?.portfolio_binding)) {
+          const review=check.f?.writing_inputs?.allocation?.review_required;
+          const blocked=allocationBlock(check.f);
+          if (blocked && matchesDecision(receipt.identity,review?.portfolio))
+            return {receipt,review_required:review,next:'已采用，整稿需复评。'+blocked};
+          return {receipt,next:'已采用，后续资料与本轮采用尚未核齐。勿重交。'+resume};
+        }
         if (check) return Object.defineProperty({receipt,summary:check.summary},'check',{value:check});
         const r=await reviews(p);
         // Keep the checked view local to this call. A review may take
