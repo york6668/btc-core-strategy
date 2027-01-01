@@ -1981,8 +1981,10 @@
     }
     function priceUpdates(personal,quotes,monthly) {
       const c=choices(personal,quotes,monthly);
-      for (const group of Object.values(c.groups))
+      for (const [name,group] of Object.entries(c.groups)) {
         group.entry_cost_basis=entryCosts(group).basis;
+        group.binding=contributionBinding(personal.work,personal.work.policies[name]);
+      }
       // Preserve the exact observed time, expiry, conditional quantity,
       // costs, increments and shortfall once. Forward holdings are static.
       const after_release={};
@@ -2000,7 +2002,8 @@
           '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 groups[组].monthly.unpriced，未给时核 gap。'+
           '各组 entry_cost_basis 为 QUOTED 时看 entry_test.quoted_exit.cash_comparison，REFERENCE 看 entry_test.fee_reference，UNAVAILABLE 保留缺口。'+
           'monthly.allocation 列各档资产和留现。monthly.period 是参考估值天数或复核时点。monthly.current.entry_fees 是同币各档买入费估算，已从到账量扣，不再减现金。'+
-          '退出费另按情景说明，缺价不填零。各腿、费率和凭据在 x.assembly.groups[组].monthly。同批不重取。'+
+          '退出费另按情景说明，缺价不填零。各组 binding 列本组 market_refs、有原句的 basis 和风险键 case_basis。'+
+          '不可跨组套用。各腿、费率和凭据在 x.assembly.groups[组].monthly。同批不重取。'+
           'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
           '完整选项、原件与盘口取 h.choices(p,q,monthly)。从 x.decision 合读时，portfolio 已列本批成员、观测键和复评。只读 updates 才按需另取组合页。'};
@@ -3499,19 +3502,23 @@
     }
     // Economic checks and receipt-based samples run on separate clocks.
     // Only the service can decide which earlier tests still belong here.
+    function pendingHedge(review) {
+      return (review?.conditions || []).flatMap(c=>[c,c.prior_check]).filter(c=>c?.pending);
+    }
     function reviewScope(p) {
       const hedge = p.work.hedge || {}, review = hedge.review || {};
-      const pending = (review.conditions || []).flatMap(c=>[c,c.prior_check]).filter(c=>c?.pending);
+      const pending = pendingHedge(review);
       return {condition_due:p.changes?.due,
         members:p.review_targets?.length,monthly_rechecks:p.monthly_rechecks?.length,
         hedge:{version:hedge.expected_version,...pick(review,['status','new_policy_assessment',
             'policy_changed','holdings_hedge_reassessment_required','account_scope_changed','market_changed']),
           pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at','perp_window'])),
           ...(pending.some(c=>c.perp_window) ? {perp_check:
-            '到期条件 c 的 w=c.perp_window 从原决定形成后的第一根完整五分钟线起。按原条件选场所，含 PERP。'+
-            '取 await h.btc(w.start,w.end,w.step_seconds,场所数组)，核逐根覆盖和缺口。成交不能证明盘口。'+
-            'current 只给版本。条件原文在 hedge.review.conditions 及 prior_check，复评按 c.target、c.id 和首读 fields.review。'+
-            '实收后的同量比较另看 protection_due。'} : {}),
+            '到期项 c 的 w=c.perp_window 从原决定后的首根完整五分钟线起。选含 PERP 的 venues。'+
+            '同批 h.pricing 选 protect:true,condition:{version:c.target.version,id:c.id,venues}，不传 recent。'+
+            '核 prices.protection_check 的 condition、closed 和盘口。单取用 h.btc(w.start,w.end,w.step_seconds,venues)。'+
+            '核逐根覆盖和缺口。成交不能证明盘口。原文见 hedge.review.conditions 及 prior_check。'+
+            '复评按 c.target、c.id 和首读 fields.review。实收后的同量比较另看 protection_due。'} : {}),
           checks:pending.length ? '只按 pending 里的 target 和 id 核条件及旧项。复评用本次实际窗口的原引用。' +
             '跨单元时，已核齐的区间用 (await h.btc(start,end,step_seconds,所用场所)).evidence。核原起止和来源，勿抄 digest。' :
             '没有待核条件。current 保留原版身份用于替换，不能据此沿用旧条件。仍须独立判断当前保护。'},
@@ -4838,6 +4845,11 @@
       return Object.entries(work.market_inputs).filter(([k,v])=>k.startsWith('valuation/') &&
         v.assets?.some(a=>Object.hasOwn(policy.inputs.weights,a))).map(([k])=>k);
     }
+    function contributionBinding(work,policy) {
+      const market_refs=contributionRefs(work,policy);
+      return {market_refs,case_basis:Object.keys(policy.risk_sources || {}),
+        basis:market_refs.filter(k=>typeof work.market_inputs[k].assessment==='string' && work.market_inputs[k].assessment.trim())};
+    }
     // Use exactly the same group membership as contribution(). The
     // worksheet alone has no new quote. Only the original pricing result
     // can add the measured paths, costs and evidence for its own batch.
@@ -4852,12 +4864,9 @@
         const policy=w.policies[name];
         if (policy?.kind==='TOPUP') topup[name]=Object.keys(policy.baskets || {});
         if (policy?.kind!=='MONTHLY') continue;
-        const market_refs=contributionRefs(w,policy);
         const routes=monthlyRoutes(policy.planning_screen || {});
-        const row=groups[name]={...pick(policy,['planned_date','currency']),market_refs,
-          case_basis:Object.keys(policy.risk_sources || {}),
-          ranking:copy(pick(routes,['risk_tradeoff','bounded','net_cases','matched','impaired'])),
-          basis:market_refs.filter(k=>typeof w.market_inputs[k].assessment==='string' && w.market_inputs[k].assessment.trim())};
+        const row=groups[name]={...pick(policy,['planned_date','currency']),...contributionBinding(w,policy),
+          ranking:copy(pick(routes,['risk_tradeoff','bounded','net_cases','matched','impaired']))};
         if (!priced) continue;
         const m=priced.monthly[name], q=priced.q.groups?.[name];
         row.monthly=!m ? {selected:false} : m.gap ? {gap:m.gap} :
@@ -6271,14 +6280,33 @@
         }
       }
     }
+    // A fixed review belongs to one exact pending condition, possibly on
+    // a predecessor. Never derive its bounds from the latest quote clock.
+    function pricingCondition(p,selection) {
+      const {version,id,venues}=selection || {};
+      if (!selection || Object.keys(selection).sort().join(',')!=='id,venues,version' ||
+          !Number.isSafeInteger(version) || version<1 || typeof id!=='string' || !id.trim() ||
+          !Array.isArray(venues) || !venues.includes('PERP') || new Set(venues).size!==venues.length ||
+          venues.some(v=>typeof v!=='string' || !v.trim()))
+        throw error('NOT_SUBMITTED','pricing','condition 只给 {version:c.target.version,id:c.id,venues}，场所互异且含 PERP。');
+      const matches=pendingHedge(p.work.hedge?.review).filter(c=>c.target?.version===version && c.id===id);
+      const c=matches[0], w=c?.perp_window;
+      if (matches.length!==1 || !c.due || !c.observation_closed || w?.step_seconds!==300 ||
+          w.end!==c.observation_end || !readyAtClose(w,Date.now(),0))
+        throw error('NOT_SUBMITTED','pricing','未找到唯一到期且已闭合的原保护区间。尚未取证或报价，核当前 pending 和 prior_check。');
+      return c;
+    }
     async function priceCurrent(label, viewOrKey, options) {
       const view = typeof viewOrKey === 'object' ? viewOrKey : null;
       const key = view ? view.changes?.key : viewOrKey;
       if (typeof key !== 'string' || !key || !options || typeof label !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(label) ||
-          Object.keys(options).some(k=>!['baskets','funds','amounts','protect','refresh','sensitivity','recent'].includes(k)))
-        throw Error('use a short pricing label, current personal key and {baskets,funds,amounts,protect,refresh,sensitivity,recent}');
+          Object.keys(options).some(k=>!['baskets','funds','amounts','protect','refresh','sensitivity','recent','condition'].includes(k)))
+        throw Error('use a short pricing label, current personal key and {baskets,funds,amounts,protect,refresh,sensitivity,recent,condition}');
       const {baskets=[],funds=[],amounts:selected={},protect=false,refresh=false} = options;
       const recent = Object.hasOwn(options,'recent');
+      const fixed = Object.hasOwn(options,'condition');
+      if (fixed && (protect!==true || recent))
+        throw error('NOT_SUBMITTED','pricing','原条件取证与保护比价同批时用 protect:true 和 condition。recent 另行按需选取。');
       if (recent && (protect!==true || !options.recent || typeof options.recent!=='object' ||
           Object.keys(options.recent).sort().join(',')!=='count,step_seconds,venues'))
         throw error('NOT_SUBMITTED','pricing','本次明确选择保护时，才可同时选 recent:{step_seconds,count,venues}。指定观察仍按 h.btc 的原起止核实。');
@@ -6332,8 +6360,11 @@
       // Only after every selection and current work key has passed.
       // Read the closed interval before pricing. The author's distinct
       // fixed review, judgement and evidence selection are still required.
-      const observation=recent ? await btc(options.recent) : undefined;
-      if (recent && Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms<=Date.now())
+      const condition=fixed ? pricingCondition(p,options.condition) : undefined;
+      const w=condition?.perp_window;
+      const observation=fixed ? await btc(w.start,w.end,w.step_seconds,options.condition.venues) :
+        recent ? await btc(options.recent) : undefined;
+      if ((recent || fixed) && Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms<=Date.now())
         throw error('NOT_SUBMITTED','pricing','观察期间个人工作表已到期，尚未申请报价。核原观察和新工作表后再选比较组。');
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
       if (p.work.spot && q.release_tests)
@@ -6386,7 +6417,7 @@
         review:'本次未得到这些组的比较档位。先核整组报价或用 sizes 提供档位和成本。已有预算但价值未决且连参考档也无法测算时，说明具体 recovery.path_gap。'};
       if (protect) q.hedge_options=hedgeOptions(p.work);
       const result={p,q:{...pick(p.work,['displayed_topup','product_evidence']),...q},monthly,
-        ...(recent ? {observation} : {})};
+        ...(recent || fixed ? {observation} : {})};
       // Same call and same checked worksheet. Never persist the briefing,
       // price or decision body in the menu or the conversation store.
       return Object.defineProperties(result,{
@@ -6402,6 +6433,7 @@
           const view=priceUpdates(p,result.q,monthly);
           if (protect) view.protection_check=protectionComparison(observation,{
             contract:result.q.contract,gaps:pick(result.q.gaps,['BTCUSDT-PERP'])},'x','x.q');
+          if (condition) view.protection_check.condition=condition;
           return view;
         }}
       });
