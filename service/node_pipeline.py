@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -240,6 +241,31 @@ def daily(config, day, baseline=None, *, review=False):
     return comparison
 
 
+def _delivery_observations(window):
+    """Reconcile notices by original report within the registered runs. Never infer a read."""
+    feedback, visibility = Counter(), Counter()
+    linked, visible = [], {}
+    for row in window['runs']:
+        stages, ref = row['stages'], row['run_ref']
+        feedback[stages.get('assess_feedback', {}).get('outcome') or 'MISSING'] += 1
+        for report, receipt in stages.get('record_delivery', {}).get('reports', {}).items():
+            if receipt.get('link') and receipt.get('status') == 'DELIVERED':
+                linked.append((ref, report, receipt))
+        for report, notice in stages.get('notification', {}).get('reports', {}).items():
+            if notice.get('status') == 'NOTICE_VISIBLE' and type(notice.get('at_ms')) is int:
+                visible.setdefault(report, {})[ref] = notice['at_ms']
+    for ref, report, receipt in linked:
+        start = receipt.get('at_ms')
+        matches = {key for key, at in visible.get(report, {}).items() if type(start) is int and at >= start}
+        visibility['same_run' if ref in matches else 'other_run' if matches else 'not_matched'] += 1
+    complete = set(window['complete_receipts'])
+    links = {receipt['link'] for _, _, receipt in linked}
+    return {'feedback_runs': dict(feedback), 'linked_records': len(linked), 'distinct_links': len(links),
+            'visible_notices': {key: visibility[key] for key in ('same_run', 'other_run', 'not_matched')},
+            'other_visible_reports': len(visible.keys() - {report for _, report, _ in linked}),
+            'complete_from_these_runs': len(complete & links), 'complete_outside_these_links': len(complete - links)}
+
+
 def day_packet(config, day, run):
     """Build one bounded human-readable view and its exact node evidence from the same inputs."""
     from btc_node.acceptance import daily_scope, daily_revision
@@ -270,6 +296,7 @@ def day_packet(config, day, run):
               'missing_registrations_or_runs': [v for v in audit['gaps'].values()
                                                if 'MISSING_BUSINESS_RUN' in v or 'MISSING_REGISTRATION' in v],
               'complete_receipts': len(window['complete_receipts']),
+              'delivery': _delivery_observations(window),
               **daily_scope(window, audit),
               'maintenance': {**select(maintenance, 'state','verification','removed','selection','recovery'),
                               **select(maintenance.get('capacity') or {}, 'allocated_file_bytes_status')},
