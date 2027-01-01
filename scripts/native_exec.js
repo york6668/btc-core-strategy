@@ -2101,7 +2101,7 @@
       return (next.length ? '按原件重比三档和条件金额 branches。'+next.join('。')+'。' :
         '本组暂无上述风险实证，核定投本身的收益、限制和替代用途。')+'不能仅凭报价缺口减档或为凑结果改假设';
     }
-    function portfolioPage(view,work) {
+    function portfolioPage(view,work,priced=false) {
       // Retain one member identity and one economic comparison per row.
       // Price-dependent legs and receipts stay on the caller's pricing batch.
       const rows={}, spot=view.work.spot || {}, scope=spot.assessment_scope || {};
@@ -2113,6 +2113,11 @@
           ...monthlyEvidence(screen),
           ...pick(screen,['measured_risk_sources','bounded_stress_sources','increment','gap',
             'prior_ranking','unpriced','covered_weight_pct'])};
+        // A priced batch already carries binding on prices.groups. The
+        // independent review needs the same references on its new worksheet.
+        const current=view.work.policies?.[name];
+        if (!priced && current?.kind==='MONTHLY' && current.inputs?.weights && view.work.market_inputs)
+          rows[name].binding=contributionBinding(view.work,current);
       }
       const options=Object.fromEntries(Object.entries(work.spot_options || {}).map(([asset,items])=>
         [asset,items.map(item=>omit(item,['after_release']))]));
@@ -2124,6 +2129,7 @@
       const observations=Object.keys(spot.conflict_evidence || {});
       return {key:view.changes.key,...pick(view.changes,['expires_ms','expired','refresh_required']),
         members:rows,holding_review:holdingReview(view.work),comparison_basis:view.work.comparison_basis,
+        ...(!priced ? pick(work,['reserve_review','repair_due']) : {}),
         ...pick(work,['decision_reviews','member_review','decision_exceptions','comparison_review','prior_topup_sources']),
         required:scope.required,spot_options:options,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
@@ -2134,7 +2140,9 @@
           '按本页 prior_topup_sources 核先前关键产品。核新取舍后再写成员复评。'+
           '部分金额给 amount_basis。若依据 matched_risk_sources 选择同窗法，核同周期两个不同起日的 matched_start 与扣费净差。'+
           '缺字段时仅取 h.spec("portfolio_decision.decisions") 或相应路径。历史原件按需核 personal.source_history。',
-        read:'本页核个人决定及应改判事项。members[组].previous 为原决定。before_pricing.observations 有实测键和值，同键 updates 核各档与解除限制后的净回。' +
+        read:'本页核个人决定及应改判事项。members[组].previous 为原决定。'+
+          (priced ? '' : '定投看本组 binding。previous 为空时核本组 review.prior_ranking，只供对照。reserve_review 与 repair_due 按新键复核。')+
+          'before_pricing.observations 有实测键和值，同键 updates 核各档与解除限制后的净回。' +
           'comparison_basis 分列上次正式及实收选择。继续 HOLD 时对照两侧 prior_hold_impacts，逐项保留或调整 report_impact。真正撤销才给 spot_discipline.withdrawn_impacts={资产名:撤销依据}。由有条件减持改持有时，原条件的变化写入 report_impact，旧门槛不证明现时可售。' +
           '当前确有选择时写金额、最有力的备选及改判点。支付和持仓数量另核。仍未决须给本项假定可付可退后，哪两项实测如何影响净差。' +
           '先 text(await h.crosscheck(当前个人键,组合,草稿标签)) 核拟写入理由和依据。用 h.unsubmitted 取未变稿修完后 h.portfolioAndChecks(新标签,d.key,d.body)。先核 receipt，再读 summary 或 next。已采用勿重交。'+
@@ -2147,7 +2155,7 @@
       if (!personal?.changes?.key || updates.key!==personal.changes.key ||
           personal.work?.previous || !personal.work?.members)
         throw error('NOT_SUBMITTED','pricing','报价和组合工作表不同。按当前工作键复核两侧。');
-      const portfolio=portfolioPage(personal,sheet(personal));
+      const portfolio=portfolioPage(personal,sheet(personal),true);
       const shared={},prices={...updates};
       const equal=(a,b)=>a!=null && b!=null && JSON.stringify(a)===JSON.stringify(b);
       for (const [key,target] of [['options','spot_options'],['comparison_review','comparison_review'],
@@ -4407,7 +4415,12 @@
           return {receipt,next:'已采用，后续资料与本轮采用尚未核齐。勿重交。'+resume};
         if (check) return Object.defineProperty({receipt,summary:check.summary},'check',{value:check});
         const r=await reviews(p);
-        return Object.defineProperty({receipt,reading:r.reading},'reviews',{value:r});
+        // Keep the checked view local to this call. A review may take
+        // us past its validity or the next fixed observation.
+        const result=Object.defineProperty({receipt,reading:r.reading},'reviews',{value:r});
+        if (!usableMenu({...p.changes,next_due_at:p.protection_due?.next_due_at}))
+          return Object.assign(result,{next:'保护已采用，复核后需重读当前个人表及到期项。已核原件保留，勿重交。'});
+        return Object.defineProperty(result,'p',{value:p});
       } catch (e) {
         return {receipt,read_error:{state:e.state || 'UNKNOWN',reason:e.message},
           next:'已采用，后续读取未完成。核原操作，勿重交。'+resume};
