@@ -1455,7 +1455,9 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
             if spot_issues:
                 errors.append('BTC_SPOT_WINDOW_MISMATCH')
     fund_issues, price_issues = [], []
-    if inspection is not None and values:
+    # The host status check has no inspection accumulator. It must check
+    # the same frozen prices and holding sources even without a portfolio.
+    if values:
         from .trading_valuation import fund_price_issue, reference_mark
         for row in values.values():
             assets = row.get('assets') or []
