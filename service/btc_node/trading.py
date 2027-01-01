@@ -3862,6 +3862,15 @@ def _assessment_summary(earlier):
         return earlier['reason']
 
 
+def _check_update_reason(adopted, authored, displayed):
+    # The review can append a measured position comparison. Only an actual
+    # assessment-led paragraph can conflict with the writer's selected text.
+    if adopted and displayed and authored not in (adopted, displayed):
+        raise Conflict('盘中首段已采用本轮应发评估，当前 reason 与实际首段不同。'
+                       '沿用时核 w.feedback_assessment.reason。实质漏项在冻结前按原证据修订评估，再取 h.writing()。'
+                       '勿为措辞重复评估、采用组合或替稿。')
+
+
 def _update_assessment_ref(assessment, base_id, status):
     """Bind a reusable first paragraph to its exact assessment and current notices."""
     ids = status.get('due_obligation_ids')
@@ -4384,8 +4393,9 @@ def feedback(db, run, release, action, params):
                 from .trading_report_inputs import intraday_presentation
                 other_subjects = {open_notices[k]['subject'] for k in obligations if k in open_notices and not open_notices[k].get('change')}
                 earlier = material(db, run).get('feedback_assessment') or {}
-                summary = plain(params['reason'], 'what changed and why it affects this arrangement')
-                summary = _assessment_summary(earlier) or summary
+                authored = plain(params['reason'], 'what changed and why it affects this arrangement')
+                adopted = _assessment_summary(earlier)
+                summary = adopted or authored
                 if direction_due:
                     # Automatic hedge notices lack an explicit changed excerpt. Retain all adopted modules
                     # and show the reason once even when two repricings are covered by the same final edition.
@@ -4396,6 +4406,7 @@ def feedback(db, run, release, action, params):
                 if changed_notices:
                     intraday_presentation(db, document, base, changed_notices, frozen_market(db, run), other_subjects,
                                           reason=summary)
+                _check_update_reason(adopted, authored, document.get('change_summary'))
                 body = trading_report.render(document)
         if support is None:
             from .trading_report_inputs import consolidate_allocation, consolidate_observations
@@ -4453,6 +4464,11 @@ def feedback(db, run, release, action, params):
                 return {'base_report_id': document['base_report_id'], 'assessed_at': document['assessed_at'],
                         'risk_update': next(entry['text'] for entry in document['risk_updates']
                                             if entry['event_ref'] == support['event_ref'])}
+            # This branch already knows the complete set of obligations. Other
+            # paths can register a daily, direct or event obligation at freeze.
+            if replacement and purpose == 'UPDATE' and not daily_update and direct_notice is None:
+                old = delivery._by_id(db, replacement['report_id'], delivery.REPORT)
+                delivery.check_replacement(old['payload'], target, document, sorted(refs, key=encode), obligations)
             layout = document.get('presentation') or {}
             return {'body': body, 'assessed_at': document['assessed_at'],
                     'base_report_id': document['base_report_id'], 'public_copy_id': document['public_copy_id'],

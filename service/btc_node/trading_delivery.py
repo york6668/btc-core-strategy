@@ -3208,6 +3208,40 @@ def check_receiver_edition(route, document, complete):
         raise Conflict('send the complete current edition to the new receiver before intraday excerpts')
 
 
+def check_replacement(prior_report, destination, document, decisions, obligation_ids):
+    """Compare the proposed edition to its actual predecessor using canonical decision order."""
+    if (_channel(prior_report['destination']) != _channel(destination)
+            or (prior_report.get('superseded_by') and prior_report['status'] != 'DELIVERED')):
+        raise Conflict('replacement requires the active original report and destination')
+    if prior_report['status'] in {'SENDING', 'UNKNOWN'}:
+        raise Conflict('verify the original delivery before replacing its report or moving its feedback')
+    if prior_report['status'] == 'DISPLAY_RESTRICTED':
+        raise Conflict('do not replace a restricted display')
+    if prior_report['status'] == 'BLOCKED':
+        raise Conflict('the rejected original delivery needs recovery in its original authorization scope')
+    corrected_display = (prior_report['status'] == 'DELIVERED' and document['purpose'] == 'CORRECTION'
+                         and document.get('corrects') == prior_report['report_id'])
+    if prior_report['status'] == 'DELIVERED' and not corrected_display:
+        raise Conflict('use a correction to address a report already displayed')
+    if not corrected_display and not set(prior_report['obligation_ids']) <= set(obligation_ids):
+        raise Conflict('replacement must explicitly cover the prior feedback obligations')
+    old_document = prior_report.get('document')
+    needs_recomposition = (prior_report['status'] in {'PENDING', 'NOT_SENT_CONFIRMED'}
+                           and (old_document is None or not old_document.get('seeded')
+                                or not old_document.get('public_market')
+                                or old_document.get('public_copy_id') != document.get('public_copy_id')
+                                or old_document.get('risk_public_copy') != document.get('risk_public_copy')
+                                or old_document.get('legacy_public_review') != document.get('legacy_public_review')
+                                or old_document.get('seed_sources') != document.get('seed_sources')
+                                or old_document['base_report_id'] != document['base_report_id']
+                                or _risk_window_changed(old_document, document['assessed_at'])))
+    if (not needs_recomposition and prior_report['decisions'] == decisions
+            and set(prior_report['obligation_ids']) == set(obligation_ids)
+            and prior_report['status'] != 'CORRECTION_REQUIRED'):
+        raise Conflict('replacement requires changed related decisions or a documented communication correction. '
+                       '仅改写理由不能替换原稿。核原决定、义务、实收底稿和实际风险变化。勿为替稿重复采用或只刷新价格。')
+
+
 def prepare(db, *, destination, body, document, decisions, obligation_ids, reason, run_ref, complete,
             supersedes=None, support=None, legacy_coverage=None, decision_coverage=None, position_line=None,
             feedback_assessment=None):
@@ -3277,36 +3311,7 @@ def prepare(db, *, destination, body, document, decisions, obligation_ids, reaso
         if entry['report_id'] is not None and (old is None or entry['report_id'] != old['object_id']):
             raise Conflict('an active report already owns this feedback; review its replacement explicitly')
     if old:
-        prior_report = old['payload']
-        if (_channel(prior_report['destination']) != _channel(destination)
-                or (prior_report.get('superseded_by') and prior_report['status'] != 'DELIVERED')):
-            raise Conflict('replacement requires the active original report and destination')
-        if prior_report['status'] in {'SENDING', 'UNKNOWN'}:
-            raise Conflict('verify the original delivery before replacing its report or moving its feedback')
-        if prior_report['status'] == 'DISPLAY_RESTRICTED':
-            raise Conflict('do not replace a restricted display')
-        if prior_report['status'] == 'BLOCKED':
-            raise Conflict('the rejected original delivery needs recovery in its original authorization scope')
-        corrected_display = (prior_report['status'] == 'DELIVERED' and document['purpose'] == 'CORRECTION'
-                             and document.get('corrects') == prior_report['report_id'])
-        if prior_report['status'] == 'DELIVERED' and not corrected_display:
-            raise Conflict('use a correction to address a report already displayed')
-        if not corrected_display and not set(prior_report['obligation_ids']) <= set(obligation_ids):
-            raise Conflict('replacement must explicitly cover the prior feedback obligations')
-        old_document = prior_report.get('document')
-        needs_recomposition = (prior_report['status'] in {'PENDING', 'NOT_SENT_CONFIRMED'}
-                               and (old_document is None or not old_document.get('seeded')
-                                    or not old_document.get('public_market')
-                                    or old_document.get('public_copy_id') != document.get('public_copy_id')
-                                    or old_document.get('risk_public_copy') != document.get('risk_public_copy')
-                                    or old_document.get('legacy_public_review') != document.get('legacy_public_review')
-                                    or old_document.get('seed_sources') != document.get('seed_sources')
-                                    or old_document['base_report_id'] != document['base_report_id']
-                                    or _risk_window_changed(old_document, document['assessed_at'])))
-        if (not needs_recomposition and prior_report['decisions'] == decisions
-                and set(prior_report['obligation_ids']) == set(obligation_ids)
-                and prior_report['status'] != 'CORRECTION_REQUIRED'):
-            raise Conflict('replacement requires changed related decisions or a documented communication correction')
+        check_replacement(old['payload'], destination, document, decisions, obligation_ids)
     if db.put_blob(body_bytes) != body_hash:
         raise Conflict('stored report bytes differ from the submitted body')
     payload = {'report_id': key, 'destination': destination, 'body_hash': body_hash, 'publication': page,

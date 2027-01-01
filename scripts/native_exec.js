@@ -2635,7 +2635,8 @@
           '每组结果单给 timing_reason，按 in_month_window 比较计划日、延期和跳过。用组内事实说明月内再等能否改变排序及等待成本。'+
           '零额只列一次。SKIP 的 timing_reason 可兼作 month_close_reason。DEFER 给 defer_until。判断先于计划日到期则先在有效期内复核，否则给计划日起月内真实复评。' +
           'cases 中 returns_pct 以组内全部资产为键给同期收益百分数，cash_pct 单列。费用用逐档 costs，或收益已扣费时 net_returns=true 并省略 costs。' +
-          'comparison_at_price={holding_period,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
+          'comparison_at_price={holding_period,horizon,switch_when,branches:[{when,amount}],gap或checkpoint和cases}。' +
+          'horizon 用带单位的同期收益期限原文，不能用裸数字。省略时沿用 holding_period。' +
           '有条件金额填 branches。确不能排序仅局部 UNRESOLVED，无首选或次选，列出能翻转的两种条件和不同金额。无合理部分档写 partial_gap。',
         marginal_risk:'条件金额填 branches.amount。when 只写可观察的改判条件。同窗价格对照仅核反例，金额首选要能解释当前价相对留现的净差和未估部分门槛。减档可在 comparison_at_price 给 ranking_basis、risk_tradeoff={why,countercase,flip,未覆盖时另写residual}。' +
           'risk_tradeoff 仅用 measured_risk_sources。足额承受风险写 risk_acceptance 和条件金额。净差法可用 OPEN_RISK 或 matched_risk_sources 的两段同窗实测，核少投避损、错过收益和未估部分打平点。',
@@ -3884,7 +3885,9 @@
           purpose:'UPDATE 盘中更新，DAILY 完整日报，CORRECTION 更正。受限风险走单独流程。',
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略。说明写 reason，不设 change_summary。',
-          supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。先前投递后来核全时，以实收新底稿重评未派发稿。' +
+          review:'普通盘中首段采用已核应发评估。冻结前对照 draft.body，区分事实时段、情景假设和后续补核。另填 reason 不会覆盖评估。遗漏影响理解时先修订原轮评估。' +
+            '公开判断查 view.writing_inputs.public.findings，报告字段查 h.spec("report")。',
+          supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。改写理由本身不能替稿，勿为换稿重复采用或仅刷新价格。先前投递后来核全时，以实收新底稿重评未派发稿。' +
             '选原保护风险义务时核 draft.reassessed_risks 和新条件，不沿用失效原句。',
           presentation:'可省略。突出原文用 presentation:{lead:{path,quote},additional_lead:[{path,quote}]}，附加至多两项。' +
             '保护首屏从方向和前提开始，禁止单摘触发价。先省略 presentation 取 const v=await h.preview(w,args)，' +
@@ -5046,6 +5049,8 @@
         if (window && result.decision!=='DEFER' && result.defer_until!=null)
           problem('只有选 DEFER 才给 defer_until。其他选择在 timing_reason 比较延期的影响',group);
         if (!text(comparison?.holding_period)) problem('缺 comparison_at_price.holding_period',group);
+        if (comparison && Object.hasOwn(comparison,'horizon') && !text(comparison.horizon))
+          problem('comparison_at_price.horizon 须用带单位的非空文字说明共同收益期限。与 holding_period 一致时可省略，不能猜单位',group);
         if (!text(result.opportunity_cost)) problem('用 opportunity_cost 说明延期取得信息的价值和错过反弹的代价',group);
         const rows = result.comparisons;
         if (!Array.isArray(rows) || rows.length < 2)

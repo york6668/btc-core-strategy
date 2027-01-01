@@ -256,7 +256,7 @@ ALLOCATION_RESULT = {
                    'Compare the budget, a justified partial amount and zero for the scheduled date. At full budget with a material risk give case_basis and risk_acceptance {reason,switch_when} for that amount. Lower amounts also require material_risk. With a selected amount give '
                    'comparisons including zero, smaller and full, runner_up_amount, price_basis and comparison_at_price '
                    '{holding_period,horizon,checkpoint,ranking_basis:{source,quote},switch_when,cases,gap?,research_amounts?,research_reason?}. Each case gives assumption, returns_pct keyed by every asset, cash_pct, cost_basis and either net_returns=true or costs keyed by every amount path. '
-                   'With a verified same-horizon gross price pair, matched_start selects one date from price_windows.samples instead of returns_pct. Provide costs and use the displayed number of days for horizon. The chosen comparisons item needs only amount. Other items need amount and reason. To show the selected minus runner-up net differences, mark the two relevant cases report_as=BASE and STRESS. Leave those numbers out of the rationale and explain any coverage gap. For an exception cite damage or a measured adverse holding risk '
+                   'Give horizon as text including units, or omit to use holding_period. With a verified same-horizon gross price pair, matched_start selects one date from price_windows.samples instead of returns_pct. Provide costs and use the displayed number of days with its unit for horizon. The chosen comparisons item needs only amount. Other items need amount and reason. To show the selected minus runner-up net differences, mark the two relevant cases report_as=BASE and STRESS. Leave those numbers out of the rationale and explain any coverage gap. For an exception cite damage or a measured adverse holding risk '
                    'via ranking_basis={source:valuation/<name>,quote:full assessment}. For INTACT or OPEN_RISK '
                    'show loss on the cited leg and basket with covered stress or eligible net cases. '
                    'For bounded_stress_sources, both the leg and full basket stress upper bounds are negative. '
@@ -635,7 +635,7 @@ TRADING_FIELDS = {
                 'complete': {'type': 'boolean', 'description': 'Delivery as a complete daily report. '
                              'Use false for an intraday update after daily feedback is confirmed. '
                              'Regular updates still include all six modules and applicable decisions.'},
-                'valid_until': TIME, 'decisions': OBJECTS, 'reason': {'type': 'string', 'minLength': 1, 'description': 'For a correction of a delivered report, '
+                'valid_until': TIME, 'decisions': OBJECTS, 'reason': {'type': 'string', 'minLength': 1, 'description': 'For an UPDATE led by an adopted feedback reason, use that exact reason. Review any material omission in the assessment before freezing. For a correction of a delivered report, '
                     'this reader-facing explanation appears first. Identify the former error and current arrangement.'},
                 'obligation_ids': STRINGS,
                 'supersedes': OBJECT, 'legacy_coverage': OBJECT,
