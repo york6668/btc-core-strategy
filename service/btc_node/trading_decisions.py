@@ -877,17 +877,23 @@ def check_fund_periods(result):
                 raise Conflict(f'{path}: {exc}') from exc
 
 
-_PAIR_DIRECTION = re.compile(r'(?:两(?:种|个)?|双)计价(?:的)?(?:现货)?(?:主动(?:成交|流|净额)?|均|都|同时|一同|同向|同步|已|重新|转|持续|为|恢复){0,5}?'
+_PAIR_DIRECTION = re.compile(r'(?:两(?:种|个)?|双)计价(?:的)?(?:现货)?(?:主动(?:成交|流|净额|量)?|方向|也|均|都|同时|一同|同向|同步|已|重新|转|持续|为|恢复){0,5}?'
                              r'(?P<side>净买|净卖|同买|同卖|转正|转负|转买|转卖|分歧|分化|一买一卖|方向相反)')
 _PAIR_PERIOD = re.compile(r'(?<![0-9])(?:(?P<minute>\d+|十五|五|六十|三十)(?:分钟|min|m)|'
                           r'(?P<hour>\d*|一|两|二|三|四|六|十二)小时|(?P<day>日线|全天|整日|完整日|昨日|上小时|上一小时))', re.I)
 
 
 _BOOK_DIRECTION = re.compile(
-    r'(?P<first>USDT|USDC)(?:计价)?(?:现货)?(?:主动)?(?P<a>净买|净卖)(?:入|出)?'
+    r'(?P<first>USDT|USDC)(?:计价)?(?:现货)?(?:主动)?(?:约)?(?P<a>净买|净卖)(?:入|出)?'
     r'(?:约)?[+-]?[\d,.]*(?:亿|万|千)?(?:USDT|USDC|美元)?(?:，|、|而|/|,|与|和)'
-    r'(?P<second>USDT|USDC)(?:计价)?(?:现货)?(?:主动)?(?P<b>净买|净卖)')
-_SPOT_TIME = re.compile(r'(?<!\d)(\d{1,2})(?:[:：](\d{2}))?[-–—到至](\d{1,2})(?:[:：](\d{2}))?(JST|UTC)(?![A-Z])')
+    r'(?P<second>USDT|USDC)(?:计价)?(?:现货)?(?:主动)?(?:约)?(?P<b>净买|净卖)')
+_BOTH_AMOUNTS = re.compile(
+    r'(?:两个?|双)现货计价分别(?P<side>净买|净卖)(?:入|出)?(?:约)?[\d,.]+(?:万|亿)?(?P<first>USDT|USDC)'
+    r'(?:和|、|与)(?:约)?[\d,.]+(?:万|亿)?(?P<second>USDT|USDC)')
+_AS_OF_CLOSE = re.compile(r'^截至(\d{1,2})[:：](\d{2})(JST|UTC)的?[^，,]*[，,](?=(?:末|最后)(?:十五|五|15|5)分钟)')
+_SPOT_TIME = re.compile(r'(?<!\d)(\d{1,2})(?:[:：](\d{2}))?[-–—到至](\d{1,2})(?:[:：](\d{2}))?时?(JST|UTC)(?![A-Z])')
+_AFTER_CLOSE = re.compile(r'(?:(?<!\d)(?P<hour>\d{1,2})时(?P<zone>JST|UTC)?后(?:首|头)|'
+                          r'(?P<close>整点后(?:首|头)?)|后续|随后)(?P<duration>十五|五|15|5)分钟')
 _SPOT_QUALIFIER = re.compile(r'(?:若|如果|除非|假如|一旦|假设|尚待|能否|尚未|并非|没有|并未|未见|未能|未证实|不再|需等|不能|可能|等待|误写|误称|未确认|上轮|上(?:一)?小时|此前|上一版|上版|前版|原文|原稿|原始净额|昨日|昨天|前日)[^。；]*$')
 
 
@@ -897,8 +903,31 @@ def _named_book_window(before, cutoff):
     if (_SPOT_QUALIFIER.search(before) or re.search(r'日线|昨日|月\d+日|周线|短窗|曾经', before)
             or re.search(r'合约|永续|杠杆', re.split(r'[，,]', before)[-1])):
         return
+    if cutoff and (clock := _AS_OF_CLOSE.match(before)):
+        anchor = utc(cutoff).astimezone(ZoneInfo('Asia/Tokyo' if clock[3] == 'JST' else 'UTC'))
+        if (anchor.hour, anchor.minute) != (int(clock[1]), int(clock[2])):
+            return
+        before = before[clock.end():]
     times = list(_SPOT_TIME.finditer(before))
     spans = list(_PAIR_PERIOD.finditer(before))
+    # A following interval is not the trailing part of the anchored hour.
+    # An explicit range takes precedence over a relative description of it.
+    after = list(_AFTER_CLOSE.finditer(before))
+    if (cutoff and after and spans and after[-1].end() == spans[-1].end()
+            and (not times or times[-1].end() < after[-1].start())):
+        term = after[-1]
+        minutes = 5 if term['duration'] in ('五', '5') else 15
+        if not term['hour'] and not term['close']:
+            return 'UNANCHORED'
+        zone = term['zone']
+        if term['hour'] and not zone:
+            if not times or int(times[-1][3]) != int(term['hour']) or int(times[-1][4] or 0):
+                return 'UNANCHORED'
+            zone = times[-1][5]
+        start = utc(cutoff).astimezone(ZoneInfo('Asia/Tokyo' if zone == 'JST' else 'UTC'))
+        if start.minute or start.second or start.microsecond or term['hour'] and start.hour != int(term['hour']):
+            return 'UNANCHORED'
+        return str(minutes) + 'm@' + (start + timedelta(minutes=minutes)).isoformat(timespec='seconds')
     if times:
         match = times[-1]
         if not cutoff or re.search(r'\d+[:：]\d+', before[match.end():]):
@@ -920,6 +949,8 @@ def _named_book_window(before, cutoff):
         if offset:
             return target + '@' + (end + timedelta(minutes=offset)).isoformat(timespec='seconds')
         return target
+    if cutoff and '整点后' in before:
+        return 'UNANCHORED'
     if re.search(r'\d+[:：]\d+|\d+[-–—到至]\d+|\d+日', before):
         return
     if not spans or spans[-1].group('hour') in ('', '一', '1'):
@@ -928,7 +959,7 @@ def _named_book_window(before, cutoff):
             '60': '60m', '六十': '60m'}.get(spans[-1].group('minute'))
 
 
-def spot_claims(result, cutoff=None):
+def spot_claims(result, cutoff=None, *, thesis_reviews=None):
     """Isolate current BTC spot assertions. Keep catalysts, forecasts and dated windows separate."""
     def obj(value):
         return value if isinstance(value, dict) else {}
@@ -939,23 +970,44 @@ def spot_claims(result, cutoff=None):
     fields.update({'assessments.' + k: v for k, v in obj(result.get('assessments')).items()
                    if isinstance(k, str) and k.startswith('BTC')})
     fields.update({k: result.get(k) for k in ('conclusion', 'primary')})
+    for key, review in (thesis_reviews or {}).items():
+        if isinstance(key, str) and key.upper().startswith('BTC'):
+            fields['thesis_reviews.' + key + '.observed_response'] = obj(review).get('observed_response')
     for key, message in fields.items():
         if not isinstance(message, str):
             continue
-        for sentence in re.split(r'[。；！？\n]', re.sub(r'[ \t]', '', message)):
-            for match in _BOOK_DIRECTION.finditer(sentence):
-                a, b = match['first'], match['second']
-                if (a == b or re.match(r'(?:时|才|则|后再)', sentence[match.end():])
-                        or not (span := _named_book_window(sentence[:match.start()], cutoff))):
-                    continue
-                yield key, span, {a: 1 if match['a'] == '净买' else -1, b: 1 if match['b'] == '净买' else -1}
-            for match in _PAIR_DIRECTION.finditer(sentence):
-                before, after = sentence[:match.start()], sentence[match.end():]
-                if (re.match(r'(?:时|才|则|后再|尚未|未获|不足以证明同向)', after)
-                        or not (window := _named_book_window(before, cutoff))):
-                    continue
-                side = match['side']
-                yield key, window, 1 if side in ('净买', '转正', '转买', '同买') else -1 if side in ('净卖', '转负', '转卖', '同卖') else 0
+        # A semicolon can split a named extension from its two legs. Carry
+        # only an explicit immediately preceding extension, never a day or prior hour.
+        for paragraph in re.split(r'[。！？\n]', re.sub(r'(?<!JST)(?<!UTC)[ \t]', '', message)):
+            previous = ''
+            for sentence in paragraph.split('；'):
+                prefix = ''
+                if cutoff and sentence.startswith('整点后'):
+                    named = list(_SPOT_TIME.finditer(previous))
+                    if named and '@' in (_named_book_window(previous, cutoff) or ''):
+                        prefix = named[-1][0]
+                yield from _spot_sentence(key, prefix + sentence, cutoff)
+                previous = sentence
+
+
+def _spot_sentence(key, sentence, cutoff):
+    for match in _BOTH_AMOUNTS.finditer(sentence):
+        if (match['first'] != match['second'] and not re.match(r'(?:时|才|则|后再)', sentence[match.end():])
+                and (span := _named_book_window(sentence[:match.start()], cutoff))):
+            yield key, span, 1 if match['side'] == '净买' else -1
+    for match in _BOOK_DIRECTION.finditer(sentence):
+        a, b = match['first'], match['second']
+        if (a == b or re.match(r'(?:时|才|则|后再)', sentence[match.end():])
+                or not (span := _named_book_window(sentence[:match.start()], cutoff))):
+            continue
+        yield key, span, {a: 1 if match['a'] == '净买' else -1, b: 1 if match['b'] == '净买' else -1}
+    for match in _PAIR_DIRECTION.finditer(sentence):
+        before, after = sentence[:match.start()], sentence[match.end():]
+        if (re.match(r'(?:时|才|则|后再|尚未|未获|不足以证明同向)', after)
+                or not (window := _named_book_window(before, cutoff))):
+            continue
+        side = match['side']
+        yield key, window, 1 if side in ('净买', '转正', '转买', '同买') else -1 if side in ('净卖', '转负', '转卖', '同卖') else 0
 
 
 def spot_mismatches(claims, pairs):

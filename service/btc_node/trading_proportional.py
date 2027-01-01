@@ -2117,6 +2117,17 @@ def assess(db, policy, proposal, judgement, selected, market, previous, at, run_
                     result['equity_reference'] = {'as_of': at, **{key: val for key, val in indicative.items()
                                                                  if key != 'legs'}}
         groups[group] = result
+    if recovery:
+        from .trading_quality import historical_countercase_issue
+        issues = []
+        for name, item in groups.items():
+            risk = (item.get('recovery') or {}).get('risk_tradeoff') or {}
+            matched = (risk.get('cash_comparison') or {}).get('countercase')
+            entry = item.get('entry_test') if risk.get('fee_reference') else None
+            if issue := historical_countercase_issue(risk, matched=matched, entry=entry):
+                issues.append(name + ' ' + issue)
+        if issues:
+            raise Conflict('。'.join(issues))
     if total_pct > 100 or (base is not None and total > base):
         raise Conflict('the simultaneous recommendations exceed the shared available cash')
     action, summary = aggregate(groups)

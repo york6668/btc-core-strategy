@@ -1529,9 +1529,10 @@ def release_impact_issue(basis, spot):
     return '。'.join(problems) or None
 
 
-def draft_comparison(work, body):
+def draft_comparison(work, body, *, matched_moves=None):
     """Pure comparison on the keyed private worksheet. No decision, feedback or notice is created."""
     from .trading_proportional import draft_limits, group_changes, thesis_issue
+    from .trading_quality import historical_countercase_issue
     basis = work['comparison_basis']
     checks, changes = [], {}
     spot_pairs = []
@@ -1595,6 +1596,11 @@ def draft_comparison(work, body):
             recovery = row.get('recovery')
             if isinstance(recovery, dict) and recovery.get('stance'):
                 proposed['stance'] = recovery['stance']
+                if row.get('decision') == 'WAIT' and not row.get('basket_comparison'):
+                    screen = None if row.get('books') or row.get('sizes') else (work.get('entry_screens') or {}).get(group)
+                    if issue := historical_countercase_issue(recovery.get('risk_tradeoff'),
+                                                             matched=(matched_moves or {}).get(group), entry=screen):
+                        checks.append(group + ' ' + issue)
             path = name + '/' + group
             assets = ((policies.get(group) or {}).get('inputs') or {}).get('weights')
             observed = (work.get('product_observations') or {}).get(group)

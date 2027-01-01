@@ -3011,14 +3011,69 @@ def _single_risk(study, terms, amount, case, quoted):
     return {'basis': basis, 'base': result(base), 'others_at_base': alternatives}
 
 
+def _signed_amounts(*reasons, currency=None):
+    named = ' '.join(t for t in reasons if t).translate(str.maketrans('＋−－', '+--'))
+    amounts = set()
+    for match in re.finditer(r'(?<![\d.])[+-]\s*\d+\.\d{2,}(?!\d|\.\d|\s*[%％])', named):
+        if currency:
+            unit = re.match(r'\s*([a-z]+|万|千|亿|倍|基点|个百分点)', named[match.end():], re.I)
+            if unit and unit[1].upper() != currency:
+                continue
+        amounts.add(Decimal(re.sub(r'\s+', '', match[0])))
+    return amounts
+
+
+def _shows_amount(amounts, expected):
+    target = Decimal(expected)
+    return any(v * target > 0 and abs(v - target) <= Decimal(5).scaleb(v.as_tuple().exponent - 1)
+               for v in amounts)
+
+
 def _boundary_assessed(study, *reasons):
     """Match a conditional downside and its strongest measured alternative, allowing ordinary cent rounding."""
     expected = [study['scenarios']['ADVERSE']['net_minus_cash'], study['countercase']['net_minus_cash']]
-    named = ' '.join(t for t in reasons if t).translate(str.maketrans('＋−－', '+--'))
-    signed = re.findall(r'(?<![\d.])[+-]\s*\d+\.\d{2,}(?!\d|\.\d|\s*[%％])', named)
-    amounts = {Decimal(re.sub(r'\s+', '', t)) for t in signed}
-    return all(any(v * Decimal(n) > 0 and abs(v - Decimal(n)) <= Decimal(5).scaleb(v.as_tuple().exponent - 1)
-                   for v in amounts) for n in expected)
+    amounts = _signed_amounts(*reasons)
+    return all(_shows_amount(amounts, n) for n in expected)
+
+
+def historical_countercase_issue(risk, *, matched=None, entry=None):
+    """Check specific claims against the selected lot or the same historical debit, never mix them."""
+    text = risk.get('countercase') if isinstance(risk, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return
+    if matched and matched.get('case') == 'MATCHED_CHANGES':
+        # _matched_windows rejects overlapping periods and ends every observation before
+        # the current comparison. Membership of two filters does not duplicate a return.
+        for clause in re.split(r'[，。；！？\n]', text):
+            if (re.search(r'(?:来自|源于|取自|属于|采用|是|为|与|跟|和|存在|发生).{0,16}重叠', clause)
+                    and re.search(r'压力|价格路径|本期|当前|本轮|回报窗', clause)
+                    and not re.search(r'非|不|未|没有|无|并未|避免|不能|是否|可能|假设|如果|若|假如|筛选|过滤', clause)):
+                return (f"首档反例为 {matched['from']} 至 {matched['to']} 的历史共同变动。"
+                        "已核样本不交叠，当前压力为另一个情景。若另指其他对照，区分来源、两段日期及实际关联")
+        return
+    if not entry or not entry.get('unit_only'):
+        return
+    ref = entry.get('fee_reference') or {}
+    best = ref.get('historical_upside')
+    if not best or not re.search(r'历史|上行季度|同费|同额卖费|同等卖费|同配比|同一费率', text):
+        return
+    # A more recent period can be more relevant. Require the comparison only when
+    # a different measured return was quoted as the countercase, not for a base case.
+    values = _signed_amounts(text, currency=entry['currency'])
+    if not values or _shows_amount(values, best['net']):
+        return
+    values = {v for v in values if not _shows_amount([v], ref['base'])}
+    if not values:
+        return
+    history = (entry.get('purchase_costs') or {}).get('matched_returns') or {}
+    if history.get('basis') != 'ADJUSTED_LEGS_SAME_EXIT_FEE':
+        return
+    for row in history.get('rows', ()):
+        net = row['net_vs_cash'][ref['cash']]
+        if Decimal(net) > 0 and _shows_amount(values, net):
+            return (f"同费反例对应 {row['from']} 至 {row['to']}。同配比 {ref['cash']} {entry['currency']} "
+                    f"最强上行在 {best['from']} 至 {best['to']}，净差 {Decimal(best['net']):+.2f}。"
+                    "核最强反例和等待代价。侧重近期可保留，分列两段及取舍依据")
 
 
 def _lot_text(test, reason=''):

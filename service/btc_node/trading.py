@@ -710,9 +710,9 @@ def _assessment_binding(snapshot):
     return bound
 
 
-def spot_claim_check(db, snapshot, refs, proposed, known_at, *, run=None, additions=None):
+def spot_claim_check(db, snapshot, refs, proposed, known_at, *, run=None, additions=None, thesis_reviews=None):
     from . import trading_decisions as decisions
-    claims = list(decisions.spot_claims(proposed, snapshot.get('public_cutoff')))
+    claims = list(decisions.spot_claims(proposed, snapshot.get('public_cutoff'), thesis_reviews=thesis_reviews))
     if not claims:
         return [], {}
     # The post-run inspection can execute in a fresh service process.
@@ -758,6 +758,11 @@ def spot_claim_check(db, snapshot, refs, proposed, known_at, *, run=None, additi
     # A directional claim without a complete matched window must also
     # be visible to the post-run audit. Never infer zero or a direction.
     for field, span, _ in claims:
+        if span == 'UNANCHORED':
+            gap = field + ' 后续短窗缺明确起止。按原件写 HH:MM–HH:MM JST 或 UTC，勿借用整点前的净额'
+            if gap not in problems:
+                problems.append(gap)
+            continue
         if (span or '60m') not in pairs:
             gap = field + ' 缺同截止两计价 ' + (span or '60m') + ' 完整原件'
             if gap not in problems:
@@ -765,14 +770,15 @@ def spot_claim_check(db, snapshot, refs, proposed, known_at, *, run=None, additi
     return problems, pairs
 
 
-def check_spot_claims(db, snapshot, refs, proposed, known_at, *, run=None):
+def check_spot_claims(db, snapshot, refs, proposed, known_at, *, run=None, thesis_reviews=None):
     additions = []
-    bad, pairs = spot_claim_check(db, snapshot, refs, proposed, known_at, run=run, additions=additions)
+    bad, pairs = spot_claim_check(db, snapshot, refs, proposed, known_at, run=run, additions=additions,
+                                  thesis_reviews=thesis_reviews)
     if bad:
         rows = '，'.join(span + ' USDT ' + p['USDT'] + ' / USDC ' + p['USDC'] for span, p in pairs.items())
         raise Conflict('、'.join(bad) + ' 的现货主动净额未通过窗口核验。截止 ' + snapshot['public_cutoff']
-                       + ('，' + rows if rows else '') + '。先核 h.observe 同期原件，明确本小时或最后五、十五分钟。'
-                       '缺一侧只陈述已核一侧。仅改受影响的判断并重新核权衡。')
+                       + ('，' + rows if rows else '') + '。先核同期原件。分开整点前和整点后，后续短窗写明确起止及时区。'
+                       '缺一侧只陈述已核一侧。仍待核的影响在本句给明确观察事件。仅改受影响的判断并重新核权衡。')
     return [*refs, *additions]
 
 
@@ -853,7 +859,7 @@ def market_ready(db, run, *, evidence, market=None, expected_version=None, resul
         if isinstance(proposed, dict):
             from .trading_valuation import check_prices
             check_prices(snapshot, proposed.get('valuations', {}), books=_live_books(db, run, snapshot))
-            refs = check_spot_claims(db, snapshot, refs, proposed, run['known_at'], run=run)
+            refs = check_spot_claims(db, snapshot, refs, proposed, run['known_at'], run=run, thesis_reviews=checks)
             session = decisions.us_session_review(proposed, snapshot.get('fund_histories', {}))
             if session:
                 raise Conflict('Reassess ' + ', '.join(session['fields']) + ' before freezing. VOO and QQQ have '

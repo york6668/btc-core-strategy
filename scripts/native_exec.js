@@ -2408,7 +2408,7 @@
           (c.unpriced ? '压力依据来自已估的 '+Object.keys(c.drivers).join('、')+'，'+c.unpriced.join('、')+
             ' 同价只作敏感性。用当前估值、经营实测与反例各自的适用性排序。'+sensitivity : '')+
           '首档压力 '+signed(c.scenarios.ADVERSE.net_minus_cash)+'，最强反例 '+signed(c.countercase.net_minus_cash)+
-          (c.countercase.from ? ' 取自 '+c.countercase.from+' 同窗联动。' : ' 取自基础情景。')+
+          (c.countercase.from ? ' 取自 '+c.countercase.from+' 至 '+c.countercase.to+' 的历史共同变动，样本区间不交叠。当前压力另算。' : ' 取自基础情景。')+
           '用这两个带正负号的净差（可到分）和独立经济理由重排。主动等待可用 WAIT、首档 recovery.alternative_pct、'+
           'basis 引 lot_drivers、risk_tradeoff 的 why、countercase、residual、flip。将上述正负净差与打平依据放 residual，why 和 countercase 分析原因，不抄算式。'+
           (more && Number(base.net_minus_cash)>0 && Number(more.scenarios.ADVERSE.net_minus_cash)<Number(c.scenarios.ADVERSE.net_minus_cash) ?
@@ -3068,7 +3068,7 @@
         // quote rows, valuation requirements and prior fund-flow table are on work.
         const extra = addition && {observations:full ? addition.observations : addition.observations.map(w=>windowTables(w)),
           quote_gaps:addition.gaps,matched_books:Object.keys(addition.books || {}),macro:addition.checks.macro,
-          writing:addition.checks.writing,expand:'flow 是主动净额，非申赎。spot_net_quote 分列同一截止的两计价净额，60m/15m/5m 须注明窗口。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
+          writing:addition.checks.writing,expand:'flow 是主动净额，非申赎。spot_net_quote 分列同截止两计价净额。整点前注明小时或末五、十五分钟。整点后写原件起止 HH:MM–HH:MM JST 或 UTC。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
             '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
             '宏观原表、时点与完整引用在 supplement.macro.originals。已读无变化不重取。'};
         if (stage==='changes') {
@@ -4609,7 +4609,22 @@
     }
     async function reviewedInput(stage,key,body) {
       const draft=preflightCopy(body);
-      const view=await get('personal',{view:'work',key},{stage,body:draft.body});
+      const candidate={stage,body:draft.body};
+      if (stage==='portfolio') {
+        const matches=[];
+        for (const item of body.decisions) {
+          for (const [name,g] of Object.entries(item?.result?.topup?.groups || {})) {
+            if (g?.decision!=='WAIT' || !g.recovery?.risk_tradeoff) continue;
+            const lot=quotedComparison(key,name,g);
+            const other=lot?.test?.countercase;
+            if (other?.case==='MATCHED_CHANGES' && Number(lot.pct)===Number(g.recovery.alternative_pct) &&
+                Object.values(lot.test.drivers).includes(sourceName(g.recovery.basis) ?? g.recovery.basis?.source))
+              matches.push([name,pick(other,['case','from','to'])]);
+          }
+        }
+        if (matches.length) candidate.matched_moves=Object.fromEntries(matches);
+      }
+      const view=await get('personal',{view:'work',key},candidate);
       if (view?.changes?.key!==key || !Array.isArray(view.crosscheck?.validation))
         throw Error('本轮工作表或草稿对照已变化，核当前个人工作表和原操作。未发起采用');
       return view;
@@ -4724,7 +4739,9 @@
           books:Object.keys(q?.books || {}),partial_books:Object.keys(q?.partial_books || {}),
           entry_cost_basis:cost.basis,
           ...(lot ? {first:{...copy(pick(first,['amount','currency','horizon_days','drivers'])),pct:lot.pct,
-            net_minus_cash:quotedDeltas(first)}} : {}),
+            countercase:pick(first.countercase,['case','from','to']),net_minus_cash:quotedDeltas(first)}} : {}),
+          ...(cost.basis==='REFERENCE' && cost.comparison?.historical_upside ? {reference:copy(pick(cost.comparison,
+            ['cash','base','adverse','paid_fee','historical_upside']))} : {}),
           ...(q?.reused_until ? {reused_until:q.reused_until} : {}),
           ...(priced.q.gaps?.[name] ? {gap:priced.q.gaps[name]} : {})};
       }
@@ -4737,7 +4754,8 @@
           'case_basis 看本组同名风险键。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
         tactical:'h.tactical(x.p,组,本组补仓判断,x.q) → 对应补仓成员的 result.topup.groups[组]。'+
           '按实际方法选 recovery.basis，补仓成员另列实际 market_refs。sizes 只选已测档，partial_books 不代表整组可买。'+
-          '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。仅适用于该补仓试算。',
+          '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。'+
+          'MATCHED_CHANGES 是独立历史区间，BASE 是基础情景。reference.historical_upside 是历史扣款同费回算的最强反例，侧重近期时另比两者。均不证明未来收益。',
         holding:'逐项独立写 countercase 最强反证、tradeoff 同量退出净额和资金用途的取舍、robustness 在有利退出下的改判边界。不能共用一句。',
         submit:'核定投、补仓、存量、保护及相互影响后用 h.portfolioAndChecks(标签,x.p.changes.key,组合)。先核 receipt 再看 summary。'+
           '组装不提交。成员字段见 submission.fields.decisions，缺项再用 h.spec("portfolio_decision.decisions")。'};

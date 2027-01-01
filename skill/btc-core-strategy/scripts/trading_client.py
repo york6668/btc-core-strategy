@@ -863,7 +863,9 @@ def _review_candidate(view, candidate):
     stage, body = candidate['stage'], candidate['body']
     if stage == 'portfolio':
         from btc_node.trading_portfolio import draft_comparison
-        return draft_comparison(view['work'], body)
+        # The matched period is a local hint from this lot, never sent to the
+        # service. Adoption computes the comparison again from the bound books.
+        return draft_comparison(view['work'], body, matched_moves=candidate.get('matched_moves'))
     from btc_node.trading_decisions import hedge_input_issues
     result = body.get('result') or {}
     actions = (view['work'].get('hedge') or {}).get('directions') or ()
@@ -899,7 +901,14 @@ def request(config, run_id, arguments, stdin):
             method == 'trading.personal' and 'operation_id' not in value and isinstance(params, dict)
             and params.keys() == {'view', 'key'} and params['view'] == 'work'
             and isinstance(params['key'], str) and re.fullmatch('[a-f0-9]{64}', params['key'])
-            and isinstance(candidate, dict) and candidate.keys() == {'stage', 'body'}
+            and isinstance(candidate, dict)
+            and (candidate.keys() == {'stage', 'body'} or (
+                candidate.keys() == {'stage', 'body', 'matched_moves'} and candidate['stage'] == 'portfolio'
+                and isinstance(candidate['matched_moves'], dict)
+                and all(isinstance(row, dict) and row.keys() == {'case', 'from', 'to'}
+                        and row['case'] == 'MATCHED_CHANGES'
+                        and all(isinstance(row[k], str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', row[k])
+                                for k in ('from', 'to')) for row in candidate['matched_moves'].values())))
             and candidate['stage'] in ('portfolio', 'hedge') and isinstance(candidate['body'], dict)):
         raise ValueError('compare a draft only on the corresponding personal work key')
     extras = set(value) - {'method', 'params', 'operation_id'}

@@ -1445,6 +1445,20 @@ def missed_position_marks(db, result, snapshot, pin):
             and trading_portfolio.exit_mark(view, asset, at)]
 
 
+def _btc_observations(db, run_ref, adopted, at):
+    """Recover the same hourly observations, never a later review or an older carry-over."""
+    from . import trading_theses
+    objects = Entities(db)
+    records = {}
+    for subject in adopted.get('theses', {}):
+        if not subject.upper().startswith('BTC'):
+            continue
+        check = objects.get('REVIEW', trading_theses.subject_id(subject) + '/hourly', as_of=at)
+        if check and check['source_ref'] == run_ref and check['payload'].get('assessed_at') == at:
+            records[subject] = check['payload']
+    return records
+
+
 def pipeline(db, *, run_ref, active_ref=None, inspection=None):
     """Read the last finished native run. Do not judge a new in-flight run as finished."""
     from . import trading, trading_delivery as delivery, trading_portfolio, trading_hedge
@@ -1479,7 +1493,9 @@ def pipeline(db, *, run_ref, active_ref=None, inspection=None):
         adopted = db.value(market['digest'])['payload']['result']
         values = adopted.get('valuations') or {}
         if review.get('mode') == 'ADOPT' and review.get('assessed_at') and review.get('evidence'):
-            spot_issues, _ = trading.spot_claim_check(db, snapshot, review['evidence'], adopted, review['assessed_at'])
+            checks = _btc_observations(db, run_ref, adopted, review['assessed_at'])
+            spot_issues, _ = trading.spot_claim_check(db, snapshot, review['evidence'], adopted, review['assessed_at'],
+                                                      thesis_reviews=checks)
             if spot_issues:
                 errors.append('BTC_SPOT_WINDOW_MISMATCH')
     fund_issues, price_issues = [], []
