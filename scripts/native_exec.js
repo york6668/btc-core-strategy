@@ -714,11 +714,6 @@
       if (!read && method !== 'open') value.operation_id = operation;
       if (worksheetKey) value.worksheet_key = worksheetKey;
       if (candidate) value.candidate = candidate;
-      const frame = JSON.stringify(value, (k,v) => {
-        if (v === undefined || (typeof v === 'number' && !Number.isFinite(v)))
-          throw error('NOT_SUBMITTED',method,'missing or non-finite field ' + k + '。本次未发出，没有退稿。核对取值后补全原输入。');
-        return v;
-      }) + '\n';
       const key = operation || method;
       const saveState = (state,session_id=null,digest) => {
         if (!read) store(id(key), {state,session_id,...(digest ? {rejected_input:digest} : {})});
@@ -733,6 +728,15 @@
         if (!fresh) throw error(prior.state, key, prior.stale_revision ?
           '本版未登记。用 h.day() 读变更后的日审，逐项复核。' : 'reconcile the original receipt, never resubmit');
       }
+      // An omitted deadline cannot be inferred from the worksheet or from
+      // the preceding judgment. Preserve the original operation above.
+      if (method==='market' && params.result && params.result.valid_until==null)
+        throw error('NOT_SUBMITTED',method,'result.valid_until 缺失。按本轮公开依据独立定期限，勿套用前版或工作表截止。未冻结跨整点先用 h.observe() 刷新并重评。');
+      const frame = JSON.stringify(value, (k,v) => {
+        if (v === undefined || (typeof v === 'number' && !Number.isFinite(v)))
+          throw error('NOT_SUBMITTED',method,'missing or non-finite field ' + k + '。本次未发出，没有退稿。核对取值后补全原输入。');
+        return v;
+      }) + '\n';
       // Direct writes also respect the verified originals. Never mask a
       // prior operation's status or apply this check to independent risk.
       if (method==='market' && params.result && publicTiming?.key && publicTiming.key===params.work) {
@@ -1636,7 +1640,8 @@
           ...(w.fund_histories ? {fund_histories:Object.fromEntries(Object.entries(w.fund_histories)
             .map(([symbol,row])=>[symbol,row && pick(row,['last_session','close_usd','source','periods_through','periods_source'])]))} : {}),
           replace_inputs:review.replace_inputs,cycle,review:omit(review,[...pricing,'conditions']),settled,
-          assessments:previous.assessments,market_valid_until:previous.valid_until,run_originals:originals,
+          // Only personal work has a frozen market_valid_until. This is the prior judgment.
+          assessments:previous.assessments,previous_valid_until:previous.valid_until,run_originals:originals,
           ...(w.research_paragraphs?.length ? {findings_review:'上期多句观察在 '+w.research_paragraphs.join('、')+
             '。本轮 findings、主备情景独立写经济影响。可引用决定性事实，勿把 assessments 或 price_implication 整段拼入 reason 或 tradeoff。'} : {}),
           prior_fund_flow:previous.fund_flow && pick(previous.fund_flow,['source','known_at','funds']),
@@ -2690,6 +2695,7 @@
       const upcoming=bounds && finish>now && finish-now<=closeWaitMs && bounds.checked_ms<finish &&
         Array.isArray(view.work?.live_books) && !!view.work?.previous;
       return bounds ? {checked_at:new Date(bounds.checked_ms).toISOString(),
+        validity:'previous_valid_until 仅属前版，expires_ms 限本表。按本轮证据独立给 result.valid_until，核能否完成个人判断、交叉复核和反馈。勿为赶进度延长有效期。',
         hour_end:bounds.hour_end,five_minute_end:bounds.five_minute_end,
         ...(upcoming ? {closing_hour:{start:bounds.hour_end,end:new Date(finish).toISOString(),step_seconds:3600},
           at_close:'如本次必须核这根即将闭合的小时线，直接给 h.observe 或 h.offers 的窗口数组加 {...intervals.closing_hour,venues}。同批只等一次，取回后核 market_cutoff。无需等候就直接用已闭合资料，勿循环读表。'} : {}),
