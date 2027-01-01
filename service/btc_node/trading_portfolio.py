@@ -345,19 +345,23 @@ def _session_mark(view, asset, session, pos, measured_at, at):
     return {key: {**session, 'account_received_at': mark['received_at']}}
 
 
+def _signed_quantity(row, pos, start):
+    """Verify inventory on its own clock. No price or liquidation value."""
+    return bool(start and row.get('quantity_basis') == 'VERIFIED_WALLETS' and not row.get('newer_component_change')
+                and row.get('as_of') and row['as_of'] == pos.get('quantity_as_of')
+                and millis(row['as_of']) >= millis(start)
+                and ((pos.get('quality') or {}).get('quantity') or {}).get('status') == 'OBSERVED'
+                and Decimal(row.get('quantity') or '0') > 0
+                and Decimal(row['quantity']) == Decimal(pos.get('quantity') or '0'))
+
+
 def _observed_position(view, asset, *, session=None, at=None, size_only=False, clock_gaps=None):
     row = view['holdings'][asset]
     pos = view.get('risk_account', {}).get('cost_account', {}).get('positions', {}).get(asset, {})
     start = view.get('account_window_start')
     quality = pos.get('quality') or {}
-    if (not start or row.get('quantity_basis') != 'VERIFIED_WALLETS' or row.get('newer_component_change')
-            or not row.get('as_of') or not pos.get('mark_as_of') or row['as_of'] != pos.get('quantity_as_of')
-            or millis(row['as_of']) < millis(start)
-            or any((quality.get(k) or {}).get('status') != 'OBSERVED' for k in ('quantity', 'valuation'))):
-        return None
-    qty = Decimal(row.get('quantity') or '0')
-    price = Decimal(pos.get('price_usd') or '0')
-    if not (qty > 0 and price > 0 and qty == Decimal(pos.get('quantity') or '0')):
+    if (not pos.get('mark_as_of') or (quality.get('valuation') or {}).get('status') != 'OBSERVED'
+            or not _signed_quantity(row, pos, start) or not Decimal(pos.get('price_usd') or '0') > 0):
         return None
     result = {k: pos[k] for k in ('quantity', 'quantity_as_of', 'price_usd', 'mark_as_of')}
     if session:
@@ -464,24 +468,46 @@ def _prior_unit_close(view, value, asset, pos, measured, at):
     return _session_mark(view, asset, close, pos, measured, at)
 
 
-def _conditional_unit(view, value, asset, pos, measured, at):
+def _conditional_unit(view, value, asset, pos, measured, at, *, quantity=None):
     """Only a forward comparison at an authored net threshold. No current price or exit."""
     from .trading_entry import expired_value
     proof = (view.get('historical_unit_sources') or {}).get(asset)
     observed = value['holding_case']['observation']
     estimate = value['holding_estimate']
     mark = view.get('valuation_marks', {}).get(asset) or {}
-    if (not proof or proof != (value.get('reference') or {}).get('source')
-            or proof not in value.get('evidence', ()) or proof == observed.get('source')
+    reference = value.get('reference')
+    if (not proof or proof not in value.get('evidence', ())
+            or reference is not None and reference.get('source') != proof
             or not estimate.get('horizon') or not estimate.get('premise') or expired_value(estimate, at)
             or not mark.get('received_at') or not mark.get('as_of')
+            or millis(mark['as_of']) >= millis(view['account_window_start'])
             or not millis(view['account_window_start']) <= millis(mark['received_at']) <= millis(at)
             or mark.get('source') != pos.get('mark_source') or mark.get('price') != pos.get('price_usd')
             or not pos.get('mark_as_of') or millis(mark['as_of']) != millis(pos['mark_as_of'])):
         return None
+    if quantity is None:
+        if proof == observed.get('source'):
+            return None
+        inventory = {'quantity_gap': 'WALLET_BALANCE_MISSING'}
+    else:
+        # A fund's signed inventory and the original distribution can
+        # survive the quote. Do not also count its adjusted total return.
+        from .binance_prices import PUBLIC_FUNDS
+        from .trading_quality import _holding_fact
+        frozen = value.get('reference_mark') or {}
+        if (asset not in PUBLIC_FUNDS or frozen.get('currency') != 'USD' or not _holding_fact(value)
+                or (proof == observed.get('source') and observed.get('metric') != 'amount_usd_per_share')):
+            return None
+        if frozen.get('kind') == 'PRIOR_CLOSE':
+            if frozen.get('source') != proof or reference is not None:
+                return None
+        elif (frozen.get('kind') != 'FUND_REGULAR' or not reference
+              or frozen.get('observed_ms') != millis(mark['as_of'])):
+            return None
+        inventory = {'quantity': quantity, 'execution': 'RELEASE_REQUIRED'}
     return _unit_values({'conditional_only': True, 'price_gap': 'NO_CURRENT_MARK',
-                         'quantity_gap': 'WALLET_BALANCE_MISSING', 'inventory_at': measured,
-                         'horizon': estimate['horizon'], 'liquidation_cost_included': False}, estimate)
+                         'inventory_at': measured, **inventory, 'horizon': estimate['horizon'],
+                         'liquidation_cost_included': False}, estimate)
 
 
 def _unit_mark(view, value, required, at):
@@ -493,12 +519,18 @@ def _unit_mark(view, value, required, at):
     if asset not in required or not view.get('account_window_start') or not at:
         return None
     pos = view.get('risk_account', {}).get('cost_account', {}).get('positions', {}).get(asset) or {}
+    quantity = None
     if row.get('gap') == 'WALLET_BALANCE_MISSING':
         change = row.get('component_change') or {}
         if (row.get('quantity') is not None or pos.get('quantity') is not None or pos.get('gap') != row['gap']
                 or change.get('scope') != 'SIGNED_WALLET_INVENTORY' or change.get('gap') != row['gap']):
             return None
         measured = change.get('as_of')
+    elif (not row.get('gap') and asset in (view.get('historical_unit_sources') or {})
+          and 'NO_DIRECT_SPOT_BALANCE' in view.get('sale_capacity', {}).get(asset, {}).get('gaps', ())
+          and not any(asset in (view.get(key) or {}) for key in ('regular_closes', 'matched_account_prints', 'unit_quotes'))
+          and _signed_quantity(row, pos, view['account_window_start'])):
+        measured, quantity = row['as_of'], row['quantity']
     elif (row.get('quantity_basis') == 'WEB_AGGREGATE' and not row.get('gap')
           and (pos.get('quality') or {}).get('quantity', {}).get('status') == 'OBSERVED'
           and not row.get('newer_component_change') and row.get('as_of') == pos.get('quantity_as_of')
@@ -513,6 +545,8 @@ def _unit_mark(view, value, required, at):
             or case.get('state') not in ('INTACT', 'OPEN_RISK', 'IMPAIRED')
             or not _observed_holding_case(value) or estimate.get('currency') != 'USD'):
         return None
+    if quantity is not None:
+        return _conditional_unit(view, value, asset, pos, measured, at, quantity=quantity)
     prior = millis(measured) < millis(view['account_window_start'])
     if prior:
         match = _prior_unit_close(view, value, asset, pos, measured, at)
@@ -750,7 +784,8 @@ def holding_scope(view, selected, *, at, explain=False):
         direct = covered.intersection(value.get('assets', ()))
         closed = covered.intersection(view.get('regular_closes', {}))
         missing = {a for a in direct if holdings[a].get('gap') == 'WALLET_BALANCE_MISSING'}
-        if (missing or direct & closed) and (unit := _unit_mark(view, value, required, at)):
+        historical = direct.intersection(view.get('historical_unit_sources', {}))
+        if (missing or direct & closed or historical) and (unit := _unit_mark(view, value, required, at)):
             by_unit[source_key] = {value['holding_estimate']['asset']: unit}
         quoted = direct - closed - missing if value.get('reference') and value.get('assessment') else set()
         if quoted:
@@ -912,6 +947,11 @@ def holding_questions(discipline, view, inputs, market_end, *, at, scope, member
             if unit and review.get('execution') == 'RELEASE_REQUIRED':
                 execution = {'execution': 'RELEASE_REQUIRED', 'preference': discipline['unit_preferences'][asset]}
                 lookup = '核对本品种签名持仓、可退出渠道与同量费后净额。常规收盘不能当作可卖价。'
+                if (review.get('comparison') or {}).get('conditional_only'):
+                    lookup += '补核本品种当期标价，再按已核份额比较净额与两档持有价值。'
+                    if (asset in view.get('regular_closes', {}) or asset in view.get('unit_quotes', {})
+                            or any(asset in row for row in coverage.get('by_account_mark', {}).values())):
+                        deadlines.append(at)
                 if (holding.get('quantity') != review['comparison'].get('quantity')
                         or 'NO_DIRECT_SPOT_BALANCE' not in view.get('sale_capacity', {}).get(asset, {}).get('gaps', ())):
                     deadlines.append(at)
@@ -1168,9 +1208,9 @@ def holding_discipline(raw, view, selected, scope=None, *, at, db=None, run=None
             asset = review['assets'][0]
             exposure = view.get('economic_exits', {}).get(asset)
             unit = next((group[asset] for group in coverage.get('by_unit', {}).values() if asset in group), None)
-            if unit and unit.get('quantity_gap'):
+            if unit and (unit.get('quantity_gap') or unit.get('conditional_only')):
                 if source['exception']['issue'] == 'EXPOSURE':
-                    raise Conflict(asset + ' 缺份额仅限制数量。按 by_unit 给 UNIT_VALUE、每份净回门槛与条件方向。'
+                    raise Conflict(asset + ' 份额、标价和退出缺口分别核。按 by_unit 给 UNIT_VALUE、每份净回门槛与条件方向。'
                                    '若持有价值和释放价值仍无法排序，给真实经济分歧及两侧依据')
                 source['exit_test'] = {'per_unit': unit}
             elif exposure:
@@ -1351,9 +1391,12 @@ def spot_action(discipline):
         release += '当前受限，须先核释放、到账和同量净价，未计入可用资金。'
     units = discipline.get('unit_preferences', {})
     conditional = ''
+    restricted = {}
     for asset, case in sorted(units.items()):
         direction = '倾向保留' if case['decision'] == 'HOLD' else '倾向减持'
-        if case.get('execution') == 'RELEASE_REQUIRED':
+        if case.get('execution') == 'RELEASE_REQUIRED' and case.get('price_gap') == 'NO_CURRENT_MARK':
+            restricted.setdefault(case['decision'], []).append(f"{asset} {case['minimum_net_per_unit_usd']} 美元")
+        elif case.get('execution') == 'RELEASE_REQUIRED':
             conditional += (f"{asset} {direction}，须先核退出渠道，减持须每份净回至少 "
                             f"{case['minimum_net_per_unit_usd']} 美元。")
         elif case.get('price_gap') == 'NO_CURRENT_MARK':
@@ -1364,6 +1407,11 @@ def spot_action(discipline):
         else:
             conditional += (f"若仍持有 {asset}，{direction}，减持须每份净回至少 "
                             f"{case['minimum_net_per_unit_usd']} 美元。")
+    if restricted:
+        conditional += '已核份额，仍需核实当前报价、退出渠道和费用。'
+        for choice, limits in restricted.items():
+            action_if_met = '倾向持有，达到后重评减持' if choice == 'HOLD' else '达到后才倾向减持'
+            conditional += '每份净回款门槛为' + '、'.join(limits) + '，' + action_if_met + '。'
     if conditional:
         if all(case.get('execution') != 'RELEASE_REQUIRED' for case in units.values()):
             conditional += '钱包未确认数量，'

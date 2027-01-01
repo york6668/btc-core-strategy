@@ -351,7 +351,23 @@ def bind_regular_close(db, symbol, receipt, cutoff, facts, source):
             'close_usd': float(confirmed['price_usd'])}
 
 
-def matched_account_prints(db, snapshot, marks, at, *, historical_sources=None):
+def _account_histories(snapshot, include_funds):
+    mapped = (snapshot.get('bstocks') or {}).get('underlyings') or {}
+    for token, data in snapshot.get('holding_inputs', {}).items():
+        stock = data.get('underlying') or {}
+        asset = stock.get('symbol')
+        listing = mapped.get(token) or {}
+        if (asset and token != asset and listing.get('market') == 'US' and listing.get('symbol') == asset
+                and stock.get('currency') == 'USD'):
+            yield asset, stock, 'EQUITY'
+    if include_funds:
+        for asset, history in (snapshot.get('fund_histories') or {}).items():
+            if (asset in PUBLIC_FUNDS and isinstance(history, dict)
+                    and not history.get('missing_close') and not history.get('session_trade')):
+                yield asset, history, 'ETF'
+
+
+def matched_account_prints(db, snapshot, marks, at, *, historical_sources=None, account_start=None):
     """Value a held US listing at a matching account print, never patch the bar.
 
     The ledger and public history can carry the same provider's timestamped
@@ -359,16 +375,11 @@ def matched_account_prints(db, snapshot, marks, at, *, historical_sources=None):
     These are two reads from one provider. No execution or proxy use.
     """
     result = {}
-    mapped = (snapshot.get('bstocks') or {}).get('underlyings') or {}
-    for token, data in snapshot.get('holding_inputs', {}).items():
-        stock = data.get('underlying') or {}
-        asset, missing = stock.get('symbol'), stock.get('missing_close')
+    for asset, stock, instrument in _account_histories(snapshot, historical_sources is not None):
+        missing = stock.get('missing_close')
         quote = marks.get(asset) or {}
-        listing = mapped.get(token) or {}
         session = missing or stock.get('last_session')
-        if (not session or stock.get('regular_close') or not quote.get('price') or not asset
-                or stock.get('currency') != 'USD' or quote.get('currency') != 'USD'
-                or token == asset or listing.get('market') != 'US' or listing.get('symbol') != asset
+        if (not session or stock.get('regular_close') or not quote.get('price') or quote.get('currency') != 'USD'
                 or quote.get('source') != equity_mark_url(asset)):
             continue
         try:
@@ -382,7 +393,7 @@ def matched_account_prints(db, snapshot, marks, at, *, historical_sources=None):
                 continue
             row, = json.loads(document['content'])['chart']['result']
             meta = row['meta']
-            if (meta['symbol'] != asset or meta['instrumentType'] != 'EQUITY' or meta['currency'] != 'USD'
+            if (meta['symbol'] != asset or meta['instrumentType'] != instrument or meta['currency'] != 'USD'
                     or meta['exchangeTimezoneName'] != 'America/New_York'):
                 continue
             last = row['indicators']['quote'][0]['close'][-1]
@@ -397,10 +408,11 @@ def matched_account_prints(db, snapshot, marks, at, *, historical_sources=None):
             if millis(at) >= millis(printed['valid_until']):
                 # Both original prices identify the same instrument. Export only
                 # its source, never an expired mark, volume or execution price.
-                if historical_sources is not None and not missing:
+                if (historical_sources is not None and not missing
+                        and (not account_start or millis(clock) <= millis(account_start))):
                     historical_sources[asset] = proof
                 continue
-            if not missing and not printed.get('volume_conflict'):
+            if instrument != 'EQUITY' or not missing and not printed.get('volume_conflict'):
                 continue
             result[asset] = {**printed, 'source': proof, 'basis': 'ACCOUNT_VALUE_ONLY',
                              'bar': 'INCOMPLETE' if missing else 'VOLUME_CONFLICT', 'same_provider': True}

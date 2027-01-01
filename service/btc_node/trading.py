@@ -1235,7 +1235,8 @@ def portfolio_holdings(db, account_ref, *, run, snapshots=None):
                                if k in closes or k in view.get('holdings', {}) or k == 'USDT'}
     historical = {}
     if marks := binance_prices.matched_account_prints(db, snapshot, view['valuation_marks'], run['known_at'],
-                                                     historical_sources=historical):
+                                                     historical_sources=historical,
+                                                     account_start=view['account_window_start']):
         view['matched_account_prints'] = marks
     if historical:
         view['historical_unit_sources'] = historical

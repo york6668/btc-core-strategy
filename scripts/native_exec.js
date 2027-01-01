@@ -1312,6 +1312,7 @@
           evidence:result.work?.spot?.conflict_evidence, policies:result.work?.policies,
           sameIndex:result.work?.spot?.comparison_review?.same_index,
           exitTests:result.work?.spot?.assessment_scope?.exit_test,
+          units:result.work?.spot?.assessment_scope?.by_unit,
           economic:result.work?.spot?.economic_exits, marketEnd:result.work?.market_valid_until};
       if (name === 'personal' && params.view === 'work' && result.work?.policies &&
           !result.work.previous && usableMenu(result.changes) && (!params.key || params.key === result.changes.key))
@@ -1929,7 +1930,8 @@
               ['bar','same_provider','volume_conflict','session'])} : {}),
             requires:'minimum_net_per_unit_usd,robustness,report_impact',
             limit:group[asset].conditional_only ?
-              '签名数量和当期标价均缺。若仍持有，按两档持有价值与最低净回款比较条件方向，分别说明差额、费用与改判点。不得沿用历史价格、推断已达门槛或填写数量和 release。' :
+              (group[asset].execution==='RELEASE_REQUIRED' ? '份额已核，无直接退出。' : '签名数量未核，先假定仍持有。')+
+              '缺当期标价。按两档持有价值与每份最低净回款比较条件方向，说明差额、费用与改判点。不得沿用旧价、推断已达门槛或填数量和 release。' :
               group[asset].execution==='RELEASE_REQUIRED' ?
               '已核数量，无直接退出渠道。按本基金两档价值与每份净额门槛比较持有或倾向减持。不填 release 或数量，不能把收盘当作可卖。' :
               (group[asset].execution==='QUANTITY_UNCONFIRMED' ? '本轮未核到签名数量。历史记录只定位品种。' : '本轮钱包未列。') +
@@ -1954,7 +1956,7 @@
           options[0].after_release=comparison;
           if (comparison.challenges_hold) {
             for (const entry of options) {
-              if (!entry.only || entry.only==='HOLD') entry.requires='robustness';
+              if (!entry.requires && (!entry.only || entry.only==='HOLD')) entry.requires='robustness';
             }
           }
         }
@@ -2189,7 +2191,7 @@
           'eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','spot_settlement','prior_quantity_times']),
         next:monthlyMeaning+'同键补差，完整表见 h.choices(p,q,monthly)。' +
-          '补仓逐组核 RIGHTS、CREDIT、EXIT。存量逐项核净退出、最强反证和替代用途。受限查 by_unit。' +
+          '补仓核 RIGHTS、CREDIT、EXIT。存量逐项核净退出、最强反证和替代用途。受限看 spot_options 的 UNIT_VALUE。' +
           '原表 h.sheet(p)。coverage[组].previous 为空仍核 review.prior_ranking 只读档。保护到期看 protection_due.items。'};
     }
 
@@ -5274,7 +5276,12 @@
                 (count>=2 && !['RIGHTS','PRINCIPAL','EXPOSURE'].includes(ex.issue)))
               problem('仅缺少关键标的两项实证或存在本金、权属、敞口本身争议可填 conflict={missing,alternative,balance}。给独立替代取证实际结果',key);
           } else if (!valid(c.more) || !valid(c.less) || c.more===c.less || ![c.more,c.less].some(focus))
-            problem('conflict 两边用本组不同实测键，其中一项须属于未决资产。持有期已入账收益只用于持仓',key);
+            problem(kind==='holding' ?
+              '本项冲突须用持仓自身两项独立实测，不能借用同指数或其他资产。'+
+              (Object.values(context.units || {}).some(group=>group[ex.asset]) ?
+                '已具备 UNIT_VALUE。先按每份两档价值与最低净回门槛比较，分配与含分配回报只能算一项，缺价不等于无法排序' :
+                '先核本品种的两侧得失与替代依据。实测不足再说明直接缺口和独立补证') :
+              'conflict 两边用本组不同实测键，其中一项须属于未决资产。持有期已入账收益只用于持仓',key);
           else if ([c.more,c.less].some(id=>id.endsWith('.holding') &&
             context.evidence?.[id]?.value?.metric==='amount_usd_per_share' &&
             [c.more,c.less].includes(id.split('.')[0]+'.adjusted_return')))
@@ -5902,8 +5909,9 @@
             problems.push(name+' 的 quote 应为本轮完整 assessment。核对来源后可省略由原件绑定，不填价格');
         }
         if (row.decision==='UNRESOLVED' && row.exception?.issue==='EXPOSURE' &&
-            Object.values(scope.by_unit || {}).some(group=>group[row.assets?.[0]]?.quantity_gap))
-          problems.push(name+' 可按 by_unit 比较，份额缺失只限执行。用 UNIT_VALUE 给条件方向和净额门槛，真实价值分歧另核');
+            Object.values(scope.by_unit || {}).some(group=>group[row.assets?.[0]]?.quantity_gap ||
+              group[row.assets?.[0]]?.conditional_only))
+          problems.push(name+' 可按 by_unit 比较。份额、报价及退出限制单列。用 UNIT_VALUE 给条件方向和净额门槛，真实价值分歧另核');
         if (row.basis==='UNIT_VALUE') {
           const unit=scope.by_unit?.[row.source]?.[row.assets?.[0]];
           if (!unit) {
