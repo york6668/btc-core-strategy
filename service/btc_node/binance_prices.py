@@ -1332,12 +1332,18 @@ def spot_book(pair, limit=20, *, sell=False):
     return data, {**receipt, **rules, 'exchange_info': {'content': info, **info_receipt}}
 
 
-def _equity_session(asset):
+NASDAQ_CLOCK = 'https://api.nasdaq.com/api/market-info'
+
+
+def equity_clock():
+    return get(NASDAQ_CLOCK, timeout=2)
+
+
+def _equity_session(asset, session_clock=None):
     """Only a timeout permits using the listed instrument's clock. Neither clock supplies execution prices."""
     zone = ZoneInfo('America/New_York')
-    primary = 'https://api.nasdaq.com/api/market-info'
     try:
-        clock, evidence = get(primary, timeout=2)
+        clock, evidence = equity_clock() if session_clock is None else session_clock.result()
     except (TimeoutError, URLError) as exc:
         if hasattr(exc, 'code') or not isinstance(getattr(exc, 'reason', exc), TimeoutError):
             raise
@@ -1362,7 +1368,7 @@ def _equity_session(asset):
             opens, closes = (datetime.fromtimestamp(t, zone) for t in (start, end))
         except ERRORS as gap:
             raise ValueError('Nasdaq timed out and no current regular-session trade was verified for ' + asset) from gap
-        source = {'primary': primary, 'primary_gap': 'NASDAQ_TIMEOUT', 'trade_at': timestamp(trade)}
+        source = {'primary': NASDAQ_CLOCK, 'primary_gap': 'NASDAQ_TIMEOUT', 'trade_at': timestamp(trade)}
     else:
         data = json.loads(clock)['data']
         if data['mrktStatus'].casefold() not in ('open', 'u.s. trading session'):
@@ -1380,12 +1386,12 @@ def _equity_session(asset):
             'known_at': evidence['received_at'], 'original': clock, **source}
 
 
-def equity_book(asset):
+def equity_book(asset, *, session_clock=None):
     from websocket import create_connection, WebSocketException
 
     if not re.fullmatch('[A-Z][A-Z0-9.-]{0,15}', asset):
         raise ValueError('invalid listed security')
-    session = _equity_session(asset)
+    session = _equity_session(asset, session_clock)
     route = 'nbstream.binance.com/equity/stream?streams=' + asset + '@quote'
     start = stamp()
     try:

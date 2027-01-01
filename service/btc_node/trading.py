@@ -2722,9 +2722,26 @@ def _record_book(db, run, content, receipt, execution_basis, *, instrument, cont
     return evidence
 
 
+def _quote_batch(jobs):
+    """Share only the market clock within one request. Each listing still needs its own original."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import binance_prices as prices
+    quotes, gaps = {}, {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        clock = (pool.submit(prices.equity_clock)
+                 if any(kind == 'equity/' for kind, _, _ in jobs.values()) else None)
+        fetches = {s: pool.submit(read, *args, session_clock=clock) if kind == 'equity/' else pool.submit(read, *args)
+                   for s, (kind, read, args) in jobs.items()}
+        for symbol, future in fetches.items():
+            try:
+                quotes[symbol] = future.result()
+            except prices.ERRORS as exc:
+                gaps[symbol] = type(exc).__name__ + ': ' + str(exc)[:240]
+    return quotes, gaps
+
+
 def _research_books(db, run, requests):
     """Read independent public offers together. Only the writer registers each original."""
-    from concurrent.futures import ThreadPoolExecutor
     from . import binance_prices as prices
     snapshot = material(db, run)
     if snapshot.get('market_binding') or snapshot.get('account_snapshot'):
@@ -2750,16 +2767,46 @@ def _research_books(db, run, requests):
     closes = prices.regular_closes(snapshot, run['known_at'])
     gaps = {s: 'regular session closed. The latest close is for valuation only'
             for s, (kind, _, _) in jobs.items() if kind == 'equity/' and s in closes}
+    quotes, failed = _quote_batch({s: job for s, job in jobs.items() if s not in gaps})
+    books = {s: _record_book(db, run, content, receipt, None, instrument=jobs[s][0] + s)
+             for s, (content, receipt) in quotes.items()}
+    return {'books': books, 'gaps': {**gaps, **failed}}
+
+
+def _fund_books(db, run, release, symbols):
+    """Refresh the selected funds on the personal clock. Keep signed data out of quote requests."""
+    from . import binance_prices as prices
+    from .binance_spot import bound_equity_rule
+    if (not isinstance(symbols, list) or not 1 <= len(symbols) <= len(prices.PUBLIC_FUNDS)
+            or any(s not in prices.PUBLIC_FUNDS for s in symbols) or len(set(symbols)) != len(symbols)):
+        raise ValueError('select distinct USD funds from the current personal worksheet')
+    market, inputs = frozen_market(db, run, with_inputs=True)
+    ref = trading_accounts.run_reference(db, run)
+    if not ref:
+        raise Conflict('bind the account before pricing funds')
+    scope, _ = run_policies(db, run, release, account_ref=ref)
+    account = trading_accounts.snapshot(db, ref)
+    at = run['known_at']
+    closes = prices.regular_closes(material(db, run), at)
+    groups = fund_quote_groups(scope, inputs, {'regular_closes': closes}, at)
+    allowed = {s for group in groups.values() for s in group}
+    quotes, gaps = _quote_batch({s: ('equity/', prices.equity_book, (s,)) for s in symbols if s in allowed})
+    basis = {'market': reference(market), 'run': run['ref']}
     books = {}
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        fetches = {s: pool.submit(read, *args) for s, (_, read, args) in jobs.items() if s not in gaps}
-        for symbol, future in fetches.items():
+    for symbol in symbols:
+        if symbol not in allowed:
+            gaps[symbol] = 'outside the current USD fund comparison window or selected group'
+        elif symbol in quotes:
+            content, receipt = quotes[symbol]
             try:
-                content, receipt = future.result()
-            except prices.ERRORS as exc:
-                gaps[symbol] = type(exc).__name__ + ': ' + str(exc)[:240]
+                info = bound_equity_rule(account, symbol, receipt['requested_at'])
+            except (ValueError, KeyError, TypeError, ArithmeticError):
+                gaps[symbol] = 'cannot verify the instrument rule bound to this account snapshot'
                 continue
-            books[symbol] = _record_book(db, run, content, receipt, None, instrument=jobs[symbol][0] + symbol)
+            if info:
+                receipt['equity_info'] = info
+            source = _record_book(db, run, content, receipt, basis, instrument='equity/' + symbol)
+            books[symbol] = _fund_reading(content, source, receipt)
     return {'books': books, 'gaps': gaps}
 
 
@@ -3076,6 +3123,10 @@ def invoke(db, method, params):
             if params.keys() != {'research_quotes'}:
                 raise ValueError('request public quotes separately from account or execution requests')
             return _research_books(db, run, params['research_quotes'])
+        if 'fund_quotes' in params:
+            if params.keys() != {'fund_quotes'}:
+                raise ValueError('request selected funds separately after binding the account')
+            return _fund_books(db, run, release, params['fund_quotes'])
         if 'basket' in params:
             if params.keys() != {'basket'}:
                 raise ValueError('request a direct basket separately from individual symbols and historical comparisons')
@@ -4787,6 +4838,13 @@ def _current_protection_book(db, run, market, policy_basis):
             'valid_until': stamp(datetime.fromtimestamp(until / 1000, timezone.utc))}
 
 
+def _fund_reading(quote, source, receipt):
+    # Keep the trading calendar and rule originals on the node.
+    session = {k: receipt['regular_session'][k] for k in ('open', 'close')}
+    return {'quote': quote, 'source': source,
+            'receipt': {'received_at': receipt['received_at'], 'regular_session': session}}
+
+
 def _current_fund_books(db, run, snapshot, ready, wanted):
     """Only current personal offers. Reuse cannot advance a price or session clock."""
     from .trading_entry import ask
@@ -4829,10 +4887,7 @@ def _current_fund_books(db, run, snapshot, ready, wanted):
         except (Conflict, ValueError, TypeError, KeyError, ArithmeticError):
             continue
         if now < cutoff:
-            # Keep the trading calendar and rule originals on the node.
-            session = {k: receipt['regular_session'][k] for k in ('open', 'close')}
-            result[asset] = {'quote': quote, 'source': source,
-                             'receipt': {'received_at': receipt['received_at'], 'regular_session': session},
+            result[asset] = {**_fund_reading(quote, source, receipt),
                              'valid_until': stamp(datetime.fromtimestamp(cutoff / 1000, timezone.utc))}
     return result
 

@@ -6166,36 +6166,44 @@
       finally { pricingOperations.delete(operation); }
     }
     async function fundQuotes(label,groups,work,available) {
-      const result = {}, seen = new Map();
+      const selected = [...new Set(groups.flatMap(key=>work.fund_quote_groups[key]))];
+      const now = Date.now(), tag = label+'-funds';
+      const missing = selected.filter(s=>!(Date.parse(available[s]?.valid_until)>now));
+      const batch = missing.length ? await put('book_quote',tag,{fund_quotes:missing}) : {books:{},gaps:{}};
+      const fresh = batch?.books, failed = batch?.gaps;
+      if (!fresh || !failed || typeof fresh!=='object' || typeof failed!=='object' ||
+          Array.isArray(fresh) || Array.isArray(failed) ||
+          Object.keys(fresh).length + Object.keys(failed).length !== missing.length ||
+          missing.some(s=>Object.hasOwn(fresh,s)===Object.hasOwn(failed,s) ||
+            Object.hasOwn(failed,s) && (typeof failed[s]!=='string' || !failed[s].trim())))
+        throw error('UNKNOWN','book_quote','基金取价回执不完整。核原操作 '+tag+'，禁止重发。');
+      const result = {};
       for (const key of groups) {
         const books = {}, sessions = {}, gaps = {}, evidence = [];
         for (const asset of work.fund_quote_groups[key]) {
-          if (!seen.has(asset)) {
-            try {
-              const prior = available[asset];
-              const reuse = prior && Date.parse(prior.valid_until) > Date.now();
-              const item = reuse ? prior : await put('book_quote',label+'-usd-'+asset,{symbol:asset,currency:'USD'});
-              const {source,receipt,quote} = item;
-              let data;
-              try { data=JSON.parse(quote)?.data; } catch {}
-              const {open,close} = receipt?.regular_session || {};
-              const at = Date.parse(receipt?.received_at);
-              if (source?.type !== 'BLOB' || !/^[a-f0-9]{64}$/.test(source.digest) ||
-                  data?.s !== asset || data?.e !== 'quote' || typeof data.ap !== 'string' ||
-                  !Number.isFinite(Number(data.ap)) || !(Number(data.ap)>0) ||
-                  !(Date.parse(open)<=at && at<Date.parse(close)))
-                throw error('UNKNOWN','book_quote','核对原始美元基金凭据、代码、卖价和时段。不要重发。');
-              seen.set(asset,{book:{asset,currency:'USD',source,quote,price:data.ap},
-                              session:{open,close,received_at:receipt.received_at,quote_ms:data.T,
-                                ...(reuse ? {reused_until:prior.valid_until} : {})}});
-            } catch (err) {
-              if (err.state !== 'REJECTED') throw err;
-              seen.set(asset,{gap:err.message});
-            }
+          if (Object.hasOwn(failed,asset)) {
+            gaps[asset]=failed[asset];
+            continue;
           }
-          const leg = seen.get(asset);
-          if (leg.gap) gaps[asset]=leg.gap;
-          else { books[asset]=leg.book; sessions[asset]=leg.session; evidence.push(leg.book.source); }
+          const reuse = !Object.hasOwn(fresh,asset);
+          const {source,receipt,quote,valid_until} = (reuse ? available[asset] : fresh[asset]) || {};
+          let data;
+          try { data=JSON.parse(quote)?.data; } catch {}
+          const {open,close} = receipt?.regular_session || {};
+          const at = Date.parse(receipt?.received_at);
+          if (source?.type !== 'BLOB' || !/^[a-f0-9]{64}$/.test(source.digest) ||
+              data?.s !== asset || data?.e !== 'quote' || typeof data.ap !== 'string' ||
+              !Number.isFinite(Number(data.ap)) || !(Number(data.ap)>0) ||
+              !(Date.parse(open)<=at && at<Date.parse(close)))
+            throw error('UNKNOWN','book_quote','核对原始美元基金凭据、代码、卖价和时段。不要重发。');
+          if (Date.parse(close)<=Date.now() || reuse && !(Date.parse(valid_until)>Date.now())) {
+            gaps[asset]='本轮原报价已到期，重核同组报价后再比较。';
+            continue;
+          }
+          books[asset]={asset,currency:'USD',source,quote,price:data.ap};
+          sessions[asset]={open,close,received_at:receipt.received_at,quote_ms:data.T,
+                           ...(reuse ? {reused_until:valid_until} : {})};
+          evidence.push(source);
         }
         result[key]={books,sessions,evidence,gaps};
       }
@@ -6266,8 +6274,8 @@
           'Use h.choices(p) to read current observations without requesting new quotes.');
       const check = (allowed,current) => {
         if (new Set(funds).size !== funds.length || funds.some(k=>!allowed.funds?.includes(k) ||
-            current?.work.fund_quote_groups[k].some(a=>!/^[A-Z][A-Z0-9-]{0,15}$/.test(a) || label.length+5+a.length>64)))
-          throw error('NOT_SUBMITTED','pricing','funds 只能用本轮 h.selection(p).funds 的不同组键，并给代码预留标签长度。');
+            current?.work.fund_quote_groups[k].some(a=>!/^[A-Z][A-Z0-9-]{0,15}$/.test(a) || label.length+6>64)))
+          throw error('NOT_SUBMITTED','pricing','funds 只能用本轮 h.selection(p).funds 的不同组键，并给批次预留标签长度。');
         if (baskets.some(k=>!allowed.baskets.includes(k)) || new Set(baskets).size !== baskets.length)
           throw error('NOT_SUBMITTED','pricing','baskets 只能从 h.selection(p).baskets 选取，不能重复或用全部成员。当前可选 '+allowed.baskets.join('、'));
         if (Object.entries(amounts).some(([k,values])=>!allowed.monthly.includes(k) ||

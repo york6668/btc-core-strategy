@@ -391,6 +391,9 @@ TRADING_FIELDS = {
     'book_quote': ({'sell': {'const': True, 'type': 'boolean', 'description': 'Only to compare an existing direct spot balance, including an unvalued holding. '
                               'Bind the main account, confirm capacity, then supply symbol and sell=true.'},
                     'symbol': TEXT, 'levels': {'type':'integer','minimum':1,'maximum':5000},
+                    'fund_quotes': {'type': 'array', 'minItems': 1, 'items': TEXT,
+                        'description': 'Distinct USD symbols in the current personal fund_quote_groups after market '
+                                       'and account binding. Request alone. Each item has its own book or gap.'},
                     'research_quotes': {'type': 'array', 'minItems': 1, 'maxItems': 16,
                         'description': 'Public comparison before market adoption only. Request separately from other fields. '
                                        'One original per symbol. Check gaps separately. Use currency USD for a listed '
