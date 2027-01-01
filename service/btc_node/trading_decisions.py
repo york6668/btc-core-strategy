@@ -890,6 +890,10 @@ _BOOK_DIRECTION = re.compile(
 _BOTH_AMOUNTS = re.compile(
     r'(?:两个?|双)现货计价分别(?P<side>净买|净卖)(?:入|出)?(?:约)?[\d,.]+(?:万|亿)?(?P<first>USDT|USDC)'
     r'(?:和|、|与)(?:约)?[\d,.]+(?:万|亿)?(?P<second>USDT|USDC)')
+_SIGNED_NET = re.compile(
+    r'主动(?:成交)?净额(?:分别)?(?:为|[:：])?(?P<first>USDT|USDC)[:：]?(?P<a>[+−-]\d+(?:\.\d+)?)'
+    r'(?:万|亿|千)?[、，,/和与](?P<second>USDT|USDC)[:：]?(?P<b>[+−-]\d+(?:\.\d+)?)(?![.\d%％])')
+_SHORT_WINDOW = re.compile(r'末段|尾段|短窗')
 _AS_OF_CLOSE = re.compile(r'^截至(\d{1,2})[:：](\d{2})(JST|UTC)的?[^，,]*[，,](?=(?:末|最后)(?:十五|五|15|5)分钟)')
 _SPOT_TIME = re.compile(r'(?<!\d)(\d{1,2})(?:[:：](\d{2}))?[-–—到至](\d{1,2})(?:[:：](\d{2}))?时?(JST|UTC)(?![A-Z])')
 _AFTER_CLOSE = re.compile(r'(?:(?<!\d)(?P<hour>\d{1,2})时(?P<zone>JST|UTC)?后(?:首|头)|'
@@ -900,7 +904,7 @@ _SPOT_QUALIFIER = re.compile(r'(?:若|如果|除非|假如|一旦|假设|尚待|
 def _named_book_window(before, cutoff):
     # A correction can cite a different interval on the same line. Never
     # compare it with current receipts. Do not guess a zone or a prior date.
-    if (_SPOT_QUALIFIER.search(before) or re.search(r'日线|昨日|月\d+日|周线|短窗|曾经', before)
+    if (_SPOT_QUALIFIER.search(before) or re.search(r'日线|昨日|月\d+日|周线|曾经', before)
             or re.search(r'合约|永续|杠杆', re.split(r'[，,]', before)[-1])):
         return
     if cutoff and (clock := _AS_OF_CLOSE.match(before)):
@@ -941,6 +945,8 @@ def _named_book_window(before, cutoff):
         offset = (60 * (h2 - end.hour) + m2 - end.minute) % 1440
         if minutes not in (60, 15, 5) or offset > 60:
             return
+        if minutes == 60 and _SHORT_WINDOW.search(before[match.end():]):
+            return 'AMBIGUOUS'
         target = str(minutes) + 'm'
         if spans and _named_book_window(before[:match.start()] + before[match.end():], None) != target:
             return
@@ -953,6 +959,12 @@ def _named_book_window(before, cutoff):
         return 'UNANCHORED'
     if re.search(r'\d+[:：]\d+|\d+[-–—到至]\d+|\d+日', before):
         return
+    # Opposite directions are possible at five and fifteen minutes. An
+    # unsized tail is neither a claim about the whole hour nor a reason
+    # to choose one of those windows on the author's behalf.
+    if _SHORT_WINDOW.search(before) and (not spans or (
+            spans[-1].group('hour') is not None and _SHORT_WINDOW.search(before[spans[-1].end():]))):
+        return 'AMBIGUOUS'
     if not spans or spans[-1].group('hour') in ('', '一', '1'):
         return '60m'
     return {'五': '5m', '5': '5m', '十五': '15m', '15': '15m',
@@ -991,6 +1003,15 @@ def spot_claims(result, cutoff=None, *, thesis_reviews=None):
 
 
 def _spot_sentence(key, sentence, cutoff):
+    for match in _SIGNED_NET.finditer(sentence):
+        before = sentence[:match.start()]
+        if (match['first'] == match['second'] or re.match(r'(?:时|才|则|后再)', sentence[match.end():])
+                or not (_SPOT_TIME.search(before) or '现货' in before)
+                or not (span := _named_book_window(before, cutoff))):
+            continue
+        a, b = (Decimal(match[k].replace('−', '-')) for k in ('a', 'b'))
+        if a and b:
+            yield key, span, {match['first']: 1 if a > 0 else -1, match['second']: 1 if b > 0 else -1}
     for match in _BOTH_AMOUNTS.finditer(sentence):
         if (match['first'] != match['second'] and not re.match(r'(?:时|才|则|后再)', sentence[match.end():])
                 and (span := _named_book_window(sentence[:match.start()], cutoff))):

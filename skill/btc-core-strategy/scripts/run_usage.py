@@ -307,6 +307,28 @@ def _tool_texts(value):
         yield value
 
 
+def command_cut(value):
+    """Count a returned shell receipt, not a quoted diagnostic in file contents."""
+    def limited(item):
+        if not isinstance(item, dict):
+            return False
+        if item.get('status') == 'fulfilled' and isinstance(item.get('value'), dict):
+            item = item['value']
+        return ('wall_time_seconds' in item and ('exit_code' in item or 'session_id' in item)
+                and isinstance(item.get('output'), str) and output_cut(item['output']))
+
+    for body in _tool_texts(value):
+        if 'Warning: truncated output (original token count:' not in body:
+            continue
+        try:
+            data = json.loads(body)
+        except (ValueError, RecursionError):
+            continue
+        if any(limited(item) for item in (data if isinstance(data, list) else [data])):
+            return True
+    return False
+
+
 # A string check on a helper may only return a boolean. Count a source
 # display once per cell, and only if an actual helper header was returned.
 _HELPERS = (r'pricing(?:Menu)?|contribution|tactical|books|compare|monthly|choices|entryCosts|'
@@ -395,7 +417,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
     briefing_calls, repeats = set(), set()
     helper_lookups, source_displays = set(), set()
     entry_pages = {}
-    cut_calls = set()
+    cut_calls, command_cuts = set(), set()
     active_call_id = None
     turns = {}; active_turn = None; inherited_turns = set()
     unattributed = dict(model_roundtrips=0, **{key: 0 for key in FIELDS})
@@ -609,6 +631,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                     cut_calls.add(call_id)
                     if calls[call_id]:
                         turn(calls[call_id])['cut_calls'] += 1
+                if call_id in calls and command_cut(p.get('output')):
+                    command_cuts.add(call_id)
                 if (call_id in short_exec_calls and call_id not in short_exec_yields
                         and exec_yielded(p.get('output'))):
                     short_exec_yields.add(call_id)
@@ -644,7 +668,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                 completed=complete, completed_at=completed_at, failed_or_interrupted=bool(aborted - completed),
                 error_counts=dict(errors), error_occurrences=error_occurrences, control_occurrences=control_occurrences,
                 pricing_cells=len(pricing_cells), entry_guide_cells=len(repeats),
-                helper_source_cells=len(source_displays),
+                helper_source_cells=len(source_displays), command_cut_cells=len(command_cuts),
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
                 wait_calls=waits, short_wait_calls=short_waits, compactions=compactions, **diagnostics(waits),
                 short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields), cut_calls=len(cut_calls),
@@ -1005,6 +1029,7 @@ def _rework(costs):
                 stages.setdefault(stage.group(1) + '/' + stage.group(2), set()).add(key)
     return {'failed_calls': len(failed), 'stage_calls': {k: len(v) for k, v in sorted(stages.items())},
             'pricing_cells': sum(cost.get('pricing_cells', 0) for cost in costs),
+            'command_cut_cells': sum(cost.get('command_cut_cells', 0) for cost in costs),
             'entry_guide_cells': sum(cost.get('entry_guide_cells', 0) for cost in costs),
             'helper_source_cells': sum(cost.get('helper_source_cells', 0) for cost in costs)}
 
@@ -1074,6 +1099,8 @@ def recent_execution(config, current):
         counts['首次等待太短，后续单元保留首行 90000。提前完成会立即返回'] += signals['short_exec_yields']
     if signals.get('cut_calls'):
         counts['存在原生输出截断。保留首行 32000，先读当前阶段合并视图，只补被截掉的必要字段'] += signals['cut_calls']
+    if rework.get('command_cut_cells'):
+        counts['内层命令输出有截断，核原命令预算和所缺段落。入口只输出本次状态和同版 guidance，勿重做 enter'] += rework['command_cut_cells']
     if rework.get('entry_guide_cells'):
         counts['原文各页已输出后又请求整页或整份文件。核实际可见的缺段，按需补读'] += rework['entry_guide_cells']
     if rework.get('helper_source_cells'):
@@ -1082,7 +1109,7 @@ def recent_execution(config, current):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],
             '有错误的调用数': rework['failed_calls'], '分环节调用数': rework['stage_calls'],
-            '含比价请求的单元数': rework['pricing_cells'],
+            '含比价请求的单元数': rework['pricing_cells'], '内层命令截断单元数': rework.get('command_cut_cells'),
             '未完成': sample['trigger_counts']['incomplete_or_failed'],
             '重复错误': signals['repeated_errors'], '短等待': signals['short_wait_calls'],
             '首次限一秒内': signals.get('short_exec_calls'), '其中提前返回': signals.get('short_exec_yields'),

@@ -655,6 +655,14 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence, *, chosen=Non
         if message := _spot_preference(unit, chosen, runner, higher, lower, change):
             result['preference']['summary'] = message
     summary = _monthly_spot_summary(base, unit, differences)
+    if preview:
+        # Every leg here settles in the same quote currency. The charge
+        # already reduces received quantity. Only a fully priced path has
+        # a total, including the no-purchase path with no charged legs.
+        result['entry_fees'] = {
+            key: dec._amount_text(sum((Decimal(leg['entry_fee']) for leg in path['legs'].values()), Decimal(0)))
+            for key, path in amounts.items() if 'spent' in path and not path.get('gaps')
+        }
     if preview and summary and books:
         result['summary_until_ms'] = min(b['book_until_ms'] for b in books.values())
     return {**result, 'valuation_gaps': value_gaps, 'valuation_fx': marks,

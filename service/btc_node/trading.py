@@ -758,8 +758,10 @@ def spot_claim_check(db, snapshot, refs, proposed, known_at, *, run=None, additi
     # A directional claim without a complete matched window must also
     # be visible to the post-run audit. Never infer zero or a direction.
     for field, span, _ in claims:
-        if span == 'UNANCHORED':
-            gap = field + ' 后续短窗缺明确起止。按原件写 HH:MM–HH:MM JST 或 UTC，勿借用整点前的净额'
+        if span in ('UNANCHORED', 'AMBIGUOUS'):
+            gap = field + (' 后续短窗缺明确起止。按原件写 HH:MM–HH:MM JST 或 UTC，勿借用整点前的净额'
+                           if span == 'UNANCHORED' else
+                           ' 末段或短窗未指明时长。按 spot_intervals 写确切起止和时区，不能推作整小时或任选一档')
             if gap not in problems:
                 problems.append(gap)
             continue

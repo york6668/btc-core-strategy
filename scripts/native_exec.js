@@ -1974,7 +1974,8 @@
           '比较定投现价时，monthly.current.summary 仅核足额相对各档。半档与留现看 monthly.partial_minus_cash[金额].loss_test，未估腿同价看 if_flat。费前看 monthly.before_costs。gap 只写缺口、影响与改判依据。'+
           '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 groups[组].monthly.unpriced，未给时核 gap。'+
           '各组 entry_cost_basis 为 QUOTED 时看 entry_test.quoted_exit.cash_comparison，REFERENCE 看 entry_test.fee_reference，UNAVAILABLE 保留缺口。'+
-          'monthly.allocation 为本组 policy_paths 中各档资产和留现。无需重取同批报价。'+
+          'monthly.allocation 列各档资产和留现。monthly.period 是参考估值天数或复核时点。monthly.current.entry_fees 是同币各档买入费估算，已从到账量扣，不再减现金。'+
+          '退出费另按情景说明，缺价不填零。各腿、费率和凭据在 x.assembly.groups[组].monthly。同批不重取。'+
           'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
           '完整选项、原件与盘口取 h.choices(p,q,monthly)。从 x.decision 合读时，portfolio 已列本批成员、观测键和复评。只读 updates 才按需另取组合页。'};
@@ -2169,6 +2170,18 @@
           '按需从 h.sheet(p) 展开同一份原表，可复用的原决定见 coverage[组].previous。其为空时仍核 coverage[组].review.prior_ranking 的只读条件档。独立保护到期看 protection_due.items。'};
     }
 
+    function monthlyCharges(current,detail=false) {
+      const summary=pick(current,['currency','as_of','entry_fees','exit_assumption','cash_assumption',
+        'summary_until_ms','gap','gaps']);
+      if (!detail) return copy(summary);
+      const rates=Object.fromEntries(Object.entries(current.books || {}).map(([asset,book])=>
+        [asset,pick(book,['observed_ms','taker_pct','fee_as_of','entry_fee_by_path'])]));
+      const by_path=Object.fromEntries(Object.entries(current.paths || {}).map(([amount,path])=>
+        [amount,{...pick(path,['gaps']),legs:Object.fromEntries(Object.entries(path.legs || {}).map(([asset,leg])=>
+          [asset,pick(leg,['entry_fee','net_quantity'])]))}]));
+      return copy({...summary,...(Object.keys(rates).length ? {rates} : {}),
+        ...(Object.keys(by_path).length ? {by_path} : {})});
+    }
     function comparisonView(study,screen) {
       const monthly=study || {},scenario=monthly.reference_scenarios || {};
       const current=monthly.current_spot || {}, tested={};
@@ -2211,8 +2224,7 @@
         unpriced:scenario.unpriced || screen.unpriced,
         ...pick(monthly,['gap','increment_tests']),...pick(scenario,['gaps']),
         ranking_sources:Object.keys(monthly.ranking_sources || {}),
-        current:{...pick(current,['gap','gaps','valuation_gaps','exit_assumption','cash_assumption',
-                                  'summary','summary_until_ms']),full_minus}};
+        current:{...monthlyCharges(current),...pick(current,['valuation_gaps','summary']),full_minus}};
     }
 
     function entryView(priced) {
@@ -2746,6 +2758,23 @@
         prior_topup_sources:view.work.prior_topup_sources || {},comparison_basis:view.work.comparison_basis,
         member_review:'定投用 prior_ranking 核同一计划日的最强备选和条件档。首选不变但备选金额或条件金额变化时，核原条件去留和证据，在 member_reviews 用 REVISE 说明经济理由。用本次各组 recovery.basis.source 对照 prior_topup_sources，换关键产品时仅对实际改变的成员复核 REVISE 并说明依据。确实不能排序才留 UNRESOLVED。历史来源只用于对照。复用只用 CONTINUE、READY 或 UNRESOLVED。'};
     }
+    // spot_net_quote is computed over complete pairs ending at the
+    // requested close. A later observation need not end at market_cutoff.
+    function spotIntervals(window) {
+      const {start,end,step_seconds:step}=window.requested || {};
+      const first=Date.parse(start),stop=Date.parse(end);
+      if (![300,3600].includes(step) || ![start,end].every(t=>/(?:Z|[+-]\d\d:\d\d)$/.test(t)) ||
+          !(first<stop) || stop%(step*1000)) return {};
+      const local=ms=>new Date(ms+9*3600000).toISOString().slice(11,16);
+      const spans={};
+      for (const [label,pair] of Object.entries(window.spot_net_quote || {})) {
+        if (!(step===300 ? ['5m','15m','60m'] : ['60m']).includes(label)) continue;
+        const from=stop-parseInt(label,10)*60000;
+        if (from<first || !['USDT','USDC'].every(k=>pair?.[k]!=null)) continue;
+        spans[label]=local(from)+'–'+local(stop)+' JST';
+      }
+      return Object.keys(spans).length ? {spot_intervals:spans} : {};
+    }
     // Only project the reading copy. Keep timestamps as keys and retain
     // nulls, the exact source mapping and every venue-specific column.
     function windowTables(window,layout='table') {
@@ -2781,7 +2810,8 @@
             s.times.length===times.length && s.times.every((at,i)=>at===times[i]) &&
             !Object.hasOwn(s,'all_rows') ? {...omit(s,['times']),all_rows:true} : s)} : {})};
       };
-      return {...window,venues:Object.fromEntries(Object.entries(window.venues).map(([k,v])=>[k,table(v)]))};
+      return {...window,...(layout==='table' ? spotIntervals(window) : {}),
+        venues:Object.fromEntries(Object.entries(window.venues).map(([k,v])=>[k,table(v)]))};
     }
     function clockRows(part,step) {
       // Display only. Use actual keys, including holes and mismatched
@@ -3082,7 +3112,7 @@
         // quote rows, valuation requirements and prior fund-flow table are on work.
         const extra = addition && {observations:full ? addition.observations : addition.observations.map(w=>windowTables(w)),
           quote_gaps:addition.gaps,matched_books:Object.keys(addition.books || {}),macro:addition.checks.macro,
-          writing:addition.checks.writing,expand:'flow 是主动净额，非申赎。spot_net_quote 分列同截止两计价净额。整点前注明小时或末五、十五分钟。整点后写原件起止 HH:MM–HH:MM JST 或 UTC。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
+          writing:addition.checks.writing,expand:'flow 是主动净额，非申赎。spot_net_quote 分列两计价净额，按同键 spot_intervals 核起止。每处判断都写明时窗，不能只写末段。整点后写 HH:MM–HH:MM JST 或 UTC。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
             '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
             '宏观原表、时点与完整引用在 supplement.macro.originals。已读无变化不重取。'};
         if (stage==='changes') {
@@ -4754,7 +4784,9 @@
         if (!priced) continue;
         const m=priced.monthly[name], q=priced.q.groups?.[name];
         row.monthly=!m ? {selected:false} : m.gap ? {gap:m.gap} :
-          {amounts:Object.keys(m.policy_paths || {}),...(m.evidence ? {evidence:copy(m.evidence)} : {})};
+          {amounts:Object.keys(m.policy_paths || {}),...(m.evidence ? {evidence:copy(m.evidence)} : {}),
+            period:m.reference_scenarios?.period ?? policy.planning_screen?.period,
+            matched_days:policy.planning_screen?.price_windows?.days,current:monthlyCharges(m.current_spot || {},true)};
         const cost=entryCosts({entry_test:groupEntry(w,priced.q,name)});
         const first=cost.basis==='QUOTED' && cost.comparison;
         const lot=first?.amount && first?.countercase?.net_minus_cash!=null && first?.scenarios?.ADVERSE?.net_minus_cash!=null &&
@@ -4773,7 +4805,10 @@
         ...(Number.isSafeInteger(personal.changes.expires_ms) && personal.changes.expires_ms<=Date.now() ? {expired:true} : {}),groups,topup,
         pricing:'s=await h.pricingMenu()，按需 x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true})。'+
           'x.p 是本批个人表，x.q 和 x.monthly 已含所选比较。无需另调 books、compare 或 monthly。'+
-          (priced ? '先核有效期及 x.updates.groups[组]。补仓费用看 h.entryCosts(x.updates.groups[组])，REFERENCE 只作历史参照。' : '本页仅列当前工作表，未取价。'),
+          (priced ? '核有效期及 x.updates.groups[组]。定投 monthly.period 按天数或复核时点，matched_start 按 matched_days 天。'+
+            'current.entry_fees 按金额给同币买入费估算，by_path 分腿。已扣到账量，不再扣现金。缺档核 gaps。'+
+            'SAME_TAKER_RATE 只是假设退出费率，逐情景写 costs 和依据，净回报已扣的不重复扣。'+
+            '补仓另看 h.entryCosts(x.updates.groups[组])，REFERENCE 只作历史参照。' : '本页仅列当前工作表，未取价。'),
         contribution:'h.contribution(x.p,组,定投判断,x.monthly[组]) → decisions 的一个完整成员。绑定计划日、market_refs 和已取凭据。部分金额给 amount_basis，比较更小金额和足额。'+
           'case_basis 看本组同名风险键。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
         tactical:'h.tactical(x.p,组,本组补仓判断,x.q) → 对应补仓成员的 result.topup.groups[组]。'+
@@ -6376,8 +6411,8 @@
             catch (e) { summary.daily={day:terminal.review_day,read_error:String(e.message).slice(0,240)}; }
           }
           if (inspection.open_findings?.some(x=>x.remaining?.length))
-            summary.verify='先跳过 deferred_scopes 中的编号。NEEDS_PRIOR_RECOVERY 要等恢复后的下一独立轮。'+
-              '其余只核本轮实际覆盖的首项。逐项 await h.verify(编号,remaining[0],原错和本轮核验依据)，单项退回不影响其他独立项。';
+            summary.verify='从这份回执核首项原文。h.finished() 只留 remaining_count，不含 remaining。先跳过 deferred_scopes 中的编号。'+
+              '其余只核本轮实际覆盖的首项，恢复后须独立观察。在下一单元对各项分别 try {text(await h.verify(编号,首项原文,原错和本轮核验依据))} catch(e){text(String(e))}。';
           return {...result,terminal:summary,...(notification ? {notification} : {})};
         }
       }
@@ -6459,7 +6494,7 @@
       if (done.state !== 'COMPLETED' || receipt?.status !== 'FINISHED' ||
           receipt.run_id !== pin.run_id || receipt.commit !== pin.commit || !receipt.finished_at)
         return {assessment,finished:null,operation:pick(done,['key','state','session_id','exit_code'])};
-      return {assessment,finished:true,receipt,...(done.terminal?.daily ? {daily:done.terminal.daily} : {})};
+      return {assessment,finished:true,receipt,...pick(done.terminal || {},['daily','verify'])};
     }
     return {
       open, get, put, fields, guide, spec, sheet, choices, entryCosts, crosscheck, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, marketAndPersonal, hedge, hedgeAndReviews, portfolio, portfolioAndChecks, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
