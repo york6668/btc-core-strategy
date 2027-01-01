@@ -139,7 +139,35 @@ def _completed_stages(db, run_ref):
     return stages
 
 
-def _is_protection_reassessment(previous, current):
+def _protection_evidence(db, plan, ref):
+    """Read the exact decision and its original book, never the later current book."""
+    from . import trading_decisions, trading_hedge
+    row = trading_decisions._bound_record(Entities(db), ref)
+    data = row['payload']
+    basis = data['account_basis']
+    if (row['source_ref'] != plan['source_ref'] or data['market'] != plan['payload']['market']
+            or row['known_ms'] > plan['known_ms'] or not basis.get('snapshot') or not basis.get('basis')):
+        return None
+    result = data['result']
+    quote = result['unit_assessment']['decision_quote']
+    source = quote['source']
+    digest = source['digest']
+    if source.get('type') != 'BLOB' or not isinstance(digest, str) or len(digest) != 64:
+        return None
+    meta = db.metadata('trading.public.' + digest) or {}
+    if (meta.get('execution_basis') != {'market': data['market'], 'run': row['source_ref']}
+            or meta.get('digest') != digest or not meta.get('direct_book_receipt')):
+        return None
+    evidence = db.value(digest)
+    book = trading_hedge.book(evidence['content'], meta['direct_book_receipt'])
+    if (evidence['url'] != trading_hedge.binance_prices.BTC_PERPETUAL_BOOK or
+            quote != {**book, 'source': source} or millis(book['received_at']) > row['known_ms']):
+        return None
+    return {'basis': (data['policy']['basis'], basis['basis'], basis['snapshot']),
+            'decision': result['decision'], 'book': book}
+
+
+def _is_protection_reassessment(db, previous, current):
     before, after = previous['payload'], current['payload']
     revision = after.get('revision') or {}
     previous_ref = {key: previous.get(key) for key in ('kind', 'object_id', 'version', 'digest')}
@@ -150,16 +178,25 @@ def _is_protection_reassessment(previous, current):
     old_review, new_review = before.get('protection_review') or {}, after.get('protection_review') or {}
     old_hedge, new_hedge = old_review.get('decision') or {}, new_review.get('decision') or {}
     old_choice, new_choice = before.get('choice') or {}, after.get('choice') or {}
-    return (old_review.get('status') == new_review.get('status') == 'CURRENT'
-            and old_hedge.get('kind') == new_hedge.get('kind') == 'PLAN'
-            and old_hedge.get('object_id') == new_hedge.get('object_id') == 'trading/personal/existing-position'
-            and isinstance(old_hedge.get('version'), int) and isinstance(new_hedge.get('version'), int)
-            and old_hedge['version'] < new_hedge['version']
-            and bool(old_hedge.get('digest') and new_hedge.get('digest'))
-            and old_hedge['digest'] != new_hedge['digest']
-            and old_choice.get('response_needed') is not new_choice.get('response_needed')
-            and isinstance(new_choice.get('response_needed'), bool)
-            and bool(new_choice.get('risk')) and old_choice.get('risk') != new_choice['risk'])
+    if (old_review.get('status') != 'CURRENT' or new_review.get('status') != 'CURRENT'
+            or any(ref.get('kind') != 'PLAN' or ref.get('object_id') != 'trading/personal/existing-position'
+                   or type(ref.get('version')) is not int or not ref.get('digest') for ref in (old_hedge, new_hedge))
+            or old_hedge['version'] >= new_hedge['version'] or old_hedge['digest'] == new_hedge['digest']
+            or not isinstance(old_choice.get('response_needed'), bool)
+            or not isinstance(new_choice.get('response_needed'), bool)
+            or old_choice['response_needed'] == new_choice['response_needed']
+            or any(not new_choice.get(k) or old_choice.get(k) == new_choice[k] for k in ('risk', 'preferred'))
+            or before.get('spot_discipline') != after.get('spot_discipline')):
+        return False
+    try:
+        old = _protection_evidence(db, previous, old_hedge)
+        new = _protection_evidence(db, current, new_hedge)
+        return bool(old and new and old['basis'] == new['basis'] and old['decision'] != new['decision']
+                    and old['book']['update_id'] != new['book']['update_id']
+                    and millis(new['book']['observed_at']) > previous['known_ms'])
+    except (Conflict, ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
+        # A missing original is not proof of a legitimate second adoption.
+        return False
 
 
 def _repeated_adoption(db, run_ref, stages):
@@ -195,7 +232,7 @@ def _repeated_adoption(db, run_ref, stages):
                     continue
             chain.append(identity(req['method'], run_ref, row['request_digest'], row['result_digest']))
             if prior is not None:
-                if phase == 'portfolio_decision' and _is_protection_reassessment(prior_record, item):
+                if phase == 'portfolio_decision' and _is_protection_reassessment(db, prior_record, item):
                     protection_reassessments += 1
                 for key in ('market', 'decisions', 'choice', 'spot_discipline', 'decision_review',
                             'member_reviews', 'evaluation', 'primary', 'alternatives', 'interactions',
@@ -409,6 +446,8 @@ def inspect_run(db, *, run_ref):
     if observed and 'inspection' not in observed:
         observed['inspection'] = {'errors': sorted(set(issues)), 'findings': opened,
                                   'checked_at': stamp(), 'release': pin['commit']}
+        if adoption_review:
+            observed['inspection']['adoption_review'] = adoption_review
         earlier = _earlier_observations(db, state['runs'][day], run_ref)
         if earlier is not None:
             observed['inspection']['earlier'] = earlier
@@ -917,11 +956,23 @@ def daily_scope(snapshot, comparison):
         outcomes.update(v['outcome'] for v in marks if v.get('outcome'))
         benchmarks.update(v['benchmark'] for v in marks if v.get('benchmark'))
         duplicates = [key for key in ('market', 'portfolio_decision') if stages.get(key, {}).get('count', 0) > 1]
+        # Retain every duplicate count. A later daily review cannot reconstruct
+        # a missing post-finish inspection or infer a cause from revision text.
+        checked = (inspection or {}).get('adoption_review', {}).get('portfolio_decision', {})
         if duplicates:
-            blocked.add('personal_allocation')
+            count = adopted.get('count', 0)
+            if (duplicates != ['portfolio_decision'] or checked.get('count') != count
+                    or checked.get('comparison') != 'SAME_MARKET_AND_MEMBERS'
+                    or checked.get('protection_reassessments') != count - 1
+                    or not adopted.get('proof') or checked.get('last_proof') != adopted['proof']
+                    or 'REPEATED_ADOPTION' in (inspection or {}).get('errors', ())):
+                blocked.add('personal_allocation')
         if gaps or duplicates or (inspection or {}).get('errors'):
             exceptions.append({'registered_ms': row['registered_ms'], 'gaps': sorted(gaps),
-                               'duplicates': duplicates, 'inspection_errors': (inspection or {}).get('errors')})
+                               'duplicates': duplicates, 'inspection_errors': (inspection or {}).get('errors'),
+                               **({'portfolio_adoptions': checked['count'],
+                                   'protection_reassessments': checked['protection_reassessments']}
+                                  if 'protection_reassessments' in checked else {})})
     if not snapshot['complete_receipts']:
         blocked.add('report_delivery')
     verified = snapshot.get('maintenance') or {}

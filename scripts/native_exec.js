@@ -2128,7 +2128,7 @@
       for (const [name,c] of Object.entries(work.coverage || {})) {
         const policy=c.policy || {},screen=policy.planning_screen || {};
         rows[name]={...pick(c,['expected_version','review','comparison','previous']),
-          ...pick(policy,['kind','planned_date','budget','currency','funding_check','risk_sources','baskets','in_month_window']),
+          ...pick(policy,['kind','planned_date','calendar','budget','currency','funding_check','risk_sources','baskets','in_month_window']),
           ...pick(policy.inputs || {},['weights','purpose','constraints']),
           ...monthlyEvidence(screen),
           ...pick(screen,['measured_risk_sources','bounded_stress_sources','increment','gap',
@@ -4949,7 +4949,7 @@
         if (policy?.kind==='TOPUP') topup[name]=Object.keys(policy.baskets || {});
         if (policy?.kind!=='MONTHLY') continue;
         const routes=monthlyRoutes(policy.planning_screen || {});
-        const row=groups[name]={...pick(policy,['planned_date','currency']),...contributionBinding(w,policy),
+        const row=groups[name]={...pick(policy,['planned_date','calendar','currency']),...contributionBinding(w,policy),
           ranking:copy(pick(routes,['risk_tradeoff','bounded','net_cases','matched','impaired']))};
         if (!priced) continue;
         const m=priced.monthly[name], q=priced.q.groups?.[name];
@@ -4980,7 +4980,7 @@
             'SAME_TAKER_RATE 只是假设退出费率，逐情景写 costs 和依据，净回报已扣的不重复扣。'+
             '补仓另看 h.entryCosts(x.updates.groups[组])，REFERENCE 只作历史参照。' : '本页仅列当前工作表，未取价。'),
         contribution:'h.contribution(x.p,组,定投判断,x.monthly[组]) → decisions 的一个完整成员。绑定计划日、market_refs 和已取凭据。部分金额给 amount_basis，比较更小金额和足额。'+
-          'case_basis 看本组同名风险键。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
+          'comparison_at_price.checkpoint 用带时区的 ISO 时刻，按本组 calendar 晚于计划日。case_basis 看本组同名风险键。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
         tactical:'h.tactical(x.p,组,本组补仓判断,x.q) → 对应补仓成员的 result.topup.groups[组]。'+
           '按实际方法选 recovery.basis，补仓成员另列实际 market_refs。sizes 只选已测档，partial_books 不代表整组可买。'+
           '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。'+

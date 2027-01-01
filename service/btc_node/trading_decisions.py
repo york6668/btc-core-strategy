@@ -1610,6 +1610,38 @@ def _dated_scenario(case, policy, horizon):
         'from':start, 'to':row['to'], 'days':days, 'basis':'MATCHED_CHANGES_UNCHANGED_FX'}
 
 
+def monthly_checkpoint(value, policy, planned_date):
+    """Use the same policy-local date on the draft and the adopted comparison."""
+    if value is None or value == '':
+        return None
+    message = ('comparison_at_price.checkpoint 用带时区的 ISO 日期时间。'
+               '持有期写 holding_period，收益期限写 horizon')
+    if not isinstance(value, str):
+        raise ValueError(message)
+    # The host's Python 3.9 accepts only extended ISO dates, times and offsets.
+    # Expand the compact spellings the service accepts, without inferring any zone.
+    match = re.fullmatch(r'(\d{4}-\d{2}-\d{2}|\d{8})[Tt ](\d{2}(?::\d{2}(?::\d{2})?)?|\d{4}|\d{6})'
+                         r'(?:[.,](\d+))?(Z|[+-]\d{2}(?::?\d{2})?)', value)
+    if match:
+        day, clock, fraction, zone = match.groups()
+        if len(day) == 8:
+            day = f'{day[:4]}-{day[4:6]}-{day[6:]}'
+        if ':' not in clock:
+            clock = ':'.join(clock[i:i+2] for i in range(0, len(clock), 2))
+        if len(zone) in (3, 5):
+            zone = zone[:3] + ':' + (zone[3:] or '00')
+        value = day + 'T' + clock + ('.' + fraction if fraction else '') + zone
+    try:
+        point = utc(value)
+    except (ValueError, OverflowError):
+        raise ValueError(message) from None
+    if not planned_date or not policy.get('calendar'):
+        raise ValueError('comparison_at_price.checkpoint 缺本组计划日或政策时区，先核当期定投安排')
+    if point.astimezone(ZoneInfo(policy['calendar'])).date().isoformat() <= planned_date:
+        raise ValueError(f"comparison_at_price.checkpoint 按本组 {policy['calendar']} 时区须晚于计划日 {planned_date}")
+    return point.isoformat()
+
+
 def _basket_comparison(raw, policy, judgement):
     from .trading_comparison import monthly_outcomes, monthly_paths
     if not isinstance(raw, dict):
@@ -1618,11 +1650,9 @@ def _basket_comparison(raw, policy, judgement):
     comparison = {'holding_period': holding,
                   'horizon': _text(raw.get('horizon', holding), 'common time horizon of the scenario returns'),
                   'switch_when': _text(raw.get('switch_when'), 'observable change that would reverse the choice')}
-    if raw.get('checkpoint'):
-        point = utc(raw['checkpoint'])
-        if point.astimezone(ZoneInfo(policy['calendar'])).date().isoformat() <= judgement['planned_date']:
-            raise ValueError('set the original return checkpoint after the scheduled contribution date')
-        comparison['checkpoint'] = point.isoformat()
+    point = monthly_checkpoint(raw.get('checkpoint'), policy, judgement['planned_date'])
+    if point:
+        comparison['checkpoint'] = point
     elif not raw.get('gap'):
         raise ValueError('set checkpoint after the planned date for the return test, or explain the evidence gap')
     cases = raw.get('cases', [])

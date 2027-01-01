@@ -1654,6 +1654,13 @@ def _member_facts(policy, result, inputs):
     """Use the same evidence limits for the editable copy and the service pre-write check."""
     problems, facts = [], {}
     if policy['kind'] == 'MONTHLY':
+        comparison = result.get('comparison_at_price')
+        if isinstance(comparison, dict):
+            planned = policy.get('planned_date') or result.get('planned_date')
+            try:
+                decisions.monthly_checkpoint(comparison.get('checkpoint'), policy, planned)
+            except ValueError as exc:
+                problems.append(str(exc))
         facts = _operating_scope(policy, inputs)
         if not facts:
             return problems, facts
