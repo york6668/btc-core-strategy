@@ -1449,7 +1449,7 @@ def comparison_basis(portfolio, base, scope, run):
 
     return {'previous': compact(adopted), 'displayed': compact(shown, displayed=True),
             'same_run': bool(portfolio and portfolio.get('source_ref') == run['ref']),
-            **({'report_id': base['report_id'], 'receipt_checked_at': base['receipt_checked_at']} if shown else {})}
+            **({k: base[k] for k in ('report_id', 'receipt_ref', 'receipt_checked_at') if k in base} if shown else {})}
 
 
 def revision_issue(same_run, revision):

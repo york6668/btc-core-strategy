@@ -4167,7 +4167,9 @@ def feedback(db, run, release, action, params):
         if not params:
             if notice := delivery.spot_display_review(db, before['reconcile']):
                 before['spot_display_review'] = notice
-            joint = trading_portfolio.current(db)
+            # Only the complete view reached after validation above has an
+            # adopted portfolio. Identify the exact edition used for diffs.
+            before['portfolio_binding'] = reference(joint)
             policies, policy_status = run_policies(db, run, release, account_ref=trading_accounts.run_reference(db, run))
             hedge = hedge_context(db, run, policies, policy_status, market)
             if hedge.get('policy'):

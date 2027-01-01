@@ -428,7 +428,7 @@ TRADING_FIELDS = {
     'review_public_baseline': ({'base_report_id': TEXT, 'items': OBJECT, 'previous_review_id': TEXT}, ['base_report_id', 'items']),
     'personal': ({**BRIEF, 'condition': CONDITION_LOOKUP, 'followup': OBJECT,
                   'review_reports': {'const': True, 'type': 'boolean',
-                                     'description': 'Compare original private receipts after market and account binding.'},
+                                     'description': 'After market and account binding match the displayed report, record_ref and receipt_checked_at. A PRIVATE_PAGE proves display only, never independent assistant review.'},
                   'source_history': obj({'subject': {**TEXT, 'description': 'Current plan only. Supply host or match. '
                                                'There is no historical pagination.'},
                                           'host': TEXT, 'match': {**TEXT, 'minLength': 2,

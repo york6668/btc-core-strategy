@@ -2178,6 +2178,8 @@ def report_reviews(db, destination, run):
         if utc(assistant['completed_at']) > now:
             return None
         return {'report_id': report['report_id'], 'record_ref': link['record_ref'],
+                'receipt_checked_at': link['checked_at'],
+                **({'channel': link['channel']} if link.get('channel') else {}),
                 'completed_at': assistant['completed_at'], 'terms': terms,
                 'conclusion': document.get('portfolio_conclusion'), 'policy': document.get('policy_version'),
                 'body': assistant['body']}

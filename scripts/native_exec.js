@@ -1090,10 +1090,21 @@
       }
       store(reviewKey,receipts);
       const report = history?.latest, yesterday = history?.yesterday;
-      if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
-      if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
+      // A private report page can prove the visible terms, never the
+      // existence or opinion of an independent assistant. Compare its
+      // exact readback to the edition pinned by the personal worksheet.
+      const shown=personal.work?.comparison_basis, reply=personal.assistant_review_receipt;
+      const matching=!!(report?.record_ref && shown?.report_id && shown.report_id===report.report_id &&
+        (report.channel==='PRIVATE_PAGE' ?
+          shown.receipt_ref===report.record_ref && shown.receipt_checked_at &&
+            shown.receipt_checked_at===report.receipt_checked_at :
+          !report.channel && reply?.record_ref===report.record_ref &&
+            (!reply.report_id || reply.report_id===report.report_id) &&
+            (!shown.receipt_ref || shown.receipt_ref===report.record_ref)));
+      const localGaps={...(!matching ? {latest:'CHECK_RECEIPT'} : {}),
+        ...(!yesterday ? {yesterday:'PRIOR_DAY_UNAVAILABLE'} : {})};
       const summary = {day:history?.day, receipt:personal.assistant_review_receipt,
-        ...instructions,gaps,
+        ...instructions,gaps,...(Object.keys(localGaps).length ? {local_gaps:localGaps} : {}),
         pending:reviewIndex(personal,history,pending,items),
         ...(pending.length ? {prior_scope:'prior 是 r.pending 的下标，report 指 summary.reports。旧金额和结论只供回看。'+
           'changed_since_review 列出当时到上次正式采用间改过的定投或首批，缺字段表示无精确对照。仅核与原争议有关的实际变化，不能算作新证据。'+
@@ -1113,9 +1124,6 @@
             !c.source.partial && c.disposition !== 'PENDING') || false}))};
       const fresh=items.filter((r,i)=>!r.source.partial && !summary.reports[i].pending_evidence &&
         !summary.reports[i].already_reviewed);
-      const shown=personal.work?.comparison_basis?.report_id;
-      const matching=!!(shown && shown===report?.report_id && report.record_ref &&
-        report.record_ref===personal.assistant_review_receipt?.record_ref && !gaps.HOURLY);
       if (!matching && summary.latest) delete summary.latest.spot_readback;
       const reviewBatch={summary,items,fresh,recovered,gaps,pending,history};
       // Only the first comparison needs the submission fields. Keep the
@@ -1126,7 +1134,8 @@
         const portfolio=portfolioPage(personal,sheet(personal));
         const page={portfolio,sources:summary,read:!matching ?
           '实收与组合对照尚未匹配。回到原报告、版本和回执，不引用相近版本。' :
-          '按同一实收核 portfolio.comparison_basis.displayed。可核原句见 sources.latest.spot_readback，缺项从原回执核对。'+
+          '按同一实收核 portfolio.comparison_basis.displayed。原句见 sources.latest.spot_readback，缺项从原回执核对。'+
+          '本人页只证明本地实收，独立来源另核 sources.gaps 和 reports。'+
           '整笔门槛看 prior_release_conditions，每份看 prior_unit_conditions，不沿用旧数量。全文 r.history.latest.body 为字符串。'+
           '独立复核新原文看同批 r.fresh、r.recovered。未取得独立原件时保留相应限制。'};
         if (channels!=null) return page;
@@ -1937,12 +1946,13 @@
         required:scope.required,spot_options:options,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
         ...pick(view.work,['product_evidence','previous_available','market_keys']),
-        methods:caseRows+'。组合字段见 r.reading.submission。result 在 decisions 各成员内。'+
+        methods:caseRows+'。组合字段见 reading.submission。result 在 decisions 各成员内。'+
           '部分金额给 amount_basis。若依据 matched_risk_sources 选择同窗法，核同周期两个不同起日的 matched_start 与扣费净差。'+
           '缺字段时仅取 h.spec("portfolio_decision.decisions") 或相应路径。历史原件按需核 personal.source_history。',
         read:'本页核个人决定及应改判事项。members[组].previous 为原决定。before_pricing.observations 有实测键和值，同键 updates 核各档与解除限制后的净回。' +
           'comparison_basis 分列上次正式及实收选择。继续 HOLD 时对照两侧 prior_hold_impacts，逐项保留或调整 report_impact。真正撤销才给 spot_discipline.withdrawn_impacts={资产名:撤销依据}。由有条件减持改持有时，原条件的变化写入 report_impact，旧门槛不证明现时可售。' +
           '当前确有选择时写金额、最有力的备选及改判点。支付和持仓数量另核。仍未决须给本项假定可付可退后，哪两项实测如何影响净差。' +
+          '交叉核实后 text(await h.portfolioAndChecks(标签,当前个人键,组合))。先核 receipt，再读 summary 或 next。已采用勿重交。'+
           '补仓例外独立核本组风险、现金与同量对照。实测键从 observations 明选。持有所得只说明存量。按 decision_reviews 的要求给本轮 outcome。' +
           '未读前页、缺测算或工作键更新时回到 h.brief(p) 和 h.choices(p,q,monthly) 核实。'};
     }
@@ -1995,7 +2005,8 @@
       const {prices,shared}=decision;
       return {prices,shared,
         next:'独立判断与保护核完再读组合和外部意见。首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
-          '在同一单元取当前 p，工作键仍为 prices.key 时用 const r=await h.reviews(p);text(r.reading)。'+
+          '独立判断已完成并需提交保护时用 text(await h.hedgeAndReviews(标签,当前个人键,保护))。'+
+          '已有保护或无须提交，取当前 p 核新键和资料，再用 const r=await h.reviews(p);text(r.reading)。'+
           '本批含原实收、持仓、成员、组合方法及适用提交字段。勿叠加工作表、目录和章节。新原件按需看 r.fresh 和 r.recovered。'+
           '按 shared 在 portfolio 补齐未重复显示的比较。若工作键改变，先核新事实和过期项。勿为续读再取报价。'};
     }
@@ -2893,8 +2904,9 @@
         'portfolio_decision.alternatives','portfolio_decision.interactions','portfolio_decision.decisions',
         'portfolio_decision.reuse','hedge_advice.result',...(reviewDue ? ['review'] : []),
         ...(sampleDue ? ['book_quote.comparison'] : [])) : {
-          expand:"按需用 h.spec('portfolio_decision.decisions','portfolio_decision.interactions','hedge_advice.result')",
-          ...(reviewDue ? await spec('review',...(sampleDue ? ['book_quote.comparison'] : [])) : {})
+          expand:'适用的保护字段见本页 hedge_advice。核完独立判断后，组合字段随 h.reviews 的 reading.submission 读取。',
+          ...(reviewDue || view.work?.hedge?.policy ? await spec(...(view.work?.hedge?.policy ? ['hedge_advice'] : []),
+            ...(reviewDue ? ['review'] : []),...(sampleDue ? ['book_quote.comparison'] : [])) : {})
         };
       return {sheet:personalStart(work),before_pricing:beforePricing(view,work),
         method,fields,topics:[...topics]};
@@ -3254,6 +3266,13 @@
         market:p.work.market, evidence:p.work.evidence, review:p.review, changes:p.changes,
         assess_with:'h.assess(标签,check.f,{outcome,reason,evidence})。从 check.summary.evidence 选择支持判断的原件数组。'+
           'REPORT_REQUIRED 的 reason 将对本人显示。判断待核要在本句给出具体复核事件。退出受限写明哪一步无法执行、会影响哪项安排。',
+        ...(reviewed(p) && f.base_report_id && f.report_base?.report_id===f.base_report_id &&
+          f.daily_due===false && !f.first_report_due && !f.allocation_correction_due && !f.monthly_comparison_due &&
+          !f.dispatch_blocked && !f.readback_required && empty(f.pending) && empty(f.reconcile) &&
+          empty(f.due_obligation_ids) ? {
+          silent_review:'逐项核完整反馈，不能按义务数推定静默。确已判断 SILENT 且无未结事项时，'+
+            'const c=await h.checks();text(await h.closeIfSilent(标签,c,评估))。同单元用原 check。核 finished 和原回执。'
+        } : {}),
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
         ...feedbackPath(f),
@@ -3942,18 +3961,58 @@
     }
     // A successful write is final even if the next read cannot complete.
     // Never repeat that write or request personal data on a rejected market.
+    function matchesDecision(identity,current) {
+      return ['kind','object_id','version','digest'].every(k=>identity?.[k]!=null && identity[k]===current?.[k]);
+    }
     async function marketAndPersonal(label,key,body) {
       const receipt=adopted(await market(label,key,body));
       if (!receipt.market_binding) throw Error('核对本轮公开决定原回执。不要重交或提前读取个人资料。');
       try {
         const p=await get('personal');
-        if (!['kind','object_id','version','digest'].every(k=>p.work?.market?.[k]===receipt.market_binding[k]))
+        if (!matchesDecision(receipt.market_binding,p.work?.market))
           return {receipt,next:'个人采用的市场与本轮公开决定不同。核原绑定和本轮状态，勿重交。'};
         return {receipt,personal:await brief(p)};
       } catch (e) {
         return {receipt,read_error:{state:e.state || 'UNKNOWN',reason:e.message},
           next:'公开决定已冻结。核个人读取原状，仅恢复未完成的读取，不重交市场。'};
       }
+    }
+    // Each operation still has a single label and the original review,
+    // preflight and transaction. A failed follow-up must never be
+    // presented as a failed adoption or authorize a second submission.
+    async function afterPersonal(record,stage) {
+      const protection=stage==='hedge';
+      let receipt;
+      try { receipt=adopted(record); }
+      catch { throw error('UNKNOWN',stage,'未核到完整采用回执，先查原提交，勿重交。'); }
+      if (record.source_ref!==pin.run_id || receipt.identity?.kind!=='PLAN' ||
+          !(protection ? receipt.subject && receipt.decision : receipt.decisions && receipt.choice))
+        throw error('UNKNOWN',stage,'核本轮原提交及采用回执，勿重交。');
+      const resume=protection ? '只核原保护和当前个人表。独立判断及版本核实后用 h.reviews(p)。' :
+        '只用 h.checks() 核原组合、当前反馈与未结责任。';
+      try {
+        const check=protection ? null : await checks();
+        const p=check ? check.p : await get('personal');
+        if (!p.changes?.key || p.changes.expired || p.changes.refresh_required ||
+            !matchesDecision(receipt.market,p.work?.market) ||
+            (protection ? !matchesDecision(receipt.identity,p.work?.hedge?.current) ||
+                 !['CURRENT','UNRESOLVED'].includes(p.work?.hedge?.review?.status) :
+              !p.work?.comparison_basis?.same_run || !matchesDecision(receipt.identity,p.portfolio) ||
+              !matchesDecision(receipt.identity,check.f?.portfolio_binding)))
+          return {receipt,next:'已采用，后续资料与本轮采用尚未核齐。勿重交。'+resume};
+        if (check) return Object.defineProperty({receipt,summary:check.summary},'check',{value:check});
+        const r=await reviews(p);
+        return Object.defineProperty({receipt,reading:r.reading},'reviews',{value:r});
+      } catch (e) {
+        return {receipt,read_error:{state:e.state || 'UNKNOWN',reason:e.message},
+          next:'已采用，后续读取未完成。核原操作，勿重交。'+resume};
+      }
+    }
+    async function hedgeAndReviews(label,key,item) {
+      return afterPersonal(await hedge(label,key,item),'hedge');
+    }
+    async function portfolioAndChecks(label,key,body) {
+      return afterPersonal(await portfolio(label,key,body),'portfolio');
     }
     function submitMarket(label, key, body) {
       if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
@@ -5146,7 +5205,7 @@
       const suffix="','"+stage+"')";
       const action=market ? '核缺失字段的原件，修订 d.body，再用新标签交 h.marketAndPersonal。' :
         protection ? '核 d.options、原始盘口和有效期，按实测修订 d.body，再用新标签交 h.hedge。' :
-        '核 d.focus 成员下标、持仓名和观测键，修订 d.body，再用新标签交 h.portfolio。';
+        '核 d.focus 成员下标、持仓名和观测键，修订 d.body，再用新标签交 h.portfolioAndChecks。';
       throw error(e.state,e.key,"草稿已保留。取 const d=await h.unsubmitted('"+label+suffix+
         "，先读 d.validation 和 d.missing_fields。如 d.action 为 REASSESS 按新证据重评，否则"+action+repeat+detail);
     }
@@ -5992,7 +6051,7 @@
       return {assessment,finished:true,receipt,...(done.terminal?.daily ? {daily:done.terminal.daily} : {})};
     }
     return {
-      open, get, put, fields, guide, spec, sheet, choices, entryCosts, crosscheck, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, marketAndPersonal, hedge, portfolio, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
+      open, get, put, fields, guide, spec, sheet, choices, entryCosts, crosscheck, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, marketAndPersonal, hedge, hedgeAndReviews, portfolio, portfolioAndChecks, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
       reviewSource, offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc,
