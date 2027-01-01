@@ -2220,7 +2220,7 @@
         next:'独立判断与保护核完再读组合和外部意见。首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
           '独立判断已完成并需提交保护时用 text(await h.hedgeAndReviews(标签,当前个人键,保护))。'+
           '已有保护或无须提交，取当前 p 核新键和资料，再用 const r=await h.reviews(p);text(r.reading)。'+
-          '本批含原实收、持仓、成员、组合方法及适用提交字段。勿叠加工作表、目录和章节。新原件按需看 r.fresh 和 r.recovered。'+
+          '本批含原实收、持仓、成员、方法和提交字段。r.reading.sources 已含摘要，勿叠加 r.summary、工作表和章节。长原文按 read 补。新原件按需看 r.fresh 和 r.recovered。'+
           '按 shared 在 portfolio 补齐未重复显示的比较。若工作键改变，先核新事实和过期项。勿为续读再取报价。'};
     }
 
@@ -2243,7 +2243,7 @@
           'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','pressure_review','joint_review','shared_declines','method_review_due','working_capital_review','balance_review']);
       return {read:'保留 32000 输出预算。若 before_pricing 截断，仅补同键 x.before 或 (await h.brief(p)).before_pricing。'+
           '保护用本页 market_keys 及 cycle_evidence 的原句。按 pricing.order 取价，用 x.p 核到期原项。'+
-          '先独立判断再核外部意见。同键已读 portfolio 看 r.summary，否则读 r.reading。',
+          '先独立判断再核外部意见。同键已读 portfolio 只看 r.summary，否则只看 r.reading（含摘要）。',
         ...(work.hedge_options ? pick(work,['market_keys','cycle_evidence']) : {}),
         ...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
@@ -2772,7 +2772,7 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies','historical_only']) : r.change_usd]))]));
-      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。仅到期早于市场及个人工作表截止、90 秒内确需等取样且不影响保护和交付时用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。比价后再取样，勿并发。'},
+      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。仅到期早于市场及个人工作表截止、90 秒内确需等取样且不影响保护和交付时用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。recent 与 condition 互斥，选任一项须同时给 protect:true。比价后再取样，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         wallet_review:walletReview(view.work.spot || {}),operating:unpriced.operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
@@ -4763,7 +4763,7 @@
         evidence:'普通 h.btc({step_seconds:300,count,venues}) 查 requested 和 venues。固定窗闭合后用 h.btc(start,end,step_seconds,venues)。交采用项的 evidence，work.evidence 自动并入。',
         scenario_costs:'unit_assessment.horizon 写期限理由，costs 用一段文字说明成本及缺口。protection.until 必须是带时区的未来 ISO 时刻。'+
           'unit_assessment.scenarios 与 unit_assessment.protection 同级，逐条给 {case,role,exit_price,funding,fees_slippage,spot_change,spot_sale_cost}。'+
-          'case 是名称，role 选 CONTINUATION、REBOUND、RETEST。仅 RETEST 可省 exit_price，沿用 recent_low。'+
+          'case 是名称，role 选 CONTINUATION、REBOUND、RETEST。CONTINUATION 和 RETEST 均须给同一合约的 protection.recent_low。仅 RETEST 可省 exit_price，沿用该低点。'+
           '每 BTC 双边费和滑点不全时 fees_slippage 填 null，服务另算吃单费参考。其余未知也显式填 null。basis_sensitivity 是服务计算结果，不填入判断。',
         ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。原样本 path.perp_levels 只核完整五分钟成交触价和收盘，不能证明盘口越界或持续可成交。滚动时点或换价本身不发通知。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
         ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
