@@ -360,6 +360,10 @@ def policy_reason_gap(kind, result, subject, *, shared_funds=False):
         claims.extend(comparison.get(k, '') for k in ('switch_when', 'gap', 'partial_gap', 'research_reason'))
         if isinstance(comparison.get('timing'), dict):
             claims.append(comparison['timing'].get('reason', ''))
+        if kind == 'MONTHLY' and isinstance(comparison.get('risk_tradeoff'), dict):
+            tradeoff = comparison['risk_tradeoff']
+            # Monthly adoption adds these authored passages to the stored rationale.
+            claims.extend(tradeoff.get(k, '') for k in ('why', 'countercase', 'loss_reason'))
     alternatives = result.get('comparisons')
     if isinstance(alternatives, list):
         claims.extend(c.get('reason', '') for c in alternatives if isinstance(c, dict))
