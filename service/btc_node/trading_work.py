@@ -298,7 +298,9 @@ def public(context, changes):
         summary.update(select(prior, 'fund_flow_window', 'rate_expectation'))
     review = context.get('review')
     if not active and review and 'rate_evidence_clocks' in review:
-        review = omit(review, 'rate_evidence_clocks')
+        # Validity may end between collecting the context and projecting it.
+        from .trading_macro import rate_review
+        review = {**omit(review, 'rate_evidence_clocks'), **rate_review(values, None)}
     separate = list(dec.research_paragraphs(summary['assessments'], {}))
     return {'previous': summary, 'cycle': cycle, 'review': review, 'report_timing': dec.interim_patterns(),
             **({'research_paragraphs': separate} if separate else {}),

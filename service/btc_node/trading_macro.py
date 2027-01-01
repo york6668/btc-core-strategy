@@ -21,6 +21,24 @@ RATE_ORIGINALS = {
 }
 
 
+def rate_review(valuations, rate):
+    """Identify cash-equity exposures still missing the shared policy baseline."""
+    equity = sorted({a for name, value in valuations.items()
+                     for a in value.get('assets', [name]) if a in {'VOO', 'QQQ'}})
+    covered = set((rate or {}).get('assets', ()))
+    missing = [a for a in equity if a not in covered]
+    if not missing:
+        return {}
+    return {'rate_expectation_to_check': {
+        'assets': equity, 'missing_assets': missing,
+        'question': 'At the dated US equity buy price, how much of the next Fed move was already priced? '
+                    'Reconstruct the relevant outcome price as_of the cash close. Use the last available '
+                    '30-Day Fed Funds futures price, EFFR and effective date, distinguish later confirmation, '
+                    'and freeze one rate_expectation for both equity valuations. State any actual source limitation.',
+        'macro': [{'source': name} for name in RATE_ORIGINALS],
+        'sources': list(RATE_ORIGINALS.values())}}
+
+
 def real_yield(projection, source, known_at):
     """Only the last published observation of this series in the selected receipt."""
     day = (projection.get('last_reported') or {}).get('DFII10')

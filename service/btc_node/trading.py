@@ -428,17 +428,6 @@ def public_context(db, run):
                 'valuations': nav_review, 'reason': 'Check the fund NAV fixing against the market quote. Different times '
                 'measure different observations. Correct any inferred entry cost in assessment and price_implication. '
                 'Set nav_comparison to {market_at,nav_at}, or null when no comparable marks are used.'}
-        equity = sorted({a for name, value in valuations.items() for a in value.get('assets', [name]) if a in {'VOO', 'QQQ'}})
-        prior_rate = current['payload']['result'].get('rate_expectation') or {}
-        if equity and not prior_rate:
-            review['rate_expectation_to_check'] = {
-                'assets': equity,
-                'question': 'At the dated US equity buy price, how much of the next Fed move was already priced? '
-                            'Reconstruct the relevant outcome price as_of the cash close. Use the last available '
-                            '30-Day Fed Funds futures price, EFFR and effective date, distinguish later confirmation, '
-                            'and freeze one rate_expectation for both equity valuations. State any actual source limitation.',
-                'macro': [{'source': name} for name in trading_macro.RATE_ORIGINALS],
-                'sources': list(trading_macro.RATE_ORIGINALS.values())}
         targets.extend({'subject': current['payload']['subject'], **condition}
                        for condition in review['conditions'] if _pending_check(condition))
     # Resolve existing editions inside the original public binding before any
@@ -483,10 +472,15 @@ def public_context(db, run):
     from .trading_work import live_premises
     prior_risk = decisions.unpriced_states(current) if not binding else {}
     current, renew = live_premises(db, run, snapshot, decisions.analysis_view(current, run['known_at']))
-    if review and current and originals.get('source_index', {}).get('market') == decisions.binding(current):
-        rate = current['payload']['result'].get('rate_expectation')
+    if review and current and not binding:
+        # Only a rate still available on this edition can answer the question.
+        # An earlier decision may name a baseline whose source was just withdrawn.
+        prior = current['payload']['result']
+        indexed = originals.get('source_index', {}).get('market') == decisions.binding(current)
+        rate = prior.get('rate_expectation') if indexed else None
         if rate:
             review['rate_evidence_clocks'] = trading_macro.rate_clocks(db, rate)
+        review.update(trading_macro.rate_review(prior.get('valuations', {}), rate))
     if renew:
         review = {**(review or {}), 'replace_inputs': renew, 'status': 'NEEDS_REVIEW'}
     from .trading_brief import derivative_observations

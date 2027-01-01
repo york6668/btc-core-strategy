@@ -2922,6 +2922,14 @@
     async function startMarket(view,work,beforeClose) {
       const menu=selection(view);
       const method=await guide('行情核对','公开提交','市场字段');
+      // Quote selection needs actual coverage, including gaps. The review
+      // question, withdrawn prior and current real yields have different uses.
+      const evidence={
+        ...pick(view,['closed_hour','gaps','limitations']),
+        real_yields:view.work.run_originals?.real_yields || [],
+        rate_evidence_clocks:view.work.review?.rate_evidence_clocks ?? null,
+        rate_withdrawal:view.work.review?.replace_inputs?.rate_expectation ?? null
+      };
       // The pending close is optional. Before a rollover, request selection
       // needs the available sources and the review questions, not last hour's
       // full valuation. No part of that valuation counts as already read.
@@ -2930,12 +2938,11 @@
         const operating=Object.fromEntries(Object.entries(view.driver_requests || {}).map(([name,row])=>
           [name,pick(row,['basis','missing','progress'])]));
         const {valuation_review,rate_expectation}=assessmentInputs(view);
-        return {menu:{...omit(menu,['next']),originals:work.originals},method,
+        return {menu:{...omit(menu,['next']),originals:work.originals},...evidence,method,
           market_binding:work.market_binding,assessment:{rate_expectation,valuation_review:pick(valuation_review,
             ['required','products','driver_inputs','driver_gaps','product_review'])},
-          periods:work.windows?.periods,closed_hour:work.closed_hour,
+          periods:work.windows?.periods,
           valuation_questions:work.prices.review?.valuation_questions,operating,
-          real_yields:inputs(view).realYields,
           next:'先选原件和窗口。完整估值、历史情景和经营试算读下一表。'+
             '利率复核可选请求见 menu.review.rate?.macro。黄金需补实际利率时，同批传 {source:"FRED",series:["DFII10"],start,end}，按需选日期和其他系列。'+
             '确需即将结束的小时才把 {...menu.intervals.closing_hour,venues} 加入窗口。核新截止，不提前当作闭合。'+
@@ -2948,7 +2955,7 @@
       // after verifying this first display, including its end.
       store(readingKey,menu.intervals ? ids : {});
       if (!menu.intervals) return {menu,method};
-      const start={menu:{...omit(menu,['next']),originals:work.originals},method,market_binding:work.market_binding,
+      const start={menu:{...omit(menu,['next']),originals:work.originals},...evidence,method,market_binding:work.market_binding,
         assessment:assessmentInputs(view),windows:work.windows,valuations:work.prices.valuations,
         ...(work.prices.prior_tests ? {prior_tests:work.prices.prior_tests,
           valuation_facts:work.prices.valuation_facts} : {}),
