@@ -2192,7 +2192,7 @@
       }]));
       return {amounts:Object.keys(allocation),period:scenario.period || screen.period,
         ...(screen.price_windows ? {price_windows:screen.price_windows,
-          history_use:'定投可选 case.matched_start=起日，horizon 填对应天数，如 90天。固定汇率，以 BTC 和比价涨跌相乘求 BNB。省 returns_pct，另给 costs、cash_pct 和假设备注。独立核当下估值及各档净额。时间窗不给概率。'} : {}),
+          history_use:'定投可在 cases[].matched_start 选起日。所有情景共用 comparison_at_price.horizon，填 price_windows.days 对应的天数及单位，例如 90天。固定汇率，以 BTC 和比价涨跌相乘求 BNB。省 returns_pct，另给 costs、cash_pct 和假设备注。独立核当下估值及各档净额。时间窗不给概率。'} : {}),
         ...(Object.keys(allocation).length ? {allocation} : {}),
         ...(Object.keys(legs).length ? {reference:{...pick(scenario,['basis','currency','cash','fx']),legs}} : {}),
         ...(scenario.fund_repricing ? {fund_repricing:scenario.fund_repricing,
@@ -4319,7 +4319,7 @@
           const sample=typeof start==='string' && Object.hasOwn(table?.samples || {},start) && table.samples[start];
           if (!sample || row.net_returns || !new RegExp('^'+table.days+'\\s*(?:天|日|days?)$','i').test(
               String(test.horizon || test.holding_period || '').trim()))
-            issue(i,'matched_start 取本轮 price_windows.samples 起日，horizon 用同样天数，另给 costs');
+            issue(i,'cases[].matched_start 取本轮 price_windows.samples 起日。各情景共用 comparison_at_price.horizon，填 price_windows.days 对应天数及单位，例如 90天。按费前涨跌试算并给各档 costs');
           else if (Object.hasOwn(row,'returns_pct') && (!exact(row.returns_pct,assets) ||
               assets.some(a=>row.returns_pct[a]==null || !Number.isFinite(Number(row.returns_pct[a])) ||
                 Math.abs(Number(row.returns_pct[a])-Number(sample.returns_pct[a]))>0.00000050001)))
