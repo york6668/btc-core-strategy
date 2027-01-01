@@ -311,8 +311,18 @@ def _tool_texts(value):
 # display once per cell, and only if an actual helper header was returned.
 _HELPERS = (r'pricing(?:Menu)?|contribution|tactical|books|compare|monthly|choices|entryCosts|'
             r'hedge(?:AndReviews)?|portfolio(?:AndChecks)?|preview')
-_HELPER_LOOKUP = re.compile(rf'\b(?:h|helper)(?:\.(?:{_HELPERS})|\[[\w$]+\])\.toString\(\s*\)')
-_HELPER_HEADER = re.compile(rf'\bfunction (?:{_HELPERS})\(')
+_HELPER_REF = rf"""(?:h|helper)(?:\.(?:{_HELPERS})|\[(?:[\w$]+|['"](?:{_HELPERS})['"])\])"""
+_HELPER_LOOKUP = re.compile(rf'\b(?:{_HELPER_REF}\??\.toString\(\s*\)|String\(\s*{_HELPER_REF}\s*\))')
+_HELPER_HEADER = re.compile(rf'\bfunction (?:{_HELPERS})\(' r'[^()\r\n]*\)\s*\{')
+_ADAPTER_SOURCE = re.compile(r"""\bload\(\s*['"]btc-native-code:""")
+
+
+def _helper_lookup(args):
+    # Reading the bootstrap or calling a method is not a source lookup.
+    # Also cover excerpts selected from the pinned native adapter. The
+    # matching tool output must still contain an actual helper definition.
+    return bool(_HELPER_LOOKUP.search(args) or (
+        'function ' in args and '.indexOf(' in args and '.slice(' in args and _ADAPTER_SOURCE.search(args)))
 
 
 def _entry_page(output):
@@ -550,7 +560,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                         r'market(?:AndPersonal)?|deliver|pricing|btc)\s*\(', args))
                     if 'pricing' in methods:
                         pricing_cells.add(active_call_id)
-                    if '.toString(' in args and _HELPER_LOOKUP.search(args):
+                    if _helper_lookup(args):
                         helper_lookups.add(active_call_id)
                     requests = re.findall(r'(?:\bawait\s+|[\[,(=]\s*)[\w$]+\.guide\(([^()\n]*)\)', args)
                     if ('--briefing' in args or
@@ -1067,7 +1077,7 @@ def recent_execution(config, current):
     if rework.get('entry_guide_cells'):
         counts['原文各页已输出后又请求整页或整份文件。核实际可见的缺段，按需补读'] += rework['entry_guide_cells']
     if rework.get('helper_source_cells'):
-        counts['曾输出辅助函数源码。按个人表 sheet.methods 及组合 submission 查调用和字段，不必逐个展开实现'] += rework['helper_source_cells']
+        counts['曾输出辅助函数源码。成员组装查 h.assembly(p) 或同批 x.assembly，提交字段见组合 submission'] += rework['helper_source_cells']
     if rework['pricing_cells'] > len(sample['runs']):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],
