@@ -1073,11 +1073,13 @@
       try { return (await spec('portfolio_decision')).portfolio_decision; }
       catch { return null; }
     }
+    function fitsBriefing(page) {
+      return encodeURIComponent(JSON.stringify(page)).replace(/%[0-9a-f]{2}/gi,'x').length<=112000;
+    }
     function withPortfolioFields(page,schema,combined=false) {
       if (!schema) return {...page,fields_gap:'本次字段目录未取得。保留本批原件，仅补 h.spec("portfolio_decision")。'};
       const result={...page,submission:schema};
-      if (encodeURIComponent(JSON.stringify(result)).replace(/%[0-9a-f]{2}/gi,'x').length<=112000)
-        return result;
+      if (fitsBriefing(result)) return result;
       // A caller looking up a field explicitly can still use this exact
       // schema without re-reading the worksheet or any external sources.
       const fieldPath=combined ? 'r.submission.fields' : '本页的 submission.fields';
@@ -2847,6 +2849,11 @@
         Array.isArray(x) ? x.map(render) : x && typeof x==='object' ?
           Object.fromEntries(Object.entries(x).map(([k,v])=>[k,render(v)])) : x;
       const copy=render(page), w=copy.sheet;
+      // These are the actual same-run macro receipts. Keep the full references,
+      // including nested observations, so the displayed edition can be checked
+      // against the source index without a second retrieval.
+      if (copy.supplement?.macro?.originals)
+        copy.supplement.macro.originals=JSON.parse(JSON.stringify(page.supplement.macro.originals));
       if (w.series) {
         const rows=windowTables({venues:w.series}).venues;
         w.series=Object.fromEntries(Object.entries(rows).map(([k,r])=>[k,clockRows(r,r.step_seconds)]));
@@ -2875,12 +2882,43 @@
       }
       return view;
     }
-    async function brief(input,{full=false,stage}={}) {
+    async function valuationPage(view,series) {
+      // One optional follow-up to the public changes. Reuse only this
+      // worksheet and its pinned definitions. Do not initiate a collection.
+      const w=view.work, i=inputs(view);
+      if (!Array.isArray(series) || series.some(k=>typeof k!=='string' || !k.trim()))
+        throw Error('series 传本轮 menu.originals.series 选定的名称数组，未选时省略');
+      const names=[...new Set(series)], available=new Set(i.originals.series);
+      const selected=names.filter(k=>available.has(k)), gaps=names.filter(k=>!available.has(k));
+      const page={...i.valuationInputs,
+        ...pick(view,['as_of','refreshed_from']),
+        validity:pick(view.changes,['expires_ms','expired','expired_inputs','refresh_required','valuation_reset']),
+        valuation_facts:w.valuation_facts,scenario_sources:w.previous.scenario_sources,
+        ...(selected.length ? {selected:inputs(view,...selected)} : {}),
+        ...(gaps.length ? {series_gaps:gaps} : {}),
+        next:'核原时点和有效期。valuation_facts 是原观察，priors 是原假设。按本轮依据重新判断。'+
+          'selected 只含所选已核系列。缺项看 series_gaps，不能用其他标的补位。'+
+          '已读宏观原表按 current.sources 对照完整引用。补核其他原件限本轮实际需要。'};
+      let fields;
+      try { fields=(await spec('market.result','market.thesis_reviews','market.condition_reviews')).market; }
+      catch { /* Keep the selected originals even if the pinned catalog is unavailable. */ }
+      if (!fields) return {...page,fields_gap:'同版字段未取得。仅补 h.spec("market.result","market.thesis_reviews","market.condition_reviews")。'};
+      const combined={...page,submission:fields};
+      if (fitsBriefing(combined)) return combined;
+      return Object.defineProperty({...page,fields_next:'本批原件较长，同单元可单取本页 submission.fields，跨单元只补所需市场字段。'},
+        'submission',{value:fields});
+    }
+    async function brief(input,{full=false,stage,series}={}) {
       const addition = input?.checks && input.view && !input.work ? input : null;
       const view = addition?.view || input;
       if (addition && (!view.work?.previous || !addition.checks.key || addition.checks.key!==view.changes?.key ||
           addition.checks.market_cutoff!==view.market_cutoff || !Array.isArray(addition.observations)))
         throw error('NOT_SUBMITTED','public','补充资料和当前公开工作表不一致。按最新资料重新核对。');
+      if (stage==='valuation') {
+        if (full || addition || !view?.work?.previous)
+          throw Error('补核估值用当轮公开工作表 v 或 o.view，勿拼入个人材料或整批报价');
+        return valuationPage(view,series ?? []);
+      }
       const work = sheet(view);
       if (stage==='portfolio' && !view.work.previous && !addition && !full && view.work.members) {
         const [method,schema]=await Promise.all([guide('组合取舍与填报'),portfolioFields()]);
@@ -2930,7 +2968,7 @@
           quote_gaps:addition.gaps,matched_books:Object.keys(addition.books || {}),macro:addition.checks.macro,
           writing:addition.checks.writing,expand:'flow 是主动净额，非申赎。spot_net_quote 分列同一截止的两计价净额，60m/15m/5m 须注明窗口。简表用本表 fields，时间为行键。o.observations 按字段名读原行，亦可按该场 fields 取列。all_rows 覆盖全部行。null 不作零。' +
             '原件索引与基金行见 o.checks。盘口见 sheet.live_books。' +
-            '宏观原表和时点在 supplement.macro.originals。批量读取 digests 自动展开原表，勿重复打印压缩文件。'};
+            '宏观原表、时点与完整引用在 supplement.macro.originals。已读无变化不重取。'};
         if (stage==='changes') {
           const inputsNow=inputs(view);
           const withdrawn=Object.entries(view.work.review?.replace_inputs || {})
@@ -2955,7 +2993,8 @@
               '提交市场的单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
               '独立判断完成用 text(await h.marketAndPersonal(标签,公开键,判断)) 一次核回执和个人工作表。'+
               '个人工作表含取价前依据和适用方法，勿另拼整份目录。原调用超时只等原 cell_id，保留相同输出预算。'+
-              '提交前如需补核，单次 text(i.valuationInputs) 合看原假设、原股、本次有效报价和实测，用同一个 h.get(\"public\")。完整行情见 h.sheet(v)。'};
+              '估值和市场字段均需补核时，在同一单元 const v=await h.get("public");text(await h.brief(v,{stage:"valuation"}))。'+
+              '可传 series 数组并读指定系列原值。直接看 valuation_facts、current、priors、submission.fields，勿先分次打印键名。资料齐全直接提交。'};
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
           ...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
