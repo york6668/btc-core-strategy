@@ -566,6 +566,8 @@ h.sheet 的 spot_options 标注 requires 时按该项核。缺估值且有经济
 
 在个人工作表检查 repair_due 的未结范围。同轮重复采用有 adoption_review 时，先核 market、decisions 和 choice_fields。SAME_MARKET_AND_MEMBERS 只说明市场和成员绑定未变，须继续核真实风险、持有评估和共同资金是否改变。已有资金日历及原币限制由 reserve_review 提前给出，出稿自动列入。相同判断不为补抄这些内容重新采用。新证据改变理由或行动时仍需修正，CHECK_ORIGINAL 不能据此认定两稿相同。
 
+#### 组合取舍与填报
+
 同一期比较要区分首选与备选。h.choices(p,q,monthly) 中 prior_ranking 给同一计划日、同币种上次首选、最强备选和条件档。账户变化使旧建议失效时，review_only 仅供逐档重评，不可用于执行、占款或沿用。用本轮市场和账户重算各档，逐项核实原改判条件。首选未变而最强备选或条件金额改变时，在 member_reviews 对应组用 REVISE 分别写明变动的条件金额、新次选金额及原因。保留仍有效的条件，说明哪个新事实或哪项复算改变了取舍。价格改变可以改变排序，须解释经济作用。不要仅为避免退回照搬原档位。条件先后、同额的多种触发方式或金额书写不同不会单独改变金额集合。定投安排、已发生的独立复核和实收仍各自核对。
 
 先核 comparison_basis 的 previous 和 displayed，以正式决定和实收显示分别作对照。核定投、补仓、持仓、保护与共同资源的改变。PREFER_REDUCTION 变为 HOLD 要逐项在 report_impact 说明保留、调整或撤销的原条件与依据，prior_release_conditions 只引用旧条件。WEAKENED 用 economics.thesis_review={source,reason} 指向本组 OPEN_RISK 并说明削弱持有用途的具体事实或前次误判。新增回报与持有理由分开。recovery.tradeoff、staged 用文字。

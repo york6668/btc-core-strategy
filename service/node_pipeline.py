@@ -137,6 +137,31 @@ def compare_day(day, registered, window):
             'longest_interval_seconds': longest / 1000, 'gaps': gaps, 'errors': errors}
 
 
+def _release_usage(groups, observed, summarize):
+    """Separate installations without moving failed work into the successful sample."""
+    fields = ('model_roundtrips', 'elapsed_seconds', 'total_tokens', 'wait_seconds', 'failed_calls',
+              'not_submitted_calls', 'rejected_calls', 'unknown_calls', 'cut_calls')
+
+    def metric(values, count):
+        if values['known_runs'] != count:
+            return None
+        return values['median'] if count == 1 else [values['median'], values['p95']]
+
+    result = []
+    for name, items in sorted(groups.items()):
+        versions = {}
+        for item in items:
+            commit = observed[item['root_thread_id']].get('release')
+            if not isinstance(commit, str) or not re.fullmatch('[a-f0-9]{40}', commit):
+                commit = None
+            versions.setdefault(commit, []).append(item)
+        for commit, rows in versions.items():
+            sample = summarize(rows)
+            result.append({'release': commit, 'group': name, 'runs': len(rows),
+                           **{k: metric(sample[k], len(rows)) for k in fields}})
+    return result
+
+
 def daily_usage(config, registry, window, comparison, baseline=None):
     """Count a cross-midnight family once, on its registration date.
 
@@ -185,6 +210,7 @@ def daily_usage(config, registry, window, comparison, baseline=None):
     omitted = [r for r in raw['thread_costs'] if r['root_thread_id'] in excluded]
     signals = raw['recurrence_signals']
     return {'status': status, **complete, 'business_runs': len(eligible), 'excluded': excluded,
+            'by_release': _release_usage(groups, observed, usage.summarize),
             'excluded_costs': {'measured_roots': len({r['root_thread_id'] for r in omitted}),
                                'measured_threads': len(omitted),
                                'subset_of_all': {k: v for k, v in usage.summarize(omitted).items()
@@ -233,7 +259,8 @@ def day_packet(config, day, run):
     for name, row in usage.get('groups', {}).items():
         compared = usage['comparison'][name]
         groups[name] = {**select(row, 'completed_runs', 'model_roundtrips', 'elapsed_seconds', 'total_tokens',
-                                  'uncached_input_and_output_tokens'),
+                                  'uncached_input_and_output_tokens', 'wait_calls', 'wait_seconds', 'cut_calls',
+                                  'failed_calls', 'not_submitted_calls', 'rejected_calls', 'unknown_calls'),
                         'change': compared['medians']['total_tokens'],
                         **select(compared, 'comparison_status', 'relative_target_met', 'ordinary_roundtrips')}
     maintenance = window.get('maintenance') or {}
@@ -247,7 +274,7 @@ def day_packet(config, day, run):
               'maintenance': {**select(maintenance, 'state','verification','removed','selection','recovery'),
                               **select(maintenance.get('capacity') or {}, 'allocated_file_bytes_status')},
               'host_capacity': select(capacity, 'growth_status','net_growth_bytes','comparison_day','measured_at'),
-              'usage': {**select(usage, 'status','reason','baseline','business_runs','recurrence_signals'),
+              'usage': {**select(usage, 'status','reason','baseline','business_runs','recurrence_signals','by_release'),
                         'groups': groups, 'excluded': list(usage.get('excluded', {}).values()),
                         'observed': (usage.get('observed_costs') or {}).get('all')}}
     return packet, review

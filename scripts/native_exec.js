@@ -800,7 +800,7 @@
     const topics = ['主任务','策略','项目','闭环','决定','因子','行情核对','公开提交','个人提交','复评提交','交付提交',
       '公开取证','市场采用','市场字段','产品估值','周期核对','账户与成本','定投与存量','补仓与资金',
       '保护','组合采用','有效复评','成稿与实收','原生投递回执',
-      '研判与个人决定','报告、投递和下一轮','历史复评和本轮反馈','自主维护','个人决定的原件'];
+      '研判与个人决定','报告、投递和下一轮','历史复评和本轮反馈','自主维护','个人决定的原件','组合取舍与填报'];
     const manuals = new Map();
     async function guide(...names) {
       if (!names.length) return [...topics];
@@ -820,7 +820,8 @@
         const material = JSON.parse(r.output);
         for (const name of missing) {
           const heading = name === '策略' ? /^---\r?\nname: btc-core-strategy\r?\n[\s\S]*?\r?\n---\r?\n\s*# / : /^#{1,3} /;
-          if (!heading.test(material[name]) || (name.includes('/') &&
+          if (!(name==='组合取舍与填报' ? material[name]?.startsWith('#### '+name+'\n') :
+              heading.test(material[name])) || (name.includes('/') &&
               material[name].split('\n',1)[0].replace(/^#{2,3} /,'') !== name.split('/')[1]))
             throw Error('missing original chapter: '+name);
           if (/^原文/.test(name)) {
@@ -838,6 +839,21 @@
       }
       return chapters.join('\n\n');
     }
+    // The full pinned chapter is still available from guide() and full
+    // briefings. Move only its final filing instructions, never an input or
+    // the rules needed for initial research, risk or protection.
+    async function personalMethod(reviewDue,full) {
+      const all=await guide('个人提交',...(reviewDue ? ['复评提交'] : []));
+      if (full) return all;
+      const body=manuals.get('个人提交'), title='组合取舍与填报';
+      const start=body.indexOf('\n#### '+title+'\n');
+      if (start<0) return all;
+      const later=body.slice(start+1);
+      if (/\n#{1,4} /.test(later)) return all;
+      manuals.set(title,later);
+      return body.slice(0,start).trimEnd()+'\n\n组合采用前核对本轮 r.reading.sources.method 或组合页 method。'+
+        '未读时用 h.guide("'+title+'") 补同版原文。'+(reviewDue ? '\n\n'+manuals.get('复评提交') : '');
+    }
     const definitions = new Map();
     async function spec(...names) {
       // Read this pinned client's fields before the host binds receipts,
@@ -850,7 +866,7 @@
       const missing = selected.filter(k=>!definitions.has(k));
       const out = {};
       if (missing.length || !selected.length) {
-        const data = await readSpecs(missing,selected.length > 1,selected.length > missing.length);
+        const data = await readSpecs(missing);
         if (!selected.length) return data;
         if (data.unsupported) out.unsupported = data.unsupported;
         for (const k of missing) {
@@ -880,7 +896,9 @@
         const available = Object.keys(original.fields);
         const unknown = keys.filter(k=>!Object.hasOwn(original.fields,k));
         if (unknown.length) {
-          const help = name === 'personal' && unknown.includes('spot_order') ?
+          const help = unknown.includes('corrected_reviews') && ['market','review','feedback'].includes(name) ?
+            'corrected_reviews 仅见保护条件复评的原回执。用 h.adopted(原回执) 核已登记的历史更正，不提交这个字段，不重交原复评。' :
+            name === 'personal' && unknown.includes('spot_order') ?
             '现货委托取 p.work.planning_funds.spot_settlement.open。可卖量取 p.work.spot.sale_capacity。' :
             name === 'portfolio_decision' && unknown.includes('result') ?
               '组合顶层用 choice、decisions、spot_discipline 等。组内决定查 h.spec("portfolio_decision.decisions")。保护另查 hedge_advice.result。' :
@@ -910,32 +928,31 @@
       // Keep valid definitions in the same read, including cached methods.
       // An unknown path must never appear as a supported field.
       if (Object.keys(missed).length) {
-        if (!Object.keys(out).some(k=>k!=='unsupported'))
-          throw Error(Object.entries(missed).map(([k,v])=>k+' has no '+v.unknown.join(', ')+
-            '. Fields: '+v.available.join(', ')+'. '+v.help).join(' '));
         out.unsupported = {...out.unsupported,fields:missed};
       }
       return out;
     }
-    async function readSpecs(selected, allowPartial=false, hasKnown=false) {
+    async function readSpecs(selected, retry=true) {
       const r = await tools.exec_command({cmd:[...argv,'trading-fields',...selected].map(quote).join(' '),
         workdir:pin.project_dir, login:false, yield_time_ms:30000, max_output_tokens:60000});
       if (r.exit_code === 2 && r.output?.startsWith('{"unknown":')) {
         const {unknown,methods} = JSON.parse(r.output);
+        if (!Array.isArray(methods) || !unknown || typeof unknown!=='object' || Array.isArray(unknown))
+          throw Error('invalid pinned field catalog');
         const valid = selected.filter(k=>methods.includes(k));
         const help = Object.hasOwn(unknown,'decision_review') ?
           '用 h.sheet(p).decision_reviews 取原复核要求，decision_exceptions 取写法。例外随对应决定的 exception 一起提交。' :
           Object.keys(unknown).some(name=>/protection|hedge/.test(name)) ?
           '保护取样用 book_quote.comparison，到期评估用 review.benchmark_comparison，当前保护判断用 hedge_advice.result。' :
           '用 h.spec() 取当前可用方法。';
-        if (allowPartial && (valid.length || hasKnown)) {
-          // A misspelled read-only lookup cannot discard valid fields from the
-          // same lookup. Do not interpret it as a method or submit a write.
-          const accepted = valid.length ? await readSpecs(valid) : {};
-          return {...accepted,unsupported:{unknown,methods,help}};
-        }
-        throw Error('h.spec takes method names. Unknown methods and their matching fields by method: ' +
-          JSON.stringify(unknown) + '. Available: ' + methods.join(', ') + '. ' + help);
+        // A read-only lookup can follow a completed comparison or write.
+        // Even if every name misses, preserve that result and report only
+        // the actual catalog. A malformed or changing catalog still fails.
+        if (!retry || valid.length===selected.length ||
+            selected.some(k=>methods.includes(k)===Object.hasOwn(unknown,k)))
+          throw Error('inconsistent pinned field catalog');
+        const accepted = valid.length ? await readSpecs(valid,false) : {};
+        return {...accepted,unsupported:{unknown,methods,help}};
       }
       if (r.output?.startsWith('Warning: truncated output'))
         throw Error('the field definitions were truncated. Select fewer methods at a time');
@@ -1053,9 +1070,14 @@
       const edition = personal?.policy_status?.policy_version?.version;
       if (!edition || !personal?.market || !personal.account_snapshot?.reference)
         throw Error('read the bound personal phase before external review');
+      // A local lookup failure must not discard verified source receipts.
+      // A targeted history or source refresh needs no additional chapter.
       const policy = await syncPolicy(edition,false,true);
-      const [result, history] = await Promise.all([cloudReviews(personal,policy,channels),
-        get('personal',{review_reports:true}).catch(()=>null)]);
+      const [result, history, instructions] = await Promise.all([cloudReviews(personal,policy,channels),
+        get('personal',{review_reports:true}).catch(()=>null),
+        channels==null ? guide('组合取舍与填报').then(method=>({method}),()=>({
+          method_gap:'未读到组合取舍与填报。采用前用 h.guide("组合取舍与填报") 核原文。保留本批已取得的回执。'
+        })) : {requested_sources:[...new Set(channels)]}]);
       const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
       const {items,gaps,recovered} = result;
       const checked=channels ?? Object.keys(policy.sources || {});
@@ -1070,7 +1092,7 @@
       if (!report || report.record_ref !== personal.assistant_review_receipt?.record_ref) gaps.HOURLY = 'CHECK_RECEIPT';
       if (!yesterday) gaps.DAILY = 'PRIOR_DAY_UNAVAILABLE';
       const summary = {day:history?.day, receipt:personal.assistant_review_receipt,
-        ...(channels == null ? {} : {requested_sources:[...new Set(channels)]}),gaps,
+        ...instructions,gaps,
         pending:reviewIndex(personal,history,pending,items),
         ...(pending.length ? {prior_scope:'prior 是 r.pending 的下标，report 指 summary.reports。旧金额和结论只供回看。'+
           'changed_since_review 列出当时到上次正式采用间改过的定投或首批，缺字段表示无精确对照。仅核与原争议有关的实际变化，不能算作新证据。'+
@@ -1984,9 +2006,10 @@
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
           'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','pressure_review','joint_review','shared_declines','method_review_due','working_capital_review','balance_review']);
-      return {read:'首读取个人材料的单元保留 32000 输出预算。若 before_pricing 截断，仅补 (await h.brief(p)).before_pricing，原键已有 x.before 时直接用它。核明工作键后，按需选组、金额、保护和近期窗口。'+
-          'const x=await h.pricing(标签,s.key,所选项);const page=x.reading;text(page);if(page.portfolio)text((await h.reviews(x.p)).summary)。'+
-          '有 next 按指引续读组合与外部意见，避免重取报价。所有原项在 x.decision。',
+      return {read:'首读取个人材料的单元保留 32000 输出预算。若 before_pricing 截断，仅补 (await h.brief(p)).before_pricing，原键已有 x.before 时直接用它。按工作键、组、金额、保护和窗口取价。'+
+          'const s=await h.pricingMenu();const x=await h.pricing(标签,s.key,所选项);text(x.reading)。'+
+          '用 x.p 对照到期原项。个人判断独立完成，再按同一实收核组合与外部意见。'+
+          '工作键未变且已读 portfolio 只读 r.summary，其他情形读 r.reading。所有原项在 x.decision。',
         ...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
@@ -2770,7 +2793,7 @@
         throw error('NOT_SUBMITTED','public','补充资料和当前公开工作表不一致。按最新资料重新核对。');
       const work = sheet(view);
       if (stage==='portfolio' && !view.work.previous && !addition && !full && view.work.members)
-        return portfolioPage(view,work);
+        return {...portfolioPage(view,work),method:await guide('组合取舍与填报')};
       if (stage && (full || !view.work.previous || !['start','changes'].includes(stage) || (stage==='start' && addition)))
         throw Error('公开取价前用 h.brief(v,{stage:"start"})。确认读全后用 h.brief(o,{stage:"changes"})，个人组合用 h.brief(p,{stage:"portfolio"})。其他情形直接用 h.brief。');
       if (stage==='start') return startMarket(view,work);
@@ -2847,7 +2870,7 @@
       }
       const sampleDue = view.protection_due?.items?.length;
       const reviewDue = sampleDue || work.review_scope?.hedge?.pending?.some(c=>c.due);
-      const method = reviewDue ? await guide('个人提交','复评提交') : await guide('个人提交');
+      const method = await personalMethod(reviewDue,full);
       const fields = full ? await spec('portfolio_decision.choice','portfolio_decision.primary',
         'portfolio_decision.alternatives','portfolio_decision.interactions','portfolio_decision.decisions',
         'portfolio_decision.reuse','hedge_advice.result',...(reviewDue ? ['review'] : []),

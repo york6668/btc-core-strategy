@@ -404,6 +404,8 @@ def trading_guide(release, names):
             continue
         depth = 3 if name in ('市场字段', '产品估值', '周期核对', '原生投递回执',
                               '历史复评和本轮反馈', '自主维护', '个人决定的原件') else 2
+        if name == '组合取舍与填报':
+            depth = 4
         if qualified:
             depths = re.findall(r'(?m)^(#{2,3}) ' + re.escape(heading) + r'$', text)
             if len(depths) != 1:

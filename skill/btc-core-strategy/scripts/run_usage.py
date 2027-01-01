@@ -14,6 +14,9 @@ from collections import Counter
 from statistics import median
 
 FIELDS = ('input_tokens', 'cached_input_tokens', 'output_tokens')
+CALL_COUNTS = ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls',
+               'short_exec_calls', 'short_exec_yields', 'cut_calls',
+               'failed_calls', 'not_submitted_calls', 'rejected_calls', 'unknown_calls')
 ORDINARY_MEDIAN_TARGET = 14
 
 
@@ -330,11 +333,30 @@ def _stratum(main, family):
     return 'recovery' if main['reconciliation_tool_observed'] else 'ordinary'
 
 
-def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
+def _wait_seconds(spans, expected):
+    """Wall time in explicit wait calls. Overlap counts once per family."""
+    if len(spans) != expected or any(a is None or b is None or b < a for a, b in spans):
+        return None
+    elapsed, end = 0.0, None
+    for a, b in sorted(spans):
+        elapsed += b-a if end is None else max(0, b-max(a,end))
+        end = b if end is None else max(end,b)
+    return round(elapsed, 6)
+
+
+def _family_metrics(row, family):
+    for field in CALL_COUNTS + FIELDS:
+        row[field] = sum(v[field] for v in family) if all(v[field] is not None for v in family) else None
+    row['wait_seconds'] = _wait_seconds([s for v in family for s in v['_wait_spans']], row['wait_calls'])
+    row.pop('_wait_spans', None)
+
+
+def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *, include_spans=False):
     usage = {}; calls = {}; started = set(); completed = set(); completed_at = None
     turn_errors = {}
     errors = Counter(); aborted = set(); waits = 0; short_waits = 0; compactions = 0
     error_occurrences = []; seen_errors = set()
+    failed_calls, wait_starts, wait_spans = {}, {}, {}
     control_occurrences = []; seen_controls = set()
     empty_searches = Counter()
     short_exec_calls = {}; short_exec_yields = set(); pricing_cells = set()
@@ -390,6 +412,11 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
             owner = calls.get(call_id) or active_turn
             if owner:
                 turn_errors.setdefault(owner, Counter())[error['signature']] += 1
+            # One invocation can report several rejected fields. Count the
+            # call once in each observed state, not once per diagnostic.
+            states = failed_calls.setdefault((owner,call_id), set())
+            if stage := _STAGE.match(error['signature']):
+                states.add(stage.group(2))
             error_occurrences.append(dict(error, call_id=call_id, execution_id=execution_id, line=line_number))
     seen_responses = seen_responses if seen_responses is not None else set()
     flags = _activity('', '')
@@ -523,6 +550,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 short_wait = False
                 if waiting:
                     waits += 1
+                    wait_starts[active_call_id] = stamp
                     try:
                         bounds = json.loads(args)
                     except (TypeError, ValueError):
@@ -539,6 +567,8 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                         native[key] |= observed
             elif kind == 'response_item' and p.get('type') in ('function_call_output','custom_tool_call_output'):
                 call_id = p.get('call_id') or p.get('id') or 'line:' + str(line_number)
+                if call_id in wait_starts:
+                    wait_spans[call_id] = (wait_starts.pop(call_id), stamp)
                 if call_id in calls and call_id not in cut_calls and output_cut(p.get('output')):
                     cut_calls.add(call_id)
                     if calls[call_id]:
@@ -558,7 +588,16 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                             entry_pages[turn_id] = (total, set())
                         entry_pages[turn_id][1].add(number)
                 record_errors(p.get('output', ''), call_id, line_number)
+    def diagnostics(count, identity=None):
+        spans = [span for key,span in wait_spans.items() if identity is None or calls.get(key)==identity]
+        failures = [s for (owner,_),s in failed_calls.items() if identity is None or owner==identity]
+        return {'wait_seconds': _wait_seconds(spans,count), 'failed_calls':len(failures),
+                **{name.lower()+'_calls':sum(name in s for s in failures)
+                   for name in ('NOT_SUBMITTED','REJECTED','UNKNOWN')},
+                **({'_wait_spans':spans} if include_spans else {})}
+
     for identity, native in turns.items():
+        native.update(diagnostics(native['wait_calls'], identity))
         native['repeated_errors'] = sum(max(0, count-1) for count in turn_errors.get(identity, {}).values())
     complete = bool(completed) and not (started - completed) and not (aborted - completed)
     totals = {key: sum(v[key] for v in usage.values()) if usage and all(key in v for v in usage.values()) else None for key in FIELDS}
@@ -567,7 +606,7 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None):
                 error_counts=dict(errors), error_occurrences=error_occurrences, control_occurrences=control_occurrences,
                 pricing_cells=len(pricing_cells), entry_guide_cells=len(repeats),
                 repeated_errors=sum(max(0,n-1) for n in errors.values()),
-                wait_calls=waits, short_wait_calls=short_waits, compactions=compactions,
+                wait_calls=waits, short_wait_calls=short_waits, compactions=compactions, **diagnostics(waits),
                 short_exec_calls=len(short_exec_calls), short_exec_yields=len(short_exec_yields), cut_calls=len(cut_calls),
                 unattributed_usage=unattributed if unattributed['model_roundtrips'] else None,
                 native_turns=[v for v in turns.values() if v['turn_id'] not in inherited_turns and (v['model_roundtrips'] or
@@ -588,9 +627,8 @@ def _uncached(rows, *, output):
 
 def summarize(rows):
     result = {'completed_runs': len(rows)}
-    for key in ('model_roundtrips', 'tool_calls', 'elapsed_seconds', 'repeated_errors', 'wait_calls', 'short_wait_calls',
-                'short_exec_calls', 'short_exec_yields', 'cut_calls', 'total_tokens', 'uncached_input_tokens',
-                'uncached_input_and_output_tokens') + FIELDS:
+    for key in CALL_COUNTS + ('elapsed_seconds','wait_seconds','repeated_errors','total_tokens',
+                              'uncached_input_tokens','uncached_input_and_output_tokens') + FIELDS:
         if key in ('uncached_input_tokens', 'uncached_input_and_output_tokens'):
             known = sorted(_uncached(rows, output=key == 'uncached_input_and_output_tokens'))
         elif key == 'total_tokens':
@@ -805,7 +843,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
     excluded = [{'thread_id':k, 'reason':'scoped descendant metadata missing; usage unknown'} for k in missing_metadata]
     for item in selected:
         thread_id,path,created,model,effort = (item.get(k) for k in ('id','rollout_path','created_at','model','reasoning_effort'))
-        try: value = rollout(path,start,end,seen_responses,thread_id)
+        try: value = rollout(path,start,end,seen_responses,thread_id,include_spans=True)
         except (OSError, ValueError) as exc:
             unread.append(thread_id)
             excluded.append({'thread_id':thread_id,'reason':type(exc).__name__}); continue
@@ -824,8 +862,7 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
         # Wall time is the family span, never the sum of overlapping agents.
         run['elapsed_seconds'] = max(timestamp(v['completed_at']) for v in family) - min(timestamp(v['started_at']) for v in family)
         run['repeated_errors'] = sum(v['repeated_errors'] for v in family)
-        for key in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields', 'cut_calls') + FIELDS:
-            run[key] = sum(v[key] for v in family) if all(v[key] is not None for v in family) else None
+        _family_metrics(run,family)
         run['stratum'] = _stratum(value, family)
         rows.append(run)
     completed_turns = set(); observed_triggers = set(); attribution_gaps = []
@@ -853,11 +890,14 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
             row = dict(main, root_thread_id=root_thread, root_turn_id=root_turn, counted_thread_ids=sorted({v['thread_id'] for v in family}),
                        elapsed_seconds=max(timestamp(v['completed_at']) for v in family)-min(timestamp(v['started_at']) for v in family),
                        repeated_errors=sum(v['repeated_errors'] for v in family))
-            for field in ('model_roundtrips', 'tool_calls', 'wait_calls', 'short_wait_calls', 'short_exec_calls', 'short_exec_yields', 'cut_calls') + FIELDS:
-                row[field] = sum(v[field] for v in family) if all(v[field] is not None for v in family) else None
+            _family_metrics(row,family)
             row['stratum'] = _stratum(main, family)
             rows.append(row)
             completed_turns.update((v['thread_id'], v['turn_id']) for v in family)
+    for cost in costs:
+        cost.pop('_wait_spans',None)
+        for native in cost['native_turns']:
+            native.pop('_wait_spans',None)
     if unread or attribution_gaps:
         excluded.append({'reason': 'unread or unattributed scoped usage prevents certifying complete run families'})
         rows = []
@@ -886,7 +926,9 @@ def audit(db, since, until, root_threads=None, *, automation_db=None, automation
                            'incomplete_or_failed':len(observed_triggers)-len(rows),
                            'identity_coverage':'INCOMPLETE' if unread or attribution_gaps else 'OBSERVED_NATIVE_TURNS'}
                           if explicit_scope else None),
-        'measurement':'Distinct model response usage records and outer model tool calls. Cached input is included in input; no quota conversion.',
+        'measurement':'Distinct model responses and outer calls. Cached input included once. Explicit wait seconds are '
+                      'the union of matched wait intervals per run, excluding time inside exec. Thread totals may overlap. '
+                      'Failure states count distinct observed calls per state. No quota conversion.',
         'stratification':'Native root-turn families for explicit or registered roots; legacy thread families otherwise. Descendants included. Separate research, send calls, original receipt checks without a send, and ordinary work. Tool activity only. Verify business results separately.',
         'summary':summarize(rows),'groups':{key:summarize(value) for key,value in groups.items()},'runs':rows,'excluded':excluded,
         'cost_scope':'Window-filtered main and descendant usage; failed/incomplete work retained, never called successful.',
@@ -979,7 +1021,10 @@ def recent_execution(config, current):
         total = (row['input_tokens'] + row['output_tokens']
                  if all(row.get(name) is not None for name in ('input_tokens', 'output_tokens')) else None)
         summary.append({'类型': row['stratum'], '往返': row['model_roundtrips'], '总量': total,
-                        '秒': round(row['elapsed_seconds'], 1)})
+                        '秒': round(row['elapsed_seconds'], 1),
+                        '显式等待秒':round(row['wait_seconds'],1) if row.get('wait_seconds') is not None else None,
+                        '提交前拦截':row.get('not_submitted_calls'), '退回':row.get('rejected_calls'),
+                        '截断':row.get('cut_calls')})
     rework = signals['rework']
     if signals.get('short_exec_yields'):
         counts['首次等待太短，后续单元保留首行 90000。提前完成会立即返回'] += signals['short_exec_yields']
