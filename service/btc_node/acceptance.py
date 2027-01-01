@@ -385,8 +385,10 @@ def inspect_run(db, *, run_ref):
     if opened or observed:
         db.metadata('acceptance', state, write=True)
     pending = open_findings(db)
+    deferred = _deferred_scopes(db, pin, pending, state)
     due = review_due(state, day)
     return {**result, 'errors': sorted(set(issues)), 'reassess_method': escalated, 'open_findings': pending,
+            **({'deferred_scopes': deferred} if deferred else {}),
             **({'review_day': due} if due else {}),
             **({'decision_rework': rework} if rework else {}),
             'handoff': ('本轮已结束。原通知由下一次原调度核对，保留本次页面回执，不重发。'
@@ -1124,7 +1126,26 @@ def _run_operations(db, pin, stages, *, risk_only=False):
     return evidence
 
 
-def _post_recurrence(db, pin, finding, progress):
+def _deferred_scopes(db, pin, findings, state):
+    """Explain a missing predecessor without altering the recorded finding or signing a scope."""
+    deferred = {}
+    for finding in findings:
+        if not finding['remaining']:
+            continue
+        index = finding['index']
+        if finding.get('last_run') == pin['run_id']:
+            deferred[str(index)] = 'FAILED_THIS_RUN'
+            continue
+        progress = state['defects'][index]['repair_progress']
+        try:
+            if _recurrence_refs(db, pin, finding, progress) is None:
+                deferred[str(index)] = 'NEEDS_PRIOR_RECOVERY'
+        except (FileNotFoundError, KeyError, ValueError):
+            deferred[str(index)] = 'CHECK_ORIGINAL_RECEIPT'
+    return deferred
+
+
+def _recurrence_refs(db, pin, finding, progress):
     """A prior success before another repeat cannot establish sustained recovery."""
     if (len(finding['remaining']) != 1 or finding['issue'] not in
             {'REPEATED_ADOPTION', 'REPEATED_REVIEW_WITHOUT_PROGRESS'}):
@@ -1147,7 +1168,14 @@ def _post_recurrence(db, pin, finding, progress):
         other = _registered_run(db, seen['run_ref'])
         if failed < millis(other['started_at']) <= millis(other['finished_at']) < millis(pin['started_at']):
             return [{'type': 'OPERATION', 'operation_id': row['operation_id']}]
-    raise Conflict('本轮只能证明复发后的首次恢复。保留原检查，后续独立自然轮再验。')
+    return None
+
+
+def _post_recurrence(db, pin, finding, progress):
+    refs = _recurrence_refs(db, pin, finding, progress)
+    if refs is None:
+        raise Conflict('本轮只能证明复发后的首次恢复。保留原检查，后续独立自然轮再验。')
+    return refs
 
 
 def _corrected_review(db, prior, cutoff):

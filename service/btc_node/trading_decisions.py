@@ -3399,6 +3399,8 @@ def hedge_input_issues(result, *, at):
     terms = unit.get('protection')
     if not isinstance(terms, dict):
         terms = {}
+    if 'scenarios' in terms:
+        issues.append('情景数组只放在 unit_assessment.scenarios。核对 protection 中的重复或错位内容，保留一份原始情景')
     for key, purpose in (('horizon', '保护期限与用途'), ('reassess_when', '复评条件'),
                          ('costs', '资金费、手续费、滑点的依据或缺口及影响，逐项金额和 null 只放对应情景')):
         if not isinstance(unit.get(key), str) or not unit[key].strip():

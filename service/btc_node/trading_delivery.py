@@ -3930,10 +3930,14 @@ def _revised_reason(db, item, origin, adopted, base_id):
             or any(right[k] not in explanation['reason'] for k in ('reason', 'risk'))):
         return None
     base = _by_id(db, base_id, REPORT)['payload']
-    if (not base.get('publication') or base.get('position_line') != earlier['before']
+    # The original notice may cite one exact sentence of the received
+    # position, while both replaced rationales must still be complete.
+    shown = base.get('position_line')
+    if (not base.get('publication') or not shown or right['reason'] in shown
+            or not (shown == earlier['before'] or trading_report.exact_passage(shown, earlier['before']))
             or not _confirmed_edition(db, base, item['destination'], item['created_at'])
             or not _intact_edition(db, base)
-            or trading_report.displayed_modules(base['document'])['allocation'].get(item['subject']) != earlier['before']):
+            or trading_report.displayed_modules(base['document'])['allocation'].get(item['subject']) != shown):
         return None
     return base['publication'], explanation
 

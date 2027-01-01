@@ -329,12 +329,40 @@ def _check_estimate_scope(name, fields):
     dec.check_risk_state(fields.get('holding_case'), estimate)
 
 
+def _listed_history_reference(snapshot, name, fields, at):
+    """Only bind an author's exact USD comparison to its own completed stock series."""
+    basis = fields.get('basis')
+    if ('reference' in fields or 'reviewed' in fields or fields.get('assets', [name]) != [name]
+            or not isinstance(basis, str)):
+        return
+    listings = (snapshot.get('bstocks') or {}).get('underlyings') or {}
+    matches = []
+    for token, data in snapshot.get('holding_inputs', {}).items():
+        stock = data.get('underlying') or {}
+        history = stock.get('historical_price') or {}
+        listing = listings.get(token) or {}
+        quote = history.get('price_usd')
+        if (not quote or token == name or listing.get('symbol') != name or listing.get('market') != 'US'
+                or stock.get('symbol') != name or stock.get('currency') != 'USD' or stock.get('regular_close')
+                or stock.get('missing_close') or not stock.get('source') or not history.get('volume_conflict')
+                or history.get('session') != stock.get('last_session')
+                or not millis(history['as_of']) <= millis(history['received_at']) <= millis(at) < millis(history['valid_until'])):
+            continue
+        cited = re.escape(history['session']) + r'|上(?:一)?次常规盘|前一交易日|日线|历史收盘|前收'
+        if re.search(r'(?:' + cited + r')[\s约价为在收盘:：]*' + re.escape(quote) + r'\s*(?:美元|USD\b)', basis):
+            matches.append({'source': stock['source'], 'quote': quote})
+    if len(matches) == 1:
+        return matches[0]
+
+
 def _valuation(db, run, snapshot, context, name, proposal, base):
     """Only an explicit review can carry a still-applicable per-product premise."""
     from .trading import source_available
     if not isinstance(proposal, dict):
         raise ValueError('each reviewed valuation needs an edit or an explicit confirmation')
     fields = dict(proposal)
+    if reference := _listed_history_reference(snapshot, name, fields, run['known_at']):
+        fields['reference'] = reference
     # Bind measurements, not the assessment. A prior price, horizon or
     # economic judgment must never be relabelled as a new one on a different day.
     if name in ('BFUSD', 'TRX'):

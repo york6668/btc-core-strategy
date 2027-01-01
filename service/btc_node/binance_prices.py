@@ -105,7 +105,13 @@ def fund_observations(symbol, receipt, cutoff, *, currency='USD', instrument='ET
             trade = _regular_print(row, received, received, zone, intraday=True)
             if trade and result['last_session'] < trade['session']:
                 result['session_trade'] = trade
-        closed = _regular_close(row, cutoff, received, zone)
+        closed = _regular_print(row, cutoff, received, zone, comparison_only=instrument == 'EQUITY')
+        if closed and closed.get('volume_conflict'):
+            # The completed daily price and the regular print agree, the
+            # volumes do not. Keep this out of the regular-close cache.
+            if closed['session'] == result['last_session']:
+                result['historical_price'] = closed
+            closed = None
         if closed:
             result['regular_close'] = closed
             if closed['session'] != result['last_session']:
@@ -124,7 +130,8 @@ def _regular_close(row, cutoff, received_at, zone, *, confirmed_price=None):
     return _regular_print(row, cutoff, received_at, zone, confirmed_price=confirmed_price)
 
 
-def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intraday=False, account_only=False):
+def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intraday=False,
+                   account_only=False, comparison_only=False):
     try:
         meta = row['meta']
         period = meta['currentTradingPeriod']['regular']
@@ -178,9 +185,9 @@ def _regular_print(row, cutoff, received_at, zone, *, confirmed_price=None, intr
                         or type(meta.get('regularMarketVolume')) is not int or meta['regularMarketVolume'] <= 0):
                     return None
                 if volume[-1] != meta['regularMarketVolume']:
-                    # Never confirm this close. For a separate account match only,
-                    # require the unadjusted price as well as the regular print.
-                    if not account_only or confirmed_price is None or prices[-1] is None:
+                    # Never confirm this close. A separate ledger match still
+                    # requires the account price. Public comparison is historical.
+                    if prices[-1] is None or not (comparison_only or account_only and confirmed_price is not None):
                         return None
                     volume_conflict = {'bar': volume[-1], 'regular': meta['regularMarketVolume']}
                 delayed = True

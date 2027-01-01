@@ -1149,6 +1149,24 @@
     async function get(name, params={}, candidate) {
       if (name==='source' && Array.isArray(params?.digests) && !Object.hasOwn(params,'project_macro'))
         params={...params,project_macro:true};
+      if (name==='book_quote' && params?.symbol==='BTCUSDT-PERP' && Object.hasOwn(params,'symbol') &&
+          Object.keys(params).length===1 && candidate===undefined) {
+        // A read after review can recover an existing same-run quote. It
+        // must never start a new quote, a capture or a write on expiry.
+        const ready=await get('personal_ready',{protection_book:true});
+        if (!ready.market || !ready.account_snapshot)
+          throw Error('先核已冻结市场和本轮个人绑定，未请求新盘口。');
+        const live=ready.protection_book;
+        if (!live) return {status:'REQUOTE',next:'没有可复用的本轮盘口。确需新报价才用 h.pricing 的 protect:true。'};
+        const now=Date.now(), observed=Date.parse(live.contract?.observed_at),
+          received=Date.parse(live.contract?.received_at), until=Date.parse(live.valid_until);
+        if (live.contract?.instrument!=='BTCUSDT-PERP' || live.source?.type!=='BLOB' ||
+            !/^[a-f0-9]{64}$/.test(live.source.digest) || !(observed<=received && received<=now) ||
+            until!==observed+60000)
+          throw Error('核原保护报价、原件和期限。没有发起新请求。');
+        return until>now ? {...live,status:'CURRENT'} :
+          {status:'REQUOTE',next:'保护报价复用窗口已过。确需新报价才用 h.pricing 的 protect:true。'};
+      }
       if (name === 'book_quote') throw Error("book_quote records a new quote. Use h.put('book_quote',label,params). " +
         "Read an existing public source with h.get('source',{digest})");
       if (name === 'feedback' && params && Object.hasOwn(params,'view'))
@@ -2505,7 +2523,7 @@
             'close','close_range_90d','change_30d_pct','market_vs_par_bps','below_par_days','missing_complete_through',
             'issuance_7d','issuance_90d','circulating','staked','activity_7d','activity_90d',
             'block','fees_bnb','transactions','paying_transactions','gas_used']),
-          ...(key.endsWith('.underlying') ? pick(row,['symbol','periods','regular_close','distributions']) : {}),
+          ...(key.endsWith('.underlying') ? pick(row,['symbol','periods','regular_close','historical_price','distributions']) : {}),
           ...(row.rows ? pick(row,['start','end_exclusive']) : {}),
           ...(row.basis==='TRADED_MINUTE_BEFORE_COSTS' ?
             pick(row,['from','until','coverage_minutes','cutoff_lag_minutes','price_ratio','ranges','basis']) : {}),
@@ -2885,6 +2903,7 @@
             read:'const i=h.inputs(v)。已核常规收盘 reference 用 i.closes[代码]。按最近分派分析时 holding_case.observation 用 i.distributions[代码]。'+
               '不能重复加到复权收益，也不能用收盘价本身解释持有。原股读 i.underlyings[代币]。只对 listed_minutes 所列查 i.listedMinutes[代币]。'+
               'OPEN_RISK 分开估 adverse ≤ risk_value ≤ base。更差的叠加压力另核 adverse。若给范围，adverse=ranges.adverse.low。'+
+              '原股 historical_price 有成交量分歧，只用于该日原股比价。用原股的 source 和 price_usd 作 reference，不能作已核收盘、成交或代币报价。'+
               'calculated 给本轮可核的计算值。原股区间、常规收盘及分派看 sheet.series 中相应的 .underlying。'+
               '提交市场的单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
               '独立判断完成用 text(await h.marketAndPersonal(标签,公开键,判断)) 一次核回执和个人工作表。'+
@@ -4299,7 +4318,7 @@
         direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
         evidence:'一般对照用 h.btc({step_seconds:300,count,venues})，看 .requested 和 .venues。指定观察按原起止用 h.btc(start,end,step_seconds,venues)，终点前不请求。只交采用项的 .evidence，work.evidence 自动并入。',
         scenario_costs:'unit_assessment.horizon 写期限理由，costs 用一段文字说明成本及缺口。protection.until 必须是带时区的未来 ISO 时刻。'+
-          '同窗 scenarios 逐条给 {case,role,exit_price,funding,fees_slippage,spot_change,spot_sale_cost}。'+
+          'unit_assessment.scenarios 与 unit_assessment.protection 同级，逐条给 {case,role,exit_price,funding,fees_slippage,spot_change,spot_sale_cost}。'+
           'case 是名称，role 选 CONTINUATION、REBOUND、RETEST。仅 RETEST 可省 exit_price，沿用 recent_low。'+
           '每 BTC 双边费和滑点不全时 fees_slippage 填 null，服务另算吃单费参考。其余未知也显式填 null。',
         ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。原样本 path.perp_levels 只核完整五分钟成交触价和收盘，不能证明盘口越界或持续可成交。滚动时点或换价本身不发通知。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
@@ -4374,6 +4393,13 @@
       return view;
     }
     async function hedge(label,key,item) {
+      // Keep every submitted value. Canonicalize the misplaced array
+      // before both the keyed preview and the actual submission.
+      const unit=item?.result?.unit_assessment, terms=unit?.protection;
+      if (Array.isArray(terms?.scenarios) && !Object.hasOwn(unit,'scenarios')) {
+        const {scenarios,...protection}=terms;
+        item={...item,result:{...item.result,unit_assessment:{...unit,protection,scenarios}}};
+      }
       try {
         return await submitHedge(label,key,item);
       } catch (e) {
@@ -5949,7 +5975,7 @@
           if (receipt.inspection || !finished()) {
             const saved={...terminal,...Object.fromEntries(Object.entries(delivery).filter(([,v])=>v!=null))};
             if (Array.isArray(inspection.open_findings))
-              saved.inspection={...pick(inspection,['outcome']),
+              saved.inspection={...pick(inspection,['outcome','deferred_scopes']),
                 open_findings:inspection.open_findings.filter(item=>Number.isSafeInteger(item?.index))
                   .map(item=>({...pick(item,['index','issue','occurrences']),
                     remaining_count:item.remaining?.length,observed_this_run:item.last_run===pin.run_id}))};
@@ -5957,7 +5983,7 @@
           }
           // Surface the audit and original handoff to the finishing cell.
           // A missing inspection or failed cleanup must remain visible.
-          const summary={...terminal,inspection:pick(inspection,['errors','handoff','outcome','open_findings',
+          const summary={...terminal,inspection:pick(inspection,['errors','handoff','outcome','open_findings','deferred_scopes',
             'reassess_method','decision_rework','withdrawals','operation_id','copy_issues']),...delivery};
           if (inspection.open_findings?.some(x=>x.last_run===pin.run_id && !x.remaining?.length))
             summary.follow_up='本轮有新发现。原核验项尚未登记的留在原缺陷。先查失败依据，按工程方法处理。验收维护不属于交易请求，不查 h.spec。';
@@ -5966,7 +5992,8 @@
             catch (e) { summary.daily={day:terminal.review_day,read_error:String(e.message).slice(0,240)}; }
           }
           if (inspection.open_findings?.some(x=>x.remaining?.length))
-            summary.verify='本轮结束后只核已实际覆盖的首项。逐项 await h.verify(编号,remaining[0],原错和本轮核验依据)，未覆盖保留。';
+            summary.verify='先跳过 deferred_scopes 中的编号。NEEDS_PRIOR_RECOVERY 要等恢复后的下一独立轮。'+
+              '其余只核本轮实际覆盖的首项。逐项 await h.verify(编号,remaining[0],原错和本轮核验依据)，单项退回不影响其他独立项。';
           return {...result,terminal:summary,...(notification ? {notification} : {})};
         }
       }
