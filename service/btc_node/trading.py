@@ -3312,6 +3312,28 @@ def invoke(db, method, params):
     return feedback(db, run, release, action, params)
 
 
+_PUBLIC_IMPACTS = ('CYCLE', 'RISK', 'VALUE')
+_SPOT_IMPACTS = ('PLAN', 'RISK')
+_MEMBER_IMPACTS = ('PLAN', 'RISK', 'VALUE')
+
+
+def _change_options(inputs):
+    """Offer source identities only. The author chooses the actual change and quotes."""
+    allocation = inputs['allocation']
+    options = [{'paths': sorted(trading_public_report.PATHS), 'impacts': list(_PUBLIC_IMPACTS),
+                'event_ref': inputs['public']['decision']['digest']}]
+    if allocation.get('spot_discipline') and allocation.get('portfolio'):
+        options.append({'paths': ['allocation.spot'], 'impacts': list(_SPOT_IMPACTS),
+                        'event_ref': allocation['portfolio']['digest']})
+    members = dict(allocation['members'])
+    if inputs.get('hedge_advice'):
+        members[trading_policy.POSITION_SUBJECT] = inputs['hedge_advice']
+    for subject, member in members.items():
+        options.append({'paths': ['allocation.' + subject], 'impacts': list(_MEMBER_IMPACTS),
+                        'event_ref': member['source']['digest']})
+    return options
+
+
 def checked_change(db, target, base, record, change, condition_review=None):
     if not isinstance(change, dict) or set(change) != {'base_report_id', 'path', 'before', 'after', 'impact'}:
         raise ValueError('identify the prior display, affected item, original and revised judgement and investment impact')
@@ -3320,7 +3342,7 @@ def checked_change(db, target, base, record, change, condition_review=None):
     path = plain(change['path'], 'affected report item')
     before, after = (plain(change[k], k + ' investment judgement').strip() for k in ('before', 'after'))
     if record['scope'] == 'PUBLIC':
-        if change['impact'] not in {'CYCLE', 'RISK', 'VALUE'}:
+        if change['impact'] not in _PUBLIC_IMPACTS:
             raise ValueError('identify a material change in cycle, investment risk or participation value')
         trading_public_report.changed_judgement(db, target, base, record, path, before, after)
     elif record['object_id'] == trading_portfolio.OBJECT_ID:
@@ -3332,13 +3354,13 @@ def checked_change(db, target, base, record, change, condition_review=None):
         sources = ([trading_portfolio.spot_action(spot), spot['reason'],
                     *(r['report_impact'] for r in spot.get('assessments', {}).values() if r.get('report_impact'))]
                    if spot else [])
-        if (path != 'allocation.spot' or change['impact'] not in {'PLAN', 'RISK'} or not spot or
+        if (path != 'allocation.spot' or change['impact'] not in _SPOT_IMPACTS or not spot or
                 not any(before in text for text in visible) or any(after in text for text in visible)
                 or not any(after in source for source in sources)):
             raise Conflict('compare the adopted spot action or risk with its actual previous display')
     else:
         subject = record['payload']['subject']
-        if path != 'allocation.' + subject or change['impact'] not in {'PLAN', 'RISK', 'VALUE'}:
+        if path != 'allocation.' + subject or change['impact'] not in _MEMBER_IMPACTS:
             raise ValueError('use the affected portfolio member and its actual investment impact')
         shown = trading_report.displayed_modules(base)['allocation'].get(subject, '')
         quotes = [shown, *(lead['quote'] for lead in trading_report.lead_excerpts(base.get('presentation', {}))
@@ -4173,8 +4195,10 @@ def feedback(db, run, release, action, params):
                 binding = _update_assessment_ref(edition['feedback_assessment'], edition['base_report_id'], status)
                 if binding:
                     edition['update_assessment_ref'] = binding
-            return {**edition, 'previous_display': previous_display(base), 'writing_inputs': writing_inputs(
-                market, portfolio, records, direction, prior, hedge=position, base=base)}
+            inputs = writing_inputs(market, portfolio, records, direction, prior, hedge=position, base=base)
+            if base and not edition.get('due_obligation_ids'):
+                edition['change_options'] = _change_options(inputs)
+            return {**edition, 'previous_display': previous_display(base), 'writing_inputs': inputs}
         # Only the adopted personal view exposes the original text for cross-run recovery.
         before = {**delivery.context(db, destination=target, at=run['known_at'], readback=not params), **edition}
         if not params:

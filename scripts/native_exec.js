@@ -3429,7 +3429,7 @@
             '评估会按实际变化登记义务，取 h.writing() 的结果选稿。';
         } else if (!due && !blocked) {
           result.direct_update='无已登记义务且非应发日报。确有独立新变化且评估后仍无对应义务时，'+
-            '用已采纳决定的 digest 作 event_ref，附 change {base_report_id,path,before,after,impact}。实质不变时不创建通知。';
+            '按 h.writing() 的 summary.preview.change_options 选路径和影响，给 change {path,before,after,impact}。实质不变时不创建通知。';
         }
       }
       return result;
@@ -4026,6 +4026,11 @@
           purpose:'UPDATE 盘中更新，DAILY 完整日报，CORRECTION 更正。受限风险走单独流程。',
           choose:'逐项核普通反馈中的义务。只有无对应义务的变化更新才需说明 change，event_ref 引用已采纳决定。更正引用原实收。',
           change:'{base_report_id,path,before,after,impact}，无变更对照时省略。说明写 reason，不设 change_summary。',
+          ...(view.change_options?.length ? {
+            change_options:view.change_options.map(row=>pick(row,['paths','impacts'])),
+            direct:'无对应义务的 UPDATE 用 change:{path,before,after,impact}。path 和 impact 在同一行选。'+
+              'before 引上次实收该项原句，after 引正式判断中改变选择的原句。继续采用的成员须核新增复评。'+
+              'h.preview 按所选路径绑定实收和来源。仅 allocation.spot 引组合本身。选项不证明有变化。'} : {}),
           review:'普通盘中首段采用已核应发评估。冻结前对照 draft.body，区分事实时段、情景假设和后续补核。另填 reason 不会覆盖评估。遗漏影响理解时先修订原轮评估。' +
             '公开判断查 view.writing_inputs.public.findings，报告字段查 h.spec("report")。',
           supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。改写理由本身不能替稿，勿为换稿重复采用或仅刷新价格。先前投递后来核全时，以实收新底稿重评未派发稿。' +
@@ -4082,8 +4087,27 @@
       if (Object.hasOwn(input,'additional_lead') || Object.hasOwn(input,'lead'))
         issues.push('首屏摘录放在 presentation 内，lead 与至多两项 additional_lead 都取 {path,quote}');
       if (Object.hasOwn(input,'change') &&
-          (!input.change || typeof input.change !== 'object' || Array.isArray(input.change)))
+          (!input.change || typeof input.change !== 'object' || Array.isArray(input.change))) {
         issues.push('change 取 {base_report_id,path,before,after,impact}，没有对应变更对照时省略');
+      } else if (input.purpose==='UPDATE' && !input.obligation_ids.length && input.change &&
+                 Array.isArray(w.change_options)) {
+        const c=input.change, options=w.change_options.filter(row=>row.paths.includes(c.path));
+        if (options.length!==1 || !w.base_report_id) {
+          issues.push('按本次实收和 summary.preview.change_options 选唯一受影响路径');
+        } else {
+          const {impacts,event_ref}=options[0];
+          if (!impacts.includes(c.impact))
+            issues.push(c.path+' 的 impact 仅选 '+impacts.join('、')+'。按实际投资影响判断');
+          if (Object.hasOwn(input,'event_ref') && input.event_ref!==event_ref)
+            issues.push(c.path+' 的 event_ref 与本项正式决定不符。仅 allocation.spot 引组合。核原决定，勿替换指定来源');
+          if (Object.hasOwn(c,'base_report_id') && c.base_report_id!==w.base_report_id)
+            issues.push('底稿不符。核当前 previous_display 后重比原句');
+          if (![c.before,c.after].every(v=>typeof v==='string' && v.trim()) || c.before.trim()===c.after.trim())
+            issues.push('before 和 after 分别引实际显示和已采用的新判断，确认有实质变化');
+          if (!issues.length)
+            input={...input,event_ref,change:{...c,base_report_id:w.base_report_id}};
+        }
+      }
       if (Object.keys(input.changes || {}).some(k=>k!=='allocation') ||
           Object.keys(input.market_sources || {}).length ||
           (Array.isArray(input.reviewed_unchanged) &&
@@ -4104,6 +4128,9 @@
             !/^[0-9a-f]{64}$/.test(d.digest)) ||
           new Set(decisions.map(d=>d.object_id)).size !== decisions.length)
         throw Error('missing or duplicate decision identity. Refresh the adopted writing inputs.');
+      if (input.purpose==='UPDATE' && input.change && !input.obligation_ids.length &&
+          Array.isArray(w.change_options) && decisions.filter(d=>d.digest===input.event_ref).length!==1)
+        throw error('NOT_SUBMITTED','preview_report','变更来源不在本次正式决定中。先重新核对原稿和当前决定。');
       const request = {changes:{},...input,base_report_id:w.base_report_id,decisions};
       if (reused) request.update_assessment_ref=w.update_assessment_ref;
       const draft = await get('preview_report',request);
@@ -4680,15 +4707,24 @@
         if (policy?.kind==='TOPUP') topup[name]=Object.keys(policy.baskets || {});
         if (policy?.kind!=='MONTHLY') continue;
         const market_refs=contributionRefs(w,policy);
+        const routes=monthlyRoutes(policy.planning_screen || {});
         const row=groups[name]={...pick(policy,['planned_date','currency']),market_refs,
+          case_basis:Object.keys(policy.risk_sources || {}),
+          ranking:copy(pick(routes,['risk_tradeoff','bounded','net_cases','matched','impaired'])),
           basis:market_refs.filter(k=>typeof w.market_inputs[k].assessment==='string' && w.market_inputs[k].assessment.trim())};
         if (!priced) continue;
         const m=priced.monthly[name], q=priced.q.groups?.[name];
         row.monthly=!m ? {selected:false} : m.gap ? {gap:m.gap} :
           {amounts:Object.keys(m.policy_paths || {}),...(m.evidence ? {evidence:copy(m.evidence)} : {})};
+        const cost=entryCosts({entry_test:groupEntry(w,priced.q,name)});
+        const first=cost.basis==='QUOTED' && cost.comparison;
+        const lot=first?.amount && first?.countercase?.net_minus_cash!=null && first?.scenarios?.ADVERSE?.net_minus_cash!=null &&
+          q?.cases?.find(c=>c.amount===first.amount);
         row.tactical={sizes:(q?.cases || []).map(c=>c.pct),
           books:Object.keys(q?.books || {}),partial_books:Object.keys(q?.partial_books || {}),
-          entry_cost_basis:entryCosts({entry_test:groupEntry(w,priced.q,name)}).basis,
+          entry_cost_basis:cost.basis,
+          ...(lot ? {first:{...copy(pick(first,['amount','currency','horizon_days','drivers'])),pct:lot.pct,
+            net_minus_cash:quotedDeltas(first)}} : {}),
           ...(q?.reused_until ? {reused_until:q.reused_until} : {}),
           ...(priced.q.gaps?.[name] ? {gap:priced.q.gaps[name]} : {})};
       }
@@ -4697,9 +4733,12 @@
         pricing:'s=await h.pricingMenu()，按需 x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true})。'+
           'x.p 是本批个人表，x.q 和 x.monthly 已含所选比较。无需另调 books、compare 或 monthly。'+
           (priced ? '先核有效期及 x.updates.groups[组]。补仓费用看 h.entryCosts(x.updates.groups[组])，REFERENCE 只作历史参照。' : '本页仅列当前工作表，未取价。'),
-        contribution:'h.contribution(x.p,组,定投判断,x.monthly[组]) → decisions 的一个完整成员。传判断本身，绑定计划日、market_refs 和已取凭据。涉及 case_basis 或 comparison_at_price.ranking_basis 时，从本组 basis 明选。',
+        contribution:'h.contribution(x.p,组,定投判断,x.monthly[组]) → decisions 的一个完整成员。绑定计划日、market_refs 和已取凭据。部分金额给 amount_basis，比较更小金额和足额。'+
+          'case_basis 看本组同名风险键。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
         tactical:'h.tactical(x.p,组,本组补仓判断,x.q) → 对应补仓成员的 result.topup.groups[组]。'+
-          'recovery.basis 从本组 basis 明选，补仓成员另列实际 market_refs。sizes 只选已测档，partial_books 不代表整组可买。',
+          '按实际方法选 recovery.basis，补仓成员另列实际 market_refs。sizes 只选已测档，partial_books 不代表整组可买。'+
+          '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。仅适用于该补仓试算。',
+        holding:'逐项独立写 countercase 最强反证、tradeoff 同量退出净额和资金用途的取舍、robustness 在有利退出下的改判边界。不能共用一句。',
         submit:'核定投、补仓、存量、保护及相互影响后用 h.portfolioAndChecks(标签,x.p.changes.key,组合)。先核 receipt 再看 summary。'+
           '组装不提交。成员字段见 submission.fields.decisions，缺项再用 h.spec("portfolio_decision.decisions")。'};
     }
@@ -4820,6 +4859,10 @@
       if (!first) return;
       return {test:m.comparison,pct:first.pct,larger:!!matched(m.comparison.larger?.amount)};
     }
+    function quotedDeltas(test) {
+      const signed=v=>Number(v)>0 && !String(v).startsWith('+') ? '+'+v : v;
+      return {adverse:signed(test.scenarios.ADVERSE.net_minus_cash),countercase:signed(test.countercase.net_minus_cash)};
+    }
     function comparisonIssue(key,name,g) {
       const bound=quotedComparison(key,name,g);
       if (!bound) return;
@@ -4843,14 +4886,14 @@
       if (!reasons) return;
       const text=reasons.join(' ').replaceAll('＋','+').replace(/[−－]/g,'-');
       const values=[...text.matchAll(/(?<![\d.])[+-]\s*\d+\.\d{2,}(?!\d|\.\d|\s*[%％])/g)];
-      const pair=[test.scenarios.ADVERSE.net_minus_cash,test.countercase.net_minus_cash];
+      const pair=Object.values(quotedDeltas(test));
       if (!pair.every(x=>values.some(([v])=>{
         const value=Number(v.replace(/\s/g,''));
         return Number(x)*value>0 && Math.abs(Number(x)-value)<=
           0.5*10**(-v.split('.')[1].length)+Number.EPSILON*Math.abs(Number(x));
       })))
         return name+' 先比首批与等待。按同档压力、最强反例分别核有符号净差 '+
-          pair.map(v=>(Number(v)>0?'+':'')+v).join(' / ')+'（可到分），分别写实测对取舍的影响。'+
+          pair.join(' / ')+'（可到分），分别写实测对取舍的影响。'+
           (request?'用 quoted_first.balance 和 size_reason':risk?'用 risk_tradeoff.why、countercase 和 residual':'仍冲突才用 exception.outcome 和 countercase');
     }
     function sizingSnapshot(key,subject,measured) {

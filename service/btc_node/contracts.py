@@ -618,7 +618,9 @@ TRADING_FIELDS = {
                                    'Use the reference from the same writing view and keep it through freeze.'},
                 'change': {**OBJECT, 'description': 'For UPDATE without a matching obligation, bind event_ref to the '
                            'adopted decision digest. Give base_report_id, path, before from the actual display, '
-                           'after from that decision and impact. Use allocation.spot for the joint holding judgement.'},
+                           'after from that decision and impact. See feedback writing view change_options. Public '
+                           'items use the market (CYCLE, RISK, VALUE). Only allocation.spot uses the joint portfolio '
+                           '(PLAN, RISK). Other allocation items use their own member or hedge (PLAN, RISK, VALUE).'},
                 'base_report_id': {'type': ['string', 'null'], 'description': 'The structured baseline from trading.feedback, or null on first use.'},
                 'assessed_at': TIME, 'public_copy_id': TEXT,
                 'changes': {'type': 'object', 'description': 'Regular reports edit allocation only. For existing-position '
