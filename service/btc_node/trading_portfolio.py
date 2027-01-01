@@ -1512,6 +1512,7 @@ def draft_comparison(work, body):
     from .trading_proportional import draft_limits, group_changes, thesis_issue
     basis = work['comparison_basis']
     checks, changes = [], {}
+    spot_pairs = []
     if problem := revision_issue(basis['same_run'], body.get('revision')):
         checks.append(problem)
     hedge = work.get('hedge') or {}
@@ -1549,6 +1550,10 @@ def draft_comparison(work, body):
             if issue := decisions.policy_reason_gap('MONTHLY', result, name):
                 checks.append(name + ' ' + issue)
             comparison = result.get('comparison_at_price')
+            # The host only has the worksheet. The pricing client must
+            # still establish a matching, live summary before objecting.
+            if decisions.manual_spot_pair(comparison, policy.get('currency')):
+                spot_pairs.append(name)
             cases = comparison.get('cases') if isinstance(comparison, dict) else None
             if isinstance(cases, list) and any(isinstance(c, dict) and c.get('report_as') for c in cases):
                 if issue := decisions.paired_amount_issue(result.get('reason'), policy.get('currency')):
@@ -1595,7 +1600,8 @@ def draft_comparison(work, body):
         compare('hold_impacts', prior, {a: impacts.get(a) for a in _spot_choices(spot)})
         if issue := release_impact_issue(basis, spot):
             checks.append(issue)
-    return {'validation': checks, 'differences': changes}
+    return {'validation': checks, 'differences': changes,
+            **({'manual_spot_pairs': spot_pairs} if spot_pairs else {})}
 
 
 def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews, *, spot=None, view=None, at=None):

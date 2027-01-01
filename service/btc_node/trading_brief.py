@@ -523,7 +523,18 @@ def read(db, run, snapshot, context, params, *, personal=False, public_writing=N
                    holding_inputs={k: list(v) for k, v in context.get('holding_inputs', {}).items()},
                    research=[_record(r) for r in context.get('research', [])])
         if params['view'] == 'work':
-            out['reading_ids'] = _public_reading_ids(out, sections['work'], context['windows'])
+            work = sections['work']
+            out['reading_ids'] = _public_reading_ids(out, work, context['windows'])
+            review = work['valuation_review']
+            if review['mode'] == 'REBUILD':
+                # The method can be unchanged while the assessment has
+                # expired. Expose both states on the same refreshed read.
+                out['changes'] = {**changes, 'valuation_reset': {
+                    'mode': review['mode'], 'reasons': review['reasons'],
+                    'prior_keys': sorted(work['previous'].get('prior_tests', {})),
+                    'fact_keys': sorted(work['valuation_facts']),
+                    'next': '本表 previous.valuations 为空。逐项重估，不交 reviewed。'
+                            '旧假设只在 h.inputs(v).priors 有对应键时用作对照，原观测核 work.valuation_facts。'}}
     return {**out, **sections}
 
 

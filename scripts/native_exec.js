@@ -1869,6 +1869,7 @@
           'options','wallet_review','reserve_review']),
         options,after_release,
         read:'与同键 before_pricing 合读。groups[组].monthly 给每档 allocation、每腿 reference.legs 的 gross_pct.base 是终值相对买价的费前回报，mark_vs_base_pct 是价格相对终值的溢折价。两者分母不同。另看 before_costs 和 increment_tests。'+
+          '比较定投现价时，monthly.current.summary 仅核足额相对各档。半档与留现看 monthly.partial_minus_cash[金额].loss_test，未估腿同价看 if_flat。费前看 monthly.before_costs。gap 只写缺口、影响与改判依据。'+
           '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 groups[组].monthly.unpriced，未给时核 gap。用 h.entryCosts(groups[组]) 区分当期比较和历史参照。无需重取同批报价。'+
           'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
@@ -2073,7 +2074,7 @@
         tested[amount]={...pair,...pick(row,['unpriced_principal'])};
       }
       const full_minus=Object.fromEntries(Object.entries(current.full_minus || {}).map(([amount,d])=>[amount,
-        pick(d,['gaps','covered_net','unvalued','unvalued_proceeds_to_match','horizon','valuation_gap'])]));
+        pick(d,['gaps','covered_net','unvalued','unvalued_proceeds_to_match','horizon','valuation_gap','loss_test'])]));
       const sessionTrades=Object.entries(scenario.legs || {}).filter(([,v])=>v.mark?.kind==='FUND_SESSION_TRADE');
       // Show the allocation and individual marked returns next to the
       // existing group outcomes. Never infer the omitted legs, prices,
@@ -2106,7 +2107,8 @@
         unpriced:scenario.unpriced || screen.unpriced,
         ...pick(monthly,['gap','increment_tests']),...pick(scenario,['gaps']),
         ranking_sources:Object.keys(monthly.ranking_sources || {}),
-        current:{...pick(current,['gap','gaps','valuation_gaps','exit_assumption','cash_assumption']),full_minus}};
+        current:{...pick(current,['gap','gaps','valuation_gaps','exit_assumption','cash_assumption',
+                                  'summary','summary_until_ms']),full_minus}};
     }
 
     function entryView(priced) {
@@ -4520,7 +4522,7 @@
 
     // Keep only the last measured constraints per basket in this client.
     // Direct portfolio submissions often copy the quoted rows by value.
-    const pricedSizing = new Map(), boundSizing = new WeakMap();
+    const pricedSizing = new Map(), boundSizing = new WeakMap(), spotSummaries = new Map();
     function entryCosts(group) {
       if (!group || typeof group!=='object' || !Object.hasOwn(group,'entry_test'))
         throw Error('用 h.entryCosts(h.choices(p,x.q,x.monthly).groups[组名]) 取该组当期比较或历史参照');
@@ -4639,11 +4641,26 @@
           generated:['MINIMUM','ADDITIONAL_LOT','DEPTH_OR_CASH','ADJACENT_LIMIT'].includes(c.candidate_boundary),
           blocked:[...(c.conditional_requirements?.blocked_by || [])]}))};
     }
-    function rememberPricing(key,groups) {
+    function rememberPricing(key,groups,monthly) {
       pricedSizing.clear();
       for (const [name,m] of Object.entries(groups)) {
         if (m?.books && m.cases?.length) pricedSizing.set(name,sizingSnapshot(key,name,m));
       }
+      spotSummaries.clear();
+      for (const [name,m] of Object.entries(monthly || {})) {
+        const spot=m?.current_spot, books=Object.values(spot?.books || {});
+        if (!spot?.summary || !Number.isSafeInteger(spot.summary_until_ms) || !books.length) continue;
+        spotSummaries.set(name,{key,until:spot.summary_until_ms,currency:spot.currency,
+          sources:books.map(b=>b.source?.digest),amounts:Object.keys(spot.paths || {}).sort()});
+      }
+    }
+    function sameSpotSummary(key,policy,item) {
+      const m=spotSummaries.get(item.subject), rows=item.result?.comparisons;
+      if (!m || m.key!==key || m.currency!==policy?.currency || Date.now()>=m.until ||
+          !Array.isArray(rows) || !Array.isArray(item.evidence) || !m.amounts.length) return false;
+      const amounts=rows.map(r=>r?.amount).sort();
+      return amounts.length===m.amounts.length && amounts.every((v,i)=>v===m.amounts[i]) &&
+        m.sources.every(d=>d && item.evidence.some(e=>e?.type==='BLOB' && e.digest===d && !e.sample));
     }
     function conditionalProblem(key,name,g) {
       const trial=g?.recovery?.conditional_pct;
@@ -5330,6 +5347,10 @@
           'assessments 用 {名称:{assets:[…],decision,…}} 映射。顶层动作由服务汇总。减持另给 reductions、cases。');
       const {work:w,current,crosscheck,changes} = await reviewedInput('portfolio',key,body);
       issues.push(...crosscheck.validation);
+      for (const entry of body.decisions)
+        if (crosscheck.manual_spot_pairs?.includes(entry?.subject) &&
+            sameSpotSummary(key,w.policies?.[entry.subject],entry))
+          issues.push(entry.subject+' 的 comparison_at_price.gap 手填了成对金额。仅写缺口、影响和改判依据。足额相对各档核 monthly.current.summary，部分与留现核 monthly.partial_minus_cash，费前核 monthly.before_costs');
       if (('expected_version' in body && body.expected_version !== w.expected_version) ||
           ('market' in body && ['kind','object_id','version','digest'].some(k => body.market[k] !== w.market[k])))
         throw Error('portfolio or market changed');
@@ -5813,7 +5834,6 @@
       if (recent && Number.isFinite(p.changes.expires_ms) && p.changes.expires_ms<=Date.now())
         throw error('NOT_SUBMITTED','pricing','观察期间个人工作表已到期，尚未申请报价。核原观察和新工作表后再选比较组。');
       const {q,monthly} = await compareSelected(label,baskets,protect,refresh,p.work,amounts,funds);
-      rememberPricing(key,q.groups);
       if (p.work.spot && q.release_tests)
         pricedReleases.set(p.work.spot,copy(pick(q,['release_snapshot','release_tests'])));
       if (baskets.length || Object.keys(amounts).length) {
@@ -5840,6 +5860,7 @@
         }
       }
       applyFundScreens(p,q,monthly,key);
+      rememberPricing(key,q.groups,monthly);
       if (currentReviews?.key===key) {
         currentReviews.increments=Object.fromEntries(Object.entries(monthly).filter(([,m])=>m.increment_tests)
           .map(([k,m])=>[k,m.increment_tests]));

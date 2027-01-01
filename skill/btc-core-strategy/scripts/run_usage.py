@@ -546,8 +546,10 @@ def rollout(path, since=None, until=None, seen_responses=None, thread_id=None, *
                         briefing_calls.add(active_call_id)
                     seen = entry_pages.get(active_turn)
                     if seen and len(seen[1]) == seen[0] and any(
-                            re.search(r'''(?:^|,)\s*["'](?:主任务|策略|项目|闭环|决定|因子)["']\s*(?:,|$)''',
-                                      q) for q in requests):
+                            re.search(r'''(?:^|,)\s*["'](?:主任务|策略|项目|闭环|决定|因子)["']\s*(?:,|$)''', q)
+                            or any(int(page) in seen[1] for page in re.findall(
+                                r'''(?:^|,)\s*["']原文([1-9][0-9]?)["']\s*(?=,|$)''', q))
+                            for q in requests):
                         repeats.add(active_call_id)
                     if methods:
                         client_calls[active_call_id] = methods
@@ -1044,7 +1046,7 @@ def recent_execution(config, current):
     if signals.get('cut_calls'):
         counts['存在原生输出截断。保留首行 32000，先读当前阶段合并视图，只补被截掉的必要字段'] += signals['cut_calls']
     if rework.get('entry_guide_cells'):
-        counts['原文各页已输出后又请求全文。先核实际可见的缺页和缺段，按需取对应原文'] += rework['entry_guide_cells']
+        counts['原文各页已输出后又请求整页或整份文件。核实际可见的缺段，按需补读'] += rework['entry_guide_cells']
     if rework['pricing_cells'] > len(sample['runs']):
         counts['多个单元调用取价，核真实依据变化。原稿只补失败处，勿重写整段或重复比价'] += 1
     return {'近期会话用量（含业务未完成轮）': summary, '覆盖': sample['coverage']['status'],

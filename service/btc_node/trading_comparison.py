@@ -558,7 +558,7 @@ def _spot_preference(unit, chosen, runner, higher, lower, change):
     return prefix + f"基础净差 {Decimal(net['base']):+.2f}、压力净差 {Decimal(net['adverse']):+.2f} {unit}。"
 
 
-def monthly_spot(db, run, market, policy, inputs, paths, evidence, *, chosen=None, runner=None):
+def monthly_spot(db, run, market, policy, inputs, paths, evidence, *, chosen=None, runner=None, preview=False):
     """Reference at current direct spot quotes. No forecast of the plan-date execution price."""
     from . import trading_entry as entry
     from .binance_ledger import current_spot_fee, received_fee_known
@@ -655,6 +655,8 @@ def monthly_spot(db, run, market, policy, inputs, paths, evidence, *, chosen=Non
         if message := _spot_preference(unit, chosen, runner, higher, lower, change):
             result['preference']['summary'] = message
     summary = _monthly_spot_summary(base, unit, differences)
+    if preview and summary and books:
+        result['summary_until_ms'] = min(b['book_until_ms'] for b in books.values())
     return {**result, 'valuation_gaps': value_gaps, 'valuation_fx': marks,
             'exit_assumption': 'SAME_TAKER_RATE', 'cash_assumption': 'PAR', 'paths': amounts,
             'full_minus': differences, **({'summary': summary} if summary else {})}
@@ -1018,7 +1020,7 @@ def monthly_preview(db, run, market, policy, inputs, request):
     # Budget comparisons remain useful when one or all spot books are
     # missing. This read never establishes execution or a decision.
     evidence = dec._evidence(request.get('evidence', []), required=False)
-    view = monthly_spot(db, run, market, policy, inputs, paths, evidence)
+    view = monthly_spot(db, run, market, policy, inputs, paths, evidence, preview=True)
     return {'policy_paths': paths, 'current_spot': view or {'gap': 'NO_DIRECT_SPOT_COVERAGE'},
             'reference_scenarios': planning_scenarios(policy, inputs, paths, run['known_at'])}
 

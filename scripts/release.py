@@ -333,13 +333,11 @@ def method_pages(guidance):
     pages, page, size = [], [], 0
     # Entry shares the outer tool response with registration and execution
     # diagnostics. Its first call can still be at the host's smaller default.
-    # Later pages have the dedicated 32k budget declared on the first page.
-    first, later = 35000, 108000
+    # A complete tool log is not proof that a long page reached the next
+    # model turn. Keep later pages within the size of observed short reads.
+    first, later = 35000, 40000
     for path, body in guidance.items():
         document = '【' + path + '】\n' + body + '\n'
-        if page and size + len(document.encode('utf-8')) > (first if not pages else later):
-            pages.append(''.join(page))
-            page, size = [], 0
         for line in document.splitlines(keepends=True):
             length = len(line.encode('utf-8'))
             if page and size + length > (first if not pages else later):
@@ -351,7 +349,7 @@ def method_pages(guidance):
                     tail += len(page[i].encode('utf-8'))
                     if tail > size // 5 or tail + length > later:
                         break
-                    if page[i].startswith('## '):
+                    if page[i].startswith(('## ', '【')):
                         cut = i
                         break
                 pages.append(''.join(page[:cut]))

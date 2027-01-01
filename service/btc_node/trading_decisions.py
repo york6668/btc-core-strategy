@@ -1624,20 +1624,30 @@ def _monthly_amount_pair(text, unit):
     amount = r'(?<![\d.])[+＋−-]\s*\d+(?:,\d{3})*(?:\.\d+)?\s*'
     currency = re.escape(unit)
     pair = amount + '(?:' + currency + r'\s*)?[／/、，,和与]\s*' + amount + currency
-    if re.search(pair, text, re.I):
+    # An explicit label on each leg may share the final currency. Do
+    # not join unrelated numbers, percentages or different currencies.
+    labelled = (r'基础\s*' + amount + '(?:' + currency + r'\s*)?[／/、，,和与]\s*'
+                r'(?:压力|不利)\s*' + amount + currency + r'(?![A-Z%％])')
+    if re.search(pair, text, re.I) or re.search(labelled, text, re.I):
         return True
     return any('基础' in line and ('压力' in line or '不利' in line)
                and len(re.findall(amount + currency, line, re.I)) >= 2
                for line in re.split(r'[。！？\n]', text))
 
 
+def manual_spot_pair(comparison, unit):
+    """The preview and adoption must recognize the same signed amounts."""
+    gap = comparison.get('gap') if isinstance(comparison, dict) else None
+    return bool(unit and isinstance(gap, str) and gap and _monthly_amount_pair(gap, unit))
+
+
 def _bind_monthly_spot(comparison, view):
     if view is None:
         return
-    gap = comparison.get('gap', '')
-    if gap and view.get('summary') and _monthly_amount_pair(gap, view['currency']):
+    if view.get('summary') and manual_spot_pair(comparison, view['currency']):
         raise ValueError('keep comparison_at_price.gap for missing evidence and its impact only. '
-                         'Remove the manual amount pair and use current_spot.summary from the monthly preview')
+                         'Remove the manual amount pair. Compare full_minus, partial_minus_cash and the '
+                         'pre-fee reference_scenarios separately in the monthly preview')
     comparison['current_spot'] = view
 
 
