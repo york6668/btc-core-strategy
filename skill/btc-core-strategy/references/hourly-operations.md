@@ -358,7 +358,7 @@ conclusion 写唯一首选和动作供校验、存档和复评。新稿首屏只
 
 samples.path 比较原进出场代理和期间完整同刻的五分钟收盘价。现货与同量空单的组合按相同时间网格核最大回撤。这里不含费用、滑点和资金费，区间内的峰谷可能漏掉。实际资金费按原窗口独立核，条件不足时不计完整净结果。MEASURED 只确认这次观察已登记，不表示执行条件已经改变。
 
-现价判断先行。protection_due.next_due_at 表示已实收且仍有效的最近一项未来复评时刻。未到期先做独立判断。若本轮必须核实、当前风险与交付允许且距到期不超过 90 秒，可用 `const {p,items}=await h.protectionAt(原 next_due_at)` 按该时点一次等待再取，核对当前 items 及历史缺口。已有到期项、时间不符或超出本次等待范围时直接返回，不能反复读表等整点。读取 `trading.personal` 的 protection_due，由 `await h.sample(item)` 按原实收和截止逐版取样。当前同一运行已取的原件直接在 items[].sample，复核时使用原件。只有仍待测且没有原件时才将原 comparison 交给 `trading.book_quote` 的 BTCUSDT-PERP。遇 sample_gap 核原操作，不重复取。核对费用、实际限制及改判依据后用 `await h.measured(标签,item,解释)` 绑定原件提交 MEASURED，查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
+现价判断先行。protection_due.next_due_at 表示已实收且仍有效的最近一项未来复评时刻。未到期先做独立判断。若本轮必须核实、当前风险与交付允许且距到期不超过 90 秒，可用 `const {p,items}=await h.protectionAt(原 next_due_at)` 按该时点一次等待再取，核对当前 items 及历史缺口。复评时刻必须早于冻结市场和个人工作表各自的截止。wait_skipped 为 PERSONAL_VIEW_EXPIRES_FIRST 时沿用已返回的有效工作表，先办当前决定和反馈。已有到期项、时间不符或超出本次等待范围时直接返回，不能反复读表等整点。读取 `trading.personal` 的 protection_due，由 `await h.sample(item)` 按原实收和截止逐版取样。当前同一运行已取的原件直接在 items[].sample，复核时使用原件。只有仍待测且没有原件时才将原 comparison 交给 `trading.book_quote` 的 BTCUSDT-PERP。遇 sample_gap 核原操作，不重复取。核对费用、实际限制及改判依据后用 `await h.measured(标签,item,解释)` 绑定原件提交 MEASURED，查同一窗口确认已接收。若有 history_gap、truncated、较早待核项或实收未核，按实收时间分段查 `performance`，kind 用 HEDGE，timing 用 PROTECTION，保留未结原窗口。取样失败记录实际原因，下一轮沿原证据继续。旧 REVIEW_PROXY 单列。同一机会多个版本分开核对，合并统计。补核不能重发旧建议。
 
 日报另用同一 performance 指定 kind=SPOT，逐项核实收中存量续持与减持的原期限，按原组合 target 和 condition_id 登记已到期的每单位对照。缺独立估值、只有相关产品、未到期或费用不全的分开说。价格代理和未核实可卖数量不作已实现净回报。
 

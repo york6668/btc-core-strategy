@@ -2751,7 +2751,7 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies','historical_only']) : r.change_usd]))]));
-      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。90 秒内确需等取样且不影响保护和交付，用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。比价后再取样，勿并发。'},
+      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。仅到期早于市场及个人工作表截止、90 秒内确需等取样且不影响保护和交付时用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。比价后再取样，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         wallet_review:walletReview(view.work.spot || {}),operating:unpriced.operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
@@ -4070,7 +4070,15 @@
       const before=await get('personal'), due=before.protection_due;
       let p=before;
       if (due?.due===0 && nextDueAt && nextDueAt===due.next_due_at && !due.history_gap) {
-        const delay=Date.parse(nextDueAt)-Date.now();
+        const dueMs=Date.parse(nextDueAt);
+        const delay=dueMs-Date.now();
+        const marketEnd=Date.parse(before.work?.market_valid_until);
+        const workEnd=before.changes?.expires_ms;
+        const deadlines=[marketEnd,workEnd].filter(Number.isFinite);
+        // A read at or after either expiry cannot recover this comparison.
+        if (deadlines.some(end=>dueMs>=end)) {
+          return {p,items:[],next_due_at:due.next_due_at,wait_skipped:'PERSONAL_VIEW_EXPIRES_FIRST'};
+        }
         if (!Number.isFinite(delay) || delay>90000) return {p,items:[],next_due_at:due.next_due_at};
         if (delay>0) await new Promise(resolve=>setTimeout(resolve,delay));
         p=await get('personal');
