@@ -1849,7 +1849,7 @@
         ...pick(base,['operating','holdings','exposures','wallet_mark','exposure_scope']),
         observations:Object.fromEntries(Object.entries(base.observations || {}).map(([k,row])=>[k,omit(row,['proof'])])),
         exits:work.economic_exits,
-        ...pick(work,['open_questions','decision_exceptions','holding_review','monthly_choices',
+        ...pick(work,['open_questions','decision_exceptions','holding_review','monthly_method',
           'marginal_risk','monthly_risks','member_review','conditional_pct','reference_cash']),
         read:'先核本表用途、经营、实测键和存量压力。取价后只在相同工作键续读 updates，含各档损益、当下退出、实际限制和取舍。'+
           '观测键供 conflict 使用，服务按真实原件绑定。若未读本表或键已变化，用本批 before 和 updates，协议、资金和保护重读 h.brief(p)。'};
@@ -1960,11 +1960,14 @@
       const observations=Object.keys(spot.conflict_evidence || {});
       return {key:view.changes.key,...pick(view.changes,['expires_ms','expired','refresh_required']),
         members:rows,holding_review:holdingReview(view.work),comparison_basis:view.work.comparison_basis,
-        ...pick(work,['decision_reviews','member_review','decision_exceptions','comparison_review']),
+        ...pick(work,['decision_reviews','member_review','decision_exceptions','comparison_review','prior_topup_sources']),
         required:scope.required,spot_options:options,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
         ...pick(view.work,['product_evidence','previous_available','market_keys']),
-        methods:caseRows+'。组合字段见 reading.submission。result 在 decisions 各成员内。'+
+        methods:caseRows+'。组合字段见 reading.submission。'+
+          '同批取价 x 用 h.contribution(x.p,组名,本组判断,x.monthly[组名])，返回一个完整 decisions 成员。'+
+          'h.tactical(x.p,组名,本组补仓判断,x.q) 返回 topup.groups[组名]，只绑定所选依据和已测档。'+
+          '按本页 prior_topup_sources 核先前关键产品。核新取舍后再写成员复评。'+
           '部分金额给 amount_basis。若依据 matched_risk_sources 选择同窗法，核同周期两个不同起日的 matched_start 与扣费净差。'+
           '缺字段时仅取 h.spec("portfolio_decision.decisions") 或相应路径。历史原件按需核 personal.source_history。',
         read:'本页核个人决定及应改判事项。members[组].previous 为原决定。before_pricing.observations 有实测键和值，同键 updates 核各档与解除限制后的净回。' +
@@ -2542,6 +2545,13 @@
         return Object.defineProperty(publicSheet,'originals',{value:originals});
       }
       const {members,policies,review,spot_comparisons,linked_conditions,...shared} = main;
+      const unpriced=choices(view);
+      // Index this worksheet by actual monthly subject. Do not present an
+      // unpriced path as a cost observation or reuse another batch's amounts.
+      const monthly_choices=Object.fromEntries(Object.entries(unpriced.groups).map(([subject,group])=>
+        [subject,{...pick(group,['date','unit','budget','in_month_window','prior_ranking','price_keys',
+                                'drivers','net_cases','matched_risk_sources','bounded_stress_sources']),
+                  scenario_keys:pick(group.scenario_keys,['returns_pct'])}]));
       const subjects = new Set([members,policies,review,spot_comparisons].flatMap(rows=>Object.keys(rows || {})));
       const coverage = Object.fromEntries([...subjects].map(subject=>[subject,{
         ...omit(members?.[subject] || {},['subject']),policy:policies?.[subject],
@@ -2556,7 +2566,7 @@
             pick(r,['change_usd','gaps','index_proxies','historical_only']) : r.change_usd]))]));
       return {pricing:{...personalSelection(view),order:'先核 protection_due.next_due_at，勿反复取表等整点。若有必要在 90 秒内取样且不影响当前保护和交付，用 h.protectionAt(下一时点)。已核本表后用 const s=await h.pricingMenu()。s.monthly 和 s.baskets 为组键数组。h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true}) 可同批比较，另按需选 funds 和 protect。核 h.choices(p,q,monthly)，再按需取样，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
-        wallet_review:walletReview(view.work.spot || {}),operating:choices(view).operations,
+        wallet_review:walletReview(view.work.spot || {}),operating:unpriced.operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
           use:'退出成本可能改变取舍时，用 h.sale(标签,p.changes.key,请求)。FREE 只取现货可用量并向下对齐步长。' +
             '核实际数量和剩余量。depth_only 只测算买盘，不可据此减持。缺独立估值时不从卖价推断持有选择。'}} : {}),
@@ -2586,11 +2596,16 @@
           (view.work.spot?.assessment_scope?.mark_limits ?
             'spot.assessment_scope.mark_limits 是本轮标价时点限制。复核相应资产窗口内标价或同指数同刻独立标价。' +
             '区分持有依据、情景测算和可卖净价。' : ''),
-        price_sources:'h.pricing 可按 selection 选 baskets、funds、amounts。美元基金只放 funds。用返回的 monthly[组].evidence 或 q.funds[组].evidence 原引用，勿抄摘要。每个 UNRESOLVED 均要本项 result.gap，含补仓总项。',
+        price_sources:{baskets:'按 pricing.baskets 选择。用本批 x.q.groups[组] 核已测档。',
+          monthly:'按 pricing.monthly 选 amounts，用 x.monthly[组].evidence 原引用。',
+          funds:'美元基金只放 funds，用 x.q.funds[组].evidence 原引用。勿抄摘要。'},
         monthly_risks:Object.fromEntries(Object.entries(policies || {}).filter(([,p])=>p.kind==='MONTHLY')
           .map(([key,p])=>[key,p.risk_sources ?? null])),
         case_basis:'有 monthly_risks 时足额方案要给承受哪项风险的 case_basis、risk_acceptance 及改判金额。因投资风险未决给 material_risk、reason、gap。两者的 case_basis 从本组 monthly_risks 选实际致因列入 market_refs，与金额排序 ranking_basis 分开。账户约束独立取证。',
-        monthly_choices:'用 h.contribution(p,组,result,monthly?.[组]) 绑定本期日期、估值和原始证据。comparisons 可用 {金额:理由}。' +
+        monthly_choices,
+        monthly_method:'h.sheet(p).pricing.monthly 给组名数组，h.sheet(p).monthly_choices[组名] 给取价前依据。费用按本批 x.updates.groups[组名].scenario_keys.costs 核。'+
+          '用 h.contribution(p,组,result,monthly?.[组]) 绑定本期日期、估值和原始证据。comparisons 可用 {金额:理由}。' +
+          '每个 UNRESOLVED 均要本项 result.gap，含补仓总项。' +
           'policy.planning_screen 的 sensitivity、full_contribution 依次为基础和压力费前变化，部分覆盖只算已估部分。' +
           'case_basis 与 comparison_at_price.ranking_basis 可用本组 valuation/名称 字符串，自动绑定完整原文。' +
           '比较本期零、合理部分与足额，能排序给当期金额、runner_up_amount 和改判点。部分给 amount_basis。未来盘口与补仓折价缺口不能削减定投。'+
