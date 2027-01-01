@@ -114,6 +114,9 @@ def decision_rework(root, run, *, matching=None, compare=None):
     threads = {item['thread_id'] for item in run.get('native_contexts', ())}
     failures, checks = {}, {}
     selected_checks = []
+    previous_by_check = {}
+    wanted = (set(json.loads(matching[2])) if compare and matching and matching[0] == 'preflight'
+              and matching[2] else set())
     current = previous = None
     partial = False
     for path in folder.iterdir():
@@ -133,7 +136,7 @@ def decision_rework(root, run, *, matching=None, compare=None):
             if name[1] == 'preflight':
                 phase = 'preflight'
                 label = request['label']
-                worksheet = request['key']
+                worksheet = (request.get('stage', 'portfolio'), request['key'])
                 messages = request.get('validation') or []
                 if not isinstance(messages, list) or not all(isinstance(s, str) and s.strip() for s in messages):
                     raise ValueError('expected whole validation messages')
@@ -152,13 +155,20 @@ def decision_rework(root, run, *, matching=None, compare=None):
                 raise ValueError('missing edit identity')
             # A draft without the exact reason contributes to cost only.
             key = (worksheet, cause or ('unclassified', label))
-            failures.setdefault(phase, {}).setdefault(key, set()).add(label)
+            failures.setdefault(phase, {}).setdefault(key, set()).add((worksheet, label))
             if phase == 'preflight':
                 # Validation entries are complete per-rule diagnostics from
                 # the adapter on this release. Never compare sentence parts,
                 # guidance text in isolation or unrelated server rejections.
                 for message in messages:
                     checks.setdefault((worksheet, message), set()).add(label)
+                if (compare and matching and matching[:2] == (phase, worksheet) and saved['thread'] == compare[0]
+                        and label != compare[1] and isinstance(request.get('body'), dict)):
+                    observed = (path.stat().st_mtime_ns, name[2])
+                    for message in wanted.intersection(messages):
+                        other = previous_by_check.get(message)
+                        if not other or other[0] < observed:
+                            previous_by_check[message] = (observed, request['body'])
             if compare and matching == (phase, worksheet, cause) and saved['thread'] == compare[0]:
                 # The comparison is transient. Do not open another thread's
                 # draft for editing or retain raw inputs in a terminal pin.
@@ -189,6 +199,14 @@ def decision_rework(root, run, *, matching=None, compare=None):
             if highest > count:
                 result.update(same_check=highest,
                               validation_rows=[i for i, hit in enumerate(hits, 1) if hit == highest])
+                # A single issue may have survived even if every other issue
+                # changed. Compare with the last draft exhibiting that issue.
+                if not partial:
+                    comparisons = {str(i): _changed_paths(previous_by_check[msg][1], current)
+                                   for i, msg in enumerate(selected_checks, 1)
+                                   if i in result['validation_rows'] and msg in previous_by_check}
+                    if comparisons:
+                        result['check_edits'] = comparisons
         if count < 2:
             return result
         if previous and not partial:

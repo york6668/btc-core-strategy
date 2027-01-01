@@ -1333,6 +1333,184 @@ def prior_topup_sources(portfolio, scope):
             if name in scope and row.get('decisive_source')}
 
 
+def _spot_choices(spot):
+    return {asset: row['decision'] for row in (spot.get('assessments') or {}).values()
+            if isinstance(row, dict) and isinstance(row.get('assets'), list) and row.get('decision')
+            for asset in row['assets'] if isinstance(asset, str)}
+
+
+def comparison_basis(portfolio, base, scope, run):
+    """Earlier choices for comparison only. Never project stale prices, orders or available cash."""
+    from .trading_report import displayed_modules
+    previous = (portfolio or {}).get('payload') or {}
+    shown = {}
+    if base and base.get('seeded') and base.get('receipt_checked_at'):
+        visible = displayed_modules(base)['allocation']
+        shown = {s: item for s, item in (base.get('allocation_terms') or {}).items() if visible.get(s)}
+    adopted = {s: item['current_choice'] for s, item in (previous.get('member_reviews') or {}).items()
+               if item.get('current_choice') and s in previous.get('decisions', {})}
+    adopted['spot'] = previous.get('spot_discipline') or {}
+
+    def compact(members):
+        terms = {}
+        for s, policy in scope.items():
+            item = members.get(s) or {}
+            if policy['kind'] == 'MONTHLY' and item:
+                terms[s] = {k: item[k] for k in ('decision', 'planned_date', 'amount', 'currency') if k in item}
+            if policy['kind'] == 'TOPUP' and item.get('groups'):
+                terms[s] = {g: {k: row[k] for k in ('decision', 'thesis', 'stance', 'value', 'direction', 'execution',
+                                                      'decisive_source', 'restrictions') if k in row}
+                            for g, row in item['groups'].items() if g in scope}
+        if members.get('spot'):
+            spot = members['spot']
+            terms['spot'] = _spot_choices(spot)
+            # These are previous conditions only, never a current balance
+            # or authority to release assets from a wallet.
+            exits = {asset: {k: row[k] for k in ('route', 'quantity', 'minimum_net_usd') if k in row}
+                     for asset, row in (spot.get('release_preferences') or {}).items()
+                     if terms['spot'].get(asset) == 'PREFER_REDUCTION'}
+            if exits:
+                terms['prior_release_conditions'] = exits
+        return terms
+
+    return {'previous': compact(adopted), 'displayed': compact(shown),
+            'same_run': bool(portfolio and portfolio.get('source_ref') == run['ref']),
+            **({'report_id': base['report_id'], 'receipt_checked_at': base['receipt_checked_at']} if shown else {})}
+
+
+def revision_issue(same_run, revision):
+    """A second write is a correction or a reassessment, never an automatic retry."""
+    if not same_run:
+        return '本轮尚无正式组合，不能把前一轮的决定当作本轮修订对象' if revision is not None else None
+    if (not isinstance(revision, dict) or revision.keys() != {'kind', 'reason', 'impact'}
+            or revision.get('kind') not in ('NEW_EVIDENCE', 'CORRECTION')
+            or not all(isinstance(revision[k], str) and revision[k].strip() for k in ('reason', 'impact'))
+            or revision['reason'].strip() == revision['impact'].strip()):
+        return ('本轮已有正式组合。先读原结果并继续反馈，禁止按同一事实重复采用。'
+                '确有新事实或须纠正时给 revision={kind:NEW_EVIDENCE 或 CORRECTION,reason,impact}，'
+                '分别说明原错误或新证据、对决定或报告的实际影响')
+
+
+def check_revision_change(previous, market, records, assessed):
+    """A revision note, fresh evaluation clock or changed reuse label alone cannot create another plan."""
+    if 'revision' not in assessed:
+        return
+    old = previous['payload']
+    if (old.get('market') != decisions.binding(market) or
+            old.get('decisions') != {name: decisions.binding(member) for name, member in records.items()}):
+        return
+    if any(old.get(k) != assessed.get(k) for k in (
+            'choice', 'conclusion', 'primary', 'alternatives', 'interactions', 'compensation',
+            'protection_review', 'spot_discipline', 'cloud_reviews', 'unavailable_members')):
+        return
+    raise Conflict('本轮组合、依据和判断没有变化。继续核反馈和原操作，仅补充修订说明不产生新版本')
+
+
+def release_impact_issue(basis, spot):
+    """A switch from conditional reduction to holding must account for the former threshold."""
+    if not isinstance(spot, dict) or not isinstance(spot.get('assessments'), dict):
+        return
+    required = {a for side in ('previous', 'displayed') for a, decision in basis[side].get('spot', {}).items()
+                if decision == 'PREFER_REDUCTION'}
+    missing = set()
+    for row in spot['assessments'].values():
+        if not isinstance(row, dict) or row.get('decision') != 'HOLD' or not isinstance(row.get('assets'), list):
+            continue
+        if not isinstance(row.get('report_impact'), str) or not row['report_impact'].strip():
+            missing.update(a for a in row['assets'] if isinstance(a, str) and a in required)
+    if missing:
+        return ('、'.join(sorted(missing)) + ' 从有条件减持改为持有。用各项 report_impact 说明原条件保留、调整或撤销的依据。'
+                '仍适用的数量和净回门槛写清适用前提，不把原数量视作当前可售额')
+
+
+def draft_comparison(work, body):
+    """Pure comparison on the keyed private worksheet. No decision, feedback or notice is created."""
+    from .trading_proportional import draft_limits, group_changes, thesis_issue
+    basis = work['comparison_basis']
+    checks, changes = [], {}
+    if problem := revision_issue(basis['same_run'], body.get('revision')):
+        checks.append(problem)
+    hedge = work.get('hedge') or {}
+    if hedge.get('policy') and (hedge.get('review') or {}).get('status') not in ('CURRENT', 'UNRESOLVED'):
+        checks.append('保护尚未按本轮事实复核。先独立完成保护，再按新工作键复核组合，独立紧急风险照常处理')
+    policies = work['policies']
+
+    def compare(path, sides, proposed, *, group=False, limits=None):
+        for side, old in sides.items():
+            if not old:
+                continue
+            keys = old.keys() & proposed.keys()
+            if group:
+                # Compare only fields available before the final price and capacity checks.
+                updated = {**old, **{k: proposed[k] for k in keys}}
+                keys = group_changes({path: old}, {path: updated}).get(path, set())
+            changed = {k: [old[k], proposed[k]] for k in sorted(keys) if old[k] != proposed[k]}
+            restrictions = old.get('restrictions') or {}
+            for field, state in (limits or {}).items():
+                if 'restrictions' in old and restrictions.get(field) != state:
+                    changed['access.' + field] = [restrictions.get(field), state]
+            if changed:
+                changes.setdefault(path, {})[side] = changed
+
+    for entry in body.get('decisions') or ():
+        if not isinstance(entry, dict) or not isinstance(entry.get('result'), dict):
+            continue
+        name, result = entry.get('subject'), entry['result']
+        policy = policies.get(name) if isinstance(name, str) else None
+        if not policy:
+            continue
+        sides = {side: basis[side].get(name, {}) for side in ('previous', 'displayed')}
+        if policy['kind'] == 'MONTHLY':
+            compare(name, sides, result)
+            if issue := decisions.policy_reason_gap('MONTHLY', result, name):
+                checks.append(name + ' ' + issue)
+            comparison = result.get('comparison_at_price')
+            cases = comparison.get('cases') if isinstance(comparison, dict) else None
+            if isinstance(cases, list) and any(isinstance(c, dict) and c.get('report_as') for c in cases):
+                if issue := decisions.paired_amount_issue(result.get('reason'), policy.get('currency')):
+                    checks.append(name + ' ' + issue)
+            continue
+        topup = result.get('topup')
+        if policy['kind'] != 'TOPUP' or not isinstance(topup, dict) or not isinstance(topup.get('groups'), dict):
+            continue
+        review = (body.get('member_reviews') or {}).get(name) or {}
+        for group, row in topup['groups'].items():
+            if not isinstance(row, dict):
+                continue
+            terms = row.get('economics') if isinstance(row.get('economics'), dict) else {}
+            proposed = {k: terms[k] for k in ('thesis', 'value') if terms.get(k) not in (None, 'UNKNOWN')}
+            if row.get('decision'):
+                proposed['decision'] = row['decision']
+            recovery = row.get('recovery')
+            if isinstance(recovery, dict) and recovery.get('stance'):
+                proposed['stance'] = recovery['stance']
+            path = name + '/' + group
+            assets = ((policies.get(group) or {}).get('inputs') or {}).get('weights')
+            observed = (work.get('product_observations') or {}).get(group)
+            limits = {}
+            if isinstance(observed, dict):
+                try:
+                    limits = draft_limits(row, assets, observed)
+                except ValueError as exc:
+                    checks.append(path + ' ' + str(exc))
+            compare(path, {k: v.get(group) for k, v in sides.items()}, proposed, group=True, limits=limits)
+            diff = changes.get(path, {})
+            evidence = ((policies.get(group) or {}).get('planning_screen') or {}).get('holding_evidence')
+            if evidence and (issue := thesis_issue(row, evidence)):
+                prior = '，'.join(k + ' ' + str(v['thesis'][0]) for k, v in diff.items() if 'thesis' in v)
+                checks.append(group + (' ' + prior + ' → ' + str(terms.get('thesis')) if prior else '') + ' ' + issue)
+            if (diff.get('previous') and isinstance(review, dict) and
+                    review.get('relation') in ('CONTINUE', 'READY', 'REPRICE')):
+                checks.append(group + ' 相对前版改变 ' + '、'.join(diff['previous']) +
+                              '。先核实际差异。确有改判用 REVISE，确实无法排序才用 UNRESOLVED')
+    spot = body.get('spot_discipline') or {}
+    if isinstance(spot, dict) and isinstance(spot.get('assessments'), dict):
+        compare('spot', {side: basis[side].get('spot') for side in ('previous', 'displayed')}, _spot_choices(spot))
+        if issue := release_impact_issue(basis, spot):
+            checks.append(issue)
+    return {'validation': checks, 'differences': changes}
+
+
 def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews, *, spot=None, view=None, at=None):
     """Report independent, repairable input errors before adopting the first member.
 
@@ -1366,6 +1544,16 @@ def check_member_inputs(db, scope, submitted, inputs, prior_refs, reviews, *, sp
             if missing:
                 issues.append(subject + ' UNRESOLVED: ' + ', '.join(missing))
         review = reviews.get(subject) if isinstance(reviews, dict) else None
+        if policy['kind'] == 'TOPUP' and isinstance(result.get('topup'), dict):
+            from .trading_comparison import holding_evidence
+            from .trading_proportional import thesis_issue
+            groups = result['topup'].get('groups')
+            if isinstance(groups, dict) and policy['inputs'].get('opportunity_basis') == 'DISCOUNT_RECOVERY':
+                for name, row in groups.items():
+                    basket = policy['baskets'].get(name)
+                    if isinstance(row, dict) and basket:
+                        if issue := thesis_issue(row, holding_evidence(basket['weights'], inputs)):
+                            issues.append(name + ' ' + issue)
         if (policy['kind'] != 'TOPUP' or not isinstance(review, dict)
                 or review.get('relation') not in ('CONTINUE', 'READY', 'REPRICE')
                 or not isinstance(result.get('topup'), dict) or not prior_refs.get(subject)):

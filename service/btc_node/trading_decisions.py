@@ -1114,7 +1114,8 @@ _CHECKPOINT = re.compile(
     r'(?:前(?!提|置)|后(?!续)|时(?!间|点|刻|限|效|长|段|差|机|区|序)|尚未|未到)'
     r'|(?:[未没]开盘|未披露|未公布|未发布|未到期|未开市|开盘前|盘前|尚未到账)'
     r'|(?:明日|明天|次日|下周|下月|今晚|明早|下个交易日|\d{1,2}[:：]\d{2}|\d{1,2}月\d{1,2}日)'
-    r'[^。；]{0,18}(?:复评|复查|重评|重核|核对|核验|披露|开盘|公布|发布|可查|回查|再核|复核)')
+    r'[^。；]{0,18}(?:复评|复查|重评|重核|核对|核验|披露|开盘|公布|发布|可查|回查|再核|复核'
+    r'|(?:下(?:一)?(?:自然)?轮|届时)核(?=[^，,。；\s待核]))')
 
 
 def interim_patterns():
@@ -1692,6 +1693,13 @@ def legacy_monthly_pair(choice, tests, generated):
         return ' 只比较可估值部分。' + generated.removeprefix(' ' + _flat_scenario_note(tests))
 
 
+def paired_amount_issue(reason, unit):
+    if isinstance(reason, str) and unit and any(
+            '基础' in s and '压力' in s and (_monthly_amount_pair(s, unit) or '基础情景净差约' in s)
+            for s in re.split(r'[。！？\n]', reason)):
+        return '使用 report_as 时，定投 reason 只写取舍，移除手写的基础和压力两笔净差。正式金额按本轮备选与费用计算'
+
+
 def _monthly_rationale(policy, judgement, reason):
     """Use the actual runner-up, direction, cash return and fees of the frozen decision."""
     comparison = judgement['comparison_at_price']
@@ -1703,9 +1711,8 @@ def _monthly_rationale(policy, judgement, reason):
     if values.keys() != {'BASE', 'STRESS'}:
         raise ValueError('pair the reported BASE and STRESS cases or omit both labels')
     unit = policy['currency']
-    if any('基础' in s and '压力' in s and (_monthly_amount_pair(s, unit) or '基础情景净差约' in s)
-           for s in re.split(r'[。！？\n]', reason)):
-        raise ValueError('remove the hand-written pair of amounts from the rationale when using report_as')
+    if issue := paired_amount_issue(reason, unit):
+        raise ValueError(issue)
     def basis(case):
         if case.get('net_returns'):
             return '已扣费'
@@ -3382,6 +3389,70 @@ def _cover_terms(database, result, selected, at, instrument, currency):
     return {'cover_timing': timing, 'value_zone': {**values, 'basis': basis}}
 
 
+def hedge_input_issues(result, *, at):
+    """Check independent fields together. No price selection or inferred cost."""
+    unit = result.get('unit_assessment')
+    if not isinstance(unit, dict):
+        return ['unit_assessment 需给保护期限、成本、情景依据及改判条件']
+    issues = []
+    terms = unit.get('protection')
+    if not isinstance(terms, dict):
+        terms = {}
+    for key, purpose in (('horizon', '保护期限与用途'), ('reassess_when', '复评条件'),
+                         ('costs', '资金费、手续费、滑点的依据或缺口及影响，逐项金额和 null 只放对应情景')):
+        if not isinstance(unit.get(key), str) or not unit[key].strip():
+            issues.append('unit_assessment.' + key + ' 用一段文字说明' + purpose)
+    for key, value in (('result.valid_until', result.get('valid_until')),
+                       ('protection.until', terms.get('until'))):
+        try:
+            end = _time(value, key)
+        except (ValueError, TypeError, OverflowError):
+            issues.append(key + ' 用带时区的 ISO 8601 时刻，期限说明另放 unit_assessment.horizon')
+        else:
+            if end <= at:
+                issues.append(key + ' 已到期，按新时点重新评估保护窗口')
+    rows = unit.get('scenarios', [])
+    if 'scenarios' in unit and (not isinstance(rows, list) or not rows):
+        return issues + ['scenarios 给非空情景数组，无法估值时省略并在 protection.gap 说明影响']
+    roles = set()
+    for i, row in enumerate(rows):
+        where = f'scenarios[{i}] '
+        if not isinstance(row, dict):
+            issues.append(where + '分别给情景名称、价格和每 BTC 成本')
+            continue
+        extras = row.keys() - {'case', 'role', 'exit_price', 'funding', 'fees_slippage', 'hold_cost_difference',
+                               'spot_change', 'spot_sale_cost'}
+        if extras:
+            issues.append(where + '不接受字段 ' + '、'.join(sorted(extras)))
+        role = row.get('role')
+        if 'role' in row or row.keys() & {'spot_change', 'spot_sale_cost'} or 'exit_price' not in row:
+            if role not in ('RETEST', 'CONTINUATION', 'REBOUND'):
+                issues.append(where + '同窗须另给 role（RETEST、CONTINUATION、REBOUND），case 只是名称')
+            elif role in roles:
+                issues.append(where + role + ' 在同一窗口重复')
+            else:
+                roles.add(role)
+                if role in ('RETEST', 'CONTINUATION') and terms.get('recent_low') is None:
+                    issues.append(where + role + ' 需同一合约的 protection.recent_low')
+        if not isinstance(row.get('case'), str) or not row['case'].strip():
+            issues.append(where + '缺 case 情景名称')
+        if 'exit_price' not in row and role != 'RETEST':
+            issues.append(where + '缺 exit_price，仅明确 RETEST 才能沿用 recent_low')
+        for field in ('funding', 'fees_slippage'):
+            if field not in row:
+                issues.append(where + '缺 ' + field + '，确实未知时显式填 null 并说明影响')
+        for field in ('exit_price', 'funding', 'fees_slippage', 'hold_cost_difference', 'spot_change', 'spot_sale_cost'):
+            if field not in row or (field != 'exit_price' and row[field] is None):
+                continue
+            try:
+                price = _decimal(row[field], field, signed=field in ('funding', 'spot_change', 'hold_cost_difference'))
+                if field == 'exit_price' and not price:
+                    raise ValueError('exit_price must be positive')
+            except ValueError as exc:
+                issues.append(where + str(exc))
+    return issues
+
+
 def hedge_scenarios(current_price, scenarios, *, recent_low=None):
     """Incremental P&L per BTC from now, in the quote currency of the linear short."""
     if not isinstance(scenarios, list) or not scenarios:
@@ -3501,6 +3572,8 @@ def _position(database, judgement, applied_policy, policy, result, *, subject, m
                                                 for action, reason in comparison.items()}
     if original and choice in feasible:
         unit = result.get('unit_assessment')
+        if issues := hedge_input_issues(result, at=millis(at)):
+            raise ValueError('。'.join(issues))
         if (not isinstance(unit, dict) or not {'horizon', 'cycle_basis', 'reassess_when', 'costs'} <= unit.keys()
                 or unit.keys() - {'horizon', 'cycle_basis', 'reassess_when', 'costs',
                                   'scenarios', 'protection', 'decision_quote', 'quote_gap', 'switch_prices'}):

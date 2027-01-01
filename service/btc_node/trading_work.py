@@ -342,7 +342,8 @@ def _valuation(db, run, snapshot, context, name, proposal, base):
         measured = product_observations(snapshot).get(name)
         if measured:
             quote = measured['reference']['quote']
-            if 'reference' not in fields and isinstance(fields.get('basis'), str) and fields['basis'].strip():
+            if (fields.get('reference') is None and fields.get('assets', [name]) == [name]
+                    and isinstance(fields.get('basis'), str) and fields['basis'].strip()):
                 fields['reference'] = measured['reference']
                 if quote not in fields['basis']:
                     fields['basis'] = measured['day'] + ' 收盘 ' + quote + ' USDT。' + fields['basis']
@@ -640,6 +641,7 @@ def personal(context, snapshot, *, at=None):
                               'position_owner', 'trading_bots_refresh', 'valuation_marks'),
             'cost_account': omit(costs, 'positions'), 'review': context['review'],
             'prior_topup_sources': context.get('prior_topup_sources', {}),
+            'comparison_basis': context.get('comparison_basis'),
             'previous_choice': (portfolio or {}).get('payload', {}).get('choice'),
             'displayed_topup': context.get('displayed_topup'),
             **({'product_evidence': PRODUCT_EVIDENCE} if any(p.get('kind') == 'TOPUP' for p in policy_set.values()) else {}),

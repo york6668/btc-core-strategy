@@ -1431,6 +1431,7 @@ def personal_context(db, run, release):
     _bind_fund_asks(db, run, public_snapshot, reference(market), account_ref, scope, inputs)
     current_baskets = {}
     displayed_topup = None
+    base = None
     if account_ref and ('basket-topup' in scope or hedge.get('policy')):
         from . import trading_delivery
         try:
@@ -1612,6 +1613,7 @@ def personal_context(db, run, release):
             'portfolio': (decisions.analysis_view(usable_plan, run['known_at']) if usable_plan else
                           reference(portfolio) if portfolio else None),
             'prior_topup_sources': trading_portfolio.prior_topup_sources(portfolio, scope),
+            'comparison_basis': trading_portfolio.comparison_basis(portfolio, base, scope, run),
             'cloud_reviews': reviews,
             **({'assistant_review_receipt': receipt} if receipt else {}),
             'scenario_review': scenario_review,
@@ -1953,9 +1955,10 @@ def adopt_personal(db, run, market, scope, inputs=None, /, *, subject, expected_
 
 
 def portfolio_decision(db, run, release, *, expected_version, market, conclusion, choice, primary, alternatives, interactions,
-                       decisions, reuse, compensation, member_reviews=None, spot_discipline=None, cloud_reviews=None):
+                       decisions, reuse, compensation, member_reviews=None, spot_discipline=None, cloud_reviews=None,
+                       revision=None):
     from . import trading_decisions
-    from .trading_delivery import DEFAULT_TOPUP_REASON, reconcile_reverted_updates, reconcile_direction_updates
+    from .trading_delivery import DEFAULT_TOPUP_REASON, reconcile_reverted_updates, reconcile_direction_updates, report_base
 
     frozen, market_inputs = frozen_market(db, run, with_inputs=True)
     if reference(frozen) != market:
@@ -1964,6 +1967,9 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     account_ref = trading_accounts.run_reference(db, run)
     snapshots = {}
     scope, policy_status = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots)
+    protection = hedge_context(db, run, scope, policy_status, frozen, market_inputs)
+    if protection.get('policy') and protection['review']['status'] not in {'CURRENT', 'UNRESOLVED'}:
+        raise Conflict('先按同一冻结市场和签名账户完成独立保护复核，再按当前工作表采用组合')
     scope, policy_status = allocation_scope(scope, policy_status)
     previous = trading_portfolio.current(db)
     if isinstance(expected_version, str):
@@ -1971,7 +1977,22 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         expected_version = resolve(db, 'PLAN', trading_portfolio.OBJECT_ID, expected_version)
     if expected_version != (previous['version'] if previous else 0):
         raise Conflict('the portfolio decision changed before submission')
+    if issue := trading_portfolio.revision_issue(previous and previous.get('source_ref') == run['ref'], revision):
+        raise Conflict(issue)
+    try:
+        target = destination(db)
+    except Conflict:
+        target = None
+    if account_ref and spot_discipline:
+        shown = report_base(db, target) if target else None
+        basis = trading_portfolio.comparison_basis(previous, shown, scope, run)
+        if issue := trading_portfolio.release_impact_issue(basis, spot_discipline):
+            raise Conflict(issue)
     assessed = trading_portfolio.assessment(frozen, scope, conclusion, primary, alternatives, interactions, compensation)
+    if revision is not None:
+        assessed['revision'] = {**revision, 'previous': reference(previous)}
+    if protection.get('current'):
+        assessed['protection_review'] = {'decision': protection['current'], 'status': protection['review']['status']}
     trading_portfolio.check_proposal(assessed, choice, scope, spot=spot_discipline)
     passages = {}
     for entry in decisions or ():
@@ -2193,13 +2214,10 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
         assessed, members, prior_review, market_inputs, holdings,
         run['known_at'], observations=observations)
     assessed.update(member_reviews=compared, policy_status=policy_status, unavailable_members=unavailable)
+    trading_portfolio.check_revision_change(previous, frozen, records, assessed)
     portfolio = trading_portfolio.save(db, market=frozen, records=records, assessed=assessed,
                                       run=run, expected_version=expected_version)
     trading_portfolio.resolve_public_changes(db, portfolio, records, reviews, run)
-    try:
-        target = destination(db)
-    except Conflict:
-        target = None
     if target:
         # Recover any prior, confirmed same-run repricing before the author
         # sees stale obligations in the next personal feedback worksheet.

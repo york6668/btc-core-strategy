@@ -1437,6 +1437,23 @@ def product_history(policy, at):
             for name, basket in policy.get('baskets', {}).items()}
 
 
+def draft_limits(row, assets, observed):
+    """Compare only the access questions decidable from the signed account.
+
+    Additional book observations may still qualify an exit. Original legal
+    passages are verified exclusively by product_checks on the service.
+    """
+    raw = row.get('access')
+    if not isinstance(raw, dict) or not assets:
+        return {}
+    unknown = {kind: _unknown_product(kind, detail, assets) for kind, detail in raw.items()
+               if kind in PRODUCT_EVIDENCE and isinstance(detail, dict) and detail.get('gaps')
+               and detail.get('status', 'UNKNOWN') == 'UNKNOWN'}
+    trading_access.split_limits(unknown, observed, PRODUCT_EVIDENCE)
+    return {key: item['status'] for key, item in unknown.items()
+            if key != 'EXIT' or item['status'] == 'PARTIAL'}
+
+
 def product_checks(db, raw, at, *, assets, executable, observations=None):
     """Rights never follow from a price, funding balance or the valuation of the underlying."""
     if not isinstance(raw, dict) or raw.keys() != PRODUCT_EVIDENCE.keys():
@@ -1728,6 +1745,40 @@ def _addition_direction(result, factors, reasons, cases):
                    'or a verified exclusion. A citation or a missing input alone cannot rank waiting')
 
 
+def thesis_issue(row, evidence):
+    """An open product risk is not itself a downgrade of the group's holding case."""
+    economics = row.get('economics')
+    if not isinstance(economics, dict):
+        return '须分别判断 economics.thesis 和新增价值'
+    thesis = economics.get('thesis')
+    observed = evidence.get('observed') or {}
+    if thesis == 'UNKNOWN' and observed:
+        return ('已有独立持有依据 ' + '、'.join(sorted(observed)) +
+                '。部分成员尚无依据可选 PARTIAL，不能因报价、赎回或可付问题把整组设为 UNKNOWN')
+    if thesis == 'PARTIAL' and not (observed and evidence.get('unestablished')):
+        return 'PARTIAL 仅用于已有部分持有依据且另有成员价值未建立的组合'
+    review = economics.get('thesis_review')
+    if thesis != 'WEAKENED':
+        if 'thesis_review' in economics:
+            return 'thesis_review 只说明持有依据为何减弱。改判后须重新核实并去掉不适用的说明'
+        return
+    eligible = {value['source'] for value in observed.values() if value.get('state') == 'OPEN_RISK'}
+    if not eligible:
+        return '本组没有已核实的 OPEN_RISK 持有反证。核真实损害、尚缺的依据和追加风险，不能仅凭等待下调持有判断'
+    if (not isinstance(review, dict) or review.keys() != {'source', 'reason'} or
+            not isinstance(review.get('source'), str) or review['source'] not in eligible):
+        return ('WEAKENED 须给 economics.thesis_review={source,reason}。从 ' +
+                '、'.join(sorted(eligible)) + ' 选本组持有反证，说明哪项事实削弱持有用途或原判断哪里有误。'
+                '仅新增不划算、已有风险未变或无法执行不代表持有依据变弱')
+    reason = review['reason']
+    recovery = row.get('recovery') or {}
+    risk = (recovery.get('risk_tradeoff') or {}) if isinstance(recovery, dict) else {}
+    if (not isinstance(reason, str) or not reason.strip() or
+            any(isinstance(v, str) and v.strip() == reason.strip() for v in
+                (row.get('reason'), economics.get('tradeoff'), risk.get('why') if isinstance(risk, dict) else None))):
+        return 'thesis_review.reason 需单独说明持有依据的减弱，不能复用追加取舍、等待代价或压力测算'
+
+
 def decision_factors(row, result, cash, cases, access):
     """Preserve every independent restriction, including those left after funding is resolved."""
     raw = row.get('economics') or {}
@@ -1742,12 +1793,10 @@ def decision_factors(row, result, cash, cases, access):
         raise ValueError('assess economics.thesis and value independently of execution. Omit direction for the derived result')
     factors = {k: raw[k] for k in codes}
     evidence = result['holding_evidence']
-    measured, gaps = evidence['observed'], evidence['unestablished']
-    if factors['thesis'] == 'UNKNOWN' and measured:
-        raise Conflict('已有独立持有依据 ' + '、'.join(sorted(measured)) + '。按当前事实判断持有逻辑，'
-                       '部分有依据且其余未建立可选 PARTIAL。费用、可付或赎回问题不决定持有逻辑')
-    if factors['thesis'] == 'PARTIAL' and not (measured and gaps):
-        raise Conflict('PARTIAL 仅用于已有部分持有依据且另有成员价值未建立的组合')
+    if issue := thesis_issue(row, evidence):
+        raise Conflict(issue)
+    if factors['thesis'] == 'WEAKENED':
+        factors['thesis_review'] = dict(raw['thesis_review'])
     if factors['value'] not in support['allowed']:
         raise Conflict('economics.value must match the measured scope. Only verified net comparisons support '
                        'ATTRACTIVE or INSUFFICIENT. A missing quote or fee never establishes insufficient value. '

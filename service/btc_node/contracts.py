@@ -291,6 +291,8 @@ ALLOCATION_RESULT = {
                    'value:ATTRACTIVE|INSUFFICIENT|BEFORE_COSTS|COVERED_ONLY|UNKNOWN,tradeoff} '
                    'and access={RIGHTS,CREDIT,EXIT}. Value may be omitted for measured gross or partial coverage. '
                    'PARTIAL needs observed and unestablished members in planning_screen.holding_evidence. '
+                   'Only WEAKENED needs economics.thesis_review={source,reason}. Identify an observed OPEN_RISK '
+                   'valuation of this group and explain the deterioration or prior mistake separately from the entry tradeoff. '
                    'Evaluate all observed cases. For residual access questions supply {gaps:[codes],assets?:[affected members]}. '
                    'Use work.product_observations and measured price cases for partial facts. Never submit a derived access status or infer title from a posted sale. '
                    'From work.product_evidence choose RIGHTS:TITLE/SEGREGATION/RETURN, CREDIT:OBLIGOR/SOLVENCY/PERFORMANCE, '
@@ -351,11 +353,14 @@ HEDGE_RESULT = {
                    'Use complete sentences from reason or direction_comparison.KEEP and from risk respectively. '
                    'Omit only if reason is already an exact passage in KEEP and the entire risk is suitable for display. '
                    'Give prospective switch_prices as {price,direction} with UP above the decision ask or DOWN below the bid. Match reassess_when and report_focus to this book. Reassess a level already reached. Plain prices remain valid for priced continuation/rebound scenarios and unambiguous levels. '
-                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?,partial_cover_btc?}. Select alternative as one other feasible action code. Write the comparison in direction_comparison. For REDUCE with verified BTC exposure and order book compare a partial_cover_btc within the uncommitted short and ask depth. For the same window compare CONTINUATION strictly below both recent_low and bid, '
+                   'protection={alternative,bear,reduce_spot,hedge,scale,release,recent_low?,until,gap?,partial_cover_btc?}. '
+                   'until is the future ISO 8601 end including timezone, separate from horizon text. '
+                   'Select alternative as one other feasible action code. Write the comparison in direction_comparison. For REDUCE with verified BTC exposure and order book compare a partial_cover_btc within the uncommitted short and ask depth. For the same window compare CONTINUATION strictly below both recent_low and bid, '
                    'REBOUND strictly above ask, or explain missing estimates in gap. With quote_gap use the research price for both sides. Optional RETEST is exactly recent_low. Omit exit_price on RETEST or supply that exact price. Use role, spot_change and spot_sale_cost on these scenarios. '
                    'Leave unknown spot_change null. With verified BTC exposure, basis_sensitivity compares unchanged perpetual-minus-spot basis and the P&L shift per unit increase. Keep it conditional. '
                    'Horizon explains how long the remaining downside risk requires protection and what can end it; reassess_when '
-                   'identifies the next independent check. Optional scenarios contain {case,exit_price,funding,fees_slippage,hold_cost_difference} per BTC, with future less current closing costs. Use null for unknown costs, including fees_slippage when only taker commission is known. '
+                   'identifies the next independent check. Same-window scenarios contain {case,role,exit_price,funding,fees_slippage,spot_change?,spot_sale_cost?,hold_cost_difference?} per BTC. '
+                   'case names the scenario and never substitutes for role. Closing cost difference is future minus current. Use null for unknown costs, including fees_slippage when only taker commission is known. '
                    'REDUCE specifies cover_timing NOW, AT_ZONE or ON_SIGNAL. NOW needs an observed short, both order scopes and a verified partial amount within current ask depth. If the position is unknown compare both branches without NOW or size.',
 }
 PERSONAL_BINDINGS = {'subject': TEXT, 'expected_version': BUSINESS_VERSION, 'policy_basis': TEXT,
@@ -539,6 +544,10 @@ TRADING_FIELDS = {
                      PERSONAL_REQUIRED),
     'portfolio_decision': (
         {'expected_version': BUSINESS_VERSION, 'market': OBJECT,
+         'revision': obj({'kind': {'type': 'string', 'enum': ['NEW_EVIDENCE', 'CORRECTION']},
+                          'reason': {**TEXT, 'description': 'Same run only. Identify the new evidence or the actual prior mistake.'},
+                          'impact': {**TEXT, 'description': 'Which decision or report needs revision, and why.'}},
+                         ['kind', 'reason', 'impact']),
          'cloud_reviews': {'type': 'array', 'items': CLOUD_REVIEW,
                            'description': 'Material differences only. Cite the original result once. Give the independent '
                            'choice, verified evidence, limits, impact and reversal condition. No raw messages or account data.'},

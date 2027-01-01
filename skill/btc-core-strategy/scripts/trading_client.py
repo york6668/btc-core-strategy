@@ -815,22 +815,26 @@ def _read_work(root, run, native, origin, digest):
     return item['input']
 
 
-def _preflight_input(root, run, native, params, *, market=False):
+def _preflight_input(root, run, native, params, *, stage):
     """Private run-work only. No operation, service dispatch or adoption receipt."""
     label = params.get('label')
     if not native or not re.fullmatch('[A-Za-z0-9_-]{1,64}', label or ''):
         raise ValueError('use the native preflight label')
     if set(params) == {'label', 'digest'} and re.fullmatch('[0-9a-f]{64}', params['digest'] or ''):
         saved = _read_work(root, run, native, 'preflight', params['digest'])
-        if saved['label'] != label or (saved.get('stage') == 'market') != market:
+        if saved['label'] != label or saved.get('stage', 'portfolio') != stage:
             raise ValueError('use the same preflight stage and label')
         return {'ok': True, 'result': {k: saved[k] for k in ('key', 'body', 'missing_fields', 'validation') if k in saved}}
     body = params.get('body')
     missing = params.get('missing_fields', [])
     validation = params.get('validation', [])
-    if market:
+    if stage == 'market':
         valid = (isinstance(body, dict) and isinstance(body.get('result'), dict)
                  and isinstance(body['result'].get('valuations'), dict)
+                 and not body.keys() & {'work', 'decisions', 'spot_discipline', 'choice'})
+    elif stage == 'hedge':
+        valid = (isinstance(body, dict) and isinstance(body.get('result'), dict)
+                 and isinstance(body.get('market_refs'), list)
                  and not body.keys() & {'work', 'decisions', 'spot_discipline', 'choice'})
     else:
         valid = (isinstance(body, dict) and isinstance(body.get('decisions'), list)
@@ -843,15 +847,29 @@ def _preflight_input(root, run, native, params, *, market=False):
             or not re.fullmatch('[0-9a-f]{64}', params['key'] or '')
             or not valid or body.keys() & {'operation_id', 'run_ref', 'method'}):
         raise ValueError('save only an unsubmitted decision on its own worksheet')
-    draft = {**params, 'stage': 'market'} if market else params
+    draft = {**params, 'stage': stage}
     digest = _save_work(root, run, native, 'preflight', draft)
     cause = json.dumps(sorted(validation), ensure_ascii=False) if validation else None
     return {'ok': True, 'result': {'digest': digest,
-            **_repeat(root, run, native, 'preflight', params['key'], cause, label, digest)}}
+            **_repeat(root, run, native, 'preflight', (stage, params['key']), cause, label, digest)}}
 
 
 class FinishedRun(ValueError):
     """This exact authenticated run has ended. No service request was made."""
+
+
+def _review_candidate(view, candidate):
+    """Use this keyed read, without forwarding an editable draft as a service operation."""
+    stage, body = candidate['stage'], candidate['body']
+    if stage == 'portfolio':
+        from btc_node.trading_portfolio import draft_comparison
+        return draft_comparison(view['work'], body)
+    from btc_node.trading_decisions import hedge_input_issues
+    result = body.get('result') or {}
+    actions = (view['work'].get('hedge') or {}).get('directions') or ()
+    if result.get('decision') not in actions:
+        return {'validation': []}
+    return {'validation': hedge_input_issues(result, at=view['changes']['checked_ms'])}
 
 
 def request(config, run_id, arguments, stdin):
@@ -876,6 +894,14 @@ def request(config, run_id, arguments, stdin):
     if method.removeprefix('trading.') in _DEDICATED:
         raise ValueError('this operation uses its dedicated host entry')
     params = value.get('params', {})
+    candidate = value.pop('candidate', None)
+    if candidate is not None and not (
+            method == 'trading.personal' and 'operation_id' not in value and isinstance(params, dict)
+            and params.keys() == {'view', 'key'} and params['view'] == 'work'
+            and isinstance(params['key'], str) and re.fullmatch('[a-f0-9]{64}', params['key'])
+            and isinstance(candidate, dict) and candidate.keys() == {'stage', 'body'}
+            and candidate['stage'] in ('portfolio', 'hedge') and isinstance(candidate['body'], dict)):
+        raise ValueError('compare a draft only on the corresponding personal work key')
     extras = set(value) - {'method', 'params', 'operation_id'}
     if (method in _EDITABLE and extras == {'worksheet_key'} and isinstance(value['worksheet_key'], str)
             and re.fullmatch('[0-9a-f]{64}', value['worksheet_key'])
@@ -885,11 +911,11 @@ def request(config, run_id, arguments, stdin):
         raise ValueError('supply only the method, its parameters and the stable write identity')
     if '_issuer_http' in params:
         raise ValueError('only the public collector supplies disclosure response headers')
-    if method in ('trading.rejected_input', 'trading.portfolio_input', 'trading.market_input'):
+    if method in ('trading.rejected_input', 'trading.portfolio_input', 'trading.market_input', 'trading.hedge_input'):
         if 'operation_id' in value:
             raise ValueError('local worksheet inputs have no service operation')
-        if method in ('trading.portfolio_input', 'trading.market_input'):
-            return _preflight_input(root, run, native, params, market=method == 'trading.market_input')
+        if method != 'trading.rejected_input':
+            return _preflight_input(root, run, native, params, stage=method[8:-6])
         return _read_rejected(root, run, native, params)
 
     if method == 'trading.record_delivery':
@@ -976,6 +1002,18 @@ def request(config, run_id, arguments, stdin):
         if params and params not in ({'view': 'brief'}, {'view': 'work'}):
             raise ValueError('the native collecting entry takes its inputs from the original sources')
         return _public_read(config, release, params, send, key, initialize=True)
+
+    if candidate is not None:
+        # The keyed view can only inspect bindings made by the personal phase.
+        # Never capture an account, import a policy, or post a draft here.
+        response = call(method, params)
+        if response.get('ok'):
+            view = response['result']
+            if view['changes']['key'] != params['key'] or view['changes']['expired']:
+                raise ValueError('dependencies changed. Re-read the current phase')
+            sys.path.insert(0, str(release / 'service'))
+            view['crosscheck'] = _review_candidate(view, candidate)
+        return response
 
     if method == 'trading.personal' and params.keys() & {'condition', 'followup', 'performance', 'source_history', 'review_reports'}:
         # Exact historical reads use the service's phase check and need no policy import.

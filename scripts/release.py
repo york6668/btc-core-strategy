@@ -331,10 +331,10 @@ def hourly_documents(release):
 def method_pages(guidance):
     """Partition static pinned text on line boundaries, independently of live diagnostics."""
     pages, page, size = [], [], 0
-    # Entry may have only the default 10k output budget, including
-    # diagnostics and the native status. Subsequent cells request 32k
-    # and print a single page. Keep boundaries identical on a reread.
-    first, later = 30000, 112000
+    # Both registered entry and guide use the declared 32k output budget.
+    # Leave room for status and diagnostics on entry. Keep the current
+    # hourly task together and avoid one oversized, mixed second page.
+    first, later = 64000, 80000
     for path, body in guidance.items():
         document = '【' + path + '】\n' + body + '\n'
         if page and size + len(document.encode('utf-8')) > (first if not pages else later):
@@ -368,8 +368,11 @@ def method_page(pages, number):
     index = f'{number}/{len(pages)}'
     next_read = (f"下一单元首行保留 32000 输出预算，只输出 text(await h.guide('原文{number + 1}'))。"
                  if number < len(pages) else '六份原文至此结束。按需核缺页，已读全直接取数。')
-    return (f'## 入口原文 第{index}页\n{pages[number-1]}'
-            f'【第{index}页结束】{next_read}')
+    page = pages[number-1]
+    titles = re.findall(r'(?m)^【([^】\n]+\.md)】$', page)
+    contents = ('本页开始的原文有 ' + '、'.join(titles) + '。') if titles else ''
+    return (f'## 入口原文 第{index}页\n{page}'
+            f'【第{index}页结束】{contents}{next_read}')
 
 
 def trading_guide(release, names):

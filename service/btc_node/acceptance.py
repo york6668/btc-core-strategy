@@ -173,7 +173,7 @@ def _repeated_adoption(db, run_ref, stages):
             if prior is not None:
                 for key in ('market', 'decisions', 'choice', 'spot_discipline', 'decision_review',
                             'member_reviews', 'evaluation', 'primary', 'alternatives', 'interactions',
-                            'compensation', 'conclusion', 'result', 'policy_status'):
+                            'compensation', 'conclusion', 'result', 'policy_status', 'revision', 'protection_review'):
                     if prior.get(key) != now.get(key):
                         changed.add(key)
                 for k in ('reason', 'risk', 'alternative', 'opportunity_cost', 'switch_when', 'response_needed'):

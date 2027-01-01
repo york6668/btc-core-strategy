@@ -1435,10 +1435,6 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
             purchase = _last_purchase(a, moves.get(a, ()), end, ledger.get('acquisition_fx', {}))
             if purchase:
                 entry['last_observed_purchase'] = purchase
-        if a in exits:
-            verified_sales = _exit_receipts(exits[a], end)
-            if verified_sales:
-                entry['matched_sales'] = verified_sales
         if a in equity:
             entry['settlements'] = [{k: r[k] for k in
                 ('order_id', 'sequence', 'time', 'quantity', 'unit', 'amount', 'fee', 'settlement_status', 'settlement_at', 'settlement_refs', 'purchase_charges') if k in r}
@@ -1502,6 +1498,13 @@ def account(ledger, marks, connector=None, spot=None, prior=None, *, bot_holding
     previous_rows = prior.get('positions', {})
     historical = False
     for asset, entry in result.items():
+        # A missing current quantity does not erase a separately matched
+        # past sale. Rebuild solely from this ledger, never from prior cost
+        # or inventory, and require the original per-asset cutoff.
+        if asset in exits and entry.get('quantity_as_of'):
+            verified_sales = _exit_receipts(exits[asset], entry['quantity_as_of'])
+            if verified_sales:
+                entry['matched_sales'] = verified_sales
         entry.setdefault('quality', {
             'quantity': {'status': 'UNKNOWN' if entry.get('quantity') is None else 'PARTIAL_SCOPE', 'as_of': entry.get('quantity_as_of')},
             'cost': {'status': 'UNKNOWN', 'as_of': None, 'gap': entry.get('gap')},

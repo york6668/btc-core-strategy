@@ -380,6 +380,7 @@ def delta(db, run, snapshot, context, *, personal=False):
         scope.update(account=snapshot.get('account_snapshot'), policies=policies,
                      current=context.get('current'), portfolio=context.get('portfolio'),
                      displayed_topup=context.get('displayed_topup'),
+                     comparison_basis=context.get('comparison_basis'),
                      hedge_reference=(context.get('hedge_advice') or {}).get('current'),
                      hedge_review=(context.get('hedge_advice') or {}).get('review'),
                      monthly_rechecks=context.get('monthly_rechecks'),
