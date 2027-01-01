@@ -900,8 +900,9 @@
             'corrected_reviews 仅见保护条件复评的原回执。用 h.adopted(原回执) 核已登记的历史更正，不提交这个字段，不重交原复评。' :
             name === 'personal' && unknown.includes('spot_order') ?
             '现货委托取 p.work.planning_funds.spot_settlement.open。可卖量取 p.work.spot.sale_capacity。' :
-            name === 'portfolio_decision' && unknown.includes('result') ?
-              '组合顶层用 choice、decisions、spot_discipline 等。组内决定查 h.spec("portfolio_decision.decisions")。保护另查 hedge_advice.result。' :
+            name === 'portfolio_decision' && unknown.some(k=>k==='result' || k==='topup') ?
+              '组合顶层用 choice、decisions、spot_discipline 等。组内决定在 decisions[].result，补仓在对应成员的 result.topup.groups。'+
+              '查同页 submission.fields.decisions 或 h.spec("portfolio_decision.decisions")。保护另查 hedge_advice.result。' :
             name === 'personal_ready' && unknown.includes('redemption') ?
               '规划资金看 p.work.planning_funds，赎回用途、历史到款和限制取 p.work.spot.economic_exits[资产]。就绪查询只核已取报价。' :
               '只使用 available 列出的字段。';
@@ -1066,6 +1067,23 @@
         return row;
       });
     }
+    async function portfolioFields() {
+      // Field lookup is independent of the worksheet and any verified
+      // source. Preserve the evidence even if this pinned lookup fails.
+      try { return (await spec('portfolio_decision')).portfolio_decision; }
+      catch { return null; }
+    }
+    function withPortfolioFields(page,schema,combined=false) {
+      if (!schema) return {...page,fields_gap:'本次字段目录未取得。保留本批原件，仅补 h.spec("portfolio_decision")。'};
+      const result={...page,submission:schema};
+      if (encodeURIComponent(JSON.stringify(result)).replace(/%[0-9a-f]{2}/gi,'x').length<=112000)
+        return result;
+      // A caller looking up a field explicitly can still use this exact
+      // schema without re-reading the worksheet or any external sources.
+      const fieldPath=combined ? 'r.submission.fields' : '本页的 submission.fields';
+      const short={...page,fields_next:'原件较长。同一单元可单取 '+fieldPath+'。跨单元仅补 h.spec("portfolio_decision")，不重取其他任务或个人资料。'};
+      return combined ? short : Object.defineProperty(short,'submission',{value:schema});
+    }
     async function reviews(personal,channels) {
       const edition = personal?.policy_status?.policy_version?.version;
       if (!edition || !personal?.market || !personal.account_snapshot?.reference)
@@ -1078,7 +1096,7 @@
         channels==null ? guide('组合取舍与填报').then(method=>({method}),()=>({
           method_gap:'未读到组合取舍与填报。采用前用 h.guide("组合取舍与填报") 核原文。保留本批已取得的回执。'
         })) : {requested_sources:[...new Set(channels)]},
-        channels==null ? spec('portfolio_decision').then(d=>d.portfolio_decision,()=>null) : null]);
+        channels==null ? portfolioFields() : null]);
       const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
       const {items,gaps,recovered} = result;
       const checked=channels ?? Object.keys(policy.sources || {});
@@ -1138,11 +1156,7 @@
           '本人页只证明本地实收，独立来源另核 sources.gaps 和 reports。'+
           '整笔门槛看 prior_release_conditions，每份看 prior_unit_conditions，不沿用旧数量。全文 r.history.latest.body 为字符串。'+
           '独立复核新原文看同批 r.fresh、r.recovered。未取得独立原件时保留相应限制。'};
-        if (channels!=null) return page;
-        if (!schema) return {...page,fields_gap:'本次字段目录未取得。保留本批原件，仅补 h.spec("portfolio_decision")。'};
-        if (encodeURIComponent(JSON.stringify([page,schema])).replace(/%[0-9a-f]{2}/gi,'x').length>112000)
-          return {...page,fields_next:'原件较长。同一单元可用 r.submission.fields。跨单元仅用 h.spec("portfolio_decision") 补字段，不重取其他任务或个人资料。'};
-        return {...page,submission:schema};
+        return channels==null ? withPortfolioFields(page,schema,true) : page;
       }});
     }
     const personalViews=new WeakSet();
@@ -1856,6 +1870,8 @@
     }
     function priceUpdates(personal,quotes,monthly) {
       const c=choices(personal,quotes,monthly);
+      for (const group of Object.values(c.groups))
+        group.entry_cost_basis=entryCosts(group).basis;
       // Preserve the exact observed time, expiry, conditional quantity,
       // costs, increments and shortfall once. Forward holdings are static.
       const after_release={};
@@ -1870,7 +1886,9 @@
         options,after_release,
         read:'与同键 before_pricing 合读。groups[组].monthly 给每档 allocation、每腿 reference.legs 的 gross_pct.base 是终值相对买价的费前回报，mark_vs_base_pct 是价格相对终值的溢折价。两者分母不同。另看 before_costs 和 increment_tests。'+
           '比较定投现价时，monthly.current.summary 仅核足额相对各档。半档与留现看 monthly.partial_minus_cash[金额].loss_test，未估腿同价看 if_flat。费前看 monthly.before_costs。gap 只写缺口、影响与改判依据。'+
-          '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 groups[组].monthly.unpriced，未给时核 gap。用 h.entryCosts(groups[组]) 区分当期比较和历史参照。无需重取同批报价。'+
+          '按 prior_ranking 核原条件，trade_band 只供比较。缺估值的腿看 groups[组].monthly.unpriced，未给时核 gap。'+
+          '各组 entry_cost_basis 为 QUOTED 时看 entry_test.quoted_exit.cash_comparison，REFERENCE 看 entry_test.fee_reference，UNAVAILABLE 保留缺口。'+
+          'monthly.allocation 为本组 policy_paths 中各档资产和留现。无需重取同批报价。'+
           'after_release 按资产、路径、币种核同量逐档卖出、买回和剩余约束。'+
           '仅假定解除占用，未扣释放成本，不计可售。看 holding_comparison.order。CASH_AHEAD 时仍持有要给独立的净代价和改判点。'+
           '完整选项、原件与盘口取 h.choices(p,q,monthly)。从 x.decision 合读时，portfolio 已列本批成员、观测键和复评。只读 updates 才按需另取组合页。'};
@@ -1965,9 +1983,9 @@
         required:scope.required,spot_options:options,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
         ...pick(view.work,['product_evidence','previous_available','market_keys']),
-        methods:caseRows+'。组合字段见 reading.submission。'+
-          '同批取价 x 用 h.contribution(x.p,组名,本组判断,x.monthly[组名])，返回一个完整 decisions 成员。'+
-          'h.tactical(x.p,组名,本组补仓判断,x.q) 返回 topup.groups[组名]，只绑定所选依据和已测档。'+
+        methods:caseRows+'。组合顶层字段见 submission.fields，定投与补仓都在 decisions 成员的 result。'+
+          '同批取价 x 用 h.contribution(x.p,组名,本组判断,x.monthly[组名]) 返回完整定投成员，自动绑定日期、估值引用与本组凭据。'+
+          'h.tactical(x.p,组名,本组补仓判断,x.q) 返回补仓成员 result.topup.groups[组名]，只绑定所选依据和已测档。'+
           '按本页 prior_topup_sources 核先前关键产品。核新取舍后再写成员复评。'+
           '部分金额给 amount_basis。若依据 matched_risk_sources 选择同窗法，核同周期两个不同起日的 matched_start 与扣费净差。'+
           '缺字段时仅取 h.spec("portfolio_decision.decisions") 或相应路径。历史原件按需核 personal.source_history。',
@@ -2854,8 +2872,10 @@
           addition.checks.market_cutoff!==view.market_cutoff || !Array.isArray(addition.observations)))
         throw error('NOT_SUBMITTED','public','补充资料和当前公开工作表不一致。按最新资料重新核对。');
       const work = sheet(view);
-      if (stage==='portfolio' && !view.work.previous && !addition && !full && view.work.members)
-        return {...portfolioPage(view,work),method:await guide('组合取舍与填报')};
+      if (stage==='portfolio' && !view.work.previous && !addition && !full && view.work.members) {
+        const [method,schema]=await Promise.all([guide('组合取舍与填报'),portfolioFields()]);
+        return withPortfolioFields({...portfolioPage(view,work),method},schema);
+      }
       if (stage && (full || !view.work.previous || !['start','changes'].includes(stage) || (stage==='start' && addition)))
         throw Error('公开取价前用 h.brief(v,{stage:"start"})。确认读全后用 h.brief(o,{stage:"changes"})，个人组合用 h.brief(p,{stage:"portfolio"})。其他情形直接用 h.brief。');
       if (stage==='start') return startMarket(view,work);
