@@ -1920,7 +1920,8 @@ def _personal_state(db, record, policy, run, *, market_inputs, portfolio, frozen
                     or valuation.get('holding_case', {}).get('state') != anchor['state']):
                 return {**state, 'status': 'NEEDS_REVIEW', 'reassess_holding_case': anchor['source']}
     standing = policy['kind'] == 'MONTHLY' and choice == 'CONTINUE' and result.get('amount') == policy['budget']
-    if spot and not standing and not result.get('account_constraint') and not frozen_display and not decisions.covers_spot_policy(subject, policy, selected, choice=choice):
+    if (spot and not standing and not result.get('account_constraint') and not frozen_display
+            and not decisions.covers_spot_policy(subject, policy, selected, choice=choice, at=run['known_at'])):
         return {**state, 'status': 'NEEDS_REVIEW', 'missing_valuation_binding': True}
     if not frozen_display and policy['kind'] == 'MONTHLY' and choice == 'UNRESOLVED' and state.get('market_changed'):
         weights = set(policy.get('inputs', {}).get('weights', {}))

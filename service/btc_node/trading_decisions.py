@@ -3372,13 +3372,13 @@ def legacy_valuation_names(record):
     return [name for name, value in record['payload']['result'].get('valuations', {}).items() if 'reference' not in value]
 
 
-def covers_spot_policy(subject, policy, selected, *, choice):
+def covers_spot_policy(subject, policy, selected, *, choice, at):
     if policy['kind'] == 'MONTHLY' and choice == 'UNRESOLVED':
         # The gap and available inputs are saved on this member. No amount is ranked.
         return True
-    scoped = [value for key, value in selected.items() if key.startswith('valuation/') and value
-              and value.get('evidence') and 'reference' in value]
-    covered = {asset for value in scoped for asset in value['assets']}
+    scoped = {key: value for key, value in selected.items() if key.startswith('valuation/') and value
+              and value.get('evidence') and 'reference' in value}
+    covered = {asset for value in scoped.values() for asset in value['assets']}
     fields = policy.get('inputs', {})
     required = set(fields.get('weights', {}))
     asset = fields.get('asset') or fields.get('product')
@@ -3388,9 +3388,17 @@ def covers_spot_policy(subject, policy, selected, *, choice):
         # The original separately budgeted BTC policy predates an explicit asset field.
         required.add('BTC')
     if choice == 'PARTICIPATE' or policy['kind'] == 'MONTHLY':
-        measured = {asset for value in scoped if value['reference'] for asset in value['assets']}
-        if not measured.intersection(required or covered):
-            return False
+        relevant = required or covered
+        measured = {asset for value in scoped.values() if value['reference'] for asset in value['assets']}
+        if not measured.intersection(relevant):
+            if policy['kind'] != 'MONTHLY':
+                return False
+            from .trading_comparison import _planning_leg
+            # A verified planning price supports a future contribution, but not an entry quote.
+            if not any(len(value['assets']) == 1 and (asset := value['assets'][0]) in relevant
+                       and isinstance(_planning_leg(key, value, asset, at), dict)
+                       for key, value in scoped.items()):
+                return False
     return bool(covered) and required <= covered
 
 
@@ -3843,7 +3851,7 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
               for key in value.get('thesis_refs', {})}
     selected.update({'thesis/' + key: inputs['thesis/' + key] for key in sorted(linked)})
     if not standing and not (kind == 'MONTHLY' and result.get('account_constraint')) and kind in {'MONTHLY', 'OPPORTUNITY'} and not covers_spot_policy(
-            subject, policy, selected, choice=choice):
+            subject, policy, selected, choice=choice, at=run['known_at']):
         raise ValueError('cover the products and cite a supported price comparison when ranking monthly capital or adding exposure')
     if kind not in CHOICES or choice not in CHOICES[kind]:
         raise ValueError('the choice must match its investment purpose')
