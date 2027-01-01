@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from .codec import Conflict, encode, fingerprint, millis
+from .contracts import THESIS_OUTCOMES
 from .entities import Entities
 
 PREFIX = 'trading/cycle/'
 THESIS_FIELDS = ('claim', 'driver', 'expected_response', 'alternative', 'priced_in', 'invalidation')
-OUTCOMES = {'SUPPORTED', 'WEAKENED', 'REFUTED', 'UNRESOLVED'}
+OUTCOMES = frozenset(THESIS_OUTCOMES)
 
 
 def text(value, label):
@@ -236,8 +237,8 @@ def hourly(db, previous, following, reviews, refs, run, *, opened_at):
         if key not in previous or not isinstance(checked, dict) or checked.get('target') != previous[key]:
             raise Conflict('review the exact cycle thesis in effect before this market assessment')
         outcome = checked.get('outcome')
-        if outcome not in OUTCOMES:
-            raise ValueError('invalid cycle review outcome')
+        if not isinstance(outcome, str) or outcome not in OUTCOMES:
+            raise ValueError('thesis_reviews.' + key + '.outcome must be one of ' + ', '.join(THESIS_OUTCOMES))
         reason = text(checked.get('reason'), 'meaning of the observed response for the cycle thesis')
         observed = text(checked.get('observed_response'), 'observed market response')
         review_id = subject_id(key) + '/hourly'

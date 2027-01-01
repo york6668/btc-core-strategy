@@ -7,6 +7,7 @@ def obj(properties, required=()):
 
 TEXT = {'type': 'string', 'minLength': 1}
 CONDITION_OUTCOMES = ('SUPPORTED', 'PARTIAL', 'REFUTED', 'NOT_TRIGGERED', 'UNKNOWN')
+THESIS_OUTCOMES = ('SUPPORTED', 'WEAKENED', 'REFUTED', 'UNRESOLVED')
 BRIEF = {'view': {'type': 'string', 'enum': ['brief', 'work']}, 'key': TEXT,
          'paths': {'type': 'array', 'minItems': 1, 'maxItems': 64,
                    'description': 'Exact paths from the full context, work or public writing. '
@@ -516,7 +517,15 @@ TRADING_FIELDS = {
                          'observations and submit full new assessments. Only for work.valuation_review.reviewable '
                          'give reviewed as a reason string plus changed sibling fields. Author the new scenarios, '
                          'findings and live windows.'},
-                'market': OBJECT, 'reason': TEXT, 'thesis_reviews': OBJECT,
+                'market': OBJECT, 'reason': TEXT,
+                'thesis_reviews': {**OBJECT, 'description':
+                    'Key by the original cycle subject. Each review gives observed_response, reason and outcome '
+                    '(' + ', '.join(THESIS_OUTCOMES) + '). With work, target is bound to the original thesis. '
+                    'If supplied it must match. Include prior_review when another review arrived after open. '
+                    'Except UNRESOLVED use later dated evidence. REFUTED requires revising the thesis. '
+                    'For counterevidence use an array of {id,finding,evidence,impact,review_at,observation_end,close_at}. '
+                    'Use a future review for a new event. Preserve existing windows. Resolve a live id via resolved[id] '
+                    'with the actual reason.'},
                 'condition_reviews': {**OBJECTS, 'description': 'An empty list records no reviews. See review.unchecked_market_conditions for distinct due '
                     'targets and market_review_progress for prior outcomes. Use review.updated_sources to locate '
                     'later originals. fund_flow_changes compares shared ETF rows by economic date, not outcomes. '

@@ -3041,6 +3041,14 @@
       }
       return view;
     }
+    async function marketFields(includeResult) {
+      const names = ['market.thesis_reviews','market.condition_reviews'];
+      if (includeResult) names.unshift('market.result');
+      try {
+        const {market} = await spec(...names);
+        if (names.every(k=>market?.fields?.[k.slice(7)])) return market;
+      } catch { /* The public observations still stand if the pinned catalog is unavailable. */ }
+    }
     async function valuationPage(view,series) {
       // One optional follow-up to the public changes. Reuse only this
       // worksheet and its pinned definitions. Do not initiate a collection.
@@ -3067,9 +3075,7 @@
           'selected 只含所选已核系列。缺项看 series_gaps，不能用其他标的补位。'+
           'fund_histories 保留各期窗口、分派与来源。复权总回报不重复加分派。常规收盘取 current.closes。'+
           '已读宏观原表按 current.sources 对照完整引用。补核其他原件限本轮实际需要。'};
-      let fields;
-      try { fields=(await spec('market.result','market.thesis_reviews','market.condition_reviews')).market; }
-      catch { /* Keep the selected originals even if the pinned catalog is unavailable. */ }
+      const fields=await marketFields(true);
       if (!fields) return {...page,fields_gap:'同版字段未取得。仅补 h.spec("market.result","market.thesis_reviews","market.condition_reviews")。'};
       const combined={...page,submission:fields};
       if (fitsBriefing(combined)) return combined;
@@ -3189,6 +3195,20 @@
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
           ...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
+        if (stage==='changes') {
+          const reviews=await marketFields(false);
+          if (!reviews) {
+            fields.fields_gap='复评目录未取得。保留已取原件，按需补查 market.thesis_reviews 和 market.condition_reviews。';
+          } else {
+            fields.expand='复评见 fields.submission.fields。论点用 sheet.cycle 原键，条件逐条核到期对象。估值截止取 sheet.market_cutoff，工作键取 sheet.changes.key。完整估值和提交字段一次看 valuation。';
+            const joined=briefSections({...page,fields:{...fields,submission:reviews}});
+            if (fitsBriefing(joined)) return joined;
+            fields.expand='本批原件较长，同一单元用 b.fields.submission.fields 单取两类复评。跨单元仅补所需字段。';
+            const short=briefSections(page);
+            Object.defineProperty(short.fields,'submission',{value:reviews});
+            return short;
+          }
+        }
         // Only the serialized briefing is compact. Code consulting
         // individual fields in the same cell must see the original refs.
         return full ? page : briefSections(page);
