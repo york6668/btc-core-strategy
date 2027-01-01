@@ -1967,8 +1967,8 @@
         exits:work.economic_exits,
         ...pick(work,['open_questions','decision_exceptions','holding_review','monthly_method',
           'marginal_risk','monthly_risks','member_review','conditional_pct','reference_cash']),
-        read:'先核本表用途、经营、实测键和存量压力。取价后只在相同工作键续读 updates，含各档损益、当下退出、实际限制和取舍。'+
-          '观测键供 conflict 使用，服务按真实原件绑定。若未读本表或键已变化，用本批 before 和 updates，协议、资金和保护重读 h.brief(p)。'};
+        read:'先核用途、经营、实测键和存量压力。取价后读同键 updates 的损益、退出和限制。'+
+          'conflict 按观察键绑定原件。首表未读或换键，用本批 before、updates 和 h.brief(p) 复核。'};
     }
     function priceUpdates(personal,quotes,monthly) {
       const c=choices(personal,quotes,monthly);
@@ -2171,19 +2171,19 @@
       for (const [key,r] of Object.entries(work.decision_reviews || {}))
         review[key]=pick(r,['action','review_at','event_at','without_progress','new_observation',
           'required_if_unresolved','awaiting_outcome','reassess','fee_change','fee_scope_correction','pressure_review','joint_review','shared_declines','method_review_due','working_capital_review','balance_review']);
-      return {read:'首读取个人材料的单元保留 32000 输出预算。若 before_pricing 截断，仅补 (await h.brief(p)).before_pricing，原键已有 x.before 时直接用它。按工作键、组、金额、保护和窗口取价。'+
-          'const s=await h.pricingMenu();const x=await h.pricing(标签,s.key,所选项);text(x.reading)。'+
-          '用 x.p 对照到期原项。个人判断独立完成，再按同一实收核组合与外部意见。'+
-          '工作键未变且已读 portfolio 只读 r.summary，其他情形读 r.reading。所有原项在 x.decision。',
+      return {read:'保留 32000 输出预算。若 before_pricing 截断，仅补同键 x.before 或 (await h.brief(p)).before_pricing。'+
+          '保护用本页 market_keys 及 cycle_evidence 的原句。按 pricing.order 取价，用 x.p 核到期原项。'+
+          '先独立判断再核外部意见。同键已读 portfolio 看 r.summary，否则读 r.reading。',
+        ...(work.hedge_options ? pick(work,['market_keys','cycle_evidence']) : {}),
         ...pick(work,['pricing','agreement','changes','review_scope','review_targets','protection_due',
           'policy_status','market','market_valid_until','account','hedge','hedge_options','reserve_review',
           'repair_due','comparison_review','wallet_review','account_effect','methods','exit_comparisons','prior_topup_sources']),
         coverage,holding_review:holdingReview(work),decision_reviews:review,planning_funds:pick(funds,['complete','total_usd','valuation_as_of','wallet_mark','balances','eligible',
           'eligible_as_of','pool','funding_coverage','scheduled_dates','cash_events','cash_yield','monthly',
           'basket_values_usd','spot_settlement','prior_quantity_times']),
-        next:monthlyMeaning+'同键只补差额，完整资料见 h.choices(p,q,monthly)。' +
-          '各组补仓单独核 access 的 RIGHTS、CREDIT、EXIT。存量逐资产核净退出。按单项给最强反证及替代用途。执行受限先看 by_unit。' +
-          '按需从 h.sheet(p) 展开同一份原表，可复用的原决定见 coverage[组].previous。其为空时仍核 coverage[组].review.prior_ranking 的只读条件档。独立保护到期看 protection_due.items。'};
+        next:monthlyMeaning+'同键补差，完整表见 h.choices(p,q,monthly)。' +
+          '补仓逐组核 RIGHTS、CREDIT、EXIT。存量逐项核净退出、最强反证和替代用途。受限查 by_unit。' +
+          '原表 h.sheet(p)。coverage[组].previous 为空仍核 review.prior_ranking 只读档。保护到期看 protection_due.items。'};
     }
 
     function monthlyCharges(current,detail=false) {
@@ -2701,7 +2701,7 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies','historical_only']) : r.change_usd]))]));
-      return {pricing:{...personalSelection(view),order:'先核 protection_due.next_due_at，勿反复取表等整点。若有必要在 90 秒内取样且不影响当前保护和交付，用 h.protectionAt(下一时点)。已核本表后用 const s=await h.pricingMenu()。s.monthly 和 s.baskets 为组键数组。h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true}) 可同批比较，另按需选 funds 和 protect。核 h.choices(p,q,monthly)，再按需取样，勿并发。'},
+      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。90 秒内确需等取样且不影响保护和交付，用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。比价后再取样，勿并发。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         wallet_review:walletReview(view.work.spot || {}),operating:unpriced.operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
@@ -2757,10 +2757,9 @@
         topup_direction:'逐组比较现价首批、等价和等证据。用 h.tactical(p,组,组判断,q) 绑定 recovery.basis 估值键和已选 sizes。economics 交 thesis、value、tradeoff，WEAKENED 另给 thesis_review。部分成员已有持有依据时可选 PARTIAL。缺完整净价而有费前或部分测算时可省 value，按实测归入 BEFORE_COSTS 或 COVERED_ONLY。' +
           '若独立实测风险使等待优于小额，以 WAIT 和 recovery={stance:WAIT_PRICE或WAIT_EVIDENCE,basis,now,wait_price,wait_evidence,condition_ids:[],reconsider_when,risk_tradeoff:同上结构}。' +
           '有测算档另给 recovery.alternative_pct、tradeoff、staged。无报价先比 fee_reference 同费净差，无样本用每百单位。未知不支持暂停。数值由系统展示一次，why 和 countercase 解释取舍。',
-        account_effect:'成员和保护有账户依据时均要给 result.account_effect={assessment:说明}。原账户版本按本轮工作键绑定，变动时重看受影响组与保护。',
+        account_effect:'有账户依据的成员和保护填 result.account_effect={assessment:说明}。账户随键绑定，变动重评。',
         methods:{portfolio:'portfolio_decision',hedge:'hedge_advice',feedback:'assess_feedback',
-          pricing:'const s=await h.pricingMenu(), x=await h.pricing(标签,s.key,所选项)。同批 x.p、x.q、x.monthly 已绑定。'+
-            'x.updates.groups[组] 给当期费用依据、比较和金额档。已有本批时无需另调 books 或 monthly。',
+          pricing:'x.p、x.q、x.monthly 同批绑定，费用和档位见 x.updates.groups[组]，不重调 books 或 monthly。',
           members:'h.contribution(x.p,组,定投判断,x.monthly[组]) 返回 decisions 成员。'+
             'h.tactical(x.p,组,补仓判断,x.q) 返回补仓成员 result.topup.groups[组]。两者均不提交。',
           submit:'采用前核 submission.fields。先 h.crosscheck(当前键,组合,草稿标签) 核逐项证据及差异。修订后 h.portfolioAndChecks(新标签,d.key,d.body) 核 receipt 和 summary。'+
@@ -3067,6 +3066,25 @@
       return Object.defineProperty({...page,fields_next:'本批原件较长，同单元可单取本页 submission.fields，跨单元只补所需市场字段。'},
         'submission',{value:fields});
     }
+    // Fold only complete rows on the private reading copy. Other rows keep
+    // their named fields. No projection of account facts in the working data.
+    function personalTables(page,layouts) {
+      return Object.defineProperty(page,'toJSON',{value:()=>{
+        const shown={...page};
+        for (const [name,fields] of Object.entries(layouts)) {
+          const group=page[name];
+          if (!group || typeof group!=='object' || Array.isArray(group)) continue;
+          const items=Object.entries(group);
+          if (items.some(([,v])=>!v || typeof v!=='object' || Array.isArray(v))) continue;
+          const rows=Object.fromEntries(items.map(([key,row])=>[key,
+            Object.keys(row).length===fields.length && fields.every(k=>Object.hasOwn(row,k) && row[k]!==undefined)
+              ? fields.map(k=>row[k]) : row]));
+          const table={fields,rows};
+          if (JSON.stringify(table).length<JSON.stringify(group).length) shown[name]=table;
+        }
+        return shown;
+      }});
+    }
     async function brief(input,{full=false,stage,series,beforeClose=false}={}) {
       const addition = input?.checks && input.view && !input.work ? input : null;
       const view = addition?.view || input;
@@ -3176,8 +3194,13 @@
           ...(reviewDue || view.work?.hedge?.policy ? await spec(...(view.work?.hedge?.policy ? ['hedge_advice'] : []),
             ...(reviewDue ? ['review'] : []),...(sampleDue ? ['book_quote.comparison'] : [])) : {})
         };
-      return {sheet:personalStart(work),before_pricing:beforePricing(view,work),
-        method,fields,topics:[...topics]};
+      const start=personalStart(work), before=beforePricing(view,work);
+      if (!full) {
+        personalTables(start,{wallet_review:['status','quantity_basis','as_of','quantity','wallets']});
+        personalTables(before,{observations:['period','unit','value'],exposures:['assets','distinct_wallet_times','value_usd'],
+          holdings:['base','adverse']});
+      }
+      return {sheet:start,before_pricing:before,method,fields,topics:[...topics]};
     }
     function closed(view, periods) {
       // Unscheduled comparisons end at an already closed interval. Never
@@ -4607,14 +4630,11 @@
       const actions = work?.hedge?.directions;
       if (!actions?.length) return;
       const flat = actions.length === 2 && actions.includes('KEEP') && actions.includes('INCREASE');
-      return {actions,conditions:'独立保护条件给 id、review_at、observation_end、close_at。已有持有依据时省 review_of 与 criterion，由原件绑定。仅关联原市场条件时给其确切 market_condition 和所属依据。',
-        ...(work.hedge.review?.conditions?.length ? {review:'按 p.work.hedge.review.conditions 逐项取 target、id、原条件及观察起止。'+
-          '先核 due、pending 和已记复评。上次展示看 hedge.displayed。缺原项时不从相邻决定推断。'} : {}),
-        quote:'用本批 q=x.q。单独比较才用 const q=await h.compare(标签,[],true)。'+
-          '有 q.contract 才读 q.contract.contract 的 bidPrice、askPrice、bidQty、askQty 和 observed_at。decision_quote 引 q.contract.source。'+
-          '缺项核 q.gaps，未知不填零。到期或已触价按原条件重评。',
+      return {actions,conditions:'独立条件给 id、review_at、observation_end、close_at。有持有依据省 review_of 和 criterion，按原件绑定。关联原市场条件才给 market_condition 和所属依据。',
+        ...(work.hedge.review?.conditions?.length ? {review:'逐项核 hedge.review.conditions 的 target、id、条件、起止、due、pending 和已记复评。实收看 hedge.displayed，缺项不推断。'} : {}),
+        quote:'q=x.q，单独取用 const q=await h.compare(标签,[],true)。核 q.contract.contract 买卖价、量、observed_at。decision_quote 引 q.contract.source。缺项查 q.gaps，未知不作零。到期或触价按原条件重评。',
         direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
-        evidence:'一般对照用 h.btc({step_seconds:300,count,venues})，看 .requested 和 .venues。指定观察按原起止用 h.btc(start,end,step_seconds,venues)，终点前不请求。只交采用项的 .evidence，work.evidence 自动并入。',
+        evidence:'普通 h.btc({step_seconds:300,count,venues}) 查 requested 和 venues。固定窗闭合后用 h.btc(start,end,step_seconds,venues)。交采用项的 evidence，work.evidence 自动并入。',
         scenario_costs:'unit_assessment.horizon 写期限理由，costs 用一段文字说明成本及缺口。protection.until 必须是带时区的未来 ISO 时刻。'+
           'unit_assessment.scenarios 与 unit_assessment.protection 同级，逐条给 {case,role,exit_price,funding,fees_slippage,spot_change,spot_sale_cost}。'+
           'case 是名称，role 选 CONTINUATION、REBOUND、RETEST。仅 RETEST 可省 exit_price，沿用 recent_low。'+
@@ -4622,7 +4642,7 @@
         ...(work.hedge.displayed ? {risk_notice:'对照 p.work.hedge.displayed。原样本 path.perp_levels 只核完整五分钟成交触价和收盘，不能证明盘口越界或持续可成交。滚动时点或换价本身不发通知。新事实实质改变保护风险时，在 h.hedge 同交 notification:{reason,change:{base_report_id,path,before,after,impact:"RISK"}}。before 摘实收，after 摘本轮将展示的风险原句。'} : {}),
         ...(flat ? {when_KEEP:{report_focus:{reason:'从 result.reason 或 direction_comparison.KEEP 选完整原句。',
           reassess_when:'从 result.risk 选完整的经济改判条件。逐价监测留在 unit_assessment。'},
-          default_focus:'缺省时服务逐字采用最终 result.reason 和 result.risk。精简才选 result.report_focus 的完整原句。'}} : {}),
+          default_focus:'默认逐字用 result.reason 和 result.risk。精简才选完整原句。'}} : {}),
         alternative:'unit_assessment.protection.alternative 从以上动作选最强备选的代码，与本次 decision 不同。'};
     }
     function hedgeJudgement(work, result, refs, issues=[]) {
