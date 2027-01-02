@@ -1439,7 +1439,7 @@ def _monthly_pair(policy, snapshot, market, account, at):
         return monthly_history(snapshot, market, account, at)
 
 
-def personal_context(db, run, release):
+def personal_context(db, run, release, *, params=None):
     from . import trading_decisions as decisions, trading_outcomes, trading_proportional
     market, inputs = frozen_market(db, run, with_inputs=True)
     account_ref = trading_accounts.run_reference(db, run)
@@ -1626,7 +1626,7 @@ def personal_context(db, run, release):
         if changes:
             comparison_basis['unit_scenarios'] = changes
     # An unchanged order book does not close an independent report review.
-    return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
+    context = {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
             'fund_quote_groups': fund_quote_groups(scope, inputs, holding_view, run['known_at']),
             'entry_screens': screens,
@@ -1650,6 +1650,27 @@ def personal_context(db, run, release):
             'scenario_review': scenario_review,
             'protection_due': trading_outcomes.due_protection(db, run) if account_ref else None,
             'review': review, 'review_targets': targets, 'monthly_rechecks': monthly}
+    if not params:
+        return context
+
+    from . import trading_brief
+    params = dict(params)
+    baskets = params.pop('basket_books', None)
+    view = trading_brief.read(db, run, public_snapshot, context, params, personal=True)
+    if baskets:
+        # Only after validating this key. Reuse the frozen market,
+        # account and active basket set, never a previous worksheet.
+        if (not view['account_snapshot'].get('reference')
+                or not set(baskets) <= context['spot_comparisons'].keys()):
+            raise Conflict('select active spot baskets from the bound personal account')
+        view['basket_books'] = _current_basket_books(db, run, view['market'], baskets)
+    elif params.get('key') and params['view'] == 'work':
+        # The current prices are supplemental evidence, not a new binding.
+        # Validate the key first and reuse the original records from this read.
+        exposure = _exposure_changes(db, run, context, portfolio, records.get('basket-topup'))
+        if exposure:
+            view['work']['exposure_changes'] = exposure
+    return view
 
 
 def _monthly_btc_low_review(db, run, policy, result):
@@ -3353,20 +3374,7 @@ def invoke(db, method, params):
             inputs = trading_decisions.market_inputs(db, market, at=run['known_at'])
             return {**hedge_context(db, run, scope, status, market, inputs), 'market_inputs': inputs,
                     'cycle_evidence': trading_decisions.cycle_evidence(db, inputs, run['known_at'])}
-        context = personal_context(db, run, release)
-        if params:
-            from . import trading_brief
-            baskets = params.pop('basket_books', None)
-            view = trading_brief.read(db, run, material(db, run), context, params, personal=True)
-            if baskets:
-                # Only after validating this key. Reuse the frozen market,
-                # account and active basket set, never a previous worksheet.
-                if (not view['account_snapshot'].get('reference')
-                        or not set(baskets) <= context['spot_comparisons'].keys()):
-                    raise Conflict('select active spot baskets from the bound personal account')
-                view['basket_books'] = _current_basket_books(db, run, view['market'], baskets)
-            return view
-        return context
+        return personal_context(db, run, release, params=params)
     if action == 'personal_ready':
         ready = account_readiness(db, run, release)
         if (params.get('baskets') or params.get('fund_groups')) and ready['account_snapshot']:
@@ -5019,6 +5027,43 @@ def _current_basket_books(db, run, market, baskets):
         else:
             latest[name] = {**response, 'valid_until': min(expiry, key=millis)}
     return latest
+
+
+def _exposure_changes(db, run, context, portfolio, prior):
+    """Measure changes only on live receipts for this keyed account and market."""
+    from . import trading_proportional, trading_recovery
+    policy = context['policies'].get('basket-topup')
+    if (not policy or not portfolio or not prior or not context.get('spot_comparisons')
+            or reference(prior) != portfolio['payload']['decisions'].get('basket-topup')
+            or not (context.get('account_snapshot') or {}).get('reference')
+            or policy['inputs'].get('opportunity_basis') != 'DISCOUNT_RECOVERY'):
+        return {}
+    review = (portfolio['payload'].get('member_reviews') or {}).get('basket-topup') or {}
+    groups = (review.get('current_choice') or {}).get('groups') or {}
+    old = {name: code for name, row in groups.items() if name in context['spot_comparisons']
+           for code in ('EXPOSURE_UNKNOWN', 'EXPOSURE_SENSITIVITY') if code in row.get('constraints', ())}
+    if not old:
+        return {}
+    market = context['market']
+    books = _current_basket_books(db, run, market, list(old))
+    changes = {}
+    for name, quote in books.items():
+        try:
+            trial = trading_proportional.preview(db, policy, context['market_inputs'], market, prior,
+                                                 run['known_at'], quote['topup_comparison'], run['ref'])
+        except ValueError:
+            # A rejected comparison does not prove either loss or restoration.
+            continue
+        cases = trial['cases']
+        if not trading_recovery.unknown_exposure(cases):
+            continue
+        current = ('EXPOSURE_SENSITIVITY' if trading_recovery.has_exposure_sensitivity(cases)
+                   else 'EXPOSURE_UNKNOWN')
+        if current != old[name]:
+            changes[name] = {'before': old[name], 'after': current, 'books': quote['books'],
+                             'funding_basis': trial['sizing_basis'], 'sizes': [c['pct'] for c in cases],
+                             'assets': sorted(trial['baskets'][name]['valuation_gaps'])}
+    return changes
 
 
 def _book_display(doc):

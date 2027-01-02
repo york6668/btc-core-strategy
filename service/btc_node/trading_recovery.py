@@ -564,6 +564,14 @@ def impaired_assets(terms, weights):
                    for a in v.get('assets', ()) if a in weights})
 
 
+def unknown_exposure(cases):
+    return bool(cases) and all(c['capacity']['combined_change_usd'] is None for c in cases)
+
+
+def has_exposure_sensitivity(cases):
+    return any((c.get('research_only', {}).get('unvalued_stress') or {}).get('increment') for c in cases)
+
+
 def _classify(row, result, terms, cases, base, access, cash):
     """Collect independent findings before selecting the disposition of a basket."""
     action, raw, review = result['decision'], row['recovery'], result['recovery']
@@ -589,7 +597,7 @@ def _classify(row, result, terms, cases, base, access, cash):
         findings.append('COMPARISON_UNKNOWN')
     if crosses:
         findings.append('RANGE_CROSSES_COST')
-    if cases and all(c['capacity']['combined_change_usd'] is None for c in cases):
+    if unknown_exposure(cases):
         findings.append('EXPOSURE_UNKNOWN')
     if cases and all(c.get('risk_value_gaps') for c in cases):
         findings.append('RISK_VALUE_UNKNOWN')
@@ -661,7 +669,7 @@ def comparison_coverage(result, cases):
         measured['VALUATION_UNKNOWN'] = 'VALUATION_PARTIAL'
     if not cases and coverage == 100 and entry.get('unit_only') and entry.get('covered_change'):
         measured['COMPARISON_UNKNOWN'] = 'COMPARISON_BEFORE_COSTS'
-    if any((c.get('research_only', {}).get('unvalued_stress') or {}).get('increment') for c in cases):
+    if has_exposure_sensitivity(cases):
         measured['EXPOSURE_UNKNOWN'] = 'EXPOSURE_SENSITIVITY'
     review['constraints'] = [measured.get(code, code) for code in review['constraints']]
 

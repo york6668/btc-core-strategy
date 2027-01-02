@@ -3009,6 +3009,8 @@
       // question, withdrawn prior and current real yields have different uses.
       const evidence={
         ...pick(view,['closed_hour','gaps','limitations']),
+        ...(Object.values(view.work.review?.valuation_questions || {}).some(q=>q?.research?.length) ?
+          {research_use:'research[].request 只定位研究。completed=false 保留问题和缺口。引用完成结论时核原文，用 valuation_research_to_compare 对应的 evidence，勿把 request 直接放入证据。'} : {}),
         real_yields:view.work.run_originals?.real_yields || [],
         rate_evidence_clocks:view.work.review?.rate_evidence_clocks ?? null,
         rate_withdrawal:view.work.review?.replace_inputs?.rate_expectation ?? null
@@ -4561,6 +4563,13 @@
     }
     function submitMarket(label, key, body) {
       if (!key || (!body?.result && !body?.reason)) throw Error('supply the assessed result or exact reuse reason');
+      const bareRequest=ref=>ref?.kind==='RESEARCH' && !ref.type;
+      const affected=Object.entries(body.result?.valuations || {}).filter(([,v])=>
+        Array.isArray(v?.evidence) && v.evidence.some(bareRequest)).map(([name])=>name);
+      if (Array.isArray(body.evidence) && body.evidence.some(bareRequest)) affected.push('总表');
+      if (affected.length)
+        throw error('NOT_SUBMITTED','market',affected.join('、')+
+          ' 核 evidence。研究 request 只用于定位。未完成保留问题和缺口。已完成先核原文，引用原结果的 ENTITY 证据，不重采。');
       for (const [i,ref] of (body.evidence || []).entries()) {
         if (!['BLOB','OBSERVATION','ENTITY'].includes(ref?.type))
           throw error('NOT_SUBMITTED','market','evidence['+i+'] requires a frozen reference. '+
@@ -6014,7 +6023,18 @@
       if (label===undefined) return result;
       if (!body?.choice || !body.spot_discipline) return {...result,adopted:false,state:'INCOMPLETE'};
       const draft=preflightCopy(body);
-      const validation=[...result.validation,...(draft.missing_fields || []).map(path=>path.join('.')+' 未赋值，先核真实缺口')];
+      const validation=[...result.validation], missingQuotes=[];
+      for (const path of draft.missing_fields || []) {
+        const row=body.spot_discipline.assessments?.[path[2]];
+        if (path.length===4 && path[0]==='spot_discipline' && path[1]==='assessments' && path[3]==='quote' &&
+            row?.source && ['REDUCE','HOLD','PREFER_REDUCTION'].includes(row.decision))
+          missingQuotes.push(path[2]);
+        else validation.push(path.join('.')+' 未赋值，先核真实缺口');
+      }
+      // Keep every missing path in the saved draft. One repair applies to
+      // these references, never to quantities, amounts or executable quotes.
+      if (missingQuotes.length) validation.push(missingQuotes.join('、')+
+        ' 的持仓 quote 未赋值。先核各自的 p.work.market_inputs[source].assessment，确认后可省略 quote 由同轮原件绑定。');
       const saved=await request('portfolio_input',{label,key,...draft,validation,preview:true});
       if (!/^[a-f0-9]{64}$/.test(saved?.digest || '')) throw Error('未确认草稿已保存。未发起采用。');
       store(handle,saved.digest);
@@ -6173,7 +6193,7 @@
         if (row.source && ['REDUCE','HOLD','PREFER_REDUCTION'].includes(row.decision)) {
           const assessment=w.market_inputs[row.source]?.assessment;
           if (!assessment) problems.push(name+' 按 h.spotOptions(p) 选本轮持仓依据，不沿用失效引用');
-          else if ('quote' in row && row.quote!==assessment)
+          else if ('quote' in row && row.quote!==assessment && !(inspect && label && row.quote===undefined))
             problems.push(name+' 的 quote 应为本轮完整 assessment。核对来源后可省略由原件绑定，不填价格');
         }
         if (row.decision==='UNRESOLVED' && row.exception?.issue==='EXPOSURE' &&

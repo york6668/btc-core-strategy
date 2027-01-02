@@ -1846,6 +1846,18 @@ def _monthly_coverage_issue(policy, result, gap):
         return str(exc)
 
 
+def _matches_exposure_trial(row, trial):
+    """Only compare the standard direct-book sizes and fees actually remeasured."""
+    if (not trial or row.get('decision') != 'WAIT' or trial['books'] != row.get('books')
+            or row.get('funding_basis', trial['funding_basis']) != trial['funding_basis']
+            or row.keys() & {'basket_comparison', 'decision_case', 'fees', 'pct', 'paths', 'research'}
+            or not isinstance(row.get('recovery'), dict) or 'loss_capacity' in row['recovery']):
+        return False
+    sizes = row.get('sizes', [])
+    return isinstance(sizes, list) and all(isinstance(item, dict) and item.keys() == {'pct'}
+                                           and item['pct'] in trial['sizes'] for item in sizes)
+
+
 def draft_comparison(work, body, *, matched_moves=None):
     """Pure comparison on the keyed private worksheet. No decision, feedback or notice is created."""
     from .trading_proportional import draft_limits, group_changes, thesis_issue
@@ -1937,11 +1949,19 @@ def draft_comparison(work, body, *, matched_moves=None):
                     checks.append(path + ' ' + str(exc))
             compare(path, {k: v.get(group) for k, v in sides.items()}, proposed, group=True, limits=limits)
             lost = (basis.get('withdrawn_sensitivities') or {}).get(name, {}).get(group)
+            trial = (work.get('exposure_changes') or {}).get(group) if name == 'basket-topup' else None
+            detail = ''
             if lost:
                 # Member review uses exact terms. The separate alert comparison
                 # still treats this as a continuing unresolved exposure.
                 previous = changes.setdefault(path, {}).setdefault('previous', {})
                 previous['exposure_sensitivity'] = ['EXPOSURE_SENSITIVITY', {'quantity_unverified': lost}]
+                detail = '。' + '、'.join(lost) + ' 数量未核，原敞口压力测算不能沿用'
+            elif _matches_exposure_trial(row, trial):
+                previous = changes.setdefault(path, {}).setdefault('previous', {})
+                previous['exposure_sensitivity'] = [trial['before'], trial['after']]
+                effect = '恢复' if trial['after'] == 'EXPOSURE_SENSITIVITY' else '失效'
+                detail = '。同一盘口和档位复算，' + '、'.join(trial['assets']) + ' 敞口压力测算' + effect
             diff = changes.get(path, {})
             evidence = ((policies.get(group) or {}).get('planning_screen') or {}).get('holding_evidence')
             if evidence and (issue := thesis_issue(row, evidence)):
@@ -1949,7 +1969,6 @@ def draft_comparison(work, body, *, matched_moves=None):
                 checks.append(group + (' ' + prior + ' → ' + str(terms.get('thesis')) if prior else '') + ' ' + issue)
             if (diff.get('previous') and isinstance(review, dict) and
                     review.get('relation') in ('CONTINUE', 'READY', 'REPRICE')):
-                detail = '。' + '、'.join(lost) + ' 数量未核，原敞口压力测算不能沿用' if lost else ''
                 checks.append(group + ' 相对前版改变 ' + '、'.join(diff['previous']) + detail +
                               '。先核实际差异。确有改判用 REVISE，确实无法排序才用 UNRESOLVED')
     spot = body.get('spot_discipline') or {}
