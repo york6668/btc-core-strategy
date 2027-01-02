@@ -3240,7 +3240,10 @@
         if (row?.funding_hurdle) funding[key]=row.funding_hurdle;
       if (Object.keys(reviews).length) support.prior_reviews=reviews;
       if (Object.keys(funding).length) support.funding_hurdles=funding;
-      if (i.originals.series.includes('BTC.realized_cost'))
+      // Explicit selection already includes the chosen originals. Supplement
+      // it with the same review and funding context, never unselected rows.
+      const scoped=!!(page.selected || page.series_gaps);
+      if (!scoped && i.originals.series.includes('BTC.realized_cost'))
         support.realized_cost=i.readings['BTC.realized_cost'];
 
       // Give the first path for each missing full BLOB digest. Do not
@@ -3257,7 +3260,8 @@
       }
       visit(page);
       visit(support);
-      for (const key of i.originals.series) visit(i.readings[key],'readings/'+key);
+      if (!scoped)
+        for (const key of i.originals.series) visit(i.readings[key],'readings/'+key);
       visit(view.driver_requests,'driver_requests');
       if (digests.length) support.source_digests=digests;
       if (!Object.keys(support).length) return;
@@ -3284,7 +3288,7 @@
         ...(selected.length ? {selected:inputs(view,...selected)} : {}),
         ...(gaps.length ? {series_gaps:gaps} : {}),
         next:'估值截止取 v.market_cutoff，公开键取 v.changes.key。previous_valid_until 是前版截止，按本轮依据另定有效期。'+
-          'scenario_sources 按 primary、alternative/序号列前版情景。当前论点看 current.cycle[键].premise。用 h.inputs(v).premises[键][字段] 取原引文，另写 implication。'+
+          'scenario_sources 列前版情景。当前引文看 current.cycle[键].premise，按 premise_sources 或 h.inputs(v).premises[键][字段] 核出处，另写 implication。'+
           'valuation_facts 是原观察，priors 是原假设。每项临时待核在同句给实际事件或有据的复核时点。'+
           'contracts 只列辅助表有合约观察的标的，按 end_exclusive_utc、lag_hours 和适用性核对。缺项不推定为零，必要时补核 derivative_observations。'+
           'selected 只含所选已核系列。缺项看 series_gaps，不能用其他标的补位。'+
@@ -3293,10 +3297,15 @@
       const fields=await marketFields(true);
       const combined=fields ? {...page,submission:fields} :
         {...page,fields_gap:'同版字段未取得。仅补 h.spec("market.result","market.thesis_reviews","market.condition_reviews")。'};
-      if (!series.length) {
-        const support=valuationSupport(view,i,combined);
-        if (support && fitsBriefing({...combined,support})) return {...combined,support};
-      }
+      // Keep original quotations under current.cycle. Supply only the
+      // verified locators for this sheet, without reprinting the premises.
+      const support=valuationSupport(view,i,combined);
+      const refs=Object.fromEntries(Object.entries(i.premises).map(([k,row])=>
+        [k,Object.fromEntries(Object.entries(row).map(([field,r])=>[field,r.source]))]));
+      const reading=support ? {...combined,support} : combined;
+      if (Object.keys(refs).length && fitsBriefing({...reading,premise_sources:refs}))
+        return {...reading,premise_sources:refs};
+      if (support && fitsBriefing(reading)) return reading;
       if (!fields || fitsBriefing(combined)) return combined;
       return Object.defineProperty({...page,fields_next:'本批原件较长，同单元可单取本页 submission.fields，跨单元只补所需市场字段。'},
         'submission',{value:fields});
