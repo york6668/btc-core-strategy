@@ -189,6 +189,49 @@ def valuation_review(context, changes):
                             'Put changed fields next to reviewed, never inside it.'} if reviewable else {})}
 
 
+def _fund_stress(histories, cutoff):
+    """Translate completed drawdowns to one historical share, without choosing a forecast."""
+    from datetime import date
+    from decimal import Decimal, DecimalException, ROUND_HALF_UP
+    from .codec import utc
+    if not histories or not cutoff:
+        return
+    until = utc(cutoff).date()
+    comparison = {}
+    for name, history in histories.items():
+        # A reference close and a distribution-adjusted series can have
+        # different clocks and originals. Never backdate the newer quote.
+        if not history.get('source') or not history.get('periods'):
+            continue
+        try:
+            session = date.fromisoformat(history['last_session'])
+            end = date.fromisoformat(history.get('periods_through') or history['last_session'])
+            close = dec._decimal(history['close_usd'], 'historical close')
+            if not close or not end <= session <= until:
+                continue
+            losses = []
+            for i, period in enumerate(history['periods']):
+                start, stop = (date.fromisoformat(period[k]) for k in ('from', 'to'))
+                move = dec._decimal(period['total_return_pct'], 'adjusted return', signed=True)
+                if stop > end or (not i and stop != end) or not 90 <= (stop - start).days <= 97 or move <= -100:
+                    break
+                end = start
+                if move < 0:
+                    value = (close * (1 + move / 100)).quantize(Decimal('0.01'), ROUND_HALF_UP)
+                    losses.append([period['from'], period['to'], period['total_return_pct'], str(value)])
+            else:
+                if losses:
+                    comparison[name] = {'session': history['last_session'], 'close_usd': history['close_usd'],
+                                        'windows': len(history['periods']), 'declines': losses}
+        except (KeyError, TypeError, ValueError, DecimalException):
+            continue
+    if comparison:
+        return {'fields': ['from', 'to', 'total_return_pct', 'replay_usd'], 'funds': comparison,
+                'use': 'fund_histories 同品种收盘价重算各段约90天负回报后的每份总值。复权已含分派，勿重复相加。'
+                       '只比较情景，不推定概率或可成交价。说明哪项当前风险支持所选区间，换用另一段是否改变判断。'
+                       '近期下跌和更深回撤分开解释。无新证据不要把选窗差异写成市场变化。'}
+
+
 def _fund_history_review(histories, valuations):
     """Find listed funds that have observations but no individual prior view."""
     from decimal import Decimal
@@ -261,7 +304,10 @@ def public(context, changes):
     assessments = prior.get('assessments', {})
     eligibility = valuation_review(context, changes)
     values = prior.get('valuations') or {}
-    unpriced = _fund_history_review(context.get('fund_histories') or {}, values)
+    histories = context.get('fund_histories') or {}
+    if stress := _fund_stress(histories, context.get('market_cutoff')):
+        eligibility['fund_stress'] = stress
+    unpriced = _fund_history_review(histories, values)
     if unpriced:
         eligibility['funds_without_prior_valuation'] = unpriced
     # Expose the original observations separately. Recomputing the thesis
