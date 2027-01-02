@@ -1132,6 +1132,15 @@
       const remaining=due.filter(source=>!reviewedOriginal(work,source));
       if (remaining.length!==due.length) store(dueKey,remaining);
     }
+    function reviewDue() {
+      // This is the same set enforced by crosscheck. An empty list does
+      // not establish coverage of any channel or freshness of its result.
+      const records=load(dueKey);
+      if (!Array.isArray(records))
+        return {next:'本轮还没有复核记录。独立判断后用 h.reviews(p) 核原件和缺口。'};
+      return {required:records.map(s=>pick(s,['channel','run_id'])),
+        scope:'仅列本轮已核身份、仍待提交意见的原件。空表不证明来源齐全或静默。原文、旧分歧和覆盖见原复核页。'};
+    }
     function reviewSource(runId) {
       const hits=(load(reviewKey) || []).filter(s=>typeof runId==='string' && runId &&
         s.run_id===runId && s.partial===false && s.task_id && s.conversation_id && s.message_id &&
@@ -1221,7 +1230,7 @@
         ...(pending.length ? {prior_scope:'prior 是 r.pending 的下标，report 指 summary.reports。旧金额和结论只供回看。'+
           'changed_since_review 列出当时到上次正式采用间改过的定投或首批，缺字段表示无精确对照。仅核与原争议有关的实际变化，不能算作新证据。'+
           '本轮按原问题确认采纳 ADOPT 或维持 MAINTAIN。只有能翻转判断的事实仍待证才留 PENDING 并给具体改判条件。'} : {}),
-        ...(receipts.length ? {reuse_source:'新原文在 r.fresh，原文读全后跨单元可用 h.reviewSource(run_id) 取带消息标识的原 source。仅取身份，不代表采纳。'} : {}),
+        ...(receipts.length ? {reuse_source:'只查本轮尚待提交的原件编号用 h.reviewDue()。读全后用 h.reviewSource(run_id) 取身份，勿为查编号重取原文。'} : {}),
         ...(history?.readback_required ? {readback_required:history.readback_required,
           verify:"本轮尚未核过的原尝试，用 attempts 对应项 a，调用 h.readback('verify1',a.report_id,a.attempt_id,agent_id)，agent_id 为实际主核验身份。" +
             '核实完整回复后重读反馈和个人资料。未决不重发。其他独立工作照常，另有新责任以 h.assess 的 separate_report 为准。'} : {}),
@@ -1288,7 +1297,7 @@
         const other=summary.reports.flatMap((r,i)=>!known.includes(r) && !context.has(i) &&
           !compare.some(c=>c.report===i) ? [i] : []);
         const order=[
-          ...(compare.length ? ['新原文见 new_reviews'] : []),
+          compare.length ? '本批 '+compare.length+' 份新原文见 new_reviews' : '本批没有新增待提交的已核原文，另核 gaps',
           ...(context.size ? ['另核 reports 下标 '+[...context].join('、')+' 的原文及限制'] : []),
           ...(other.length ? ['核 reports 下标 '+other.join('、')+' 的覆盖和缺口'] : []),
           ...(known.length ? ['已读 '+known.length+' 份共 '+known.reduce((n,r)=>n+r.characters,0)+' 字符，待核事项见 pending'] : [])];
@@ -1323,7 +1332,7 @@
           '按同一实收核 portfolio.comparison_basis.displayed。原句见 sources.latest.spot_readback，缺项从原回执核对。'+
           '本人页只证明本地实收，独立来源另核 sources.gaps 和 reports。'+
           '整笔门槛看 prior_release_conditions，每份看 prior_unit_conditions，不沿用旧数量。全文 r.history.latest.body 为字符串。'+
-          '独立复核按 sources.read_first 核原件和覆盖。新原文和补全原文分别见 r.fresh、r.recovered。缺原件时保留限制。'};
+          '独立复核按 sources.read_first 核原件和覆盖。新提交见 new_reviews，r.fresh 可能含较早或未核消息。缺原件时保留限制。'};
         const checked=originals(page,'new_reviews',true);
         const reading=originals(channels==null ? withPortfolioFields(checked,schema,true) : checked,'reports',true);
         if (schema && !Object.hasOwn(reading,'submission'))
@@ -7160,7 +7169,7 @@
     }
     return {
       open, get, put, fields, guide, spec, sheet, choices, entryCosts, crosscheck, spotOptions, brief, reviews, inputs, concise, adopted, closed, observe, sources, draft, unsubmitted, market, marketAndPersonal, hedge, hedgeAndReviews, portfolio, portfolioAndChecks, contribution, tactical, books, compare, monthly, pricing, selection, pricingMenu, copy,
-      assembly:personal=>memberAssembly(personal), reviewSource, offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
+      assembly:personal=>memberAssembly(personal), reviewDue, reviewSource, offers, sale, checks, notices, receiver, cursor, deliver, afterDelivery, noticesForPage, readback, protectionAt, sample, measured, assess, writing, preview,
       attempt:async (report_id,attempt_id)=>omit(await attempt(report_id,attempt_id),['request_prefix']),
       btc,
       state:(name,label) => load(id('hourly:' + pin.run_id + ':' + name + ':' + label)),
