@@ -1896,11 +1896,17 @@
           const sources=w.run_originals?.sources || [];
           const drivers=Object.fromEntries(Object.entries(view.driver_requests || {}).map(([asset,d])=>{
             const test=d.operating_test;
-            return [asset,{measured:Object.keys(d.observed || {}),missing:d.missing,progress:d.progress,
+            const summary={measured:Object.keys(d.observed || {}),missing:d.missing,progress:d.progress,
               ...(test ? {operating:pick(test,['basis','period_start','period_end','cash_gap','capital_gaps']),
                 capital:Object.keys(test.capital_filings || {}),cash_flow:!!test.cash_flow} : {}),
               ...(d.issuer_document ? {pending:d.issuer_document.url} : {}),
-              ...(d.capital_documents ? {pending_capital:Object.keys(d.capital_documents)} : {})}];
+              ...(d.capital_documents ? {pending_capital:Object.keys(d.capital_documents)} : {})};
+            // The exact measurements and tests are on this same public
+            // sheet. Keep them addressable without printing them twice.
+            for (const name of ['observed','operating_test'])
+              if (Object.hasOwn(d,name) && d[name]!==undefined)
+                Object.defineProperty(summary,name,{value:copy(d[name])});
+            return [asset,summary];
           }));
           return {key:view.changes?.key,market_cutoff:view.market_cutoff,
             review:pick(w.valuation_review || {},['mode','reviewable','products','reuse_gaps_with_review']),
@@ -1912,7 +1918,7 @@
               sources:sources.map(x=>pick(x,['source','url','digest','observed_at','known_at','recorded_ms']))},
             priors,assessments:w.previous.assessments,previous_rate:w.previous.rate_expectation,
             previous_fund_flow:flowScope(view,index,true),
-            read:'current.drivers 按各项列实测范围，pending 是未核原件，不能据此判断经营转弱。经营数据和证据看同表 v.driver_requests。priors 只作原假设对照。是否能沿用逐项核 review。不适用的附加 evidence 省略，不传 undefined。缺失的必要依据另补。宏观计价按原时点，不能用当前利率代替。'};
+            read:'current.drivers 是摘要。同页按标的取 observed、operating_test 原项。pending 未核，不能推断转弱。current.series 仅列名称，原值选 h.inputs(v,...名称数组)。priors 只供复核，逐项核 review。附加 evidence 不传 undefined，缺证另补。利率按原时点。'};
         }}});
     }
     // This is an index of the current public material, not a list of
@@ -3360,9 +3366,9 @@
               '提交市场的单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
               '独立判断完成用 text(await h.marketAndPersonal(标签,公开键,判断)) 一次核回执和个人工作表。'+
               '个人工作表含取价前依据和适用方法，勿另拼整份目录。原调用超时只等原 cell_id，保留相同输出预算。'+
-              '仍须核估值或多类原件时，一次整页 text(await h.brief(await h.get("public"),{stage:"valuation"}))。'+
+              '估值用 const v=await h.get("public"),b=await h.brief(v,{stage:"valuation"});text(b)。'+
               '同页读 current.sources、current.books、current.asks、fund_histories、contracts、btc_usd_day_lows、submission.fields。能放下时 support 补上次复评、融资试算及原件路径。'+
-              '选读系列另传 series 数组。勿拆页探键或重取索引，需查原文按需批读。资料齐全直接提交。'};
+              '选读传 series 名称数组。按需同读 b.current.drivers[标的].observed 和 operating_test。勿重复探键，原件批读。'};
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
           ...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
