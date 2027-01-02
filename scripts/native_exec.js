@@ -1987,7 +1987,13 @@
       const w = personal?.work;
       if (!w || w.previous || !personal.changes?.key)
         throw Error('select quotations from the current personal worksheet');
+      // Keep only technical locators. Recheck the authoritative keyed
+      // worksheet before observing a window or requesting a quote.
+      const conditions=closedHedgeConditions(w.hedge?.review)
+        .filter(c=>/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/.test(c.id))
+        .map(c=>({version:c.target.version,id:c.id}));
       return {...pick(personal.changes,['key','expires_ms']),
+        ...(conditions.length ? {conditions} : {}),
         ...(personal.protection_due?.next_due_at ? {next_due_at:personal.protection_due.next_due_at} : {}),
         baskets:Object.keys(w.spot_comparisons || {}),
         ...(Object.keys(w.fund_quote_groups || {}).length ? {funds:Object.keys(w.fund_quote_groups)} : {}),
@@ -2815,7 +2821,7 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies','historical_only']) : r.change_usd]))]));
-      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。仅到期早于市场及个人工作表截止、90 秒内确需等取样且不影响保护和交付时用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。recent 与 condition 互斥，选任一项须同时给 protect:true。比价与取样依次办。保留 32000 输出预算。需按组核报价及组装时只输出 x.groupComparison，已含 terms、lots 和同批 protection_check，勿再叠加 x.assembly 或盘口。'},
+      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。仅到期早于市场及个人工作表截止、90 秒内确需等取样且不影响保护和交付时用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。s.conditions 仅列可定位的已闭合原条件，按首读逐项选，勿为编号重读个人表。recent 与 condition 互斥，选任一项须同时给 protect:true。比价与取样依次办。保留 32000 输出预算。需按组核报价及组装时只输出 x.groupComparison，已含 terms、lots 和同批 protection_check，勿再叠加 x.assembly 或盘口。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         wallet_review:walletReview(view.work.spot || {}),operating:unpriced.operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
@@ -3668,7 +3674,7 @@
           pending:pending.map(c=>pick(c,['target','id','due','next_review_at','observation_end','close_at','perp_window'])),
           ...(pending.some(c=>c.perp_window) ? {perp_check:
             '到期项 c 的 w=c.perp_window 从原决定后的首根完整五分钟线起。选含 PERP 的 venues。'+
-            '同批 h.pricing 选 protect:true,condition:{version:c.target.version,id:c.id,venues}，不传 recent。'+
+            '同批按原条件从 s.conditions 选 r，传 protect:true,condition:{...r,venues}，不传 recent。无索引按原 version 和 id 明选。'+
             '核 prices.protection_check 的 condition、closed 和盘口。单取用 h.btc(w.start,w.end,w.step_seconds,venues)。'+
             '核逐根覆盖和缺口。成交不能证明盘口。原文见 hedge.review.conditions 及 prior_check。'+
             '复评按 c.target、c.id 和首读 fields.review。实收后的同量比较另看 protection_due。'} : {}),
@@ -5092,7 +5098,7 @@
       return {key,...pick(personal.changes,['checked_ms','expires_ms','expired','refresh_required']),
         ...(Number.isSafeInteger(personal.changes.expires_ms) && personal.changes.expires_ms<=Date.now() ? {expired:true} : {}),groups,topup,
         pricing:'s=await h.pricingMenu()，按需 x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true})。'+
-          'x.p 是本批个人表，x.q 和 x.monthly 已含所选比较。无需另调 books、compare 或 monthly。'+
+          '直接核 x.p 的本批个人表和 x.q、x.monthly 的所选比较，勿先重读同表或再调 books、compare、monthly。'+
           (priced ? '核有效期及 x.updates.groups[组]。定投 monthly.period 按天数或复核时点，matched_start 按 matched_days 天。'+
             'current.entry_fees 按金额给同币买入费估算，by_path 分腿。已扣到账量，不再扣现金。缺档核 gaps。'+
             'SAME_TAKER_RATE 只是假设退出费率，逐情景写 costs 和依据，净回报已扣的不重复扣。'+
@@ -6540,6 +6546,21 @@
     }
     // A fixed review belongs to one exact pending condition, possibly on
     // a predecessor. Never derive its bounds from the latest quote clock.
+    function closedHedgeConditions(review) {
+      const unique=new Map(), checked=Date.now();
+      for (const c of pendingHedge(review)) {
+        const version=c.target?.version;
+        if (!Number.isSafeInteger(version) || version<1 || typeof c.id!=='string') continue;
+        // A duplicate stays ambiguous even if only one copy is due.
+        const key=version+':'+c.id;
+        unique.set(key,unique.has(key) ? null : c);
+      }
+      return [...unique.values()].filter(c=>{
+        const w=c?.perp_window;
+        return c?.due && c.observation_closed && w?.step_seconds===300 &&
+          w.end===c.observation_end && readyAtClose(w,checked,0);
+      });
+    }
     function pricingCondition(p,selection) {
       const {version,id,venues}=selection || {};
       if (!selection || Object.keys(selection).sort().join(',')!=='id,venues,version' ||
@@ -6547,10 +6568,8 @@
           !Array.isArray(venues) || !venues.includes('PERP') || new Set(venues).size!==venues.length ||
           venues.some(v=>typeof v!=='string' || !v.trim()))
         throw error('NOT_SUBMITTED','pricing','condition 只给 {version:c.target.version,id:c.id,venues}，场所互异且含 PERP。');
-      const matches=pendingHedge(p.work.hedge?.review).filter(c=>c.target?.version===version && c.id===id);
-      const c=matches[0], w=c?.perp_window;
-      if (matches.length!==1 || !c.due || !c.observation_closed || w?.step_seconds!==300 ||
-          w.end!==c.observation_end || !readyAtClose(w,Date.now(),0))
+      const c=closedHedgeConditions(p.work.hedge?.review).find(row=>row.target.version===version && row.id===id);
+      if (!c)
         throw error('NOT_SUBMITTED','pricing','未找到唯一到期且已闭合的原保护区间。尚未取证或报价，核当前 pending 和 prior_check。');
       return c;
     }
