@@ -1169,7 +1169,7 @@
         channels==null ? guide('组合取舍与填报').then(method=>({method}),()=>({
           method_gap:'未读到组合取舍与填报。采用前用 h.guide("组合取舍与填报") 核原文。保留本批已取得的回执。'
         })) : {requested_sources:[...new Set(channels)]},
-        channels==null ? portfolioFields() : null]);
+        channels==null || channels.length ? portfolioFields() : null]);
       const pending = (personal.work?.cloud_reviews || []).filter(r=>r.disposition === 'PENDING');
       const {items,gaps,recovered} = result;
       const checked=channels ?? Object.keys(policy.sources || {});
@@ -1276,9 +1276,9 @@
         return fitsBriefing(full) ? full : result;
       }
       const reviewBatch={summary:includeContext(summary),items,fresh,recovered,gaps,pending,history};
-      // Only the first comparison needs the submission fields. Keep the
-      // existing source summary small on follow-up reads. Do not drop a
-      // receipt, a holding or a disagreement to fit the local catalog.
+      // The first comparison prints fields if they fit. On a source
+      // refresh, keep them accessible without printing a second catalog.
+      // A local history-only read does not need the submission schema.
       if (schema) Object.defineProperty(reviewBatch,'submission',{value:schema});
       return Object.defineProperty(reviewBatch,'reading',{get:()=>{
         const portfolio=portfolioPage(personal,sheet(personal));
@@ -1289,7 +1289,12 @@
           '整笔门槛看 prior_release_conditions，每份看 prior_unit_conditions，不沿用旧数量。全文 r.history.latest.body 为字符串。'+
           '独立复核新原文看同批 r.fresh、r.recovered。未取得独立原件时保留相应限制。'};
         if (separate && !fitsBriefing(page)) page.sources={...summary,new_reviews:separate};
-        return includeContext(channels==null ? withPortfolioFields(page,schema,true) : page,true);
+        const reading=includeContext(channels==null ? withPortfolioFields(page,schema,true) : page,true);
+        if (schema && !Object.hasOwn(reading,'submission'))
+          Object.defineProperty(reading,'submission',{value:schema});
+        if (!schema && channels?.length)
+          reading.fields_gap='未取得同版组合字段，仅补 h.spec("portfolio_decision")。';
+        return reading;
       }});
     }
     const personalViews=new WeakSet();
@@ -5939,10 +5944,11 @@
       for (const name of rules.choices) fields['choice.'+name]=body.choice?.[name];
       for (const [name,item] of Object.entries(body.spot_discipline?.assessments || {}))
         if (item?.decision!=='UNRESOLVED') fields['spot_discipline.assessments.'+name+'.report_impact']=item?.report_impact;
-      for (const entry of body.decisions || []) {
-        fields[entry.subject+'.reason']=entry.result?.reason;
+      for (const [index,entry] of (body.decisions || []).entries()) {
+        const path='decisions['+index+'].result';
+        fields[path+'.reason']=entry.result?.reason;
         for (const [name,row] of Object.entries(entry.result?.topup?.groups || {}))
-          for (const key of ['gap','reason']) fields[name+'.'+key]=row?.[key];
+          for (const key of ['gap','reason']) fields[path+'.topup.groups.'+name+'.'+key]=row?.[key];
       }
       return passageTiming(fields,rules);
     }
@@ -5953,7 +5959,8 @@
       const resolved=rules.resolved && new RegExp(rules.resolved,'gu');
       const invalid=Object.keys(fields).filter(k=>typeof fields[k]==='string' &&
         fields[k].split(split).some(p=>claim.test(resolved ? p.replace(resolved,' ') : p) && !event.test(p)));
-      return invalid.map(k=>k+' 未说明待核的具体事件。核已有事实、替代估算和当前决定。仅真实临时状态注明开盘、披露或有据复核时点，不能只换词');
+      return invalid.map(k=>k+' 未说明待核的具体事件。核已有事实、替代估算和当前决定。仅真实临时状态在同句给具体事件或有据复核时点，不能只换词。'+
+        (k.includes('.topup.groups.') ? '此处是补仓。核实际到账等具体触发及其影响，勿只写到账时间未知。' : ''));
     }
     function portfolioRisk(work) {
       const facts=work.hedge?.portfolio_risk;

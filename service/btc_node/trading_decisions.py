@@ -1206,6 +1206,12 @@ _RESOLVED_INTERIM = re.compile(
 _CHECKPOINT = re.compile(
     r'(?:尚未|还未|未到|等待|等到|待(?!核)|下一?(?:个|次|份|期|场)|预计|将于|拟于|计划于|定于|直至|仍未)'
     r'[^，,。；]{0,22}?(?:开盘|收盘|开市|收市|复牌|披露|发布|公布|公告|到账|结算|回执|到期|更新|出炉|确认|报表|财报|拍卖|报送|赎回开放)'
+    # A positive credit followed by a specific recheck is a checkpoint.
+    # Do not treat a question about arrival, a missing transfer or a quoted
+    # deadline alone as an event. This pattern is also read by the draft.
+    r'|(?:若|如果|一旦)(?:在(?:本次|本轮|当前)?(?:有效|可执行)?报价(?:窗口|有效期)内)?'
+    r'(?:有|确认)?(?:同币种?|原币|赎回款项?|赎回资金|资金)(?:已|实际)?到账[，,]\s*'
+    r'(?:再核[对实查验]?|复核|重核|核对|复评|重评)(?![对实查验]|一下|即可|待核)(?=[A-Za-z0-9\u4e00-\u9fff])'
     # 到账时间 and 开盘时点 name an unknown field, not an event at which to check it.
     r'|(?:开盘|收盘|开市|收市|披露|发布|公布|公告|到账|结算|回执|到期|复牌|出炉|开放)'
     r'(?:前(?!提|置)|后(?!续)|时(?!间|点|刻|限|效|长|段|差|机|区|序)|尚未|未到)'

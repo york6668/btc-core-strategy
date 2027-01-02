@@ -1506,6 +1506,33 @@ def spot_impacts(spot):
             for asset in row['assets'] if isinstance(asset, str)}
 
 
+def _withdrawn_sensitivities(adopted, scope):
+    """Check only a proven loss of coverage against the adopted group.
+
+    An unpriced asset with an unverified quantity rules out the earlier
+    stress calculation. A verified quantity alone cannot restore it.
+    """
+    lost = {}
+    for subject, policy in scope.items():
+        if policy.get('kind') != 'TOPUP':
+            continue
+        account = (policy.get('planning_funds') or {}).get('cost_account') or {}
+        positions = account.get('positions') or {}
+        for name, group in ((adopted.get(subject) or {}).get('groups') or {}).items():
+            if 'EXPOSURE_SENSITIVITY' not in (group.get('constraints') or ()):
+                continue
+            screen = (scope.get(name) or {}).get('planning_screen') or {}
+            assets = set(group.get('valuation_gaps') or ()).intersection(screen.get('unpriced') or ())
+            missing = []
+            for asset in sorted(assets):
+                quality = (positions.get(asset) or {}).get('quality') or {}
+                if (quality.get('quantity') or {}).get('status') == 'UNKNOWN':
+                    missing.append(asset)
+            if missing:
+                lost.setdefault(subject, {})[name] = missing
+    return lost
+
+
 def comparison_basis(portfolio, base, scope, run):
     """Earlier choices for comparison only. Never project stale prices, orders or available cash."""
     from .trading_report import displayed_modules, exact_passage, spot_lead_passages
@@ -1555,7 +1582,9 @@ def comparison_basis(portfolio, base, scope, run):
                 terms['prior_unit_conditions'] = units
         return terms
 
+    withdrawn = _withdrawn_sensitivities(adopted, scope)
     return {'previous': compact(adopted), 'displayed': compact(shown, displayed=True),
+            **({'withdrawn_sensitivities': withdrawn} if withdrawn else {}),
             'same_run': bool(portfolio and portfolio.get('source_ref') == run['ref']),
             **({k: base[k] for k in ('report_id', 'receipt_ref', 'receipt_checked_at') if k in base} if shown else {})}
 
@@ -1824,6 +1853,12 @@ def draft_comparison(work, body, *, matched_moves=None):
                 except ValueError as exc:
                     checks.append(path + ' ' + str(exc))
             compare(path, {k: v.get(group) for k, v in sides.items()}, proposed, group=True, limits=limits)
+            lost = (basis.get('withdrawn_sensitivities') or {}).get(name, {}).get(group)
+            if lost:
+                # Member review uses exact terms. The separate alert comparison
+                # still treats this as a continuing unresolved exposure.
+                previous = changes.setdefault(path, {}).setdefault('previous', {})
+                previous['exposure_sensitivity'] = ['EXPOSURE_SENSITIVITY', {'quantity_unverified': lost}]
             diff = changes.get(path, {})
             evidence = ((policies.get(group) or {}).get('planning_screen') or {}).get('holding_evidence')
             if evidence and (issue := thesis_issue(row, evidence)):
@@ -1831,7 +1866,8 @@ def draft_comparison(work, body, *, matched_moves=None):
                 checks.append(group + (' ' + prior + ' → ' + str(terms.get('thesis')) if prior else '') + ' ' + issue)
             if (diff.get('previous') and isinstance(review, dict) and
                     review.get('relation') in ('CONTINUE', 'READY', 'REPRICE')):
-                checks.append(group + ' 相对前版改变 ' + '、'.join(diff['previous']) +
+                detail = '。' + '、'.join(lost) + ' 数量未核，原敞口压力测算不能沿用' if lost else ''
+                checks.append(group + ' 相对前版改变 ' + '、'.join(diff['previous']) + detail +
                               '。先核实际差异。确有改判用 REVISE，确实无法排序才用 UNRESOLVED')
     spot = body.get('spot_discipline') or {}
     if isinstance(spot, dict) and isinstance(spot.get('assessments'), dict):

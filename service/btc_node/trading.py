@@ -2022,20 +2022,22 @@ def portfolio_decision(db, run, release, *, expected_version, market, conclusion
     if protection.get('current'):
         assessed['protection_review'] = {'decision': protection['current'], 'status': protection['review']['status']}
     trading_portfolio.check_proposal(assessed, choice, scope, spot=spot_discipline)
+    # Monthly and top-up decisions use the same group name. Keep every
+    # authored reason distinct, regardless of submission order.
     passages = {}
-    for entry in decisions or ():
+    for index, entry in enumerate(decisions or ()):
         result = entry.get('result') if isinstance(entry, dict) else None
         if not isinstance(result, dict):
             continue
-        name = entry.get('subject', '')
-        passages[str(name) + '.reason'] = result.get('reason')
+        path = f'decisions[{index}].result'
+        passages[path + '.reason'] = result.get('reason')
         topup = result.get('topup')
         if not isinstance(topup, dict) or not isinstance(topup.get('groups'), dict):
             continue
         for key, row in topup['groups'].items():
             if isinstance(row, dict):
                 for field in ('gap', 'reason'):
-                    passages[f'{key}.{field}'] = row.get(field)
+                    passages[f'{path}.topup.groups.{key}.{field}'] = row.get(field)
     if issue := trading_decisions.interim_issue(passages):
         raise ValueError(issue)
     differences = trading_portfolio.cloud_reviews(previous, cloud_reviews, run, db=db)
