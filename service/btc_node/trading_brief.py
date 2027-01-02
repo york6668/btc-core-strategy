@@ -552,6 +552,15 @@ def _public_reading_ids(result, work, windows):
               'valuations': work['previous'].get('valuations'),
               'valuation_questions': (work.get('review') or {}).get('valuation_questions'),
               'driver_requests': result.get('driver_requests')}
+    # Price observations are displayed in full on every changed sheet.
+    # Identify the remaining assessment separately, including the driver
+    # roster, gaps and review flags. An altered premise is a new reading.
+    review = work.get('valuation_review') or {}
+    if scope[1] and review.get('driver_inputs'):
+        terms = {name: {asset: {k: v for k, v in row.items() if k != 'entry'}
+                        for asset, row in drivers.items()}
+                 for name, drivers in review['driver_inputs'].items()}
+        fields['assessment_terms'] = [{**review, 'driver_inputs': terms}, *fields['assessment'][1:]]
     # Quotes can change the entry while exactly the same operating
     # observations and tests are carried forward. Bind them by instrument.
     for name, row in (fields['driver_requests'] or {}).items():

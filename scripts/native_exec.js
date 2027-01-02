@@ -3065,7 +3065,9 @@
       const operating={};
       for (const [key,row] of Object.entries(view.driver_requests || {}))
         if (row?.operating_test && row.observed) operating['operating/'+key]=omit(row,priceTerms);
-      return {...operating,windows:view.windows,assessment:assessmentInputs(view),
+      const assessment=assessmentInputs(view);
+      // Even the more selective identity is invalidated by any local edit.
+      return {...operating,windows:view.windows,assessment,assessment_terms:assessment,
         valuations:view.work.previous.valuations,
         ...(view.work.previous.prior_tests ? {prior_tests:view.work.previous.prior_tests,
           valuation_facts:view.work.valuation_facts} : {}),
@@ -3078,12 +3080,12 @@
         if (value!=null && typeof code==='string' && /^[0-9a-f]{64}$/.test(code))
           parts[key]={code,source:JSON.stringify(value)};
       }
-      publicReads.set(view,{cutoff:view.market_cutoff,parts});
+      publicReads.set(view,{cutoff:view.market_cutoff,market:JSON.stringify(view.work.market_binding),parts});
     }
     function readingIds(view) {
       const original=publicReads.get(view), now=publicParts(view), ids={};
       if (!original || !view.market_cutoff || view.market_cutoff!==original.cutoff ||
-          view.changes?.expired || view.changes?.refresh_required ||
+          JSON.stringify(view.work.market_binding)!==original.market || view.changes?.expired || view.changes?.refresh_required ||
           !(view.changes?.expires_ms>Date.now())) return ids;
       for (const [k,p] of Object.entries(original.parts))
         if (view.reading_ids?.[k]===p.code && JSON.stringify(now[k])===p.source) ids[k]=p.code;
@@ -3154,19 +3156,29 @@
     function marketChanges(view,work) {
       const previous=load(readingKey), current=readingIds(view);
       const matched=Object.keys(current).filter(k=>previous?.[k]===current[k]);
-      const same=matched.filter(k=>!k.startsWith('operating/'));
+      const same=matched.filter(k=>!k.startsWith('operating/') && k!=='assessment_terms');
       if (!matched.length) return work;
       const prices={...work.prices}, result={...work,prices};
       // A rendering choice only. Never delete evidence from the worksheet.
       if (same.includes('windows')) delete result.windows;
-      if (same.includes('assessment')) {
+      const exact=same.includes('assessment');
+      const drivers=Object.values(work.valuation_review?.driver_inputs || {}).flatMap(Object.keys);
+      const repriced=!exact && matched.includes('assessment_terms') && drivers.length &&
+        drivers.every(name=>matched.includes('operating/'+name));
+      if (exact || repriced) {
         for (const k of ['assessments','prior_rate_expectation']) delete result[k];
         for (const k of ['scenario_sources','cross_market']) delete prices[k];
-        // Retain the applicable instructions, including active rebuilds.
-        // A changed price, risk or assessment reopens the whole section.
-        if (result.valuation_review)
+        if (repriced) {
+          // Retain every new entry, product, source, flag and risk field.
+          // Fold only the verbatim instructions and prior outlook.
+          same.push('assessment_terms');
+          result.valuation_review={
+            ...omit(result.valuation_review,['directions','product_review','driver_gaps','reviewed']),
+            read:'原判断和估值说明与首读 assessment 相同。各项 driver_inputs 的 entry、来源及金额按本页重新核算。'};
+        } else if (result.valuation_review) {
           result.valuation_review={...pick(result.valuation_review,['mode','required','unassessed','reviewable']),
             read:'其余估值要求和原假设见本轮首读 assessment，内容相同。'};
+        }
       }
       if (same.includes('valuations')) {
         delete prices.valuations;
