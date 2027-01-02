@@ -2372,7 +2372,8 @@
           '补仓核 RIGHTS、CREDIT、EXIT。存量逐项核净退出、最强反证和替代用途。受限看 spot_options 的 UNIT_VALUE。' +
           '原表 h.sheet(p)。coverage[组].previous 为空仍核 review.prior_ranking 只读档。保护到期看 protection_due.items。'+
           (work.protection_due?.items?.length ?
-            '取 item=await h.sample(原项)，a=item.sample。合看 a.anchor、a.benchmark_comparison、a.samples 的 entry、exit 和 depth。'+
+            '按原 condition 同批取价后，唯一对应的实收到期项见 x.dueItem。先输出 x.groupComparison。确认需取样且无未明尝试，同单元 text((await h.sample(x.dueItem)).sample)。'+
+            '未匹配按原项逐份核。已有样本直接用。取样改变工作键，先重读个人表，分别核原条件和同量表现。合看 a=item.sample 的 a.anchor、a.benchmark_comparison、a.samples 的 entry、exit 和 depth。'+
             '核 depth.same_size 或 exit_gap，公开成交不能代替同量盘口。按原窗口评估后用 h.measured(标签,item,解释)。' : '')};
     }
 
@@ -6708,6 +6709,21 @@
         throw error('NOT_SUBMITTED','pricing','未找到唯一到期且已闭合的原保护区间。尚未取证或报价，核当前 pending 和 prior_check。');
       return c;
     }
+    // Only link the delivered comparison to the condition the author chose.
+    // Its financial horizon is independent of the public observation end.
+    // This lookup never samples, reviews, or stores a new operation.
+    function dueForCondition(p,condition) {
+      const due=p.protection_due;
+      if (!condition || due?.due!==1 || due.truncated || due.history_gap || due.unverified_receipts ||
+          !Array.isArray(due.items) || due.items.length!==1 || !usableMenu(p.changes)) return;
+      const item=due.items[0], c=item?.comparison;
+      if (c?.clock!=='DELIVERED' || !c.report_id || !matchesDecision(condition.target,c.target) ||
+          c.condition_id!==condition.id || !/^sample-[a-f0-9]{40}$/.test(item.sample_label) || item.sample_gap ||
+          !(Date.parse(item.eligible_at)<Date.parse(item.due_at) && Date.parse(item.due_at)<=Date.now())) return;
+      const operation=id('hourly:'+pin.run_id+':book_quote:'+item.sample_label);
+      const original=copy(item), expires=p.changes.expires_ms;
+      return () => Date.now()<expires && (original.sample || !load(operation)) ? copy(original) : undefined;
+    }
     async function priceCurrent(label, viewOrKey, options) {
       const view = typeof viewOrKey === 'object' ? viewOrKey : null;
       const key = view ? view.changes?.key : viewOrKey;
@@ -6851,6 +6867,7 @@
       // Same call and same checked worksheet. Never persist the briefing,
       // price or decision body in the menu or the conversation store.
       return Object.defineProperties(result,{
+        dueItem:{get:dueForCondition(p,condition)},
         assembly:{get:()=>memberAssembly(p,result,key)},
         groupComparison:{get:()=>groupComparison(result)},
         first:{get:()=>Object.fromEntries(Object.entries(q.groups || {}).flatMap(([name,g])=>{
