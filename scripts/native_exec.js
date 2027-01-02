@@ -1908,6 +1908,17 @@
         return fields.length ? [[key,Object.fromEntries(fields)]] : [];
       }));
       const realYields=view.work.run_originals?.real_yields || [];
+      // Exact receipts from this public run, kept separate from the selected
+      // series. A receipt neither selects a rate nor establishes its timing.
+      const sources=(view.work.run_originals?.sources || []).map(s=>{
+        const row=pick(s,['source','url','digest','observed_at','known_at','recorded_ms']);
+        if (typeof row.digest==='string' && /^[a-f0-9]{64}$/.test(row.digest) &&
+            typeof row.source==='string' && row.source.trim() &&
+            Number.isFinite(Date.parse(row.observed_at)) && Number.isFinite(Date.parse(row.known_at)) &&
+            Number.isSafeInteger(row.recorded_ms) && Date.parse(row.known_at)<=row.recorded_ms)
+          Object.defineProperty(row,'ref',{value:{type:'BLOB',digest:row.digest}});
+        return row;
+      });
       const priors={...view.work.previous.valuations}, asks={};
       // These hypotheses survived expiry checks but require a new
       // decision. Never add them to the list eligible for review.
@@ -1921,7 +1932,7 @@
           asks[name]=pick(row.entry,['quote','source']);
       return Object.defineProperties(result,{originals:{value:originals},underlyings:{value:underlyings},
         listedMinutes:{value:listedMinutes},closes:{value:closes},distributions:{value:distributions},
-        realYields:{value:realYields},premises:{value:premises},
+        sources:{value:sources},realYields:{value:realYields},premises:{value:premises},
         priorUnpricedStates:{value:view.work.valuation_review?.prior_unpriced_states || {}},
         priors:{value:priors},asks:{value:asks},books:{value:view.work.live_books},index:{value:index},
         // One optional read of the valuation originals. Use the same
@@ -1929,7 +1940,6 @@
         valuationInputs:{get:()=>{
           if (series.length) return inputs(view).valuationInputs;
           const w=view.work;
-          const sources=w.run_originals?.sources || [];
           const drivers=Object.fromEntries(Object.entries(view.driver_requests || {}).map(([asset,d])=>{
             const test=d.operating_test;
             const summary={measured:Object.keys(d.observed || {}),missing:d.missing,progress:d.progress,
@@ -1951,7 +1961,7 @@
               rate_expectation_to_check:w.review?.rate_expectation_to_check,rate_evidence_clocks:w.review?.rate_evidence_clocks,
               drivers,cycle:Object.fromEntries(Object.entries(w.cycle || {}).map(([k,r])=>
                 [k,pick(r || {},['target','premise','review_at'])])),
-              sources:sources.map(x=>pick(x,['source','url','digest','observed_at','known_at','recorded_ms']))},
+              sources},
             priors,assessments:w.previous.assessments,previous_rate:w.previous.rate_expectation,
             previous_fund_flow:flowScope(view,index,true),
             read:'current.drivers 是摘要。同页按标的取 observed、operating_test 原项。pending 未核，不能推断转弱。current.series 仅列名称，原值选 h.inputs(v,...名称数组)。priors 只供复核，逐项核 review。附加 evidence 不传 undefined，缺证另补。利率按原时点。'};
@@ -3614,7 +3624,7 @@
             .map(([key,r])=>[key,pick(r,['status','reason','next'])])),
           ...(Object.values(originals).some(r=>r.real_yield) ? {
             gold:'黄金机会成本可用本次 FRED 原件 real_yield 作 holding_case.observation。核经济日和利率传导，另查需求。收盘用于定价，复权回报是已算出的历史对照，不是原文引句。'} : {}),
-          timing:'按各自原件核取得及适用时点。有效利率不代替期货报价，后取资料不反填估价日。'},
+          timing:'有效利率不代替期价，后取资料只作注明日期的敏感度。给出 rate_expectation 时，即使省略 fed_funds，也须按来源和时点从 h.inputs(v).sources 选原件，将所选行的 ref 列入该项及总表 evidence。'},
         writing:pick(view.writing || {},['previous_public','public_risk_updates','copy_ready'])};
     }
     async function observe(windows=[], macroRequests=[]) {
@@ -4329,7 +4339,7 @@
       return put('review',label,{target:c.target,condition_id:c.condition_id,outcome:'MEASURED',
         evidence:s.evidence,benchmark_comparison:b,explanation});
     }
-    function checkEvidence(name,evidence) {
+    function checkEvidence(name,evidence,prefix='') {
       const fields = {BLOB:['digest'],ENTITY:['kind','object_id','version','digest'],
         OBSERVATION:['product','series','item_key','observation_key']};
       if (!Array.isArray(evidence)) throw error('NOT_SUBMITTED',name,'supply the actual evidence array');
@@ -4339,8 +4349,10 @@
             fields[ref.type].some(key=>!ref[key]) ||
             (ref.type === 'BLOB' && (typeof ref.digest !== 'string' || !/^(?:sha256:)?[a-f0-9]{64}$/.test(ref.digest))) ||
             (ref.type === 'ENTITY' && (typeof ref.digest !== 'string' || !/^[a-f0-9]{64}$/.test(ref.digest))))
-          invalid.push('evidence['+i+']');
+          invalid.push(prefix+'evidence['+i+']');
       }
+      if (invalid.length && prefix) throw error('NOT_SUBMITTED',name,invalid.join('、')+
+        ' 缺完整公开引用。核本表原件，引用所选行的 ref，勿用来源名、原行或摘要前缀。');
       if (invalid.length) throw error('NOT_SUBMITTED',name,invalid.join('、')+' 缺少完整公开引用。' +
         '用 work.evidence 或原 BLOB、ENTITY、OBSERVATION。work.market 是版本绑定。' +
         '行情用已核原窗口的 evidence，按实际场所选取，勿手抄 digest。');
@@ -4695,6 +4707,13 @@
         if (!['BLOB','OBSERVATION','ENTITY'].includes(ref?.type))
           throw error('NOT_SUBMITTED','market','evidence['+i+'] requires a frozen reference. '+
             'Use h.sources(label,originals) first for new public content and assess its returned view and key.');
+      }
+      const rate=body.result?.rate_expectation;
+      if (rate!=null) {
+        if (!Array.isArray(rate.evidence) || !rate.evidence.length)
+          throw error('NOT_SUBMITTED','market','rate_expectation.evidence 缺原件。省略 fed_funds 仍须引用实际依据。'+
+            '按本表 h.inputs(v).sources 核来源及适用时点，将所选行的 ref 列入该项及总表 evidence。后取资料仅作注明日期的敏感度。');
+        checkEvidence('market',rate.evidence,'rate_expectation.');
       }
       if (Array.isArray(body.thesis_reviews)) {
         // A list is unambiguous only when each full target matches one
