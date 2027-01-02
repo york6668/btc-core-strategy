@@ -2005,6 +2005,11 @@
         ...(Object.keys(w.fund_quote_groups || {}).length ? {funds:Object.keys(w.fund_quote_groups)} : {}),
         monthly:Object.keys(w.policies || {}).filter(k=>w.policies[k]?.kind === 'MONTHLY')};
     }
+    // The author may read the priced comparison or the review sheet
+    // without reopening assembly. Keep the same roles at each step.
+    const holdingFields='countercase 写最强反证，tradeoff 比同量退出净额、资金去向和放弃的收益。'+
+      '所选项要求 robustness 时，另写有利退出下仍保留或改判的依据。'+
+      '三项分开赋值，勿复用原句或拿 reason、reconsider_when 代填。';
     function spotOptions(personal,tests) {
       const spot=personal?.work?.spot, scope=spot?.assessment_scope;
       tests ??= releaseReview(spot || {}).tests;
@@ -2218,7 +2223,7 @@
         members:rows,holding_review:holdingReview(view.work),comparison_basis:view.work.comparison_basis,
         ...(!priced ? pick(work,['reserve_review','repair_due']) : {}),
         ...pick(work,['decision_reviews','member_review','decision_exceptions','comparison_review','prior_topup_sources']),
-        required:scope.required,spot_options:options,marks,
+        required:scope.required,spot_options:options,holding:holdingFields,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
         ...pick(view.work,['product_evidence','previous_available','market_keys']),
         methods:caseRows+'。组合顶层字段见 submission.fields，定投与补仓都在 decisions 成员的 result。'+
@@ -2865,7 +2870,7 @@
         open_questions:Object.fromEntries(Object.entries(view.work.spot?.open_questions || {}).map(([key,row])=>
           [key,{previous_reason:row.gap,...omit(row,['gap','evidence','limitations','mark_limits'])}])),
         holding_review:'每项含 assets,decision,reason,countercase,alternative,tradeoff,reconsider_when,limitations。' +
-          'countercase 写最强反证，tradeoff 比较净退出、改用资金与放弃的收益，分别区别于改判条件和持有理由。' +
+          holdingFields +
           'comparison_review.reassess 中上次跨持仓共用整套判断的项，按各自底层经营、收益来源和退出净值重评。shared_tradeoff 提示跨标的共用资金取舍。重比持有收益来源与同量减少能释放的净额，保留成立的共同依据。same_index 只共用指数冲击，各自核费用、数量及退出。' +
           (view.work.spot?.assessment_scope?.by_unit ?
             'by_unit 区分未确认余额与已核余额但退出受限。同一事件、同一影响的多项可共同署名写同一句 report_impact，逐项判断和门槛分开。HOLD 或 PREFER_REDUCTION 用 UNIT_VALUE、source、minimum_net_per_unit_usd、robustness、report_impact，不给 release 或数量。' : '') +
@@ -5143,7 +5148,7 @@
           '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。'+
           'MATCHED_CHANGES 是独立历史区间，BASE 是基础情景。reference.historical_upside 是历史扣款同费回算的最强反例，侧重近期时另比两者。均不证明未来收益。',
         ...valuationExitTests(personal),
-        holding:'逐项独立写 countercase 最强反证、tradeoff 同量退出净额和资金用途的取舍、robustness 在有利退出下的改判边界。不能共用一句。',
+        holding:holdingFields,
         submit:'先 text(await h.crosscheck(x.p.changes.key,组合,草稿标签))。核定投、补仓、存量、保护和相互影响。h.unsubmitted 取未变草稿修完后 h.portfolioAndChecks(新标签,d.key,d.body)。'+
           '组装不提交。成员字段见 submission.fields.decisions，缺项再用 h.spec("portfolio_decision.decisions")。'};
     }
@@ -5203,7 +5208,7 @@
         ...pick(u,['groups','binding','monthly_basis','payment_scope','increment_scope','product_scope',
           'product_evidence','gaps','without_cases','funds','protection_check','spot_sales','after_release']),
         ...pick(priced.p.work,['previous_available','prior_topup_sources']),
-        assets:priced.p.work.spot?.assessment_scope?.required,...pick(a,['exit_test']),terms:a.groups,topup:a.topup,lots,
+        assets:priced.p.work.spot?.assessment_scope?.required,...pick(a,['holding','exit_test']),terms:a.groups,topup:a.topup,lots,
         read:'同组核 groups 的定投和补仓、terms 的 ranking 和 monthly.current 分腿费用、lots 的已测档。'+
           '定投半额对留现看 monthly.partial_minus_cash，缺价看 gap。补仓用 h.entryCosts(本组)，历史参照不当现价。'+
           '存量、保护决定另核。同批卖出或解除限制有测算时看 spot_sales 和 after_release，变化补 x.p 和 x.updates。采用前核工作键和逐腿时效，勿以此页替代复核。'};
