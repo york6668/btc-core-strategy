@@ -29,10 +29,10 @@ def native_runtime_profile(config, agent_id):
         with run_usage.rollout_stream(row['rollout_path']) as (stream, compressed):
             for raw in iter(lambda: stream.readline(16 * 1024 * 1024 + 1), b''):
                 if len(raw) > 16 * 1024 * 1024:
-                    return unknown
+                    raise ValueError('native record exceeds bounded reader')
                 if not raw.endswith(b'\n'):
                     if compressed:
-                        return unknown
+                        raise ValueError('incomplete compressed native record')
                     break
                 event = json.loads(raw)
                 payload = event.get('payload', {})

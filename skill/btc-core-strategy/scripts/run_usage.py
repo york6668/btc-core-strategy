@@ -255,6 +255,12 @@ def rollout_stream(value):
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             yield process.stdout, True
+            # A successful prefix read still has to validate the archive.
+            # Waiting with a full pipe would strand both the decoder and
+            # its caller. Discard the tail in bounded chunks, never in RAM
+            # as one value. Rejected input takes the cancellation path below.
+            while process.stdout.read(64 * 1024):
+                pass
             if process.wait() != 0:
                 raise ValueError('native compressed rollout decoding failed')
         finally:
