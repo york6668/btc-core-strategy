@@ -1619,6 +1619,12 @@ def personal_context(db, run, release):
                 targets.append({'subject': subject, **c})
     reviews = portfolio['payload'].get('cloud_reviews', []) if portfolio else []
     receipt = assistant_receipt(db, run) if account_ref else None
+    comparison_basis = trading_portfolio.comparison_basis(portfolio, base, scope, run)
+    if comparison_basis['displayed'].get('spot'):
+        changes = trading_portfolio.unit_scenario_changes(
+            db, base, inputs, holding_view['assessment_scope'].get('by_unit'))
+        if changes:
+            comparison_basis['unit_scenarios'] = changes
     # An unchanged order book does not close an independent report review.
     return {'market': reference(market), 'market_inputs': inputs, 'displayed_topup': displayed_topup,
             'market_valid_until': market['payload']['result']['valid_until'],
@@ -1636,7 +1642,7 @@ def personal_context(db, run, release):
             'portfolio': (decisions.analysis_view(usable_plan, run['known_at']) if usable_plan else
                           reference(portfolio) if portfolio else None),
             'prior_topup_sources': trading_portfolio.prior_topup_sources(portfolio, scope),
-            'comparison_basis': trading_portfolio.comparison_basis(portfolio, base, scope, run),
+            'comparison_basis': comparison_basis,
             'cloud_reviews': reviews,
             **({'closed_review_sources': portfolio['payload']['closed_review_sources']}
                if portfolio and portfolio['payload'].get('closed_review_sources') else {}),

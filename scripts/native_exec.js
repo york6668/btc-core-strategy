@@ -1197,7 +1197,7 @@
       const localGaps={...(!matching ? {latest:'CHECK_RECEIPT'} : {}),
         ...(!yesterday ? {yesterday:'PRIOR_DAY_UNAVAILABLE'} : {})};
       let summary = {day:history?.day, receipt:personal.assistant_review_receipt,
-        ...(channels==null ? {assembly:'查入参用 h.assembly(p)。已有本批价用 x.assembly。已经核当前存量，仍缺整组金额和费用时，取价一次输出 text(x.groupComparison)，合看整组、费用、排序依据和档位。勿为查字段重取报价。'} : {}),
+        ...(channels==null ? {assembly:'只查入参用 h.assembly(p)。同批已有价可查 x.assembly。整组金额、费用、排序和档位只输出 text(x.groupComparison)，terms 即 x.assembly.groups。勿为查字段重取报价。'} : {}),
         ...instructions,gaps,...(Object.keys(localGaps).length ? {local_gaps:localGaps} : {}),
         pending:reviewIndex(personal,history,pending,items),
         ...(pending.length ? {prior_scope:'prior 是 r.pending 的下标，report 指 summary.reports。旧金额和结论只供回看。'+
@@ -2815,7 +2815,7 @@
         .map(([asset,rows])=>[asset,Object.fromEntries(Object.entries(rows).map(([name,r])=>
           [name,r.change_usd == null || Object.keys(r.index_proxies || {}).length ?
             pick(r,['change_usd','gaps','index_proxies','historical_only']) : r.change_usd]))]));
-      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。仅到期早于市场及个人工作表截止、90 秒内确需等取样且不影响保护和交付时用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。recent 与 condition 互斥，选任一项须同时给 protect:true。比价后再取样，勿并发。'},
+      return {pricing:{...personalSelection(view),order:'核 protection_due.next_due_at。仅到期早于市场及个人工作表截止、90 秒内确需等取样且不影响保护和交付时用 h.protectionAt(下一时点)，勿轮询。全部组同批用 const s=await h.pricingMenu(),x=await h.pricing(标签,s.key,{baskets:s.baskets,amounts:s.monthly,sensitivity:true});text(x.reading)。按需选 funds、protect。recent 与 condition 互斥，选任一项须同时给 protect:true。比价与取样依次办。保留 32000 输出预算。需按组核报价及组装时只输出 x.groupComparison，已含 terms、lots 和同批 protection_check，勿再叠加 x.assembly 或盘口。'},
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         wallet_review:walletReview(view.work.spot || {}),operating:unpriced.operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
@@ -3760,6 +3760,9 @@
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
         hedge:{...portfolioRisk(p.work),...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
         ...feedbackPath(f),
+        ...(f.base_report_id && f.base_report_id===f.report_base?.report_id &&
+            f.base_report_id===p.work.comparison_basis?.unit_scenarios?.report_id ?
+          {unit_scenarios:p.work.comparison_basis.unit_scenarios} : {}),
         ...(f.allocation_updates?.some(r=>r.source_review) ? {
           monthly_review:'source_review 只标出引用切换。逐组核 before、after 的主要风险、相对留现的费前损益和 branches。'+
             '若风险、首选、时点和改判条件实质都未变，h.assess 或 h.closeIfSilent 传 same_monthly_reasons:{[binding.subject]:具体理由}。'+
@@ -5991,6 +5994,7 @@
         ...pick(body,['revision','conclusion','choice','interactions']),members,
         reuse:(body.reuse || []).map(subject=>({subject,...pick(body.member_reviews?.[subject] || {},['relation','reason'])})),
         holdings:{reason:spot.reason,...pick(spot,['withdrawn_impacts']),
+          ...pick(w.comparison_basis || {},['unit_scenarios']),
           assessments:Object.fromEntries(Object.entries(spot.assessments).map(([k,row])=>[k,
             pick(row || {},['assets','decision','reason','report_impact','reconsider_when'])]))},
         protection:{...portfolioRisk(w),...pick(w.hedge?.current || {},['version']),...pick(w.hedge?.review || {},['status','conditions','market_changed'])}};

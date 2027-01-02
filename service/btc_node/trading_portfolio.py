@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from . import trading_accounts, trading_decisions as decisions
@@ -1504,6 +1504,89 @@ def spot_impacts(spot):
             if isinstance(row, dict) and isinstance(row.get('assets'), list)
             and isinstance(row.get('report_impact'), str) and row['report_impact'].strip()
             for asset in row['assets'] if isinstance(asset, str)}
+
+
+def _unit_period(value, asset, unit):
+    """Match a published stress amount, never infer the author's source or intent."""
+    mark = value.get('reference_mark') or {}
+    history = value.get('historical_comparison') or {}
+    estimate = value.get('holding_estimate') or {}
+    periods = history.get('periods')
+    if (value.get('assets') != [asset] or estimate.get('asset') != asset
+            or estimate.get('currency') != 'USD' or estimate.get('horizon_days') != 90
+            or estimate.get('checkpoint') or estimate.get('horizon') != unit.get('horizon')
+            or mark.get('kind') != 'PRIOR_CLOSE' or mark.get('currency') != 'USD'
+            or history.get('metric') != 'adjusted_return' or history.get('unit') != 'PERCENT'
+            or not isinstance(periods, list) or not periods or not mark.get('session')
+            or any(not row.get('source') or row['source'] not in (value.get('evidence') or ())
+                   for row in (mark, history))):
+        return
+    try:
+        close = decisions._decimal(mark.get('price'), 'prior close')
+        stress = decisions._decimal(unit.get('adverse_usd'), 'unit stress')
+        if (not close or not stress or stress != decisions._decimal(estimate.get('adverse'), 'stress')
+                or decisions._decimal(unit.get('base_usd'), 'unit base') != decisions._decimal(estimate.get('base'), 'base')):
+            return
+        matches = []
+        for row in periods:
+            if not isinstance(row, dict):
+                return
+            end = datetime.fromisoformat(row['to'])
+            days = (end - datetime.fromisoformat(row['from'])).days
+            if end > datetime.fromisoformat(mark['session']) or not 90 <= days <= 97:
+                return
+            move = decisions._decimal(row['total_return_pct'], 'adjusted return', signed=True)
+            if (close * (1 + move / 100)).quantize(Decimal('0.01'), ROUND_HALF_UP) == stress:
+                matches.append({k: row[k] for k in ('from', 'to', 'total_return_pct')})
+    except (KeyError, InvalidOperation, TypeError, ValueError):
+        return
+    return {'close': close, 'stress': stress, 'session': mark['session'], 'periods': periods,
+            'match': matches[0] if len(matches) == 1 else None}
+
+
+def unit_scenario_changes(db, base, inputs, units):
+    """Contrast like-for-like unit assumptions after market freeze, against the checked display only."""
+    market = (base or {}).get('public_market') or {}
+    if (not units or not base or not base.get('seeded') or not base.get('receipt_checked_at') or base.get('limited')
+            or 'allocation.spot' in (base.get('pending_review') or {})
+            or not base.get('report_id') or not isinstance(market, dict)
+            or market.get('kind') != 'DECISION' or market not in (base.get('decisions') or ())):
+        return
+    spot = (base.get('allocation_terms') or {}).get('spot') or {}
+    previous = None
+    changes = {}
+    for row in (spot.get('assessments') or {}).values():
+        source = row.get('source')
+        if (row.get('basis') != 'UNIT_VALUE' or len(row.get('assets') or ()) != 1
+                or not isinstance(source, str) or source not in units):
+            continue
+        asset = row['assets'][0]
+        prior = row.get('comparison') or {}
+        current = units[source].get(asset) or {}
+        if (source != 'valuation/' + asset or not prior.get('horizon') or prior['horizon'] != current.get('horizon')
+                or prior.get('adverse_usd') == current.get('adverse_usd')):
+            continue
+        now = _unit_period(inputs.get(source) or {}, asset, current)
+        if not now:
+            continue
+        # At most one exact edition lookup for the whole private comparison.
+        if previous is None:
+            try:
+                record = decisions._bound_record(Entities(db), market)
+            except ValueError:
+                return
+            previous = record['payload']['result'].get('valuations') or {}
+        then = _unit_period(previous.get(asset) or {}, asset, prior)
+        if (not then or then['stress'] == now['stress']
+                or any(then[k] != now[k] for k in ('close', 'session', 'periods'))):
+            continue
+        changes[asset] = {'session': now['session'], 'close_usd': decisions._amount_text(now['close']),
+                          'displayed': {'stress_usd': prior['adverse_usd'], 'period': then['match']},
+                          'current': {'stress_usd': current['adverse_usd'], 'period': now['match']}}
+    if changes:
+        return {'report_id': base['report_id'], 'displayed_market_version': market['version'], 'assets': changes,
+                'review': '同品种、前收和复权区间数据相同，90天每份压力估值有变。period 只表示按前收重算至美分唯一吻合，'
+                          '空值表示未唯一吻合。核原假设、选窗理由及对持有、定投和补仓的影响。区分情景变动与新市场事实。'}
 
 
 def _withdrawn_sensitivities(adopted, scope):
