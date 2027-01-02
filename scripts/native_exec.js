@@ -4453,7 +4453,7 @@
         Number.isFinite(Date.parse(f.decided_at)) && f.obligation_id && view.due_obligation_ids?.includes(f.obligation_id);
       const generated = view.writing_inputs?.allocation?.generated || {};
       const fields = Object.keys(view.writing_inputs?.allocation?.members || {});
-      return {view,summary:{...feedbackView(view,'draft'),
+      const edition={view,summary:{...feedbackView(view,'draft'),
         ...pick(view,['assessment_recheck']),
         ...(view.prior_risk ? {prior_risk:{...view.prior_risk,
           next:'原风险稿未发。按本轮结论核风险是否延续、反转或已过期。在新稿明确当前影响。UPDATE 或 DAILY 选齐原义务并给 reason，预览会绑定原稿替换依据，核实后再冻结。'}} : {}),
@@ -4489,6 +4489,25 @@
         allocation:fields.filter(key=>!(key in generated)),
         generated:Object.keys(generated),
         instruction:'changes.allocation 仅写可编辑项目。自动正文有误时回到原决定，未改用 changes:{}。'}}};
+      // Only the service can bind a routine update to one assessment,
+      // delivered base and exact set of open notices. The author still
+      // selects the scope and completeness before a read-only preview.
+      if (assessed && f.recorded_by==='ASSESS_FEEDBACK' && !Object.hasOwn(f,'report_id') && !f.correction_of &&
+          f.reason_source!=='ALLOCATION_COMPARISON' && typeof f.decided_at==='string' &&
+          Number.isFinite(Date.parse(f.decided_at)) && !view.daily_due && !view.first_report_due &&
+          !view.assessment_recheck && !view.prior_risk && !view.separate_report &&
+          !view.dispatch_blocked && !view.readback_required && !view.pending_report_ids?.length &&
+          !view.reconcile_report_ids?.length && !view.allocation_correction_due && !view.monthly_comparison_due) {
+        const ids=view.due_obligation_ids.slice(), at=f.decided_at, ref=view.update_assessment_ref;
+        Object.defineProperty(edition,'previewUpdate',{value:async complete=>{
+          if (typeof complete!=='boolean' || view.update_assessment_ref!==ref ||
+              view.feedback_assessment?.decided_at!==at || assessedUpdate(view,ids)!==assessed)
+            throw error('NOT_SUBMITTED','preview_report','核本版应发评估、截止和全部义务，明确给完整性 true 或 false。');
+          return preview(view,{purpose:'UPDATE',complete,assessed_at:at,obligation_ids:ids.slice()});
+        }});
+        edition.summary.preview.apply='若按本次决定时点预览全部普通盘中义务，用写作结果的 previewUpdate(完整性布尔值)。先核本页和预览，再决定冻结。';
+      }
+      return edition;
     }
     // The report author chooses purpose, recipients' outstanding items and
     // what has changed. Take the source identities from one writing view.
