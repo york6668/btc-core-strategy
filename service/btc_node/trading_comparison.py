@@ -1018,6 +1018,72 @@ def planning_summary(study, amount, *, chosen=None, runner=None):
             f"压力 {Decimal(adverse['gross_vs_cash']):+.2f} {unit}。")
 
 
+def _commission_samples(study, paths):
+    """Reprice one proportional grid per verified debit, without mixing size bases."""
+    paid = study.get('purchase_costs') or {}
+    if (not study.get('currency') or paid.get('currency') != study['currency']
+            or paid.get('basis') != 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY'
+            or not study.get('period') or paid.get('period') != study['period']
+            or study.get('gap') or study.get('unpriced') != [] or study.get('covered_weight_pct') != '100'
+            or 'research' in paths):
+        return []
+    samples = []
+    for row in paid.get('sizes', ()):
+        cash, fee = Decimal(row['cash']), Decimal(row['paid_fee'])
+        if not 0 < fee < cash or Decimal(row['principal']) + fee != cash:
+            continue
+        sample = {k: row[k] for k in ('cash', 'paid_fee', 'observations', 'last')}
+        # Only the original buy fee is observed. Even on the same size,
+        # the other side and the rate at the next purchase are unknown.
+        sample['costs'] = {k: dec._amount_text(Decimal(k) * 2 * fee / cash) for k in paths}
+        samples.append(sample)
+    return samples
+
+
+def monthly_fee_review(policy, result):
+    """Compare the author's gross cases at unchanged allocations, replacing costs only."""
+    screen = policy.get('planning_screen') or {}
+    comparison = result.get('comparison_at_price')
+    if (not screen.get('purchase_costs') or screen.get('currency') != policy.get('currency')
+            or not isinstance(comparison, dict) or not isinstance(comparison.get('cases'), list)
+            or not comparison['cases'] or comparison.get('research_amounts') is not None
+            or result.get('amount') is None):
+        return
+    try:
+        budget = dec._decimal(policy['budget'], 'budget')
+        chosen = dec._decimal(result['amount'], 'selected')
+        grid = [dec._decimal(row['amount'], 'alternative') for row in result['comparisons']]
+        if (not {Decimal(0), chosen, budget} <= set(grid) or max(grid) > budget
+                or len(set(grid)) != len(grid)):
+            return
+        paths = monthly_paths(policy['inputs']['weights'], budget,
+                              {'amount': chosen, 'comparisons': [{'amount': n} for n in grid]})
+        samples = _commission_samples(screen, paths)
+        if not samples:
+            return
+        selected = dec._amount_text(chosen)
+        cases = []
+        for index, case in enumerate(comparison['cases']):
+            if not isinstance(case, dict) or case.get('net_returns') or case.get('matched_start') is not None:
+                continue
+            original = monthly_outcomes(paths, selected, case)['selected_minus']
+            margins = {k: dict(proposed=v['net'], by_sample=[]) for k, v in original.items()}
+            for sample in samples:
+                other = monthly_outcomes(paths, selected, {**case, 'costs': sample['costs']})
+                for k, delta in other['selected_minus'].items():
+                    margins[k]['by_sample'].append(delta['net'])
+            for row in margins.values():
+                values = [Decimal(row['proposed']), *(Decimal(x) for x in row['by_sample'])]
+                if min(values) < 0 < max(values):
+                    row['opposite_signs'] = True
+            cases.append({'index': index, 'selected_minus': margins})
+        if cases:
+            return {'currency': screen['currency'], 'selected': selected, 'samples': samples, 'cases': cases}
+    except (ArithmeticError, ValueError, KeyError, TypeError):
+        # Incomplete drafts still go through the existing field checks.
+        return
+
+
 def monthly_preview(db, run, market, policy, inputs, request):
     budget = Decimal(policy['budget'])
     amounts = [dec._decimal(n, 'monthly alternative') for n in request.get('amounts', [])]
@@ -1029,8 +1095,11 @@ def monthly_preview(db, run, market, policy, inputs, request):
     # missing. This read never establishes execution or a decision.
     evidence = dec._evidence(request.get('evidence', []), required=False)
     view = monthly_spot(db, run, market, policy, inputs, paths, evidence, preview=True)
+    study = planning_scenarios(policy, inputs, paths, run['known_at'])
+    samples = _commission_samples(study, paths)
     return {'policy_paths': paths, 'current_spot': view or {'gap': 'NO_DIRECT_SPOT_COVERAGE'},
-            'reference_scenarios': planning_scenarios(policy, inputs, paths, run['known_at'])}
+            'reference_scenarios': study,
+            **({'fee_sensitivity': {'currency': study['currency'], 'samples': samples}} if samples else {})}
 
 
 def same_horizon(a, b):

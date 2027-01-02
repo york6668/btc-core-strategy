@@ -1860,10 +1860,11 @@ def _matches_exposure_trial(row, trial):
 
 def draft_comparison(work, body, *, matched_moves=None):
     """Pure comparison on the keyed private worksheet. No decision, feedback or notice is created."""
+    from .trading_comparison import monthly_fee_review
     from .trading_proportional import draft_limits, group_changes, thesis_issue
     from .trading_quality import historical_countercase_issue
     basis = work['comparison_basis']
-    checks, changes, member_evidence = [], {}, {}
+    checks, changes, member_evidence, fee_reviews = [], {}, {}, {}
     spot_pairs = []
     if problem := revision_issue(basis['same_run'], body.get('revision')):
         checks.append(problem)
@@ -1903,6 +1904,8 @@ def draft_comparison(work, body, *, matched_moves=None):
         sides = {side: basis[side].get(name, {}) for side in ('previous', 'displayed')}
         if policy['kind'] == 'MONTHLY':
             compare(name, sides, result)
+            if fees := monthly_fee_review(policy, result):
+                fee_reviews[name] = fees
             gap = (work.get('members') or {}).get(name, {}).get('valuation_gap')
             if issue := _monthly_coverage_issue(policy, result, gap):
                 checks.append(name + ' ' + issue)
@@ -1981,6 +1984,7 @@ def draft_comparison(work, body, *, matched_moves=None):
             checks.append(issue)
     return {'validation': checks, 'differences': changes,
             **({'member_evidence': member_evidence} if member_evidence else {}),
+            **({'fee_reviews': fee_reviews} if fee_reviews else {}),
             **({'manual_spot_pairs': spot_pairs} if spot_pairs else {})}
 
 

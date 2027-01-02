@@ -2343,6 +2343,13 @@
       return copy({...summary,...(Object.keys(rates).length ? {rates} : {}),
         ...(Object.keys(by_path).length ? {by_path} : {})});
     }
+    function feeSensitivity(grid) {
+      if (!grid?.samples?.length) return {};
+      return {fee_sensitivity:{...copy(grid),
+        read:'cash 是同配比历史实扣总额，paid_fee 仅为实付买费。各行 costs 按该笔总额中的买费占比线性换算，假设卖费相同、汇率不变。'+
+          '优先核同额实付，跨档换算仅作敏感性，不能当现行费率或再扣已计费用。'+
+          (grid.cases ? 'index 从 0 起。proposed 为首选减各档的原稿净差。by_sample 与 samples 同序，只替换费用。opposite_signs 表示含原稿在内有正负两种结果。核成本能否改变选择及理由。' : '')}};
+    }
     function comparisonView(study,screen) {
       const monthly=study || {},scenario=monthly.reference_scenarios || {};
       const current=monthly.current_spot || {}, tested={};
@@ -2380,7 +2387,7 @@
             pick(d,['gaps','covered_net','unvalued','unvalued_proceeds_to_match','horizon','valuation_gap','loss_test'])]))} : {}),
         ...(sessionTrades.length ? {session_trades_usd:Object.fromEntries(sessionTrades.map(([a,v])=>
           [a,pick(v.mark,['price','observed_ms'])])),mark_scope:'当期正常盘成交，仅供费前试算。非买卖盘、成交承诺或收盘收益。'} : {}),
-        before_costs:Object.keys(tested).length ? tested : screen.sensitivity,
+        before_costs:Object.keys(tested).length ? tested : screen.sensitivity,...feeSensitivity(monthly.fee_sensitivity),
         coverage_pct:scenario.covered_weight_pct ?? screen.covered_weight_pct,
         unpriced:scenario.unpriced || screen.unpriced,
         ...pick(monthly,['gap','increment_tests']),...pick(scenario,['gaps']),
@@ -6042,6 +6049,7 @@
           ...pick(body.member_reviews?.[subject] || {},['relation']),
           ...(body.member_reviews?.[subject]?.reason && body.member_reviews[subject].reason!==r.reason ?
             {review_reason:body.member_reviews[subject].reason} : {}),
+          ...feeSensitivity(checked.fee_reviews?.[subject]),
           ...(checked.member_evidence?.[subject] ? {evidence:checked.member_evidence[subject]} : {})};
       });
       const spot=body.spot_discipline;
