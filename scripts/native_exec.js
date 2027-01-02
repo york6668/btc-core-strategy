@@ -1867,12 +1867,16 @@
       // Keep market_evidence as the single original receipt on the wire.
       // Do not add it to the author's chosen supplementary citations.
       const seriesWithEvidence=Object.keys(readings).filter(k=>references[k].length);
-      const underlyings=Object.fromEntries(seriesWithEvidence.filter(k=>k.endsWith('.underlying'))
-        .map(k=>[k.slice(0,-'.underlying'.length),readings[k]]));
+      // As with closes and asks, direct stock lookups use this public sheet.
+      // A narrow selection still controls the serialized rows and citations.
+      const underlyings=Object.fromEntries(Object.entries(view.work.holding_inputs || {}).flatMap(([asset,group])=>{
+        const row=group.underlying;
+        return row?.source?.type==='BLOB' && /^[a-f0-9]{64}$/.test(row.source.digest) ? [[asset,row]] : [];
+      }));
       const listedMinutes=Object.fromEntries(seriesWithEvidence.filter(k=>k.endsWith('.listed_minute'))
         .map(k=>[k.slice(0,-'.listed_minute'.length),readings[k]]));
       const market=view.market_evidence;
-      const originals={series:seriesWithEvidence,underlyings:Object.keys(underlyings),
+      const originals={series:seriesWithEvidence,underlyings:Object.keys(underlyings).filter(k=>Object.hasOwn(readings,k+'.underlying')),
         listed_minutes:Object.keys(listedMinutes),
         ...(market?.type==='BLOB' && /^[0-9a-f]{64}$/.test(market.digest) ? {market} : {})};
       // The previous market can expire while a public check is in progress.
@@ -2887,7 +2891,7 @@
             {value:prices.driver_requests});
         const publicSheet={...main,intervals,prices,series,...(quotes ? {public_quotes:omit(quotes,
           ['as_of','market_cutoff','key','expires_ms','refresh_required','expired','spot_pairs','quoted','review','intervals'])} : {}),
-          select_sources:'const i=h.inputs(v)。i.originals.market 是单个原件，自动绑定。i.underlyings 仅列已核原股，i.calculated 给可重算值。附加证据用 h.inputs(v,...所选系列).evidence'};
+          select_sources:'const i=h.inputs(v)。i.originals.market 是单个原件，自动绑定。i.underlyings 查本表已核原股，选系列不自动引用原股。i.calculated 给可重算值。附加证据用 h.inputs(v,...所选系列).evidence'};
         return Object.defineProperty(publicSheet,'originals',{value:originals});
       }
       const {members,policies,review,spot_comparisons,linked_conditions,...shared} = main;
