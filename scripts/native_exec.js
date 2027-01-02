@@ -3868,7 +3868,10 @@
             f.base_report_id===p.work.comparison_basis?.unit_scenarios?.report_id ?
           {unit_scenarios:p.work.comparison_basis.unit_scenarios} : {}),
         ...(f.allocation_updates?.some(r=>r.source_review) ? {
-          monthly_review:'source_review 只标出引用切换。逐组核 before、after 的主要风险、相对留现的费前损益和 branches。'+
+          monthly_review:'source_review 的 gross_vs_cash 仅为冻结参考的费前差。逐组对照 before、after 的主要风险和 branches。'+
+            'decision_terms 给各自采用的时点、限制及改判条件。按 cases 的 report_as 核假设、现金回报、费用与 selected_minus。'+
+            '逐档看首选减该档，0 是留现，runner_up_amount 是次选。net_returns 已含费，另列成本全零时核是否费前。'+
+            '缺案例勿用参考值补。两种比较的变化方向不同时，核实原因及是否影响选择。'+
             '若风险、首选、时点和改判条件实质都未变，h.assess 或 h.closeIfSilent 传 same_monthly_reasons:{[binding.subject]:具体理由}。'+
             '风险幅度、依据或限制有实质变化时仍应报。未明确核清的组保留通知。'
         } : {}),

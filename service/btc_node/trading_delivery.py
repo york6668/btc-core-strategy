@@ -1315,6 +1315,24 @@ def _contribution_comparison(prior, current, old_ref, previous, changes):
     return comparison
 
 
+def _monthly_review_terms(result):
+    """Keep the adopted comparison next to, and distinct from, the frozen reference."""
+    study = result['comparison_at_price']
+    terms = {key: result[key] for key in ('amount', 'runner_up_amount') if key in result}
+    terms.update({key: study[key] for key in ('holding_period', 'horizon', 'switch_when', 'checkpoint', 'gap')
+                  if key in study})
+    cases = []
+    for case in study.get('cases', ()):
+        if case.get('report_as') not in ('BASE', 'STRESS'):
+            continue
+        row = {key: case[key] for key in ('report_as', 'assumption', 'price_window', 'returns_pct', 'cash_pct',
+                                         'net_returns', 'cost_basis', 'costs') if key in case}
+        row['selected_minus'] = {amount: {k: values[k] for k in ('net', 'extra_cost') if k in values}
+                                 for amount, values in case.get('selected_minus', {}).items()}
+        cases.append(row)
+    return {**terms, 'cases': cases}
+
+
 def _monthly_source_pair(previous, current):
     """Allow review of a changed citation, never infer that its risk is unchanged."""
     # Only genuinely comparable published alternatives. Retain the normal
@@ -1355,7 +1373,8 @@ def _monthly_source_pair(previous, current):
         order.append(values)
         row = rows[current['amount']]
         details[key] = {'risk': result['material_risk'], 'quote': result['case_basis'].get('quote'),
-                        'gross_vs_cash': {k: row[k].get('gross_vs_cash') for k in ('base', 'adverse')}}
+                        'gross_vs_cash': {k: row[k].get('gross_vs_cash') for k in ('base', 'adverse')},
+                        'decision_terms': _monthly_review_terms(result)}
     if order[0] == order[1]:
         return {'period': data[0]['period'], 'currency': data[0]['currency'],
                 'branches': first['branches'], **details}
