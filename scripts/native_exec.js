@@ -2320,7 +2320,10 @@
           'basket_values_usd','spot_settlement','prior_quantity_times']),
         next:monthlyMeaning+'同键补差，完整表见 h.choices(p,q,monthly)。' +
           '补仓核 RIGHTS、CREDIT、EXIT。存量逐项核净退出、最强反证和替代用途。受限看 spot_options 的 UNIT_VALUE。' +
-          '原表 h.sheet(p)。coverage[组].previous 为空仍核 review.prior_ranking 只读档。保护到期看 protection_due.items。'};
+          '原表 h.sheet(p)。coverage[组].previous 为空仍核 review.prior_ranking 只读档。保护到期看 protection_due.items。'+
+          (work.protection_due?.items?.length ?
+            '取 item=await h.sample(原项)，a=item.sample。合看 a.anchor、a.benchmark_comparison、a.samples 的 entry、exit 和 depth。'+
+            '核 depth.same_size 或 exit_gap，公开成交不能代替同量盘口。按原窗口评估后用 h.measured(标签,item,解释)。' : '')};
     }
 
     function monthlyCharges(current,detail=false) {
@@ -3443,8 +3446,14 @@
       let now=Date.now();
       let window={start,end,step_seconds,venues};
       if (start && typeof start==='object') {
-        if (arguments.length!==1 || Object.keys(start).sort().join(',')!=='count,step_seconds,venues')
-          throw error('NOT_SUBMITTED','public','固定时段按原起止传四项参数。普通对照只给 {step_seconds,count,venues}。');
+        const keys=arguments.length===1 && !Array.isArray(start) ? Object.keys(start) : [];
+        const exact=names=>keys.length===names.length && names.every(k=>keys.includes(k));
+        // A named fixed window follows the same close and clock checks as
+        // the positional form. Never replace a bound with a relative one.
+        if (exact(['start','end','step_seconds','venues']))
+          return btc(start.start,start.end,start.step_seconds,start.venues);
+        if (!exact(['count','step_seconds','venues']))
+          throw error('NOT_SUBMITTED','public','固定时段给 {start,end,step_seconds,venues} 或依次传四项。普通对照只给 {step_seconds,count,venues}。');
         window=recentWindow(start,now,now-now%3600000);
       }
       if (typeof end==='string' && /(?:Z|[+-]\d\d:\d\d)$/.test(end) && Date.parse(end)>now) {
