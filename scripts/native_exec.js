@@ -2405,6 +2405,9 @@
     }
     function feeSensitivity(grid) {
       if (!grid?.samples?.length) return {};
+      if (grid.reference_basis) return {fee_sensitivity:{...copy(grid),
+        read:'本组未填情景。按本轮参考估值、固定汇率和现金面额，假设卖费同买费。各行按同配比历史实扣 cash 等比试算，买费 paid_fee 已扣。'+
+          'selected_minus 为首选减各档的基础和压力净差。核相对留现及次选是否变号。par_after_same_exit_fee 为同样本对留现的打平变动。跨档非实费，计划日重核。'}};
       return {fee_sensitivity:{...copy(grid),
         read:'cash 是同配比历史实扣总额，paid_fee 仅为实付买费。各行 costs 按该笔总额中的买费占比线性换算，假设卖费相同、汇率不变。'+
           '优先核同额实付，跨档换算仅作敏感性，不能当现行费率或再扣已计费用。'+

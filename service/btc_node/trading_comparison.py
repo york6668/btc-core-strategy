@@ -977,7 +977,7 @@ def planning_screen(policy, inputs, at):
     return screen
 
 
-def planning_summary(study, amount, *, chosen=None, runner=None):
+def planning_summary(study, amount, *, chosen=None, runner=None, test_debits=False):
     """Show exactly which part breaks even. Never describe a partial estimate as the group return."""
     size = study.get('by_amount', {}).get(amount)
     if not size or not Decimal(amount) or (not Decimal(study['covered_weight_pct']) and study['gaps']):
@@ -992,6 +992,21 @@ def planning_summary(study, amount, *, chosen=None, runner=None):
     base, adverse = size['base'], size['adverse']
     if (chosen is not None and runner is not None and not Decimal(size['unpriced_principal'])
             and chosen in study['by_amount'] and runner in study['by_amount']):
+        if test_debits and (trial := _debit_review(study, study['by_amount'], chosen, runner)):
+            def formatted(value):
+                if value and abs(value) < Decimal('0.005'):
+                    return '略高于零' if value > 0 else '略低于零'
+                return f'{value:+.2f}'
+
+            def comparison(case):
+                values = [Decimal(row['selected_minus'][runner][case]) for row in trial['samples']]
+                low, high = min(values), max(values)
+                lo, hi = formatted(low), formatted(high)
+                return lo if lo == hi else f'{lo} 至 {hi}'
+
+            return (assumptions + "将同配比历史扣款按比例换算，假设卖费与买费相同。"
+                    f"首选 {chosen} 比次选 {runner} {unit} 的{when}样本净差为"
+                    f"基础 {comparison('base')}、压力 {comparison('adverse')} {unit}。计划日费用待核。")
         def difference(case):
             returns = study['by_amount']
             return (Decimal(returns[chosen][case]['gross_vs_cash'])
@@ -1022,20 +1037,57 @@ def planning_summary(study, amount, *, chosen=None, runner=None):
             f"压力 {Decimal(adverse['gross_vs_cash']):+.2f} {unit}。")
 
 
-def _commission_samples(study, paths):
-    """Reprice one proportional grid per verified debit, without mixing size bases."""
+def _commission_rows(study, paths):
+    """Use a single dated, complete, same-weight debit as each cost basis."""
     paid = study.get('purchase_costs') or {}
     if (not study.get('currency') or paid.get('currency') != study['currency']
             or paid.get('basis') != 'HISTORICAL_BUY_COMMISSION_FIXED_USD_PARITY'
             or not study.get('period') or paid.get('period') != study['period']
             or study.get('gap') or study.get('unpriced') != [] or study.get('covered_weight_pct') != '100'
             or 'research' in paths):
-        return []
-    samples = []
+        return
     for row in paid.get('sizes', ()):
         cash, fee = Decimal(row['cash']), Decimal(row['paid_fee'])
-        if not 0 < fee < cash or Decimal(row['principal']) + fee != cash:
+        if 0 < fee < cash and Decimal(row['principal']) + fee == cash:
+            yield row, cash, fee
+
+
+def _debit_review(study, paths, selected, runner):
+    """When no cases were written, scale the complete debit, not the fee alone.
+
+    The recorded principal already excludes the entry charge. At fixed FX,
+    with unused cash at par, scale each historical net result independently.
+    Neither an execution quote nor a new forecast is inferred.
+    """
+    if (study.get('cash') != 'PAR' or study.get('fx') != 'FIXED_USD_PARITY'
+            or study.get('basis') not in ('FROZEN_REFERENCE_BEFORE_COSTS', 'FUND_SESSION_ASK_BEFORE_COSTS')
+            or study.get('gaps') or not {selected, runner, '0'} <= paths.keys() or selected == runner):
+        return
+    samples = []
+    for row, cash, fee in _commission_rows(study, paths):
+        cases = row.get('scenarios') or {}
+        if not all((cases.get(k) or {}).get(f) is not None for k in ('base', 'adverse')
+                   for f in ('before_fees', 'after_buy', 'same_exit_fee')):
             continue
+        net = {k: Decimal(cases[k]['same_exit_fee']) for k in ('base', 'adverse')}
+        if any(Decimal(cases[k]['after_buy']) - fee != v or Decimal(cases[k]['before_fees']) - fee - fee != v
+               for k, v in net.items()):
+            continue
+        sample = {k: row[k] for k in ('cash', 'paid_fee', 'observations', 'last', 'par_after_same_exit_fee')
+                  if k in row}
+        sample['selected_minus'] = {
+            k: {side: dec._amount_text((Decimal(selected) - Decimal(k)) * value / cash)
+                for side, value in net.items()} for k in paths if k != selected}
+        samples.append(sample)
+    if samples:
+        return {'currency': study['currency'], 'period': study['period'], 'selected': selected,
+                'runner_up': runner, 'reference_basis': study['basis'], 'samples': samples}
+
+
+def _commission_samples(study, paths):
+    """Reprice one proportional grid per verified debit, without mixing size bases."""
+    samples = []
+    for row, cash, fee in _commission_rows(study, paths):
         sample = {k: row[k] for k in ('cash', 'paid_fee', 'observations', 'last')}
         # Only the original buy fee is observed. Even on the same size,
         # the other side and the rate at the next purchase are unknown.
@@ -1045,12 +1097,12 @@ def _commission_samples(study, paths):
 
 
 def monthly_fee_review(policy, result):
-    """Compare the author's gross cases at unchanged allocations, replacing costs only."""
+    """Test the author's cases or show the separate, same-budget reference when absent."""
     screen = policy.get('planning_screen') or {}
     comparison = result.get('comparison_at_price')
     if (not screen.get('purchase_costs') or screen.get('currency') != policy.get('currency')
-            or not isinstance(comparison, dict) or not isinstance(comparison.get('cases'), list)
-            or not comparison['cases'] or comparison.get('research_amounts') is not None
+            or not isinstance(comparison, dict) or not isinstance(comparison.get('cases', []), list)
+            or comparison.get('research_amounts') is not None
             or result.get('amount') is None):
         return
     try:
@@ -1062,10 +1114,15 @@ def monthly_fee_review(policy, result):
             return
         paths = monthly_paths(policy['inputs']['weights'], budget,
                               {'amount': chosen, 'comparisons': [{'amount': n} for n in grid]})
+        selected = dec._amount_text(chosen)
+        if not comparison.get('cases'):
+            if comparison.get('gap') and result.get('runner_up_amount') is not None:
+                runner = dec._amount_text(dec._decimal(result['runner_up_amount'], 'runner'))
+                return _debit_review(screen, paths, selected, runner)
+            return
         samples = _commission_samples(screen, paths)
         if not samples:
             return
-        selected = dec._amount_text(chosen)
         cases = []
         for index, case in enumerate(comparison['cases']):
             if not isinstance(case, dict) or case.get('net_returns') or case.get('matched_start') is not None:

@@ -162,7 +162,7 @@ MiniMax 分开计付费订阅、开放平台及企业收入，用实际留存、
 
 同组仍有 OPEN_RISK 或 IMPAIRED，即使选足额也给 case_basis、risk_acceptance、comparisons、runner_up_amount、price_basis 和 comparison_at_price。按真实权重选至少一档有理由的部分金额，比较零、部分、足额。comparison_at_price 含 holding_period、horizon、checkpoint（计划日之后的确定时刻）、switch_when、cases。少于两种有据情景、无法定额或无法确定期限时给具体 gap。第一次复核政策日与投资回报终点分设。偏离计划仍须正式的受损或资金、集中依据。重大风险的后续修订应沿原判断复评，即使同额也纠正已失效的理由。
 
-comparisons 中选中档只填 amount，理由复用本轮 risk_acceptance.reason，未设风险接受时复用 result.reason。其余各档给 amount 和独立的 reason。需要展示净差额时，把有依据的基础和压力两条 case 分别标 report_as=BASE、STRESS。服务按本轮选中档减 runner_up_amount，扣除留存收益和费用差，从 selected_minus 生成报告金额。次选可以是零或任意有效档。理由写清价值、风险、未估成分和假设范围，避免手填或沿用上一轮金额。缺一条可比路径就不标这一对，说明缺口。
+comparisons 中选中档只填 amount，理由复用本轮 risk_acceptance.reason，未设风险接受时复用 result.reason。其余各档给 amount 和独立的 reason。需要展示净差额时，把有依据的基础和压力两条 case 分别标 report_as=BASE、STRESS。服务按本轮选中档减 runner_up_amount，扣除留存收益和费用差，从 selected_minus 生成报告金额。次选可以是零或任意有效档。理由写清价值、风险、未估成分和假设范围，避免手填或沿用上一轮金额。缺一条可比路径就不标这一对，说明缺口。未提供情景时，若全组有统一期限和同配比实扣，先在交叉复核看 fee_sensitivity.reference_basis。按各笔实扣比例换算各档的实投本金和买费，假设卖费等于买费，余款按面额。核首选相对各档的净差、打平条件和不同样本能否改变排序。参考价、跨档费用假设与计划日实价分开。
 
 每个 case 给 assumption、按全组成分列的 returns_pct、cash_pct、cost_basis。已是全成本净回报给 net_returns=true，否则用 costs 按各档规范金额字符串和适用的 research 给结算币金额，各路径扣费一次。非同比例提议在 comparison_at_price.research_amounts 按全组列明实际金额（未投写 0），另给同额原比例档，research_reason 写明针对哪几项、风险代价和是否值得改规则。selected_minus 只比较有变化的成分相对留存的净差额。定投金额只从原比例选择，改配只作比较。每次复盘按新证据重算，避免把另一个配比的计算移植到正式安排。
 

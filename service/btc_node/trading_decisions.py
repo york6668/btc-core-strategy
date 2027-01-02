@@ -4017,7 +4017,8 @@ def adopt_personal(database, public, inputs, /, *, subject, expected_version, po
                     explanation = (preference.get('summary') or
                                    (not preference and (view or {}).get('summary')) or
                                    planning_summary(study, applied_policy['budget'], chosen=judgement.get('amount'),
-                                                    runner=judgement.get('runner_up_amount')))
+                                                    runner=judgement.get('runner_up_amount'),
+                                                    test_debits=not comparison.get('cases')))
                     if explanation:
                         judgement['reason'] += ' ' + explanation
                 switch = _monthly_switch_text(judgement, applied_policy['currency'])
