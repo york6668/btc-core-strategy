@@ -1221,11 +1221,30 @@
       // a temporary read failure cannot erase a verified comparison. A
       // conflict, excerpt or an older result is not a verified new signal.
       const due=earlier.filter(s=>!gaps[s.run_id]?.includes('CONFLICT') && !reviewedOriginal(personal.work,s));
-      const compare=[];
+      const compare=[], context=new Set();
       for (const item of fresh) {
         const {source:s}=item;
         const matches=receipts.filter(t=>t.run_id===s.run_id);
-        if (matches.length!==1 || !sameReview(matches[0],s) || (gaps[s.channel] && !recovered.includes(item))) continue;
+        const verified=matches.length===1 && sameReview(matches[0],s);
+        const older=gaps[s.channel]==='OLDER_RESULT';
+        if (!verified || (gaps[s.channel] && !recovered.includes(item))) {
+          // A complete task result may lack the original message binding.
+          // An older reply may still affect a live decision. Show why these
+          // need judgment without counting them as verified new findings.
+          if ((!gaps[s.channel] || older) && !recovered.includes(item) && checked.includes(s.channel) &&
+              s.task_id && s.conversation_id && s.run_id && s.partial===false && Date.parse(s.completed_at)<=Date.now() &&
+              (verified || (!s.message_id && !matches.length))) {
+            const index=items.indexOf(item);
+            const note=(older ? '此后还有运行。先核是否已取代。' : '')+
+              (verified ? '仍影响本轮时按原身份复核，不能算作最新结果。' :
+                '任务结果未与原消息核齐。只核可证内容，保留差异，不补写消息标识或视为已实收。')+
+              '检查持仓、委托与恢复条件是否受影响。原文只作对照。';
+            summary.reports[index].review=note;
+            summary.reports[index].read='核 r.items['+index+'].text。';
+            context.add(index);
+          }
+          continue;
+        }
         if (!due.some(old=>old.run_id===s.run_id)) due.push(matches[0]);
         compare.push({source:matches[0],characters:item.text.length,report:items.indexOf(item),
           ...(recovered.includes(item) ? {recovered:true} : {})});
@@ -1246,7 +1265,17 @@
         summary=fitsBriefing(inline) ? inline : {review_required:action,new_reviews:separate,...summary};
       }
       if (!matching && summary.latest) delete summary.latest.spot_readback;
-      const reviewBatch={summary,items,fresh,recovered,gaps,pending,history};
+      // Give the original text only when it fits alongside all mandatory
+      // checks and their fields. No extra read and no persisted body.
+      function includeContext(result,combined=false) {
+        if (!context.size) return result;
+        const data=combined ? result.sources : result;
+        const reports=data.reports.map((row,index)=>context.has(index) ?
+          {...omit(row,['read']),text:items[index].text} : row);
+        const full=combined ? {...result,sources:{...data,reports}} : {...data,reports};
+        return fitsBriefing(full) ? full : result;
+      }
+      const reviewBatch={summary:includeContext(summary),items,fresh,recovered,gaps,pending,history};
       // Only the first comparison needs the submission fields. Keep the
       // existing source summary small on follow-up reads. Do not drop a
       // receipt, a holding or a disagreement to fit the local catalog.
@@ -1260,7 +1289,7 @@
           '整笔门槛看 prior_release_conditions，每份看 prior_unit_conditions，不沿用旧数量。全文 r.history.latest.body 为字符串。'+
           '独立复核新原文看同批 r.fresh、r.recovered。未取得独立原件时保留相应限制。'};
         if (separate && !fitsBriefing(page)) page.sources={...summary,new_reviews:separate};
-        return channels==null ? withPortfolioFields(page,schema,true) : page;
+        return includeContext(channels==null ? withPortfolioFields(page,schema,true) : page,true);
       }});
     }
     const personalViews=new WeakSet();
@@ -3127,6 +3156,39 @@
         if (names.every(k=>market?.fields?.[k.slice(7)])) return market;
       } catch { /* The public observations still stand if the pinned catalog is unavailable. */ }
     }
+    function valuationSupport(view,i,page) {
+      // Join observations only from this public sheet. Historical reviews
+      // are not current decisions, and a locator never selects a citation.
+      const reviews={}, funding={}, support={};
+      for (const [key,row] of Object.entries(view.work.cycle || {}))
+        if (row?.latest && Object.keys(row.latest).length) reviews[key]=row.latest;
+      for (const [key,row] of Object.entries(view.driver_requests || {}))
+        if (row?.funding_hurdle) funding[key]=row.funding_hurdle;
+      if (Object.keys(reviews).length) support.prior_reviews=reviews;
+      if (Object.keys(funding).length) support.funding_hurdles=funding;
+      if (i.originals.series.includes('BTC.realized_cost'))
+        support.realized_cost=i.readings['BTC.realized_cost'];
+
+      // Give the first path for each missing full BLOB digest. Do not
+      // identify a source by matching a prefix from a different response.
+      const seen=new Set(), digests=[];
+      function visit(x,path) {
+        if (!x || typeof x!=='object') return;
+        const d=x.digest;
+        if (typeof d==='string' && /^[0-9a-f]{64}$/.test(d) && (!path || x.type==='BLOB')) {
+          if (path && !seen.has(d)) digests.push([path,d]);
+          seen.add(d);
+        }
+        for (const [key,value] of Object.entries(x)) visit(value,path && path+'/'+key);
+      }
+      visit(page);
+      visit(support);
+      for (const key of i.originals.series) visit(i.readings[key],'readings/'+key);
+      visit(view.driver_requests,'driver_requests');
+      if (digests.length) support.source_digests=digests;
+      if (!Object.keys(support).length) return;
+      return {...support,read:'prior_reviews 是上次复评，funding_hurdles 是本表试算。source_digests 只补本页未列的原件，每行是首个路径与摘要。按 h.inputs(v).readings 或 v.driver_requests 取完整引用，不据此增加证据。'};
+    }
     async function valuationPage(view,series) {
       // One optional follow-up to the public changes. Reuse only this
       // worksheet and its pinned definitions. Do not initiate a collection.
@@ -3155,9 +3217,13 @@
           'fund_histories 保留各期窗口、分派与来源。复权总回报不重复加分派。常规收盘取 current.closes。'+
           '已读宏观原表按 current.sources 对照完整引用。补核其他原件限本轮实际需要。'};
       const fields=await marketFields(true);
-      if (!fields) return {...page,fields_gap:'同版字段未取得。仅补 h.spec("market.result","market.thesis_reviews","market.condition_reviews")。'};
-      const combined={...page,submission:fields};
-      if (fitsBriefing(combined)) return combined;
+      const combined=fields ? {...page,submission:fields} :
+        {...page,fields_gap:'同版字段未取得。仅补 h.spec("market.result","market.thesis_reviews","market.condition_reviews")。'};
+      if (!series.length) {
+        const support=valuationSupport(view,i,combined);
+        if (support && fitsBriefing({...combined,support})) return {...combined,support};
+      }
+      if (!fields || fitsBriefing(combined)) return combined;
       return Object.defineProperty({...page,fields_next:'本批原件较长，同单元可单取本页 submission.fields，跨单元只补所需市场字段。'},
         'submission',{value:fields});
     }
@@ -3269,9 +3335,9 @@
               '提交市场的单元首行 // @exec: {"yield_time_ms":90000,"max_output_tokens":32000}。'+
               '独立判断完成用 text(await h.marketAndPersonal(标签,公开键,判断)) 一次核回执和个人工作表。'+
               '个人工作表含取价前依据和适用方法，勿另拼整份目录。原调用超时只等原 cell_id，保留相同输出预算。'+
-              '估值和市场字段均需补核时，在同一单元 const v=await h.get("public");text(await h.brief(v,{stage:"valuation"}))。'+
-              '可传 series 数组并读指定系列原值。整页已给 current.sources 原件索引与摘要、current.books、current.asks、fund_histories、contracts、btc_usd_day_lows 和 submission.fields。'+
-              '按需读原件正文，勿另起单元重取相同索引。资料齐全直接提交。'};
+              '仍须核估值或多类原件时，一次整页 text(await h.brief(await h.get("public"),{stage:"valuation"}))。'+
+              '同页读 current.sources、current.books、current.asks、fund_histories、contracts、btc_usd_day_lows、submission.fields。能放下时 support 补上次复评、融资试算及原件路径。'+
+              '选读系列另传 series 数组。勿拆页探键或重取索引，需查原文按需批读。资料齐全直接提交。'};
         }
         const page={sheet:stage==='changes' ? marketChanges(view,work) : work,
           ...(extra ? {supplement:extra} : {}),method,fields,topics:[...topics]};
@@ -4250,7 +4316,7 @@
             direct:'无对应义务的 UPDATE 用 change:{path,before,after,impact}。path 和 impact 在同一行选。'+
               'before 引上次实收该项原句，after 引正式判断中改变选择的原句。继续采用的成员须核新增复评。'+
               'h.preview 按所选路径绑定实收和来源。仅 allocation.spot 引组合本身。选项不证明有变化。'} : {}),
-          review:'普通盘中首段采用已核应发评估。冻结前对照 draft.body，区分事实时段、情景假设和后续补核。另填 reason 不会覆盖评估。遗漏影响理解时先修订原轮评估。' +
+          review:'const {draft,params}=await h.preview(w,args)。冻结前对照 draft.body、draft.display，核准后用 params。普通盘中首段采用已核应发评估。区分事实时段、情景假设和后续补核。另填 reason 不会覆盖评估。遗漏影响理解时先修订原轮评估。' +
             '公开判断查 view.writing_inputs.public.findings，报告字段查 h.spec("report")。',
           supersedes:'仅替换有据可改的稿件。用 {report_id,reason} 并保留原义务。改写理由本身不能替稿，勿为换稿重复采用或仅刷新价格。先前投递后来核全时，以实收新底稿重评未派发稿。' +
             '选原保护风险义务时核 draft.reassessed_risks 和新条件，不沿用失效原句。',
