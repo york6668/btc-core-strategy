@@ -6227,7 +6227,9 @@
         holdings:{reason:spot.reason,...pick(spot,['withdrawn_impacts']),
           ...pick(w.comparison_basis || {},['unit_scenarios']),
           assessments:Object.fromEntries(Object.entries(spot.assessments).map(([k,row])=>[k,
-            pick(row || {},['assets','decision','reason','report_impact','reconsider_when'])]))},
+            {...pick(row || {},['assets','decision','basis','reason','countercase',
+              'tradeoff','robustness','minimum_net_per_unit_usd','report_impact','reconsider_when']),
+              ...(row?.release ? {release:pick(row.release,['route','quantity','minimum_net_usd'])} : {})}]))},
         protection:{...portfolioRisk(w),...pick(w.hedge?.current || {},['version']),...pick(w.hedge?.review || {},['status','conditions','market_changed'])}};
     }
     async function crosscheck(key,body,label) {
