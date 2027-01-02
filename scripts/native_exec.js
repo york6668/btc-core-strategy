@@ -4702,14 +4702,28 @@
       if (!picked.length && !support.length)
         problems.push(k+' 的 price_basis 不能用空数组，需核本组有价判断');
     }
-    function recoveryBasis(work,subject,anchor,refs) {
+    function recoveryBasis(work,subject,anchor,refs,problems) {
       const source=sourceName(anchor);
-      if (source===undefined) return anchor;
+      function reject(detail) {
+        const message=subject+' 的 recovery.basis '+detail;
+        if (problems) problems.push(message);
+        else throw error('NOT_SUBMITTED','portfolio_decision',message);
+      }
+      if (source===undefined) {
+        // Check all groups together after tactical assembly. The service adds
+        // related basket valuations and checks passages against the full text.
+        if (refs && anchor!=null && (typeof anchor.source!=='string' || !anchor.source.trim() ||
+            (Array.isArray(work.market_keys) && !work.market_keys.includes(anchor.source.trim())) ||
+            typeof anchor.quote!=='string' || !anchor.quote.trim() ||
+            Object.keys(anchor).some(k=>!['source','quote','state'].includes(k))))
+          reject('用 market_refs 中本组 valuation/ 全键自动绑定原评估，或用 {source,quote} 引已选来源的原文。quote 只填文字，不传整条记录');
+        return anchor;
+      }
       const value=work.market_inputs?.[source], policy=work.policies?.[subject];
       if (!source.startsWith('valuation/') || (refs && !refs.includes(source)) ||
           typeof value?.assessment!=='string' || !value.assessment.trim() || policy?.kind!=='MONTHLY' ||
           !Array.isArray(value.assets) || !value.assets.some(a=>Object.hasOwn(policy.inputs?.weights || {},a)))
-        throw error('NOT_SUBMITTED','portfolio_decision',subject+' 的 recovery.basis 需选 market_refs 中本组本轮有效的完整估值键');
+        return reject('需选 market_refs 中本组本轮有效的完整估值键');
       return {source,quote:value.assessment};
     }
     function decision(work, member, item) {
@@ -5003,7 +5017,7 @@
         contribution:'h.contribution(x.p,组,定投判断,x.monthly[组]) → decisions 的一个完整成员。绑定计划日、market_refs 和已取凭据。部分金额给 amount_basis，比较更小金额和足额。'+
           'comparison_at_price.checkpoint 用带时区的 ISO 时刻，按本组 calendar 晚于计划日。case_basis 从本组同名候选中选一个全键，勿交列表。comparison_at_price.ranking_basis 按本组 ranking 对应方法选。单项压力仅用 ranking.risk_tradeoff，同窗 matched 核两个起日。basis 只列能引用的估值。',
         tactical:'h.tactical(x.p,组,本组补仓判断,x.q) → 对应补仓成员的 result.topup.groups[组]。'+
-          '按实际方法选 recovery.basis，补仓成员另列实际 market_refs。sizes 只选已测档，partial_books 不代表整组可买。'+
+          'recovery.basis 用本组 valuation/ 全键，另列 market_refs。自选引文的 quote 只填原文字符串，不传整条记录。sizes 只选已测档，partial_books 不代表整组可买。'+
           '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。'+
           'MATCHED_CHANGES 是独立历史区间，BASE 是基础情景。reference.historical_upside 是历史扣款同费回算的最强反例，侧重近期时另比两者。均不证明未来收益。',
         holding:'逐项独立写 countercase 最强反证、tradeoff 同量退出净额和资金用途的取舍、robustness 在有利退出下的改判边界。不能共用一句。',
@@ -6036,7 +6050,13 @@
         };
         testRisk(k,r.comparison_at_price?.ranking_basis,r.comparison_at_price?.risk_tradeoff);
         for (const [name,g] of Object.entries(r.topup?.groups || {})) {
-          const source=g?.recovery?.basis?.source, previous=w.prior_topup_sources?.[name];
+          const basis=g?.recovery?.basis, previous=w.prior_topup_sources?.[name];
+          if (w.policies?.[k]?.kind==='TOPUP' && Array.isArray(entry.market_refs)) {
+            if (basis==null && ['BUY','WAIT'].includes(g?.decision))
+              problems.push(name+' 的 recovery.basis 需指定本轮依据');
+            else recoveryBasis(w,name,basis,entry.market_refs,problems);
+          }
+          const source=sourceName(basis) ?? basis?.source;
           const relation=reviews[k]?.relation;
           if (w.policies?.[k]?.kind==='TOPUP' && previous && typeof source==='string' && source!==previous &&
               w.market_keys?.includes(source) && ['CONTINUE','READY','REPRICE'].includes(relation))
