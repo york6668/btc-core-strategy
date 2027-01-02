@@ -160,6 +160,21 @@
         (_, refs) => '\uE200cite\uE202' + JSON.parse(refs).join('\uE202') + '\uE201');
     return /^\s*\|(?:\s*:?-+:?\s*\|)+$/.test(s) ? s.replace(/:?-+:?/g, '---') : s;
   }).join('\n');
+  // Only a complete typed link can differ by the renderer's UTF-8 escaping
+  // of a Han path. Preserve both sources and keep excerpt checks literal.
+  function sameReviewText(left, right) {
+    const a = comparable(left), b = comparable(right);
+    if (a === b) return true;
+    const codeBlock = s => /^ {0,3}(?:```|~~~)/m.test(s) || /^(?:[ \t]*\r?\n)*(?: {4}|\t)/.test(s);
+    if (codeBlock(left) || codeBlock(right)) return false;
+    const link = /(\uE200url\uE202[^\uE200-\uE202\n]*\uE202https?:\/\/[A-Za-z0-9.-]+(?::\d+)?\/)([^\s?#\\\uE200-\uE202]*)(?=(?:[?#][^\s\uE200-\uE202]*)?\uE201)/g;
+    const paths = line => line.replace(link, (raw, head, path, at) =>
+      line.slice(0,at).includes('`') || raw.includes('`') ? raw :
+        head + path.replace(/[\u4e00-\u9fff]+/g, encodeURIComponent));
+    const x = a.split('\n'), y = b.split('\n');
+    return x.length === y.length && x.every((line,i) =>
+      line === y[i] || (!/^(?: {4}|\t)/.test(line) && paths(line) === paths(y[i])));
+  }
   // A later run with no published text can hide an earlier alert in peek.
   // A ChatGPT turn may group many scheduled messages. Its time identifies
   // only the final reply, never the other items or a run's completion time.
@@ -233,7 +248,7 @@
           if (excerpt) {
             if (original.content_truncated === true) {
               if (!extendsExcerpt(item.text, excerpt)) return;
-            } else if (partial || comparable(item.text) !== comparable(excerpt)) return;
+            } else if (partial || !sameReviewText(item.text, excerpt)) return;
           }
           return {source:{channel, run_id:row.id, completed_at:row.completed_at, partial},
                   text:item.text, message_id:item.id};
@@ -462,7 +477,7 @@
         }
         if (verified?.source.partial===false && verified.source.run_id===source.run_id &&
             verified.source.completed_at===source.completed_at) {
-          if (comparable(r.content_text)!==comparable(verified.text)) {
+          if (!sameReviewText(r.content_text, verified.text)) {
             gaps[r.run_id]='ORIGINAL_CONTENT_CONFLICT';
             return {items,gaps};
           }
@@ -2858,8 +2873,8 @@
         agreement:view.agreement,...shared,coverage,linked_conditions,hold_change_usd,
         wallet_review:walletReview(view.work.spot || {}),operating:unpriced.operations,
         ...(exits.length ? {exit_comparisons:{requests:exits,
-          use:'退出成本可能改变取舍时，用 h.sale(标签,p.changes.key,请求)。FREE 只取现货可用量并向下对齐步长。' +
-            '核实际数量和剩余量。depth_only 只测算买盘，不可据此减持。缺独立估值时不从卖价推断持有选择。'}} : {}),
+          use:'先核 spot_sales。退出成本能改判或补缺时，按资产和计价币从 requests 选一项交 h.sale(标签,p.changes.key,单项)。' +
+            'FREE 按步长向下取整。核数量和剩余量。execution_gap 只说明限制，不能减持或增加预算。缺独立估值时不从卖价推断持有选择。'}} : {}),
         spot_options:view.work.spot?.assessment_scope?.required && spotOptions(view),
         economic_exits:view.work.spot?.economic_exits,
         decision_reviews:view.work.spot?.decision_reviews, repair_due:view.work.spot?.repair_due,
@@ -5057,8 +5072,13 @@
       return put('hedge_advice',label,d,key);
     }
     async function sale(label,key,request) {
+      if (Array.isArray(request)) {
+        if (request.length!==1 || Object.keys(request).length!==1)
+          throw Error('从 exit_comparisons.requests 按资产和计价币选择一项试算');
+        request=request[0];
+      }
       const {asset,quantity,currency,levels} = request || {};
-      if (!key || !/^[A-Z0-9]{1,28}$/.test(asset || '') || !['USDT','USDC'].includes(currency) ||
+      if (!key || typeof asset!=='string' || !/^[A-Z0-9]{1,28}$/.test(asset) || !['USDT','USDC'].includes(currency) ||
           (quantity !== 'FREE' && (!['string','number'].includes(typeof quantity) ||
             !(Number(quantity) > 0) || !Number.isFinite(+quantity))) ||
           Object.keys(request).some(k=>!['asset','quantity','currency','levels'].includes(k)) ||

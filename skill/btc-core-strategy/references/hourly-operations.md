@@ -232,7 +232,7 @@ economic_exits 的 wallet_tests 以各钱包本身的数量核算。spot_free �
 
 只有本轮 gaps 为空且退出成本能改变取舍或补齐未决项时，按 `sheet.exit_comparisons.requests` 的实际计价币用 `await h.sale(标签,p.changes.key,{asset,currency,quantity,levels?})`。quantity 用确切数量，或用 `'FREE'` 将现货可用量按步长向下取整，核返回的 quantity 和 unused_free。指定数量不自动调整。只读 `book_quote {symbol,sell:true}` 和同一原件的 `personal {spot_sale:{asset,quantity,currency,book}}`。核逐档买盘、限价、滑价、手续费、预计净额 net、按限价全量成交的净额 net_at_limit 和截止时间。不提交委托。
 
-有 execution_gap 时只保留 depth_only 的买盘测算及原时点，不能当成可执行限价、最低回款或预算。无匹配估值时，即使价格规则齐全，holding_comparison.break_even_exit 也只是在现金不变、同费率、不计未来滑价下的退出打平价。没有持有估值就不填未来收益或据此减持。正式减持必须用原币明确数量并核原独立依据。
+有 execution_gap 时核原时点和原因。名义金额越界时核取整量按末档买价计算的 notional_at_bid、限额 threshold 和差额 difference，不据此增加数量。只有 depth_only 时仅为买盘测算。以上均无可用限价、最低回款或新增预算。无匹配估值时，即使价格规则齐全，holding_comparison.break_even_exit 也只是在现金不变、同费率、不计未来滑价下的退出打平价。没有持有估值就不填未来收益或据此减持。正式减持必须用原币明确数量并核原独立依据。
 
 决定减持时给 `reductions[asset]` 原币数量和 `cases[asset]={source,quote,tradeoff,currency,book,minimum_net}`。source 和 quote 对应同一项持仓估值，h.portfolio 可按 source 绑定原句。book 是已比价的同一引用，minimum_net 是全量扣费后可接受的最低回款，须大于零且不超过 net_at_limit。换盘口后按新价重算，按最新个人键提交。实际资产在理财、抵押、其他账户或需先赎回时，须核到实际可用余额再给正式数量。若限制影响取舍，保留对应资产待核及改判条件。
 

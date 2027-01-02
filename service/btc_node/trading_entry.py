@@ -567,8 +567,17 @@ def quantity_fill(filters, levels, quantity, *, sell=False):
         return {'covered': False, 'gap': '可见买盘不足' if sell else '可见卖盘不足'}
     limit_value = quantity * price
     for f in (filters.get('NOTIONAL', {}), filters.get('MIN_NOTIONAL', {})):
-        if limit_value < Decimal(f.get('minNotional', '0')) or (Decimal(f.get('maxNotional', '0')) and limit_value > Decimal(f['maxNotional'])):
-            return {'covered': False, 'gap': '数量取整后不符名义金额限额'}
+        minimum, maximum = Decimal(f.get('minNotional', '0')), Decimal(f.get('maxNotional', '0'))
+        if limit_value < minimum or (maximum and limit_value > maximum):
+            failure = {'covered': False, 'gap': '数量取整后不符名义金额限额'}
+            if sell:
+                below = limit_value < minimum
+                boundary = minimum if below else maximum
+                show = dec._amount_text
+                failure['execution_gap'] = {'reason': 'BELOW_MIN_NOTIONAL' if below else 'ABOVE_MAX_NOTIONAL',
+                                            'notional_at_bid': show(limit_value), 'threshold': show(boundary),
+                                            'difference': show(abs(limit_value - boundary))}
+            return failure
     pf = filters.get('PRICE_FILTER', {})
     tick = Decimal(pf.get('tickSize', '0'))
     if (price < Decimal(pf.get('minPrice', '0')) or (Decimal(pf.get('maxPrice', '0')) and price > Decimal(pf['maxPrice']))

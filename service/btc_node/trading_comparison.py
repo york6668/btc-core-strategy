@@ -376,6 +376,10 @@ def sell_proceeds(observed, amount, fee, receipt, pair, open_count, *, limit=Non
         raise Conflict('use a positive uncrossed bid and ask book')
     fill = entry.quantity_fill(observed['filters'], bids, amount, sell=True)
     if not fill['covered']:
+        # Keep the verified bounds for a preview only. There is no executable
+        # price or net cash. Adoption and dispatch still require full coverage.
+        if preview and limit is None and 'execution_gap' in fill:
+            return {'execution_gap': fill['execution_gap']}
         raise Conflict(fill['gap'])
     worst = Decimal(fill['worst_bid'])
     gross = Decimal(fill['notional'])
