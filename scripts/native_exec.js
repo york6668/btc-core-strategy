@@ -2208,6 +2208,15 @@
       return (next.length ? '按原件重比三档和条件金额 branches。'+next.join('。')+'。' :
         '本组暂无上述风险实证，核定投本身的收益、限制和替代用途。')+'不能仅凭报价缺口减档或为凑结果改假设';
     }
+    function overlayMembers(w) {
+      return Object.keys(w.members || {}).filter(name=>w.policies?.[name]?.kind!=='MONTHLY');
+    }
+    function overlayMethod(w) {
+      const names=overlayMembers(w);
+      return names.length ? 'compensation 仅按 '+names.join('、')+' 各给 {primary,alternatives:[…]}，逐情景比较有无新增安排。'+
+        '补仓等证据和改判条件另核首批代价，勿复用定投 switch_when。choice.risk 和 gap 涉及待核时同句说明具体事件。' :
+        '无非定投成员时 compensation 给空对象。';
+    }
     function portfolioPage(view,work,priced=false) {
       // Retain one member identity and one economic comparison per row.
       // Price-dependent legs and receipts stay on the caller's pricing batch.
@@ -2241,7 +2250,7 @@
         required:scope.required,spot_options:options,holding:holdingFields,marks,
         ...pick(scope,['observed_size','mark_limits','combined_usd']),observations,
         ...pick(view.work,['product_evidence','previous_available','market_keys']),
-        methods:caseRows+'。组合顶层字段见 submission.fields，定投与补仓都在 decisions 成员的 result。'+
+        methods:caseRows+'。组合顶层字段见 submission.fields，定投与补仓都在 decisions 成员的 result。'+overlayMethod(view.work)+
           '同批取价 x 用 h.contribution(x.p,组名,本组判断,x.monthly[组名]) 返回完整定投成员，自动绑定日期、估值引用与本组凭据。'+
           'h.tactical(x.p,组名,本组补仓判断,x.q) 返回补仓成员 result.topup.groups[组名]，只绑定所选依据和已测档。'+
           '按本页 prior_topup_sources 核先前关键产品。核新取舍后再写成员复评。'+
@@ -5176,7 +5185,7 @@
           'MATCHED_CHANGES 是独立历史区间，BASE 是基础情景。reference.historical_upside 是历史扣款同费回算的最强反例，侧重近期时另比两者。均不证明未来收益。',
         ...valuationExitTests(personal),
         holding:holdingFields,
-        submit:'先 text(await h.crosscheck(x.p.changes.key,组合,草稿标签))。核定投、补仓、存量、保护和相互影响。h.unsubmitted 取未变草稿修完后 h.portfolioAndChecks(新标签,d.key,d.body)。'+
+        submit:overlayMethod(w)+'先 text(await h.crosscheck(x.p.changes.key,组合,草稿标签))。核定投、补仓、存量、保护和相互影响。h.unsubmitted 取未变草稿修完后 h.portfolioAndChecks(新标签,d.key,d.body)。'+
           '组装不提交。成员字段见 submission.fields.decisions，缺项再用 h.spec("portfolio_decision.decisions")。'};
     }
     function contribution(view,subject,raw,pricing) {
@@ -5260,10 +5269,13 @@
       const q=m.first;
       if (!q || !['USDT','USDC'].includes(q.currency)) return;
       const ex=g.exception;
-      const fields=[g.reason,g.reconsider_when,...[ex,ex?.if_clear,ex?.conflict,g.recovery,g.recovery?.risk_tradeoff,g.recovery?.quoted_first]
-        .flatMap(o=>Object.values(o || {})).filter(x=>typeof x==='string')];
+      const fields=[['reason',g.reason],['reconsider_when',g.reconsider_when]];
+      for (const [prefix,row] of [['exception',ex],['exception.if_clear',ex?.if_clear],['exception.conflict',ex?.conflict],
+          ['recovery',g.recovery],['recovery.risk_tradeoff',g.recovery?.risk_tradeoff],['recovery.quoted_first',g.recovery?.quoted_first]]) {
+        for (const [key,s] of Object.entries(row || {})) if (typeof s==='string') fields.push([prefix+'.'+key,s]);
+      }
       const lot=/(?<![\d.,+\-−])(\d{1,12}\.\d{2,8})(USDT|USDC)(?:现价|原配比)?(首档|首批|档|试算)?/g;
-      for (const field of fields) {
+      for (const [,field] of fields) {
         if (typeof field!=='string') continue;
         for (const sentence of field.replace(/\s+/g,'').split(/[。！？]/)) {
           if (/前轮|上轮|此前|上次|原先|历史|昨日|旧档|旧价|原报价|假设另|若改|计划日|定投/.test(sentence)) continue;
@@ -5272,8 +5284,17 @@
             const first=hit[3]?.startsWith('首') || /(首批|首档|第一档)$/.test(sentence.slice(0,hit.index));
             if (!first && !hit[3]) continue;
             if (!first && m.cases.some(c=>Number(c.amount)===Number(hit[1]))) continue;
-            return name+' 的 '+hit[1]+' '+q.currency+' 与本批不符。按本次首档 '+JSON.stringify(q)+
-              ' 重评理由、outcome 及条件两侧。net_if_flat 是未估腿原价退出后整组相对留存的净差，required_net_exit 是对应打平所需净回款。';
+            // A larger lot can move with the first. Locate other mentions for
+            // review only. Do not infer that every occurrence names that lot.
+            const mentions=fields.filter(([,s])=>typeof s==='string' &&
+              s.replace(/\s+/g,'').match(/\d+(?:\.\d+)?/g)?.includes(hit[1])).map(([k])=>k);
+            const paired=quotedComparison(m.key,name,g);
+            const larger=paired?.larger && paired.test.amount===q.amount && paired.test.currency===q.currency &&
+              paired.test.larger;
+            const next=larger?.scenarios?.ADVERSE?.net_minus_cash!=null ?
+              '。同批较大档 '+larger.amount+' '+q.currency+'，压力相对留存净差 '+larger.scenarios.ADVERSE.net_minus_cash+' '+q.currency : '';
+            return name+' 的 '+hit[1]+' '+q.currency+' 与本批不符。按本次首档 '+JSON.stringify(q)+next+
+              '。同值见 '+mentions.join('、')+'。逐处核用途并重评理由、outcome 及条件两侧。net_if_flat 是未估腿原价退出后整组相对留存的净差，required_net_exit 是对应打平所需净回款。';
           }
         }
       }
@@ -6184,7 +6205,7 @@
           covered.some(k=>typeof k !== 'string' || !Object.hasOwn(w.members,k)))
         throw Error('assess each work.members subject once or explicitly confirm reuse. Missing: ' + missing.join(', '));
       const monthly = new Set(Object.keys(w.members).filter(s=>w.policies?.[s]?.kind==='MONTHLY'));
-      const overlays = Object.keys(w.members).filter(s=>!monthly.has(s));
+      const overlays = overlayMembers(w);
       for (const [i,edge] of body.interactions.entries()) {
         if (!overlays.includes(edge.subject) || !Object.hasOwn(w.members,edge.depends_on))
           issues.push('interactions['+i+'] 的 subject 仅用非定投组 '+overlays.join('、')+
