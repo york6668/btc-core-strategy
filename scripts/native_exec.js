@@ -5027,7 +5027,7 @@
       const actions = work?.hedge?.directions;
       if (!actions?.length) return;
       const flat = actions.length === 2 && actions.includes('KEEP') && actions.includes('INCREASE');
-      return {actions,conditions:'独立条件给 id、review_at、observation_end、close_at。有持有依据省 review_of 和 criterion，按原件绑定。关联原市场条件才给 market_condition 和所属依据。',
+      return {actions,conditions:'选定方向含 KEEP 时 result.conditions 须非空，每项 id 唯一。独立条件给 review_at、observation_end、close_at。有持有依据省 review_of 和 criterion，按原件绑定。关联原市场条件才给 market_condition 和所属依据。',
         ...(work.hedge.review?.conditions?.length ? {review:'逐项核 hedge.review.conditions 的 target、id、条件、起止、due、pending 和已记复评。实收看 hedge.displayed，缺项不推断。'} : {}),
         quote:'q=x.q，单独取用 const q=await h.compare(标签,[],true)。核 q.contract.contract 买卖价、量、observed_at。decision_quote 引 q.contract.source。缺项查 q.gaps，未知不作零。到期或触价按原条件重评。',
         direction_comparison:'每个可选动作对应一条当前价格下的净得失原文。',
@@ -5045,6 +5045,20 @@
     function hedgeJudgement(work, result, refs, issues=[]) {
       const options = hedgeOptions(work);
       if (!options?.actions.includes(result.decision)) return result;
+      // An explicit direction, including KEEP, needs a review. Only the
+      // service can resolve a linked market window or validate the clocks.
+      const conditions=result.conditions, ids=new Set();
+      if (!Array.isArray(conditions) || (!conditions.length && !['NO_POSITION','UNRESOLVED'].includes(result.decision)))
+        issues.push(options.conditions);
+      else for (const [i,c] of conditions.entries()) {
+        const id=typeof c?.id==='string' && c.id.trim();
+        if (!id || ids.has(id)) issues.push('result.conditions['+i+'] 需独立且不重复的 id');
+        else ids.add(id);
+        if (c?.market_condition==null) {
+          const missing=['review_at','observation_end','close_at'].filter(k=>typeof c?.[k]!=='string' || !c[k].trim());
+          if (missing.length) issues.push('result.conditions['+i+'] 独立条件缺 '+missing.join('、'));
+        }
+      }
       const raw = result.direction_comparison, reasons = {};
       if (!raw || typeof raw!=='object' || Array.isArray(raw) ||
           Object.keys(raw).some(k=>!options.actions.includes(k)))
