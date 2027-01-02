@@ -1037,7 +1037,7 @@
         throw Error('unable to read the pinned field definitions. Check the original command status');
       return JSON.parse(r.output);
     }
-    let opening, publicTiming;
+    let opening, publicTiming, cycleTargets;
     // The worksheet and the rendered sheet describe one read. Resolve the
     // displayed fields back to those same objects, without serializing another
     // copy or overriding a field returned by the service.
@@ -1052,6 +1052,9 @@
         // Same client and work key only. Direct submissions without a local
         // read still receive the full service validation.
         publicTiming=w.report_timing && {key:view.changes?.key,rules:copy(w.report_timing)};
+        cycleTargets=view.changes?.key && !view.changes.expired && !view.changes.refresh_required &&
+          !view.market_binding && {key:view.changes.key,
+            entries:Object.entries(w.cycle || {}).map(([name,row])=>[name,copy(row?.target ?? null)])};
         for (const name of ['live_books','regular_closes','source_index','run_originals','fund_flow_basis','fund_histories'])
           link(view,name,w,name);
         for (const name of ['fund_flow','fund_flow_window','rate_expectation']) {
@@ -4681,9 +4684,22 @@
             'Use h.sources(label,originals) first for new public content and assess its returned view and key.');
       }
       if (Array.isArray(body.thesis_reviews)) {
-        if (body.thesis_reviews.length)
-          throw error('NOT_SUBMITTED','market','thesis_reviews 按原判断键提交对象，先核对应观察。');
-        body = {...body,thesis_reviews:{}};
+        // A list is unambiguous only when each full target matches one
+        // subject on this client's current sheet. Keep the original target
+        // for the service's transactional version and digest checks.
+        const reviews=new Map();
+        for (const review of body.thesis_reviews) {
+          const target=review?.target;
+          const matches=cycleTargets?.key===key && (!Object.hasOwn(body,'work') || body.work===key) &&
+            target?.kind==='HYPOTHESIS' && !Array.isArray(review) && !Array.isArray(target) &&
+            Object.keys(target).length===4 && Object.hasOwn(review,'target') ?
+            cycleTargets.entries.filter(([,ref])=>matchesDecision(target,ref)) : [];
+          const subject=matches.length===1 && matches[0][0];
+          if (!subject || target.object_id!=='trading/cycle/'+subject || reviews.has(subject))
+            throw error('NOT_SUBMITTED','market','thesis_reviews 按原判断键提交对象。列表须逐项绑定本表唯一且不重复的 cycle.target，先核对应观察。');
+          reviews.set(subject,review);
+        }
+        body = {...body,thesis_reviews:Object.fromEntries(reviews)};
       }
       return put('market',label,{evidence:[],...body,work:key},key);
     }
