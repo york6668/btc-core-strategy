@@ -2007,7 +2007,8 @@
       const marks = Object.entries(scope.by_account_mark || {});
       return Object.fromEntries(scope.required.map(asset=>{
         const options = valuations.filter(([,assets])=>assets.includes(asset)).map(([source])=>({source,
-          ...(scope.exit_test?.[source]?.includes(asset) ? {requires:'robustness',compare:'economic_exits.'+asset} : {})}));
+          ...(scope.exit_test?.[source]?.includes(asset) ? {requires:'robustness',compare:'economic_exits.'+asset,
+            ...pick(personal.work.market_inputs?.[source] || {},['holding_value_gap'])} : {})}));
         // Prefer this instrument's own mark over borrowing the return
         // of a peer. A proxy remains an explicit author choice.
         const eligible=marks.filter(([,group])=>Object.hasOwn(group,asset));
@@ -2062,13 +2063,24 @@
         return [asset,options];
       }));
     }
+    function valuationExitTests(personal) {
+      // Only the current scope binds a valuation to this asset. The
+      // comparison at the account mark is neither a bid nor a release.
+      const w=personal.work, tests=w.spot?.assessment_scope?.exit_test;
+      if (!tests || !Object.keys(tests).length) return {};
+      const sources=Object.fromEntries(Object.entries(tests).map(([source,assets])=>
+        [source,{assets:[...assets],...pick(w.market_inputs?.[source] || {},['holding_value_gap'])}]));
+      return {exit_test:{sources,requires:'robustness',
+        read:'以所列估值作 HOLD 或 REDUCE 时逐项另写 robustness。对照 before_pricing.exits 或本轮 p.work.spot.economic_exits，核同量有利退出、保留用途和改判边界。'+
+          'release_at_mark 只按标价扣所列卖费，另核解限、成交和剩余单位。没有对应测算不得当零。'}};
+    }
     function beforePricing(personal,work) {
       // These inputs belong to the frozen market, mandate and account
       // snapshot. No tradeable depth or fresh quote is assumed here.
       const base=choices(personal);
       const changed=Object.entries(personal.work.market_inputs || {}).filter(([k,v])=>
         k.startsWith('valuation/') && v.risk_change).map(([k,v])=>[k,v.risk_change]);
-      return {key:personal.changes.key,
+      return {key:personal.changes.key,...valuationExitTests(personal),
         ...(changed.length ? {risk_changes:Object.fromEntries(changed)} : {}),
         ...pick(base,['operating','holdings','exposures','wallet_mark','exposure_scope']),
         observations:Object.fromEntries(Object.entries(base.observations || {}).map(([k,row])=>[k,omit(row,['proof'])])),
@@ -5109,6 +5121,7 @@
           'recovery.basis 用本组 valuation/ 全键，另列 market_refs。自选引文的 quote 只填原文字符串，不传整条记录。sizes 只选已测档，partial_books 不代表整组可买。'+
           '用 first.drivers 比同档首批和等待时，核 net_minus_cash 压力及反例，列有符号净差并分别解释。'+
           'MATCHED_CHANGES 是独立历史区间，BASE 是基础情景。reference.historical_upside 是历史扣款同费回算的最强反例，侧重近期时另比两者。均不证明未来收益。',
+        ...valuationExitTests(personal),
         holding:'逐项独立写 countercase 最强反证、tradeoff 同量退出净额和资金用途的取舍、robustness 在有利退出下的改判边界。不能共用一句。',
         submit:'先 text(await h.crosscheck(x.p.changes.key,组合,草稿标签))。核定投、补仓、存量、保护和相互影响。h.unsubmitted 取未变草稿修完后 h.portfolioAndChecks(新标签,d.key,d.body)。'+
           '组装不提交。成员字段见 submission.fields.decisions，缺项再用 h.spec("portfolio_decision.decisions")。'};
@@ -5169,7 +5182,7 @@
         ...pick(u,['groups','binding','monthly_basis','payment_scope','increment_scope','product_scope',
           'product_evidence','gaps','without_cases','funds','protection_check','spot_sales','after_release']),
         ...pick(priced.p.work,['previous_available','prior_topup_sources']),
-        assets:priced.p.work.spot?.assessment_scope?.required,terms:a.groups,topup:a.topup,lots,
+        assets:priced.p.work.spot?.assessment_scope?.required,...pick(a,['exit_test']),terms:a.groups,topup:a.topup,lots,
         read:'同组核 groups 的定投和补仓、terms 的 ranking 和 monthly.current 分腿费用、lots 的已测档。'+
           '定投半额对留现看 monthly.partial_minus_cash，缺价看 gap。补仓用 h.entryCosts(本组)，历史参照不当现价。'+
           '存量、保护决定另核。同批卖出或解除限制有测算时看 spot_sales 和 after_release，变化补 x.p 和 x.updates。采用前核工作键和逐腿时效，勿以此页替代复核。'};
@@ -5739,7 +5752,8 @@
           row.assets.some(a=>context.exitTests?.[row.source]?.includes(a));
         const mustTest=unit || restricted || exposed || row.basis==='WALLET_USE' || row.basis==='HOLDING_PURPOSE';
         if (mustTest && !text(row.robustness))
-          problem('robustness 用一段非空文字说明较有利净退出、保留用途、反证和改判边界，勿填对象',key);
+          problem(exposed ? '按 '+row.source+' 的估值缺口对照同量有利退出，在本项单独写 robustness 文本，核保留用途、反证和改判边界' :
+            'robustness 用一段非空文字说明较有利净退出、保留用途、反证和改判边界，勿填对象',key);
         if (mustTest) {
           const reused=fields.find(k=>text(row.robustness) && normalize(row.robustness)===normalize(row[k]));
           if (reused) problem('robustness 重复 '+reused+'。'+(restricted ?
