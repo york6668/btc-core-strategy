@@ -2966,8 +2966,12 @@
             s.times.length===times.length && s.times.every((at,i)=>at===times[i]) &&
             !Object.hasOwn(s,'all_rows') ? {...omit(s,['times']),all_rows:true} : s)} : {})};
       };
-      return {...window,...(layout==='table' ? spotIntervals(window) : {}),
+      const result={...window,...(layout==='table' ? spotIntervals(window) : {}),
         venues:Object.fromEntries(Object.entries(window.venues).map(([k,v])=>[k,table(v)]))};
+      // Show the aligned rows once in the protection comparison. A caller
+      // inspecting a single original can select the same table directly.
+      if (window.by_time) Object.defineProperty(result,'by_time',{value:window.by_time,enumerable:false});
+      return result;
     }
     function clockRows(part,step) {
       // Display only. Use actual keys, including holes and mismatched
@@ -3715,8 +3719,10 @@
     // whether the new risk calls for action or a message.
     function protectionComparison(observation, book, holder, quote) {
       return {...(observation ? {closed:windowTables(observation)} : {}),
+        ...(observation?.by_time ? {by_time:observation.by_time} : {}),
         ...(book ? {contract:book.contract,gaps:book.gaps} : {}),
         scope:'逐场核覆盖、原条件及应报变化。计价分开，缺行不能作零。核对后只选实际用过的原引用。' +
+          (observation?.by_time ? 'by_time 按五分钟起点 UTC 并列低点、收盘和分币净额。逐行核原条件，null 表示缺项。' : '') +
           (observation ? '原观察在 '+holder+'.observation。' : '') + (book ? '盘口在 '+quote+'。' : '')};
     }
     function feedbackPath(f) {

@@ -147,10 +147,56 @@ def request(query, call, run_key):
             return bitstamp
         data['BITSTAMP'] = bitstamp['result']
     pairs = spot_net_quote(data, stop, query['step_seconds'])
+    by_time = _by_time(data, first, stop, query['step_seconds'])
     refs = {row['source']['digest']: row['source'] for view in data.values() for row in view['sources']}
     return {'ok': True, 'result': {'requested': query, 'market_cutoff': context['market_cutoff'],
                                    'venues': data, 'evidence': list(refs.values()),
+                                   **({'by_time': by_time} if by_time else {}),
                                    **({'spot_net_quote': pairs} if pairs else {})}}
+
+
+def _net_quote(row):
+    return 2 * Decimal(str(row['taker_buy_quote'])) - Decimal(str(row['quote_volume']))
+
+
+def _by_time(data, first, stop, step):
+    """Read the closed bars across venues without deciding which condition was met."""
+    names = [name for name in data if name != 'OI']
+    if step != 300 or 'PERP' not in names or len(names) < 2:
+        return None
+    fields = []
+    rows = {at: [] for at in range(first, stop, step)}
+    for name in names:
+        view = data[name]
+        flow = name in ('USDT', 'USDC')
+        columns = ['net_taker_quote'] if flow else ['low', 'close']
+        fields.extend(name + '.' + key for key in columns)
+        # Bitstamp uses the request cadence and ISO key, not time/end columns.
+        if name == 'BITSTAMP':
+            valid = view.get('pair') == 'BTC/USD' and view['requested']['step_seconds'] == step
+        else:
+            source = market.SOURCE_INFO[BTC_VENUES[name][0]]
+            valid = (view['venue'] == name and view['instrument'] == source['instrument']
+                     and view['kind'] == 'CANDLES')
+        covered = {key for ref in view['sources'] for key in ref['times']}
+        selected = {}
+        if valid:
+            for key, row in view['rows'].items():
+                at = market.timestamp(key)
+                if at not in rows or key not in covered:
+                    continue
+                if name != 'BITSTAMP' and (market.timestamp(row['time']) != at
+                                           or market.timestamp(row['end']) != at + step):
+                    continue
+                if flow:
+                    values = [format(_net_quote(row), 'f') if row.get('taker_buy_quote') is not None
+                              and row.get('quote_volume') is not None else None]
+                else:
+                    values = [row.get(k) for k in columns]
+                selected[at] = values
+        for at, cells in rows.items():
+            cells.extend(selected.get(at, [None] * len(columns)))
+    return {'fields': fields, 'rows': {market.iso(at): cells for at, cells in rows.items()}}
 
 
 def spot_net_quote(data, stop, step):
@@ -174,7 +220,7 @@ def _spot_totals(data, stop, step):
                 continue
             if at in values:
                 raise ValueError('repeated observation for ' + name + ' at ' + row['time'])
-            values[at] = 2 * Decimal(str(row['taker_buy_quote'])) - Decimal(str(row['quote_volume']))
+            values[at] = _net_quote(row)
     out = {}
     for minutes in ((60, 15, 5) if step == 300 else (60,)):
         times = range(stop - minutes * 60, stop, step)
