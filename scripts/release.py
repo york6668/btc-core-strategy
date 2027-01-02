@@ -7,7 +7,7 @@ business records. Explicit account imports use the original Docker writer.
 from __future__ import annotations
 import argparse
 import ast
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import fcntl
 import hashlib
 import json
@@ -605,9 +605,66 @@ def data_arguments(config, command):
     return arguments
 
 
+def mcp_session(config):
+    """Keep host stdio across idle core replacements. Each request crosses at most once."""
+    def failure(identity, code, message):
+        reply = {'jsonrpc': '2.0', 'id': identity, 'error': {'code': code, 'message': message}}
+        return (json.dumps(reply, separators=(',', ':')) + '\n').encode()
+
+    def validate(response, identity):
+        if not response.endswith(b'\n'):
+            raise EOFError
+        reply = json.loads(response)
+        if (not isinstance(reply, dict) or reply.get('jsonrpc') != '2.0'
+                or type(reply.get('id')) is not type(identity) or reply.get('id') != identity
+                or 'id' not in reply or ('result' in reply) == ('error' in reply)):
+            raise ValueError('invalid MCP reply')
+
+    worker = None
+    with ExitStack() as session:
+        for line in sys.stdin.buffer:
+            try:
+                request = json.loads(line)
+            except ValueError:
+                request = None
+            if not isinstance(request, dict) or 'method' not in request:
+                identity = request.get('id') if isinstance(request, dict) else None
+                response = failure(identity, -32602, 'invalid method or arguments')
+            elif 'id' not in request:
+                # The node's stateless line adapter ignores notifications.
+                del line, request
+                continue
+            else:
+                sent = False
+                try:
+                    if worker is None or worker.poll() is not None:
+                        session.close()
+                        arguments = data_arguments(node(config['_path']), 'mcp')
+                        worker = session.enter_context(subprocess.Popen(
+                            arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+                    sent = True
+                    worker.stdin.write(line if line.endswith(b'\n') else line + b'\n')
+                    worker.stdin.flush()
+                    response = worker.stdout.readline()
+                    validate(response, request['id'])
+                except (OSError, EOFError, ValueError, KeyError, TypeError):
+                    # A failed write or lost reply may follow a committed action.
+                    # Never reconnect and replay it, even for a read.
+                    with suppress(BrokenPipeError):
+                        session.close()
+                    worker = None
+                    message = ('BTC response lost. Effect unknown. Check the original operation before any new write.'
+                               if sent else 'BTC service unavailable. Request not submitted.')
+                    response = failure(request['id'], -32000, message)
+            sys.stdout.buffer.write(response)
+            sys.stdout.buffer.flush()
+            del line, request, response
+
+
 def data_service(config, command):
+    if command == 'mcp':
+        return mcp_session(config)
     arguments = data_arguments(config, command)
-    # Preserve the MCP stream and CLI exit code; credentials stay in node files.
     os.execv(arguments[0], arguments)
 
 
