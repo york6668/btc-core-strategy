@@ -1113,7 +1113,7 @@ def allocation_scope(scope, status):
     return scope, status
 
 
-def hedge_context(db, run, scope, status, market, inputs=None):
+def hedge_context(db, run, scope, status, market, inputs=None, *, account=None, portfolio=None):
     subject = trading_policy.POSITION_SUBJECT
     policy = scope.get(subject)
     if not policy:
@@ -1124,8 +1124,14 @@ def hedge_context(db, run, scope, status, market, inputs=None):
     pending = trading_portfolio.public_review_inputs(db, {subject: record} if record else {}, run['known_at'])
     if subject in pending:
         review = {**review, 'status': 'NEEDS_REVIEW', 'public_changes': pending[subject]}
-    return {'policy': policy, 'market': reference(market), 'review': review,
-            'current': reference(record) if record else None}
+    context = {'policy': policy, 'market': reference(market), 'review': review,
+               'current': reference(record) if record else None}
+    if account and record and review['status'] == 'CURRENT':
+        from .trading_hedge import portfolio_risk
+        risk = portfolio_risk(Entities(db), record, portfolio, run, context['market'], account, policy['basis'])
+        if risk:
+            context['portfolio_risk'] = risk
+    return context
 
 
 def report_hedge(db, run, release, market):
@@ -1440,7 +1446,8 @@ def personal_context(db, run, release):
     snapshots = {}
     scope, status = run_policies(db, run, release, account_ref=account_ref, snapshots=snapshots, include_guide=True)
     principles = status.pop('principles', {})
-    hedge = hedge_context(db, run, scope, status, market, inputs)
+    portfolio = trading_portfolio.current(db)
+    hedge = hedge_context(db, run, scope, status, market, inputs, account=account_ref, portfolio=portfolio)
     scope, status = allocation_scope(scope, status)
     records = {subject: decisions.current_decision(db, subject) for subject in scope}
     from .trading_quality import residual_test
@@ -1488,7 +1495,6 @@ def personal_context(db, run, release):
                 screen['residual_test'] = stress
             if schedule.get('deferred_until'):
                 policy['deferral_source'] = reference(records[subject])
-    portfolio = trading_portfolio.current(db)
     review = {subject: personal_state(db, record, scope[subject], run, market_inputs=inputs, portfolio=portfolio)
               for subject, record in records.items()}
     active = portfolio if trading_portfolio.effective(portfolio, run['known_at']) else None

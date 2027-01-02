@@ -3687,7 +3687,7 @@
             'const c=await h.checks();text(await h.closeIfSilent(标签,c,评估))。同单元用原 check。核 finished 和原回执。'
         } : {}),
         portfolio_version:p.work.expected_version, ...pick(p,['review_targets','monthly_rechecks','protection_due']),
-        hedge:{...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
+        hedge:{...portfolioRisk(p.work),...pick(p.work.hedge || {},['review','expected_version']),...hedgeOptions(p.work)},
         ...feedbackPath(f),
         ...(f.allocation_updates?.some(r=>r.source_review) ? {
           monthly_review:'source_review 只标出引用切换。逐组核 before、after 的主要风险、相对留现的费前损益和 branches。'+
@@ -5889,6 +5889,15 @@
         fields[k].split(split).some(p=>claim.test(resolved ? p.replace(resolved,' ') : p) && !event.test(p)));
       return invalid.map(k=>k+' 未说明待核的具体事件。核已有事实、替代估算和当前决定。仅真实临时状态注明开盘、披露或有据复核时点，不能只换词');
     }
+    function portfolioRisk(work) {
+      const facts=work.hedge?.portfolio_risk;
+      if (!facts?.current || facts.current.version!==work.hedge.current?.version) return {};
+      return {portfolio_risk:{...facts,
+        compare:'按 observed_at 核保护原盘口。gain_less_rebound_cost_per_btc 是同次吃单费参考下每 BTC 减损扣除反弹代价的差，'+
+          '不含未核成本，不代表期望收益。relative_changes 仅指同成本口径和退出情景下差额变号。缺比较项先核原依据。同方向仍需核是否实质改变组合。'+
+          (facts.adopted ? '对照 adopted.risk。若只有保护依据变化且组合原判断仍成立，沿原组合核新保护与反馈。原判断失实或选择改变才按影响修订。' :
+            '逐价比较归保护。choice.risk 说明共同风险如何影响金额、持仓和应对。若价差能翻转选择，先核时点、成本与相反情景。')}};
+    }
     function portfolioReview(body,checked,w) {
       const members=body.decisions.map(({subject,result:r={}})=>{
         const groups=Object.entries(r.topup?.groups || {}).map(([name,g])=>({
@@ -5911,7 +5920,7 @@
         holdings:{reason:spot.reason,...pick(spot,['withdrawn_impacts']),
           assessments:Object.fromEntries(Object.entries(spot.assessments).map(([k,row])=>[k,
             pick(row || {},['assets','decision','reason','report_impact','reconsider_when'])]))},
-        protection:{...pick(w.hedge?.current || {},['version']),...pick(w.hedge?.review || {},['status','conditions','market_changed'])}};
+        protection:{...portfolioRisk(w),...pick(w.hedge?.current || {},['version']),...pick(w.hedge?.review || {},['status','conditions','market_changed'])}};
     }
     async function crosscheck(key,body,label) {
       const handle=id('preflight:'+label);

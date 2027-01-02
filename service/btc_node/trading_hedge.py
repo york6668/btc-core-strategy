@@ -245,6 +245,90 @@ def _taker_reference(refresh, quote, scenarios):
     return result
 
 
+def portfolio_risk(objects, record, portfolio, run, market, account, policy):
+    """Separate the dated hedge comparison from the allocation decision. Never obtain a quote here."""
+    def basis(row):
+        data = row['payload']
+        if (row['source_ref'] != run['ref'] or data['market'] != market or not account
+                or data['account_basis'].get('snapshot') != account or not policy
+                or data['policy']['basis'] != policy or row['known_ms'] > millis(run['known_at'])):
+            return
+        result = data['result']
+        unit = result.get('unit_assessment') or {}
+        protection = unit.get('protection') or {}
+        quote = unit.get('decision_quote') or {}
+        if (not protection.get('until') or not quote.get('observed_at') or not quote.get('received_at')
+                or not millis(quote['observed_at']) <= millis(quote['received_at']) <= row['known_ms']):
+            return
+        output = {'version': row['version'], 'decision': result['decision'],
+                  'observed_at': quote['observed_at'], 'valid_until': stamp(advice_deadline(result))}
+        size = protection.get('btc_sensitivity') or {}
+        fees = size.get('taker_reference_per_btc')
+        refresh = data['policy'].get('futures_refresh') or {}
+        if (fees and size.get('quote_at') == quote['observed_at'] and unit.get('scenarios')
+                and fees == _taker_reference(refresh, quote, unit['scenarios'])):
+            # Both legs are signed. Compare magnitudes only when one offsets
+            # downside and the other loses on a rebound. No equal odds implied.
+            output['taker_reference_per_btc'] = fees
+            for side, values in fees.items():
+                if 'REBOUND' not in values or Decimal(values['REBOUND']) >= 0:
+                    continue
+                differences = {k: dec._amount_text(Decimal(values[k]) + Decimal(values['REBOUND']))
+                               for k in ('RETEST', 'CONTINUATION') if k in values and Decimal(values[k]) > 0}
+                if differences:
+                    output.setdefault('gain_less_rebound_cost_per_btc', {})[side] = differences
+        return output
+
+    market_fields = ('exit_price', 'fees_slippage', 'funding', 'hold_cost_difference')
+
+    def assumptions(row):
+        data = row['payload']
+        unit = data['result']['unit_assessment']
+        fee = _verified_fee(data['policy'].get('futures_refresh') or {}, unit['decision_quote'])
+        scenarios = {r.get('role'): tuple(r.get(k) for k in market_fields) for r in unit['scenarios']}
+        return scenarios, fee and fee['taker_bps'], stamp(advice_deadline(data['result']))
+
+    current = basis(record)
+    if not current or millis(current['valid_until']) <= millis(run['known_at']):
+        return
+    result = {'current': current}
+    if (not portfolio or portfolio['source_ref'] != run['ref'] or portfolio['payload']['market'] != market
+            or portfolio['known_ms'] > millis(run['known_at'])):
+        return result
+    plan = portfolio['payload']
+    prior = (plan.get('protection_review') or {}).get('decision')
+    if not prior or prior == dec.binding(record):
+        return result
+    choice = plan['choice']
+    adopted = {'portfolio': portfolio['version'], 'version': prior['version'],
+               'response_needed': choice['response_needed'], 'risk': choice['risk']}
+    result['adopted'] = adopted
+    if (prior['kind'] == record['kind'] and prior['object_id'] == record['object_id']
+            and prior['version'] < record['version']):
+        try:
+            old = dec._bound_record(objects, prior)
+            original = basis(old) if old['known_ms'] <= portfolio['known_ms'] else None
+        except (Conflict, ValueError, FileNotFoundError, KeyError):
+            original = None
+        if original:
+            adopted['original'] = original
+            result['observed_after_adoption'] = millis(current['observed_at']) > portfolio['known_ms']
+            if (result['observed_after_adoption'] and current.get('gain_less_rebound_cost_per_btc')
+                    and original.get('gain_less_rebound_cost_per_btc')):
+                same = assumptions(old) == assumptions(record)
+                result['same_price_assumptions'] = same
+                if same:
+                    crossed = []
+                    for side, values in current['gain_less_rebound_cost_per_btc'].items():
+                        before = original['gain_less_rebound_cost_per_btc'].get(side, {})
+                        crossed.extend([side, k] for k, v in values.items()
+                                       if k in before and _sign(before[k]) != _sign(v))
+                    result['relative_changes'] = crossed
+    if 'original' not in adopted:
+        adopted['gap'] = 'CHECK_ORIGINAL'
+    return result
+
+
 def taker_reversal(unit, policy, *, successor=None, dispatch_quote=None):
     return bool(_taker_crossings(unit, policy, successor=successor, dispatch_quote=dispatch_quote))
 
