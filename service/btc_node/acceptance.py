@@ -164,7 +164,39 @@ def _protection_evidence(db, plan, ref):
             quote != {**book, 'source': source} or millis(book['received_at']) > row['known_ms']):
         return None
     return {'basis': (data['policy']['basis'], basis['basis'], basis['snapshot']),
-            'decision': result['decision'], 'book': book}
+            'result': result, 'policy': data['policy'], 'book': book}
+
+
+def _spot_uses_same_actions(before, after, hedged_assets):
+    """Allow the confirmed hedge observation to change only its spot risk explanation."""
+    def comparable(scope):
+        assessments = {}
+        for name, row in scope['assessments'].items():
+            if set(row['assets']) <= hedged_assets:
+                row = {k: value for k, value in row.items() if k not in ('report_impact', 'reconsider_when')}
+            assessments[name] = row
+        return {**scope, 'assessments': assessments}
+
+    return comparable(before) == comparable(after)
+
+
+def _protection_boundary_reassessment(previous, current, old, new):
+    from . import trading_hedge
+
+    before, after = previous['payload'], current['payload']
+    old_choice, new_choice = before['choice'], after['choice']
+    old_result, new_result = old['result'], new['result']
+    assets = set(old_result['hedged_assets'])
+    if (not assets or assets != set(new_result['hedged_assets'])
+            or old_choice['response_needed'] != new_choice['response_needed']
+            or old_choice['preferred'] != new_choice['preferred']
+            or old_choice.get('switch_when') == new_choice.get('switch_when')
+            or old_result.get('risk') == new_result.get('risk')
+            or millis(new['book']['observed_at']) >= millis(trading_hedge.advice_deadline(old_result))
+            or not _spot_uses_same_actions(before['spot_discipline'], after['spot_discipline'], assets)):
+        return False
+    _, boundary = trading_hedge._reprice(old_result, new['book'], old['policy'])
+    return bool(boundary and boundary['reason'] in ('PRICE_LEVEL', 'CONTINUATION', 'REBOUND'))
 
 
 def _is_protection_reassessment(db, previous, current):
@@ -184,17 +216,21 @@ def _is_protection_reassessment(db, previous, current):
             or old_hedge['version'] >= new_hedge['version'] or old_hedge['digest'] == new_hedge['digest']
             or not isinstance(old_choice.get('response_needed'), bool)
             or not isinstance(new_choice.get('response_needed'), bool)
-            or old_choice['response_needed'] == new_choice['response_needed']
-            or any(not new_choice.get(k) or old_choice.get(k) == new_choice[k] for k in ('risk', 'preferred'))
-            or before.get('spot_discipline') != after.get('spot_discipline')):
+            or not new_choice.get('risk') or old_choice.get('risk') == new_choice['risk']):
         return False
     try:
         old = _protection_evidence(db, previous, old_hedge)
         new = _protection_evidence(db, current, new_hedge)
-        return bool(old and new and old['basis'] == new['basis'] and old['decision'] != new['decision']
-                    and old['book']['update_id'] != new['book']['update_id']
-                    and millis(new['book']['observed_at']) > previous['known_ms'])
-    except (Conflict, ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
+        if (not old or not new or old['basis'] != new['basis']
+                or old['book']['update_id'] == new['book']['update_id']
+                or millis(new['book']['observed_at']) <= previous['known_ms']):
+            return False
+        if old['result']['decision'] == new['result']['decision']:
+            return _protection_boundary_reassessment(previous, current, old, new)
+        return (old_choice['response_needed'] != new_choice['response_needed']
+                and bool(new_choice.get('preferred')) and old_choice.get('preferred') != new_choice['preferred']
+                and before.get('spot_discipline') == after.get('spot_discipline'))
+    except (Conflict, ValueError, KeyError, TypeError, AttributeError, FileNotFoundError, ArithmeticError):
         # A missing original is not proof of a legitimate second adoption.
         return False
 
