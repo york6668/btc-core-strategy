@@ -752,6 +752,46 @@ def _draft_folder(root, run_id):
     return folder
 
 
+def _protection_reuse(root, run_id, method, response):
+    """Limit automatic reuse across native calls, including a resumed run."""
+    if method == 'trading.begin_delivery':
+        cutoff = response.get('reprice_after_ms')
+        if (response.get('ok') is not False or response.get('error') != 'Conflict'
+                or response.get('effect') == 'UNKNOWN' or type(cutoff) is not int or not 0 < cutoff < 10**16):
+            return response
+        # One empty marker per distinct trigger. Concurrent or late replies
+        # cannot lower the cutoff. Normal terminal cleanup owns this folder.
+        try:
+            folder = _draft_folder(root, run_id)
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker = folder / f'reprice-{cutoff}'
+            try:
+                with marker.open('xb'):
+                    pass
+            except FileExistsError:
+                if marker.is_symlink() or not marker.is_file():
+                    raise
+        except (OSError, ValueError):
+            return {**response, 'message': response['message'] +
+                    ' 未保留本轮报价截止。复评必须用 protect:true,refresh:true 主动核新盘口。'}
+        return response
+    if method != 'trading.personal_ready' or not response.get('ok'):
+        return response
+    ready = response['result']
+    book = ready.get('protection_book')
+    if not book:
+        return response
+    folder = _draft_folder(root, run_id)
+    if folder.is_dir():
+        cutoff = max((int(m[1]) for path in folder.iterdir()
+                      if (m := re.fullmatch(r'reprice-([0-9]{1,16})', path.name))), default=0)
+        if cutoff:
+            observed = datetime.fromisoformat(book['contract']['observed_at'].replace('Z', '+00:00'))
+            if observed.tzinfo is None or int(observed.timestamp() * 1000) <= cutoff:
+                return {**response, 'result': {**ready, 'protection_book': None}}
+    return response
+
+
 def _repeat(root, run, native, phase, key, cause, label, digest):
     if cause:
         try:
@@ -1084,6 +1124,8 @@ def request(config, run_id, arguments, stdin):
     if method == 'trading.research' and params.get('outcome') is not None:
         params = {**params, 'outcome': read_native_result(config, root, params['outcome'], receiving_run=run)}
     response = call(method, params, value.get('operation_id'))
+    if method in ('trading.begin_delivery', 'trading.personal_ready'):
+        return _protection_reuse(root, run_id, method, response)
     if method in _EDITABLE and not response.get('ok') and 'worksheet_key' in value:
         try:
             return _rejected_input(root, run, native, value, response)

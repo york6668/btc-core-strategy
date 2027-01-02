@@ -964,6 +964,14 @@ def _reprice(result, quote, policy):
     return revised, None
 
 
+class RepriceBeforeSend(Conflict):
+    """A dispatch book invalidated the protection comparison before any send."""
+
+    def __init__(self, message, observed_at):
+        super().__init__(message)
+        self.observed_ms = millis(observed_at)
+
+
 def check_price(result, quote, at, *, policy=None):
     """Reprice original exits at dispatch. Never mutate the signed advice or reuse a stale side."""
     unit = result['unit_assessment']
@@ -981,9 +989,10 @@ def check_price(result, quote, at, *, policy=None):
         boundary = (f" {changed['side']} limit {changed['limit']}" if 'side' in changed else '')
         if changed.get('paths'):
             boundary = ' ' + '/'.join(changed['paths'])
-        raise Conflict(f"dispatch stopped before sending: {reason}{boundary}, BTCUSDT-PERP "
-                       f"{quote['bidPrice']}/{quote['askPrice']} at {quote['observed_at']}. "
-                       "Read a new book, reassess and supersede the unsent report")
+        raise RepriceBeforeSend(
+            f"dispatch stopped before sending: {reason}{boundary}, BTCUSDT-PERP "
+            f"{quote['bidPrice']}/{quote['askPrice']} at {quote['observed_at']}. "
+            "Read a new book, reassess and supersede the unsent report", quote['observed_at'])
     checked = {'quote': quote, 'checked_at': at, 'constant_cost_sensitivity': revised}
     if 'btc_sensitivity' in unit['protection']:
         checked.update(btc_sensitivity((policy or {}).get('futures_refresh'), quote, revised,

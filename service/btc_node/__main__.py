@@ -17,6 +17,7 @@ from .api import dispatch
 from .codec import Conflict, encode, millis
 from .database import Database
 from .request_trace import RequestTrace, record_input_failure
+from .trading_hedge import RepriceBeforeSend
 
 
 MAX_REQUEST = 36 * 1024 * 1024
@@ -94,6 +95,10 @@ def scheduler_loop(settings):
 def answer(settings, request):
     try:
         return {'ok': True, 'result': dispatch(settings, request)}
+    except RepriceBeforeSend as exc:
+        # Preserve the conflict and its original text. Only the public
+        # observation time is needed to exclude pre-trigger cached books.
+        return {'ok': False, 'error': 'Conflict', 'message': str(exc), 'reprice_after_ms': exc.observed_ms}
     except (ValueError, KeyError, TypeError) as exc:
         return {'ok': False, 'error': type(exc).__name__, 'message': str(exc)}
     except Exception as exc:
